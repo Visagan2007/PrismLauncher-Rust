@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod auth;
 mod instances;
 #[cfg(target_os = "macos")]
@@ -15,9 +17,9 @@ use instances::{Store, default_root};
 use resvg::{tiny_skia, usvg};
 
 const APP_TITLE: &str = if cfg!(debug_assertions) {
-    "Prism Rust Debug"
+    "Prism Launcher Debug"
 } else {
-    "Prism Rust"
+    "Prism Launcher"
 };
 
 fn main() -> Result<()> {

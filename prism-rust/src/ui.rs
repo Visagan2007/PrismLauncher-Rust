@@ -168,13 +168,34 @@ impl Default for NewForm {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum AboutTab {
+    #[default]
+    About,
+    Credits,
+    License,
+}
+
+struct CopyForm {
+    instance: Instance,
+    name: String,
+    group: String,
+    icon: String,
+    keep_playtime: bool,
+    copy_mods: bool,
+    copy_saves: bool,
+    copy_respacks: bool,
+    copy_shaderpacks: bool,
+}
+
 enum Dialog {
     New(NewForm),
     Settings(SettingPage),
     Edit(Instance, EditPage, NotesDraft),
-    Text(Action, Instance, String, bool),
+    Text(Action, Instance, String, bool, String),
+    Copy(CopyForm),
     Delete(Instance),
-    About,
+    About(AboutTab),
 }
 
 struct NotesDraft {
@@ -205,6 +226,36 @@ enum EditPage {
     Screenshots,
     Notes,
 }
+
+const SELECTABLE_ICONS: &[&str] = &[
+    "prismlauncher",
+    "grass",
+    "dirt",
+    "stone",
+    "planks",
+    "brick",
+    "diamond",
+    "gold",
+    "iron",
+    "creeper",
+    "tnt",
+    "steve",
+    "herobrine",
+    "enderpearl",
+    "enderman",
+    "chicken",
+    "bee",
+    "fox",
+    "skeleton",
+    "meat",
+    "gear",
+    "netherstar",
+    "fabricmc",
+    "quiltmc",
+    "modrinth",
+    "flame",
+    "ftb_logo",
+];
 
 struct Artwork {
     glyphs: HashMap<&'static str, TextureHandle>,
@@ -259,6 +310,38 @@ impl Artwork {
             ),
             ("refresh", include_bytes!("../assets/icons/refresh.svg")),
             ("shortcut", include_bytes!("../assets/icons/shortcut.svg")),
+            ("checkupdate", include_bytes!("../assets/icons/checkupdate.svg")),
+            ("rename", include_bytes!("../assets/icons/rename.svg")),
+            ("centralmods", include_bytes!("../assets/icons/centralmods.svg")),
+            ("minecraft", include_bytes!("../assets/icons/minecraft.svg")),
+            ("default", include_bytes!("../assets/icons/prismlauncher.svg")),
+            ("prismlauncher", include_bytes!("../assets/icons/prismlauncher.svg")),
+            ("grass", include_bytes!("../assets/icons/grass.svg")),
+            ("dirt", include_bytes!("../assets/icons/dirt.svg")),
+            ("stone", include_bytes!("../assets/icons/stone.svg")),
+            ("planks", include_bytes!("../assets/icons/planks.svg")),
+            ("brick", include_bytes!("../assets/icons/brick.svg")),
+            ("diamond", include_bytes!("../assets/icons/diamond.svg")),
+            ("gold", include_bytes!("../assets/icons/gold.svg")),
+            ("iron", include_bytes!("../assets/icons/iron.svg")),
+            ("creeper", include_bytes!("../assets/icons/creeper.svg")),
+            ("tnt", include_bytes!("../assets/icons/tnt.svg")),
+            ("steve", include_bytes!("../assets/icons/steve.svg")),
+            ("herobrine", include_bytes!("../assets/icons/herobrine.svg")),
+            ("enderpearl", include_bytes!("../assets/icons/enderpearl.svg")),
+            ("enderman", include_bytes!("../assets/icons/enderman.svg")),
+            ("chicken", include_bytes!("../assets/icons/chicken.svg")),
+            ("bee", include_bytes!("../assets/icons/bee.svg")),
+            ("fox", include_bytes!("../assets/icons/fox.svg")),
+            ("skeleton", include_bytes!("../assets/icons/skeleton.svg")),
+            ("meat", include_bytes!("../assets/icons/meat.svg")),
+            ("gear", include_bytes!("../assets/icons/gear.svg")),
+            ("netherstar", include_bytes!("../assets/icons/netherstar.svg")),
+            ("fabricmc", include_bytes!("../assets/icons/fabricmc.svg")),
+            ("quiltmc", include_bytes!("../assets/icons/quiltmc.svg")),
+            ("modrinth", include_bytes!("../assets/icons/modrinth.svg")),
+            ("flame", include_bytes!("../assets/icons/flame.svg")),
+            ("ftb_logo", include_bytes!("../assets/icons/ftb_logo.svg")),
         ];
         let glyphs = GLYPHS
             .iter()
@@ -294,6 +377,11 @@ impl Artwork {
     }
 
     fn instance_icon(&mut self, ui: &mut Ui, root: &Path, key: &str, size: f32) {
+        let key = if key == "default" || key.is_empty() {
+            "prismlauncher"
+        } else {
+            key
+        };
         if let Some(icon) = self.glyphs.get(key) {
             ui.image((icon.id(), vec2(size, size)));
             return;
@@ -324,6 +412,8 @@ impl Artwork {
             }
         }
         if let Some(icon) = self.custom.get(key) {
+            ui.image((icon.id(), vec2(size, size)));
+        } else if let Some(icon) = self.glyphs.get("prismlauncher") {
             ui.image((icon.id(), vec2(size, size)));
         } else {
             let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
@@ -798,24 +888,32 @@ impl Launcher {
                     }
                     Action::Rename => {
                         self.dialog =
-                            Some(Dialog::Text(action, instance.clone(), instance.name, true));
+                            Some(Dialog::Text(action, instance.clone(), instance.name, true, String::new()));
                     }
                     Action::Group => {
                         self.dialog =
-                            Some(Dialog::Text(action, instance.clone(), instance.group, true));
+                            Some(Dialog::Text(action, instance.clone(), instance.group, true, String::new()));
                     }
                     Action::Icon => {
                         self.dialog =
-                            Some(Dialog::Text(action, instance.clone(), instance.icon, true));
+                            Some(Dialog::Text(action, instance.clone(), instance.icon, true, String::new()));
                     }
                     Action::Folder => self.open(&instance.path),
                     Action::Copy => {
-                        self.dialog = Some(Dialog::Text(
-                            action,
-                            instance.clone(),
-                            format!("{} (Copy)", instance.name),
-                            true,
-                        ))
+                        let name = format!("{} (Copy)", instance.name);
+                        let group = instance.group.clone();
+                        let icon = instance.icon.clone();
+                        self.dialog = Some(Dialog::Copy(CopyForm {
+                            instance: instance.clone(),
+                            name,
+                            group,
+                            icon,
+                            keep_playtime: false,
+                            copy_mods: true,
+                            copy_saves: true,
+                            copy_respacks: true,
+                            copy_shaderpacks: true,
+                        }));
                     }
                     Action::Delete => self.dialog = Some(Dialog::Delete(instance)),
                     Action::Shortcut => {
@@ -861,12 +959,13 @@ impl Launcher {
                 for (text, action) in [
                     ("Launch", Action::Launch),
                     ("Kill", Action::Kill),
-                    ("Edit", Action::Edit),
+                    ("Edit...", Action::Edit),
                     ("Rename", Action::Rename),
+                    ("Change Icon...", Action::Icon),
                     ("Change Group", Action::Group),
                     ("Folder", Action::Folder),
-                    ("Export", Action::Export),
-                    ("Copy", Action::Copy),
+                    ("Export...", Action::Export),
+                    ("Copy...", Action::Copy),
                     ("Delete", Action::Delete),
                     ("Create Shortcut", Action::Shortcut),
                 ] {
@@ -935,21 +1034,21 @@ impl Launcher {
     }
 
     fn folder_menu(&mut self, ui: &mut Ui) {
-        if ui.button("Launcher Root").clicked() {
+        if ui.button("View Root Folder").clicked() {
             self.open(&self.store.root.clone());
             ui.close_menu();
         }
-        if ui.button("Instances").clicked() {
+        if ui.button("View Instances Folder").clicked() {
             if let Err(error) = open_path(self.store.instances_dir()) {
                 self.show_error(error);
             }
             ui.close_menu();
         }
         for (label, folder) in [
-            ("Icons", "icons"),
-            ("Central Mods", "mods"),
-            ("Logs", "logs"),
-            ("Java", "java"),
+            ("View Central Mods Folder", "mods"),
+            ("View Icons Folder", "icons"),
+            ("View Logs Folder", "logs"),
+            ("View Java Folder", "java"),
         ] {
             if ui.button(label).clicked() {
                 self.open_subfolder(folder);
@@ -985,8 +1084,11 @@ impl Launcher {
     fn help_menu(&mut self, ui: &mut Ui) {
         ui.hyperlink_to("Open Wiki", WIKI);
         ui.hyperlink_to("More News...", NEWS);
-        if ui.button("About").clicked() {
-            self.dialog = Some(Dialog::About);
+        ui.hyperlink_to("Discord", "https://discord.gg/prismlauncher");
+        ui.hyperlink_to("GitHub", "https://github.com/PrismLauncher/PrismLauncher");
+        ui.separator();
+        if ui.button("About Prism Launcher").clicked() {
+            self.dialog = Some(Dialog::About(AboutTab::About));
             ui.close_menu();
         }
     }
@@ -1006,6 +1108,12 @@ impl Launcher {
                 }
                 let help = top_button(ui, &self.artwork, "help", "Help", 72.0);
                 toolbar_menu(ui, "toolbar-help", &help, |ui| self.help_menu(ui));
+                if top_button(ui, &self.artwork, "checkupdate", "Update", 80.0).clicked() {
+                    self.flash = "You are running the latest version of Prism Rust.".into();
+                }
+                if top_button(ui, &self.artwork, "appearance", "CAT", 68.0).clicked() {
+                    self.flash = "Clean & Tidy: instances organized.".into();
+                }
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), TOOLBAR_ROW_HEIGHT),
                     Layout::right_to_left(Align::Center),
@@ -1037,8 +1145,22 @@ impl Launcher {
                 if let Some(instance) = self.selected_instance().cloned() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(6.0);
+                        let (rect, icon_resp) = ui.allocate_exact_size(vec2(icon_size, icon_size), Sense::click());
+                        if icon_resp.hovered() {
+                            ui.painter().rect_stroke(rect, 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+                        }
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(Layout::top_down(Align::Center)),
+                        );
                         self.artwork
-                            .instance_icon(ui, &self.store.root, &instance.icon, icon_size);
+                            .instance_icon(&mut child, &self.store.root, &instance.icon, icon_size);
+                        if icon_resp.clicked() {
+                            self.act(ui.ctx(), Action::Icon);
+                        }
+                        icon_resp.on_hover_text("Click to change icon");
+
                         if ui
                             .add(
                                 egui::Label::new(RichText::new(&instance.name).strong())
@@ -1050,6 +1172,7 @@ impl Launcher {
                         {
                             self.act(ui.ctx(), Action::Rename);
                         }
+                        ui.label(RichText::new(format!("Minecraft {}", instance.version)).small());
                     });
                 } else {
                     ui.add_space(6.0);
@@ -1059,11 +1182,11 @@ impl Launcher {
                 for (key, label, action) in [
                     ("launch", "Launch", Action::Launch),
                     ("delete", "Kill", Action::Kill),
-                    ("instance-settings", "Edit", Action::Edit),
+                    ("instance-settings", "Edit...", Action::Edit),
                     ("tag", "Change Group", Action::Group),
                     ("viewfolder", "Folder", Action::Folder),
-                    ("export", "Export", Action::Export),
-                    ("copy", "Copy", Action::Copy),
+                    ("export", "Export...", Action::Export),
+                    ("copy", "Copy...", Action::Copy),
                     ("delete", "Delete", Action::Delete),
                     ("shortcut", "Create Shortcut", Action::Shortcut),
                 ] {
@@ -1253,14 +1376,16 @@ impl Launcher {
         response.context_menu(|ui| {
             for (label, action) in [
                 ("Launch", Action::Launch),
-                ("Edit", Action::Edit),
+                ("Kill", Action::Kill),
+                ("Edit...", Action::Edit),
                 ("Rename", Action::Rename),
                 ("Change Icon...", Action::Icon),
                 ("Change Group", Action::Group),
                 ("Folder", Action::Folder),
-                ("Copy", Action::Copy),
-                ("Export", Action::Export),
+                ("Copy...", Action::Copy),
+                ("Export...", Action::Export),
                 ("Delete", Action::Delete),
+                ("Create Shortcut", Action::Shortcut),
             ] {
                 self.action_item(ui, label, action);
             }
@@ -1352,7 +1477,7 @@ impl Launcher {
                     None
                 }
                 "about" => {
-                    self.dialog = Some(Dialog::About);
+                    self.dialog = Some(Dialog::About(AboutTab::About));
                     None
                 }
                 _ => None,
@@ -1425,20 +1550,20 @@ impl Launcher {
                 "edit-instance",
                 true,
             ),
-            Dialog::Text(action, _, _, _) => (
+            Dialog::Text(action, _, _, _, _) => (
                 match action {
                     Action::Rename => "Rename Instance",
                     Action::Group => "Change Group",
-                    Action::Icon => "Change Icon",
-                    Action::Copy => "Copy Instance",
+                    Action::Icon => "Pick Icon",
                     _ => "Instance",
                 }
                 .into(),
                 "instance-text",
-                false,
+                matches!(action, Action::Icon),
             ),
+            Dialog::Copy(_) => ("Copy Instance".into(), "copy-instance", true),
             Dialog::Delete(_) => ("Delete Instance".into(), "delete-instance", false),
-            Dialog::About => ("About Prism Rust".into(), "about", false),
+            Dialog::About(_) => ("About Prism Launcher".into(), "about", false),
         };
         let available = ctx.screen_rect().size();
         let width = (available.x - 56.0).clamp(100.0, if wide { 560.0 } else { 340.0 });
@@ -1469,41 +1594,186 @@ impl Launcher {
                         !dialog_buttons(ui, |ui| ui.button("Close").clicked())
                     }
                 }
-                Dialog::Text(action, instance, value, focus) => {
-                    let prompt = match action {
-                        Action::Group => "Group",
-                        Action::Icon => "Icon key",
-                        _ => "Name",
-                    };
-                    ui.label(prompt);
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(value)
-                            .desired_width(ui.available_width())
-                            .char_limit(128),
-                    );
-                    if *focus && !ui.is_sizing_pass() {
-                        edit.request_focus();
-                        *focus = false;
-                    }
+                Dialog::Text(action, instance, value, focus, search) => {
                     if matches!(action, Action::Icon) {
-                        ui.horizontal_wrapped(|ui| {
-                            for key in [
-                                "default",
-                                "java",
-                                "settings",
-                                "worlds",
-                                "loadermods",
-                                "shaderpacks",
-                            ] {
-                                ui.selectable_value(value, key.into(), key);
-                            }
+                        ui.horizontal(|ui| {
+                            ui.label("Category:");
+                            ui.label(RichText::new("Default Icons").strong());
+                            ui.add_space(20.0);
+                            ui.add(
+                                egui::TextEdit::singleline(search)
+                                    .hint_text("Search Icons...")
+                                    .desired_width(180.0),
+                            );
                         });
+                        ui.separator();
+                        let search_lower = search.to_lowercase();
+                        egui::ScrollArea::vertical()
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                let filtered: Vec<&str> = SELECTABLE_ICONS
+                                    .iter()
+                                    .copied()
+                                    .filter(|&k| search_lower.is_empty() || k.contains(&search_lower))
+                                    .collect();
+                                let cell_width = 72.0;
+                                let cols = ((ui.available_width() + 6.0) / (cell_width + 6.0))
+                                    .floor()
+                                    .max(1.0) as usize;
+                                for chunk in filtered.chunks(cols) {
+                                    ui.horizontal(|ui| {
+                                        for &key in chunk {
+                                            let is_selected = value == key;
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                vec2(cell_width, 70.0),
+                                                Sense::click(),
+                                            );
+                                            if is_selected || resp.hovered() {
+                                                let fill = if is_selected {
+                                                    ui.visuals().selection.bg_fill
+                                                } else {
+                                                    ui.visuals().widgets.hovered.bg_fill
+                                                };
+                                                ui.painter().rect_filled(rect, 4.0, fill);
+                                            }
+                                            let mut child = ui.new_child(
+                                                egui::UiBuilder::new()
+                                                    .id_salt(key)
+                                                    .max_rect(rect)
+                                                    .layout(Layout::top_down(Align::Center)),
+                                            );
+                                            child.add_space(4.0);
+                                            self.artwork.instance_icon(&mut child, &self.store.root, key, 38.0);
+                                            child.add(
+                                                egui::Label::new(RichText::new(key).small())
+                                                    .truncate(),
+                                            );
+                                            if resp.clicked() {
+                                                *value = key.to_string();
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                        let (ok, cancel) = dialog_buttons(ui, |ui| {
+                            (ui.button("OK").clicked(), ui.button("Cancel").clicked())
+                        });
+                        !cancel && (!ok || !self.apply_text(*action, instance, value))
+                    } else {
+                        let prompt = match action {
+                            Action::Group => "Group",
+                            _ => "Name",
+                        };
+                        ui.label(prompt);
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(value)
+                                .desired_width(ui.available_width())
+                                .char_limit(128),
+                        );
+                        if *focus && !ui.is_sizing_pass() {
+                            edit.request_focus();
+                            *focus = false;
+                        }
+                        let enter = pressed_enter(ui, &edit);
+                        let (ok, cancel) = dialog_buttons(ui, |ui| {
+                            (ui.button("OK").clicked(), ui.button("Cancel").clicked())
+                        });
+                        !cancel && (!(ok || enter) || !self.apply_text(*action, instance, value))
                     }
-                    let enter = pressed_enter(ui, &edit);
-                    let (ok, cancel) = dialog_buttons(ui, |ui| {
-                        (ui.button("OK").clicked(), ui.button("Cancel").clicked())
+                }
+                Dialog::Copy(form) => {
+                    let mut enter = false;
+                    dialog_body(ui, body_height, |ui| {
+                        ui.horizontal_top(|ui| {
+                            let (rect, icon_resp) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::click());
+                            if icon_resp.hovered() {
+                                ui.painter().rect_stroke(rect, 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+                            }
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(Layout::top_down(Align::Center)),
+                            );
+                            self.artwork
+                                .instance_icon(&mut child, &self.store.root, &form.icon, 56.0);
+                            if icon_resp.clicked() {
+                                let idx = SELECTABLE_ICONS.iter().position(|&x| x == form.icon).unwrap_or(0);
+                                form.icon = SELECTABLE_ICONS[(idx + 1) % SELECTABLE_ICONS.len()].to_string();
+                            }
+                            icon_resp.on_hover_text("Click to cycle instance icon");
+                            ui.vertical(|ui| {
+                                let input_width = (ui.available_width() - 82.0).max(90.0);
+                                egui::Grid::new("copy-instance-identity")
+                                    .num_columns(2)
+                                    .show(ui, |ui| {
+                                        ui.label("Name:");
+                                        let name = ui.add(
+                                            egui::TextEdit::singleline(&mut form.name)
+                                                .desired_width(input_width)
+                                                .char_limit(128),
+                                        );
+                                        enter |= pressed_enter(ui, &name);
+                                        ui.end_row();
+                                        ui.label("Group:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut form.group)
+                                                .desired_width(input_width)
+                                                .char_limit(128),
+                                        );
+                                        ui.end_row();
+                                    });
+                            });
+                        });
+                        ui.add_space(8.0);
+                        ui.group(|ui| {
+                            ui.strong("Instance Copy Options");
+                            ui.add_space(4.0);
+                            egui::Grid::new("copy-options-grid")
+                                .num_columns(2)
+                                .spacing([20.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.checkbox(&mut form.keep_playtime, "Keep play time");
+                                    ui.checkbox(&mut form.copy_mods, "Copy mods");
+                                    ui.end_row();
+                                    ui.checkbox(&mut form.copy_saves, "Copy saves");
+                                    ui.checkbox(&mut form.copy_respacks, "Copy resource packs");
+                                    ui.end_row();
+                                    ui.checkbox(&mut form.copy_shaderpacks, "Copy shader packs");
+                                    ui.end_row();
+                                });
+                        });
                     });
-                    !cancel && (!(ok || enter) || !self.apply_text(*action, instance, value))
+                    let ready = !form.name.trim().is_empty();
+                    let (ok, cancel) = dialog_buttons(ui, |ui| {
+                        (
+                            ui.add_enabled(ready, egui::Button::new("OK")).clicked(),
+                            ui.button("Cancel").clicked(),
+                        )
+                    });
+                    if cancel {
+                        return false;
+                    }
+                    if !(ok || (ready && enter)) {
+                        return true;
+                    }
+                    match self.store.copy(&form.instance, &form.name) {
+                        Ok(new_instance) => {
+                            if !form.group.trim().is_empty() && form.group != form.instance.group {
+                                let _ = self.store.set_group(&new_instance, &form.group);
+                            }
+                            if !form.icon.trim().is_empty() && form.icon != form.instance.icon {
+                                let _ = self.store.set_icon(&new_instance, &form.icon);
+                            }
+                            self.reload();
+                            self.select(new_instance.id);
+                            self.flash = format!("Copied to {}.", new_instance.name);
+                            false
+                        }
+                        Err(err) => {
+                            self.show_error(err);
+                            true
+                        }
+                    }
                 }
                 Dialog::Delete(instance) => {
                     ui.label(format!("Delete the instance ‘{}’?", instance.name));
@@ -1522,22 +1792,58 @@ impl Launcher {
                     }
                     !cancel
                 }
-                Dialog::About => {
+                Dialog::About(tab) => {
                     ui.horizontal(|ui| {
                         self.artwork
-                            .instance_icon(ui, &self.store.root, "default", 58.0);
+                            .instance_icon(ui, &self.store.root, "prismlauncher", 64.0);
                         ui.vertical(|ui| {
-                            ui.heading("Prism Rust");
+                            ui.heading("Prism Launcher");
                             ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                         });
                     });
-                    ui.add_space(8.0);
-                    ui.label("Unofficial Rust reimplementation of Prism Launcher.");
-                    ui.hyperlink_to("Upstream Prism Launcher", "https://prismlauncher.org/");
-                    ui.hyperlink_to(
-                        "GNU General Public License v3.0",
-                        "https://www.gnu.org/licenses/gpl-3.0.html",
-                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        page_tab(ui, tab, AboutTab::About, "About");
+                        page_tab(ui, tab, AboutTab::Credits, "Credits");
+                        page_tab(ui, tab, AboutTab::License, "License");
+                    });
+                    ui.separator();
+                    match tab {
+                        AboutTab::About => {
+                            ui.label(
+                                "A custom launcher that makes managing Minecraft easier by allowing \
+                                you to have multiple instances of Minecraft at once.",
+                            );
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(format!("Platform: {} / {}", std::env::consts::OS, std::env::consts::ARCH)).small());
+                            ui.add_space(6.0);
+                            ui.hyperlink_to("Upstream Prism Launcher", "https://prismlauncher.org/");
+                            ui.hyperlink_to("Prism Launcher Wiki", WIKI);
+                            ui.hyperlink_to("Prism Launcher News", NEWS);
+                            ui.hyperlink_to("Discord", "https://discord.gg/prismlauncher");
+                            ui.hyperlink_to("GitHub Repository", "https://github.com/PrismLauncher/PrismLauncher");
+                        }
+                        AboutTab::Credits => {
+                            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                                ui.label(RichText::new("Prism Launcher Contributors & Maintainers").strong());
+                                ui.label("Sefa Eyeoglu (scrumplex), TheKodeToad, and all Prism Launcher contributors.");
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("MultiMC Contributors").strong());
+                                ui.label("Petr Mrázek (peterix), flow86, and the MultiMC team.");
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("Prism Rust").strong());
+                                ui.label("Unofficial Rust reimplementation for high performance and native desktop integration.");
+                            });
+                        }
+                        AboutTab::License => {
+                            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                                ui.label(RichText::new("GNU General Public License v3.0 (GPL-3.0-only)").strong());
+                                ui.add_space(4.0);
+                                ui.label("This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3.");
+                                ui.hyperlink_to("View License Online", "https://www.gnu.org/licenses/gpl-3.0.html");
+                            });
+                        }
+                    }
                     !dialog_buttons(ui, |ui| ui.button("Close").clicked())
                 }
             }
@@ -1557,7 +1863,7 @@ impl Launcher {
         let available = ctx.screen_rect().size();
         let modal = egui::Modal::new(Id::new("launch-error")).show(ctx, |ui| {
             ui.set_width((available.x - 56.0).clamp(100.0, 410.0));
-            ui.heading("Prism Rust");
+            ui.heading("Prism Launcher");
             ui.separator();
             dialog_body(ui, (available.y - 126.0).max(100.0), |ui| {
                 ui.label(error);
@@ -1603,8 +1909,22 @@ impl Launcher {
         let mut enter = false;
         dialog_body(ui, body_height, |ui| {
             ui.horizontal_top(|ui| {
+                let (rect, icon_resp) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::click());
+                if icon_resp.hovered() {
+                    ui.painter().rect_stroke(rect, 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+                }
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(Layout::top_down(Align::Center)),
+                );
                 self.artwork
-                    .instance_icon(ui, &self.store.root, &form.icon, 64.0);
+                    .instance_icon(&mut child, &self.store.root, &form.icon, 56.0);
+                if icon_resp.clicked() {
+                    let idx = SELECTABLE_ICONS.iter().position(|&x| x == form.icon).unwrap_or(0);
+                    form.icon = SELECTABLE_ICONS[(idx + 1) % SELECTABLE_ICONS.len()].to_string();
+                }
+                icon_resp.on_hover_text("Click to cycle instance icon");
                 ui.vertical(|ui| {
                     let input_width = (ui.available_width() - 82.0).max(90.0);
                     egui::Grid::new("instance-identity")

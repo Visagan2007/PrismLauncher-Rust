@@ -1,22 +1,21 @@
 use std::path::Path;
 
 use anyhow::Result;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use anyhow::{Context, ensure};
 
 pub fn extension() -> &'static str {
     match std::env::consts::OS {
         "macos" => "command",
         "linux" => "desktop",
-        _ => "lnk",
+        "windows" => "cmd",
+        _ => "sh",
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub fn create(path: &Path, root: &Path, id: &str) -> Result<()> {
-    use std::fs::Permissions;
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
 
     ensure!(!id.is_empty(), "Choose an instance to create a shortcut");
     let executable = std::env::current_exe().context("Find the running Prism Rust application")?;
@@ -26,7 +25,9 @@ pub fn create(path: &Path, root: &Path, id: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     let contents = shell_script(&executable, &root, id)?;
     #[cfg(target_os = "linux")]
-    let contents = desktop_file(&executable, &root, id)?;
+    let contents = desktop_file(&executable, &root, id)?.into_bytes();
+    #[cfg(target_os = "windows")]
+    let contents = cmd_script(&executable, &root, id)?;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -35,16 +36,21 @@ pub fn create(path: &Path, root: &Path, id: &str) -> Result<()> {
         .with_context(|| format!("Open shortcut folder {}", parent.display()))?;
     file.write_all(contents.as_ref())
         .context("Write instance shortcut")?;
-    file.as_file()
-        .set_permissions(Permissions::from_mode(0o700))?;
+    #[cfg(unix)]
+    {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(Permissions::from_mode(0o700))?;
+    }
     file.persist_noclobber(path)
         .with_context(|| format!("Save shortcut {}", path.display()))?;
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn create(_path: &Path, _root: &Path, _id: &str) -> Result<()> {
-    anyhow::bail!("Instance shortcut creation is available on macOS and Linux")
+    anyhow::bail!("Instance shortcut creation is available on macOS, Linux, and Windows")
 }
 
 #[cfg(target_os = "macos")]
@@ -122,9 +128,51 @@ fn desktop_value(value: &str) -> String {
     result
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn cmd_script(executable: &Path, root: &Path, id: &str) -> Result<Vec<u8>> {
+    let executable = executable
+        .to_str()
+        .context("The application path must be valid UTF-8 for a Windows shortcut")?;
+    let root = root
+        .to_str()
+        .context("The data folder path must be valid UTF-8 for a Windows shortcut")?;
+    let script = format!(
+        "@start \"\" \"{executable}\" --data-dir \"{root}\" --launch \"{id}\"\r\n"
+    );
+    Ok(script.into_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn saves_windows_shortcut() {
+        use std::fs;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(format!("play.{}", extension()));
+        create(&path, folder.path(), "Cozy World").unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.starts_with("@start \"\""));
+        assert!(contents.contains("--launch \"Cozy World\""));
+    }
+
+    #[test]
+    fn formats_windows_cmd_shortcut() {
+        let contents = cmd_script(
+            Path::new(r"C:\Program Files\Prism Rust\prism-rust.exe"),
+            Path::new(r"C:\Users\Player\AppData\Roaming\PrismRust"),
+            "Vanilla 1.20",
+        )
+        .unwrap();
+        let text = String::from_utf8(contents).unwrap();
+        assert_eq!(
+            text,
+            "@start \"\" \"C:\\Program Files\\Prism Rust\\prism-rust.exe\" --data-dir \"C:\\Users\\Player\\AppData\\Roaming\\PrismRust\" --launch \"Vanilla 1.20\"\r\n"
+        );
+    }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]

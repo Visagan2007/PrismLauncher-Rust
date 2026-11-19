@@ -1,0 +1,33 @@
+# Rust build artifacts
+target/
+prism-rust/target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+*.so
+*.dylib
+*.dSYM/
+
+# Testing & tool caches
+coverage/
+*.lcov
+.turbo/
+
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Operating system files
+.DS_Store
+**/.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs and environment
+*.log
+.env
+.env.*
