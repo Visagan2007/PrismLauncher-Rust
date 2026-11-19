@@ -52,3 +52,6 @@ logs/
 crash-reports/
 .env
 .env.*
+
+# Upstream C++ reference source (not part of the Rust build)
+PrismLauncher/
