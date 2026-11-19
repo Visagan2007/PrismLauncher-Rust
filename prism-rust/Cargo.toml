@@ -19,6 +19,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 shlex = "1.3"
 tempfile = "3"
+flate2 = "1"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 
 uuid = { version = "1", features = ["v4"] }

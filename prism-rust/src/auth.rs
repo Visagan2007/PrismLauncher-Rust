@@ -176,6 +176,21 @@ pub fn sign_in_cancellable(
 }
 
 pub fn session(root: &Path, client_id: &str, uuid: &str) -> Result<Session> {
+    {
+        let _lock = lock_accounts(root)?;
+        let stored = read_accounts(root)?;
+        if let Some(record) = stored.iter().find(|a| a.account.uuid == uuid) {
+            if record.client_id == "offline" {
+                return Ok(Session {
+                    username: record.account.username.clone(),
+                    uuid: record.account.uuid.clone(),
+                    access_token: "offline".into(),
+                    xuid: String::new(),
+                    client_id: "offline".into(),
+                });
+            }
+        }
+    }
     let client_id = registered_client_id(client_id)?;
     let http = http_client()?;
     let tokens = {
@@ -239,6 +254,26 @@ pub fn remove(root: &Path, uuid: &str) -> Result<()> {
         write_accounts(root, &stored)?;
     }
     Ok(())
+}
+
+pub fn add_offline(root: &Path, username: &str) -> Result<Account> {
+    let username = username.trim();
+    ensure!(!username.is_empty(), "Username cannot be empty");
+    let uuid = Uuid::new_v4().simple().to_string();
+    let account = Account {
+        username: username.to_owned(),
+        uuid: uuid.clone(),
+    };
+    let _lock = lock_accounts(root)?;
+    let mut stored = read_accounts(root)?;
+    stored.retain(|a| a.account.username != username);
+    stored.push(StoredAccount {
+        account: account.clone(),
+        client_id: "offline".into(),
+        refresh_token: String::new(),
+    });
+    write_accounts(root, &stored)?;
+    Ok(account)
 }
 
 fn poll_device_code(

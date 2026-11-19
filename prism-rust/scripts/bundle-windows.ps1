@@ -5,62 +5,76 @@
 .PARAMETER Debug
     Build in debug mode instead of release mode.
 #>
-[CmdletBinding()]
 param(
     [switch]$Debug
 )
 
 $ErrorActionPreference = "Stop"
 
-$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
-$projectDir = Resolve-Path "$scriptDir\.."
-Set-Location $projectDir
+$scriptDir = $PSScriptRoot
+$projectDir = (Resolve-Path (Join-Path $scriptDir "..")).ProviderPath
 
-$profile = if ($Debug) { "debug" } else { "release" }
-$appName = if ($Debug) { "Prism Rust Debug" } else { "Prism Rust" }
+Push-Location $projectDir
+try {
+    $buildProfile = if ($Debug) { "debug" } else { "release" }
+    $appName = if ($Debug) { "Prism Launcher (Rust) Debug" } else { "Prism Launcher (Rust)" }
 
-# Locate cargo
-$cargo = Get-Command cargo -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
-if (-not $cargo) {
-    $userCargo = "$env:USERPROFILE\.cargo\bin\cargo.exe"
-    if (Test-Path $userCargo) {
-        $cargo = $userCargo
-    } else {
-        Write-Error "cargo was not found on PATH or in $env:USERPROFILE\.cargo\bin. Please install Rust from https://rustup.rs."
+    # Locate cargo
+    $cargo = Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty Source -First 1
+    if (-not $cargo) {
+        $userCargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+        if (Test-Path $userCargo) {
+            $cargo = $userCargo
+        } else {
+            Write-Error "cargo was not found on PATH or in $env:USERPROFILE\.cargo\bin. Please install Rust from https://rustup.rs." -ErrorAction Continue
+            exit 1
+        }
+    }
+
+    Write-Host "Building $appName ($buildProfile)..." -ForegroundColor Cyan
+
+    # Cargo writes normal build progress to stderr; avoid NativeCommandError in Windows PowerShell 5.1
+    $prevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        if ($Debug) {
+            & $cargo build --locked
+        } else {
+            & $cargo build --locked --release
+        }
+        $buildExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+
+    if ($buildExitCode -ne 0) {
+        Write-Error "Cargo build failed with exit code $buildExitCode" -ErrorAction Continue
+        exit $buildExitCode
+    }
+
+    $targetDir = Join-Path $projectDir "target\$buildProfile"
+    $exePath = Join-Path $targetDir "prism-rust.exe"
+
+    if (-not (Test-Path $exePath)) {
+        Write-Error "Executable not found at $exePath" -ErrorAction Continue
         exit 1
     }
+
+    $bundleDir = Join-Path $targetDir "bundle\windows\$appName"
+    if (Test-Path $bundleDir) {
+        Remove-Item -Recurse -Force $bundleDir
+    }
+    New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+
+    Copy-Item $exePath -Destination (Join-Path $bundleDir "prism-rust.exe")
+    $assetsDir = Join-Path $projectDir "assets"
+    if (Test-Path $assetsDir) {
+        Copy-Item -Recurse $assetsDir -Destination (Join-Path $bundleDir "assets")
+    }
+
+    Write-Host "`nSuccessfully created Windows bundle at:" -ForegroundColor Green
+    Write-Host "  $(Join-Path $bundleDir 'prism-rust.exe')" -ForegroundColor Yellow
+} finally {
+    Pop-Location
 }
-
-Write-Host "Building $appName ($profile)..." -ForegroundColor Cyan
-if ($Debug) {
-    & $cargo build --locked
-} else {
-    & $cargo build --locked --release
-}
-
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Cargo build failed with exit code $LASTEXITCODE"
-    exit $LASTEXITCODE
-}
-
-$targetDir = "$projectDir\target\$profile"
-$exePath = "$targetDir\prism-rust.exe"
-
-if (-not (Test-Path $exePath)) {
-    Write-Error "Executable not found at $exePath"
-    exit 1
-}
-
-$bundleDir = "$targetDir\bundle\windows\$appName"
-if (Test-Path $bundleDir) {
-    Remove-Item -Recurse -Force $bundleDir
-}
-New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
-
-Copy-Item $exePath -Destination "$bundleDir\prism-rust.exe"
-if (Test-Path "$projectDir\assets") {
-    Copy-Item -Recurse "$projectDir\assets" -Destination "$bundleDir\assets"
-}
-
-Write-Host "`nSuccessfully created Windows bundle at:" -ForegroundColor Green
-Write-Host "  $bundleDir\prism-rust.exe" -ForegroundColor Yellow

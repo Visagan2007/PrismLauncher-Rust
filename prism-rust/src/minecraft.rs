@@ -33,7 +33,10 @@ pub struct Version {
     #[serde(rename = "type")]
     pub kind: String,
     url: String,
+    #[serde(default)]
     sha1: String,
+    #[serde(default, rename = "releaseTime")]
+    pub release_time: String,
 }
 
 pub struct LaunchSettings {
@@ -352,28 +355,32 @@ pub fn versions() -> Result<Vec<Version>> {
 }
 
 pub fn loader_versions(loader_uid: &str, minecraft_version: &str) -> Result<Vec<String>> {
-    let loader =
-        Loader::from_uid(loader_uid).with_context(|| format!("Unsupported loader {loader_uid}"))?;
-    let url = extend_url(loader.metadata_url(), [segment(minecraft_version)?])?;
-    let client = download_client()?;
-    let mut entries: Vec<LoaderVersionEntry> =
-        fetch_json(&client, url.as_ref()).with_context(|| {
-            format!(
-                "Read {} versions for Minecraft {minecraft_version}",
-                loader.name()
-            )
-        })?;
-    entries.sort_by_key(|entry| {
-        let loader = &entry.loader;
-        let stable = loader.stable.unwrap_or(!loader.version.contains('-'));
-        Reverse((stable, loader.build))
-    });
-    let mut seen = HashSet::new();
-    Ok(entries
-        .into_iter()
-        .map(|entry| entry.loader.version)
-        .filter(|version| seen.insert(version.clone()))
-        .collect())
+    if let Some(loader) = Loader::from_uid(loader_uid) {
+        if let Ok(url) = extend_url(loader.metadata_url(), [segment(minecraft_version)?]) {
+            if let Ok(client) = download_client() {
+                if let Ok(mut entries) = fetch_json::<Vec<LoaderVersionEntry>>(&client, url.as_ref()) {
+                    entries.sort_by_key(|entry| {
+                        let loader = &entry.loader;
+                        let stable = loader.stable.unwrap_or(!loader.version.contains('-'));
+                        Reverse((stable, loader.build))
+                    });
+                    let mut seen = HashSet::new();
+                    let vers: Vec<String> = entries
+                        .into_iter()
+                        .map(|entry| entry.loader.version)
+                        .filter(|version| seen.insert(version.clone()))
+                        .collect();
+                    if !vers.is_empty() {
+                        return Ok(vers);
+                    }
+                }
+            }
+        }
+    }
+
+    // Query Prism Meta for all loaders (Forge, NeoForge, LiteLoader, Fabric, Quilt)
+    let meta_client = crate::meta::MetaClient::default();
+    meta_client.fetch_compatible_versions(loader_uid, minecraft_version)
 }
 
 pub fn launch(

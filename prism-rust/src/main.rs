@@ -1,13 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auth;
+pub mod curseforge;
 mod instances;
+pub mod java_detector;
 #[cfg(target_os = "macos")]
 mod macos_menu;
+pub mod mclogs;
+pub mod meta;
 mod minecraft;
+pub mod mod_meta;
 mod modrinth;
+pub mod news;
 mod shortcut;
 mod ui;
+pub mod worlds;
 
 use std::path::PathBuf;
 
@@ -16,11 +23,7 @@ use eframe::egui;
 use instances::{Store, default_root};
 use resvg::{tiny_skia, usvg};
 
-const APP_TITLE: &str = if cfg!(debug_assertions) {
-    "Prism Launcher Debug"
-} else {
-    "Prism Launcher"
-};
+const APP_TITLE: &str = "Prism Launcher (Rust)";
 
 fn main() -> Result<()> {
     let mut root = default_root();
@@ -45,7 +48,7 @@ fn main() -> Result<()> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "Prism Rust {}\n\nUsage: prism-rust [--data-dir DIRECTORY] [--launch INSTANCE_ID | --list-versions]",
+                    "Prism Launcher (Rust) {}\n\nUsage: prism-rust [--data-dir DIRECTORY] [--launch INSTANCE_ID | --list-versions]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -57,7 +60,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             Some("--version" | "-V") => {
-                println!("Prism Rust {}", env!("CARGO_PKG_VERSION"));
+                println!("Prism Launcher (Rust) {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             _ => bail!("Unknown argument {:?}", arg),

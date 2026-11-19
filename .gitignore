@@ -1,6 +1,6 @@
 # Rust build artifacts
 target/
-prism-rust/target/
+**/target/
 **/*.rs.bk
 *.pdb
 *.exe
@@ -9,14 +9,33 @@ prism-rust/target/
 *.dylib
 *.dSYM/
 
-# Testing & tool caches
+# C++ and CMake build artifacts (upstream reference)
+build/
+**/build/
+build-*/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+*.pro.user
+CMakeLists.txt.user*
+
+# Local instance and cache data
+instances/
+**/instances/
+backups/
+**/backups/
+*.zip.tmp
+*.mrpack.tmp
+
+# Testing and coverage
 coverage/
 *.lcov
-.turbo/
 
 # IDE and editor files
 .idea/
 .vscode/
+.vs/
 *.swp
 *.swo
 *~
@@ -29,5 +48,7 @@ desktop.ini
 
 # Logs and environment
 *.log
+logs/
+crash-reports/
 .env
 .env.*

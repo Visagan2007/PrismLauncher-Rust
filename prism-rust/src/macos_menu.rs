@@ -18,20 +18,20 @@ pub struct NativeMenu {
 impl NativeMenu {
     pub fn new(ctx: &Context) -> Result<Self> {
         let app = Submenu::with_items(
-            "Prism Rust",
+            "Prism Launcher (Rust)",
             true,
             &[
-                &action("about", "About Prism Rust", true, None),
+                &action("about", "About Prism Launcher (Rust)", true, None),
                 &PredefinedMenuItem::separator(),
                 &action("settings", "Settings…", true, Some(Code::Comma)),
                 &PredefinedMenuItem::separator(),
                 &PredefinedMenuItem::services(None),
                 &PredefinedMenuItem::separator(),
-                &PredefinedMenuItem::hide(Some("Hide Prism Rust")),
+                &PredefinedMenuItem::hide(Some("Hide Prism Launcher (Rust)")),
                 &PredefinedMenuItem::hide_others(None),
                 &PredefinedMenuItem::show_all(None),
                 &PredefinedMenuItem::separator(),
-                &PredefinedMenuItem::quit(Some("Quit Prism Rust")),
+                &PredefinedMenuItem::quit(Some("Quit Prism Launcher (Rust)")),
             ],
         )?;
 

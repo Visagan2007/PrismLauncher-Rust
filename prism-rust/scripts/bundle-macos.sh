@@ -2,28 +2,52 @@
 set -eu
 
 cd "$(dirname "$0")/.."
+
+usage() {
+    printf '%s\n' "Usage: $0 [--debug]" >&2
+    exit 2
+}
+
 profile=release
-app_name='Prism Rust'
+app_name='Prism Launcher (Rust)'
 bundle_id=local.prism-rust.launcher
-case "${1:-}" in
-    "") ;;
-    --debug)
-        profile=debug
-        app_name='Prism Rust Debug'
-        bundle_id=local.prism-rust.launcher.debug
-        ;;
-    *) printf '%s\n' "Usage: $0 [--debug]" >&2; exit 2 ;;
-esac
+
+if [ "$#" -gt 1 ]; then
+    usage
+elif [ "$#" -eq 1 ]; then
+    case "$1" in
+        --debug)
+            profile=debug
+            app_name='Prism Launcher (Rust) Debug'
+            bundle_id=local.prism-rust.launcher.debug
+            ;;
+        *)
+            usage
+            ;;
+    esac
+fi
 
 if [ "$(uname -s)" != Darwin ]; then
     printf '%s\n' 'This bundle script runs on macOS.' >&2
     exit 2
 fi
 
-cargo_bin=${CARGO:-cargo}
-if ! command -v "$cargo_bin" >/dev/null 2>&1; then
+if [ -n "${CARGO:-}" ]; then
+    cargo_bin="$CARGO"
+elif command -v cargo >/dev/null 2>&1; then
+    cargo_bin=cargo
+elif [ -x "$HOME/.cargo/bin/cargo" ]; then
     cargo_bin="$HOME/.cargo/bin/cargo"
+else
+    printf '%s\n' "cargo was not found on PATH or in $HOME/.cargo/bin. Please install Rust from https://rustup.rs." >&2
+    exit 1
 fi
+
+if ! command -v "$cargo_bin" >/dev/null 2>&1; then
+    printf '%s\n' "Configured CARGO binary is not executable: $cargo_bin" >&2
+    exit 1
+fi
+
 export CARGO_TARGET_DIR="$PWD/target"
 if [ "$profile" = release ]; then
     "$cargo_bin" build --locked --release
@@ -32,28 +56,55 @@ else
 fi
 
 executable="$CARGO_TARGET_DIR/$profile/prism-rust"
-version=$("$executable" --version | awk '{print $NF}')
-bundle="$CARGO_TARGET_DIR/$profile/bundle/macos/$app_name.app"
+if [ ! -x "$executable" ]; then
+    printf '%s\n' "Executable not found or not executable at $executable" >&2
+    exit 1
+fi
 
-icon_dir=$(mktemp -d "${TMPDIR:-/tmp}/prism-rust-icon.XXXXXX")
-trap 'rm -rf "$icon_dir"' EXIT
+version_output=$("$executable" --version)
+version=$(printf '%s\n' "$version_output" | awk 'NR == 1 { print $NF }')
+if [ -z "$version" ]; then
+    printf '%s\n' "Failed to determine version from: $executable --version" >&2
+    exit 1
+fi
+
+icon_src="assets/app-icon.svg"
+if [ ! -f "$icon_src" ]; then
+    printf '%s\n' "Icon source not found at $icon_src" >&2
+    exit 1
+fi
+
+tmp_base=${TMPDIR:-/tmp}
+tmp_base=${tmp_base%/}
+icon_dir=$(mktemp -d "$tmp_base/prism-rust-icon.XXXXXX")
+cleanup() {
+    rm -rf "$icon_dir"
+}
+trap cleanup EXIT
+trap 'trap - EXIT; cleanup; exit 130' INT
+trap 'trap - EXIT; cleanup; exit 143' TERM
+trap 'trap - EXIT; cleanup; exit 129' HUP
+
 iconset="$icon_dir/AppIcon.iconset"
 mkdir "$iconset"
 for size in 16 32 128 256 512; do
     double_size=$((size * 2))
-    sips -s format png -z "$size" "$size" assets/app-icon.svg \
+    sips -s format png -z "$size" "$size" "$icon_src" \
         --out "$iconset/icon_${size}x${size}.png" >/dev/null
-    sips -s format png -z "$double_size" "$double_size" assets/app-icon.svg \
+    sips -s format png -z "$double_size" "$double_size" "$icon_src" \
         --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$icon_dir/AppIcon.icns"
 
+bundle="$CARGO_TARGET_DIR/$profile/bundle/macos/$app_name.app"
+rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 install -m 755 "$executable" "$bundle/Contents/MacOS/prism-rust"
 install -m 644 "$icon_dir/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
+
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
@@ -69,5 +120,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+xattr -cr "$bundle" 2>/dev/null || true
 codesign --force --sign - "$bundle"
 printf '%s\n' "$bundle"

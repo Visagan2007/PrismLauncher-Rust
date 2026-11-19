@@ -1,8 +1,0 @@
-$ rea inspect-byte-entropy <workspace>/sample.bin -- --block-size
-exit: 1
---- stdout
-code: UNKNOWN
-message: "Unknown flag: --"
-<end>
---- stderr
-<end>
