@@ -13,6 +13,7 @@ md-5 = "0.10"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 resvg = { version = "0.45", default-features = false }
+roxmltree = "0.20"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

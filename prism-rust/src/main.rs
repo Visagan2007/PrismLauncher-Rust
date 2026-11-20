@@ -5,8 +5,10 @@ mod atlauncher;
 mod auth;
 pub mod curseforge;
 mod ftb;
+mod ftb_legacy;
 mod instances;
 pub mod java_detector;
+mod java_version;
 #[cfg(target_os = "macos")]
 mod macos_menu;
 pub mod mclogs;
@@ -16,6 +18,7 @@ pub mod mod_meta;
 mod modrinth;
 pub mod news;
 mod shortcut;
+mod technic;
 mod ui;
 pub mod worlds;
 

@@ -1,0 +1,688 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
+};
+
+use crate::ftb_legacy::{self, LegacyFtbKind, LegacyFtbLists, LegacyFtbPack, LegacyFtbSort};
+
+use super::managed_pack::plain_html;
+use super::modpack_browser::{Request, spawn_request};
+use super::{Event, Result, Ui, egui, mpsc};
+
+pub(super) enum LegacyFtbBrowserEvent {
+    Catalog(u64, Result<LegacyFtbLists>),
+    Private(u64, Result<Vec<LegacyFtbPack>>),
+    Icon(u64, Result<egui::TextureHandle>),
+}
+
+struct SelectedPack {
+    directory: String,
+    archive: String,
+    private_code: Option<String>,
+}
+
+impl SelectedPack {
+    fn new(pack: &LegacyFtbPack) -> Self {
+        Self {
+            directory: pack.directory.clone(),
+            archive: pack.archive.clone(),
+            private_code: pack.private_code.clone(),
+        }
+    }
+
+    fn matches(&self, pack: &LegacyFtbPack) -> bool {
+        self.directory == pack.directory
+            && self.archive == pack.archive
+            && self.private_code == pack.private_code
+    }
+}
+
+enum PrivateDialog {
+    Add(String),
+    Remove {
+        code: String,
+        pack_name: Option<String>,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct LegacyFtbBrowser {
+    catalog: Request<LegacyFtbLists>,
+    icons: HashMap<String, Request<egui::TextureHandle>>,
+    active: LegacyFtbKind,
+    sort: LegacyFtbSort,
+    selected: Option<SelectedPack>,
+    release: usize,
+    saved_codes_loaded: bool,
+    saved_codes_error: Option<String>,
+    private_requests: BTreeMap<String, Request<()>>,
+    private_packs: Vec<LegacyFtbPack>,
+    private_dialog: Option<PrivateDialog>,
+    private_action_error: Option<String>,
+}
+
+impl LegacyFtbBrowser {
+    pub(super) fn apply_event(&mut self, event: LegacyFtbBrowserEvent) {
+        match event {
+            LegacyFtbBrowserEvent::Catalog(id, result) => self.catalog.receive(id, result),
+            LegacyFtbBrowserEvent::Icon(id, result) => {
+                if let Some(request) = self.icons.values_mut().find(
+                    |request| matches!(request, Request::Loading(expected) if *expected == id),
+                ) {
+                    request.receive(id, result);
+                }
+            }
+            LegacyFtbBrowserEvent::Private(id, result) => {
+                let Some((code, request)) = self.private_requests.iter_mut().find(
+                    |(_, request)| matches!(request, Request::Loading(expected) if *expected == id),
+                ) else {
+                    return;
+                };
+                match result {
+                    Ok(packs) if !packs.is_empty() => {
+                        self.private_packs
+                            .retain(|pack| pack.private_code.as_ref() != Some(code));
+                        self.private_packs.extend(packs);
+                        request.receive(id, Ok(()));
+                    }
+                    Ok(_) | Err(_) => {
+                        request.receive(
+                            id,
+                            Err(anyhow::anyhow!(
+                                "Failed to download private pack information."
+                            )),
+                        );
+                        if self.private_dialog.is_none() {
+                            self.private_dialog = Some(PrivateDialog::Remove {
+                                code: code.clone(),
+                                pack_name: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn install_selection(&self) -> Option<(&LegacyFtbPack, &str)> {
+        let selected = self.selected.as_ref()?;
+        let pack = active_packs(&self.catalog, &self.private_packs, self.active)
+            .iter()
+            .find(|pack| selected.matches(pack) && !pack.broken)?;
+        let version = pack.versions.get(self.release)?.as_str();
+        Some((pack, version))
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        tx: &mpsc::Sender<Event>,
+        root: &Path,
+        query: &mut String,
+        body_height: f32,
+    ) {
+        ui.add(
+            egui::TextEdit::singleline(query)
+                .hint_text("Search and filter...")
+                .desired_width(ui.available_width()),
+        );
+        let mut refresh = matches!(self.catalog, Request::Idle);
+        match &self.catalog {
+            Request::Loading(_) if self.active != LegacyFtbKind::Private => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading FTB Legacy packs…");
+                });
+            }
+            Request::Failed(error) if self.active != LegacyFtbKind::Private => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                refresh = ui.button("Retry").clicked();
+            }
+            _ => {}
+        }
+        if refresh && !ui.is_sizing_pass() {
+            self.catalog = spawn_request(ui.ctx(), tx, |id| {
+                Event::LegacyFtbBrowser(LegacyFtbBrowserEvent::Catalog(
+                    id,
+                    ftb_legacy::fetch_lists(),
+                ))
+            });
+        }
+        if !self.saved_codes_loaded && self.saved_codes_error.is_none() && !ui.is_sizing_pass() {
+            self.load_saved_codes(ui.ctx(), tx, root);
+        }
+        let before = self.active;
+        ui.horizontal(|ui| {
+            for tab in LegacyFtbKind::ALL {
+                ui.selectable_value(&mut self.active, tab, tab.label());
+            }
+        });
+        if self.active != before {
+            self.selected = None;
+            self.release = 0;
+        }
+        if self.active == LegacyFtbKind::Private {
+            self.private_controls(ui, tx, root);
+        }
+
+        let packs = active_packs(&self.catalog, &self.private_packs, self.active);
+        let visible = ftb_legacy::catalog_view(packs, self.active, query, self.sort);
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| !visible.iter().any(|pack| selected.matches(pack)))
+        {
+            self.selected = None;
+            self.release = 0;
+        }
+        let mut artwork = Vec::new();
+        let height = (body_height
+            - if self.active == LegacyFtbKind::Private {
+                122.0
+            } else {
+                99.0
+            })
+        .max(127.0);
+        let selected = &mut self.selected;
+        let release = &mut self.release;
+        let show_empty = if self.active == LegacyFtbKind::Private {
+            self.saved_codes_loaded
+                && !self
+                    .private_requests
+                    .values()
+                    .any(|request| matches!(request, Request::Loading(_)))
+        } else {
+            matches!(self.catalog, Request::Ready(_))
+        };
+        ui.columns(2, |panels| {
+            egui::ScrollArea::vertical()
+                .id_salt("legacy_ftb_catalog")
+                .min_scrolled_height(height)
+                .max_height(height)
+                .auto_shrink([false; 2])
+                .show(&mut panels[0], |ui| {
+                    if visible.is_empty() && show_empty {
+                        ui.label("No modpacks found.");
+                    }
+                    for (index, pack) in visible.iter().enumerate() {
+                        let icon =
+                            self.icons
+                                .get(&pack.logo)
+                                .and_then(Request::ready)
+                                .map(|texture| {
+                                    let size = texture.size_vec2();
+                                    egui::Image::new((
+                                        texture.id(),
+                                        size * (42.0 / size.x.max(size.y).max(1.0)),
+                                    ))
+                                });
+                        let active = selected
+                            .as_ref()
+                            .is_some_and(|selected| selected.matches(pack));
+                        let description = plain_html(&pack.description);
+                        let short: String = description.chars().take(100).collect();
+                        let title = if short.is_empty() {
+                            pack.name.clone()
+                        } else {
+                            format!("{}\n{short}", pack.name)
+                        };
+                        let mut title = egui::RichText::new(title);
+                        if pack.broken {
+                            title = title.color(egui::Color32::from_rgb(255, 0, 50));
+                        } else if pack.bugged {
+                            title = title.color(egui::Color32::from_rgb(244, 229, 66));
+                        }
+                        let row = ui
+                            .push_id(index, |ui| {
+                                ui.add_sized(
+                                    [ui.available_width(), 52.0],
+                                    egui::Button::opt_image_and_text(icon, Some(title.into()))
+                                        .selected(active)
+                                        .truncate(),
+                                )
+                            })
+                            .inner;
+                        if row.clicked() && !active {
+                            *selected = Some(SelectedPack::new(pack));
+                            *release = 0;
+                        }
+                        if ui.is_rect_visible(row.rect)
+                            && !pack.logo.is_empty()
+                            && !self.icons.contains_key(&pack.logo)
+                        {
+                            artwork.push((*pack).clone());
+                        }
+                    }
+                });
+            egui::ScrollArea::vertical()
+                .id_salt("legacy_ftb_description")
+                .min_scrolled_height(height)
+                .max_height(height)
+                .auto_shrink([false; 2])
+                .show(&mut panels[1], |ui| {
+                    if let Some(pack) = selected
+                        .as_ref()
+                        .and_then(|selected| packs.iter().find(|pack| selected.matches(pack)))
+                    {
+                        show_description(ui, pack);
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("legacy_ftb_sort")
+                .selected_text(self.sort.label())
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    for sort in LegacyFtbSort::ALL {
+                        ui.selectable_value(&mut self.sort, sort, sort.label());
+                    }
+                });
+            ui.label("Version selected:");
+            if let Some(pack) = selected
+                .as_ref()
+                .and_then(|selected| packs.iter().find(|pack| selected.matches(pack)))
+            {
+                let version = pack
+                    .versions
+                    .get(*release)
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                egui::ComboBox::from_id_salt("legacy_ftb_release")
+                    .selected_text(version)
+                    .width(ui.available_width())
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for (index, version) in pack.versions.iter().enumerate() {
+                            ui.selectable_value(release, index, version);
+                        }
+                    });
+            }
+        });
+        if !ui.is_sizing_pass() {
+            for pack in artwork {
+                self.load_icon(ui.ctx(), tx, pack);
+            }
+        }
+        self.show_private_dialog(ui, tx, root);
+    }
+
+    fn load_icon(&mut self, ctx: &egui::Context, tx: &mpsc::Sender<Event>, pack: LegacyFtbPack) {
+        let texture_context = ctx.clone();
+        self.icons.entry(pack.logo.clone()).or_insert_with(|| {
+            spawn_request(ctx, tx, move |id| {
+                let result = ftb_legacy::pack_icon(&pack).map(|image| {
+                    let image = image::imageops::thumbnail(&image, 84, 84);
+                    let dimensions = [image.width() as usize, image.height() as usize];
+                    let pixels =
+                        egui::ColorImage::from_rgba_unmultiplied(dimensions, image.as_raw());
+                    texture_context.load_texture(
+                        "FTB Legacy pack artwork",
+                        pixels,
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                Event::LegacyFtbBrowser(LegacyFtbBrowserEvent::Icon(id, result))
+            })
+        });
+    }
+
+    fn load_saved_codes(&mut self, ctx: &egui::Context, tx: &mpsc::Sender<Event>, root: &Path) {
+        match ftb_legacy::read_private_codes(root) {
+            Ok(codes) => {
+                self.saved_codes_error = None;
+                self.saved_codes_loaded = true;
+                for code in codes {
+                    self.fetch_private(ctx, tx, code);
+                }
+            }
+            Err(error) => self.saved_codes_error = Some(format!("{error:#}")),
+        }
+    }
+
+    fn fetch_private(&mut self, ctx: &egui::Context, tx: &mpsc::Sender<Event>, code: String) {
+        let request_code = code.clone();
+        let request = spawn_request(ctx, tx, move |id| {
+            Event::LegacyFtbBrowser(LegacyFtbBrowserEvent::Private(
+                id,
+                ftb_legacy::fetch_private(&request_code),
+            ))
+        });
+        self.private_requests.insert(code, request);
+    }
+
+    fn private_controls(&mut self, ui: &mut Ui, tx: &mpsc::Sender<Event>, root: &Path) {
+        if let Some(error) = &self.saved_codes_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            if ui.button("Retry reading saved codes").clicked() {
+                self.load_saved_codes(ui.ctx(), tx, root);
+            }
+        }
+        if let Some(error) = &self.private_action_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        let removable = self
+            .selected
+            .as_ref()
+            .and_then(|selected| {
+                self.private_packs
+                    .iter()
+                    .find(|pack| selected.matches(pack))
+            })
+            .and_then(|pack| {
+                pack.private_code
+                    .as_ref()
+                    .map(|code| (code.clone(), pack.name.clone()))
+            });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(self.saved_codes_loaded, egui::Button::new("Add Pack"))
+                .clicked()
+            {
+                self.private_dialog = Some(PrivateDialog::Add(String::new()));
+            }
+            if ui
+                .add_enabled(removable.is_some(), egui::Button::new("Remove Pack"))
+                .clicked()
+                && let Some((code, pack_name)) = removable
+            {
+                self.private_dialog = Some(PrivateDialog::Remove {
+                    code,
+                    pack_name: Some(pack_name),
+                });
+            }
+            if self
+                .private_requests
+                .values()
+                .any(|request| matches!(request, Request::Loading(_)))
+            {
+                ui.spinner();
+                ui.label("Loading private packs…");
+            }
+        });
+        let failed = self
+            .private_requests
+            .iter()
+            .filter(|(_, request)| matches!(request, Request::Failed(_)))
+            .map(|(code, _)| code.clone())
+            .collect::<Vec<_>>();
+        for (index, code) in failed.into_iter().enumerate() {
+            ui.push_id(index, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        "Failed to download private pack information.",
+                    );
+                    if ui.button("Retry").clicked() {
+                        self.fetch_private(ui.ctx(), tx, code.clone());
+                    }
+                    if ui.button("Remove code").clicked() {
+                        self.private_dialog = Some(PrivateDialog::Remove {
+                            code,
+                            pack_name: None,
+                        });
+                    }
+                })
+            });
+        }
+    }
+
+    fn show_private_dialog(&mut self, ui: &mut Ui, tx: &mpsc::Sender<Event>, root: &Path) {
+        let Some(mut dialog) = self.private_dialog.take() else {
+            return;
+        };
+        let modal =
+            egui::Modal::new(egui::Id::new("legacy_ftb_private_code")).show(ui.ctx(), |ui| {
+                let (can_accept, enter) = match &mut dialog {
+                    PrivateDialog::Add(code) => {
+                        ui.heading("Add FTB pack");
+                        ui.label("Enter pack code:");
+                        let response = ui.add(egui::TextEdit::singleline(code).password(true));
+                        (
+                            !code.trim().is_empty(),
+                            response.lost_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter)),
+                        )
+                    }
+                    PrivateDialog::Remove { pack_name, .. } => {
+                        ui.heading("Remove pack");
+                        let question = match pack_name {
+                            Some(name) => format!("Are you sure you want to remove pack {name}?"),
+                            None => {
+                                "Remove this saved code for the private pack that failed to load?"
+                                    .into()
+                            }
+                        };
+                        ui.label(question);
+                        (true, false)
+                    }
+                };
+                if let Some(error) = &self.private_action_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                super::dialog_buttons(ui, |ui| {
+                    let button = if matches!(dialog, PrivateDialog::Add(_)) {
+                        "OK"
+                    } else {
+                        "Remove"
+                    };
+                    (
+                        ui.add_enabled(can_accept, egui::Button::new(button))
+                            .clicked()
+                            || (can_accept && enter),
+                        ui.button("Cancel").clicked(),
+                    )
+                })
+            });
+        let (accept, cancel) = modal.inner;
+        if accept {
+            let result = match &dialog {
+                PrivateDialog::Add(code) => self.add_code(ui.ctx(), tx, root, code.trim()),
+                PrivateDialog::Remove { code, .. } => self.remove_code(root, code),
+            };
+            self.private_action_error = result.err().map(|error| format!("{error:#}"));
+            if self.private_action_error.is_some() {
+                self.private_dialog = Some(dialog);
+            }
+        } else if !cancel && !modal.should_close() {
+            self.private_dialog = Some(dialog);
+        } else {
+            self.private_action_error = None;
+        }
+    }
+
+    fn add_code(
+        &mut self,
+        ctx: &egui::Context,
+        tx: &mpsc::Sender<Event>,
+        root: &Path,
+        code: &str,
+    ) -> Result<()> {
+        let mut codes = self
+            .private_requests
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if codes.insert(code.to_owned()) {
+            ftb_legacy::write_private_codes(root, &codes)?;
+        }
+        if !matches!(
+            self.private_requests.get(code),
+            Some(Request::Loading(_) | Request::Ready(()))
+        ) {
+            self.fetch_private(ctx, tx, code.to_owned());
+        }
+        Ok(())
+    }
+
+    fn remove_code(&mut self, root: &Path, code: &str) -> Result<()> {
+        let mut codes = self
+            .private_requests
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        codes.remove(code);
+        ftb_legacy::write_private_codes(root, &codes)?;
+        self.private_requests.remove(code);
+        self.private_packs
+            .retain(|pack| pack.private_code.as_deref() != Some(code));
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|pack| pack.private_code.as_deref() == Some(code))
+        {
+            self.selected = None;
+            self.release = 0;
+        }
+        Ok(())
+    }
+}
+
+fn active_packs<'a>(
+    catalog: &'a Request<LegacyFtbLists>,
+    private: &'a [LegacyFtbPack],
+    kind: LegacyFtbKind,
+) -> &'a [LegacyFtbPack] {
+    match kind {
+        LegacyFtbKind::Public => catalog
+            .ready()
+            .map(|lists| lists.public.as_slice())
+            .unwrap_or_default(),
+        LegacyFtbKind::ThirdParty => catalog
+            .ready()
+            .map(|lists| lists.third_party.as_slice())
+            .unwrap_or_default(),
+        LegacyFtbKind::Private => private,
+    }
+}
+
+fn show_description(ui: &mut Ui, pack: &LegacyFtbPack) {
+    ui.strong(&pack.name);
+    if !pack.author.is_empty() {
+        ui.label(format!("Pack by {}", pack.author));
+    }
+    if !pack.minecraft.is_empty() {
+        ui.label(format!("Minecraft {}", pack.minecraft));
+    }
+    if pack.broken {
+        ui.colored_label(
+            ui.visuals().error_fg_color,
+            "This pack has no installable version.",
+        );
+    }
+    if !pack.description.is_empty() {
+        ui.add_space(6.0);
+        ui.label(plain_html(&pack.description));
+    }
+    for item in pack.mods.iter().filter(|item| !item.trim().is_empty()) {
+        ui.label(format!("• {}", plain_html(item)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_private_responses_do_not_replace_the_active_request() {
+        let mut browser = LegacyFtbBrowser {
+            active: LegacyFtbKind::Private,
+            ..LegacyFtbBrowser::default()
+        };
+        browser
+            .private_requests
+            .insert("fixture-code".into(), Request::Loading(42));
+        let pack = fixture_pack("fixture-code");
+        browser.apply_event(LegacyFtbBrowserEvent::Private(41, Ok(vec![pack.clone()])));
+        assert!(browser.private_packs.is_empty());
+        browser.apply_event(LegacyFtbBrowserEvent::Private(42, Ok(vec![pack.clone()])));
+        browser.selected = Some(SelectedPack::new(&pack));
+        assert_eq!(
+            browser
+                .install_selection()
+                .map(|(pack, version)| (pack.name.as_str(), version)),
+            Some(("Fixture pack", "1.0"))
+        );
+        browser.release = 1;
+        assert_eq!(
+            browser.install_selection().map(|(_, version)| version),
+            Some("1.1")
+        );
+        browser.apply_event(LegacyFtbBrowserEvent::Private(
+            42,
+            Err(anyhow::anyhow!("late failure")),
+        ));
+        assert!(browser.private_dialog.is_none());
+        assert_eq!(browser.private_packs.len(), 1);
+    }
+
+    #[test]
+    fn removing_saved_code_keeps_other_codes_and_ignores_inflight_response() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut browser = LegacyFtbBrowser {
+            active: LegacyFtbKind::Private,
+            ..LegacyFtbBrowser::default()
+        };
+        browser
+            .private_requests
+            .insert("fixture-private".into(), Request::Loading(11));
+        browser
+            .private_requests
+            .insert("keep-code".into(), Request::Ready(()));
+        ftb_legacy::write_private_codes(
+            root.path(),
+            &browser.private_requests.keys().cloned().collect(),
+        )?;
+        let pack = fixture_pack("fixture-private");
+        browser.selected = Some(SelectedPack::new(&pack));
+        browser.private_packs.push(pack.clone());
+        browser.remove_code(root.path(), "fixture-private")?;
+        browser.apply_event(LegacyFtbBrowserEvent::Private(11, Ok(vec![pack])));
+        assert!(browser.install_selection().is_none());
+        assert!(browser.private_packs.is_empty());
+        let codes = ftb_legacy::read_private_codes(root.path())?;
+        assert_eq!(codes, BTreeSet::from(["keep-code".into()]));
+        Ok(())
+    }
+
+    #[test]
+    fn private_failure_uses_a_code_safe_confirmation() {
+        let mut browser = LegacyFtbBrowser::default();
+        browser
+            .private_requests
+            .insert("fixture-secret".into(), Request::Loading(1));
+        browser.apply_event(LegacyFtbBrowserEvent::Private(
+            1,
+            Err(anyhow::anyhow!("fixture-secret network URL")),
+        ));
+        let Some(Request::Failed(error)) = browser.private_requests.get("fixture-secret") else {
+            panic!("Expected failed request")
+        };
+        assert!(!error.contains("fixture-secret"));
+        assert!(matches!(
+            browser.private_dialog,
+            Some(PrivateDialog::Remove {
+                pack_name: None,
+                ..
+            })
+        ));
+    }
+
+    fn fixture_pack(code: &str) -> LegacyFtbPack {
+        LegacyFtbPack {
+            name: "Fixture pack".into(),
+            description: "Example".into(),
+            author: String::new(),
+            minecraft: "1.7.10".into(),
+            logo: String::new(),
+            current_version: "1.1".into(),
+            directory: "Example".into(),
+            archive: "Example.zip".into(),
+            mods: Vec::new(),
+            versions: vec!["1.0".into(), "1.1".into()],
+            kind: LegacyFtbKind::Private,
+            private_code: Some(code.into()),
+            broken: false,
+            bugged: false,
+        }
+    }
+}

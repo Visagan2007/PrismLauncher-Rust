@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
@@ -14,13 +15,18 @@ use crate::archive_input;
 use crate::atlauncher::{self, AtlContentSource, AtlDownload, AtlPack, AtlRelease};
 use crate::curseforge::{self, FlameResolvedFile, FlameSearchItem, FlameVersion};
 use crate::ftb::{self, FtbManifest, FtbPack, FtbRelease};
+use crate::ftb_legacy::{self, LegacyFtbPack};
 use crate::instances::{
     ArchiveKind, AtlAsset, AtlInstallOptions, FlameInstallOptions, FlameOrigin, FtbAppPack,
     MrpackInstallOptions, MrpackOrigin, MrpackUpdateOptions, PreparedFlamePack, PreparedMrpack,
     atlauncher_loader_choices, atlauncher_selected_mods, fetch_atlauncher_asset,
 };
 use crate::instances::{FtbDownloads, FtbInstallOptions, ftb_curseforge_references};
+use crate::instances::{LegacyFtbInstallOptions, TechnicArchive, TechnicInstallOptions};
 use crate::modrinth::{self, PackProject, PackVersion};
+use crate::technic::{
+    SolderMod, TechnicClient, TechnicPackDetails, TechnicSource, public_transport,
+};
 
 #[derive(Clone)]
 struct InstallTarget {
@@ -137,6 +143,7 @@ impl PackInstall {
 pub(super) enum PreparedArchive {
     AtLauncher(Box<AtlReview>),
     Ftb(Box<FtbInstall>),
+    Technic(TechnicInstall),
     Modrinth(PreparedMrpack),
     CurseForge(PreparedFlamePack),
     Imported(Instance),
@@ -149,7 +156,163 @@ pub(super) struct FtbInstall {
     resolved: Vec<FlameResolvedFile>,
 }
 
+pub(super) struct TechnicInstall {
+    minecraft: String,
+    archives: Vec<SolderMod>,
+}
+
 impl Launcher {
+    pub(super) fn start_legacy_ftb_install(
+        &mut self,
+        ctx: &Context,
+        name: String,
+        group: String,
+        icon: String,
+        pack: LegacyFtbPack,
+        version: String,
+    ) {
+        let name = if name.is_empty() {
+            pack.name.clone()
+        } else {
+            name
+        };
+        let target = InstallTarget {
+            name,
+            group,
+            icon,
+            origin: None,
+            trusted_source: true,
+            update: None,
+        };
+        let cancelled = Arc::<AtomicBool>::default();
+        let progress = Arc::<Progress>::default();
+        self.modpack_install = Some(PackInstall {
+            target: target.clone(),
+            cancelled: cancelled.clone(),
+            progress: progress.clone(),
+            stage: InstallStage::Downloading,
+        });
+        let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
+        thread::spawn(move || {
+            let result = (|| {
+                let archive =
+                    ftb_legacy::download_archive(&pack, &version, &cancelled, |done, total| {
+                        progress.set(done, total);
+                    })?;
+                progress.set(0, 0);
+                Store::new(root)?.install_legacy_ftb(
+                    &pack,
+                    &version,
+                    archive,
+                    LegacyFtbInstallOptions {
+                        name: Some(&target.name),
+                        group: &target.group,
+                        icon: &target.icon,
+                        cancelled: Some(&cancelled),
+                        on_progress: Some(&|done, total| progress.set(done as u64, total as u64)),
+                    },
+                )
+            })();
+            let _ = tx.send(Event::ModpackInstalled(result));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn start_technic_install(
+        &mut self,
+        ctx: &Context,
+        name: String,
+        group: String,
+        icon: String,
+        pack: TechnicPackDetails,
+        version: String,
+    ) {
+        let target = InstallTarget {
+            name,
+            group,
+            icon,
+            origin: None,
+            trusted_source: false,
+            update: None,
+        };
+        let cancelled = Arc::<AtomicBool>::default();
+        self.modpack_install = Some(PackInstall {
+            target,
+            cancelled: cancelled.clone(),
+            progress: Arc::default(),
+            stage: InstallStage::Downloading,
+        });
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        thread::spawn(move || {
+            let result = (|| {
+                let mut minecraft = pack.minecraft_version;
+                let archives = match pack.source {
+                    TechnicSource::Standalone(url) => vec![SolderMod {
+                        name: pack.name,
+                        version,
+                        url,
+                        md5: None,
+                        size: None,
+                    }],
+                    TechnicSource::Solder(url) => {
+                        let build =
+                            TechnicClient::new()?.solder_build(&url, &pack.slug, &version)?;
+                        if !build.minecraft_version.is_empty() {
+                            minecraft = build.minecraft_version;
+                        }
+                        build.mods
+                    }
+                };
+                anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
+                Ok(PreparedArchive::Technic(TechnicInstall {
+                    minecraft,
+                    archives,
+                }))
+            })();
+            let _ = tx.send(Event::ModpackPrepared(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_technic(&mut self, ctx: &Context, mut job: PackInstall, install: TechnicInstall) {
+        job.stage = InstallStage::Installing;
+        let target = job.target.clone();
+        let (cancelled, progress) = (job.cancelled.clone(), job.progress.clone());
+        self.modpack_install = Some(job);
+        let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
+        thread::spawn(move || {
+            let result = (|| {
+                let archives = install.archives.into_iter().map(|archive| {
+                    let file = archive_input::download_remote_with_url_filter(
+                        &archive.url,
+                        &cancelled,
+                        public_transport,
+                        |_, _| {},
+                    )
+                    .with_context(|| format!("Download {} {}", archive.name, archive.version))?;
+                    Ok(TechnicArchive {
+                        file: file.into_file(),
+                        md5: archive.md5,
+                        expected_size: archive.size,
+                    })
+                });
+                Store::new(root)?.install_technic_pack(
+                    archives,
+                    TechnicInstallOptions {
+                        name: &target.name,
+                        group: &target.group,
+                        icon: &target.icon,
+                        minecraft: Some(&install.minecraft),
+                        cancelled: Some(&cancelled),
+                        on_progress: Some(&|done, total| progress.set(done as u64, total as u64)),
+                    },
+                )
+            })();
+            let _ = tx.send(Event::ModpackInstalled(result));
+            ctx.request_repaint();
+        });
+    }
+
     pub(super) fn start_ftb_install(
         &mut self,
         ctx: &Context,
@@ -519,6 +682,9 @@ impl Launcher {
                 } else {
                     self.install_ftb(ctx, job, install, BTreeMap::new());
                 }
+            }
+            Ok(PreparedArchive::Technic(install)) => {
+                self.install_technic(ctx, job, install);
             }
             Ok(PreparedArchive::Imported(instance)) => {
                 self.reload();
@@ -1065,7 +1231,32 @@ fn prepare_archive(
     match Store::inspect_archive(source)? {
         ArchiveKind::Modrinth => Store::prepare_mrpack(source).map(PreparedArchive::Modrinth),
         ArchiveKind::Flame => Store::prepare_flame_pack(source).map(PreparedArchive::CurseForge),
-        ArchiveKind::Technic => anyhow::bail!("Technic archive import is unavailable."),
+        ArchiveKind::Technic => {
+            let fallback;
+            let name = if target.name.trim().is_empty() {
+                fallback = archive_input::ArchiveInput::Local(source.to_owned()).suggested_name();
+                fallback.as_str()
+            } else {
+                target.name.as_str()
+            };
+            let archive = TechnicArchive {
+                file: File::open(source).context("Open Technic archive")?,
+                md5: None,
+                expected_size: None,
+            };
+            let instance = Store::new(root)?.install_technic_pack(
+                std::iter::once(Ok(archive)),
+                TechnicInstallOptions {
+                    name,
+                    group: &target.group,
+                    icon: &target.icon,
+                    minecraft: None,
+                    cancelled,
+                    on_progress: None,
+                },
+            )?;
+            Ok(PreparedArchive::Imported(instance))
+        }
         ArchiveKind::Prism | ArchiveKind::Unknown => {
             let name = (!target.name.is_empty()).then_some(target.name.as_str());
             let store = Store::new(root)?;
@@ -1077,5 +1268,58 @@ fn prepare_archive(
             };
             Ok(PreparedArchive::Imported(instance))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn import_dispatches_technic_zip_by_content() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let source = temporary.path().join("Technic Fixture.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&source)?);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("bin/version.json", options)?;
+        zip.write_all(br#"{"inheritsFrom":"1.21.1","libraries":[{"name":"net.fabricmc:fabric-loader:0.16.10"}]}"#)?;
+        zip.start_file("config/fixture.cfg", options)?;
+        zip.write_all(b"technic fixture\n")?;
+        zip.finish()?;
+
+        let root = temporary.path().join("data");
+        let target = InstallTarget {
+            name: String::new(),
+            group: "Fixtures".into(),
+            icon: "grass".into(),
+            origin: None,
+            trusted_source: false,
+            update: None,
+        };
+        let PreparedArchive::Imported(instance) = prepare_archive(&source, root, &target, None)?
+        else {
+            anyhow::bail!("Technic ZIP did not produce an instance");
+        };
+        assert_eq!(instance.name, "Technic Fixture");
+        assert_eq!(instance.group, "Fixtures");
+        assert_eq!(instance.icon, "grass");
+        assert_eq!(
+            std::fs::read(instance.path.join("minecraft/config/fixture.cfg"))?,
+            b"technic fixture\n"
+        );
+        let profile: serde_json::Value =
+            serde_json::from_reader(File::open(instance.path.join("mmc-pack.json"))?)?;
+        let components = profile["components"].as_array().unwrap();
+        assert!(components.iter().any(
+            |component| component["uid"] == "net.minecraft" && component["version"] == "1.21.1"
+        ));
+        assert!(
+            components
+                .iter()
+                .any(|component| component["uid"] == "net.fabricmc.fabric-loader"
+                    && component["version"] == "0.16.10")
+        );
+        Ok(())
     }
 }

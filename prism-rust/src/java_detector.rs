@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use anyhow::{Context, Result, bail};
 
+use crate::java_version::JavaVersion;
+
 #[derive(Debug, Clone)]
 pub struct JavaRuntime {
     pub path: PathBuf,
@@ -96,7 +98,14 @@ pub fn detect_java_runtimes() -> Vec<JavaRuntime> {
         }
     }
 
-    runtimes.sort_by(|a, b| b.major_version.cmp(&a.major_version));
+    runtimes.sort_by(|a, b| {
+        let left = JavaVersion::parse(&a.version);
+        let right = JavaVersion::parse(&b.version);
+        right
+            .is_parseable()
+            .cmp(&left.is_parseable())
+            .then_with(|| right.compare(&left))
+    });
     runtimes
 }
 
@@ -143,37 +152,17 @@ pub fn query_java_runtime(java_exe: &Path) -> Result<JavaRuntime> {
 }
 
 pub fn parse_java_version(version_text: &str) -> (String, u32) {
-    let mut version = "Unknown".to_string();
-    let mut major = 8;
-
-    for line in version_text.lines() {
-        if line.contains("version") {
-            if let Some(start) = line.find('"') {
-                if let Some(end) = line[start + 1..].find('"') {
-                    let v = &line[start + 1..start + 1 + end];
-                    version = v.to_string();
-                    if let Some(dot) = v.find('.') {
-                        let first = &v[..dot];
-                        if first == "1" {
-                            // 1.8 -> Java 8
-                            if let Some(sub) = v[dot + 1..].find('.') {
-                                let second = &v[dot + 1..dot + 1 + sub];
-                                major = second.parse().unwrap_or(8);
-                            }
-                        } else {
-                            // 17.0.1 -> Java 17
-                            major = first.parse().unwrap_or(8);
-                        }
-                    } else {
-                        major = v.parse().unwrap_or(8);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    (version, major)
+    let version = version_text
+        .lines()
+        .filter(|line| line.contains("version"))
+        .find_map(|line| {
+            let (_, quoted) = line.split_once('"')?;
+            quoted.split_once('"').map(|(version, _)| version)
+        })
+        .unwrap_or("Unknown");
+    let parsed = JavaVersion::parse(version);
+    let major = if parsed.is_parseable() { parsed.major() } else { 8 };
+    (version.to_owned(), major)
 }
 
 /// Tests Java settings with specified memory values and JVM arguments
@@ -236,5 +225,12 @@ mod tests {
         let (ver, major) = parse_java_version(text);
         assert_eq!(ver, "1.8.0_351");
         assert_eq!(major, 8);
+    }
+
+    #[test]
+    fn parses_short_and_early_access_java_versions() {
+        assert_eq!(parse_java_version("java version \"1.7\""), ("1.7".into(), 7));
+        assert_eq!(parse_java_version("openjdk version \"25-ea\""), ("25-ea".into(), 25));
+        assert_eq!(parse_java_version("version \"not closed"), ("Unknown".into(), 8));
     }
 }

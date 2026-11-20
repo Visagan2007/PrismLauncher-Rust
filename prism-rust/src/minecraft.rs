@@ -21,7 +21,7 @@ use sha1::{Digest, Sha1};
 use tempfile::{NamedTempFile, TempDir};
 use zip::ZipArchive;
 
-use crate::instances::Instance;
+use crate::instances::{Instance, is_local_jar_mod, jar_mod_paths, merge_local_jar_mods};
 
 const VERSION_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const METADATA_LIMIT: u64 = 16 * 1024 * 1024;
@@ -231,6 +231,11 @@ struct Component {
     dependency_only: bool,
 }
 
+struct LaunchComponents {
+    loader: Option<(Loader, String)>,
+    jar_mods: Vec<PathBuf>,
+}
+
 #[derive(Clone, Copy)]
 enum Loader {
     Fabric,
@@ -400,7 +405,7 @@ pub fn launch(
         "Set a valid minimum and maximum Java memory allocation"
     );
     check_cancelled(cancelled)?;
-    let loader = selected_loader(instance)?;
+    let components = launch_components(instance)?;
 
     let extra_args =
         shlex::split(&settings.jvm_args).context("Invalid quoting in Java arguments")?;
@@ -424,7 +429,7 @@ pub fn launch(
     let assets = root.join("assets");
     let natives = TempDir::new_in(&instance_dir).context("Create native library directory")?;
     let jar = cache.join(format!("{}.jar", details.id));
-    let loader_profile = if let Some((loader, version)) = loader {
+    let loader_profile = if let Some((loader, version)) = components.loader {
         notify(format!("Checking {} {version} libraries…", loader.name()));
         Some(read_loader_profile(
             &client,
@@ -458,11 +463,19 @@ pub fn launch(
         cancelled,
         &replaced_libraries,
     )?;
+    let client_jar = if components.jar_mods.is_empty() {
+        jar
+    } else {
+        notify("Applying local jar mods…".into());
+        let patched = natives.path().join("minecraft-patched.jar");
+        merge_local_jar_mods(&jar, &patched, &components.jar_mods, cancelled)?;
+        patched
+    };
     let classpath = classpath
         .into_iter()
         .map(|(_, path)| path)
         .chain(vanilla_libraries)
-        .chain([jar]);
+        .chain([client_jar]);
 
     notify("Checking Minecraft assets…".into());
     let virtual_assets =
@@ -531,18 +544,20 @@ pub fn launch(
     run_game(command, log, cancelled, &notify)
 }
 
-fn selected_loader(instance: &Instance) -> Result<Option<(Loader, String)>> {
+fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
     let pack =
         File::open(instance.path.join("mmc-pack.json")).context("Read instance components")?;
     let pack: Components = serde_json::from_reader(pack).context("Parse instance components")?;
     let mut selected = None;
     let mut mappings_present = false;
+    let mut jar_mods = Vec::new();
     for component in pack.components {
         match component.uid.as_str() {
             "net.minecraft" | "org.lwjgl" | "org.lwjgl3" => {}
             "net.fabricmc.intermediary" | "org.quiltmc.hashed" if component.dependency_only => {
                 mappings_present = true
             }
+            uid if is_local_jar_mod(uid) => jar_mods.push(component.uid),
             uid => {
                 let loader = Loader::from_uid(uid)
                     .with_context(|| format!("Launching the component {uid} is unsupported"))?;
@@ -558,7 +573,10 @@ fn selected_loader(instance: &Instance) -> Result<Option<(Loader, String)>> {
         !mappings_present || selected.is_some(),
         "The instance needs a mod loader for its mappings"
     );
-    Ok(selected)
+    Ok(LaunchComponents {
+        loader: selected,
+        jar_mods: jar_mod_paths(&instance.path, &jar_mods)?,
+    })
 }
 
 fn java_executable(configured: &str) -> Result<PathBuf> {
@@ -1425,6 +1443,9 @@ mod tests {
             version: "1.20.1".into(),
             icon: String::new(),
             path: PathBuf::new(),
+            total_time_played: 0,
+            last_time_played: 0,
+            last_launch_time: 0,
         };
         let settings = LaunchSettings {
             java: String::new(),

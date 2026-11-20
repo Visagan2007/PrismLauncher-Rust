@@ -17,8 +17,11 @@ mod atlauncher;
 mod flame;
 mod ftb;
 mod ftb_app;
+mod ftb_legacy;
+mod jarmods;
 mod managed;
 mod mrpack;
+mod technic;
 
 pub(crate) use atlauncher::{
     AtlAsset, AtlInstallOptions, atlauncher_loader_choices, atlauncher_selected_mods,
@@ -27,10 +30,13 @@ pub(crate) use atlauncher::{
 pub(crate) use flame::{FlameInstallOptions, FlameOrigin, PreparedFlamePack, validate_flame_file};
 pub(crate) use ftb::{FtbDownloads, FtbInstallOptions, ftb_curseforge_references};
 pub(crate) use ftb_app::{FtbAppPack, FtbAppScan, scan_ftb_app};
+pub(crate) use ftb_legacy::LegacyFtbInstallOptions;
+pub(crate) use jarmods::{is_local_jar_mod, jar_mod_paths, merge_local_jar_mods};
 pub(crate) use managed::ManagedPack;
 pub use mrpack::{
     MrpackExportOptions, MrpackInstallOptions, MrpackOrigin, MrpackUpdateOptions, PreparedMrpack,
 };
+pub(crate) use technic::{TechnicArchive, TechnicInstallOptions};
 
 const CONFIG: &str = "instance.cfg";
 const PACK: &str = "mmc-pack.json";
@@ -60,9 +66,26 @@ pub struct Instance {
     pub version: String,
     pub icon: String,
     pub path: PathBuf,
+    pub total_time_played: i64,
+    pub last_time_played: i64,
+    pub last_launch_time: i64,
 }
 
 impl Instance {
+    pub fn statusbar_description(&self) -> String {
+        let mut desc = format!("Minecraft {}", self.version);
+        if self.last_time_played > 0 && self.last_launch_time > 0 {
+            let date = format_epoch_date(self.last_launch_time);
+            let last_dur = prettify_duration(self.last_time_played);
+            desc.push_str(&format!(", last played on {date} for {last_dur}"));
+        }
+        if self.total_time_played > 0 {
+            let total_dur = prettify_duration(self.total_time_played);
+            desc.push_str(&format!(", total played for {total_dur}"));
+        }
+        desc
+    }
+
     pub fn game_dir(&self) -> PathBuf {
         let directory = self.path.join("minecraft");
         let legacy = self.path.join(".minecraft");
@@ -714,6 +737,18 @@ fn load_instance(id: String, path: PathBuf, group: String) -> Result<Instance> {
         .get("iconKey")
         .filter(|value| is_instance_id(value))
         .unwrap_or_else(|| "default".into());
+    let total_time_played = config
+        .get("totalTimePlayed")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let last_time_played = config
+        .get("lastTimePlayed")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let last_launch_time = config
+        .get("lastLaunchTime")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
     let version = read_optional(&path.join(PACK))?
         .map(|data| {
             let profile: Value = serde_json::from_str(&data)?;
@@ -744,12 +779,66 @@ fn load_instance(id: String, path: PathBuf, group: String) -> Result<Instance> {
         version,
         icon,
         path,
+        total_time_played,
+        last_time_played,
+        last_launch_time,
     };
     instance.checked_game_dir()?;
     Ok(instance)
 }
 
+pub fn format_epoch_date(millis: i64) -> String {
+    let secs = millis / 1000;
+    let days = (secs / 86400) + 719468;
+    let era = (if days >= 0 { days } else { days - 146096 }) / 146097;
+    let doe = (days - era * 146097) as u32;
+    let yoe = (doe - doe / 1024 + doe / 1461 - doe / 14241) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+
+    let time_of_day = (secs % 86400).rem_euclid(86400);
+    let hour24 = time_of_day / 3600;
+    let minute = (time_of_day % 3600) / 60;
+    let am_pm = if hour24 >= 12 { "PM" } else { "AM" };
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{d:02}-{m:02}-{y} {hour12:02}:{minute:02} {am_pm}")
+}
+
+pub fn prettify_duration(seconds: i64) -> String {
+    let secs = seconds % 60;
+    let mins = (seconds / 60) % 60;
+    let hours = (seconds / 3600) % 24;
+    let days = seconds / 86400;
+
+    if hours == 0 && days == 0 {
+        format!("{mins}min {secs}s")
+    } else if days == 0 {
+        format!("{hours}h {mins}min")
+    } else {
+        format!("{days}d {hours}h {mins}min")
+    }
+}
+
 fn initialize_instance(
+    directory: &Path,
+    name: &str,
+    version: &str,
+    icon: &str,
+    loader: Option<(&str, &str)>,
+) -> Result<()> {
+    write_instance_profile(directory, name, version, icon, loader)?;
+    fs::create_dir(directory.join("minecraft"))?;
+    Ok(())
+}
+
+fn write_instance_profile(
     directory: &Path,
     name: &str,
     version: &str,
@@ -769,7 +858,6 @@ fn initialize_instance(
     }
     let pack = json!({"formatVersion": 1, "components": components});
     fs::write(directory.join(PACK), serde_json::to_vec_pretty(&pack)?)?;
-    fs::create_dir(directory.join("minecraft"))?;
     Ok(())
 }
 

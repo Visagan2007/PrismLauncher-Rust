@@ -230,6 +230,15 @@ fn percent_decode(value: &str) -> Result<String> {
 pub(crate) fn download_remote(
     url: &Url,
     cancelled: &AtomicBool,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<NamedTempFile> {
+    download_remote_with_url_filter(url, cancelled, is_http_url, on_progress)
+}
+
+pub(crate) fn download_remote_with_url_filter(
+    url: &Url,
+    cancelled: &AtomicBool,
+    allow_url: fn(&Url) -> bool,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<NamedTempFile> {
     let check_cancelled = || {
@@ -240,13 +249,13 @@ pub(crate) fn download_remote(
         Ok(())
     };
     check_cancelled()?;
-    ensure!(is_http_url(url), "Invalid HTTP or HTTPS archive URL");
+    ensure!(allow_url(url), "Invalid HTTP or HTTPS archive URL");
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(300))
         .referer(false)
-        .redirect(redirect::Policy::custom(|attempt| {
-            if may_follow_redirect(attempt.previous(), attempt.url()) {
+        .redirect(redirect::Policy::custom(move |attempt| {
+            if may_follow_redirect(attempt.previous(), attempt.url()) && allow_url(attempt.url()) {
                 attempt.follow()
             } else {
                 attempt.error("Archive download redirect is unsafe or exceeded the redirect limit")

@@ -94,3 +94,21 @@ After export, each `Parity Fixture` instance received a synthetic untracked conf
 | On-disk evidence | `modrinth-update-structure.json` contains the archive and index hashes, normalized instance metadata, parsed components and exact fixture file content. UUID values were omitted. |
 
 Cross-import of both produced exports, published-pack version changes, optional mods, failure recovery and real game launch remain open as paired runtime checks.
+
+## Work package 4
+
+The reference remains the pinned Windows portable MSVC debug build. The Rust Windows bundle built from the isolated `rust-bundle-build/` snapshot. Executable SHA-256 `acb759942fa6be1bc61f8e7badc89e948bcf21788fd48ff7dd5a4e60b51848b4`. The bundled executable exited 0 for `--help`. The macOS bundle remains pending on a macOS host.
+
+| Check | Result |
+| --- | --- |
+| `cargo check --offline --locked --manifest-path prism-rust/Cargo.toml` | Passed. |
+| `cargo test --offline --locked --manifest-path prism-rust/Cargo.toml` | 105 passed, 8 opted-out, 0 failed. |
+| `cargo test --offline --locked --manifest-path prism-rust/Cargo.toml live_public -- --ignored --skip atlauncher::tests::live_public_catalog` | Three passed. Modern FTB catalog, manifest and artwork, both public FTB Legacy lists, and Technic Platform and Solder metadata. |
+| CurseForge without a key | The Windows bundle showed the CurseForge tab in New Instance and its **Open Services Settings** button opened Services. The checked-in UI test also clicks that button. Restart with a synthetic saved key constructed a client. Live discovery remains unverified. |
+| Technic ZIP import | The Windows bundle received the fixture through `--import`, suggested `Technic Fixture`, and published it on OK. The selected instance stored Minecraft 1.21.1, Fabric Loader 0.16.10 and the fixture config with SHA-256 `e3eb836ebf6281594856feb318fefd8b02932fe685c20a07f7377fbfe10788a`. |
+
+The paired Technic fixture is `technic-slice4/Technic Fixture.zip`. Its SHA-256 is `1159178c74cc1effe9960ad1828a8e1bcd2b609164e79100ceb104f7f1240197`. It contains root `bin/version.json` with `inheritsFrom` 1.21.1 and library `net.fabricmc:fabric-loader:0.16.10`, and `config/fixture.cfg` with `technic fixture` followed by a newline. CRC validation passed. Use a new disposable root for each launcher, pass the fixture file URL to upstream `--import`, pass the native path to Rust `--import`, and submit Import after completing any upstream setup without signing in. Compare effective config bytes, component versions, icon and selected instance.
+
+The first upstream run stopped at Microsoft sign-in. A second run in `upstream-no-account` completed setup without an account and reached the Import dialog with the same suggested name and archive path. Upstream listed Technic among supported formats. The Rust import copy listed Prism, Modrinth and CurseForge. Only Rust publication was confirmed.
+
+Evidence under `technic-slice4/` includes `upstream-technic-import-ready.jpg`, `rust-technic-imported.jpg`, and `rust-curseforge-missing-key.jpg`. Private codes, live pack archives, gameplay and the remaining paired provider UI comparisons remain open.

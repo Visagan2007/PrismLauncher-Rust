@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use reqwest::{StatusCode, Url, blocking::Client, header, redirect};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
-use sha1::{Digest, Sha1};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -72,8 +71,6 @@ pub(crate) struct FtbArt {
     pub width: u32,
     pub height: u32,
     pub compressed: bool,
-    pub sha1: String,
-    pub size: Option<u64>,
     pub updated: i64,
 }
 
@@ -326,6 +323,15 @@ fn manifest_from(client: &Client, api: &Url, pack_id: u32, version_id: u32) -> R
 }
 
 pub(crate) fn pack_icon(pack: &FtbPack) -> Result<image::RgbaImage> {
+    pack_icon_from(pack, |url| {
+        read_bytes(&client()?, url, "Load FTB pack artwork", MAX_ART_BYTES)
+    })
+}
+
+fn pack_icon_from(
+    pack: &FtbPack,
+    fetch: impl FnOnce(Url) -> Result<Vec<u8>>,
+) -> Result<image::RgbaImage> {
     let art = pack
         .art
         .iter()
@@ -336,19 +342,8 @@ pub(crate) fn pack_icon(pack: &FtbPack) -> Result<image::RgbaImage> {
         is_art_url(&url),
         "FTB artwork URL is outside a supported origin"
     );
-    let bytes = read_bytes(&client()?, url, "Load FTB pack artwork", MAX_ART_BYTES)?;
-    ensure!(
-        art.size
-            .is_none_or(|expected| bytes.len() as u64 == expected),
-        "FTB artwork size did not match its manifest"
-    );
-    if !art.sha1.is_empty() {
-        let actual = format!("{:x}", Sha1::digest(&bytes));
-        ensure!(
-            actual.eq_ignore_ascii_case(&art.sha1),
-            "FTB artwork SHA-1 did not match its manifest"
-        );
-    }
+    // The upstream icon cache uses the catalog URL. Pack installation files have separate hashes.
+    let bytes = fetch(url)?;
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     ensure!(
         matches!(
@@ -506,6 +501,36 @@ mod tests {
             "featured":false,"installs":installs,"plays":plays,"updated":1,"art":[],"authors":[],"tags":[],
             "versions":[{"id":10,"name":"1.0","type":"release","updated":1,"specs":{"id":-1,"minimum":4096,"recommended":8192}}]
         })
+    }
+
+    #[test]
+    fn square_artwork_decodes_when_catalog_size_and_hash_are_stale() -> Result<()> {
+        let mut metadata = pack(1, "Fixture", 1, 1);
+        metadata["art"] = json!([{
+            "id": -1,
+            "url": "https://cdn.feed-the-beast.com/fixture/icon.png",
+            "type": "square",
+            "width": 1,
+            "height": 1,
+            "compressed": false,
+            "sha1": "0".repeat(40),
+            "size": 1,
+            "updated": 0,
+        }]);
+        let pack = serde_json::from_value(metadata)?;
+        let pixel = image::Rgba([10, 20, 30, 255]);
+        let expected = image::RgbaImage::from_pixel(1, 1, pixel);
+        let mut png = Cursor::new(Vec::new());
+        expected.write_to(&mut png, image::ImageFormat::Png)?;
+        let decoded = pack_icon_from(&pack, |url| {
+            assert_eq!(
+                url.as_str(),
+                "https://cdn.feed-the-beast.com/fixture/icon.png"
+            );
+            Ok(png.into_inner())
+        })?;
+        assert_eq!(decoded, expected);
+        Ok(())
     }
 
     #[test]
