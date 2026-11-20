@@ -1,7 +1,7 @@
 use crate::instances::Instance;
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::blocking::{Client, RequestBuilder};
-use reqwest::{Url, redirect};
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::{StatusCode, Url, redirect};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -9,13 +9,19 @@ use sha1::{Digest, Sha1};
 use sha2::Sha512;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tempfile::NamedTempFile;
 
 const API: &str = "https://api.modrinth.com/v2";
 const MAX_REQUIRED_PROJECTS: usize = 64;
+const PACK_SEARCH_LIMIT: usize = 25;
+// The reference model advances by 20 even though its API requests 25 hits.
+const PACK_SEARCH_STEP: usize = 20;
+const PACK_ICON_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const PACK_ICON_MAX_DIMENSION: u32 = 1024;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Project {
@@ -68,6 +74,564 @@ struct Dependency {
     version_id: Option<String>,
     project_id: Option<String>,
     file_name: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PackSort {
+    #[default]
+    Relevance,
+    Downloads,
+    Follows,
+    Newest,
+    Updated,
+}
+
+impl PackSort {
+    pub const ALL: [Self; 5] = [
+        Self::Relevance,
+        Self::Downloads,
+        Self::Follows,
+        Self::Newest,
+        Self::Updated,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Relevance => "Sort by Relevance",
+            Self::Downloads => "Sort by Total Downloads",
+            Self::Follows => "Sort by Follows",
+            Self::Newest => "Sort by Newest",
+            Self::Updated => "Sort by Last Updated",
+        }
+    }
+
+    fn parameter(self) -> &'static str {
+        match self {
+            Self::Relevance => "relevance",
+            Self::Downloads => "downloads",
+            Self::Follows => "follows",
+            Self::Newest => "newest",
+            Self::Updated => "updated",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackFilters {
+    pub loaders: Vec<String>,
+    pub minecraft_versions: Vec<String>,
+    pub categories: Vec<String>,
+    pub release_types: Vec<String>,
+    pub open_source: bool,
+    pub exclude_disclosures: Vec<String>,
+}
+
+impl PackFilters {
+    fn search_facets(&self) -> String {
+        let mut facets = Vec::new();
+        if !self.loaders.is_empty() {
+            facets.push(
+                self.loaders
+                    .iter()
+                    .map(|loader| format!("categories:{loader}"))
+                    .collect(),
+            );
+        }
+        if !self.minecraft_versions.is_empty() {
+            facets.push(
+                self.minecraft_versions
+                    .iter()
+                    .map(|version| format!("versions:{}", modrinth_game_version(version)))
+                    .collect(),
+            );
+        }
+        for category in &self.categories {
+            facets.push(vec![format!("categories:{category}")]);
+        }
+        for disclosure in &self.exclude_disclosures {
+            facets.push(vec![format!("disclosure_types!={disclosure}")]);
+        }
+        if self.open_source {
+            facets.push(vec!["open_source:true".to_owned()]);
+        }
+        facets.push(vec!["project_type:modpack".to_owned()]);
+        json!(facets).to_string()
+    }
+
+    fn matches_version(&self, version: &PackVersion) -> bool {
+        // ModrinthPackIndex.cpp ignores loader names it does not recognize.
+        let known_loaders = version.loaders.iter().filter(|loader| {
+            matches!(
+                loader.as_str(),
+                "neoforge" | "forge" | "cauldron" | "liteloader" | "fabric" | "quilt"
+            )
+        });
+        let matches_loader = self.loaders.is_empty()
+            || known_loaders.clone().next().is_none()
+            || known_loaders
+                .into_iter()
+                .any(|loader| self.loaders.contains(loader));
+        let matches_release = self.release_types.is_empty()
+            || self.release_types.iter().any(|release| {
+                release
+                    .eq_ignore_ascii_case(release_label(&version.version_type).unwrap_or("Unknown"))
+            });
+        let matches_minecraft = self.minecraft_versions.is_empty()
+            || self.minecraft_versions.iter().any(|selected| {
+                let api_version = modrinth_game_version(selected);
+                version.game_versions.contains(&api_version)
+            });
+        matches_loader && matches_release && matches_minecraft
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PackProject {
+    #[serde(alias = "project_id")]
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub slug: Option<String>,
+    pub icon_url: Option<String>,
+    pub author: Option<String>,
+    pub body: Option<String>,
+    pub status: Option<String>,
+    pub issues_url: Option<String>,
+    pub source_url: Option<String>,
+    pub wiki_url: Option<String>,
+    pub discord_url: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_donations")]
+    pub donation_urls: Vec<PackDonation>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PackDonation {
+    pub platform: String,
+    pub url: String,
+}
+
+fn deserialize_donations<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<PackDonation>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub struct PackSearchPage {
+    pub packs: Vec<PackProject>,
+    pub total: usize,
+    pub next_offset: Option<usize>,
+    pub direct_match: bool,
+}
+
+#[derive(Deserialize)]
+struct PackSearchResponse {
+    hits: Vec<PackProject>,
+    total_hits: Option<usize>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PackVersion {
+    pub id: String,
+    project_id: String,
+    pub name: String,
+    pub version_number: String,
+    pub version_type: String,
+    pub date_published: String,
+    pub game_versions: Vec<String>,
+    pub loaders: Vec<String>,
+    #[serde(default)]
+    pub changelog: Option<String>,
+    #[serde(rename = "files", deserialize_with = "select_pack_archive")]
+    pub archive: PackArchive,
+}
+
+impl PackVersion {
+    pub fn display_name(&self) -> String {
+        let minecraft = self
+            .game_versions
+            .iter()
+            .flat_map(|version| [launcher_game_version(version), version.clone()]);
+        let game_version = if minecraft
+            .clone()
+            .any(|version| self.name.contains(&version))
+        {
+            String::new()
+        } else {
+            minecraft
+                .into_iter()
+                .next()
+                .map_or_else(String::new, |version| format!(" for {version}"))
+        };
+        let version_number = if self.name.contains(&self.version_number) {
+            ""
+        } else {
+            &self.version_number
+        };
+        let release = release_label(&self.version_type)
+            .map_or_else(String::new, |label| format!(" [{label}]"));
+        format!("{}{game_version} — {version_number}{release}", self.name)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PackArchive {
+    pub url: String,
+    pub filename: String,
+    pub size: u64,
+    pub sha1: Option<String>,
+    pub sha512: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PackArchiveResponse {
+    url: String,
+    filename: String,
+    size: u64,
+    primary: bool,
+    hashes: PackHashes,
+}
+
+#[derive(Deserialize)]
+struct PackHashes {
+    sha1: Option<String>,
+    sha512: Option<String>,
+}
+
+fn select_pack_archive<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PackArchive, D::Error> {
+    let files = Vec::<PackArchiveResponse>::deserialize(deserializer)?;
+    let selected = files
+        .iter()
+        .position(|file| file.primary)
+        .unwrap_or(files.len().saturating_sub(1));
+    let file = files
+        .into_iter()
+        .nth(selected)
+        .ok_or_else(|| serde::de::Error::custom("Modrinth version has no downloadable files"))?;
+    Ok(PackArchive {
+        url: file.url,
+        filename: file.filename,
+        size: file.size,
+        sha1: file.hashes.sha1,
+        sha512: file.hashes.sha512,
+    })
+}
+
+fn modrinth_game_version(version: &str) -> String {
+    version.replace(" Pre-Release ", "-pre").replace(' ', "-")
+}
+
+fn launcher_game_version(version: &str) -> String {
+    version
+        .replace("-pre", " Pre Release ")
+        .replace('-', " ")
+        .replace(" Pre Release ", " Pre-Release ")
+}
+
+fn release_label(version_type: &str) -> Option<&'static str> {
+    match version_type.to_ascii_lowercase().as_str() {
+        "release" => Some("Release"),
+        "beta" => Some("Beta"),
+        "alpha" => Some("Alpha"),
+        _ => None,
+    }
+}
+
+pub fn search_packs(
+    query: &str,
+    sort: PackSort,
+    filters: &PackFilters,
+    offset: usize,
+) -> Result<PackSearchPage> {
+    search_packs_at(&client()?, API, query, sort, filters, offset)
+}
+
+fn search_packs_at(
+    client: &Client,
+    api: &str,
+    query: &str,
+    sort: PackSort,
+    filters: &PackFilters,
+    offset: usize,
+) -> Result<PackSearchPage> {
+    if offset == 0
+        && let Some(project_id) = query.strip_prefix('#')
+        && validate_identifier(project_id).is_ok()
+    {
+        let response = request_pack_details(client, api, project_id)?;
+        if response.status() != StatusCode::NOT_FOUND {
+            return Ok(PackSearchPage {
+                packs: vec![decode_pack_search(response, "Modrinth modpack lookup")?],
+                total: 1,
+                next_offset: None,
+                direct_match: true,
+            });
+        }
+    }
+
+    let response = client
+        .get(format!("{api}/search"))
+        .query(&[
+            ("query", query),
+            ("index", sort.parameter()),
+            ("offset", &offset.to_string()),
+            ("limit", &PACK_SEARCH_LIMIT.to_string()),
+            ("facets", &filters.search_facets()),
+        ])
+        .send()
+        .map_err(reqwest::Error::without_url)
+        .context("A network error occurred. Could not load modpacks.")?;
+    let result: PackSearchResponse = decode_pack_search(response, "Modrinth modpack search")?;
+    let count = result.hits.len();
+    Ok(PackSearchPage {
+        packs: result.hits,
+        total: result
+            .total_hits
+            .unwrap_or_else(|| offset.saturating_add(count)),
+        next_offset: (count >= PACK_SEARCH_STEP)
+            .then(|| offset.checked_add(PACK_SEARCH_STEP))
+            .flatten(),
+        direct_match: false,
+    })
+}
+
+fn decode_pack_search<T: DeserializeOwned>(response: Response, action: &str) -> Result<T> {
+    ensure!(
+        response.status() != StatusCode::CONFLICT,
+        "Modrinth API version too old!\nPlease update Prism Launcher (Rust)!"
+    );
+    decode_json(response, action)
+}
+
+pub fn pack_details(project_id: &str) -> Result<PackProject> {
+    validate_identifier(project_id)?;
+    decode_json(
+        request_pack_details(&client()?, API, project_id)?,
+        "Modrinth modpack details",
+    )
+}
+
+fn request_pack_details(client: &Client, api: &str, project_id: &str) -> Result<Response> {
+    client
+        .get(format!("{api}/project/{project_id}"))
+        .send()
+        .context("Load Modrinth modpack details")
+}
+
+pub fn pack_versions(project_id: &str, filters: &PackFilters) -> Result<Vec<PackVersion>> {
+    validate_identifier(project_id)?;
+    pack_versions_at(&client()?, API, project_id, filters)
+}
+
+pub fn managed_pack_versions(project_id: &str) -> Result<Vec<PackVersion>> {
+    validate_identifier(project_id)?;
+    let results = get_json(
+        client()?.get(format!("{API}/project/{project_id}/version")),
+        "Modrinth managed pack versions",
+    )?;
+    Ok(parse_pack_versions(results, project_id, &PackFilters::default()))
+}
+
+fn pack_versions_at(
+    client: &Client,
+    api: &str,
+    project_id: &str,
+    filters: &PackFilters,
+) -> Result<Vec<PackVersion>> {
+    let results: Vec<serde_json::Value> = get_json(
+        client
+            .get(format!("{api}/project/{project_id}/version"))
+            .query(&[("include_changelog", "false")]),
+        "Modrinth modpack versions",
+    )?;
+    Ok(parse_pack_versions(results, project_id, filters))
+}
+
+fn parse_pack_versions(
+    results: Vec<serde_json::Value>,
+    project_id: &str,
+    filters: &PackFilters,
+) -> Vec<PackVersion> {
+    let mut versions: Vec<_> = results
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<PackVersion>(value).ok())
+        .filter(|version| {
+            version.project_id == project_id
+                && !version.id.is_empty()
+                && !version.archive.url.is_empty()
+                && !version.game_versions.is_empty()
+                && filters.matches_version(version)
+        })
+        .collect();
+    versions.sort_by(|left, right| right.date_published.cmp(&left.date_published));
+    versions
+}
+
+pub fn pack_categories() -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Category {
+        name: String,
+        project_type: String,
+    }
+
+    let categories: Vec<Category> = get_json(
+        client()?.get(format!("{API}/tag/category")),
+        "Modrinth modpack categories",
+    )?;
+    Ok(categories
+        .into_iter()
+        .filter(|category| category.project_type == "modpack")
+        .map(|category| category.name)
+        .collect())
+}
+
+pub fn pack_icon(url: &str) -> Result<image::RgbaImage> {
+    let url = Url::parse(url).context("Modrinth returned an invalid pack icon URL")?;
+    ensure!(
+        is_pack_cdn(&url),
+        "Modrinth pack icon URL is outside the download origin"
+    );
+    let response = pack_cdn_client()?
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .map_err(reqwest::Error::without_url)
+        .context("Download Modrinth pack icon")?;
+    ensure!(
+        response.status().is_success(),
+        "Modrinth pack icon download returned {}",
+        response.status()
+    );
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|size| size <= PACK_ICON_MAX_BYTES),
+        "Modrinth pack icon exceeds the download size limit"
+    );
+    decode_pack_icon(response)
+}
+
+fn decode_pack_icon(source: impl Read) -> Result<image::RgbaImage> {
+    let mut bytes = Vec::new();
+    source
+        .take(PACK_ICON_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= PACK_ICON_MAX_BYTES,
+        "Modrinth pack icon exceeds the download size limit"
+    );
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    ensure!(
+        matches!(
+            reader.format(),
+            Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+        ),
+        "Unsupported Modrinth pack icon format"
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(PACK_ICON_MAX_DIMENSION);
+    limits.max_image_height = Some(PACK_ICON_MAX_DIMENSION);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader
+        .decode()
+        .context("Decode Modrinth pack icon")?
+        .into_rgba8())
+}
+
+pub fn download_pack_archive(
+    archive: &PackArchive,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<File> {
+    let check_cancelled = || {
+        ensure!(
+            !cancelled.load(Ordering::Relaxed),
+            "Modrinth modpack download cancelled"
+        );
+        Ok(())
+    };
+    check_cancelled()?;
+    let url =
+        Url::parse(&archive.url).context("Modrinth returned an invalid modpack archive URL")?;
+    ensure!(
+        is_pack_cdn(&url),
+        "Modrinth modpack archive URL is outside the download origin"
+    );
+    ensure!(
+        archive.size > 0,
+        "Modrinth did not supply a valid modpack archive size"
+    );
+    let sha1 = archive.sha1.as_deref();
+    let sha512 = archive.sha512.as_deref();
+    ensure!(
+        (sha1.is_some() || sha512.is_some())
+            && sha1.is_none_or(|hash| hex_digest(hash, 40))
+            && sha512.is_none_or(|hash| hex_digest(hash, 128)),
+        "Modrinth did not supply valid modpack archive hashes"
+    );
+    let response = pack_cdn_client()?
+        .get(url)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .map_err(reqwest::Error::without_url)
+        .context("Download Modrinth modpack archive")?;
+    ensure!(
+        response.status().is_success(),
+        "Modrinth archive download returned {}",
+        response.status()
+    );
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|size| size == archive.size),
+        "Modrinth archive download reported a different size"
+    );
+    let mut temporary =
+        tempfile::tempfile().context("Create temporary Modrinth modpack archive")?;
+    verify_download(
+        response,
+        &mut temporary,
+        archive.size,
+        sha1,
+        sha512,
+        "Modpack archive",
+        |downloaded| {
+            check_cancelled()?;
+            progress(downloaded, archive.size);
+            Ok(())
+        },
+    )?;
+    check_cancelled()?;
+    temporary
+        .rewind()
+        .context("Rewind the Modrinth modpack archive")?;
+    Ok(temporary)
+}
+
+fn is_pack_cdn(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("cdn.modrinth.com")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn pack_cdn_client() -> Result<Client> {
+    client_builder()
+        .redirect(redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || !is_pack_cdn(attempt.url()) {
+                attempt.error(
+                    "Modrinth redirect left the download origin or exceeded the redirect limit",
+                )
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .context("Set up the Modrinth CDN client")
 }
 
 pub fn search(query: &str, minecraft: &str, loader: &str) -> Result<Vec<Project>> {
@@ -499,51 +1063,88 @@ fn download(
     Ok(temporary)
 }
 
-fn verify_contents(
+fn verify_contents(source: impl Read, output: impl Write, file: &VersionFile) -> Result<()> {
+    verify_download(
+        source,
+        output,
+        file.size,
+        Some(&file.hashes.sha1),
+        Some(&file.hashes.sha512),
+        "Mod",
+        |_| Ok(()),
+    )
+}
+
+fn verify_download(
     mut source: impl Read,
     mut output: impl Write,
-    file: &VersionFile,
+    expected_size: u64,
+    expected_sha1: Option<&str>,
+    expected_sha512: Option<&str>,
+    label: &str,
+    mut progress: impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
     let mut size = 0_u64;
     let mut sha1 = Sha1::new();
     let mut sha512 = Sha512::new();
     let mut buffer = [0; 64 * 1024];
     loop {
+        progress(size)?;
         let read = source.read(&mut buffer)?;
         if read == 0 {
             break;
         }
         size = size
             .checked_add(read as u64)
-            .context("Mod download size overflow")?;
-        ensure!(size <= file.size, "Mod download exceeds its declared size");
+            .with_context(|| format!("{label} download size overflow"))?;
+        ensure!(
+            size <= expected_size,
+            "{label} download exceeds its declared size"
+        );
         let chunk = &buffer[..read];
-        sha1.update(chunk);
-        sha512.update(chunk);
+        if expected_sha1.is_some() {
+            sha1.update(chunk);
+        }
+        if expected_sha512.is_some() {
+            sha512.update(chunk);
+        }
         output.write_all(chunk)?;
     }
     ensure!(
-        size == file.size
-            && format!("{:x}", sha1.finalize()).eq_ignore_ascii_case(&file.hashes.sha1)
-            && format!("{:x}", sha512.finalize()).eq_ignore_ascii_case(&file.hashes.sha512),
-        "Mod file size or hash does not match Modrinth metadata"
+        size == expected_size
+            && expected_sha1
+                .is_none_or(|hash| format!("{:x}", sha1.finalize()).eq_ignore_ascii_case(hash))
+            && expected_sha512
+                .is_none_or(|hash| format!("{:x}", sha512.finalize()).eq_ignore_ascii_case(hash)),
+        "{label} file size or hash does not match Modrinth metadata"
     );
     Ok(())
 }
 
 fn client() -> Result<Client> {
-    Client::builder()
-        .https_only(true)
+    client_builder()
         .redirect(redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("Set up the Modrinth client")
 }
 
+fn client_builder() -> reqwest::blocking::ClientBuilder {
+    Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
+}
+
 fn get_json<T: DeserializeOwned>(request: RequestBuilder, action: &str) -> Result<T> {
-    let response = request.send().with_context(|| action.to_owned())?;
+    let response = request
+        .send()
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| action.to_owned())?;
+    decode_json(response, action)
+}
+
+fn decode_json<T: DeserializeOwned>(response: Response, action: &str) -> Result<T> {
     let status = response.status();
     ensure!(status.is_success(), "{action} failed ({status})");
     response
@@ -554,6 +1155,304 @@ fn get_json<T: DeserializeOwned>(request: RequestBuilder, action: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::thread::{self, JoinHandle};
+
+    fn mock_pack_api(
+        responses: Vec<(&'static str, serde_json::Value)>,
+    ) -> (Client, String, JoinHandle<Vec<Url>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/v2", listener.local_addr().unwrap());
+        let requests = thread::spawn(move || {
+            responses.into_iter().map(|(status, body)| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut headers = BufReader::new(&stream).lines();
+                let request = headers.next().unwrap().unwrap();
+                assert!(request.starts_with("GET "));
+                let path = request.split_whitespace().nth(1).unwrap();
+                for line in headers {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                Url::parse(&format!("http://localhost{path}")).unwrap()
+            }).collect()
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        (client, api, requests)
+    }
+
+    fn project_hit(index: usize) -> serde_json::Value {
+        json!({"project_id": format!("id{index}"), "title": format!("Pack {index}"), "description": "Summary", "icon_url": null})
+    }
+
+    #[test]
+    fn packs_search_applies_facets_and_reference_page_step() -> Result<()> {
+        let first: Vec<_> = (0..25).map(project_hit).collect();
+        let second: Vec<_> = (20..39).map(project_hit).collect();
+        let (client, api, requests) = mock_pack_api(vec![
+            ("200 OK", json!({"hits": first, "total_hits": 39})),
+            ("200 OK", json!({"hits": second, "total_hits": 39})),
+        ]);
+        let filters = PackFilters {
+            loaders: vec!["forge".to_owned(), "fabric".to_owned()],
+            minecraft_versions: vec!["1.21.1".to_owned(), "1.21 Pre-Release 1".to_owned()],
+            categories: vec!["adventure".to_owned(), "technology".to_owned()],
+            release_types: vec!["beta".to_owned()],
+            open_source: true,
+            exclude_disclosures: vec!["telemetry".to_owned()],
+        };
+        let search = "tech & adventure + 日本語";
+        let first = search_packs_at(&client, &api, search, PackSort::Follows, &filters, 0)?;
+        assert_eq!(first.total, 39);
+        assert_eq!(first.packs[0].id, "id0");
+        assert_eq!(first.next_offset, Some(20));
+        let second = search_packs_at(
+            &client,
+            &api,
+            search,
+            PackSort::Follows,
+            &filters,
+            first.next_offset.unwrap(),
+        )?;
+        assert_eq!(second.packs[0].id, "id20");
+        assert_eq!(second.next_offset, None);
+        let urls = requests.join().unwrap();
+        for (url, offset) in urls.into_iter().zip(["0", "20"]) {
+            assert_eq!(url.path(), "/v2/search");
+            let parameters: HashMap<_, _> = url.query_pairs().collect();
+            assert_eq!(parameters["query"], search);
+            assert_eq!(parameters["index"], "follows");
+            assert_eq!(parameters["limit"], "25");
+            assert_eq!(parameters["offset"], offset);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&parameters["facets"])?,
+                json!([
+                    ["categories:forge", "categories:fabric"],
+                    ["versions:1.21.1", "versions:1.21-pre1"],
+                    ["categories:adventure"],
+                    ["categories:technology"],
+                    ["disclosure_types!=telemetry"],
+                    ["open_source:true"],
+                    ["project_type:modpack"],
+                ])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packs_search_resolves_direct_projects_and_falls_back_only_on_missing_projects() -> Result<()>
+    {
+        let (client, api, requests) = mock_pack_api(vec![
+            (
+                "200 OK",
+                json!({"id": "project", "title": "Pack", "body": "**Markdown**", "donation_urls": null}),
+            ),
+            ("404 Not Found", json!({})),
+            ("200 OK", json!({"hits": [project_hit(1)]})),
+            ("409 Conflict", json!({})),
+            ("429 Too Many Requests", json!({})),
+        ]);
+        let filters = PackFilters::default();
+        let lookup =
+            |query| search_packs_at(&client, &api, query, PackSort::default(), &filters, 0);
+        let direct = lookup("#slug")?;
+        assert!(direct.direct_match);
+        assert_eq!(direct.next_offset, None);
+        assert_eq!(direct.packs[0].id, "project");
+        assert_eq!(direct.packs[0].body.as_deref(), Some("**Markdown**"));
+        assert!(direct.packs[0].donation_urls.is_empty());
+        let fallback = lookup("#missing")?;
+        assert!(!fallback.direct_match);
+        assert_eq!(fallback.packs[0].id, "id1");
+        assert!(
+            matches!(lookup("#conflict"), Err(error) if error.to_string().contains("API version too old"))
+        );
+        assert!(matches!(lookup("query"), Err(error) if error.to_string().contains("429")));
+        let urls = requests.join().unwrap();
+        assert_eq!(urls[0].path(), "/v2/project/slug");
+        assert_eq!(urls[1].path(), "/v2/project/missing");
+        assert_eq!(urls[2].path(), "/v2/search");
+        let query: HashMap<_, _> = urls[2].query_pairs().collect();
+        assert_eq!(query["query"], "#missing");
+        assert_eq!(query["index"], "relevance");
+        Ok(())
+    }
+
+    #[test]
+    fn pack_versions_selects_primary_or_last_file_and_filters_newest_first() -> Result<()> {
+        let archive = |name: &str, primary| {
+            json!({
+                "filename": name, "primary": primary, "size": 12, "hashes": {"sha512": "1".repeat(128)},
+                "url": format!("https://cdn.modrinth.com/{name}"),
+            })
+        };
+        let version = |id: &str, date: &str, channel: &str, files| {
+            json!({
+                "name": "Pack title", "id": id, "project_id": "pack", "version_number": id,
+                "version_type": channel, "date_published": date, "loaders": ["forge"],
+                "game_versions": ["1.21-pre1"], "files": files,
+            })
+        };
+        let results = json!([
+            version("old", "2026-01-01", "release", vec![archive("first.mrpack", false), archive("last.mrpack", false)]),
+            version("new", "2026-03-01", "release", vec![archive("main.mrpack", true), archive("alt.mrpack", false)]),
+            version("beta", "2026-05-01", "beta", vec![archive("beta.mrpack", true)]),
+            version("broken", "2026-07-01", "release", vec![]),
+            {"name": "malformed API entry"},
+        ]);
+        let (client, api, requests) = mock_pack_api(vec![("200 OK", results)]);
+        let filters = PackFilters {
+            loaders: vec!["forge".to_owned()],
+            minecraft_versions: vec!["1.21 Pre-Release 1".to_owned()],
+            release_types: vec!["release".to_owned()],
+            ..Default::default()
+        };
+        let versions = pack_versions_at(&client, &api, "pack", &filters)?;
+        assert_eq!(
+            versions
+                .iter()
+                .map(|version| version.id.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "old"]
+        );
+        assert_eq!(versions[0].archive.filename, "main.mrpack");
+        assert_eq!(versions[1].archive.filename, "last.mrpack");
+        assert_eq!(
+            versions[0].archive.sha512.as_deref(),
+            Some("1".repeat(128).as_str())
+        );
+        assert_eq!(
+            versions[0].display_name(),
+            "Pack title for 1.21 Pre-Release 1 — new [Release]"
+        );
+        let urls = requests.join().unwrap();
+        assert_eq!(urls[0].path(), "/v2/project/pack/version");
+        assert_eq!(urls[0].query(), Some("include_changelog=false"));
+        Ok(())
+    }
+
+    #[test]
+    fn pack_archive_stream_checks_size_hash_and_cancellation() -> Result<()> {
+        let bytes = b"modpack archive";
+        let expected_sha512 = format!("{:x}", Sha512::digest(bytes));
+        let size = bytes.len() as u64;
+        let mut received = Vec::new();
+        let mut progress = Vec::new();
+        verify_download(
+            &bytes[..],
+            &mut received,
+            size,
+            None,
+            Some(&expected_sha512),
+            "Modpack archive",
+            |size| {
+                progress.push(size);
+                Ok(())
+            },
+        )?;
+        assert_eq!(received, bytes);
+        assert_eq!(progress, vec![0, size]);
+        assert!(
+            verify_download(
+                &b"different pack!"[..],
+                io::sink(),
+                size,
+                None,
+                Some(&expected_sha512),
+                "Modpack archive",
+                |_| Ok(())
+            )
+            .is_err()
+        );
+        assert!(
+            verify_download(
+                &bytes[..],
+                io::sink(),
+                size - 1,
+                None,
+                Some(&expected_sha512),
+                "Modpack archive",
+                |_| Ok(())
+            )
+            .is_err()
+        );
+        assert!(
+            verify_download(
+                &bytes[..],
+                io::sink(),
+                size,
+                None,
+                Some(&expected_sha512),
+                "Modpack archive",
+                |_| bail!("cancelled")
+            )
+            .is_err()
+        );
+        let archive = PackArchive {
+            url: "https://cdn.modrinth.com.example.com/archive.mrpack".to_owned(),
+            filename: "archive.mrpack".to_owned(),
+            size,
+            sha1: None,
+            sha512: Some(expected_sha512),
+        };
+        let cancelled = AtomicBool::new(false);
+        let error = download_pack_archive(&archive, &cancelled, |_, _| {}).unwrap_err();
+        assert!(error.to_string().contains("outside the download origin"));
+        cancelled.store(true, Ordering::Relaxed);
+        let error = download_pack_archive(&archive, &cancelled, |_, _| {}).unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        Ok(())
+    }
+
+    #[test]
+    fn pack_icon_decodes_png_and_webp_with_byte_and_dimension_limits() -> Result<()> {
+        let pixel = image::Rgba([20, 40, 60, 127]);
+        let expected = image::RgbaImage::from_pixel(2, 1, pixel);
+        for format in [image::ImageFormat::Png, image::ImageFormat::WebP] {
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::from(expected.clone()).write_to(&mut bytes, format)?;
+            assert_eq!(decode_pack_icon(bytes.get_ref().as_slice())?, expected);
+        }
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(PACK_ICON_MAX_DIMENSION + 1, 1)
+            .write_to(&mut bytes, image::ImageFormat::Png)?;
+        assert!(decode_pack_icon(bytes.get_ref().as_slice()).is_err());
+        assert!(decode_pack_icon(io::repeat(0)).is_err());
+        assert!(decode_pack_icon(&b"not an image"[..]).is_err());
+        assert!(pack_icon("https://example.com/icon.webp").is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses Modrinth's public production API and CDN"]
+    fn live_modrinth_modpack_metadata_and_artwork() -> Result<()> {
+        let filters = PackFilters::default();
+        let results = search_packs("", PackSort::Relevance, &filters, 0)?;
+        let hit = results
+            .packs
+            .iter()
+            .find(|pack| pack.icon_url.as_deref().is_some_and(|url| !url.is_empty()))
+            .context("Modrinth returned no packs with artwork")?;
+        let details = pack_details(&hit.id)?;
+        assert_eq!(details.id, hit.id);
+        let versions = pack_versions(&hit.id, &filters)?;
+        assert!(!versions.is_empty());
+        assert!(versions[0].archive.size > 0);
+        assert!(!pack_categories()?.is_empty());
+        let artwork = pack_icon(hit.icon_url.as_deref().unwrap())?;
+        assert!(artwork.width() > 0 && artwork.height() > 0);
+        Ok(())
+    }
 
     fn file(bytes: &[u8]) -> VersionFile {
         VersionFile {

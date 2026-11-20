@@ -53,10 +53,12 @@ Upstream Qt Designer forms, C++ logic, and resource bundles from Prism Launcher 
 * **Automatic Dependency Resolution**: Automatically pulls required libraries, fabric-api, and engine dependencies.
 * **Version Switching**: Toggle, enable, disable, and update mods with one click.
 
-### 🔐 Microsoft Authentication & Security
-* **Device-Code Flow**: Secure Microsoft / Xbox Live sign-in through `login.microsoftonline.com` using standard device authorization without entering passwords into the app.
-* **Entitlement Verification**: Validates Minecraft Java Edition licenses and retrieves authentic profile usernames and player UUIDs.
-* **Active Account Switching**: Rapidly switch between multiple authenticated profiles from the main toolbar.
+### 👤 Offline Accounts
+* **Username-Only Setup**: Add an offline username and receive a randomly generated player UUID, with no network authentication.
+* **Account Persistence**: Store usernames and UUIDs in `accounts.json`. On first use, existing offline profiles migrate from `microsoft-accounts.json`; online profiles are excluded, and the original file is retained.
+* **Active Account Switching**: Switch between offline profiles from the main toolbar and manage the default account in Settings.
+
+Minecraft metadata, game files, libraries, assets, and mods still download over the network when needed.
 
 ### 🚀 Process Supervision & Console
 * **Isolated Process Supervision**: Spawns Java in a separate supervised process family.
@@ -226,7 +228,7 @@ flowchart TD
     Main[main.rs\nCLI & Window Entrypoint] --> UI[ui.rs\negui Presentation & Form Layouts]
     UI --> Instances[instances.rs\nInstance Store & mmc-pack.json]
     UI --> Minecraft[minecraft.rs\nMojang Manifest, Libraries, Launch]
-    UI --> Auth[auth.rs\nMicrosoft OAuth2 & Profile Storage]
+    UI --> Auth[auth.rs\nOffline Accounts & Local Sessions]
     UI --> Modrinth[modrinth.rs\nModrinth v2 API Client]
     UI --> Shortcut[shortcut.rs\nDesktop Shortcut Engine]
     UI -. macOS .-> MacMenu[macos_menu.rs\nNative Cocoa Menus]
@@ -241,7 +243,7 @@ flowchart TD
 | [meta.rs](file:///prism-rust/src/meta.rs) | Official Prism Meta API (`meta.prismlauncher.org/v1/`) client for Forge, NeoForge, Fabric, Quilt, and LiteLoader. |
 | [minecraft.rs](file:///prism-rust/src/minecraft.rs) | Mojang manifest parsing, SHA-1 asset and library verification, loader resolution, and launch command builder. |
 | [instances.rs](file:///prism-rust/src/instances.rs) | `mmc-pack.json` parser/writer, instance directory management, `.mrpack` and `.zip` import/export. |
-| [auth.rs](file:///prism-rust/src/auth.rs) | Microsoft Device Code OAuth2 flow, Xbox Live token exchange, and secure account persistence. |
+| [auth.rs](file:///prism-rust/src/auth.rs) | Offline account creation, local sessions, account persistence, and migration of existing offline profiles. |
 | [modrinth.rs](file:///prism-rust/src/modrinth.rs) | Modrinth API v2 integration for mod searches, version resolutions, and downloads. |
 | [curseforge.rs](file:///prism-rust/src/curseforge.rs) | CurseForge Flame API search client, modpack downloader, and `manifest.json` override parser. |
 | [mclogs.rs](file:///prism-rust/src/mclogs.rs) | Sensitive log anonymization (paths, tokens, UUIDs) and direct upload to `api.mclo.gs/1/log`. |

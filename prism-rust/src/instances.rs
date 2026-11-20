@@ -5,14 +5,32 @@ use std::{
     collections::BTreeMap,
     env,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::{Builder, NamedTempFile, TempDir};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+mod atlauncher;
+mod flame;
+mod ftb;
+mod ftb_app;
+mod managed;
 mod mrpack;
+
+pub(crate) use atlauncher::{
+    AtlAsset, AtlInstallOptions, atlauncher_loader_choices, atlauncher_selected_mods,
+    fetch_atlauncher_asset, validate_atlauncher_manual_file,
+};
+pub(crate) use flame::{FlameInstallOptions, FlameOrigin, PreparedFlamePack, validate_flame_file};
+pub(crate) use ftb::{FtbDownloads, FtbInstallOptions, ftb_curseforge_references};
+pub(crate) use ftb_app::{FtbAppPack, FtbAppScan, scan_ftb_app};
+pub(crate) use managed::ManagedPack;
+pub use mrpack::{
+    MrpackExportOptions, MrpackInstallOptions, MrpackOrigin, MrpackUpdateOptions, PreparedMrpack,
+};
 
 const CONFIG: &str = "instance.cfg";
 const PACK: &str = "mmc-pack.json";
@@ -24,6 +42,15 @@ const OTHER_LOADERS: &[&str] = &[
     "net.neoforged",
     "com.mumfrey.liteloader",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveKind {
+    Modrinth,
+    Technic,
+    Flame,
+    Prism,
+    Unknown,
+}
 
 #[derive(Clone, Debug)]
 pub struct Instance {
@@ -132,7 +159,9 @@ impl Store {
             !root.starts_with(&instances),
             "The instances folder cannot contain the launcher data folder",
         );
-        Ok(Self { root, instances })
+        let store = Self { root, instances };
+        store.recover_interrupted_pack_updates()?;
+        Ok(store)
     }
 
     pub fn instances_dir(&self) -> &Path {
@@ -342,13 +371,49 @@ impl Store {
         Ok(instance)
     }
 
+    pub(crate) fn inspect_archive(source: &Path) -> Result<ArchiveKind> {
+        let archive = ZipArchive::new(File::open(source)?).context("Read modpack archive")?;
+        // Match the first recognized entry in ZIP order, like InstanceImportTask.
+        Ok((0..archive.len())
+            .filter_map(|index| archive.name_for_index(index))
+            .find_map(|name| match name {
+                "modrinth.index.json" => Some(ArchiveKind::Modrinth),
+                "bin/modpack.jar" | "bin/version.json" => Some(ArchiveKind::Technic),
+                "manifest.json" => Some(ArchiveKind::Flame),
+                _ if name.rsplit('/').next() == Some(CONFIG) => Some(ArchiveKind::Prism),
+                _ => None,
+            })
+            .unwrap_or(ArchiveKind::Unknown))
+    }
+
     pub fn import_zip(&self, source: &Path, name: Option<&str>, group: &str) -> Result<Instance> {
+        self.import_zip_with_options(source, name, group, None, None)
+    }
+
+    pub(crate) fn import_zip_with_options(
+        &self,
+        source: &Path,
+        name: Option<&str>,
+        group: &str,
+        icon: Option<&str>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Instance> {
+        let check_cancelled = || -> Result<()> {
+            ensure!(
+                !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+                "Instance import cancelled"
+            );
+            Ok(())
+        };
+        check_cancelled()?;
         let mut archive =
             ZipArchive::new(File::open(source)?).context("Read Prism instance ZIP")?;
         let _lock = self.lock()?;
         let staging = self.stage()?;
         let prefix = zip_instance_prefix(&mut archive)?;
+        let mut buffer = [0; 64 * 1024];
         for index in 0..archive.len() {
+            check_cancelled()?;
             let mut item = archive.by_index(index)?;
             let path = safe_zip_path(&item)?;
             let Ok(relative) = path.strip_prefix(&prefix) else {
@@ -367,7 +432,14 @@ impl Store {
                     .create_new(true)
                     .open(&output)
                     .with_context(|| format!("Extract {}", relative.display()))?;
-                io::copy(&mut item, &mut file)?;
+                loop {
+                    check_cancelled()?;
+                    let count = item.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    file.write_all(&buffer[..count])?;
+                }
             }
         }
         ensure!(
@@ -386,6 +458,11 @@ impl Store {
         let name = name.unwrap_or(&original.name);
         validate_label("Imported instance name", name)?;
         write_config_value(staging.path(), "name", name)?;
+        if let Some(icon) = icon {
+            validate_label("Imported instance icon", icon)?;
+            write_config_value(staging.path(), "iconKey", icon)?;
+        }
+        check_cancelled()?;
         self.commit(staging.path(), name, group)
     }
 
@@ -452,6 +529,50 @@ impl Store {
         Ok(Builder::new()
             .prefix(".prism-rust-stage-")
             .tempdir_in(&self.instances)?)
+    }
+
+    fn recover_interrupted_pack_updates(&self) -> Result<()> {
+        let backups = sorted_entries(&self.instances)?
+            .into_iter()
+            .filter(|entry| {
+                entry.file_name().to_string_lossy().starts_with(".prism-rust-stage-")
+                    && is_directory(&entry.path())
+                    && is_file(&entry.path().join("target-id"))
+            })
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        if backups.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        for backup in backups {
+            let marker = backup.join("target-id");
+            let original = backup.join("previous-instance");
+            if !is_directory(&backup)
+                || !is_file(&marker)
+                || !is_directory(&original)
+                || !is_file(&original.join(CONFIG))
+                || !is_file(&original.join(PACK))
+                || fs::metadata(&marker)?.len() > 1024
+            {
+                continue;
+            }
+            let id = fs::read_to_string(&marker)?;
+            if !is_instance_id(&id) {
+                continue;
+            }
+            let destination = self.instances.join(id);
+            match fs::symlink_metadata(&destination) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            fs::rename(&original, &destination).context("Recover interrupted Modrinth update")?;
+            // Only remove the marker and its empty staging directory.
+            let _ = fs::remove_file(marker);
+            let _ = fs::remove_dir(backup);
+        }
+        Ok(())
     }
 
     fn trash_dir(&self) -> Result<PathBuf> {
@@ -998,6 +1119,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inspects_the_first_recognized_archive_marker_in_entry_order() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("mixed.zip");
+        for (names, expected) in [
+            (["config/nested/manifest.json", "instance/instance.cfg", "manifest.json"], ArchiveKind::Prism),
+            (["manifest.json", "instance/instance.cfg", "modrinth.index.json"], ArchiveKind::Flame),
+            (["bin/version.json", "modrinth.index.json", "manifest.json"], ArchiveKind::Technic),
+            (["cover.png", "modrinth.index.json", "manifest.json"], ArchiveKind::Modrinth),
+            (["cover.png", "nested/modrinth.index.json", "nested/manifest.json"], ArchiveKind::Unknown),
+        ] {
+            let mut zip = ZipWriter::new(File::create(&path)?);
+            for name in names {
+                zip.start_file(name, SimpleFileOptions::default())?;
+            }
+            zip.finish()?;
+            assert_eq!(Store::inspect_archive(&path)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn discovers_and_preserves_original_qsettings_metadata() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
@@ -1175,3 +1317,20 @@ mod tests {
         Ok(())
     }
 }
+    #[test]
+    fn reopens_instance_after_interrupted_pack_publication() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let store = Store::new(temporary.path().into())?;
+        let instance = store.create("Interrupted pack", "Managed", "1.21.1", "grass")?;
+        let backup = store.stage()?.keep();
+        fs::write(backup.join("target-id"), &instance.id)?;
+        fs::rename(&instance.path, backup.join("previous-instance"))?;
+
+        let reopened = Store::new(temporary.path().into())?;
+        let recovered = reopened.list()?;
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, instance.id);
+        assert_eq!(recovered[0].group, "Managed");
+        assert!(!backup.exists());
+        Ok(())
+    }

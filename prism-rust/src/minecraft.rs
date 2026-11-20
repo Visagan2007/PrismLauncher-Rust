@@ -392,11 +392,8 @@ pub fn launch(
     notify: impl Fn(String),
 ) -> Result<()> {
     ensure!(
-        !session.username.trim().is_empty()
-            && !session.uuid.trim().is_empty()
-            && !session.access_token.trim().is_empty()
-            && !session.client_id.trim().is_empty(),
-        "Sign in with a Microsoft account that owns Minecraft before launching"
+        !session.username.trim().is_empty() && !session.uuid.trim().is_empty(),
+        "Add an offline account before launching"
     );
     ensure!(
         settings.min_mb > 0 && settings.max_mb >= settings.min_mb,
@@ -471,7 +468,6 @@ pub fn launch(
     let virtual_assets =
         install_assets(&client, &details.asset_index, &assets, &game_dir, cancelled)?;
     let classpath = std::env::join_paths(classpath).context("Build Minecraft classpath")?;
-    let legacy_session = format!("token:{}:{}", session.access_token, session.uuid);
     let classpath = classpath.to_string_lossy();
     let game_assets = virtual_assets
         .as_deref()
@@ -486,11 +482,11 @@ pub fn launch(
         ("auth_player_name", session.username.as_str()),
         ("auth_uuid", session.uuid.as_str()),
         ("auth_access_token", session.access_token.as_str()),
-        ("auth_session", legacy_session.as_str()),
+        ("auth_session", "-"),
         ("auth_xuid", session.xuid.as_str()),
         ("clientid", session.client_id.as_str()),
         ("user_properties", "{}"),
-        ("user_type", "msa"),
+        ("user_type", "legacy"),
         ("version_name", details.id.as_str()),
         ("version_type", details.kind.as_str()),
         ("game_directory", game_dir_text.as_ref()),
@@ -532,7 +528,7 @@ pub fn launch(
     let log = NamedTempFile::new_in(&instance_dir)?
         .persist(instance_dir.join("prism-rust-launch.log"))
         .context("Create launch log")?;
-    run_game(command, log, &session.access_token, cancelled, &notify)
+    run_game(command, log, cancelled, &notify)
 }
 
 fn selected_loader(instance: &Instance) -> Result<Option<(Loader, String)>> {
@@ -1348,7 +1344,6 @@ fn install_log_configuration(
 fn run_game(
     mut command: Command,
     mut log: File,
-    token: &str,
     cancelled: &AtomicBool,
     notify: &impl Fn(String),
 ) -> Result<()> {
@@ -1380,11 +1375,11 @@ fn run_game(
             }
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(bytes) => {
-                    let line = String::from_utf8_lossy(&bytes).replace(token, "[redacted]");
+                    let line = String::from_utf8_lossy(&bytes);
                     if let Err(err) = writeln!(log, "{line}") {
                         log_error.get_or_insert(err);
                     }
-                    notify(line);
+                    notify(line.into_owned());
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => streams_closed = true,
@@ -1420,6 +1415,51 @@ fn read_game_output(reader: impl Read, tx: mpsc::SyncSender<Vec<u8>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_accepts_offline_identity_without_online_credentials() {
+        let instance = Instance {
+            id: "test".into(),
+            name: "Test".into(),
+            group: String::new(),
+            version: "1.20.1".into(),
+            icon: String::new(),
+            path: PathBuf::new(),
+        };
+        let settings = LaunchSettings {
+            java: String::new(),
+            min_mb: 512,
+            max_mb: 2048,
+            jvm_args: String::new(),
+        };
+        let mut session = Session {
+            username: "OfflinePlayer".into(),
+            uuid: "123456781234423482341234567890ab".into(),
+            access_token: String::new(),
+            xuid: String::new(),
+            client_id: String::new(),
+        };
+        // Cancellation stops the launch before filesystem, Java, or network access.
+        let cancelled = AtomicBool::new(true);
+        let error = |session: &Session| {
+            launch(
+                Path::new("."),
+                &instance,
+                &settings,
+                session,
+                &cancelled,
+                |_| {},
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert_eq!(error(&session), "Launch was canceled");
+        session.username = " ".into();
+        assert_eq!(error(&session), "Add an offline account before launching");
+        session.username = "OfflinePlayer".into();
+        session.uuid.clear();
+        assert_eq!(error(&session), "Add an offline account before launching");
+    }
 
     #[test]
     fn rules_use_last_applicable_action_and_skip_unset_features() {
@@ -1469,27 +1509,43 @@ mod tests {
         assert!(copy_hash(&mut &b"abc"[..], &mut io::sink(), 3, &cancelled).is_err());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
-    fn relays_both_child_streams_and_redacts_credentials() {
+    fn relays_both_child_streams_without_redacting_offline_tokens() {
+        #[cfg(unix)]
         let mut command = Command::new("/bin/sh");
+        #[cfg(unix)]
         command
-            .args(["-c", "printf 'hello secret\n'; printf 'stderr\n' >&2"])
+            .args([
+                "-c",
+                "printf 'Minecraft 1.20.1 uses 2048 MB\n'; printf 'stderr\n' >&2",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        let mut command = Command::new("cmd");
+        #[cfg(windows)]
+        command
+            .args([
+                "/D",
+                "/C",
+                "echo Minecraft 1.20.1 uses 2048 MB&echo stderr>&2",
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let temporary = NamedTempFile::new().unwrap();
         let log = temporary.reopen().unwrap();
         let received = std::cell::RefCell::new(Vec::new());
-        run_game(command, log, "secret", &AtomicBool::new(false), &|line| {
+        run_game(command, log, &AtomicBool::new(false), &|line| {
             received.borrow_mut().push(line);
         })
         .unwrap();
         let mut lines = received.into_inner();
         lines.sort_unstable();
-        assert_eq!(lines, ["hello [redacted]", "stderr"]);
+        assert_eq!(lines, ["Minecraft 1.20.1 uses 2048 MB", "stderr"]);
         let persisted = fs::read_to_string(temporary.path()).unwrap();
-        assert!(persisted.contains("hello [redacted]"));
-        assert!(!persisted.contains("secret"));
+        assert!(persisted.contains("Minecraft 1.20.1 uses 2048 MB"));
+        assert!(!persisted.contains("[redacted]"));
     }
 
     #[test]

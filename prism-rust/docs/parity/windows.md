@@ -1,0 +1,96 @@
+# Windows runtime evidence
+
+The host ran both launchers on Windows x64 with separate disposable data directories, a dark desktop, the default English UI and 803 × 631 main-window captures. The locale was `en-IN`. Qt reported `windows11` style. The upstream build is the Windows portable MSVC debug artifact in [reference.md](reference.md). The paired Rust discovery captures use debug MSVC executable SHA-256 `c3e4098f713eeffcff24f133c041f565f622ebacf16911c90bbd009a6f13ba88`. The fixture install uses the later Rust 0.1.1 release bundle built with Rust 1.100.0, executable SHA-256 `b4fc39731f942f3e020dd5b2aafa019ab6a249a9d7d1350e95b25597849ef17d`.
+
+Captures are in `C:/Users/Public/Documents/prism-parity-15125f1/windows-pair-6111e353/`. The corresponding data roots are `upstream-data` and `rust-data`. The files contain fixture paths under the public directory. The captures used Windows Graphics Capture through Computer Use. Its JPEG output captures the cursor and does not support pixel-exact parity claims.
+
+| Scenario | Capture files | Observation |
+| --- | --- | --- |
+| Fresh profile | `upstream-first-launch.jpg` and `rust-main.jpg` | Upstream showed the language and theme setup, then offered account setup. Finish entered the launcher without signing in. Rust entered the main window directly. |
+| Main window | `upstream-main.jpg`, `rust-main.jpg` | Both showed a disabled instance sidebar and an Add Instance entry point. Toolbar height, icons, artwork, empty-state copy and footer differ. |
+| New Instance, Custom | `upstream-new-instance-custom.jpg`, `rust-new-instance-custom.jpg` | Both opened from Add Instance. The captured Rust frame was still loading version metadata. Dialog geometry, colors, typography, location control and footer differ. |
+| Modrinth, no selection | `upstream-modrinth-discovery.jpg`, `rust-modrinth-discovery.jpg` | Both populated relevance results with matching leading projects and artwork. Both disabled OK. Upstream displays a short description with each result. Rust displays the search author. Pane proportions, row and control styling, and dialog headers differ. |
+| Modrinth, selected project | `upstream-modrinth-selected.jpg`, `rust-modrinth-selected.jpg` | Selecting Fabulously Optimized suggested its name and selected `15.0.0-beta.4 for 26.3 — [Beta]` in both builds. Both enabled OK. Upstream displayed the project icon in the header and formatted the description. Rust retained its form icon and displayed plain Markdown. |
+| Local Modrinth fixture | `upstream-import-prefilled.jpg`, `upstream-import-downloading-game-files.jpg`, `upstream-imported-fixture.jpg`, `rust-imported-fixture.jpg`, `Parity Fixture.mrpack` | The upstream import received the local archive through `--import`. It opened New Instance on the Import page, suggested `Parity Fixture`, and enabled OK. After OK it displayed mod progress, downloaded the game files and published the selected instance in the grid. The Rust bundle accepted the same file path through Add Instance → Import → OK and published it in the instance grid without that game-file phase. |
+
+Whole-window RGB differences above 32 in any channel measure 13.8% for main, 22.2% for Modrinth discovery and 29.3% for Modrinth selected. The corresponding `diff-*.png` files use the decoded JPEG captures. These are baseline mismatch measurements and include the cursor.
+
+To repeat the comparison, launch the pinned upstream executable with `--dir <disposable-upstream-data>` and Rust with `--data-dir <disposable-rust-data>`. Complete upstream setup using the default theme and choose Finish on the account page. Open Add Instance, select Modrinth, let the initial query settle, then select the same project in both result lists. The production index is mutable. Record the chosen project ID and displayed version when repeating the run.
+
+## Local Modrinth archive comparison
+
+With the pinned upstream launcher open on `upstream-data`, invoke the same executable using `--dir <upstream-data> --import <file-URL-to-Parity-Fixture.mrpack>`. The second process returned 0 and the first opened the prefilled dialog. Accept OK and allow upstream to finish downloading the game files. In Rust, open Add Instance → Import, enter the native absolute archive path and choose OK. The upstream archive path was supplied through its CLI because the desktop automation helper reactivated the parent and moved keyboard focus during input to the modal. No sign-in, download skip or game launch was used.
+
+| Check | Upstream persisted state | Rust persisted state |
+| --- | --- | --- |
+| Pack metadata | `ManagedPack=true`, type `modrinth`, name `Parity Fixture`, empty project and provider version IDs and empty managed version name | Same |
+| Pack index and override lists | `mrpack/modrinth.index.json`, `mrpack/overrides.txt`, and `mrpack/client-overrides.txt` all match the Rust files byte for byte | Same |
+| Effective client configuration | `minecraft/config/test.txt` contains `client` plus newline. `minecraft/server-only.txt` is absent. | Same |
+| Extracted source overrides | `client-overrides/config/test.txt` and `server-overrides/server-only.txt` remain at the instance root. | Both source directories are absent. |
+| Component profile | Contains Minecraft 1.21.1 and Fabric Loader 0.16.10, metadata fields, and dependency-only LWJGL 3.3.3 and Intermediary 1.21.1 entries. | Contains the two explicit components with matching versions. |
+| Instance identity and icon | The published `instance.cfg` includes a generated UUID. It omits `iconKey` and the grid displays the default grass icon. | `instance.cfg` stores `iconKey=grass` and has no UUID. |
+| Game files | The game-file phase exposed Skip, downloaded required libraries and populated all 3,890 objects listed by Minecraft asset index `17.json` at their expected sizes. | The prior Rust install capture showed no game-file download phase before publication. |
+
+Both published under `instances/Parity Fixture/` in their own data root. The capture directory contains `modrinth-fixture-structure.json` with normalized instance configuration, profile components, artifact hashes, file presence and the upstream asset-size check. UUID values were omitted. The asset probe verified presence and size. Launch and optional mod files were outside this fixture's scope. The newer package's export and update comparisons appear below.
+
+## Repository gates
+
+| Command | Result |
+| --- | --- |
+| `cargo check --manifest-path prism-rust/Cargo.toml` | Passed. |
+| `cargo test --manifest-path prism-rust/Cargo.toml` | 44 passed, 3 opted-out live tests, 0 failed. Includes the Modrinth staging, request identity and archive transfer cases and the CurseForge archive preparation cases. |
+| `cargo test --manifest-path prism-rust/Cargo.toml modrinth::tests::live_modrinth_modpack_metadata_and_artwork -- --ignored --nocapture` | Passed. Used the production Modrinth search, details, version, category and artwork endpoints. |
+| `cargo build --manifest-path prism-rust/Cargo.toml` | Passed. Launched executable through its normal entry point. |
+| `git diff --check` | Passed. Git reported line-ending conversion advisories. |
+| `powershell -ExecutionPolicy Bypass -File .\scripts\bundle-windows.ps1` | Passed in the isolated `rust-bundle-build/` copy. Launched the bundled executable and verified local Modrinth fixture import through Add Instance → Import → archive path → OK. |
+| macOS bundle | Pending on a macOS host. |
+
+The synthetic archive SHA-256 is `7537e9ddb2815fcf6222eb312852baf60fb92ea15cb15cab55e693c7ee00eef6`. It has a root `modrinth.index.json` with format 1, game `minecraft`, name `Parity Fixture`, version ID `fixture-1`, dependencies Minecraft 1.21.1 and Fabric 0.16.10, and an empty file list. It has `overrides/config/test.txt` with `common`, `client-overrides/config/test.txt` with `client` and `server-overrides/server-only.txt` with `server`, each newline-terminated.
+
+Live provider archive installation and game launch remain open. The provider archive and resource downloads use deterministic tests for byte-integrity and staging behavior.
+
+## Work package 2
+
+The Windows bundle rebuilt successfully from the updated source in the disposable build directory. The new executable SHA-256 is `fb3b59bb637dd66a0eea026b2661471f839d982ec711783528aaf4c977664579`. It exited 0 with `--help` and listed the import arguments. The original package 1 executable is preserved as `rust-release-package1.exe` in the capture directory.
+
+### Local CurseForge archive
+
+Both launchers published `CurseForge Fixture` in the instance grid from the same ZIP. The archive SHA-256 is `04dd98e18ed7b2be75c49bc93768bac6825ae515c9ec1a7e569553898513c5ee`. It declares Minecraft 1.21.1, Fabric 0.16.10, an empty resource list and an override at `overrides/config/fixture.cfg`. Upstream opened Import from `--import <file-URL>` and submitted with OK. The packaged Rust executable opened Add Instance → Import, accepted the native absolute ZIP path and submitted with OK. Both suggested the expected instance name.
+
+The upstream profile is `cf-upstream-35f4eff3/upstream-flame-data` and the Rust profile is `rust-flame-data` under the capture directory. The upstream profile was newly initialized using the default theme. Only game asset, library and component metadata caches were copied from the earlier fixture run. The profiles used for this test had no account. Live provider discovery, CurseForge API file resolution, blocked and optional files and game launch were outside the fixture scope.
+
+| Check | Result |
+| --- | --- |
+| Captures | `upstream-curseforge-import-ready.jpg`, `rust-curseforge-import-ready.jpg`, `upstream-curseforge-imported-fixture.jpg` and `rust-curseforge-imported-fixture.jpg`. |
+| On-disk evidence | `curseforge-fixture-structure.json` includes normalized configuration, parsed profiles and hashes. UUID values were omitted. |
+| Shared data | The `flame/manifest.json`, `flame/overrides.txt` and `minecraft/config/fixture.cfg` files match byte for byte. Both `instance.cfg` files store managed type `flame` and empty provider project and version fields for the local archive. |
+| Component file | Both store Minecraft 1.21.1 and Fabric Loader 0.16.10. Upstream adds resolved LWJGL 3.3.3 and Intermediary 1.21.1 components and their cached metadata. |
+| Instance identity and icon | Upstream stores a generated UUID and `iconKey=flame`. Rust stores `iconKey=grass` and has no UUID. |
+| Publication | Upstream showed its game-file phase before publication. Rust published without that phase. |
+
+### Modrinth pack export
+
+The pinned upstream build and package 2 each imported the original `Parity Fixture.mrpack` through `--import <file-URL>` and the Import dialog. The export runs used the same upstream profile as the CurseForge test and a fresh `rust-modrinth-roundtrip-data` profile. Both launched the Modrinth export from the selected instance's Export action. The forms showed `Parity Fixture`, default version `1.0.0`, a blank summary and selected config files. Upstream's file tree checks **Mark disabled files as optional** by default. The Rust checkbox starts clear. The fixture has no disabled files or provider references.
+
+Both exports passed ZIP CRC validation. They contain byte-identical `modrinth.index.json` and `overrides/config/test.txt` files and differ as whole ZIP containers. The index declares format 1, game `minecraft`, an empty file list and the original Minecraft and Fabric versions. The override contains the effective client configuration, `client` followed by a newline.
+
+| Evidence | Files |
+| --- | --- |
+| Export forms | `upstream-modrinth-export-form.jpg`, `rust-modrinth-export-form.jpg` |
+| Validated exports | `upstream-exported-parity-fixture.mrpack` with SHA-256 `98f52551caa959e84b95e7d331741afc5aaf9db3ff020ba4d0a9ff812e8f4cfa`, and `rust-exported-parity-fixture.mrpack` with SHA-256 `d1eeec536d3dc740a96ade498997551e710ea5316e98e303e87ce02ece31ade6` |
+| Normalized archive contents | `modrinth-export-structure.json` |
+
+### Modrinth update from file
+
+After export, each `Parity Fixture` instance received a synthetic untracked config file at `minecraft/config/user.cfg` and a save marker at `minecraft/saves/ParityWorld/marker.txt`. From the instance editor, open Modrinth upstream or Managed Pack in Rust and choose **Update from File**. Select `Parity Fixture Update.mrpack`, SHA-256 `eeb7047a863942fcc521fa443529d1f8f19720e78de34744452dbec7f0c33349`. The revision keeps the same dependencies and empty file list and changes the index version from `fixture-1` to `fixture-2`. It provides new common, client and server override content at the original paths. Confirm **Yes** upstream and **Update Pack** in Rust with **Keep existing saves** selected.
+
+| Check | Result |
+| --- | --- |
+| UI result | Upstream reported **Update Successful** and closed the instance editor. Its message omitted a version name for the local archive. Rust reported `Updated Parity Fixture.` and kept the editor open. |
+| Instance path | Both updated the original `instances/Parity Fixture/` without creating a second instance. |
+| Index and effective config | Both wrote the same byte-identical index for `fixture-2`, matching override lists and `client update` followed by a newline in `minecraft/config/test.txt`. Both kept empty provider project and version fields for the local archive. |
+| Untracked content | Both preserved `user.cfg` and the save marker unchanged. Both excluded the server-only override from the game root. Upstream retained the extracted client/server source overrides at the instance root. The Rust instance has no source override directories. |
+| Captures | `upstream-modrinth-managed-local.jpg`, `rust-modrinth-managed-local.jpg`, `upstream-modrinth-update-confirm.jpg`, `rust-modrinth-update-confirm.jpg` and `upstream-modrinth-updated.jpg`. |
+| On-disk evidence | `modrinth-update-structure.json` contains the archive and index hashes, normalized instance metadata, parsed components and exact fixture file content. UUID values were omitted. |
+
+Cross-import of both produced exports, published-pack version changes, optional mods, failure recovery and real game launch remain open as paired runtime checks.

@@ -23,6 +23,7 @@ CMakeLists.txt.user*
 # Local instance and cache data
 instances/
 **/instances/
+!/prism-rust/src/instances/
 backups/
 **/backups/
 *.zip.tmp

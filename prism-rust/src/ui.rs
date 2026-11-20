@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,13 +14,36 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{self, Account, DevicePrompt};
-use crate::instances::{Instance, Store};
+use crate::archive_input::ArchiveInput;
+use crate::auth::{self, Account};
+use crate::curseforge::{CurseForgeClient, FlameResolvedFile};
+use crate::instances::{Instance, PreparedFlamePack, Store};
 #[cfg(target_os = "macos")]
 use crate::macos_menu::NativeMenu;
 use crate::minecraft::{self, LaunchSettings, Version};
 use crate::modrinth;
 use crate::shortcut;
+
+mod atl_browser;
+mod atl_install;
+mod flame_browser;
+mod flame_install;
+mod ftb_app;
+mod ftb_browser;
+mod managed_pack;
+mod modpack_browser;
+mod modpack_install;
+mod pack_export;
+
+use atl_browser::{AtlBrowser, AtlBrowserEvent};
+use atl_install::AtlReviewEvent;
+use flame_browser::{FlameBrowser, FlameBrowserEvent};
+use ftb_app::{FtbAppBrowser, FtbAppEvent};
+use ftb_browser::{FtbBrowser, FtbBrowserEvent};
+use managed_pack::{ManagedPackEditor, ManagedPackEvent};
+use modpack_browser::{BrowserEvent, ModpackBrowser};
+use modpack_install::{PackInstall, PreparedArchive};
+use pack_export::PackExportForm;
 
 const WIKI: &str = "https://prismlauncher.org/wiki/";
 const NEWS: &str = "https://prismlauncher.org/news/";
@@ -28,7 +51,6 @@ const MAX_LOG_LINES: usize = 2000;
 const TOOLBAR_ROW_HEIGHT: f32 = 42.0;
 const FOOTER_ROW_HEIGHT: f32 = 22.0;
 const ACTION_ROW_HEIGHT: f32 = 24.0;
-const ACCOUNT_ID_ENV: &str = "PRISM_RUST_MICROSOFT_CLIENT_ID";
 const LOADERS: [(&str, &str, &str); 2] = [
     ("Fabric Loader", "net.fabricmc.fabric-loader", "fabric"),
     ("Quilt Loader", "org.quiltmc.quilt-loader", "quilt"),
@@ -86,7 +108,6 @@ struct Preferences {
     max_mb: Option<u32>,
     jvm_args: String,
     active_account: String,
-    microsoft_client_id: String,
     theme: Theme,
     hide_status: bool,
     show_menu_bar: bool,
@@ -97,6 +118,8 @@ struct Preferences {
     check_updates: bool,
     update_interval: String,
     instances_folder: String,
+    #[serde(alias = "FTBAppInstancesPath", skip_serializing_if = "Option::is_none")]
+    ftb_app_instances_path: Option<PathBuf>,
     mods_folder: String,
     icons_folder: String,
     auto_java_folder: String,
@@ -154,6 +177,8 @@ struct Preferences {
     assets_server_url: String,
     legacy_fml_libs_url: String,
     user_agent: String,
+    #[serde(alias = "FlameKeyOverride", alias = "CFKeyOverride", skip_serializing_if = "String::is_empty")]
+    flame_key_override: String,
     // Tools
     text_editor_path: String,
     mcedit_path: String,
@@ -175,7 +200,6 @@ impl Default for Preferences {
             max_mb: Some(10096),
             jvm_args: "-XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=32M".into(),
             active_account: String::new(),
-            microsoft_client_id: String::new(),
             theme: Theme::Dark,
             hide_status: false,
             show_menu_bar: false,
@@ -185,6 +209,7 @@ impl Default for Preferences {
             check_updates: true,
             update_interval: "Every 24 hours".into(),
             instances_folder: "instances".into(),
+            ftb_app_instances_path: None,
             mods_folder: "mods".into(),
             icons_folder: "icons".into(),
             auto_java_folder: "java".into(),
@@ -237,6 +262,7 @@ impl Default for Preferences {
             assets_server_url: "https://resources.download.minecraft.net/".into(),
             legacy_fml_libs_url: "https://files.prismlauncher.org/fmllibs/".into(),
             user_agent: "PrismLauncher/11.1.1".into(),
+            flame_key_override: String::new(),
             text_editor_path: String::new(),
             mcedit_path: String::new(),
             jprofiler_path: String::new(),
@@ -297,9 +323,18 @@ enum Event {
     LoaderVersions(String, String, Result<Vec<String>>),
     ModResults(String, Result<Vec<modrinth::Project>>),
     ModInstalled(Result<String>),
-    Imported(Result<Instance>),
-    Prompt(DevicePrompt),
-    SignIn(Result<Account>),
+    ModpackBrowser(BrowserEvent),
+    AtlBrowser(AtlBrowserEvent),
+    AtlReview(AtlReviewEvent),
+    FlameBrowser(FlameBrowserEvent),
+    FtbApp(FtbAppEvent),
+    FtbBrowser(FtbBrowserEvent),
+    FlameResolved(Result<(PreparedFlamePack, Vec<FlameResolvedFile>)>),
+    FlameManualMatches(u64, BTreeMap<u32, PathBuf>),
+    ManagedPack(ManagedPackEvent),
+    ModpackPrepared(Result<PreparedArchive>),
+    ModpackInstalled(Result<Instance>),
+    PackExported(Result<()>),
     Log(String),
     Exited(Result<()>),
 }
@@ -392,6 +427,7 @@ struct NewForm {
     name: String,
     group: String,
     icon: String,
+    icon_customized: bool,
     name_customized: bool,
     focus_name: bool,
     show_icon_picker: bool,
@@ -412,11 +448,17 @@ struct NewForm {
     loaders_loading: bool,
 
     // Import tab:
-    archive: Option<PathBuf>,
-    import_url: String,
+    archive: Option<ArchiveInput>,
+    import_location: String,
+    import_error: Option<String>,
 
     // Platform search:
     platform_search: String,
+    modrinth: ModpackBrowser,
+    atl: AtlBrowser,
+    flame: Option<FlameBrowser>,
+    ftb_app: FtbAppBrowser,
+    ftb: FtbBrowser,
 }
 
 impl Default for NewForm {
@@ -426,6 +468,7 @@ impl Default for NewForm {
             name: String::new(),
             group: String::new(),
             icon: "grass".into(),
+            icon_customized: false,
             name_customized: false,
             focus_name: true,
             show_icon_picker: false,
@@ -442,8 +485,52 @@ impl Default for NewForm {
             available_loaders: Vec::new(),
             loaders_loading: false,
             archive: None,
-            import_url: String::new(),
+            import_location: String::new(),
+            import_error: None,
             platform_search: String::new(),
+            modrinth: ModpackBrowser::default(),
+            atl: AtlBrowser::default(),
+            flame: None,
+            ftb_app: FtbAppBrowser::default(),
+            ftb: FtbBrowser::default(),
+        }
+    }
+}
+
+impl NewForm {
+    fn set_archive_input(&mut self, input: ArchiveInput) {
+        match &input {
+            ArchiveInput::Modrinth(project) => {
+                self.tab = NewInstanceTab::Modrinth;
+                self.platform_search = format!("#{project}");
+                self.archive = None;
+                if !self.name_customized {
+                    self.name.clear();
+                }
+            }
+            source => {
+                self.tab = NewInstanceTab::Import;
+                self.import_error = None;
+                self.import_location = match source {
+                    ArchiveInput::Local(path) => path.to_string_lossy().into_owned(),
+                    ArchiveInput::Remote(url) => url.to_string(),
+                    ArchiveInput::CurseForge { project_id, file_id } => {
+                        format!("curseforge://install?addonId={project_id}&fileId={file_id}")
+                    }
+                    ArchiveInput::Modrinth(_) => unreachable!(),
+                };
+                if !self.name_customized {
+                    self.name = source.suggested_name();
+                }
+                if let ArchiveInput::Local(path) = source
+                    && !path.is_file()
+                {
+                    self.import_error = Some("The selected archive does not exist.".into());
+                    self.archive = None;
+                } else {
+                    self.archive = Some(input);
+                }
+            }
         }
     }
 }
@@ -476,6 +563,7 @@ enum Dialog {
     Copy(CopyForm),
     Delete(Instance),
     About(AboutTab),
+    Export(PackExportForm),
 }
 
 struct NotesDraft {
@@ -520,6 +608,7 @@ enum JavaSubTab {
 #[derive(Clone, Copy, PartialEq)]
 enum EditPage {
     Version,
+    ManagedPack,
     Log,
     Mods,
     ResourcePacks,
@@ -787,19 +876,18 @@ pub struct Launcher {
     collapsed: HashSet<String>,
     selected: Option<String>,
     preferences: Preferences,
-    client_id: String,
     versions: Vec<Version>,
     versions_loading: bool,
-    importing: bool,
+    modpack_install: Option<PackInstall>,
+    queued_imports: VecDeque<ArchiveInput>,
     version_error: Option<String>,
     dialog: Option<Dialog>,
     flash: String,
     error: Option<String>,
     log: VecDeque<String>,
     launcher_cancel: Option<Arc<AtomicBool>>,
-    signin_cancel: Option<Arc<AtomicBool>>,
-    prompt: Option<DevicePrompt>,
     selected_editor: Option<String>,
+    managed_pack: Option<ManagedPackEditor>,
     loader_picker: LoaderPicker,
     mods: ModBrowser,
     log_instance: Option<String>,
@@ -837,19 +925,18 @@ impl Launcher {
             accounts: Vec::new(),
             collapsed: HashSet::new(),
             selected: None,
-            client_id: std::env::var(ACCOUNT_ID_ENV).unwrap_or_default(),
             versions: Vec::new(),
             versions_loading: false,
-            importing: false,
+            modpack_install: None,
+            queued_imports: VecDeque::new(),
             version_error: None,
             dialog: None,
             flash: String::new(),
             error: None,
             log: VecDeque::new(),
             launcher_cancel: None,
-            signin_cancel: None,
-            prompt: None,
             selected_editor: None,
+            managed_pack: None,
             loader_picker: LoaderPicker::default(),
             mods: ModBrowser::default(),
             log_instance: None,
@@ -867,11 +954,6 @@ impl Launcher {
         match Preferences::read(&launcher.store.root) {
             Ok(preferences) => launcher.preferences = preferences,
             Err(error) => launcher.show_error(error),
-        }
-        if launcher.client_id.is_empty() {
-            launcher
-                .client_id
-                .clone_from(&launcher.preferences.microsoft_client_id);
         }
         launcher.selected = Some(launcher.preferences.last_instance.clone());
         launcher.reload();
@@ -922,7 +1004,7 @@ impl Launcher {
         if self.selected.as_ref() != Some(&id) {
             self.preferences.last_instance.clone_from(&id);
             self.selected = Some(id);
-            if self.launcher_cancel.is_none() && !self.importing && !self.mods.installing {
+            if self.launcher_cancel.is_none() && self.modpack_install.is_none() && !self.mods.installing {
                 self.flash.clear();
             }
             self.save_preferences();
@@ -953,7 +1035,21 @@ impl Launcher {
 
     fn load_accounts(&mut self) {
         match auth::accounts(&self.store.root) {
-            Ok(accounts) => self.accounts = accounts,
+            Ok(accounts) => {
+                self.accounts = accounts;
+                if !self.preferences.active_account.is_empty()
+                    && !self.accounts.iter().any(|account| {
+                        account.uuid == self.preferences.active_account
+                    })
+                {
+                    self.preferences.active_account = self
+                        .accounts
+                        .first()
+                        .map(|account| account.uuid.clone())
+                        .unwrap_or_default();
+                    self.save_preferences();
+                }
+            }
             Err(error) => self.show_error(error),
         }
     }
@@ -994,26 +1090,6 @@ impl Launcher {
         });
     }
 
-    fn sign_in(&mut self, ctx: &Context) {
-        let (tx, ctx, root, client_id) = (
-            self.tx.clone(),
-            ctx.clone(),
-            self.store.root.clone(),
-            self.client_id.clone(),
-        );
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.signin_cancel = Some(cancelled.clone());
-        self.prompt = None;
-        thread::spawn(move || {
-            let result = auth::sign_in_cancellable(&root, &client_id, &cancelled, |prompt| {
-                let _ = tx.send(Event::Prompt(prompt));
-                ctx.request_repaint();
-            });
-            let _ = tx.send(Event::SignIn(result));
-            ctx.request_repaint();
-        });
-    }
-
     fn launch(&mut self, ctx: &Context, instance: Instance) {
         if self.launcher_cancel.is_some() {
             return;
@@ -1025,19 +1101,13 @@ impl Launcher {
         else {
             self.settings_backup = Some(self.preferences.clone());
             self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
-            self.flash = "Select or add a Microsoft account to launch Minecraft.".into();
+            self.flash = "Add an offline account to launch Minecraft.".into();
             return;
         };
-        if self.client_id.trim().is_empty() {
-            self.settings_backup = Some(self.preferences.clone());
-            self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
-            return;
-        }
-        let (tx, ctx, root, client_id, uuid) = (
+        let (tx, ctx, root, uuid) = (
             self.tx.clone(),
             ctx.clone(),
             self.store.root.clone(),
-            self.client_id.clone(),
             account.uuid.clone(),
         );
         let mut settings = self.preferences.launch_settings();
@@ -1067,7 +1137,7 @@ impl Launcher {
         self.log.clear();
         self.log_instance = Some(instance.id.clone());
         thread::spawn(move || {
-            let result = auth::session(&root, &client_id, &uuid).and_then(|session| {
+            let result = auth::session(&root, &uuid).and_then(|session| {
                 minecraft::launch(&root, &instance, &settings, &session, &cancelled, |line| {
                     let _ = tx.send(Event::Log(line));
                     ctx.request_repaint();
@@ -1094,7 +1164,7 @@ impl Launcher {
                                         versions.iter().find(|v| v.kind == "release")
                                     {
                                         form.version = first_release.id.clone();
-                                        if !form.name_customized {
+                                        if form.tab == NewInstanceTab::Custom && !form.name_customized {
                                             form.name = first_release.id.clone();
                                         }
                                     }
@@ -1144,42 +1214,51 @@ impl Launcher {
                         }
                     }
                 }
-                Event::Imported(result) => {
-                    self.importing = false;
-                    match result {
-                        Ok(instance) => {
-                            self.reload();
-                            self.select(instance.id);
-                            self.flash = format!("Imported {}.", instance.name);
-                        }
-                        Err(error) => {
-                            self.flash = "Import failed.".into();
-                            self.show_error(error);
-                        }
+                Event::ModpackBrowser(event) => {
+                    if let Some(Dialog::New(form)) = &mut self.dialog {
+                        form.modrinth.receive(event, ctx, &self.tx);
                     }
                 }
+                Event::FlameBrowser(event) => {
+                    if let Some(Dialog::New(form)) = &mut self.dialog
+                        && let Some(browser) = &mut form.flame
+                    {
+                        browser.receive(event, ctx, &self.tx);
+                    }
+                }
+                Event::AtlBrowser(event) => {
+                    if let Some(Dialog::New(form)) = &mut self.dialog {
+                        form.atl.receive(event, ctx);
+                    }
+                }
+                Event::AtlReview(event) => self.receive_atlauncher_review(event),
+                Event::FlameResolved(result) => self.finish_curseforge_resolution(ctx, result),
+                Event::FlameManualMatches(id, found) => self.receive_curseforge_matches(id, found),
+                Event::FtbApp(event) => {
+                    if let Some(Dialog::New(form)) = &mut self.dialog {
+                        form.ftb_app.receive(event, ctx);
+                    }
+                }
+                Event::FtbBrowser(event) => {
+                    if let Some(Dialog::New(form)) = &mut self.dialog {
+                        form.ftb.receive(event, ctx);
+                    }
+                }
+                Event::ManagedPack(event) => {
+                    if matches!(self.dialog, Some(Dialog::Edit(..)))
+                        && let Some(editor) = &mut self.managed_pack
+                    {
+                        editor.receive(event);
+                    }
+                }
+                Event::ModpackPrepared(result) => self.finish_archive_preparation(ctx, result),
+                Event::ModpackInstalled(result) => self.finish_modpack_install(result),
+                Event::PackExported(result) => self.finish_pack_export(result),
                 Event::ModInstalled(result) => {
                     self.mods.installing = false;
                     match result {
                         Ok(name) => self.flash = format!("Installed {name}."),
                         Err(error) => self.show_error(error),
-                    }
-                }
-                Event::Prompt(prompt) => self.prompt = Some(prompt),
-                Event::SignIn(result) => {
-                    let cancelled = self
-                        .signin_cancel
-                        .take()
-                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
-                    self.prompt = None;
-                    match result {
-                        Ok(account) => {
-                            self.preferences.active_account = account.uuid;
-                            self.save_preferences();
-                            self.load_accounts();
-                        }
-                        Err(error) if !cancelled => self.show_error(error),
-                        Err(_) => {}
                     }
                 }
                 Event::Log(line) => {
@@ -1243,6 +1322,7 @@ impl Launcher {
                     group,
                     version: latest_release,
                     name: initial_name,
+                    flame: self.curseforge_client().ok().map(FlameBrowser::new),
                     ..Default::default()
                 }));
                 if self.versions.is_empty() {
@@ -1279,6 +1359,13 @@ impl Launcher {
                     Action::Launch => self.launch(ctx, instance),
                     Action::Edit => {
                         self.selected_editor = Some(instance.id.clone());
+                        self.managed_pack = match ManagedPackEditor::open(&instance) {
+                            Ok(editor) => editor,
+                            Err(error) => {
+                                self.show_error(error.context("Read managed pack metadata"));
+                                None
+                            }
+                        };
                         self.loader_picker = LoaderPicker::default();
                         self.mods = ModBrowser {
                             installing: self.mods.installing,
@@ -1344,17 +1431,7 @@ impl Launcher {
                         }
                     }
                     Action::Export => {
-                        let filename = format!("{}.zip", instance.id);
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Prism Launcher", &["zip"])
-                            .set_file_name(&filename)
-                            .save_file()
-                        {
-                            match self.store.export_zip(&instance, &path) {
-                                Ok(()) => self.flash = format!("Exported {}.", instance.name),
-                                Err(error) => self.show_error(error),
-                            }
-                        }
+                        self.dialog = Some(Dialog::Export(PackExportForm::new(instance)));
                     }
                     _ => {}
                 }
@@ -1691,7 +1768,7 @@ impl Launcher {
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             if self.launcher_cancel.is_some()
-                                || self.importing
+                                || self.modpack_install.is_some()
                                 || self.mods.installing
                             {
                                 ui.spinner();
@@ -1880,6 +1957,34 @@ impl Launcher {
         }
     }
 
+    pub(crate) fn queue_imports(&mut self, imports: Vec<ArchiveInput>) {
+        self.queued_imports.extend(imports);
+    }
+
+    fn handle_archive_input(&mut self, ctx: &Context) {
+        if self.modpack_install.is_none() {
+            let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+            for path in dropped.into_iter().filter_map(|file| file.path) {
+                let mut signature = [0_u8; 4];
+                if path.extension().is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("zip") || extension.eq_ignore_ascii_case("mrpack")
+                }) || fs::File::open(&path).and_then(|mut file| file.read_exact(&mut signature)).is_ok()
+                    && signature == [0x50, 0x4b, 0x03, 0x04] && path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("jar"))
+                {
+                    self.queued_imports.push_back(ArchiveInput::Local(path));
+                }
+            }
+        }
+        if self.dialog.is_some() || self.modpack_install.is_some() || self.error.is_some() {
+            return;
+        }
+        let Some(input) = self.queued_imports.pop_front() else { return };
+        self.act(ctx, Action::New);
+        if let Some(Dialog::New(form)) = &mut self.dialog {
+            form.set_archive_input(input);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     fn native_menu_events(&mut self, ctx: &Context) {
         let Some(menu) = &self.native_menu else {
@@ -1979,6 +2084,7 @@ impl Launcher {
             let _ = self.preferences.write(&self.store.root);
         }
         if self.dialog.is_some()
+            || self.modpack_install.is_some()
             || self.error.is_some()
             || ctx.memory(|memory| memory.any_popup_open())
         {
@@ -2009,7 +2115,14 @@ impl Launcher {
         if self.error.take().is_some() {
             return true;
         }
+        if let Some(job) = &self.modpack_install {
+            if job.request_close() {
+                self.modpack_install = None;
+            }
+            return true;
+        }
         match &self.dialog {
+            Some(Dialog::Export(form)) if form.cancel_if_working() => true,
             Some(Dialog::Edit(_, _, notes)) if notes.dirty() => true,
             Some(_) => {
                 self.dialog = None;
@@ -2045,6 +2158,7 @@ impl Launcher {
             Dialog::Copy(_) => ("Copy Instance".into(), "copy-instance", true),
             Dialog::Delete(_) => ("Delete Instance".into(), "delete-instance", false),
             Dialog::About(_) => ("About Prism Launcher (Rust)".into(), "about", false),
+            Dialog::Export(_) => ("Export Instance".into(), "export-instance", true),
         };
         let available = ctx.screen_rect().size();
         let target_max_width = match &dialog {
@@ -2058,6 +2172,7 @@ impl Launcher {
             Dialog::New(_) => 520.0,
             Dialog::Settings(_) => 530.0,
             Dialog::Edit(_, _, _) => 500.0,
+            Dialog::Export(_) => 420.0,
             _ => (available.y - 140.0).max(100.0),
         };
         let width = (available.x - 56.0).clamp(100.0, target_max_width);
@@ -2131,6 +2246,11 @@ impl Launcher {
             }
 
             if close_clicked {
+                if let Dialog::Export(form) = &dialog
+                    && form.cancel_if_working()
+                {
+                    return true;
+                }
                 if matches!(dialog, Dialog::Settings(_)) {
                     if let Some(backup) = self.settings_backup.take() {
                         self.preferences = backup;
@@ -2140,6 +2260,7 @@ impl Launcher {
             }
             match &mut dialog {
                 Dialog::New(form) => self.new_instance(ui, form, body_height),
+                Dialog::Export(form) => self.pack_export_dialog(ui, form, body_height),
                 Dialog::Settings(page) => {
                     self.settings(ui, page, body_height);
                     let mut close_dialog = false;
@@ -2547,6 +2668,7 @@ impl Launcher {
                                     child.add(egui::Label::new(key).truncate());
                                     if resp.clicked() {
                                         form.icon = key.to_string();
+                                        form.icon_customized = true;
                                         form.show_icon_picker = false;
                                     }
                                 }
@@ -2679,6 +2801,9 @@ impl Launcher {
                         (NewInstanceTab::Modrinth, "Modrinth", "modrinth"),
                         (NewInstanceTab::Technic, "Technic", "technic"),
                     ] {
+                        if tab == NewInstanceTab::CurseForge && form.flame.is_none() {
+                            continue;
+                        }
                         let is_selected = form.tab == tab;
                         let (rect, resp) = ui.allocate_exact_size(vec2(140.0, 32.0), Sense::click());
                         let painter = ui.painter().with_clip_rect(rect);
@@ -2716,7 +2841,19 @@ impl Launcher {
                             text_color,
                         );
                         if resp.clicked() {
+                            if form.tab == NewInstanceTab::Ftb && tab != NewInstanceTab::Ftb {
+                                form.ftb.close_page();
+                            }
                             form.tab = tab;
+                            if !form.name_customized {
+                                form.name = match tab {
+                                    NewInstanceTab::Custom => form.version.clone(),
+                                    NewInstanceTab::Import => form.archive.as_ref()
+                                        .map(ArchiveInput::suggested_name)
+                                        .unwrap_or_default(),
+                                    _ => String::new(),
+                                };
+                            }
                         }
                     }
                 });
@@ -2733,10 +2870,50 @@ impl Launcher {
                             enter |= self.render_custom_tab(ui, form);
                         }
                         NewInstanceTab::Import => {
-                            self.render_import_tab(ui, form);
+                            enter |= self.render_import_tab(ui, form);
                         }
                         NewInstanceTab::Modrinth => {
-                            self.render_modrinth_tab(ui, form);
+                            form.modrinth.show(ui, &self.tx, &mut form.platform_search, tab_body_height);
+                            if !form.name_customized {
+                                form.name = form.modrinth.selection()
+                                    .map(|(project, _)| project.title.clone())
+                                    .unwrap_or_default();
+                            }
+                        }
+                        NewInstanceTab::AtLauncher => {
+                            form.atl.show(ui, &self.tx, &mut form.platform_search, tab_body_height);
+                            if !form.name_customized {
+                                form.name = form.atl.selection()
+                                    .map(|(pack, _)| pack.name.clone()).unwrap_or_default();
+                            }
+                        }
+                        NewInstanceTab::CurseForge => {
+                            if let Some(browser) = &mut form.flame {
+                                browser.show(ui, &self.tx, &mut form.platform_search, tab_body_height);
+                                if !form.name_customized {
+                                    form.name = browser.selected_pack()
+                                        .map(|(project, _)| project.name.clone())
+                                        .unwrap_or_default();
+                                }
+                            }
+                        }
+                        NewInstanceTab::FtbAppImport => {
+                            if form.ftb_app.show(ui, &self.tx, &mut form.platform_search,
+                                &mut self.preferences.ftb_app_instances_path, tab_body_height)
+                            {
+                                self.save_preferences();
+                            }
+                            if !form.name_customized {
+                                form.name = form.ftb_app.selection()
+                                    .map(|pack| pack.name.clone()).unwrap_or_default();
+                            }
+                        }
+                        NewInstanceTab::Ftb => {
+                            form.ftb.show(ui, &self.tx, &mut form.platform_search, tab_body_height);
+                            if !form.name_customized {
+                                form.name = form.ftb.selection()
+                                    .map(|(pack, _)| pack.name.clone()).unwrap_or_default();
+                            }
                         }
                         _ => {
                             self.render_platform_tab(ui, form);
@@ -2746,10 +2923,15 @@ impl Launcher {
             },
         );
 
-        let ready = match form.tab {
+        let ready = self.modpack_install.is_none() && match form.tab {
             NewInstanceTab::Custom => !form.name.trim().is_empty() && !form.version.trim().is_empty(),
-            NewInstanceTab::Import => !form.name.trim().is_empty() && form.archive.is_some() && !self.importing,
-            _ => !form.name.trim().is_empty(),
+            NewInstanceTab::Import => form.archive.is_some(),
+            NewInstanceTab::Modrinth => form.modrinth.selection().is_some(),
+            NewInstanceTab::AtLauncher => form.atl.install_selection().is_some(),
+            NewInstanceTab::CurseForge => form.flame.as_ref().and_then(FlameBrowser::selected_pack).is_some(),
+            NewInstanceTab::FtbAppImport => form.ftb_app.selection().is_some(),
+            NewInstanceTab::Ftb => form.ftb.selection().is_some(),
+            _ => false,
         };
 
         let (help, cancel, ok) = dialog_buttons_3(ui, |ui| {
@@ -2762,7 +2944,15 @@ impl Launcher {
         });
 
         if help {
-            ui.ctx().open_url(egui::OpenUrl::new_tab(WIKI));
+            let url = match form.tab {
+                NewInstanceTab::Modrinth => "https://prismlauncher.org/wiki/help-pages/Modrinth-platform",
+                NewInstanceTab::AtLauncher => "https://prismlauncher.org/wiki/help-pages/ATL-platform",
+                NewInstanceTab::CurseForge => "https://prismlauncher.org/wiki/help-pages/Flame-platform",
+                NewInstanceTab::FtbAppImport => "https://prismlauncher.org/wiki/help-pages/FTB-import",
+                NewInstanceTab::Ftb => "https://prismlauncher.org/wiki/help-pages/FTB-platform",
+                _ => WIKI,
+            };
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
         }
         if cancel {
             return false;
@@ -2772,33 +2962,80 @@ impl Launcher {
         }
 
         if form.tab == NewInstanceTab::Import {
-            let Some(path) = form.archive.take() else {
+            let Some(input) = form.archive.take() else {
                 return true;
             };
-            let is_mrpack = path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("mrpack"));
-            let name = (!form.name.trim().is_empty()).then(|| form.name.clone());
-            let (tx, ctx, root, group) = (
-                self.tx.clone(),
-                ui.ctx().clone(),
-                self.store.root.clone(),
-                form.group.clone(),
-            );
-            self.importing = true;
-            self.flash = "Importing instance…".into();
-            thread::spawn(move || {
-                let result = Store::new(root).and_then(|store| {
-                    if is_mrpack {
-                        store.import_mrpack(&path, name.as_deref(), &group)
-                    } else {
-                        store.import_zip(&path, name.as_deref(), &group)
-                    }
-                });
-                let _ = tx.send(Event::Imported(result));
-                ctx.request_repaint();
-            });
+            let name = form.name.trim().to_owned();
+            let group = form.group.clone();
+            let icon = form.icon_customized.then(|| form.icon.clone()).unwrap_or_default();
+            match input {
+                ArchiveInput::Local(path) => self.start_local_import(ui.ctx(), path, name, group, icon),
+                ArchiveInput::Remote(url) => self.confirm_remote_import(url, name, group, icon),
+                ArchiveInput::CurseForge { project_id, file_id } => {
+                    let name = if form.name_customized { name } else { String::new() };
+                    self.import_curseforge_link(ui.ctx(), project_id, file_id, name, group, icon);
+                }
+                ArchiveInput::Modrinth(_) => {
+                    form.set_archive_input(input);
+                    return true;
+                }
+            }
             return false;
+        }
+
+        if form.tab == NewInstanceTab::Modrinth {
+            let Some((project, version)) = form.modrinth.selection() else { return true };
+            let name = if form.name.trim().is_empty() {
+                project.title.clone()
+            } else {
+                form.name.trim().to_owned()
+            };
+            self.start_modrinth_install(
+                ui.ctx(), name, form.group.clone(), form.icon.clone(), project, version,
+            );
+            return false;
+        }
+        if form.tab == NewInstanceTab::CurseForge {
+            let Some((project, version)) = form.flame.as_ref().and_then(FlameBrowser::selected_pack) else {
+                return true;
+            };
+            let name = if form.name.trim().is_empty() {
+                project.name.clone()
+            } else {
+                form.name.trim().to_owned()
+            };
+            self.start_curseforge_install(
+                ui.ctx(), name, form.group.clone(),
+                form.icon_customized.then(|| form.icon.clone()).unwrap_or_default(),
+                project, version,
+            );
+            return false;
+        }
+        if form.tab == NewInstanceTab::AtLauncher {
+            let Some((pack, release, source)) = form.atl.install_selection() else { return true };
+            let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
+            let icon = form.icon_customized.then(|| form.icon.clone()).unwrap_or_default();
+            self.start_atlauncher_install(
+                ui.ctx(), name, form.group.clone(), icon, pack.clone(), release.clone(), source.clone(),
+            );
+            return false;
+        }
+        if form.tab == NewInstanceTab::FtbAppImport {
+            let Some(pack) = form.ftb_app.selection() else { return true };
+            let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
+            let icon = form.icon_customized.then(|| form.icon.clone());
+            self.start_ftb_app_import(ui.ctx(), pack.clone(), name, form.group.clone(), icon);
+            return false;
+        }
+        if form.tab == NewInstanceTab::Ftb {
+            let Some((pack, release)) = form.ftb.selection() else { return true };
+            let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
+            let icon = form.icon_customized.then(|| form.icon.clone()).unwrap_or_default();
+            self.start_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), release.clone());
+            return false;
+        }
+        if form.tab != NewInstanceTab::Custom {
+            return true;
         }
 
         let result = self
@@ -3092,55 +3329,61 @@ impl Launcher {
             .collect()
     }
 
-    fn render_import_tab(&mut self, ui: &mut Ui, form: &mut NewForm) {
+    fn render_import_tab(&mut self, ui: &mut Ui, form: &mut NewForm) -> bool {
         ui.label(RichText::new("Import from Zip or Modpack").size(16.0).strong());
         ui.add_space(6.0);
-        ui.label("Import an existing Prism Launcher ZIP archive or a Modrinth modpack (.mrpack).");
+        ui.label("Import a Prism Launcher ZIP, Modrinth modpack, or CurseForge pack.");
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        let mut enter = false;
+        let changed = ui.horizontal(|ui| {
+            let location = ui.add(
+                egui::TextEdit::singleline(&mut form.import_location)
+                    .hint_text("Archive path or URL")
+                    .desired_width((ui.available_width() - 90.0).max(100.0)),
+            );
+            enter = pressed_enter(ui, &location);
             if ui.button("Browse...").clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Instance archives", &["zip", "mrpack"])
                     .pick_file()
             {
-                if form.name.is_empty() {
-                    if let Some(stem) = path.file_stem() {
-                        form.name = stem.to_string_lossy().to_string();
+                form.import_location = path.to_string_lossy().into_owned();
+                form.archive = Some(ArchiveInput::Local(path));
+                form.import_error = None;
+                true
+            } else if location.changed() {
+                form.import_error = None;
+                form.archive = if form.import_location.trim().is_empty() {
+                    None
+                } else {
+                    match ArchiveInput::parse(form.import_location.trim().into()) {
+                        Ok(ArchiveInput::Local(path)) if !path.is_file() => None,
+                        Ok(input) => Some(input),
+                        Err(error) => {
+                            form.import_error = Some(format!("{error:#}"));
+                            None
+                        }
                     }
-                }
-                form.archive = Some(path);
-            }
-            if let Some(path) = &form.archive {
-                ui.label(path.file_name().unwrap_or_default().to_string_lossy());
+                };
+                true
             } else {
-                ui.colored_label(Color32::from_rgb(150, 150, 150), "No file chosen");
+                false
             }
-        });
-        ui.add_space(8.0);
-        ui.label("Or import from URL:");
-        ui.add(egui::TextEdit::singleline(&mut form.import_url).hint_text("https://...").desired_width(ui.available_width() - 10.0));
-    }
-
-    fn render_modrinth_tab(&mut self, ui: &mut Ui, form: &mut NewForm) {
-        ui.label(RichText::new("Modrinth Modpacks").size(16.0).strong());
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut form.platform_search).hint_text("Search Modrinth modpacks...").desired_width(ui.available_width() - 80.0));
-            if ui.button("Search").clicked() {
-                self.flash = "Searching Modrinth modpacks…".into();
-            }
-        });
-        ui.add_space(8.0);
-        ui.label("Browse and install thousands of community modpacks directly from Modrinth.");
+        }).inner;
+        if changed && !form.name_customized {
+            form.name = form.archive.as_ref().map(ArchiveInput::suggested_name)
+                .unwrap_or_default();
+        }
+        if let Some(error) = &form.import_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        enter
     }
 
     fn render_platform_tab(&mut self, ui: &mut Ui, form: &mut NewForm) {
         let name = match form.tab {
-            NewInstanceTab::AtLauncher => "ATLauncher",
             NewInstanceTab::CurseForge => "CurseForge",
-            NewInstanceTab::Ftb => "Feed The Beast (FTB)",
             NewInstanceTab::FtbLegacy => "FTB Legacy",
-            NewInstanceTab::FtbAppImport => "FTB App Import",
             NewInstanceTab::Technic => "Technic",
             _ => "Modpack Platform",
         };
@@ -3818,8 +4061,7 @@ impl Launcher {
                                 ui.painter().image(texture.id(), icon_rect, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                             }
                             ui.painter().text(pos2(rect.min.x + 30.0, rect.center().y), Align2::LEFT_CENTER, &account.username, FontId::proportional(13.0), text_color);
-                            let acct_type = if account.uuid.starts_with("offline") { "Offline" } else { "MSA" };
-                            ui.painter().text(pos2(rect.min.x + 180.0, rect.center().y), Align2::LEFT_CENTER, acct_type, FontId::proportional(13.0), text_color);
+                            ui.painter().text(pos2(rect.min.x + 180.0, rect.center().y), Align2::LEFT_CENTER, "Offline", FontId::proportional(13.0), text_color);
                             let status = if is_default { "Default ★" } else { "Ready" };
                             ui.painter().text(pos2(rect.min.x + 240.0, rect.center().y), Align2::LEFT_CENTER, status, FontId::proportional(13.0), text_color);
                             if resp.clicked() {
@@ -3836,11 +4078,13 @@ impl Launcher {
                             if ui.button("Add").clicked() && !self.offline_name_input.trim().is_empty() {
                                 match auth::add_offline(&self.store.root, &self.offline_name_input) {
                                     Ok(acc) => {
-                                        if self.preferences.active_account.is_empty() {
+                                        self.load_accounts();
+                                        if !self.accounts.iter().any(|account| {
+                                            account.uuid == self.preferences.active_account
+                                        }) {
                                             self.preferences.active_account = acc.uuid;
                                             self.save_preferences();
                                         }
-                                        self.load_accounts();
                                         self.offline_name_input.clear();
                                         self.show_offline_account_input = false;
                                         self.flash = "Offline account added.".into();
@@ -3854,25 +4098,11 @@ impl Launcher {
                         });
                     });
                 }
-                if let Some(prompt) = &self.prompt {
-                    ui.add_space(8.0);
-                    ui.label("Enter this code in your browser to sign in.");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.monospace(&prompt.user_code);
-                        if ui.button("Copy Code").clicked() {
-                            ui.ctx().copy_text(prompt.user_code.clone());
-                        }
-                        ui.hyperlink_to("Open Microsoft Sign-In", &prompt.verification_url);
-                    });
-                }
             });
             ui.add_space(8.0);
             // Right action buttons column
             ui.vertical(|ui| {
                 ui.set_width(130.0);
-                if ui.add_sized([128.0, 24.0], egui::Button::new("Add Microsoft")).clicked() {
-                    self.sign_in(ui.ctx());
-                }
                 if ui.add_sized([128.0, 24.0], egui::Button::new("Add Offline")).clicked() {
                     self.show_offline_account_input = true;
                 }
@@ -3968,6 +4198,25 @@ impl Launcher {
         group_box(ui, "User Agent", |ui| {
             ui.add(egui::TextEdit::singleline(&mut self.preferences.user_agent).desired_width(ui.available_width()));
         });
+        ui.add_space(8.0);
+        group_box(ui, "CurseForge", |ui| {
+            ui.label("API Key");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preferences.flame_key_override)
+                    .password(true)
+                    .hint_text("Use Default")
+                    .desired_width(ui.available_width()),
+            );
+        });
+    }
+
+    fn curseforge_client(&self) -> Result<CurseForgeClient> {
+        let key = self.preferences.flame_key_override.trim();
+        if key.is_empty() {
+            CurseForgeClient::from_config()
+        } else {
+            CurseForgeClient::new(key)
+        }
     }
 
     fn tools_settings(&mut self, ui: &mut Ui) {
@@ -4079,6 +4328,7 @@ impl Launcher {
                     ui.set_width(126.0);
                     for (section, label) in [
                         (EditPage::Version, "Version"),
+                        (EditPage::ManagedPack, "Managed Pack"),
                         (EditPage::Log, "Minecraft Log"),
                         (EditPage::Mods, "Mods"),
                         (EditPage::ResourcePacks, "Resource Packs"),
@@ -4087,6 +4337,9 @@ impl Launcher {
                         (EditPage::Screenshots, "Screenshots"),
                         (EditPage::Notes, "Notes"),
                     ] {
+                        if section == EditPage::ManagedPack && self.managed_pack.is_none() {
+                            continue;
+                        }
                         page_tab(ui, page, section, label);
                     }
                 });
@@ -4097,6 +4350,7 @@ impl Launcher {
                     ui.set_width(ui.available_width());
                     let page_id = match page {
                         EditPage::Version => "edit_version",
+                        EditPage::ManagedPack => "edit_managed_pack",
                         EditPage::Log => "edit_log",
                         EditPage::Mods => "edit_mods",
                         EditPage::ResourcePacks => "edit_resourcepacks",
@@ -4136,6 +4390,7 @@ impl Launcher {
                                     }
                                     self.loader_settings(ui, instance);
                                 }
+                                EditPage::ManagedPack => self.managed_pack_page(ui, instance),
                                 EditPage::Log => self.game_log(ui, instance),
                                 EditPage::Notes => {
                                     ui.heading("Notes");
@@ -4499,6 +4754,7 @@ impl Launcher {
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
+        self.handle_archive_input(ctx);
         self.protect_dialog_on_close(ctx);
         self.shortcuts(ctx);
         #[cfg(target_os = "macos")]
@@ -4533,6 +4789,7 @@ impl eframe::App for Launcher {
             .show(ctx, |ui| self.instance_tools(ui));
         egui::CentralPanel::default().show(ctx, |ui| self.instance_grid(ui));
         self.show_dialog(ctx);
+        self.show_modpack_install(ctx);
         self.show_error_dialog(ctx);
     }
 }

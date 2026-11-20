@@ -1,0 +1,568 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use super::{Context, Event, RichText, Ui, egui, mpsc, pressed_enter, thread};
+use crate::modrinth::{self, PackFilters, PackProject, PackSearchPage, PackSort, PackVersion};
+
+pub(super) const SEARCH_DELAY: Duration = Duration::from_millis(350);
+static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) enum BrowserEvent {
+    Search(u64, anyhow::Result<PackSearchPage>),
+    Versions(u64, anyhow::Result<Vec<PackVersion>>),
+    Details(u64, anyhow::Result<PackProject>),
+    Categories(u64, anyhow::Result<Vec<String>>),
+    Icon(String, u64, anyhow::Result<image::RgbaImage>),
+}
+
+#[derive(Default)]
+pub(super) enum Request<T> {
+    #[default]
+    Idle,
+    Loading(u64),
+    Ready(T),
+    Failed(String),
+}
+
+impl<T> Request<T> {
+    pub(super) fn receive(&mut self, id: u64, result: anyhow::Result<T>) {
+        if matches!(self, Self::Loading(expected) if *expected == id) {
+            *self = match result {
+                Ok(value) => Self::Ready(value),
+                Err(error) => Self::Failed(format!("{error:#}")),
+            };
+        }
+    }
+
+    pub(super) fn ready(&self) -> Option<&T> {
+        match self {
+            Self::Ready(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+struct Selection {
+    project_id: String,
+    details: Request<PackProject>,
+    versions: Request<Vec<PackVersion>>,
+    version_index: usize,
+}
+
+#[derive(Default)]
+pub(super) struct ModpackBrowser {
+    query: Option<String>,
+    deadline: Option<Instant>,
+    sort: PackSort,
+    filters_open: bool,
+    filters: PackFilters,
+    minecraft_filter: String,
+    categories: Request<Vec<String>>,
+    icons: HashMap<String, Request<egui::TextureHandle>>,
+    packs: Vec<PackProject>,
+    next_offset: Option<usize>,
+    search_offset: usize,
+    search: Request<()>,
+    selection: Option<Selection>,
+}
+
+impl ModpackBrowser {
+    pub(super) fn selection(&self) -> Option<(&PackProject, &PackVersion)> {
+        let selection = self.selection.as_ref()?;
+        let project = self
+            .packs
+            .iter()
+            .find(|pack| pack.id == selection.project_id)?;
+        let version = selection.versions.ready()?.get(selection.version_index)?;
+        Some((selection.details.ready().unwrap_or(project), version))
+    }
+
+    pub(super) fn receive(&mut self, event: BrowserEvent, ctx: &Context, tx: &mpsc::Sender<Event>) {
+        match event {
+            BrowserEvent::Search(id, result) if matches!(self.search, Request::Loading(expected) if expected == id) =>
+            {
+                let packs = result.map(|page| {
+                    let next_offset = page.next_offset;
+                    let total = page.total;
+                    for pack in page.packs {
+                        if !self.packs.iter().any(|old| old.id == pack.id) {
+                            self.packs.push(pack);
+                        }
+                    }
+                    if page.direct_match && self.packs.len() == 1 {
+                        self.select(ctx, tx, self.packs[0].id.clone());
+                    }
+                    self.next_offset = next_offset.filter(|_| self.packs.len() < total);
+                });
+                self.search.receive(id, packs);
+            }
+            BrowserEvent::Search(..) => {}
+            BrowserEvent::Versions(id, result) => {
+                if let Some(selection) = &mut self.selection {
+                    selection.versions.receive(id, result);
+                }
+            }
+            BrowserEvent::Details(id, result) => {
+                if let Some(selection) = &mut self.selection {
+                    selection.details.receive(id, result);
+                }
+            }
+            BrowserEvent::Categories(id, result) => self.categories.receive(id, result),
+            BrowserEvent::Icon(url, id, result) => {
+                if let Some(request @ Request::Loading(_)) = self.icons.get_mut(&url) {
+                    if matches!(request, Request::Loading(expected) if *expected == id) {
+                        request.receive(
+                            id,
+                            result.map(|rgba| {
+                                let size = [rgba.width() as usize, rgba.height() as usize];
+                                let pixels =
+                                    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                                ctx.load_texture(url, pixels, egui::TextureOptions::LINEAR)
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        tx: &mpsc::Sender<Event>,
+        query: &mut String,
+        height: f32,
+    ) {
+        let ctx = ui.ctx().clone();
+        let old_sort = self.sort;
+        let old_filters = self.filters.clone();
+        let mut submit_query = false;
+        ui.horizontal(|ui| {
+            if ui.button("Filter options").clicked() {
+                self.filters_open = !self.filters_open;
+            }
+            let search = ui.add(
+                egui::TextEdit::singleline(query)
+                    .hint_text("Search and filter...")
+                    .desired_width(ui.available_width()),
+            );
+            submit_query = pressed_enter(ui, &search);
+        });
+
+        let height = (height - 70.0).max(146.0);
+        let mut picked = None;
+        let mut fetch_next = false;
+        let mut visible_icons = Vec::new();
+        let query_changed = self.query.as_deref() != Some(query);
+        ui.columns(if self.filters_open { 3 } else { 2 }, |columns| {
+            let panels = if self.filters_open {
+                self.filter_panel(&mut columns[0], height);
+                &mut columns[1..]
+            } else {
+                columns
+            };
+            let (projects, details) = panels.split_at_mut(1);
+            let projects = &mut projects[0];
+            let details = &mut details[0];
+
+            egui::ScrollArea::vertical()
+                .id_salt("modrinth_pack_search")
+                .min_scrolled_height(height)
+                .max_height(height)
+                .auto_shrink([false; 2])
+                .show(projects, |ui| {
+                    if !query_changed {
+                        self.project_rows(ui, &mut picked, &mut visible_icons);
+                    }
+                    match &self.search {
+                        Request::Loading(_) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Searching Modrinth…");
+                            });
+                        }
+                        Request::Failed(error) => {
+                            ui.label(error);
+                            fetch_next = ui.button("Retry").clicked();
+                        }
+                        Request::Ready(()) if self.packs.is_empty() => {
+                            ui.label("No modpacks found.");
+                        }
+                        Request::Ready(()) if self.next_offset.is_some() => {
+                            fetch_next = ui.button("Load more").clicked();
+                        }
+                        _ => {}
+                    }
+                });
+
+            egui::ScrollArea::vertical()
+                .id_salt("modrinth_pack_description")
+                .min_scrolled_height(height)
+                .max_height(height)
+                .auto_shrink([false; 2])
+                .show(details, |ui| {
+                    if !query_changed {
+                        self.project_description(ui);
+                    }
+                });
+        });
+
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("modrinth_pack_sort")
+                .selected_text(self.sort.label())
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    for sort in PackSort::ALL {
+                        ui.selectable_value(&mut self.sort, sort, sort.label());
+                    }
+                });
+            ui.label("Version selected:");
+            self.version_picker(ui);
+        });
+
+        if ui.is_sizing_pass() {
+            return;
+        }
+
+        let in_flight = self
+            .icons
+            .values()
+            .filter(|request| matches!(request, Request::Loading(_)))
+            .count();
+        for url in visible_icons
+            .into_iter()
+            .take(4_usize.saturating_sub(in_flight))
+        {
+            self.icons.entry(url.clone()).or_insert_with(|| {
+                spawn(&ctx, tx, move |id| {
+                    let icon = modrinth::pack_icon(&url)
+                        .map(|image| image::imageops::thumbnail(&image, 96, 96));
+                    BrowserEvent::Icon(url, id, icon)
+                })
+            });
+        }
+
+        if self.filters_open && matches!(self.categories, Request::Idle) {
+            self.categories = spawn(&ctx, tx, |id| {
+                BrowserEvent::Categories(id, modrinth::pack_categories())
+            });
+        }
+        let initial = self.query.is_none();
+        if query_changed || old_sort != self.sort || old_filters != self.filters {
+            self.query = Some(query.clone());
+            self.packs.clear();
+            self.selection = None;
+            self.search = Request::Idle;
+            self.next_offset = None;
+            self.deadline = Some(
+                Instant::now()
+                    + if initial || old_sort != self.sort || old_filters != self.filters {
+                        Duration::ZERO
+                    } else {
+                        SEARCH_DELAY
+                    },
+            );
+        }
+        if submit_query
+            || self
+                .deadline
+                .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            self.start_search(&ctx, tx, 0);
+        } else if let Some(deadline) = self.deadline {
+            ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+        } else if fetch_next {
+            let offset = self.next_offset.unwrap_or(self.search_offset);
+            self.start_search(&ctx, tx, offset);
+        } else if let Some(project) = picked {
+            self.select(&ctx, tx, project);
+        }
+    }
+
+    fn start_search(&mut self, ctx: &Context, tx: &mpsc::Sender<Event>, offset: usize) {
+        if offset == 0 {
+            self.packs.clear();
+            self.selection = None;
+            self.next_offset = None;
+        }
+        self.deadline = None;
+        self.search_offset = offset;
+        let query = self.query.clone().unwrap_or_default();
+        let sort = self.sort;
+        let filters = self.filters.clone();
+        self.search = spawn(ctx, tx, move |id| {
+            BrowserEvent::Search(id, modrinth::search_packs(&query, sort, &filters, offset))
+        });
+    }
+
+    fn select(&mut self, ctx: &Context, tx: &mpsc::Sender<Event>, project_id: String) {
+        let details_id = project_id.clone();
+        let details = spawn(ctx, tx, move |id| {
+            BrowserEvent::Details(id, modrinth::pack_details(&details_id))
+        });
+        let versions_id = project_id.clone();
+        let filters = self.filters.clone();
+        let versions = spawn(ctx, tx, move |id| {
+            BrowserEvent::Versions(id, modrinth::pack_versions(&versions_id, &filters))
+        });
+        self.selection = Some(Selection {
+            project_id,
+            details,
+            versions,
+            version_index: 0,
+        });
+    }
+
+    fn project_rows(
+        &self,
+        ui: &mut Ui,
+        picked: &mut Option<String>,
+        visible_icons: &mut Vec<String>,
+    ) {
+        for pack in &self.packs {
+            let selected = self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.project_id == pack.id);
+            ui.push_id(&pack.id, |ui| {
+                let label = if let Some(author) = &pack.author {
+                    format!("{}\nby {author}", pack.title)
+                } else {
+                    pack.title.clone()
+                };
+                let icon = pack
+                    .icon_url
+                    .as_ref()
+                    .and_then(|url| self.icons.get(url))
+                    .and_then(Request::ready);
+                let button = if let Some(icon) = icon {
+                    egui::Button::image_and_text(
+                        egui::Image::new((icon.id(), egui::vec2(48.0, 48.0))),
+                        label,
+                    )
+                } else {
+                    egui::Button::new(label)
+                };
+                let row = ui.add_sized(
+                    [ui.available_width(), 58.0],
+                    button.selected(selected).wrap(),
+                );
+                if row.clicked() && !selected {
+                    *picked = Some(pack.id.clone());
+                }
+                if ui.is_rect_visible(row.rect)
+                    && let Some(url) = &pack.icon_url
+                    && !self.icons.contains_key(url)
+                {
+                    visible_icons.push(url.clone());
+                }
+                row.on_hover_text(&pack.description);
+            });
+        }
+    }
+
+    fn project_description(&self, ui: &mut Ui) {
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        let Some(hit) = self
+            .packs
+            .iter()
+            .find(|pack| pack.id == selection.project_id)
+        else {
+            return;
+        };
+        let pack = selection.details.ready().unwrap_or(hit);
+        let slug = pack.slug.as_deref().unwrap_or(&pack.id);
+        ui.hyperlink_to(&pack.title, format!("https://modrinth.com/mod/{slug}"));
+        let author = pack.author.as_ref().or(hit.author.as_ref());
+        if let Some(author) = author {
+            ui.label(format!("by {author}"));
+        }
+        if pack.status.as_deref() == Some("archived") {
+            ui.label(RichText::new(
+                "This project has been archived. It will not receive any further updates unless the author decides to unarchive the project."
+            ).strong());
+        }
+        if !pack.donation_urls.is_empty() {
+            ui.label("Donate information");
+            ui.horizontal_wrapped(|ui| {
+                for donation in &pack.donation_urls {
+                    if donation.url.starts_with("https://") || donation.url.starts_with("http://") {
+                        ui.hyperlink_to(&donation.platform, &donation.url);
+                    }
+                }
+            });
+        }
+        ui.separator();
+        ui.label(&pack.description);
+        if let Some(body) = &pack.body {
+            ui.label(body);
+        }
+        for (label, url) in [
+            ("Issues", &pack.issues_url),
+            ("Wiki", &pack.wiki_url),
+            ("Source code", &pack.source_url),
+            ("Discord", &pack.discord_url),
+        ] {
+            if let Some(url) = url
+                .as_ref()
+                .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+            {
+                ui.hyperlink_to(label, url);
+            }
+        }
+        if let Request::Failed(error) = &selection.details {
+            ui.label(error);
+        }
+    }
+
+    fn version_picker(&mut self, ui: &mut Ui) {
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        let label = match &selection.versions {
+            Request::Ready(versions) => versions
+                .get(selection.version_index)
+                .map(PackVersion::display_name)
+                .unwrap_or_else(|| "No matching versions".into()),
+            Request::Loading(_) => "Loading versions…".into(),
+            Request::Failed(error) => {
+                ui.label("Unable to load versions").on_hover_text(error);
+                return;
+            }
+            Request::Idle => return,
+        };
+        if let Request::Ready(versions) = &selection.versions {
+            egui::ComboBox::from_id_salt("modrinth_pack_versions")
+                .selected_text(label)
+                .width(ui.available_width())
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for (index, version) in versions.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut selection.version_index,
+                            index,
+                            version.display_name(),
+                        );
+                    }
+                });
+        } else {
+            ui.label(label);
+        }
+    }
+
+    fn filter_panel(&mut self, ui: &mut Ui, height: f32) {
+        egui::ScrollArea::vertical()
+            .id_salt("modrinth_pack_filters")
+            .min_scrolled_height(height)
+            .max_height(height)
+            .show(ui, |ui| {
+                ui.label("Minecraft version");
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.minecraft_filter)
+                        .hint_text("Any version")
+                        .desired_width(ui.available_width()),
+                );
+                if response.lost_focus() {
+                    self.filters.minecraft_versions = self
+                        .minecraft_filter
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect();
+                }
+                ui.separator();
+                ui.label("Mod loaders");
+                for (label, key) in [
+                    ("Fabric", "fabric"),
+                    ("Forge", "forge"),
+                    ("NeoForge", "neoforge"),
+                    ("Quilt", "quilt"),
+                ] {
+                    toggle_filter(ui, &mut self.filters.loaders, label, key);
+                }
+                ui.separator();
+                ui.label("Release type");
+                for (label, key) in [
+                    ("Release", "release"),
+                    ("Beta", "beta"),
+                    ("Alpha", "alpha"),
+                    ("Unknown", "unknown"),
+                ] {
+                    toggle_filter(ui, &mut self.filters.release_types, label, key);
+                }
+                ui.checkbox(&mut self.filters.open_source, "Open source only");
+                ui.separator();
+                ui.label("Categories");
+                match &self.categories {
+                    Request::Ready(categories) => {
+                        for category in categories {
+                            toggle_filter(ui, &mut self.filters.categories, category, category);
+                        }
+                    }
+                    Request::Failed(error) => {
+                        ui.label(error);
+                        if ui.button("Retry").clicked() {
+                            self.categories = Request::Idle;
+                        }
+                    }
+                    _ => {
+                        ui.spinner();
+                    }
+                }
+            });
+    }
+}
+
+pub(super) fn toggle_filter(ui: &mut Ui, filters: &mut Vec<String>, label: &str, key: &str) {
+    let mut enabled = filters.iter().any(|filter| filter == key);
+    if ui.checkbox(&mut enabled, label).changed() {
+        if enabled {
+            filters.push(key.into());
+        } else {
+            filters.retain(|filter| filter != key);
+        }
+    }
+}
+
+fn spawn<T>(
+    ctx: &Context,
+    tx: &mpsc::Sender<Event>,
+    work: impl FnOnce(u64) -> BrowserEvent + Send + 'static,
+) -> Request<T> {
+    spawn_request(ctx, tx, move |id| Event::ModpackBrowser(work(id)))
+}
+
+pub(super) fn next_request_id() -> u64 {
+    REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(super) fn spawn_request<T>(
+    ctx: &Context,
+    tx: &mpsc::Sender<Event>,
+    work: impl FnOnce(u64) -> Event + Send + 'static,
+) -> Request<T> {
+    let id = next_request_id();
+    let (ctx, tx) = (ctx.clone(), tx.clone());
+    thread::spawn(move || {
+        let _ = tx.send(work(id));
+        ctx.request_repaint();
+    });
+    Request::Loading(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Request;
+
+    #[test]
+    fn superseded_requests_cannot_replace_active_results() {
+        let mut slot = Request::Loading(2);
+        slot.receive(1, Ok("stale"));
+        assert!(matches!(slot, Request::Loading(2)));
+        slot.receive(2, Ok("current"));
+        slot.receive(1, Err(anyhow::anyhow!("late error")));
+        assert_eq!(slot.ready(), Some(&"current"));
+    }
+}

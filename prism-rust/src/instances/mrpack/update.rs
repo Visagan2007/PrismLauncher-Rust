@@ -1,0 +1,612 @@
+use super::*;
+use crate::instances::{copy_directory, load_instance, write_config_value};
+
+pub struct MrpackUpdateOptions<'a> {
+    pub name: Option<&'a str>,
+    pub managed: Option<MrpackOrigin<'a>>,
+    pub enabled_optional: &'a [String],
+    pub allow_untrusted: bool,
+    pub keep_saves: bool,
+    pub allow_missing_index: bool,
+    pub cancelled: Option<&'a AtomicBool>,
+    pub on_progress: Option<&'a dyn Fn(usize, usize)>,
+}
+
+impl Store {
+    pub fn update_mrpack(
+        &self,
+        instance: &Instance,
+        mut pack: PreparedMrpack,
+        options: MrpackUpdateOptions<'_>,
+    ) -> Result<Instance> {
+        check_cancelled(options.cancelled)?;
+        ensure!(
+            options.allow_untrusted || pack.untrusted_files.is_empty(),
+            "The Modrinth pack contains files that require approval"
+        );
+        let _lock = self.lock()?;
+        let source = self.checked_instance(instance)?;
+        let group = self.read_groups()?.group_for(&instance.id);
+        let original = load_instance(instance.id.clone(), source.clone(), group)?;
+        let config = read_config(&source)?;
+        ensure!(
+            config
+                .get("ManagedPackType")
+                .is_none_or(|provider| matches!(provider.as_str(), "" | "modrinth")),
+            "The instance tracks a different modpack provider"
+        );
+        let old_project = config.get("ManagedPackID").unwrap_or_default();
+        if let Some(origin) = &options.managed {
+            ensure!(
+                old_project.is_empty() || old_project == origin.project_id,
+                "This update belongs to a different Modrinth project"
+            );
+        }
+        let old_index = read_update_index(&source, options.allow_missing_index)?;
+        let name = options.name.unwrap_or(&original.name);
+        validate_label("Modrinth pack name", name)?;
+        let (version, loader) = pack_dependencies(&pack.index.dependencies)?;
+        let paths = download_paths(&pack.downloads, options.enabled_optional)?;
+
+        let initial = snapshot_directory(&source, options.cancelled)?;
+        let replacement = self.stage()?;
+        copy_directory(&source, replacement.path())?;
+        check_cancelled(options.cancelled)?;
+        let game_name = original
+            .checked_game_dir()?
+            .file_name()
+            .context("Minecraft directory has no name")?
+            .to_owned();
+        let game = replacement.path().join(game_name);
+        fs::create_dir_all(&game)?;
+        let provenance = replacement.path().join("mrpack");
+        let (obsolete, reusable) = match old_index {
+            Some(index) => old_files(index, &provenance, &game, &options)?,
+            None => (BTreeSet::new(), BTreeMap::new()),
+        };
+
+        let overlay = self.stage()?;
+        let overlay_game = overlay.path().join("minecraft");
+        fs::create_dir(&overlay_game)?;
+        let mut inventories = Vec::new();
+        for layer in ["overrides", "client-overrides"] {
+            let entries =
+                apply_overrides(&mut pack.archive, &overlay_game, layer, options.cancelled)?;
+            if let Some(entries) = entries {
+                let included = entries
+                    .lines()
+                    .filter(|path| !protected_save(Path::new(path), &options));
+                inventories.push((layer, included.collect::<Vec<_>>().join("\n")));
+            }
+        }
+
+        let mut client = None;
+        let downloads = pack
+            .downloads
+            .iter()
+            .zip(paths)
+            .filter(|(_, path)| !protected_save(path, &options));
+        let count = downloads.clone().count();
+        if let Some(progress) = options.on_progress {
+            progress(0, count);
+        }
+        for (finished, (item, path)) in downloads.enumerate() {
+            check_cancelled(options.cancelled)?;
+            let destination = overlay_game.join(&path);
+            let key = item.sha512.to_ascii_lowercase();
+            if let Some(old) = reusable.get(&key) {
+                let old = game.join(old);
+                if let Some(size) = item.size {
+                    ensure!(
+                        fs::metadata(&old)?.len() == size,
+                        "Size mismatch for {}",
+                        item.path
+                    );
+                }
+                fs::create_dir_all(
+                    destination
+                        .parent()
+                        .context("Download has no parent directory")?,
+                )?;
+                fs::copy(old, &destination)?;
+            } else {
+                let downloader = match &mut client {
+                    Some(client) => client,
+                    None => client.insert(download_client(options.allow_untrusted)?),
+                };
+                download(downloader, &destination, item, options.cancelled)?;
+            }
+            if let Some(progress) = options.on_progress {
+                progress(finished + 1, count);
+            }
+        }
+
+        for path in obsolete {
+            check_cancelled(options.cancelled)?;
+            let file = game.join(path);
+            if let Ok(metadata) = fs::symlink_metadata(&file) {
+                ensure!(
+                    metadata.is_file(),
+                    "Tracked Modrinth path is no longer a regular file"
+                );
+                fs::remove_file(file)?;
+            }
+        }
+        for path in snapshot_directory(&overlay_game, options.cancelled)?.into_keys() {
+            if protected_save(&path, &options) || !overlay_game.join(&path).is_file() {
+                continue;
+            }
+            let target = game.join(&path);
+            ensure!(
+                matches!(fs::symlink_metadata(&target), Err(error) if error.kind() == io::ErrorKind::NotFound),
+                "Modrinth update would overwrite an untracked file at {}",
+                path.display()
+            );
+            fs::create_dir_all(
+                target
+                    .parent()
+                    .context("Update file has no parent directory")?,
+            )?;
+            fs::rename(overlay_game.join(&path), target)?;
+        }
+
+        fs::create_dir_all(&provenance)?;
+        fs::write(provenance.join(INDEX_NAME), &pack.raw)?;
+        for layer in ["overrides", "client-overrides"] {
+            let inventory = provenance.join(format!("{layer}.txt"));
+            if let Some((_, entries)) = inventories.iter().find(|(name, _)| *name == layer) {
+                let suffix = if entries.is_empty() { "" } else { "\n" };
+                fs::write(inventory, format!("{entries}{suffix}"))?;
+            } else if inventory.exists() {
+                fs::remove_file(inventory)?;
+            }
+        }
+        update_profile(replacement.path(), version, loader)?;
+        write_config_value(replacement.path(), "name", name)?;
+        let retained_origin = (!old_project.is_empty()).then_some(MrpackOrigin {
+            project_id: &old_project,
+            version_id: "",
+            version_name: "",
+        });
+        write_pack_settings(
+            replacement.path(),
+            name,
+            &pack.index,
+            options.managed.or(retained_origin),
+        )?;
+        let updated = load_instance(
+            instance.id.clone(),
+            replacement.path().to_owned(),
+            original.group,
+        )?;
+        ensure!(
+            initial == snapshot_directory(&source, options.cancelled)?,
+            "The instance changed during the Modrinth update. Try again."
+        );
+        check_cancelled(options.cancelled)?;
+        self.replace_mrpack_instance(replacement.path(), &source)?;
+        Ok(Instance {
+            path: source,
+            ..updated
+        })
+    }
+
+    fn replace_mrpack_instance(&self, replacement: &Path, source: &Path) -> Result<()> {
+        let backup = self.stage()?;
+        let original = backup.path().join("previous-instance");
+        let instance_id = source
+            .file_name()
+            .and_then(|id| id.to_str())
+            .context("Invalid instance folder ID")?;
+        let mut marker = File::create(backup.path().join("target-id"))?;
+        marker.write_all(instance_id.as_bytes())?;
+        marker.sync_all()?;
+        drop(marker);
+        fs::rename(source, &original).context("Move the previous instance aside")?;
+        if let Err(error) = fs::rename(replacement, source) {
+            if let Err(rollback) = fs::rename(&original, source) {
+                let _ = backup.keep();
+                bail!(
+                    "Could not publish the Modrinth update ({error}). Restore the previous instance from {} ({rollback})",
+                    original.display()
+                );
+            }
+            return Err(error).context("Publish the Modrinth update");
+        }
+        Ok(())
+    }
+}
+
+fn protected_save(path: &Path, options: &MrpackUpdateOptions<'_>) -> bool {
+    options.keep_saves && path_key(path).starts_with("saves")
+}
+
+fn read_update_index(source: &Path, allow_missing: bool) -> Result<Option<Index>> {
+    let provenance = source.join("mrpack");
+    if let Ok(metadata) = fs::symlink_metadata(&provenance) {
+        ensure!(
+            metadata.is_dir(),
+            "Invalid installed Modrinth provenance directory"
+        );
+    }
+    let stored = provenance.join(INDEX_NAME);
+    let file = match File::open(&stored) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            ensure!(
+                allow_missing,
+                "No index file for the installed Modrinth pack"
+            );
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        fs::symlink_metadata(stored)?.is_file(),
+        "Invalid installed Modrinth index file"
+    );
+    let mut raw = Vec::new();
+    file.take(INDEX_LIMIT + 1).read_to_end(&mut raw)?;
+    ensure!(
+        raw.len() as u64 <= INDEX_LIMIT,
+        "Installed Modrinth pack index exceeds 16 MiB"
+    );
+    let index: Index =
+        serde_json::from_slice(&raw).context("Read installed Modrinth pack index")?;
+    ensure!(
+        index.format_version == 1 && index.game == "minecraft",
+        "Invalid installed Modrinth pack index"
+    );
+    Ok(Some(index))
+}
+
+fn old_files(
+    index: Index,
+    provenance: &Path,
+    game: &Path,
+    options: &MrpackUpdateOptions<'_>,
+) -> Result<(BTreeSet<PathBuf>, BTreeMap<String, PathBuf>)> {
+    let mut obsolete = BTreeSet::new();
+    let mut reusable = BTreeMap::new();
+    for item in prepare_downloads(index.files)? {
+        let other_path = item
+            .path
+            .strip_suffix(".disabled")
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}.disabled", item.path));
+        for name in [&item.path, &other_path] {
+            check_cancelled(options.cancelled)?;
+            let relative = name.split('/').collect::<PathBuf>();
+            let path = game.join(&relative);
+            if !path.is_file() || protected_save(&relative, options) {
+                continue;
+            }
+            if has_sha512(&path, &item.sha512, item.size, options.cancelled)? {
+                obsolete.insert(relative.clone());
+                reusable
+                    .entry(item.sha512.to_ascii_lowercase())
+                    .or_insert(relative);
+            }
+        }
+    }
+    for file in ["overrides.txt", "client-overrides.txt"] {
+        let list = match fs::read_to_string(provenance.join(file)) {
+            Ok(list) => list,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in list.lines().filter(|entry| !entry.is_empty()) {
+            validate_index_path(entry)?;
+            let path = entry.split('/').collect::<PathBuf>();
+            if !protected_save(&path, options) {
+                obsolete.insert(path);
+            }
+        }
+    }
+    Ok((obsolete, reusable))
+}
+
+fn has_sha512(
+    path: &Path,
+    expected: &str,
+    size: Option<u64>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<bool> {
+    let mut file = File::open(path)?;
+    if let Some(size) = size
+        && file.metadata()?.len() != size
+    {
+        return Ok(false);
+    }
+    Ok(format!("{:x}", content_digest(&mut file, cancelled)?).eq_ignore_ascii_case(expected))
+}
+
+fn content_digest(
+    file: &mut File,
+    cancelled: Option<&AtomicBool>,
+) -> Result<sha2::digest::Output<Sha512>> {
+    let mut digest = Sha512::new();
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        check_cancelled(cancelled)?;
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(digest.finalize())
+}
+
+fn snapshot_directory(
+    root: &Path,
+    cancelled: Option<&AtomicBool>,
+) -> Result<BTreeMap<PathBuf, Option<[u8; 64]>>> {
+    let mut entries = BTreeMap::new();
+    let mut directories = vec![PathBuf::new()];
+    while let Some(directory) = directories.pop() {
+        check_cancelled(cancelled)?;
+        for entry in fs::read_dir(root.join(&directory))? {
+            let entry = entry?;
+            let path = directory.join(entry.file_name());
+            let file_type = entry.file_type()?;
+            ensure!(
+                file_type.is_file() || file_type.is_dir(),
+                "Cannot stage non-regular instance entry {}",
+                path.display()
+            );
+            let digest = if file_type.is_dir() {
+                directories.push(path.clone());
+                None
+            } else {
+                Some(content_digest(&mut File::open(entry.path())?, cancelled)?.into())
+            };
+            entries.insert(path, digest);
+        }
+    }
+    Ok(entries)
+}
+
+fn update_profile(directory: &Path, version: &str, loader: Option<(&str, &str)>) -> Result<()> {
+    let path = directory.join(PACK);
+    let mut profile: Value =
+        serde_json::from_reader(File::open(&path)?).context("Read the installed pack profile")?;
+    let components = profile["components"]
+        .as_array_mut()
+        .context("The instance has no component list")?;
+    components.retain(|component| {
+        !matches!(
+            component["uid"].as_str(),
+            Some(
+                "net.minecraft"
+                    | "net.fabricmc.fabric-loader"
+                    | "org.quiltmc.quilt-loader"
+                    | "net.minecraftforge"
+                    | "net.neoforged"
+                    | "com.mumfrey.liteloader"
+            )
+        )
+    });
+    components.insert(
+        0,
+        json!({"uid": "net.minecraft", "version": version, "important": true}),
+    );
+    if let Some((uid, version)) = loader {
+        components.push(json!({"uid": uid, "version": version}));
+    }
+    fs::write(path, serde_json::to_vec_pretty(&profile)?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Seek;
+
+    #[test]
+    fn updates_in_place_and_preserves_saves_settings_and_untracked_content() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let previous = manifest("preview", "1.20.1", json!([]));
+        let original = store.install_mrpack(
+            pack(
+                &previous,
+                &[
+                    ("overrides/config/obsolete.txt", "old"),
+                    ("overrides/saves/World/level.dat", "player world"),
+                ],
+            )?,
+            MrpackInstallOptions {
+                name: Some("Player Name"),
+                group: "Managed",
+                icon: "diamond",
+                managed: Some(MrpackOrigin {
+                    project_id: "project-id",
+                    version_id: "old-id",
+                    version_name: "Preview",
+                }),
+                enabled_optional: &[],
+                allow_untrusted: false,
+                cancelled: None,
+                on_progress: None,
+            },
+        )?;
+        let game = original.game_dir();
+        let previous = manifest(
+            "preview",
+            "1.20.1",
+            json!([
+                download_entry("mods/old-name.jar", b"reusable"),
+                download_entry("mods/obsolete.jar", b"old"),
+                download_entry("mods/local-change.jar", b"previous version"),
+            ]),
+        );
+        fs::write(
+            original.path.join("mrpack").join(INDEX_NAME),
+            serde_json::to_vec(&previous)?,
+        )?;
+        fs::create_dir(game.join("mods"))?;
+        fs::write(game.join("mods/old-name.jar.disabled"), b"reusable")?;
+        fs::write(game.join("mods/obsolete.jar"), b"old")?;
+        fs::write(game.join("mods/local-change.jar"), b"local modification")?;
+        fs::write(game.join("mods/untracked.jar"), b"user mod")?;
+        write_config_value(&original.path, "notes", "User notes")?;
+        write_config_value(
+            &original.path,
+            "ManagedPackURL",
+            "https://example.invalid/custom.mrpack",
+        )?;
+
+        let next = manifest(
+            "release",
+            "1.21.1",
+            json!([download_entry("mods/new-name.jar", b"reusable")]),
+        );
+        let updated = store.update_mrpack(
+            &original,
+            pack(
+                &next,
+                &[
+                    ("overrides/config/new.txt", "common"),
+                    ("client-overrides/config/new.txt", "client"),
+                    ("overrides/saves/World/level.dat", "bundled world"),
+                ],
+            )?,
+            update_options(),
+        )?;
+        assert_eq!(updated.id, original.id);
+        assert_eq!(updated.group, original.group);
+        assert_eq!(updated.icon, original.icon);
+        assert_eq!(updated.name, original.name);
+        assert_eq!(updated.version, "1.21.1");
+        assert_eq!(fs::read(game.join("mods/new-name.jar"))?, b"reusable");
+        assert_eq!(fs::read(game.join("mods/untracked.jar"))?, b"user mod");
+        assert_eq!(
+            fs::read(game.join("mods/local-change.jar"))?,
+            b"local modification"
+        );
+        assert_eq!(
+            fs::read(game.join("saves/World/level.dat"))?,
+            b"player world"
+        );
+        assert_eq!(fs::read(game.join("config/new.txt"))?, b"client");
+        assert!(!game.join("mods/old-name.jar.disabled").exists());
+        assert!(!game.join("mods/obsolete.jar").exists());
+        assert!(!game.join("config/obsolete.txt").exists());
+        let config = read_config(&updated.path)?;
+        assert_eq!(config.get("notes").as_deref(), Some("User notes"));
+        assert_eq!(config.get("ManagedPackID").as_deref(), Some("project-id"));
+        assert_eq!(
+            config.get("ManagedPackVersionID").as_deref(),
+            Some("release")
+        );
+        assert_eq!(
+            config.get("ManagedPackURL").as_deref(),
+            Some("https://example.invalid/custom.mrpack")
+        );
+        assert_eq!(
+            fs::read_to_string(updated.path.join("mrpack/overrides.txt"))?,
+            "config/new.txt\n"
+        );
+        assert_eq!(store.list()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn update_guard_conflicts_cancellation_and_failed_swap_leave_original() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let instance = store.create("Legacy", "", "1.20.1", "default")?;
+        let user_file = instance.game_dir().join("options.txt");
+        fs::write(&user_file, "user options")?;
+        let next = manifest("next", "1.21.1", json!([]));
+        let result = store.update_mrpack(&instance, pack(&next, &[])?, update_options());
+        assert!(result.unwrap_err().to_string().contains("No index file"));
+        let allow = || MrpackUpdateOptions {
+            allow_missing_index: true,
+            ..update_options()
+        };
+        let result = store.update_mrpack(
+            &instance,
+            pack(&next, &[("overrides/options.txt", "pack options")])?,
+            allow(),
+        );
+        assert!(result.unwrap_err().to_string().contains("untracked file"));
+
+        let cancelled = AtomicBool::new(false);
+        let stop = |_, _| cancelled.store(true, Ordering::Relaxed);
+        let result = store.update_mrpack(
+            &instance,
+            pack(&next, &[])?,
+            MrpackUpdateOptions {
+                cancelled: Some(&cancelled),
+                on_progress: Some(&stop),
+                ..allow()
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+
+        let external = instance.game_dir().join("external.txt");
+        let change = |_, _| fs::write(&external, "external activity").unwrap();
+        let result = store.update_mrpack(
+            &instance,
+            pack(&next, &[])?,
+            MrpackUpdateOptions {
+                on_progress: Some(&change),
+                ..allow()
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("changed during"));
+        assert_eq!(fs::read_to_string(external)?, "external activity");
+        assert!(
+            store
+                .replace_mrpack_instance(&root.path().join("missing-staged-path"), &instance.path)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(user_file)?, "user options");
+        assert_eq!(store.list()?[0].version, "1.20.1");
+        assert!(!instance.path.join("mrpack").exists());
+        Ok(())
+    }
+
+    fn update_options() -> MrpackUpdateOptions<'static> {
+        MrpackUpdateOptions {
+            name: None,
+            managed: None,
+            enabled_optional: &[],
+            allow_untrusted: false,
+            keep_saves: true,
+            allow_missing_index: false,
+            cancelled: None,
+            on_progress: None,
+        }
+    }
+
+    fn manifest(tag: &str, version: &str, files: Value) -> Value {
+        json!({
+            "formatVersion": 1, "game": "minecraft", "name": "Fixture", "versionId": tag,
+            "dependencies": {"minecraft": version}, "files": files,
+        })
+    }
+
+    fn download_entry(path: &str, bytes: &[u8]) -> Value {
+        json!({
+            "path": path, "hashes": {"sha512": format!("{:x}", Sha512::digest(bytes))},
+            "fileSize": bytes.len(), "downloads": ["https://cdn.modrinth.com/data/fixture"]
+        })
+    }
+
+    fn pack(manifest: &Value, overrides: &[(&str, &str)]) -> Result<PreparedMrpack> {
+        let mut zip = ZipWriter::new(tempfile::tempfile()?);
+        let options = SimpleFileOptions::default();
+        zip.start_file(INDEX_NAME, options)?;
+        zip.write_all(&serde_json::to_vec(manifest)?)?;
+        for (path, content) in overrides {
+            zip.start_file(*path, options)?;
+            zip.write_all(content.as_bytes())?;
+        }
+        let mut file = zip.finish()?;
+        file.rewind()?;
+        Store::prepare_mrpack_file(file)
+    }
+}

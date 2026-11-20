@@ -1,8 +1,18 @@
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, ensure};
+use md5::Md5;
+use reqwest::blocking::{Client, ClientBuilder, RequestBuilder, Response};
+use reqwest::{StatusCode, Url, header, redirect};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha1::{Digest, Sha1};
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Cursor, Read, Seek, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use zip::ZipArchive;
 
 pub const CURSEFORGE_API_BASE: &str = "https://api.curseforge.com/v1";
@@ -10,8 +20,18 @@ pub const MINECRAFT_GAME_ID: u32 = 432;
 pub const MODPACK_CLASS_ID: u32 = 4471;
 pub const MOD_CLASS_ID: u32 = 6;
 
-// Standard public proxy or CurseForge client key used in open-source launchers
-pub const CURSEFORGE_KEY: &str = "$2a$10$bL4bIL5pUWqfcO7KQtnMReakwtfHbNKh6v1uTpKlzhwoueEJQnPnm";
+const SEARCH_PAGE_SIZE: usize = 25;
+const FILE_PAGE_SIZE: usize = 50;
+const API_RESULT_LIMIT: usize = 10_000;
+const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ICON_DIMENSION: u32 = 1024;
+const FILE_ORIGINS: &[&str] = &[
+    "edge.forgecdn.net",
+    "media.forgecdn.net",
+    "mediafilez.forgecdn.net",
+    "mediafiles.forgecdn.net",
+];
+const ARTWORK_ORIGINS: &[&str] = &["media.forgecdn.net", "edge.forgecdn.net"];
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FlameModLoader {
@@ -59,101 +79,928 @@ fn default_overrides() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FlameSearchItem {
     pub id: u32,
     pub name: String,
     #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
     pub summary: String,
-    #[serde(rename = "downloadCount", default)]
+    #[serde(default)]
     pub download_count: u64,
-    #[serde(rename = "logo", default)]
     pub logo: Option<FlameLogo>,
+    #[serde(default)]
+    pub authors: Vec<FlameAuthor>,
+    #[serde(default)]
+    pub links: FlameLinks,
+    pub description: Option<String>,
+    pub class_id: Option<u32>,
+    pub allow_mod_distribution: Option<bool>,
+    is_available: Option<bool>,
 }
 
 pub type CurseForgeModpack = FlameSearchItem;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FlameLogo {
-    #[serde(rename = "thumbnailUrl")]
     pub thumbnail_url: Option<String>,
+    pub url: Option<String>,
+}
+
+impl FlameLogo {
+    pub fn download_url(&self) -> Option<&str> {
+        self.thumbnail_url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .or(self.url.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct FlameSearchResponse {
-    pub data: Vec<FlameSearchItem>,
+pub struct FlameAuthor {
+    pub name: String,
+    pub url: Option<String>,
 }
 
-pub struct CurseForgeClient {
-    client: reqwest::blocking::Client,
-    api_key: String,
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlameLinks {
+    pub website_url: Option<String>,
+    pub issues_url: Option<String>,
+    pub source_url: Option<String>,
+    pub wiki_url: Option<String>,
 }
 
-impl Default for CurseForgeClient {
-    fn default() -> Self {
-        Self::new(CURSEFORGE_KEY)
+#[derive(Debug, Clone, Deserialize)]
+pub struct FlameCategory {
+    pub id: u32,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FlameSort {
+    #[default]
+    Featured = 1,
+    Popularity = 2,
+    LastUpdated = 3,
+    Name = 4,
+    Author = 5,
+    Downloads = 6,
+}
+
+impl FlameSort {
+    pub const ALL: [Self; 6] = [
+        Self::Featured,
+        Self::Popularity,
+        Self::LastUpdated,
+        Self::Name,
+        Self::Author,
+        Self::Downloads,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Featured => "Sort by Featured",
+            Self::Popularity => "Sort by Popularity",
+            Self::LastUpdated => "Sort by Last Updated",
+            Self::Name => "Sort by Name",
+            Self::Author => "Sort by Author",
+            Self::Downloads => "Sort by Total Downloads",
+        }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlameFilters {
+    pub loaders: Vec<String>,
+    pub minecraft_version: Option<String>,
+    pub categories: Vec<u32>,
+    pub release_types: Vec<String>,
+}
+
+impl FlameFilters {
+    fn matches_version(&self, version: &FlameVersion) -> bool {
+        let loader_matches = self.loaders.is_empty()
+            || version.loaders.is_empty()
+            || self.loaders.iter().any(|loader| {
+                version
+                    .loaders
+                    .iter()
+                    .any(|version_loader| version_loader.eq_ignore_ascii_case(loader))
+            });
+        let channel_matches = self.release_types.is_empty()
+            || self.release_types.iter().any(|channel| {
+                channel
+                    .eq_ignore_ascii_case(release_label(version.release_type).unwrap_or("Unknown"))
+            });
+        let minecraft_matches = self
+            .minecraft_version
+            .as_ref()
+            .is_none_or(|selected| version.game_versions.contains(selected));
+        loader_matches && channel_matches && minecraft_matches
+    }
+}
+
+#[derive(Debug)]
+pub struct FlameSearchPage {
+    pub packs: Vec<FlameSearchItem>,
+    pub total: usize,
+    pub next_offset: Option<usize>,
+    pub direct_match: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlameVersion {
+    pub id: u32,
+    pub name: String,
+    pub date_published: String,
+    pub game_versions: Vec<String>,
+    pub loaders: Vec<String>,
+    pub release_type: u8,
+    pub archive: FlameResolvedFile,
+}
+
+impl FlameVersion {
+    pub fn display_name(&self) -> String {
+        let game = match self.game_versions.first() {
+            Some(first)
+                if !self
+                    .game_versions
+                    .iter()
+                    .any(|version| self.name.contains(version)) =>
+            {
+                format!(" for {first}")
+            }
+            _ => String::new(),
+        };
+        let release = release_label(self.release_type)
+            .map_or_else(String::new, |label| format!(" [{label}]"));
+        format!("{}{game} — {release}", self.name)
+    }
+}
+
+fn release_label(release_type: u8) -> Option<&'static str> {
+    match release_type {
+        1 => Some("Release"),
+        2 => Some("Beta"),
+        3 => Some("Alpha"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FlameResolvedFile {
+    pub project_id: u32,
+    pub file_id: u32,
+    pub file_name: String,
+    pub target_folder: String,
+    pub size: u64,
+    pub sha1: Option<String>,
+    pub md5: Option<String>,
+    pub download_url: Option<String>,
+    pub browser_download_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FlameFileMetadata {
+    id: u32,
+    mod_id: u32,
+    file_name: String,
+    file_length: u64,
+    download_url: Option<String>,
+    is_available: Option<bool>,
+    #[serde(default)]
+    hashes: Vec<FlameHash>,
+    #[serde(default)]
+    game_versions: Vec<String>,
+    #[serde(default)]
+    release_type: u8,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    file_date: String,
+}
+
+#[derive(Deserialize)]
+struct FlameHash {
+    algo: u8,
+    value: String,
+}
+
+impl FlameFileMetadata {
+    fn resolve(&self, project: &FlameSearchItem) -> Result<FlameResolvedFile> {
+        ensure!(
+            self.mod_id == project.id,
+            "CurseForge returned project {} for a file belonging to project {}",
+            project.id,
+            self.mod_id
+        );
+        ensure!(
+            !self.file_name.is_empty() && self.file_length > 0,
+            "CurseForge returned incomplete metadata for file {}",
+            self.id
+        );
+        let download_url = if project.allow_mod_distribution == Some(false)
+            || self.is_available == Some(false)
+            || project.is_available == Some(false)
+        {
+            None
+        } else {
+            self.download_url
+                .clone()
+                .filter(|url| !url.trim().is_empty())
+        };
+        let hash = |algorithm| {
+            self.hashes
+                .iter()
+                .find(|hash| hash.algo == algorithm)
+                .map(|hash| hash.value.clone())
+        };
+        Ok(FlameResolvedFile {
+            project_id: project.id,
+            file_id: self.id,
+            file_name: self.file_name.clone(),
+            target_folder: if project.class_id == Some(17) {
+                "saves"
+            } else {
+                "mods"
+            }
+            .to_owned(),
+            size: self.file_length,
+            sha1: hash(1),
+            md5: hash(2),
+            download_url,
+            browser_download_url: project
+                .links
+                .website_url
+                .as_deref()
+                .and_then(|url| browser_download_url(url, self.id)),
+        })
+    }
+
+    fn version(&self, project: &FlameSearchItem) -> Result<FlameVersion> {
+        let game_versions = self
+            .game_versions
+            .iter()
+            .filter(|value| value.contains('.'))
+            .cloned()
+            .collect();
+        let loaders = self
+            .game_versions
+            .iter()
+            .map(|value| value.to_ascii_lowercase())
+            .filter(|loader| {
+                matches!(
+                    loader.as_str(),
+                    "neoforge" | "forge" | "cauldron" | "liteloader" | "fabric" | "quilt"
+                )
+            })
+            .collect();
+        Ok(FlameVersion {
+            id: self.id,
+            name: self.display_name.clone(),
+            date_published: self.file_date.clone(),
+            game_versions,
+            loaders,
+            release_type: self.release_type,
+            archive: self.resolve(project)?,
+        })
+    }
+}
+
+fn browser_download_url(website: &str, file_id: u32) -> Option<String> {
+    let mut url = Url::parse(website).ok()?;
+    if !is_https_origin(&url, &["www.curseforge.com", "curseforge.com"]) {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .push("download")
+        .push(&file_id.to_string());
+    Some(url.to_string())
+}
+
+#[derive(Deserialize)]
+struct DataResponse<T> {
+    data: T,
+    pagination: Option<Pagination>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pagination {
+    total_count: usize,
+}
+
+fn next_page(
+    offset: usize,
+    page_size: usize,
+    count: usize,
+    pagination: Option<&Pagination>,
+) -> Option<usize> {
+    let next = offset.checked_add(count)?;
+    let more = pagination.map_or(count == page_size, |page| next < page.total_count);
+    (count > 0 && more && next < API_RESULT_LIMIT).then_some(next)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FlameApiError {
+    MissingCredential,
+    InvalidCredential,
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    RateLimited { retry_after_seconds: Option<u64> },
+    UnexpectedStatus(StatusCode),
+    MissingProject { project_id: u32 },
+    MissingFile { project_id: u32, file_id: u32 },
+    BlockedDownload { project_id: u32, file_id: u32 },
+}
+
+impl fmt::Display for FlameApiError {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCredential => output.write_str("CurseForge requires a configured API key. Set an API key in Services or define PRISM_CURSEFORGE_API_KEY."),
+            Self::InvalidCredential => output.write_str("The configured CurseForge API key has an invalid format."),
+            Self::Unauthorized => output.write_str("CurseForge rejected the API key (HTTP 401)."),
+            Self::Forbidden => output.write_str("CurseForge denied access (HTTP 403). Check the API key and its permissions."),
+            Self::NotFound => output.write_str("CurseForge did not find the requested project or file (HTTP 404)."),
+            Self::RateLimited { retry_after_seconds: Some(seconds) } => write!(output, "CurseForge rate limited the request (HTTP 429). Retry after {seconds} seconds."),
+            Self::RateLimited { retry_after_seconds: None } => output.write_str("CurseForge rate limited the request (HTTP 429). Try again later."),
+            Self::UnexpectedStatus(status) => write!(output, "CurseForge returned HTTP {status}."),
+            Self::MissingProject { project_id } => write!(output, "CurseForge project {project_id} was missing from the API response."),
+            Self::MissingFile { project_id, file_id } => write!(output, "CurseForge project {project_id} file {file_id} was missing from the API response."),
+            Self::BlockedDownload { project_id, file_id } => write!(output, "CurseForge project {project_id} file {file_id} is not available for automatic download."),
+        }
+    }
+}
+
+impl std::error::Error for FlameApiError {}
+
+#[derive(Clone)]
+pub struct CurseForgeClient {
+    client: Client,
+    api_key: header::HeaderValue,
+    api_base: String,
 }
 
 impl CurseForgeClient {
-    pub fn new(api_key: &str) -> Self {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent("PrismLauncher/11.1.1 (Rust)")
-            .timeout(std::time::Duration::from_secs(12))
-            .build()
-            .unwrap_or_default();
-        Self {
-            client,
-            api_key: api_key.to_string(),
-        }
+    pub fn from_config() -> Result<Self> {
+        let key = std::env::var("PRISM_CURSEFORGE_API_KEY").ok();
+        let key = key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .or(option_env!("PRISM_CURSEFORGE_BUILD_API_KEY"))
+            .ok_or(FlameApiError::MissingCredential)?;
+        Self::new(key)
     }
 
-    /// Searches CurseForge modpacks
-    pub fn search_modpacks(&self, query: &str) -> Result<Vec<FlameSearchItem>> {
-        let url = format!(
-            "{}/mods/search?gameId={}&classId={}&searchFilter={}&pageSize=20",
+    pub fn new(api_key: &str) -> Result<Self> {
+        Self::with_builder(
+            api_key,
             CURSEFORGE_API_BASE,
-            MINECRAFT_GAME_ID,
-            MODPACK_CLASS_ID,
-            urlencoding(query)
+            client_builder().https_only(true),
+        )
+    }
+
+    fn with_builder(api_key: &str, api_base: &str, builder: ClientBuilder) -> Result<Self> {
+        let key = api_key.trim();
+        ensure!(!key.is_empty(), FlameApiError::MissingCredential);
+        let mut api_key =
+            header::HeaderValue::from_str(key).map_err(|_| FlameApiError::InvalidCredential)?;
+        api_key.set_sensitive(true);
+        let client = builder
+            .redirect(redirect::Policy::none())
+            .build()
+            .context("Set up the CurseForge client")?;
+        Ok(Self {
+            client,
+            api_key,
+            api_base: api_base.to_owned(),
+        })
+    }
+
+    pub fn search_packs(
+        &self,
+        query: &str,
+        sort: FlameSort,
+        filters: &FlameFilters,
+        offset: usize,
+    ) -> Result<FlameSearchPage> {
+        if offset == 0
+            && let Some(project_id) = query
+                .strip_prefix('#')
+                .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|id| id.parse::<u32>().ok())
+        {
+            match self.pack_details(project_id) {
+                Ok(project) => {
+                    return Ok(FlameSearchPage {
+                        packs: vec![project],
+                        total: 1,
+                        next_offset: None,
+                        direct_match: true,
+                    });
+                }
+                Err(error)
+                    if error.downcast_ref::<FlameApiError>() == Some(&FlameApiError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        ensure!(
+            offset < API_RESULT_LIMIT,
+            "CurseForge search offset is outside the provider result limit"
         );
-
-        let resp = self
+        ensure!(
+            filters.categories.len() <= 10,
+            "CurseForge supports up to 10 categories per search"
+        );
+        let page_size = SEARCH_PAGE_SIZE.min(API_RESULT_LIMIT - offset);
+        let client = self
             .client
-            .get(&url)
-            .header("x-api-key", &self.api_key)
-            .send()
-            .with_context(|| format!("Failed to search CurseForge modpacks at {url}"))?;
-
-        if !resp.status().is_success() {
-            bail!("CurseForge search returned HTTP {}", resp.status());
-        }
-
-        let body: FlameSearchResponse = resp.json().context("Failed to parse CurseForge search JSON")?;
-        Ok(body.data)
+            .get(format!("{}/mods/search", self.api_base))
+            .query(&[
+                ("gameId", MINECRAFT_GAME_ID.to_string()),
+                ("classId", MODPACK_CLASS_ID.to_string()),
+                ("index", offset.to_string()),
+                ("pageSize", page_size.to_string()),
+                ("searchFilter", query.to_owned()),
+                ("sortField", (sort as u8).to_string()),
+                ("sortOrder", "desc".to_owned()),
+            ]);
+        let loaders: Vec<_> = [("neoforge", 6), ("forge", 1), ("fabric", 4), ("quilt", 5)]
+            .into_iter()
+            .filter_map(|(known, id)| {
+                filters
+                    .loaders
+                    .iter()
+                    .any(|loader| loader.eq_ignore_ascii_case(known))
+                    .then_some(id)
+            })
+            .collect();
+        let client = if loaders.is_empty() {
+            client
+        } else {
+            client.query(&[("modLoaderTypes", json!(loaders).to_string())])
+        };
+        let client = if filters.categories.is_empty() {
+            client
+        } else {
+            client.query(&[("categoryIds", json!(filters.categories).to_string())])
+        };
+        let client = match &filters.minecraft_version {
+            Some(version) if !version.is_empty() => client.query(&[("gameVersion", version)]),
+            _ => client,
+        };
+        let result: DataResponse<Vec<FlameSearchItem>> =
+            self.request(client, "Search CurseForge modpacks")?;
+        let count = result.data.len();
+        Ok(FlameSearchPage {
+            total: result
+                .pagination
+                .as_ref()
+                .map_or(offset + count, |page| page.total_count),
+            next_offset: next_page(offset, page_size, count, result.pagination.as_ref()),
+            packs: result.data,
+            direct_match: false,
+        })
     }
 
-    /// Fetches download URL for a file in a CurseForge project
+    pub fn search_modpacks(&self, query: &str) -> Result<Vec<FlameSearchItem>> {
+        Ok(self
+            .search_packs(query, FlameSort::default(), &FlameFilters::default(), 0)?
+            .packs)
+    }
+
+    pub fn pack_details(&self, project_id: u32) -> Result<FlameSearchItem> {
+        let mut project = self.project(project_id)?;
+        let description: DataResponse<Option<String>> = self.request(
+            self.client
+                .get(format!("{}/mods/{project_id}/description", self.api_base)),
+            "Load CurseForge project description",
+        )?;
+        project.description = description.data;
+        Ok(project)
+    }
+
+    fn project(&self, project_id: u32) -> Result<FlameSearchItem> {
+        let project: DataResponse<FlameSearchItem> = self.request(
+            self.client
+                .get(format!("{}/mods/{project_id}", self.api_base)),
+            "Load CurseForge project",
+        )?;
+        ensure!(
+            project.data.id == project_id,
+            "CurseForge returned a different project than requested"
+        );
+        Ok(project.data)
+    }
+
+    pub fn pack_versions(
+        &self,
+        project_id: u32,
+        filters: &FlameFilters,
+    ) -> Result<Vec<FlameVersion>> {
+        let project = self.project(project_id)?;
+        let mut offset = 0;
+        let mut versions = Vec::new();
+        loop {
+            let page_size = FILE_PAGE_SIZE.min(API_RESULT_LIMIT - offset);
+            let request = self
+                .client
+                .get(format!("{}/mods/{project_id}/files", self.api_base))
+                .query(&[("index", offset), ("pageSize", page_size)]);
+            let result: DataResponse<Vec<FlameFileMetadata>> =
+                self.request(request, "Load CurseForge modpack versions")?;
+            let count = result.data.len();
+            for file in result.data {
+                if let Ok(version) = file.version(&project)
+                    && filters.matches_version(&version)
+                {
+                    versions.push(version);
+                }
+            }
+            let Some(next) = next_page(offset, page_size, count, result.pagination.as_ref()) else {
+                break;
+            };
+            offset = next;
+        }
+        versions.sort_by(|left, right| right.date_published.cmp(&left.date_published));
+        Ok(versions)
+    }
+
+    pub fn pack_categories(&self) -> Result<Vec<FlameCategory>> {
+        let categories: DataResponse<Vec<FlameCategory>> = self.request(
+            self.client
+                .get(format!("{}/categories", self.api_base))
+                .query(&[("gameId", MINECRAFT_GAME_ID), ("classId", MODPACK_CLASS_ID)]),
+            "Load CurseForge modpack categories",
+        )?;
+        Ok(categories.data)
+    }
+
+    pub fn pack_changelog(&self, project_id: u32, file_id: u32) -> Result<String> {
+        let response: DataResponse<String> = self.request(
+            self.client.get(format!("{}/mods/{project_id}/files/{file_id}/changelog", self.api_base)),
+            "Load CurseForge pack changelog",
+        )?;
+        Ok(response.data)
+    }
+
+    pub fn pack_archive(&self, project_id: u32, file_id: u32) -> Result<FlameResolvedFile> {
+        let project = self.project(project_id)?;
+        ensure!(project.class_id == Some(MODPACK_CLASS_ID), "The CurseForge link does not identify a modpack");
+        let response: DataResponse<FlameFileMetadata> = self.request(
+            self.client.get(format!("{}/mods/{project_id}/files/{file_id}", self.api_base)),
+            "Load CurseForge pack archive",
+        )?;
+        ensure!(response.data.id == file_id, "CurseForge returned a different file than requested");
+        response.data.resolve(&project)
+    }
+
+    pub fn resolve_pack_files(&self, files: &[FlameFileRef]) -> Result<Vec<FlameResolvedFile>> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let file_ids: Vec<_> = files
+            .iter()
+            .map(|file| file.file_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let project_ids: Vec<_> = files
+            .iter()
+            .map(|file| file.project_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut resolved_files = HashMap::new();
+        for ids in file_ids.chunks(FILE_PAGE_SIZE) {
+            let result: DataResponse<Vec<FlameFileMetadata>> = self.request(
+                self.client
+                    .post(format!("{}/mods/files", self.api_base))
+                    .json(&json!({"fileIds": ids})),
+                "Resolve CurseForge pack files",
+            )?;
+            resolved_files.extend(result.data.into_iter().map(|file| (file.id, file)));
+        }
+        for reference in files {
+            ensure!(
+                resolved_files
+                    .get(&reference.file_id)
+                    .is_some_and(|file| file.mod_id == reference.project_id),
+                FlameApiError::MissingFile {
+                    project_id: reference.project_id,
+                    file_id: reference.file_id
+                }
+            );
+        }
+        let mut resolved_projects = HashMap::new();
+        for ids in project_ids.chunks(FILE_PAGE_SIZE) {
+            let result: DataResponse<Vec<FlameSearchItem>> = self.request(
+                self.client
+                    .post(format!("{}/mods", self.api_base))
+                    .json(&json!({"modIds": ids})),
+                "Resolve CurseForge pack projects",
+            )?;
+            resolved_projects.extend(result.data.into_iter().map(|project| (project.id, project)));
+        }
+        files
+            .iter()
+            .map(|reference| {
+                let project = resolved_projects.get(&reference.project_id).ok_or(
+                    FlameApiError::MissingProject {
+                        project_id: reference.project_id,
+                    },
+                )?;
+                resolved_files[&reference.file_id].resolve(project)
+            })
+            .collect()
+    }
+
     pub fn get_file_download_url(&self, project_id: u32, file_id: u32) -> Result<String> {
-        let url = format!("{}/mods/{project_id}/files/{file_id}/download-url", CURSEFORGE_API_BASE);
-        let resp = self
-            .client
-            .get(&url)
-            .header("x-api-key", &self.api_key)
-            .send()
-            .with_context(|| format!("Failed to fetch file download URL for project {project_id} file {file_id}"))?;
-
-        if !resp.status().is_success() {
-            bail!("CurseForge file download URL returned HTTP {}", resp.status());
-        }
-
-        #[derive(Deserialize)]
-        struct DownloadUrlResponse {
-            data: String,
-        }
-
-        let body: DownloadUrlResponse = resp.json()?;
-        Ok(body.data)
+        let project = self.project(project_id)?;
+        let file: DataResponse<FlameFileMetadata> = self.request(
+            self.client.get(format!(
+                "{}/mods/{project_id}/files/{file_id}",
+                self.api_base
+            )),
+            "Load CurseForge project file",
+        )?;
+        ensure!(
+            file.data.id == file_id,
+            "CurseForge returned a different file than requested"
+        );
+        file.data.resolve(&project)?.download_url.ok_or_else(|| {
+            FlameApiError::BlockedDownload {
+                project_id,
+                file_id,
+            }
+            .into()
+        })
     }
+
+    fn request<T: DeserializeOwned>(&self, request: RequestBuilder, action: &str) -> Result<T> {
+        let response = request
+            .header("x-api-key", self.api_key.clone())
+            .header(header::ACCEPT, "application/json")
+            .send()
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| action.to_owned())?;
+        check_response(&response).with_context(|| action.to_owned())?;
+        response
+            .json()
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Read response for {action}"))
+    }
+}
+
+fn check_response(response: &Response) -> Result<()> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let error = match status {
+        StatusCode::UNAUTHORIZED => FlameApiError::Unauthorized,
+        StatusCode::FORBIDDEN => FlameApiError::Forbidden,
+        StatusCode::NOT_FOUND => FlameApiError::NotFound,
+        StatusCode::TOO_MANY_REQUESTS => FlameApiError::RateLimited {
+            retry_after_seconds: response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()?.parse().ok()),
+        },
+        status => FlameApiError::UnexpectedStatus(status),
+    };
+    Err(error.into())
+}
+
+pub fn download_file(
+    metadata: &FlameResolvedFile,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<File> {
+    check_cancelled(Some(cancelled))?;
+    verify_hash_metadata(metadata)?;
+    let path = metadata
+        .download_url
+        .as_deref()
+        .ok_or(FlameApiError::BlockedDownload {
+            project_id: metadata.project_id,
+            file_id: metadata.file_id,
+        })?;
+    let url = Url::parse(path).context("CurseForge returned an invalid file URL")?;
+    ensure!(
+        is_https_origin(&url, FILE_ORIGINS),
+        "CurseForge file URL is outside the download origin"
+    );
+    let response = cdn_client(FILE_ORIGINS)?
+        .get(url)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .map_err(reqwest::Error::without_url)
+        .context("Download CurseForge file")?;
+    ensure!(
+        response.status().is_success(),
+        "CurseForge CDN returned HTTP {} while downloading the file",
+        response.status()
+    );
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|size| size == metadata.size),
+        "CurseForge download reported a different file size"
+    );
+    let mut downloaded = tempfile::tempfile().context("Create temporary CurseForge file")?;
+    copy_verified(
+        response,
+        &mut downloaded,
+        metadata,
+        Some(cancelled),
+        |size| progress(size, metadata.size),
+    )?;
+    downloaded.rewind()?;
+    Ok(downloaded)
+}
+
+pub fn verify_file(
+    metadata: &FlameResolvedFile,
+    file: &mut File,
+    cancelled: Option<&AtomicBool>,
+) -> Result<()> {
+    verify_hash_metadata(metadata)?;
+    file.rewind()?;
+    copy_verified(&mut *file, io::sink(), metadata, cancelled, |_| {})?;
+    file.rewind()?;
+    Ok(())
+}
+
+fn verify_hash_metadata(metadata: &FlameResolvedFile) -> Result<()> {
+    let valid = |hash: &str, length| {
+        hash.len() == length && hash.bytes().all(|digit| digit.is_ascii_hexdigit())
+    };
+    ensure!(
+        metadata.size > 0,
+        "CurseForge did not supply a valid file length"
+    );
+    ensure!(
+        metadata.sha1.as_deref().is_none_or(|hash| valid(hash, 40))
+            && metadata.md5.as_deref().is_none_or(|hash| valid(hash, 32)),
+        "CurseForge did not supply valid file hashes"
+    );
+    Ok(())
+}
+
+fn copy_verified(
+    mut source: impl Read,
+    mut destination: impl Write,
+    metadata: &FlameResolvedFile,
+    cancelled: Option<&AtomicBool>,
+    mut progress: impl FnMut(u64),
+) -> Result<()> {
+    let mut sha1 = metadata.sha1.as_ref().map(|_| Sha1::new());
+    let mut md5 = metadata.md5.as_ref().map(|_| Md5::new());
+    let mut buffer = [0; 64 * 1024];
+    let mut size = 0_u64;
+    loop {
+        check_cancelled(cancelled)?;
+        progress(size);
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        size = size
+            .checked_add(read as u64)
+            .context("CurseForge file size overflow")?;
+        ensure!(
+            size <= metadata.size,
+            "CurseForge file exceeds its declared size"
+        );
+        let bytes = &buffer[..read];
+        if let Some(sha1) = &mut sha1 {
+            sha1.update(bytes);
+        }
+        if let Some(md5) = &mut md5 {
+            md5.update(bytes);
+        }
+        destination.write_all(bytes)?;
+    }
+    check_cancelled(cancelled)?;
+    ensure!(
+        size == metadata.size,
+        "CurseForge file size does not match provider metadata"
+    );
+    if let Some((sha1, expected)) = sha1.zip(metadata.sha1.as_deref()) {
+        ensure!(
+            format!("{:x}", sha1.finalize()).eq_ignore_ascii_case(expected),
+            "CurseForge file SHA-1 does not match provider metadata"
+        );
+    }
+    if let Some((md5, expected)) = md5.zip(metadata.md5.as_deref()) {
+        ensure!(
+            format!("{:x}", md5.finalize()).eq_ignore_ascii_case(expected),
+            "CurseForge file MD5 does not match provider metadata"
+        );
+    }
+    Ok(())
+}
+
+fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<()> {
+    ensure!(
+        !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+        "CurseForge file transfer cancelled"
+    );
+    Ok(())
+}
+
+pub fn pack_icon(url: &str) -> Result<image::RgbaImage> {
+    let url = Url::parse(url).context("CurseForge returned an invalid pack icon URL")?;
+    ensure!(
+        is_https_origin(&url, ARTWORK_ORIGINS),
+        "CurseForge pack icon URL is outside the download origin"
+    );
+    let response = cdn_client(ARTWORK_ORIGINS)?
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .map_err(reqwest::Error::without_url)
+        .context("Download CurseForge pack icon")?;
+    ensure!(
+        response.status().is_success(),
+        "CurseForge CDN returned HTTP {} while downloading artwork",
+        response.status()
+    );
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|size| size <= MAX_ICON_BYTES),
+        "CurseForge pack icon exceeds the download size limit"
+    );
+    decode_icon(response)
+}
+
+fn decode_icon(source: impl Read) -> Result<image::RgbaImage> {
+    let mut bytes = Vec::new();
+    source.take(MAX_ICON_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_ICON_BYTES,
+        "CurseForge pack icon exceeds the download size limit"
+    );
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    ensure!(
+        matches!(
+            reader.format(),
+            Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+        ),
+        "Unsupported CurseForge pack icon format"
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ICON_DIMENSION);
+    limits.max_image_height = Some(MAX_ICON_DIMENSION);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader
+        .decode()
+        .context("Decode CurseForge pack icon")?
+        .into_rgba8())
+}
+
+fn is_https_origin(url: &Url, origins: &[&str]) -> bool {
+    url.scheme() == "https"
+        && url.host_str().is_some_and(|host| origins.contains(&host))
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn cdn_client(origins: &'static [&'static str]) -> Result<Client> {
+    client_builder()
+        .https_only(true)
+        .redirect(redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 || !is_https_origin(attempt.url(), origins) {
+                attempt.error(
+                    "CurseForge redirect left the download origin or exceeded the redirect limit",
+                )
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .context("Set up the CurseForge CDN client")
+}
+
+fn client_builder() -> ClientBuilder {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
 }
 
 /// Parses manifest.json from a CurseForge modpack zip archive
@@ -166,18 +1013,460 @@ pub fn read_manifest_from_zip(zip_path: &Path) -> Result<FlameManifest> {
 
     let mut content = String::new();
     entry.read_to_string(&mut content)?;
-    let manifest: FlameManifest = serde_json::from_str(&content)
-        .context("Failed to parse CurseForge manifest.json")?;
+    let manifest: FlameManifest =
+        serde_json::from_str(&content).context("Failed to parse CurseForge manifest.json")?;
     Ok(manifest)
-}
-
-fn urlencoding(s: &str) -> String {
-    s.replace(' ', "%20")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::thread::{self, JoinHandle};
+
+    struct RecordedRequest {
+        method: String,
+        url: Url,
+        body: Option<serde_json::Value>,
+    }
+
+    fn mock_api(
+        replies: Vec<(&'static str, &'static str, serde_json::Value)>,
+    ) -> (CurseForgeClient, JoinHandle<Vec<RecordedRequest>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}/v1", listener.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            replies
+                .into_iter()
+                .map(|(status, headers, body)| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut request = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    request.read_line(&mut line).unwrap();
+                    let mut request_line = line.split_whitespace();
+                    let method = request_line.next().unwrap().to_owned();
+                    let target = request_line.next().unwrap();
+                    let url = Url::parse(&format!("http://localhost{target}")).unwrap();
+                    let mut length = 0;
+                    let mut authenticated = false;
+                    loop {
+                        line.clear();
+                        if request.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((key, value)) = line.split_once(':') {
+                            if key.eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse().unwrap();
+                            }
+                            if key.eq_ignore_ascii_case("x-api-key") {
+                                authenticated = value.trim() == "fixture-credential";
+                            }
+                        }
+                    }
+                    assert!(authenticated);
+                    let request_body = if length > 0 {
+                        let mut bytes = vec![0; length];
+                        request.read_exact(&mut bytes).unwrap();
+                        Some(serde_json::from_slice(&bytes).unwrap())
+                    } else {
+                        None
+                    };
+                    let body = body.to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                    RecordedRequest { method, url, body: request_body }
+                })
+                .collect()
+        });
+        let client = CurseForgeClient::with_builder(
+            "fixture-credential",
+            &origin,
+            client_builder().no_proxy().timeout(Duration::from_secs(5)),
+        )
+        .unwrap();
+        (client, worker)
+    }
+
+    fn project(id: u32, class: u32, allows_distribution: bool) -> serde_json::Value {
+        json!({
+            "id": id,
+            "classId": class,
+            "name": format!("Project {id}"),
+            "slug": format!("project-{id}"),
+            "summary": "Pack summary",
+            "authors": [{"name":"A creator","url":"https://www.curseforge.com/members/creator"}],
+            "links": {"websiteUrl": format!("https://www.curseforge.com/minecraft/mc-mods/project-{id}")},
+            "logo": {"thumbnailUrl": "https://media.forgecdn.net/example.png"},
+            "allowModDistribution": allows_distribution
+        })
+    }
+
+    fn file(id: u32, project_id: u32, url: Option<&str>) -> serde_json::Value {
+        json!({
+            "id": id,
+            "modId": project_id,
+            "fileName": format!("file-{id}.zip"),
+            "displayName": "Pack title",
+            "fileDate": format!("2026-11-{id:02}T00:00:00Z"),
+            "fileLength": 12,
+            "releaseType": 1,
+            "gameVersions": ["Forge", "1.21.1", "Client"],
+            "hashes": [{"algo":1,"value":"0".repeat(40)}, {"algo":2,"value":"1".repeat(32)}],
+            "downloadUrl": url
+        })
+    }
+
+    #[test]
+    fn search_queries_encode_filters_and_support_numeric_lookup() -> Result<()> {
+        let items: Vec<_> = (1..=25)
+            .map(|id| project(id, MODPACK_CLASS_ID, true))
+            .collect();
+        let (client, requests) = mock_api(vec![
+            (
+                "200 OK",
+                "",
+                json!({"data":items,"pagination":{"totalCount":26}}),
+            ),
+            (
+                "200 OK",
+                "",
+                json!({"data":[project(26, MODPACK_CLASS_ID, true)],"pagination":{"totalCount":26}}),
+            ),
+            (
+                "200 OK",
+                "",
+                json!({"data":project(26, MODPACK_CLASS_ID, true)}),
+            ),
+            ("200 OK", "", json!({"data":"<p>Pack description</p>"})),
+            ("404 Not Found", "", json!({})),
+            ("200 OK", "", json!({"data":[]})),
+            ("200 OK", "", json!({"data":[{"id":5,"name":"Technology"}]})),
+        ]);
+        let filters = FlameFilters {
+            loaders: vec!["fabric".into(), "neoforge".into()],
+            minecraft_version: Some("1.21.1".into()),
+            categories: vec![5, 9],
+            release_types: vec![],
+        };
+        let query = "world & + 日本語";
+        let first = client.search_packs(query, FlameSort::Downloads, &filters, 0)?;
+        assert_eq!(first.total, 26);
+        assert_eq!(first.next_offset, Some(25));
+        let second = client.search_packs(
+            query,
+            FlameSort::Downloads,
+            &filters,
+            first.next_offset.unwrap(),
+        )?;
+        assert_eq!(second.packs[0].id, 26);
+        assert_eq!(second.next_offset, None);
+        let direct =
+            client.search_packs("#26", FlameSort::Featured, &FlameFilters::default(), 0)?;
+        assert!(direct.direct_match);
+        assert_eq!(
+            direct.packs[0].description.as_deref(),
+            Some("<p>Pack description</p>")
+        );
+        assert_eq!(direct.packs[0].authors[0].name, "A creator");
+        let missing =
+            client.search_packs("#999", FlameSort::Featured, &FlameFilters::default(), 0)?;
+        assert!(!missing.direct_match);
+        assert!(missing.packs.is_empty());
+        assert_eq!(client.pack_categories()?[0].id, 5);
+
+        let requests = requests.join().unwrap();
+        for (request, offset) in requests.iter().take(2).zip(["0", "25"]) {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.url.path(), "/v1/mods/search");
+            let query_pairs: HashMap<_, _> = request.url.query_pairs().collect();
+            assert_eq!(query_pairs["gameId"], "432");
+            assert_eq!(query_pairs["classId"], "4471");
+            assert_eq!(query_pairs["index"], offset);
+            assert_eq!(query_pairs["pageSize"], "25");
+            assert_eq!(query_pairs["sortOrder"], "desc");
+            assert_eq!(query_pairs["sortField"], "6");
+            assert_eq!(query_pairs["searchFilter"], query);
+            assert_eq!(query_pairs["modLoaderTypes"], "[6,4]");
+            assert_eq!(query_pairs["categoryIds"], "[5,9]");
+            assert_eq!(query_pairs["gameVersion"], "1.21.1");
+        }
+        assert_eq!(requests[2].url.path(), "/v1/mods/26");
+        assert_eq!(requests[3].url.path(), "/v1/mods/26/description");
+        assert_eq!(requests[4].url.path(), "/v1/mods/999");
+        assert_eq!(
+            requests[5]
+                .url
+                .query_pairs()
+                .find(|(key, _)| key == "searchFilter")
+                .unwrap()
+                .1,
+            "#999"
+        );
+        assert_eq!(requests[6].url.path(), "/v1/categories");
+        assert_eq!(requests[6].url.query(), Some("gameId=432&classId=4471"));
+        Ok(())
+    }
+
+    #[test]
+    fn version_pages_filter_and_sort_while_preserving_blocked_metadata() -> Result<()> {
+        let download = Some("https://edge.forgecdn.net/files/test/file.zip");
+        let mut other_loader = file(3, 1, download);
+        other_loader["gameVersions"] = json!(["Fabric", "1.21.1"]);
+        let (client, requests) = mock_api(vec![
+            (
+                "200 OK",
+                "",
+                json!({"data":project(1, MODPACK_CLASS_ID, true)}),
+            ),
+            (
+                "200 OK",
+                "",
+                json!({"data":[file(2,1,download), other_loader],"pagination":{"totalCount":3}}),
+            ),
+            (
+                "200 OK",
+                "",
+                json!({"data":[file(4,1,None)],"pagination":{"totalCount":3}}),
+            ),
+        ]);
+        let filters = FlameFilters {
+            minecraft_version: Some("1.21.1".into()),
+            loaders: vec!["forge".into()],
+            release_types: vec!["release".into()],
+            ..Default::default()
+        };
+        let versions = client.pack_versions(1, &filters)?;
+        assert_eq!(
+            versions
+                .iter()
+                .map(|version| version.id)
+                .collect::<Vec<_>>(),
+            [4, 2]
+        );
+        assert!(versions[0].archive.download_url.is_none());
+        assert_eq!(versions[1].archive.download_url.as_deref(), download);
+        assert_eq!(
+            versions[1].display_name(),
+            "Pack title for 1.21.1 —  [Release]"
+        );
+        let requests = requests.join().unwrap();
+        assert_eq!(requests[1].url.query(), Some("index=0&pageSize=50"));
+        assert_eq!(requests[2].url.query(), Some("index=2&pageSize=50"));
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_resolution_checks_identity_and_distribution_permissions() -> Result<()> {
+        let reference = |project_id, file_id| FlameFileRef {
+            project_id,
+            file_id,
+            required: true,
+        };
+        let download = Some("https://edge.forgecdn.net/files/test/file.zip");
+        let (client, requests) = mock_api(vec![
+            (
+                "200 OK",
+                "",
+                json!({"data":[file(3, 6, None), file(2, 8, download), file(1, 9, download)]}),
+            ),
+            (
+                "200 OK",
+                "",
+                json!({"data":[project(6, 6, true), project(8, 6, false), project(9, 17, true)]}),
+            ),
+            ("200 OK", "", json!({"data":[file(4, 99, download)]})),
+            ("200 OK", "", json!({"data":[file(4, 9, download)]})),
+            ("200 OK", "", json!({"data":[]})),
+        ]);
+        let files =
+            client.resolve_pack_files(&[reference(9, 1), reference(8, 2), reference(6, 3)])?;
+        assert_eq!(files[0].target_folder, "saves");
+        assert_eq!(files[0].download_url.as_deref(), download);
+        assert_eq!(files[1].target_folder, "mods");
+        assert!(files[1].download_url.is_none());
+        assert!(files[2].download_url.is_none());
+        assert_eq!(
+            files[1].browser_download_url.as_deref(),
+            Some("https://www.curseforge.com/minecraft/mc-mods/project-8/download/2")
+        );
+        assert_eq!(files[1].sha1.as_deref(), Some("0".repeat(40).as_str()));
+        assert_eq!(files[1].md5.as_deref(), Some("1".repeat(32).as_str()));
+        let wrong_file = client.resolve_pack_files(&[reference(9, 4)]).unwrap_err();
+        assert_eq!(
+            wrong_file.downcast_ref::<FlameApiError>(),
+            Some(&FlameApiError::MissingFile {
+                project_id: 9,
+                file_id: 4
+            })
+        );
+        let missing_project = client.resolve_pack_files(&[reference(9, 4)]).unwrap_err();
+        assert_eq!(
+            missing_project.downcast_ref::<FlameApiError>(),
+            Some(&FlameApiError::MissingProject { project_id: 9 })
+        );
+        let requests = requests.join().unwrap();
+        assert_eq!(requests[0].url.path(), "/v1/mods/files");
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].body, Some(json!({"fileIds":[1,2,3]})));
+        assert_eq!(requests[1].url.path(), "/v1/mods");
+        assert_eq!(requests[1].body, Some(json!({"modIds":[6,8,9]})));
+        Ok(())
+    }
+
+    #[test]
+    fn distinguishes_credentials_missing_and_api_statuses() {
+        let missing = CurseForgeClient::new(" ").err().unwrap();
+        assert_eq!(
+            missing.downcast_ref::<FlameApiError>(),
+            Some(&FlameApiError::MissingCredential)
+        );
+        let invalid = CurseForgeClient::new("test\r\ninvalid").err().unwrap();
+        assert_eq!(
+            invalid.downcast_ref::<FlameApiError>(),
+            Some(&FlameApiError::InvalidCredential)
+        );
+        let (client, requests) = mock_api(vec![
+            ("401 Unauthorized", "", json!({})),
+            ("403 Forbidden", "", json!({})),
+            ("404 Not Found", "", json!({})),
+            ("429 Too Many Requests", "Retry-After: 17\r\n", json!({})),
+            (
+                "302 Found",
+                "Location: https://example.invalid/\r\n",
+                json!({}),
+            ),
+        ]);
+        let statuses = [
+            FlameApiError::Unauthorized,
+            FlameApiError::Forbidden,
+            FlameApiError::NotFound,
+            FlameApiError::RateLimited {
+                retry_after_seconds: Some(17),
+            },
+            FlameApiError::UnexpectedStatus(StatusCode::FOUND),
+        ];
+        for expected in statuses {
+            let error = client.pack_categories().unwrap_err();
+            assert_eq!(error.downcast_ref::<FlameApiError>(), Some(&expected));
+            assert!(!format!("{error:#}").contains("fixture-credential"));
+        }
+        assert_eq!(requests.join().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn verifies_download_size_hashes_and_manual_file_position() -> Result<()> {
+        let bytes = b"content";
+        let mut metadata = FlameResolvedFile {
+            project_id: 1,
+            file_id: 2,
+            file_name: "content.zip".into(),
+            target_folder: "mods".into(),
+            size: bytes.len() as u64,
+            sha1: Some(format!("{:x}", Sha1::digest(bytes))),
+            md5: Some(format!("{:x}", Md5::digest(bytes))),
+            download_url: None,
+            browser_download_url: None,
+        };
+        let mut manual = tempfile::tempfile()?;
+        manual.write_all(bytes)?;
+        verify_file(&metadata, &mut manual, None)?;
+        assert_eq!(manual.stream_position()?, 0);
+        metadata.md5 = Some("0".repeat(32));
+        assert!(
+            verify_file(&metadata, &mut manual, None)
+                .unwrap_err()
+                .to_string()
+                .contains("MD5")
+        );
+        metadata.md5 = None;
+        metadata.sha1 = Some("0".repeat(40));
+        assert!(
+            verify_file(&metadata, &mut manual, None)
+                .unwrap_err()
+                .to_string()
+                .contains("SHA-1")
+        );
+        metadata.sha1 = None;
+        verify_file(&metadata, &mut manual, None)?;
+        metadata.size -= 1;
+        assert!(verify_file(&metadata, &mut manual, None).is_err());
+        let cancel = AtomicBool::new(true);
+        assert!(
+            verify_file(&metadata, &mut manual, Some(&cancel))
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        cancel.store(false, Ordering::Relaxed);
+        let blocked = download_file(&metadata, &cancel, |_, _| {}).unwrap_err();
+        assert_eq!(
+            blocked.downcast_ref::<FlameApiError>(),
+            Some(&FlameApiError::BlockedDownload {
+                project_id: 1,
+                file_id: 2
+            })
+        );
+        metadata.download_url = Some("https://edge.forgecdn.net.example.invalid/file.zip".into());
+        assert!(
+            download_file(&metadata, &cancel, |_, _| {})
+                .unwrap_err()
+                .to_string()
+                .contains("outside the download origin")
+        );
+        assert!(is_https_origin(
+            &Url::parse("https://edge.forgecdn.net/files/archive.zip")?,
+            FILE_ORIGINS
+        ));
+        assert!(!is_https_origin(
+            &Url::parse("https://user:pass@edge.forgecdn.net/files/archive.zip")?,
+            FILE_ORIGINS
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn artwork_decode_bounds_size_and_origin() -> Result<()> {
+        let expected = image::RgbaImage::from_pixel(2, 1, image::Rgba([20, 40, 60, 127]));
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::from(expected.clone())
+            .write_to(&mut bytes, image::ImageFormat::Png)?;
+        assert_eq!(decode_icon(bytes.get_ref().as_slice())?, expected);
+        assert!(decode_icon(io::repeat(0)).is_err());
+        assert!(pack_icon("https://media.forgecdn.net.example.invalid/icon.png").is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a permitted CurseForge API key and contacts the production API"]
+    fn live_curseforge_pack_discovery() -> Result<()> {
+        let client = CurseForgeClient::from_config()?;
+        let filters = FlameFilters::default();
+        let results = client.search_packs("", FlameSort::Featured, &filters, 0)?;
+        let pack = results
+            .packs
+            .first()
+            .context("CurseForge returned no modpacks")?;
+        let details = client.pack_details(pack.id)?;
+        assert_eq!(details.id, pack.id);
+        assert!(!client.pack_categories()?.is_empty());
+        let versions = client.pack_versions(details.id, &filters)?;
+        assert!(
+            versions
+                .iter()
+                .all(|version| version.archive.project_id == details.id)
+        );
+        if let Some(url) = details.logo.as_ref().and_then(FlameLogo::download_url) {
+            let icon = pack_icon(url)?;
+            assert!(icon.width() > 0 && icon.height() > 0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn parses_curseforge_manifest_json() {

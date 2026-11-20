@@ -8,7 +8,8 @@ description = "An unofficial Rust reimplementation of the Prism Launcher desktop
 [dependencies]
 anyhow = "1"
 eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+md-5 = "0.10"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 resvg = { version = "0.45", default-features = false }
