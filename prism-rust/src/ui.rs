@@ -16,11 +16,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive_input::ArchiveInput;
 use crate::auth::{self, Account};
+use crate::commandline::{self, StartupAction};
 use crate::curseforge::{CurseForgeClient, FlameApiError, FlameResolvedFile};
 use crate::instances::{Instance, PreparedFlamePack, Store};
+use crate::local_peer::LocalPeer;
 #[cfg(target_os = "macos")]
 use crate::macos_menu::NativeMenu;
-use crate::minecraft::{self, LaunchSettings, Version};
+use crate::minecraft::{self, LaunchSettings, LaunchTarget, Version};
 use crate::modrinth;
 use crate::shortcut;
 
@@ -36,6 +38,7 @@ mod modpack_browser;
 mod modpack_install;
 mod pack_export;
 mod technic_browser;
+mod world_browser;
 
 use atl_browser::{AtlBrowser, AtlBrowserEvent};
 use atl_install::AtlReviewEvent;
@@ -45,9 +48,11 @@ use ftb_browser::{FtbBrowser, FtbBrowserEvent};
 use ftb_legacy::{LegacyFtbBrowser, LegacyFtbBrowserEvent};
 use managed_pack::{ManagedPackEditor, ManagedPackEvent};
 use modpack_browser::{BrowserEvent, ModpackBrowser};
+use modpack_browser::{Request, spawn_request};
 use modpack_install::{PackInstall, PreparedArchive};
 use pack_export::PackExportForm;
 use technic_browser::{TechnicBrowser, TechnicBrowserEvent};
+use world_browser::{WorldAction, WorldBrowser};
 
 const WIKI: &str = "https://prismlauncher.org/wiki/";
 const NEWS: &str = "https://prismlauncher.org/news/";
@@ -357,12 +362,14 @@ impl Preferences {
             min_mb,
             max_mb,
             jvm_args: self.jvm_args.clone(),
+            target: None,
         }
     }
 }
 
 enum Event {
     Versions(Result<Vec<Version>>),
+    WorldJoinSupport(String, u64, Result<bool>),
     LoaderVersions(String, String, Result<Vec<String>>),
     ModResults(String, Result<Vec<modrinth::Project>>),
     ModInstalled(Result<String>),
@@ -945,6 +952,7 @@ fn draw_prism(ui: &Ui, rect: egui::Rect) {
 
 pub struct Launcher {
     store: Store,
+    local_peer: Option<LocalPeer>,
     artwork: Artwork,
     #[cfg(target_os = "macos")]
     native_menu: Option<NativeMenu>,
@@ -955,6 +963,8 @@ pub struct Launcher {
     preferences: Preferences,
     versions: Vec<Version>,
     versions_loading: bool,
+    world_browser: WorldBrowser,
+    world_join_support: HashMap<String, Request<bool>>,
     modpack_install: Option<PackInstall>,
     queued_imports: VecDeque<ArchiveInput>,
     version_error: Option<String>,
@@ -999,6 +1009,7 @@ impl Launcher {
         Self::configure_styles(ctx);
         let mut launcher = Self {
             preferences: Preferences::default(),
+            local_peer: None,
             artwork: Artwork::new(ctx),
             #[cfg(target_os = "macos")]
             native_menu: None,
@@ -1008,6 +1019,8 @@ impl Launcher {
             selected: None,
             versions: Vec::new(),
             versions_loading: false,
+            world_browser: WorldBrowser::default(),
+            world_join_support: HashMap::new(),
             modpack_install: None,
             queued_imports: VecDeque::new(),
             version_error: None,
@@ -1225,14 +1238,28 @@ impl Launcher {
     }
 
     fn launch(&mut self, ctx: &Context, instance: Instance) {
+        self.launch_with_target(ctx, instance, None, None);
+    }
+
+    fn launch_with_target(
+        &mut self,
+        ctx: &Context,
+        instance: Instance,
+        target: Option<LaunchTarget>,
+        profile: Option<&str>,
+    ) {
         if self.launcher_cancel.is_some() {
             return;
         }
-        let Some(account) = self
-            .accounts
-            .iter()
-            .find(|account| account.uuid == self.preferences.active_account)
-        else {
+        let account = self.accounts.iter().find(|account| match profile {
+            Some(profile) => account.username == profile,
+            None => account.uuid == self.preferences.active_account,
+        });
+        let Some(account) = account else {
+            if let Some(profile) = profile {
+                self.show_error(anyhow::anyhow!("Account {profile} was not found."));
+                return;
+            }
             self.settings_backup = Some(self.preferences.clone());
             self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
             self.flash = if self.accounts.is_empty() {
@@ -1251,6 +1278,7 @@ impl Launcher {
         let mut settings = self.preferences.launch_settings();
         match instance.launch_overrides() {
             Ok(overrides) => {
+                settings.target = target.or(overrides.target);
                 if let Some(java) = overrides.java
                     && !java.trim().is_empty()
                 {
@@ -1296,6 +1324,11 @@ impl Launcher {
                 return;
             };
             match event {
+                Event::WorldJoinSupport(version, id, result) => {
+                    if let Some(request) = self.world_join_support.get_mut(&version) {
+                        request.receive(id, result);
+                    }
+                }
                 Event::Versions(result) => {
                     self.versions_loading = false;
                     match result {
@@ -2529,10 +2562,27 @@ impl Launcher {
         });
     }
 
-    pub fn launch_on_startup(&mut self, ctx: &Context, id: String) {
+    pub(crate) fn launch_on_startup(
+        &mut self,
+        ctx: &Context,
+        id: String,
+        target: Option<LaunchTarget>,
+        profile: Option<&str>,
+    ) {
         if let Some(instance) = self.instances.iter().find(|item| item.id == id).cloned() {
             self.select(instance.id.clone());
-            self.launch(ctx, instance);
+            self.launch_with_target(ctx, instance, target, profile);
+        } else {
+            self.show_error(anyhow::anyhow!(
+                "Instance {id} was not found in this launcher data directory."
+            ));
+        }
+    }
+
+    pub(crate) fn show_instance_on_startup(&mut self, ctx: &Context, id: String) {
+        if self.instances.iter().any(|instance| instance.id == id) {
+            self.select(id);
+            self.act(ctx, Action::Edit);
         } else {
             self.show_error(anyhow::anyhow!(
                 "Instance {id} was not found in this launcher data directory."
@@ -2542,6 +2592,36 @@ impl Launcher {
 
     pub(crate) fn queue_imports(&mut self, imports: Vec<ArchiveInput>) {
         self.queued_imports.extend(imports);
+    }
+
+    pub(crate) fn attach_local_peer(&mut self, peer: LocalPeer, ctx: &Context) {
+        let ctx = ctx.clone();
+        peer.set_waker(move || ctx.request_repaint());
+        self.local_peer = Some(peer);
+    }
+
+    fn process_forwarded_startup(&mut self, ctx: &Context) {
+        while let Some(request) = self.local_peer.as_ref().and_then(LocalPeer::try_recv) {
+            let result = (|| {
+                let mut command = commandline::parse(request.argv().iter().cloned())?;
+                ensure!(command.action == StartupAction::Run, "Invalid forwarded startup action");
+                let imports = crate::startup_imports(&mut command, request.working_dir())?;
+                let show_window = command.show_window || command.launch.is_none();
+                crate::apply_startup(self, ctx, command, imports);
+                if show_window {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                Ok::<_, anyhow::Error>(())
+            })();
+            match result {
+                Ok(()) => request.reply(0),
+                Err(error) => {
+                    self.show_error(error);
+                    request.reply(1);
+                }
+            }
+        }
     }
 
     fn handle_archive_input(&mut self, ctx: &Context) {
@@ -4046,7 +4126,7 @@ impl Launcher {
     fn render_import_tab(&mut self, ui: &mut Ui, form: &mut NewForm) -> bool {
         ui.label(RichText::new("Import from Zip or Modpack").size(16.0).strong());
         ui.add_space(6.0);
-        ui.label("Import a Prism Launcher ZIP, Modrinth modpack, or CurseForge pack.");
+        ui.label("Import an exported instance or a Modrinth, CurseForge, or Technic modpack.");
         ui.add_space(8.0);
         let mut enter = false;
         let changed = ui.horizontal(|ui| {
@@ -5206,6 +5286,7 @@ impl Launcher {
                                 }
                                 EditPage::ManagedPack => self.managed_pack_page(ui, instance),
                                 EditPage::Log => self.game_log(ui, instance),
+                                EditPage::Worlds => self.worlds_page(ui, instance),
                                 EditPage::Notes => {
                                     ui.heading("Notes");
                                     ui.add(
@@ -5233,7 +5314,6 @@ impl Launcher {
                                             "shaderpacks",
                                             Some(("Shader packs", &["zip"][..])),
                                         ),
-                                        EditPage::Worlds => ("Worlds", "saves", None),
                                         EditPage::Screenshots => ("Screenshots", "screenshots", None),
                                         _ => unreachable!(),
                                     };
@@ -5260,6 +5340,55 @@ impl Launcher {
                 self.show_error(error);
                 false
             }
+        }
+    }
+
+    fn worlds_page(&mut self, ui: &mut Ui, instance: &Instance) {
+        let game_dir = match instance.checked_game_dir() {
+            Ok(path) => path,
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
+                return;
+            }
+        };
+        let request = self.world_join_support.entry(instance.version.clone()).or_default();
+        let retry = match request {
+            Request::Idle => true,
+            Request::Loading(_) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking Quick Play support…");
+                });
+                false
+            }
+            Request::Failed(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                ui.button("Retry Quick Play check").clicked()
+            }
+            Request::Ready(_) => false,
+        };
+        if retry && !ui.is_sizing_pass() {
+            let (root, version) = (self.store.root.clone(), instance.version.clone());
+            *request = spawn_request(ui.ctx(), &self.tx, move |id| {
+                let result = minecraft::supports_world_join(&root, &version);
+                Event::WorldJoinSupport(version, id, result)
+            });
+        }
+        let show_join = request.ready() == Some(&true) && self.launcher_cancel.is_none();
+        match self.world_browser.show(ui, &game_dir, show_join) {
+            Some(WorldAction::Join(target)) => {
+                self.launch_with_target(ui.ctx(), instance.clone(), Some(target), None);
+            }
+            Some(WorldAction::OpenFolder(path)) => {
+                if path == game_dir.join("saves")
+                    && let Err(error) = fs::create_dir_all(&path)
+                {
+                    self.show_error(error.into());
+                } else {
+                    self.open(&path);
+                }
+            }
+            None => {}
         }
     }
 
@@ -5587,6 +5716,7 @@ impl Launcher {
 
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.process_forwarded_startup(ctx);
         self.events(ctx);
         self.handle_archive_input(ctx);
         self.protect_dialog_on_close(ctx);

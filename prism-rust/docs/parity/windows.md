@@ -105,10 +105,41 @@ The reference remains the pinned Windows portable MSVC debug build. The Rust Win
 | `cargo test --offline --locked --manifest-path prism-rust/Cargo.toml` | 105 passed, 8 opted-out, 0 failed. |
 | `cargo test --offline --locked --manifest-path prism-rust/Cargo.toml live_public -- --ignored --skip atlauncher::tests::live_public_catalog` | Three passed. Modern FTB catalog, manifest and artwork, both public FTB Legacy lists, and Technic Platform and Solder metadata. |
 | CurseForge without a key | The Windows bundle showed the CurseForge tab in New Instance and its **Open Services Settings** button opened Services. The checked-in UI test also clicks that button. Restart with a synthetic saved key constructed a client. Live discovery remains unverified. |
-| Technic ZIP import | The Windows bundle received the fixture through `--import`, suggested `Technic Fixture`, and published it on OK. The selected instance stored Minecraft 1.21.1, Fabric Loader 0.16.10 and the fixture config with SHA-256 `e3eb836ebf6281594856feb318fefd8b02932fe685c20a07f7377fbfe10788a`. |
+| Technic ZIP import | Both Windows builds opened Import from `--import`, suggested `Technic Fixture` and published the selected instance on OK. Both stored Minecraft 1.21.1, Fabric Loader 0.16.10 and the fixture config with SHA-256 `e3eb836ebf6281594856feb318feffd8b02932fe685c20a07f7377fbfe10788a`. |
 
 The paired Technic fixture is `technic-slice4/Technic Fixture.zip`. Its SHA-256 is `1159178c74cc1effe9960ad1828a8e1bcd2b609164e79100ceb104f7f1240197`. It contains root `bin/version.json` with `inheritsFrom` 1.21.1 and library `net.fabricmc:fabric-loader:0.16.10`, and `config/fixture.cfg` with `technic fixture` followed by a newline. CRC validation passed. Use a new disposable root for each launcher, pass the fixture file URL to upstream `--import`, pass the native path to Rust `--import`, and submit Import after completing any upstream setup without signing in. Compare effective config bytes, component versions, icon and selected instance.
 
-The first upstream run stopped at Microsoft sign-in. A second run in `upstream-no-account` completed setup without an account and reached the Import dialog with the same suggested name and archive path. Upstream listed Technic among supported formats. The Rust import copy listed Prism, Modrinth and CurseForge. Only Rust publication was confirmed.
+The completed upstream comparison used the fresh `upstream-paired-d9f97396` profile. Its initial settings contained only language and theme preferences. The owned process used the pinned executable SHA-256 `ff468ebf7875a7b4dfff255d78d3a6d4b0eab2ac588195ea159d4d7778d0e300` and the verified fixture URL. Finish completed setup without signing in. The dialog listed Technic among supported formats. The recorded Rust import copy listed Prism, Modrinth and CurseForge.
 
-Evidence under `technic-slice4/` includes `upstream-technic-import-ready.jpg`, `rust-technic-imported.jpg`, and `rust-curseforge-missing-key.jpg`. Private codes, live pack archives, gameplay and the remaining paired provider UI comparisons remain open.
+Both published `instances/Technic Fixture/` with identical relative file sets, byte-identical `minecraft/bin/version.json` and `minecraft/config/fixture.cfg`, and equivalent parsed `mmc-pack.json` profiles. The serialized component JSON bytes differ. Both store `ConfigVersion=1.3` and `InstanceType=OneSix`. Upstream generates a UUID, leaves `iconKey` unset and shows the default grass icon. The recorded Rust build uses `iconKey=technic` and has no UUID.
+
+Evidence under `technic-slice4/` includes `upstream-technic-import-ready.jpg`, `upstream-technic-imported.jpg`, `rust-technic-imported.jpg`, `rust-curseforge-missing-key.jpg` and `technic-fixture-structure.json`. The normalized record omits UUID values. Private codes, live pack archives, gameplay and the remaining paired provider UI comparisons remain open.
+
+## Work package 5
+
+The release bundle built in the isolated `rust-bundle-build/` copy with executable SHA-256 `5595043fb0211a5a03ec0c3b6f3cbd24e96d58f00ff77af2cd1320792fc74266`. Its `--help` command exited 0. The macOS bundle remains pending on a macOS host.
+
+| Check | Result |
+| --- | --- |
+| `cargo check --offline --locked --manifest-path prism-rust/Cargo.toml` | Passed. |
+| `cargo test --offline --locked --manifest-path prism-rust/Cargo.toml` | 131 passed, 10 opted-out, 0 failed. |
+| `cargo test --offline --locked --manifest-path prism-rust/Cargo.toml offline_launch_passes_exact -- --ignored` | Passed. A Rust child recorder received the expected JVM and game argv in an isolated game directory from two cached synthetic launches. It observed the single world argument `A world with spaces` and the single server argument `example.invalid:25566`. |
+| `cargo test --offline --locked --manifest-path prism-rust/Cargo.toml live_prism_forge_metadata_preparation -- --ignored` | Passed. The official Prism index digests matched Forge 47.2.6 for Minecraft 1.20.1 and NeoForge 21.1.180 for Minecraft 1.21.1. Both profiles parsed through the production ForgeWrapper preparation rules. The opt-in makes metadata requests. |
+| Subprocess CLI pairing | Rust debug executable SHA-256 `7dfcc87f0b889c99e40bcbab9d8cae0269533e07f75604e8b9d43418dac5168b` matched the previously recorded upstream exit codes for `--help` and `--version` (0), and `--world ParityWorld` and an unknown option (1). The product names and error wording differ. Captured outputs are under `rust-slice5-cli/`. |
+| Multi-process CLI forwarding | The Rust debug executable forwarded a relative Technic import to a headless receiver, which resolved the file from the sender's working directory. The secondary relayed a synthetic reply status of 23. The release bundle then wrote the expected `live.check` marker on a fresh root and acknowledged a second packaged process's import request with exit 0. The primary was still running at acknowledgement. Logs are under `bundle-peer-63badc73/`. The smoke stopped before submitting the forwarded archive in the Import dialog. |
+
+The current Technic code uses the default grass icon and names Technic in the Import instructions. Those fixes followed the paired capture in work package 4. Game execution with production ForgeWrapper or Minecraft content remains open.
+
+## FTB App Import
+
+The pinned Windows upstream executable and the Rust debug executable with SHA-256 `7dfcc87f0b889c99e40bcbab9d8cae0269533e07f75604e8b9d43418dac5168b` imported the same synthetic local FTB App instance. Both runs used disposable data directories and an isolated child-process profile. The fixture specifies Minecraft 1.20.1, Fabric Loader 0.16.10 through `.ftbapp/version.json`, `totalPlayTime=12567` milliseconds, a JVM argument and a config file. A separate source folder omits `instance.json`.
+
+| Check | Result |
+| --- | --- |
+| Source discovery | Rust detected the source through the isolated profile’s `.ftba/storage/settings.json`. Upstream’s automatic list was empty under the profile override. Its folder picker accepted the fixture source. |
+| Selection and missing metadata | Both listed one valid instance, filled the same name on selection and enabled OK. Upstream showed Minecraft 1.20.1 beneath the name and omitted the malformed folder. Rust displayed a count of one unreadable folder and truncated the row before its Minecraft and pack-version subtitle. |
+| Publication | Upstream began downloading game files and published the instance after **Skip**. Rust published immediately. Both selected the imported instance and used the default FTB icon. |
+| Files and settings | Both published `instances/FTB App Parity Fixture/` with the same relative file set. The three copied source files were byte-identical to the fixture. Both stored `ftb_logo`, `totalTimePlayed=12`, and the JVM argument `-Dftb.fixture=true` with overrides enabled. |
+| Components | Both profiles declared Minecraft 1.20.1 and Fabric Loader 0.16.10. Upstream also persisted resolved LWJGL and Fabric Intermediary entries and cached dependency metadata. The Rust import profile records the two declared components. |
+
+Evidence in `C:/Users/Public/Documents/prism-parity-15125f1/windows-pair-6111e353/ftb-app-pair-6ec52a47/` includes both selection and publication captures, the upstream game-download step, and `ftb-app-import-structure.json` with the executable and fixture hashes, copied file inventory, selected settings and component profiles. No game was launched.

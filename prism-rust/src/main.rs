@@ -3,12 +3,15 @@
 mod archive_input;
 mod atlauncher;
 mod auth;
+mod commandline;
 pub mod curseforge;
+mod forge;
 mod ftb;
 mod ftb_legacy;
 mod instances;
 pub mod java_detector;
 mod java_version;
+mod local_peer;
 #[cfg(target_os = "macos")]
 mod macos_menu;
 pub mod mclogs;
@@ -22,75 +25,69 @@ mod technic;
 mod ui;
 pub mod worlds;
 
-use std::path::PathBuf;
+use std::{io::Write, path::Path};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result};
 use archive_input::ArchiveInput;
+use commandline::{CommandLine, StartupAction};
 use eframe::egui;
 use instances::{Store, default_root};
 use resvg::{tiny_skia, usvg};
+use sha1::{Digest, Sha1};
 
 const APP_TITLE: &str = "Prism Launcher (Rust)";
 
 fn main() -> Result<()> {
-    let mut root = default_root();
-    let mut args = std::env::args_os().skip(1);
-    let mut launch_id = None;
-    let mut imports = Vec::new();
-    let mut positional = false;
-    while let Some(arg) = args.next() {
-        if positional {
-            imports.push(ArchiveInput::parse(arg)?);
-            continue;
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut command = commandline::parse(argv.iter().cloned())?;
+    match command.action {
+        StartupAction::Help => {
+            println!(
+                "{APP_TITLE} {}\n\n\
+                 Usage: prism-rust [OPTIONS] [PATH_OR_URL]...\n\n\
+                 -d, --dir DIRECTORY          Use this launcher data directory\n\
+                 -l, --launch INSTANCE_ID     Launch an instance\n\
+                 -s, --server ADDRESS         Join a server after launch\n\
+                 -w, --world WORLD            Open a world where Minecraft supports Quick Play\n\
+                 -a, --profile PLAYER         Select a saved account by player name\n\
+                 -o, --offline PLAYER         Request an offline launch\n\
+                     --show-window            Show the main launcher window\n\
+                     --show INSTANCE_ID       Open the instance editor\n\
+                     --alive                  Write live.check after startup\n\
+                 -I, --import PATH_OR_URL     Import an archive (repeatable)\n\
+                     --list-versions          List Minecraft versions\n\
+                 -v, --version                Display launcher version\n\
+                 -h, --help                   Display help",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(());
         }
-        match arg.to_str() {
-            Some("--") => positional = true,
-            Some("--data-dir" | "--dir" | "-d") => {
-                root = PathBuf::from(
-                    args.next()
-                        .ok_or_else(|| anyhow::anyhow!("Missing path after --data-dir"))?,
-                );
+        StartupAction::ListVersions => {
+            for version in minecraft::versions()? {
+                println!("{}\t{}", version.id, version.kind);
             }
-            Some("--launch" | "-l") => {
-                let id = args
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("Missing instance ID after --launch"))?;
-                launch_id = Some(
-                    id.into_string()
-                        .map_err(|_| anyhow::anyhow!("Instance ID is not valid UTF-8"))?,
-                );
-            }
-            Some("--import" | "-I") => {
-                let source = args.next()
-                    .ok_or_else(|| anyhow::anyhow!("Missing archive path or URL after --import"))?;
-                imports.push(ArchiveInput::parse(source)?);
-            }
-            Some(value) if value.starts_with("--import=") => {
-                imports.push(ArchiveInput::parse(value["--import=".len()..].into())?);
-            }
-            Some("--help" | "-h") => {
-                println!(
-                    "Prism Launcher (Rust) {}\n\nUsage: prism-rust [--dir DIRECTORY] [--launch INSTANCE_ID | --list-versions] [--import PATH_OR_URL]... [PATH_OR_URL]...",
-                    env!("CARGO_PKG_VERSION")
-                );
-                return Ok(());
-            }
-            Some("--list-versions") => {
-                for version in minecraft::versions()? {
-                    println!("{}\t{}", version.id, version.kind);
-                }
-                return Ok(());
-            }
-            Some("--version" | "-V" | "-v") => {
-                println!("Prism Launcher (Rust) {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            Some(option) if option.starts_with('-') => bail!("Unknown argument {:?}", arg),
-            _ => imports.push(ArchiveInput::parse(arg)?),
+            return Ok(());
         }
+        StartupAction::Version => {
+            println!("{APP_TITLE} {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        StartupAction::Run => {}
     }
 
+    let imports = startup_imports(&mut command, &std::env::current_dir()?)?;
+    let root = command.data_dir.take().unwrap_or_else(default_root);
+    let peer = match local_peer::start(&root, argv)? {
+        local_peer::StartPeer::Primary(peer) => peer,
+        local_peer::StartPeer::Forwarded(0) => return Ok(()),
+        local_peer::StartPeer::Forwarded(status) => std::process::exit(status),
+    };
     let store = Store::new(root)?;
+    if command.alive
+        && let Err(error) = write_live_marker(&store.root)
+    {
+        eprintln!("Could not write live.check: {error:#}");
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([800.0, 600.0])
@@ -103,14 +100,58 @@ fn main() -> Result<()> {
         options,
         Box::new(move |cc| {
             let mut launcher = ui::Launcher::new(cc, store);
-            launcher.queue_imports(imports);
-            if let Some(id) = launch_id {
-                launcher.launch_on_startup(&cc.egui_ctx, id);
-            }
+            launcher.attach_local_peer(peer, &cc.egui_ctx);
+            apply_startup(&mut launcher, &cc.egui_ctx, command, imports);
             Ok(Box::new(launcher))
         }),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+fn startup_imports(command: &mut CommandLine, working_dir: &Path) -> Result<Vec<ArchiveInput>> {
+    std::mem::take(&mut command.imports)
+        .into_iter()
+        .map(|input| ArchiveInput::parse_from(input, working_dir))
+        .collect()
+}
+
+fn apply_startup(
+    launcher: &mut ui::Launcher,
+    ctx: &egui::Context,
+    command: CommandLine,
+    imports: Vec<ArchiveInput>,
+) {
+    launcher.queue_imports(imports);
+    if let Some(launch) = command.launch {
+        // Upstream keeps the player name for already-offline identities.
+        launcher.launch_on_startup(
+            ctx,
+            launch.instance_id,
+            launch.target,
+            launch.profile.as_deref(),
+        );
+        if !command.show_window {
+            return;
+        }
+    }
+    if let Some(id) = command.show_instance {
+        launcher.show_instance_on_startup(ctx, id);
+    }
+}
+
+fn write_live_marker(root: &Path) -> Result<()> {
+    let key = format!(
+        "{}-{APP_TITLE} {}",
+        root.canonicalize()?.display(),
+        env!("CARGO_PKG_VERSION")
+    );
+    let digest = format!("{:x}", Sha1::digest(key));
+    let mut output = tempfile::NamedTempFile::new_in(root)?;
+    write!(output, "pl{}", &digest[..12])?;
+    output
+        .persist(root.join("live.check"))
+        .context("Publish the launcher startup marker")?;
+    Ok(())
 }
 
 fn app_icon() -> Result<egui::IconData> {

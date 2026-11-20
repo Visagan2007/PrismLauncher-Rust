@@ -17,8 +17,20 @@ pub(crate) enum ArchiveInput {
 
 impl ArchiveInput {
     pub(crate) fn parse(input: OsString) -> Result<Self> {
+        Self::parse_with_directory(input, None)
+    }
+
+    pub(crate) fn parse_from(input: OsString, directory: &Path) -> Result<Self> {
+        Self::parse_with_directory(input, Some(directory))
+    }
+
+    fn parse_with_directory(input: OsString, directory: Option<&Path>) -> Result<Self> {
         ensure!(!input.is_empty(), "Enter an archive path or URL");
-        let local = PathBuf::from(&input);
+        let local = if let Some(directory) = directory {
+            directory.join(&input)
+        } else {
+            PathBuf::from(&input)
+        };
         let Some(text) = input.to_str() else {
             return Ok(Self::Local(local));
         };

@@ -94,8 +94,8 @@ impl Store {
                 "Invalid Technic loader version"
             );
         }
-        let icon = if options.icon.is_empty() {
-            "technic"
+        let icon = if matches!(options.icon, "" | "default") {
+            "grass"
         } else {
             options.icon
         };

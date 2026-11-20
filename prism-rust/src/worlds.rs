@@ -1,7 +1,7 @@
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -65,12 +65,16 @@ pub fn list_worlds(instance_dir: &Path) -> Vec<WorldInfo> {
         instance_dir.join(".minecraft").join("saves")
     };
 
-    if !target.is_dir() {
-        return Vec::new();
-    }
+    list_worlds_in_saves(&target).unwrap_or_default()
+}
 
-    let Ok(entries) = fs::read_dir(&target) else {
-        return Vec::new();
+pub(crate) fn list_worlds_in_saves(saves_dir: &Path) -> Result<Vec<WorldInfo>> {
+    let entries = match fs::read_dir(saves_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Reading {}", saves_dir.display()));
+        }
     };
 
     let mut worlds = Vec::new();
@@ -99,16 +103,22 @@ pub fn list_worlds(instance_dir: &Path) -> Vec<WorldInfo> {
     }
 
     worlds.sort_by(|a, b| b.last_played.cmp(&a.last_played));
-    worlds
+    Ok(worlds)
 }
 
 /// Parses level.dat by decompressing gzip and extracting key string/int tokens
 pub fn parse_world(world_dir: &Path) -> Result<WorldInfo> {
+    const MAX_LEVEL_DAT_BYTES: u64 = 64 * 1024 * 1024;
+
     let level_dat = world_dir.join("level.dat");
     let file = File::open(&level_dat).context("Failed to open level.dat")?;
-    let mut decoder = GzDecoder::new(file);
+    let mut decoder = GzDecoder::new(file).take(MAX_LEVEL_DAT_BYTES + 1);
     let mut bytes = Vec::new();
     decoder.read_to_end(&mut bytes).context("Failed to decompress level.dat gzip")?;
+    ensure!(
+        bytes.len() as u64 <= MAX_LEVEL_DAT_BYTES,
+        "Decompressed level.dat exceeds {MAX_LEVEL_DAT_BYTES} bytes"
+    );
 
     let folder_name = world_dir
         .file_name()
@@ -198,14 +208,22 @@ pub fn parse_world(world_dir: &Path) -> Result<WorldInfo> {
 
 /// Computes the total byte size of a directory
 pub fn directory_size(path: &Path) -> u64 {
-    let mut total = 0;
-    if let Ok(entries) = fs::read_dir(path) {
+    let mut total = 0_u64;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let Ok(entries) = fs::read_dir(path) else {
+            continue;
+        };
         for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                total += p.metadata().map(|m| m.len()).unwrap_or(0);
-            } else if p.is_dir() {
-                total += directory_size(&p);
+            // DirEntry metadata describes links themselves so linked subdirectories
+            // cannot escape the world or introduce cycles.
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_file() {
+                total = total.saturating_add(metadata.len());
+            } else if metadata.is_dir() {
+                pending.push(entry.path());
             }
         }
     }
@@ -293,6 +311,38 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scans_only_the_supplied_saves_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let saves = root.path().join("saves");
+        let target = saves.join("Selected world");
+        let other = root.path().join(".minecraft").join("saves").join("Other world");
+        for path in [&target, &other] {
+            fs::create_dir_all(path)?;
+            fs::write(path.join("level.dat"), b"Unreadable world metadata")?;
+        }
+
+        let worlds = list_worlds_in_saves(&saves)?;
+        assert_eq!(worlds.len(), 1);
+        assert_eq!(worlds[0].path, target);
+        assert_eq!(worlds[0].folder_name, "Selected world");
+        assert!(list_worlds_in_saves(&root.path().join("missing"))?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_size_skips_symlink_cycles_and_counts_local_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let nested = root.path().join("region");
+        fs::create_dir(&nested)?;
+        fs::write(nested.join("file"), b"data")?;
+        std::os::unix::fs::symlink(root.path(), nested.join("link"))?;
+
+        assert_eq!(directory_size(root.path()), 4);
+        Ok(())
+    }
 
     #[test]
     fn parses_simulated_nbt_buffer() {

@@ -13,6 +13,8 @@ use std::{
 use tempfile::{Builder, NamedTempFile, TempDir};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+use crate::minecraft::LaunchTarget;
+
 mod atlauncher;
 mod flame;
 mod ftb;
@@ -118,6 +120,14 @@ impl Instance {
             overrides.min_mb = ini.memory("MinMemAlloc", "MinMemoryAlloc")?;
             overrides.max_mb = ini.memory("MaxMemAlloc", "MaxMemoryAlloc")?;
         }
+        if ini.enabled("JoinServerOnLaunch") {
+            overrides.target = ini.get("JoinServerOnLaunchAddress")
+                .filter(|address| !address.is_empty())
+                .map(LaunchTarget::Server)
+                .or_else(|| ini.get("JoinWorldOnLaunch")
+                    .filter(|world| !world.is_empty())
+                    .map(LaunchTarget::World));
+        }
         Ok(overrides)
     }
 }
@@ -128,6 +138,7 @@ pub struct LaunchOverrides {
     pub jvm_args: Option<String>,
     pub min_mb: Option<u32>,
     pub max_mb: Option<u32>,
+    pub(crate) target: Option<LaunchTarget>,
 }
 
 #[derive(Debug)]
@@ -1365,7 +1376,7 @@ mod tests {
         let instance = store.create("Overrides", "", "1.21.1", "default")?;
         let path = instance.path.join(CONFIG);
         let mut config = fs::read_to_string(&path)?;
-        config.push_str("OverrideJavaLocation=true\nJavaPath=/opt/Java Builds/bin/java\nOverrideJavaArgs=false\nJvmArgs=-Dunused=yes\nOverrideMemory=true\nMinMemoryAlloc=768\nMaxMemAlloc=3072\n");
+        config.push_str("OverrideJavaLocation=true\nJavaPath=/opt/Java Builds/bin/java\nOverrideJavaArgs=false\nJvmArgs=-Dunused=yes\nOverrideMemory=true\nMinMemoryAlloc=768\nMaxMemAlloc=3072\nJoinServerOnLaunch=true\nJoinServerOnLaunchAddress=localhost:4444\nJoinWorldOnLaunch=Example World\n");
         fs::write(&path, config)?;
 
         let notes = "@Important: an annotated path\\to\\mods\nsecond line, with a semicolon;";
@@ -1377,6 +1388,7 @@ mod tests {
         assert_eq!(overrides.jvm_args, None);
         assert_eq!(overrides.min_mb, Some(768));
         assert_eq!(overrides.max_mb, Some(3072));
+        assert_eq!(overrides.target, Some(LaunchTarget::Server("localhost:4444".into())));
         Ok(())
     }
 

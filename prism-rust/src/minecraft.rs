@@ -1,4 +1,4 @@
-//! Minecraft installation and launch using Mojang, Fabric, and Quilt metadata.
+//! Minecraft installation and launch from verified game and loader metadata.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
@@ -16,18 +16,20 @@ use regex::Regex;
 use reqwest::Url;
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use tempfile::{NamedTempFile, TempDir};
 use zip::ZipArchive;
 
+use crate::forge::{ForgeLoader, prepare_forge};
 use crate::instances::{Instance, is_local_jar_mod, jar_mod_paths, merge_local_jar_mods};
 
 const VERSION_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const METADATA_LIMIT: u64 = 16 * 1024 * 1024;
 const MAVEN_LIBRARY_LIMIT: u64 = 256 * 1024 * 1024;
+const MANIFEST_FRESHNESS: Duration = Duration::from_secs(24 * 60 * 60);
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Version {
     pub id: String,
     #[serde(rename = "type")]
@@ -44,6 +46,13 @@ pub struct LaunchSettings {
     pub min_mb: u32,
     pub max_mb: u32,
     pub jvm_args: String,
+    pub(crate) target: Option<LaunchTarget>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LaunchTarget {
+    Server(String),
+    World(String),
 }
 
 pub struct Session {
@@ -54,7 +63,7 @@ pub struct Session {
     pub client_id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct VersionManifest {
     versions: Vec<Version>,
 }
@@ -240,6 +249,8 @@ struct LaunchComponents {
 enum Loader {
     Fabric,
     Quilt,
+    Forge,
+    NeoForge,
 }
 
 impl Loader {
@@ -247,6 +258,8 @@ impl Loader {
         match uid {
             "net.fabricmc.fabric-loader" => Some(Self::Fabric),
             "org.quiltmc.quilt-loader" => Some(Self::Quilt),
+            "net.minecraftforge" => Some(Self::Forge),
+            "net.neoforged" => Some(Self::NeoForge),
             _ => None,
         }
     }
@@ -255,13 +268,24 @@ impl Loader {
         match self {
             Self::Fabric => "Fabric",
             Self::Quilt => "Quilt",
+            Self::Forge => "Forge",
+            Self::NeoForge => "NeoForge",
         }
     }
 
-    fn metadata_url(self) -> &'static str {
+    fn metadata_url(self) -> Option<&'static str> {
         match self {
-            Self::Fabric => "https://meta.fabricmc.net/v2/versions/loader",
-            Self::Quilt => "https://meta.quiltmc.org/v3/versions/loader",
+            Self::Fabric => Some("https://meta.fabricmc.net/v2/versions/loader"),
+            Self::Quilt => Some("https://meta.quiltmc.org/v3/versions/loader"),
+            Self::Forge | Self::NeoForge => None,
+        }
+    }
+
+    fn forge_loader(self) -> Option<ForgeLoader> {
+        match self {
+            Self::Forge => Some(ForgeLoader::Forge),
+            Self::NeoForge => Some(ForgeLoader::NeoForge),
+            Self::Fabric | Self::Quilt => None,
         }
     }
 }
@@ -359,11 +383,27 @@ pub fn versions() -> Result<Vec<Version>> {
     Ok(fetch_manifest(&download_client()?)?.versions)
 }
 
+pub(crate) fn supports_world_join(root: &Path, version: &str) -> Result<bool> {
+    let details = version_details(&download_client()?, root, version, &AtomicBool::new(false))?;
+    let platform = Platform {
+        name: platform_name()?,
+        arch: std::env::consts::ARCH.into(),
+        version: String::new(),
+    };
+    supports_quick_play(
+        details.arguments.as_ref(),
+        &platform,
+        "is_quick_play_singleplayer",
+    )
+}
+
 pub fn loader_versions(loader_uid: &str, minecraft_version: &str) -> Result<Vec<String>> {
-    if let Some(loader) = Loader::from_uid(loader_uid) {
-        if let Ok(url) = extend_url(loader.metadata_url(), [segment(minecraft_version)?]) {
+    if let Some(base) = Loader::from_uid(loader_uid).and_then(Loader::metadata_url) {
+        if let Ok(url) = extend_url(base, [segment(minecraft_version)?]) {
             if let Ok(client) = download_client() {
-                if let Ok(mut entries) = fetch_json::<Vec<LoaderVersionEntry>>(&client, url.as_ref()) {
+                if let Ok(mut entries) =
+                    fetch_json::<Vec<LoaderVersionEntry>>(&client, url.as_ref())
+                {
                     entries.sort_by_key(|entry| {
                         let loader = &entry.loader;
                         let stable = loader.stable.unwrap_or(!loader.version.contains('-'));
@@ -429,19 +469,47 @@ pub fn launch(
     let assets = root.join("assets");
     let natives = TempDir::new_in(&instance_dir).context("Create native library directory")?;
     let jar = cache.join(format!("{}.jar", details.id));
-    let loader_profile = if let Some((loader, version)) = components.loader {
-        notify(format!("Checking {} {version} libraries…", loader.name()));
-        Some(read_loader_profile(
-            &client,
-            loader,
-            &details.id,
-            &version,
-            cancelled,
-        )?)
+    notify("Checking Minecraft client and libraries…".into());
+    download(&client, &details.downloads.client, &jar, cancelled)
+        .context("Install Minecraft client")?;
+    let client_jar = if components.jar_mods.is_empty() {
+        jar
     } else {
-        None
+        notify("Applying local jar mods…".into());
+        let patched = natives.path().join("minecraft-patched.jar");
+        merge_local_jar_mods(&jar, &patched, &components.jar_mods, cancelled)?;
+        patched
     };
-    let classpath = if let Some(profile) = &loader_profile {
+    let mut loader_profile = None;
+    let mut forge_profile = None;
+    if let Some((loader, version)) = components.loader {
+        notify(format!("Checking {} {version} libraries…", loader.name()));
+        if let Some(forge) = loader.forge_loader() {
+            forge_profile = Some(prepare_forge(
+                forge,
+                &version,
+                &details.id,
+                &libraries,
+                &client_jar,
+                cancelled,
+            )?);
+        } else {
+            loader_profile = Some(read_loader_profile(
+                &client,
+                loader,
+                &details.id,
+                &version,
+                cancelled,
+            )?);
+        }
+    }
+    let classpath = if let Some(profile) = &forge_profile {
+        profile
+            .classpath
+            .iter()
+            .map(|(coordinate, path)| Ok((MavenCoordinate::parse(coordinate)?, path.clone())))
+            .collect::<Result<_>>()?
+    } else if let Some(profile) = &loader_profile {
         install_loader_libraries(&client, profile, &platform, &libraries, cancelled)?
     } else {
         Vec::new()
@@ -451,9 +519,6 @@ pub fn launch(
         .map(|(coordinate, _)| coordinate.identity())
         .collect();
 
-    notify("Checking Minecraft client and libraries…".into());
-    download(&client, &details.downloads.client, &jar, cancelled)
-        .context("Install Minecraft client")?;
     let vanilla_libraries = install_libraries(
         &client,
         &details.libraries,
@@ -463,14 +528,6 @@ pub fn launch(
         cancelled,
         &replaced_libraries,
     )?;
-    let client_jar = if components.jar_mods.is_empty() {
-        jar
-    } else {
-        notify("Applying local jar mods…".into());
-        let patched = natives.path().join("minecraft-patched.jar");
-        merge_local_jar_mods(&jar, &patched, &components.jar_mods, cancelled)?;
-        patched
-    };
     let classpath = classpath
         .into_iter()
         .map(|(_, path)| path)
@@ -515,13 +572,28 @@ pub fn launch(
     ]);
 
     let (mut jvm_args, mut game_args) = launch_arguments(&details, &platform, &values)?;
-    let main_class = if let Some(profile) = loader_profile {
+    let (main_class, loader_jvm) = if let Some(forge) = forge_profile {
+        game_args = forge
+            .game_arguments
+            .iter()
+            .map(|value| expand_values(value, &values))
+            .collect::<Result<_>>()?;
+        (forge.main_class, forge.jvm_args)
+    } else if let Some(profile) = loader_profile {
         jvm_args.extend(interpolate(&profile.arguments.jvm, &platform, &values)?);
         game_args.extend(interpolate(&profile.arguments.game, &platform, &values)?);
-        profile.main_class
+        (profile.main_class, Vec::new())
     } else {
-        details.main_class
+        (details.main_class, Vec::new())
     };
+    if let Some(target) = &settings.target {
+        append_target_arguments(
+            &mut game_args,
+            details.arguments.as_ref(),
+            &platform,
+            target,
+        )?;
+    }
     let log_arg = install_log_configuration(&client, details.logging.as_ref(), &assets, cancelled)?;
     check_cancelled(cancelled)?;
     let mut command = Command::new(java);
@@ -534,6 +606,7 @@ pub fn launch(
         .arg(format!("-Xms{}m", settings.min_mb))
         .arg(format!("-Xmx{}m", settings.max_mb))
         .args(jvm_args)
+        .args(loader_jvm)
         .args(log_arg)
         .arg(main_class)
         .args(game_args);
@@ -627,19 +700,22 @@ fn inspect_java(java: &Path, required: u32) -> Result<Platform> {
         installed == required,
         "This Minecraft version requires Java {required}. The selected runtime is Java {installed}"
     );
-    let name = match std::env::consts::OS {
-        "macos" => "osx",
-        "windows" => "windows",
-        "linux" => "linux",
-        other => bail!("Minecraft download rules are unavailable for {other}"),
-    };
     Ok(Platform {
-        name,
+        name: platform_name()?,
         arch: property("os.arch")
             .unwrap_or(std::env::consts::ARCH)
             .to_string(),
         version: property("os.version").unwrap_or_default().to_string(),
     })
+}
+
+fn platform_name() -> Result<&'static str> {
+    match std::env::consts::OS {
+        "macos" => Ok("osx"),
+        "windows" => Ok("windows"),
+        "linux" => Ok("linux"),
+        other => bail!("Minecraft download rules are unavailable for {other}"),
+    }
 }
 
 fn download_client() -> Result<Client> {
@@ -734,7 +810,9 @@ fn read_loader_profile(
 ) -> Result<LoaderProfile> {
     check_cancelled(cancelled)?;
     let url = extend_url(
-        loader.metadata_url(),
+        loader
+            .metadata_url()
+            .context("The loader has no Fabric or Quilt profile endpoint")?,
         [
             segment(game_version)?,
             segment(loader_version)?,
@@ -858,7 +936,8 @@ fn version_details(
     cancelled: &AtomicBool,
 ) -> Result<VersionDetails> {
     segment(id)?;
-    let versions = fetch_manifest(client)?;
+    check_cancelled(cancelled)?;
+    let versions = launch_manifest(root, id, || fetch_manifest(client))?;
     let entry = versions
         .versions
         .iter()
@@ -881,6 +960,47 @@ fn version_details(
         "Minecraft version metadata does not match the selected version"
     );
     Ok(details)
+}
+
+fn launch_manifest(
+    root: &Path,
+    version: &str,
+    download: impl FnOnce() -> Result<VersionManifest>,
+) -> Result<VersionManifest> {
+    let path = root.join("versions/version_manifest_v2.json");
+    let contains_version =
+        |manifest: &VersionManifest| manifest.versions.iter().any(|entry| entry.id == version);
+    let cached = (|| {
+        let file = File::open(&path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > METADATA_LIMIT {
+            return None;
+        }
+        let fresh = metadata.modified().ok()?.elapsed().ok()? < MANIFEST_FRESHNESS;
+        let manifest = serde_json::from_reader(file.take(METADATA_LIMIT)).ok()?;
+        contains_version(&manifest).then_some((manifest, fresh))
+    })();
+    if let Some((manifest, true)) = cached {
+        return Ok(manifest);
+    }
+    let manifest = match download() {
+        Ok(manifest) => manifest,
+        Err(error) => return cached.map(|(manifest, _)| manifest).ok_or(error),
+    };
+    if let Some(parent) = path.parent() {
+        // This cache helps future launches. The current manifest is usable immediately.
+        let saved = (|| -> Result<()> {
+            fs::create_dir_all(parent)?;
+            let mut file = NamedTempFile::new_in(parent)?;
+            serde_json::to_writer(&mut file, &manifest)?;
+            file.persist(&path)?;
+            Ok(())
+        })();
+        if let Err(error) = saved {
+            eprintln!("Could not cache the Minecraft version list: {error:#}");
+        }
+    }
+    Ok(manifest)
 }
 
 fn segment(value: &str) -> Result<&str> {
@@ -1001,10 +1121,22 @@ fn verified_download(
 }
 
 fn allowed(rules: Option<&[Rule]>, platform: &Platform) -> Result<bool> {
+    allowed_with_features(rules, platform, &[])
+}
+
+fn allowed_with_features(
+    rules: Option<&[Rule]>,
+    platform: &Platform,
+    features: &[&str],
+) -> Result<bool> {
     let Some(rules) = rules else { return Ok(true) };
     let mut allowed = false;
     for rule in rules {
-        if rule.features.values().any(|enabled| *enabled) {
+        if rule
+            .features
+            .iter()
+            .any(|(feature, enabled)| features.contains(&feature.as_str()) != *enabled)
+        {
             continue;
         }
         if let Some(os) = &rule.os {
@@ -1024,6 +1156,83 @@ fn allowed(rules: Option<&[Rule]>, platform: &Platform) -> Result<bool> {
         allowed = matches!(rule.action, RuleAction::Allow);
     }
     Ok(allowed)
+}
+
+fn supports_quick_play(
+    arguments: Option<&Arguments>,
+    platform: &Platform,
+    feature: &str,
+) -> Result<bool> {
+    for argument in arguments.iter().flat_map(|arguments| &arguments.game) {
+        if let Argument::Conditional { rules, .. } = argument
+            && rules
+                .iter()
+                .any(|rule| rule.features.get(feature) == Some(&true))
+            && allowed_with_features(Some(rules), platform, &[feature, "has_quick_plays_support"])?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn append_target_arguments(
+    args: &mut Vec<String>,
+    arguments: Option<&Arguments>,
+    platform: &Platform,
+    target: &LaunchTarget,
+) -> Result<()> {
+    match target {
+        LaunchTarget::Server(target) => {
+            let (address, port) = server_address(target);
+            if !address.is_empty() {
+                if supports_quick_play(arguments, platform, "is_quick_play_multiplayer")? {
+                    let address = if address.contains(':') {
+                        format!("[{address}]:{port}")
+                    } else {
+                        format!("{address}:{port}")
+                    };
+                    args.extend(["--quickPlayMultiplayer".into(), address]);
+                } else {
+                    args.extend([
+                        "--server".into(),
+                        address.into(),
+                        "--port".into(),
+                        port.to_string(),
+                    ]);
+                }
+            }
+        }
+        LaunchTarget::World(world)
+            if !world.is_empty()
+                && supports_quick_play(arguments, platform, "is_quick_play_singleplayer")? =>
+        {
+            args.extend(["--quickPlaySingleplayer".into(), world.clone()]);
+        }
+        LaunchTarget::World(_) => {}
+    }
+    Ok(())
+}
+
+fn server_address(target: &str) -> (&str, u16) {
+    const DEFAULT_PORT: u16 = 25565;
+    let parts = if let Some((address, remainder)) = target
+        .strip_prefix('[')
+        .and_then(|target| target.split_once(']'))
+    {
+        (address, remainder.trim().strip_prefix(':'))
+    } else if let Some((address, port)) = target.split_once(':')
+        && !port.contains(':')
+    {
+        (address, Some(port))
+    } else {
+        (target, None)
+    };
+    let port = parts
+        .1
+        .and_then(|port| port.trim().parse::<u32>().ok())
+        .map_or(DEFAULT_PORT, |port| port as u16);
+    (parts.0, port)
 }
 
 fn native_artifact_matches(name: &str, platform: &Platform) -> bool {
@@ -1435,6 +1644,230 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "compiles and runs a disposable Java command recorder"]
+    fn offline_launch_passes_exact_quick_play_argv_to_the_child() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().join("profile"))?;
+        let game_version = "parity-fixture";
+        let instance = store.create("Launch Fixture", "", game_version, "grass")?;
+        let version_dir = store.root.join("versions").join(game_version);
+        let indexes = store.root.join("assets/indexes");
+        fs::create_dir_all(&version_dir)?;
+        fs::create_dir_all(&indexes)?;
+
+        let asset_index = br#"{"objects":{}}"#;
+        let client = b"Disposable client fixture";
+        fs::write(indexes.join("fixture-assets.json"), asset_index)?;
+        let client_path = version_dir.join(format!("{game_version}.jar"));
+        fs::write(&client_path, client)?;
+        let artifact = |content: &[u8], name: &str| {
+            serde_json::json!({
+                "url":format!("https://piston-data.mojang.com/{name}"),
+                "sha1":format!("{:x}", Sha1::digest(content)),
+                "size":content.len()
+            })
+        };
+        let mut index_download = artifact(asset_index, "fixture-index.json");
+        index_download["id"] = "fixture-assets".into();
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            "id": game_version,
+            "type":"release",
+            "mainClass":"fixture.Minecraft",
+            "javaVersion":{"majorVersion":21},
+            "assetIndex":index_download,
+            "downloads":{"client":artifact(client, "fixture-client.jar")},
+            "arguments":{
+                "jvm":["-cp", "${classpath}"],
+                "game":[
+                    "--username", "${auth_player_name}",
+                    {"rules":[{"action":"allow","features":{"is_quick_play_singleplayer":true}}], "value":["--quickPlaySingleplayer","${quickPlaySingleplayer}"]},
+                    {"rules":[{"action":"allow","features":{"is_quick_play_multiplayer":true}}], "value":["--quickPlayMultiplayer","${quickPlayMultiplayer}"]}
+                ]
+            }
+        }))?;
+        fs::write(version_dir.join(format!("{game_version}.json")), &metadata)?;
+        fs::write(
+            store.root.join("versions/version_manifest_v2.json"),
+            serde_json::to_vec(&serde_json::json!({"versions":[{
+                "id":game_version, "type":"release",
+                "url":"https://piston-meta.mojang.com/fixture-version.json",
+                "sha1":format!("{:x}", Sha1::digest(metadata))
+            }]}))?,
+        )?;
+
+        let source = root.path().join("recorder.rs");
+        fs::write(
+            &source,
+            r#"
+use std::io::Write;
+fn main() -> std::io::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "-XshowSettings:properties") {
+        eprintln!("java.specification.version = 21\nos.arch = x86_64");
+        return Ok(());
+    }
+    let mut output = std::fs::File::create("fixture.argv")?;
+    for arg in args {
+        output.write_all(arg.as_bytes())?;
+        output.write_all(&[0])?;
+    }
+    Ok(())
+}
+"#,
+        )?;
+        let java = root
+            .path()
+            .join(format!("java-recorder{}", std::env::consts::EXE_SUFFIX));
+        let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let status = Command::new(compiler)
+            .arg(&source)
+            .arg("-o")
+            .arg(&java)
+            .status()?;
+        ensure!(
+            status.success(),
+            "Could not compile the local Java recorder"
+        );
+        let mut settings = LaunchSettings {
+            java: java.to_string_lossy().into_owned(),
+            min_mb: 512,
+            max_mb: 2048,
+            jvm_args: "-Dfixture=yes".into(),
+            target: None,
+        };
+        let session = Session {
+            username: "Fixture".into(),
+            uuid: "123456781234423482341234567890ab".into(),
+            access_token: "0".into(),
+            xuid: String::new(),
+            client_id: String::new(),
+        };
+        let classpath = std::env::join_paths([client_path.canonicalize()?])?;
+        for (target, flag, value) in [
+            (
+                LaunchTarget::World("A world with spaces".into()),
+                "--quickPlaySingleplayer",
+                "A world with spaces",
+            ),
+            (
+                LaunchTarget::Server("example.invalid:25566".into()),
+                "--quickPlayMultiplayer",
+                "example.invalid:25566",
+            ),
+        ] {
+            settings.target = Some(target);
+            launch(
+                &store.root,
+                &instance,
+                &settings,
+                &session,
+                &AtomicBool::new(false),
+                |_| {},
+            )?;
+            let invocation = fs::read(instance.game_dir().join("fixture.argv"))?;
+            let actual: Vec<_> = std::str::from_utf8(&invocation)?
+                .split_terminator('\0')
+                .collect();
+            assert_eq!(
+                actual,
+                [
+                    "-Dfixture=yes",
+                    "-Xms512m",
+                    "-Xmx2048m",
+                    "-cp",
+                    classpath.to_str().unwrap(),
+                    "fixture.Minecraft",
+                    "--username",
+                    "Fixture",
+                    flag,
+                    value
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn launch_manifest_reuses_fresh_and_offline_version_lists() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let document = br#"{"versions":[{"id":"fixture","type":"release","url":"https://piston-meta.mojang.com/fixture.json","sha1":"0123456789012345678901234567890123456789"}]}"#;
+        let manifest = launch_manifest(root.path(), "fixture", || {
+            Ok(serde_json::from_slice(document)?)
+        })?;
+        assert_eq!(manifest.versions[0].id, "fixture");
+        let fresh = launch_manifest(root.path(), "fixture", || panic!("Use the fresh cache"))?;
+        assert_eq!(fresh.versions[0].sha1, manifest.versions[0].sha1);
+
+        let path = root.path().join("versions/version_manifest_v2.json");
+        let file = File::options().write(true).open(path)?;
+        file.set_times(fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() - MANIFEST_FRESHNESS - Duration::from_secs(10),
+        ))?;
+        let offline = launch_manifest(root.path(), "fixture", || bail!("Offline"))?;
+        assert_eq!(offline.versions[0].sha1, manifest.versions[0].sha1);
+        assert!(launch_manifest(root.path(), "missing", || bail!("Offline")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn quick_play_uses_version_features_and_preserves_target_arguments() -> Result<()> {
+        let arguments: Arguments = serde_json::from_value(serde_json::json!({
+            "game": [
+                {"rules":[{"action":"allow","features":{"is_quick_play_singleplayer":true}}],
+                 "value":["--quickPlaySingleplayer","${quickPlaySingleplayer}"]},
+                {"rules":[{"action":"allow","features":{"is_quick_play_multiplayer":true}}],
+                 "value":["--quickPlayMultiplayer","${quickPlayMultiplayer}"]}
+            ]
+        }))?;
+        let platform = Platform {
+            name: "windows",
+            arch: "x86_64".into(),
+            version: "11".into(),
+        };
+        let mut args = Vec::new();
+        append_target_arguments(
+            &mut args,
+            None,
+            &platform,
+            &LaunchTarget::World("One World".into()),
+        )?;
+        assert!(args.is_empty());
+        append_target_arguments(
+            &mut args,
+            Some(&arguments),
+            &platform,
+            &LaunchTarget::World("One World".into()),
+        )?;
+        assert_eq!(args, ["--quickPlaySingleplayer", "One World"]);
+
+        args.clear();
+        append_target_arguments(
+            &mut args,
+            None,
+            &platform,
+            &LaunchTarget::Server("localhost:25566".into()),
+        )?;
+        assert_eq!(args, ["--server", "localhost", "--port", "25566"]);
+
+        args.clear();
+        append_target_arguments(
+            &mut args,
+            Some(&arguments),
+            &platform,
+            &LaunchTarget::Server("[::1]:25566".into()),
+        )?;
+        assert_eq!(args, ["--quickPlayMultiplayer", "[::1]:25566"]);
+
+        assert_eq!(server_address("server.test"), ("server.test", 25565));
+        assert_eq!(
+            server_address("server.test:invalid"),
+            ("server.test", 25565)
+        );
+        assert_eq!(server_address("2001:db8::1"), ("2001:db8::1", 25565));
+        Ok(())
+    }
+
+    #[test]
     fn launch_accepts_offline_identity_without_online_credentials() {
         let instance = Instance {
             id: "test".into(),
@@ -1452,6 +1885,7 @@ mod tests {
             min_mb: 512,
             max_mb: 2048,
             jvm_args: String::new(),
+            target: None,
         };
         let mut session = Session {
             username: "OfflinePlayer".into(),
