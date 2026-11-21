@@ -285,6 +285,7 @@ impl Store {
         Self::prepare_mrpack_archive(archive)
     }
 
+    #[allow(dead_code)]
     pub fn prepare_mrpack_if_present(source: &Path) -> Result<Option<PreparedMrpack>> {
         let archive = ZipArchive::new(File::open(source)?).context("Open instance archive")?;
         if archive.index_for_name(INDEX_NAME).is_none() {

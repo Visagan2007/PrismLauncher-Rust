@@ -8,6 +8,7 @@ use crate::modrinth::{self, PackFilters, PackProject, PackSearchPage, PackSort, 
 pub(super) const SEARCH_DELAY: Duration = Duration::from_millis(350);
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum BrowserEvent {
     Search(u64, anyhow::Result<PackSearchPage>),
     Versions(u64, anyhow::Result<Vec<PackVersion>>),
@@ -110,8 +111,8 @@ impl ModpackBrowser {
             }
             BrowserEvent::Categories(id, result) => self.categories.receive(id, result),
             BrowserEvent::Icon(url, id, result) => {
-                if let Some(request @ Request::Loading(_)) = self.icons.get_mut(&url) {
-                    if matches!(request, Request::Loading(expected) if *expected == id) {
+                if let Some(request @ Request::Loading(_)) = self.icons.get_mut(&url)
+                    && matches!(request, Request::Loading(expected) if *expected == id) {
                         request.receive(
                             id,
                             result.map(|rgba| {
@@ -122,7 +123,6 @@ impl ModpackBrowser {
                             }),
                         );
                     }
-                }
             }
         }
     }

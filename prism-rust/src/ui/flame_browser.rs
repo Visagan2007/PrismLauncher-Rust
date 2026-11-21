@@ -8,6 +8,7 @@ use crate::curseforge::{
     FlameSort, FlameVersion,
 };
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum FlameBrowserEvent {
     Search(u64, Result<FlameSearchPage>),
     Versions(u64, Result<Vec<FlameVersion>>),

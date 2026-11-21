@@ -12,6 +12,7 @@ const API: &str = "https://api.feed-the-beast.com/v1/modpacks/public/";
 const MAX_METADATA_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ART_BYTES: u64 = 4 * 1024 * 1024;
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbPack {
     pub id: u32,
@@ -33,6 +34,7 @@ pub(crate) struct FtbPack {
 }
 
 impl FtbPack {
+    #[allow(dead_code)]
     pub(crate) fn icon_key(&self) -> String {
         let name: String = self
             .name
@@ -43,6 +45,7 @@ impl FtbPack {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbRelease {
     pub id: u32,
@@ -55,6 +58,7 @@ pub(crate) struct FtbRelease {
     pub targets: Vec<FtbTarget>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub(crate) struct FtbSpecs {
     pub id: i64,
@@ -62,6 +66,7 @@ pub(crate) struct FtbSpecs {
     pub recommended: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbArt {
     pub id: i64,
@@ -74,6 +79,7 @@ pub(crate) struct FtbArt {
     pub updated: i64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbAuthor {
     pub id: i64,
@@ -84,12 +90,14 @@ pub(crate) struct FtbAuthor {
     pub updated: i64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbTag {
     pub id: i64,
     pub name: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbManifest {
     pub id: u32,
@@ -108,6 +116,7 @@ pub(crate) struct FtbManifest {
     pub changelog: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbTarget {
     pub id: i64,
@@ -118,6 +127,7 @@ pub(crate) struct FtbTarget {
     pub updated: i64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbFile {
     pub id: u32,
@@ -232,10 +242,12 @@ fn natural_compare(mut left: &str, mut right: &str) -> Ordering {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn fetch_catalog_ids() -> Result<Vec<u32>> {
     catalog_ids_from(&client()?, &Url::parse(API)?)
 }
 
+#[allow(dead_code)]
 pub(crate) fn fetch_pack(pack_id: u32) -> Result<FtbPack> {
     pack_from(&client()?, &Url::parse(API)?, pack_id)
 }

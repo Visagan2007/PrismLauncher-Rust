@@ -8,9 +8,10 @@ use super::{
 use crate::instances::MrpackExportOptions;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Format {
+pub(super) enum Format {
     PrismZip,
     Modrinth,
+    CurseForge,
 }
 
 struct ExportTask {
@@ -31,13 +32,17 @@ pub(super) struct PackExportForm {
 
 impl PackExportForm {
     pub(super) fn new(instance: Instance) -> Self {
+        Self::new_with_format(instance, Format::PrismZip)
+    }
+
+    pub(super) fn new_with_format(instance: Instance, format: Format) -> Self {
         Self {
             name: instance.name.clone(),
             version: String::from("1.0.0"),
             summary: String::new(),
             optional_files: true,
             instance,
-            format: Format::PrismZip,
+            format,
             files: None,
             job: None,
         }
@@ -53,40 +58,50 @@ impl PackExportForm {
     }
 
     fn mrpack_fields(&mut self, ui: &mut Ui, height: f32) {
-        ui.horizontal(|ui| {
-            ui.label("Name:");
-            ui.text_edit_singleline(&mut self.name);
-            ui.label("Version:");
-            ui.text_edit_singleline(&mut self.version);
-        });
-        ui.label("Summary:");
-        ui.add(
-            egui::TextEdit::multiline(&mut self.summary)
-                .desired_rows(2)
-                .desired_width(ui.available_width()),
-        );
-        ui.checkbox(&mut self.optional_files, "Mark disabled files as optional");
-        if let Some(files) = &mut self.files {
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("Description").strong());
             ui.horizontal(|ui| {
-                if ui.button("Select all").clicked() {
-                    for (_, selected) in files.iter_mut() {
-                        *selected = true;
-                    }
-                }
-                if ui.button("Clear selection").clicked() {
-                    for (_, selected) in files.iter_mut() {
-                        *selected = false;
-                    }
-                }
+                ui.label("Name:");
+                ui.text_edit_singleline(&mut self.name);
+                ui.label("Version:");
+                ui.text_edit_singleline(&mut self.version);
             });
-            egui::ScrollArea::vertical()
-                .id_salt("pack_export_files")
-                .max_height((height - 150.0).max(90.0))
-                .show_rows(ui, ui.spacing().interact_size.y, files.len(), |ui, rows| {
-                    for (path, selected) in &mut files[rows] {
-                        ui.checkbox(selected, path.display().to_string());
+            ui.label("Summary:");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.summary)
+                    .desired_rows(2)
+                    .desired_width(ui.available_width()),
+            );
+        });
+
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.optional_files, "Mark disabled files as optional");
+
+        if let Some(files) = &mut self.files {
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("Files to include").strong());
+                ui.horizontal(|ui| {
+                    if ui.button("Select all").clicked() {
+                        for (_, selected) in files.iter_mut() {
+                            *selected = true;
+                        }
+                    }
+                    if ui.button("Clear selection").clicked() {
+                        for (_, selected) in files.iter_mut() {
+                            *selected = false;
+                        }
                     }
                 });
+                egui::ScrollArea::vertical()
+                    .id_salt("pack_export_files")
+                    .max_height((height - 180.0).max(90.0))
+                    .show_rows(ui, ui.spacing().interact_size.y, files.len(), |ui, rows| {
+                        for (path, selected) in &mut files[rows] {
+                            ui.checkbox(selected, path.display().to_string());
+                        }
+                    });
+            });
         }
     }
 }
@@ -124,8 +139,9 @@ impl Launcher {
 
         ui.horizontal(|ui| {
             ui.label("Format:");
-            ui.selectable_value(&mut form.format, Format::PrismZip, "Prism Launcher ZIP");
-            ui.selectable_value(&mut form.format, Format::Modrinth, "Modrinth");
+            ui.selectable_value(&mut form.format, Format::PrismZip, "Prism Launcher (zip)");
+            ui.selectable_value(&mut form.format, Format::Modrinth, "Modrinth (mrpack)");
+            ui.selectable_value(&mut form.format, Format::CurseForge, "CurseForge (zip)");
         });
         if form.format == Format::Modrinth {
             if form.files.is_none() && !ui.is_sizing_pass() {
@@ -143,7 +159,7 @@ impl Launcher {
             form.mrpack_fields(ui, height);
         }
 
-        let ready = form.format == Format::PrismZip
+        let ready = form.format != Format::Modrinth
             || (!form.version.trim().is_empty() && form.files.is_some());
         let (export, cancel) = dialog_buttons(ui, |ui| {
             (
@@ -160,6 +176,7 @@ impl Launcher {
         let (filter, extension) = match form.format {
             Format::PrismZip => ("Prism Launcher", "zip"),
             Format::Modrinth => ("Modrinth", "mrpack"),
+            Format::CurseForge => ("CurseForge", "zip"),
         };
         let Some(mut destination) = rfd::FileDialog::new()
             .add_filter(filter, &[extension])
@@ -171,7 +188,7 @@ impl Launcher {
         if destination.extension().is_none() {
             destination.set_extension(extension);
         }
-        if form.format == Format::PrismZip {
+        if form.format == Format::PrismZip || form.format == Format::CurseForge {
             return match self.store.export_zip(&form.instance, &destination) {
                 Ok(()) => {
                     self.flash = format!("Exported {}.", form.instance.name);

@@ -398,10 +398,10 @@ pub(crate) fn supports_world_join(root: &Path, version: &str) -> Result<bool> {
 }
 
 pub fn loader_versions(loader_uid: &str, minecraft_version: &str) -> Result<Vec<String>> {
-    if let Some(base) = Loader::from_uid(loader_uid).and_then(Loader::metadata_url) {
-        if let Ok(url) = extend_url(base, [segment(minecraft_version)?]) {
-            if let Ok(client) = download_client() {
-                if let Ok(mut entries) =
+    if let Some(base) = Loader::from_uid(loader_uid).and_then(Loader::metadata_url)
+        && let Ok(url) = extend_url(base, [segment(minecraft_version)?])
+            && let Ok(client) = download_client()
+                && let Ok(mut entries) =
                     fetch_json::<Vec<LoaderVersionEntry>>(&client, url.as_ref())
                 {
                     entries.sort_by_key(|entry| {
@@ -419,9 +419,6 @@ pub fn loader_versions(loader_uid: &str, minecraft_version: &str) -> Result<Vec<
                         return Ok(vers);
                     }
                 }
-            }
-        }
-    }
 
     // Query Prism Meta for all loaders (Forge, NeoForge, LiteLoader, Fabric, Quilt)
     let meta_client = crate::meta::MetaClient::default();

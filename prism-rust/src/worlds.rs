@@ -102,7 +102,7 @@ pub(crate) fn list_worlds_in_saves(saves_dir: &Path) -> Result<Vec<WorldInfo>> {
         }
     }
 
-    worlds.sort_by(|a, b| b.last_played.cmp(&a.last_played));
+    worlds.sort_by_key(|a| std::cmp::Reverse(a.last_played));
     Ok(worlds)
 }
 
@@ -138,11 +138,10 @@ pub fn parse_world(world_dir: &Path) -> Result<WorldInfo> {
         if name_start + 2 <= bytes.len() {
             let len = u16::from_be_bytes([bytes[name_start], bytes[name_start + 1]]) as usize;
             let str_start = name_start + 2;
-            if str_start + len <= bytes.len() {
-                if let Ok(parsed) = std::str::from_utf8(&bytes[str_start..str_start + len]) {
+            if str_start + len <= bytes.len()
+                && let Ok(parsed) = std::str::from_utf8(&bytes[str_start..str_start + len]) {
                     level_name = parsed.to_string();
                 }
-            }
         }
     }
 

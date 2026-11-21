@@ -34,6 +34,7 @@ struct ManifestFields {
     overrides: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FlameMinecraft {
@@ -75,6 +76,7 @@ struct ManifestFile {
     required: Option<bool>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct FlamePackManifest {
     pub minecraft: FlameMinecraft,
@@ -561,6 +563,7 @@ impl PreparedFlamePack {
         })
     }
 
+    #[allow(dead_code)]
     pub fn missing_overrides(&self) -> Option<&Path> {
         self.manifest
             .overrides

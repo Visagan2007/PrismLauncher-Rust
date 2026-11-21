@@ -37,6 +37,7 @@ impl LegacyFtbKind {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct LegacyFtbPack {
     pub name: String,
@@ -56,6 +57,7 @@ pub(crate) struct LegacyFtbPack {
 }
 
 impl LegacyFtbPack {
+    #[allow(dead_code)]
     pub(crate) fn icon_key(&self) -> String {
         if !valid_segment(&self.logo) {
             return "ftb_logo".into();
@@ -330,6 +332,7 @@ fn path_from(base: &Url, segments: &[&str]) -> Result<Url> {
     Ok(url)
 }
 
+#[allow(dead_code)]
 pub(crate) fn archive_url(pack: &LegacyFtbPack, version: &str) -> Result<Url> {
     archive_from(&Url::parse(CDN)?, pack, version)
 }

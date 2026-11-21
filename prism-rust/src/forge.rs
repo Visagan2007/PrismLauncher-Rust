@@ -164,11 +164,10 @@ pub(crate) fn prepare_forge(
     let prepared = plan.materialize(library_root, client_jar, cancelled, |artifact| {
         request(&downloads, artifact.url.clone())
     })?;
-    if let (Some(path), Some(metadata)) = (cache, metadata) {
-        if let Err(error) = metadata.save(&path) {
+    if let (Some(path), Some(metadata)) = (cache, metadata)
+        && let Err(error) = metadata.save(&path) {
             eprintln!("Could not cache verified Forge metadata for offline use: {error:#}");
         }
-    }
     Ok(prepared)
 }
 

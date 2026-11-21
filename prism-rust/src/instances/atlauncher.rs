@@ -241,8 +241,8 @@ pub(crate) fn atlauncher_selected_mods<'a>(
         if !included.insert(item.name.as_str()) {
             continue;
         }
-        if item.optional && !item.group.is_empty() {
-            if let Some(other) = groups.insert(item.group.as_str(), item.name.as_str()) {
+        if item.optional && !item.group.is_empty()
+            && let Some(other) = groups.insert(item.group.as_str(), item.name.as_str()) {
                 bail!(
                     "{} and {} are alternatives in the ATLauncher group {}",
                     other,
@@ -250,7 +250,6 @@ pub(crate) fn atlauncher_selected_mods<'a>(
                     item.group
                 );
             }
-        }
         for dependency in &item.depends {
             let target = available.get(dependency.as_str()).with_context(|| {
                 format!("{} needs missing ATLauncher mod {dependency}", item.name)

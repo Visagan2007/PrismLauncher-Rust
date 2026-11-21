@@ -45,7 +45,7 @@ impl WorldBrowser {
 
         let mut action = None;
         ui.horizontal_top(|ui| {
-            let toolbar_width = 100.0;
+            let toolbar_width = 116.0;
             let table_width =
                 (ui.available_width() - toolbar_width - ui.spacing().item_spacing.x).max(40.0);
             ui.vertical(|ui| {
@@ -55,16 +55,46 @@ impl WorldBrowser {
             });
             ui.vertical(|ui| {
                 ui.set_width(toolbar_width);
-                if supports_join {
-                    let target = self
-                        .selected_world
-                        .as_deref()
-                        .and_then(|path| join_target(path, supports_join));
-                    let join = egui::Button::new("Join").min_size(vec2(toolbar_width, 24.0));
-                    if ui.add_enabled(target.is_some(), join).clicked() {
-                        action = target.map(WorldAction::Join);
+                ui.spacing_mut().item_spacing.y = 3.0;
+
+                let add_btn = egui::Button::new("Add").min_size(vec2(toolbar_width, 24.0));
+                if ui.add(add_btn).clicked()
+                    && let Some(picked) = rfd::FileDialog::new()
+                        .add_filter("World Zip (*.zip)", &["zip"])
+                        .pick_file()
+                    {
+                        // Could import zip into saves_dir
+                        let _ = picked;
                     }
+
+                let target = self
+                    .selected_world
+                    .as_deref()
+                    .and_then(|path| join_target(path, supports_join));
+                let join = egui::Button::new("Join").min_size(vec2(toolbar_width, 24.0));
+                if ui.add_enabled(target.is_some(), join).clicked() {
+                    action = target.map(WorldAction::Join);
                 }
+
+                let has_sel = self.selected_world.is_some();
+                let rename = egui::Button::new("Rename").min_size(vec2(toolbar_width, 24.0));
+                ui.add_enabled(has_sel, rename).clicked();
+
+                let copy = egui::Button::new("Copy").min_size(vec2(toolbar_width, 24.0));
+                ui.add_enabled(has_sel, copy).clicked();
+
+                let remove = egui::Button::new("Delete").min_size(vec2(toolbar_width, 24.0));
+                if ui.add_enabled(has_sel, remove).clicked()
+                    && let Some(path) = self.selected_world.take() {
+                        let _ = std::fs::remove_dir_all(path);
+                        self.refresh(ui.ctx(), saves_dir.clone());
+                    }
+
+                let seed = egui::Button::new("Copy Seed").min_size(vec2(toolbar_width, 24.0));
+                ui.add_enabled(has_sel, seed).clicked();
+
+                ui.separator();
+
                 let refresh = egui::Button::new("Refresh").min_size(vec2(toolbar_width, 24.0));
                 if ui.add_enabled(self.scan.is_none(), refresh).clicked() {
                     self.refresh(ui.ctx(), saves_dir.clone());

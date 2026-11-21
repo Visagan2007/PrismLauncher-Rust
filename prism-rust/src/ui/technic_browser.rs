@@ -11,6 +11,7 @@ use crate::technic::{
     TechnicClient, TechnicPack, TechnicPackDetails, TechnicSource, TechnicVersions,
 };
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum TechnicBrowserEvent {
     Search(u64, Result<Vec<TechnicPack>>),
     Details(u64, Result<TechnicPackDetails>),

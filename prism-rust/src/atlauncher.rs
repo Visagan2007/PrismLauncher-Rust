@@ -35,6 +35,7 @@ impl AtlPack {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn icon_key(&self) -> String {
         format!("atl_{}", self.safe_name().to_ascii_lowercase())
     }
@@ -358,6 +359,7 @@ pub(crate) fn pack_icon(pack: &AtlPack) -> Result<image::RgbaImage> {
         .into_rgba8())
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AtlManifest {
@@ -445,6 +447,7 @@ pub(crate) enum AtlDownload {
     Unknown,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct AtlLibrary {
     pub url: String,
@@ -455,6 +458,7 @@ pub(crate) struct AtlLibrary {
     pub download: AtlDownload,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AtlMod {
@@ -505,6 +509,7 @@ pub(crate) struct AtlConfigs {
     pub sha1: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct AtlMessages {
     #[serde(default, deserialize_with = "optional_string")]
@@ -513,6 +518,7 @@ pub(crate) struct AtlMessages {
     pub update: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct AtlPaths {
     #[serde(default)]
@@ -521,6 +527,7 @@ pub(crate) struct AtlPaths {
     pub folders: Vec<AtlPath>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct AtlPath {
     pub base: String,

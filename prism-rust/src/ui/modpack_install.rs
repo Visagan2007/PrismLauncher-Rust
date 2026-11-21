@@ -409,6 +409,7 @@ impl Launcher {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_atlauncher_install(
         &mut self,
         ctx: &Context,

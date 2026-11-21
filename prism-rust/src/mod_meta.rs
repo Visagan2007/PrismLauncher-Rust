@@ -81,7 +81,7 @@ pub fn list_mods(instance_dir: &Path) -> Vec<ModInfo> {
         }
     }
 
-    mods.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    mods.sort_by_key(|a| a.name.to_lowercase());
     mods
 }
 

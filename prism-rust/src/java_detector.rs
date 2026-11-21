@@ -36,15 +36,14 @@ pub fn detect_java_runtimes() -> Vec<JavaRuntime> {
                 "Semeru",
             ] {
                 let vendor_dir = base_path.join(vendor_sub);
-                if vendor_dir.is_dir() {
-                    if let Ok(entries) = std::fs::read_dir(&vendor_dir) {
+                if vendor_dir.is_dir()
+                    && let Ok(entries) = std::fs::read_dir(&vendor_dir) {
                         for e in entries.flatten() {
                             if e.path().is_dir() {
                                 candidate_dirs.push(e.path());
                             }
                         }
                     }
-                }
             }
         }
     }
@@ -78,11 +77,10 @@ pub fn detect_java_runtimes() -> Vec<JavaRuntime> {
 
         if exe.is_file() {
             let canon = exe.canonicalize().unwrap_or_else(|_| exe.clone());
-            if seen_paths.insert(canon) {
-                if let Ok(runtime) = query_java_runtime(&exe) {
+            if seen_paths.insert(canon)
+                && let Ok(runtime) = query_java_runtime(&exe) {
                     runtimes.push(runtime);
                 }
-            }
         }
     }
 
@@ -92,11 +90,10 @@ pub fn detect_java_runtimes() -> Vec<JavaRuntime> {
     #[cfg(not(windows))]
     let sys_java = PathBuf::from("java");
 
-    if let Ok(runtime) = query_java_runtime(&sys_java) {
-        if seen_paths.insert(runtime.path.clone()) {
+    if let Ok(runtime) = query_java_runtime(&sys_java)
+        && seen_paths.insert(runtime.path.clone()) {
             runtimes.push(runtime);
         }
-    }
 
     runtimes.sort_by(|a, b| {
         let left = JavaVersion::parse(&a.version);
