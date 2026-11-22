@@ -2,7 +2,7 @@
 
 The [reference baseline](reference.md) pins the supplied source and the exact Windows reference package. The [coverage matrix](coverage.md) records implementation work and paired results. This inventory is an initial source audit. Each ID identifies an action or state family to exercise through the listed entry point. Paths in the upstream column are relative to `PrismLauncher/launcher/`, except where prefixed with `PrismLauncher/`. Rust paths are relative to `prism-rust/src/`.
 
-**Source** names the present upstream entry point and an expected scenario. **Rust** identifies the baseline implementation where one exists. **Result** uses `Partial` for an existing subset, `Missing` for a known missing workflow and `Open` where the Rust routing or applicable source cases still need inspection. Paired runtime remains open on all rows here. The exact Windows CLI probes in [reference.md](reference.md#observations-and-limits) establish the upstream side for A-05 and A-06. Visual comparisons and other OS results remain open.
+**Source** names the present upstream entry point and an expected scenario. **Rust** identifies the baseline implementation where one exists. **Result** uses `Partial` for an existing subset, `Missing` for a known missing workflow, `Open` where the Rust routing or applicable source cases still need inspection, and `Out of scope` for upstream capabilities excluded from the Rust target. Paired progress is recorded in the coverage matrix. The exact Windows CLI probes in [reference.md](reference.md#observations-and-limits) establish the upstream side for A-05 and A-06.
 
 ## Source inventory
 
@@ -31,7 +31,7 @@ All 778 unique literal C++, Objective-C++, header, form and resource paths in `l
 | A-01 | `Application.cpp`, `isPortable` and data-root initialization. Compare normal and portable boot, `--dir`, environment override, working directory and unwritable root. Include Windows marker and OS defaults. | `main.rs`, `instances::default_root` | Partial |
 | A-02 | `DataMigrationTask.cpp`, `InstanceDirUpdate.cpp`, `Application.cpp` startup. Migrate an existing fixture and recover after failed rename or concurrent startup. | `Store::new`, `Store::list` | Partial |
 | A-03 | `ApplicationMessage.cpp`, `PrismLauncher/libraries/LocalPeer/`, `Application.cpp`. Start twice on the same root and forward a launch, import or show message to the primary process. | `main.rs` | Missing |
-| A-04 | `ui/setupwizard/SetupWizard.cpp`, `Application.cpp`. Record language, Java selection or automatic install, first-run login and paste-service prompts, then restart. | Existing Java and account settings in `ui.rs` | Partial |
+| A-04 | `ui/setupwizard/SetupWizard.cpp`, `Application.cpp`. Record language, Java selection or automatic install, first-run setup and paste-service prompts, then restart. | Existing Java and local account settings in `ui.rs` | Partial. Upstream first-run Microsoft sign-in is out of scope. |
 | A-05 | `Application.cpp`, `Commandline.cpp`, `main.cpp`. Compare help, version, aliases and exit behavior with the exact Windows reference. | `commandline.rs`, `main.rs` | Partial, CLI-01 |
 | A-06 | `Application.cpp` command parser. Exercise launch/profile/world/server/offline combinations, `--alive`, `--show`, `--show-window`, repeated imports, positional URLs and invalid arguments. | `commandline.rs`, `local_peer.rs`, `launch_on_startup` | Partial, CLI-01 and CLI-PEER-01 |
 | A-07 | `ui/MainWindow.ui`, `ui/MainWindow.cpp`, `ui/instanceview/`. Compare menu, toolbar, folders, selected and disabled actions, account and news controls, status and split-area sizing. | `PrismApp`, `instance_tools` | Partial |
@@ -107,33 +107,35 @@ See the [coverage matrix](coverage.md) for Modrinth and implementation evidence.
 | E-04 | `minecraft/LaunchProfile.cpp`, `MojangVersionFormat.cpp`, `minecraft/update/LibrariesTask.cpp`. Launch accepted legacy and modern vanilla profiles with observed library and native sets. | `minecraft::launch` | Partial |
 | E-05 | `minecraft/ComponentUpdateTask.cpp`, `minecraft/update/LibrariesTask.cpp`. Compare Fabric and Quilt intermediary and library resolution and actual launches. | `minecraft::read_loader_profile`, `install_loader_libraries` | Partial |
 | E-06 | `minecraft/update/LibrariesTask.cpp`, `ui/dialogs/InstallLoaderDialog.cpp`. Verify Forge and NeoForge metadata, installer/post-processing and launch. | `forge.rs`, `forge/legacy.rs`, `minecraft.rs`, loader selector | Partial, LAUNCH-FORGE-01 and LAUNCH-FORGE-02 |
-| E-07 | `minecraft/ComponentUpdateTask.cpp`, `minecraft/update/LegacyFMLLibrariesTask.cpp`. Verify supported LiteLoader and older loader/library cases. | Loader selector and launch code | Open |
-| E-08 | `java/JavaUtils.cpp`, `java/JavaChecker.cpp`, `JavaCommon.cpp`. Verify OS-specific discovery, custom paths, vendor/version/architecture, bad executable and pinning. | `java_detector.rs`, `java_version.rs`, `minecraft::inspect_java` | Partial, JAVA-VERSION-01 |
+| E-07 | `minecraft/ComponentUpdateTask.cpp`, `minecraft/update/LegacyFMLLibrariesTask.cpp`. Verify supported LiteLoader and older loader/library cases. | `forge/fml.rs` and loader selector | Partial, LAUNCH-FML-01 |
+| E-08 | `java/JavaUtils.cpp`, `java/JavaChecker.cpp`, `JavaCommon.cpp`. Verify OS-specific discovery, custom paths, vendor/version/architecture, bad executable and pinning. | `java_detector.rs`, `java_version.rs`, `minecraft::inspect_java` | Partial, JAVA-VERSION-01 and JAVA-SETTINGS-01 |
 | E-09 | `ui/java/InstallJavaDialog.cpp`, `java/download/`, `minecraft/launch/AutoInstallJava.cpp`. Compare manual download, auto-switch/install, overrides and errors on gated builds. | `java_settings` | Open |
 
 ## F. Accounts and skins
 
+Rust account and launch parity covers persistent local offline identities and named demo sessions. The source routes for Microsoft sign-in and authenticated Minecraft services remain in the upstream inventory for reference.
+
 | ID | Upstream source and scenario | Rust baseline | Result |
 | --- | --- | --- | --- |
 | F-01 | `ui/pages/global/AccountListPage.cpp`, `minecraft/auth/AccountList.cpp`. Add, remove, move and choose a default offline identity. Verify UUID and restart across legacy and current stores. | `auth.rs`, `account_settings` | Partial |
-| F-02 | `ui/dialogs/MSALoginDialog.cpp`, `minecraft/auth/steps/MSAStep.cpp`. Exercise browser OAuth, callback, rejected auth, cancellation and timeout under the configured-client gate. | Offline account service | Missing |
-| F-03 | `minecraft/auth/steps/MSADeviceCodeStep.cpp`. Exercise device code, polling and expiry under the configured-client gate. | Offline account service | Missing |
-| F-04 | `minecraft/auth/AuthFlow.cpp`, `minecraft/auth/steps/`. Verify Xbox/XSTS, Minecraft session and entitlements and profile-setup failure branches. | Offline account service | Missing |
-| F-05 | `minecraft/auth/MinecraftAccount.cpp`, `AccountData.cpp`, `AccountList.cpp`. Persist only permitted token data, refresh or require reauthentication and handle network downtime. | Offline account service | Missing |
-| F-06 | `LaunchController.cpp`, `ProfileSelectDialog.cpp`, `ChooseOfflineNameDialog.cpp`. Compare one-off selection, per-instance account, offline name, cached login and demo eligibility. | `auth::session`, `ui.rs` | Partial |
-| F-07 | `ui/dialogs/skins/SkinManageDialog.cpp`, `minecraft/skins/SkinRequests.cpp`. Browse, import, rename, delete and apply skin variants. Verify invalid file and stale profile errors. | Availability requires routing audit | Open |
+| F-02 | `ui/dialogs/MSALoginDialog.cpp`, `minecraft/auth/steps/MSAStep.cpp`. Browser OAuth, callback, rejected auth, cancellation and timeout under the configured-client gate. | Local offline identity | Out of scope |
+| F-03 | `minecraft/auth/steps/MSADeviceCodeStep.cpp`. Device code, polling and expiry under the configured-client gate. | Local offline identity | Out of scope |
+| F-04 | `minecraft/auth/AuthFlow.cpp`, `minecraft/auth/steps/`. Xbox/XSTS, Minecraft session and entitlements and profile-setup failure branches. | Local offline identity | Out of scope |
+| F-05 | `minecraft/auth/MinecraftAccount.cpp`, `AccountData.cpp`, `AccountList.cpp`. Token persistence, refresh, reauthentication and network downtime. | Local offline identity | Out of scope |
+| F-06 | `LaunchController.cpp`, `ProfileSelectDialog.cpp`, `ChooseOfflineNameDialog.cpp`. Compare local profile selection, per-instance identity and named demo launches. | `auth::session`, `auth::demo_session`, `ui.rs` | Partial. Cached Microsoft login is out of scope. |
+| F-07 | `ui/dialogs/skins/SkinManageDialog.cpp`, `minecraft/skins/SkinRequests.cpp`. Browse, import, rename, delete and apply skin variants. Verify invalid file and stale profile errors. | Availability requires routing audit | Local handling open. Authenticated skin synchronization is out of scope. |
 
 ## G. Launch, update and process supervision
 
 | ID | Upstream source and scenario | Rust baseline | Result |
 | --- | --- | --- | --- |
-| G-01 | `LaunchController.cpp`, `minecraft/MinecraftInstance.cpp`. Compare normal, offline, demo, update-only and profiler task steps and lifecycle. | `minecraft::launch`, `launch_on_startup` | Partial |
+| G-01 | `LaunchController.cpp`, `minecraft/MinecraftInstance.cpp`. Compare normal, offline, demo, update-only and profiler task steps and lifecycle. | `minecraft::launch`, `launch_on_startup`, `minecraft/legacy_applet.rs` | Partial, LAUNCH-APPLET-01 and LAUNCH-FML-01 |
 | G-02 | `minecraft/launch/MinecraftTarget.cpp`, `launch/steps/LookupServerAddress.cpp`. Observe Minecraft-version-specific world and server quick-play arguments. | `minecraft::append_target_arguments`, `ui/world_browser.rs` | Partial, LAUNCH-TARGET-01 |
 | G-03 | `minecraft/launch/VerifyJavaInstall.cpp`, `EnsureAvailableMemory.cpp`, `EnsureOfflineLibraries.cpp`. Compare warnings and progress on cached, missing, incompatible and cancelled launches. | `minecraft::inspect_java`, `minecraft::launch` | Partial |
 | G-04 | `minecraft/update/AssetUpdateTask.cpp`, `minecraft/launch/ReconstructAssets.cpp`, `ExtractNatives.cpp`, `ModMinecraftJar.cpp`. Compare assets, natives, jar modifications, cache reuse and integrity failures. | `install_assets`, `extract_natives`, `instances/jarmods.rs` | Partial, LAUNCH-JARMOD-01 |
-| G-05 | `launch/steps/LaunchCommand.cpp`, `LoggedProcess.cpp`, `PrismLauncher/libraries/launcher/`. Record argument arrays, classpath, working directory, environment, wrapping and pre-/post-command order with a fixture Java executable. | `launch_arguments`, `run_game` | Partial |
+| G-05 | `launch/steps/LaunchCommand.cpp`, `LoggedProcess.cpp`, `PrismLauncher/libraries/launcher/`. Record argument arrays, classpath, working directory, environment, wrapping and pre-/post-command order with a fixture Java executable. | `minecraft/custom_commands.rs`, `launch_arguments`, `run_game` | Partial, LAUNCH-COMMANDS-01 |
 | G-06 | `launch/LaunchTask.cpp`, `launch/steps/QuitAfterGameStop.cpp`, `BaseInstance.cpp`. Compare abort, kill, crash, multiple instances, last/total playtime and reopen/relaunch state. | Worker and state handling in `ui.rs` | Partial |
-| G-07 | `logs/LogParser.cpp`, `launch/LogModel.cpp`, `ui/pages/instance/LogPage.cpp`. Compare XML/text parsing, filter/search, wrap, scroll, limit, save and secret redaction. | `minecraft/log_format.rs`, `minecraft::run_game`, console UI | Partial, LAUNCH-LOG-01 |
+| G-07 | `logs/LogParser.cpp`, `launch/LogModel.cpp`, `ui/pages/instance/LogPage.cpp`. Compare XML/text parsing, filter/search, wrap, scroll, limit, save and secret redaction. | `minecraft/log_format.rs`, `minecraft::run_game`, console UI | Partial, LAUNCH-LOG-01 and LAUNCH-LOG-02 |
 | G-08 | `net/PasteUpload.cpp`, `logs/AnonymizeLog.cpp`. Compare uploader confirmation, service availability, redaction, failure and links against controlled inputs. | `mclogs.rs` | Partial |
 
 ## H. Settings and platforms
@@ -142,7 +144,7 @@ See the [coverage matrix](coverage.md) for Modrinth and implementation evidence.
 | --- | --- | --- | --- |
 | H-01 | `Application.cpp`, `ui/pages/global/LauncherPage.cpp`. Verify defaults and aliases, directories, additional roots, alternate paths, geometry, layout and restart persistence. | `general_settings`, preferences in `ui.rs` | Partial |
 | H-02 | `settings/INIFile.cpp`, `INISettingsObject.cpp`, `OverrideSetting.cpp`, `BaseInstance.cpp`. Compare INI write/read, unknown values, per-instance overrides, reset, apply and cancel. | INI handling in `instances.rs`, `ui.rs` | Partial |
-| H-03 | `ui/widgets/JavaSettingsWidget.cpp`, `MinecraftSettingsWidget.cpp`, `EnvironmentVariables.cpp`, `CustomCommands.cpp`. Compare global and per-instance JVM, window, memory, native libraries, GPU, command and environment settings. | `java_settings`, `minecraft_settings`, `Instance::launch_overrides` | Partial |
+| H-03 | `ui/widgets/JavaSettingsWidget.cpp`, `MinecraftSettingsWidget.cpp`, `EnvironmentVariables.cpp`, `CustomCommands.cpp`. Compare global and per-instance JVM, window, memory, native libraries, GPU, command and environment settings. | `java_settings`, `minecraft_settings`, `ui/custom_commands.rs`, `Instance::launch_overrides` | Partial, LAUNCH-WINDOW-01 and LAUNCH-COMMANDS-01 |
 | H-04 | `ui/pages/global/ProxyPage.cpp`, `APIPage.cpp`, `ExternalToolsPage.cpp`. Compare proxy, provider overrides, profiler paths and reload timing. | `proxy_settings`, `services_settings`, `tools_settings` | Partial |
 | H-05 | `translations/TranslationsModel.cpp`, `ui/pages/global/LanguagePage.cpp`. Verify system locale, download, language change, long copy and fallback. | `language_settings` | Partial |
 | H-06 | `updater/prismupdater/PrismUpdater.cpp`, `PrismExternalUpdater.cpp`, `updater/MacSparkleUpdater.mm`. Compare release/channel choice, verification, staging and handoff with a controlled release feed on each applicable package. | Availability requires package and route audit | Open |

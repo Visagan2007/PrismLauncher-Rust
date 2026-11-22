@@ -21,7 +21,14 @@ use tempfile::NamedTempFile;
 
 use crate::meta::{MetaIndex, MetaRequirement, PRISM_META_BASE};
 
+// The separate FML preparation stage is available to an update-only caller.
+// Direct launches continue to require a supported Java bootstrap.
+#[allow(dead_code)]
+mod fml;
 mod legacy;
+
+#[allow(unused_imports)]
+pub(crate) use fml::prepare_legacy_fml;
 
 const METADATA_LIMIT: u64 = 32 * 1024 * 1024;
 const WRAPPER_CLASS: &str = "io.github.zekerzhayard.forgewrapper.installer.Main";
@@ -120,6 +127,7 @@ struct Artifact {
     path: PathBuf,
     url: Url,
     sha1: String,
+    sha256: Option<String>,
     size: u64,
 }
 
@@ -194,22 +202,36 @@ fn load_plan(
     minecraft: &str,
     cache: Option<&Path>,
     cancelled: &AtomicBool,
-    mut fetch: impl FnMut(bool) -> std::result::Result<Vec<u8>, MetadataError>,
+    fetch: impl FnMut(bool) -> std::result::Result<Vec<u8>, MetadataError>,
 ) -> Result<(ForgePlan, Option<ForgeMetadata>)> {
+    load_verified_plan(
+        loader,
+        version,
+        minecraft,
+        cache,
+        cancelled,
+        fetch,
+        |index, profile| ForgePlan::parse(loader, version, minecraft, index, profile),
+    )
+}
+
+fn load_verified_plan<P>(
+    loader: ForgeLoader,
+    version: &str,
+    minecraft: &str,
+    cache: Option<&Path>,
+    cancelled: &AtomicBool,
+    mut fetch: impl FnMut(bool) -> std::result::Result<Vec<u8>, MetadataError>,
+    parse: impl Fn(&[u8], &[u8]) -> Result<P>,
+) -> Result<(P, Option<ForgeMetadata>)> {
     check_cancelled(cancelled)?;
-    let read_cache = |error: anyhow::Error| -> Result<(ForgePlan, ForgeMetadata)> {
+    let read_cache = |error: anyhow::Error| -> Result<(P, ForgeMetadata)> {
         check_cancelled(cancelled)?;
         let path = cache.context(format!("Forge metadata is unavailable: {error}"))?;
         let metadata = ForgeMetadata::read(path)
             .with_context(|| format!("Forge metadata is unavailable: {error}"))?;
-        let plan = ForgePlan::parse(
-            loader,
-            version,
-            minecraft,
-            &metadata.index,
-            &metadata.component,
-        )
-        .context("Validate cached Forge metadata")?;
+        let plan = parse(&metadata.index, &metadata.component)
+            .context("Validate cached Forge metadata")?;
         Ok((plan, metadata))
     };
     let index = match fetch(true) {
@@ -228,7 +250,7 @@ fn load_plan(
         Err(MetadataError::Rejected(error)) => return Err(error),
     };
     check_cancelled(cancelled)?;
-    let plan = ForgePlan::parse(loader, version, minecraft, &index, &component)?;
+    let plan = parse(&index, &component)?;
     Ok((plan, Some(ForgeMetadata { index, component })))
 }
 
@@ -469,25 +491,7 @@ impl ForgePlan {
         fs::create_dir_all(libraries)?;
         let libraries = libraries.canonicalize()?;
         for artifact in &self.artifacts {
-            check_cancelled(cancelled)?;
-            let path = checked_destination(&libraries, &artifact.path)?;
-            if artifact_matches(artifact, &path, cancelled)? {
-                continue;
-            }
-            let parent = path
-                .parent()
-                .context("Forge artifact has no parent folder")?;
-            let mut output = NamedTempFile::new_in(parent)?;
-            let source = fetch(artifact)
-                .with_context(|| format!("Download Forge artifact {}", artifact.path.display()))?;
-            ensure!(
-                digest_stream(source, &mut output, artifact, cancelled)?,
-                "Forge artifact failed its SHA-1 or size check: {}",
-                artifact.path.display()
-            );
-            output.as_file().sync_all()?;
-            check_cancelled(cancelled)?;
-            output.persist(&path)?;
+            ensure_cached_artifact(&libraries, artifact, cancelled, &mut fetch)?;
         }
         check_cancelled(cancelled)?;
         let classpath = self
@@ -546,6 +550,7 @@ impl Artifact {
             path,
             url,
             sha1: raw.sha1.clone(),
+            sha256: None,
             size: raw.size,
         })
     }
@@ -772,6 +777,34 @@ fn artifact_matches(artifact: &Artifact, path: &Path, cancelled: &AtomicBool) ->
     digest_stream(File::open(path)?, io::sink(), artifact, cancelled)
 }
 
+fn ensure_cached_artifact<R: Read>(
+    root: &Path,
+    artifact: &Artifact,
+    cancelled: &AtomicBool,
+    fetch: &mut impl FnMut(&Artifact) -> Result<R>,
+) -> Result<PathBuf> {
+    check_cancelled(cancelled)?;
+    let path = checked_destination(root, &artifact.path)?;
+    if artifact_matches(artifact, &path, cancelled)? {
+        return Ok(path);
+    }
+    let parent = path
+        .parent()
+        .context("Forge artifact has no parent folder")?;
+    let mut output = NamedTempFile::new_in(parent)?;
+    let source = fetch(artifact)
+        .with_context(|| format!("Download Forge artifact {}", artifact.path.display()))?;
+    ensure!(
+        digest_stream(source, &mut output, artifact, cancelled)?,
+        "Forge artifact failed its SHA-1, pinned SHA-256, or size check: {}",
+        artifact.path.display()
+    );
+    output.as_file().sync_all()?;
+    check_cancelled(cancelled)?;
+    output.persist(&path)?;
+    Ok(path)
+}
+
 fn digest_stream(
     mut input: impl Read,
     mut output: impl Write,
@@ -780,6 +813,10 @@ fn digest_stream(
 ) -> Result<bool> {
     let mut size = 0_u64;
     let mut sha1 = Sha1::new();
+    let mut sha256 = artifact
+        .sha256
+        .as_ref()
+        .map(|expected| (Sha256::new(), expected));
     let mut buffer = [0; 64 * 1024];
     loop {
         check_cancelled(cancelled)?;
@@ -794,11 +831,17 @@ fn digest_stream(
             return Ok(false);
         }
         sha1.update(&buffer[..count]);
+        if let Some((digest, _)) = &mut sha256 {
+            digest.update(&buffer[..count]);
+        }
         output.write_all(&buffer[..count])?;
     }
     check_cancelled(cancelled)?;
     Ok(size == artifact.size
-        && format!("{:x}", sha1.finalize()).eq_ignore_ascii_case(&artifact.sha1))
+        && format!("{:x}", sha1.finalize()).eq_ignore_ascii_case(&artifact.sha1)
+        && sha256.is_none_or(|(digest, expected)| {
+            format!("{:x}", digest.finalize()).eq_ignore_ascii_case(expected)
+        }))
 }
 
 fn property(key: &str, value: &Path) -> OsString {

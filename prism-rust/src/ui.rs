@@ -20,16 +20,17 @@ use crate::archive_input::ArchiveInput;
 use crate::auth::{self, Account};
 use crate::commandline::{self, StartupAction};
 use crate::curseforge::{CurseForgeClient, FlameApiError, FlameResolvedFile};
-use crate::instances::{Instance, PreparedFlamePack, Store};
+use crate::instances::{GameWindow, Instance, PreparedFlamePack, Store};
 use crate::local_peer::LocalPeer;
 #[cfg(target_os = "macos")]
 use crate::macos_menu::NativeMenu;
-use crate::minecraft::{self, LaunchSettings, LaunchTarget, Version};
+use crate::minecraft::{self, LaunchCommands, LaunchSettings, LaunchTarget, Version};
 use crate::modrinth;
 use crate::shortcut;
 
 mod atl_browser;
 mod atl_install;
+mod custom_commands;
 mod flame_browser;
 mod flame_install;
 mod ftb_app;
@@ -46,6 +47,7 @@ mod world_browser;
 
 use atl_browser::{AtlBrowser, AtlBrowserEvent};
 use atl_install::AtlReviewEvent;
+use custom_commands::InstanceCommandsDraft;
 use flame_browser::{FlameBrowser, FlameBrowserEvent};
 use ftb_app::{FtbAppBrowser, FtbAppEvent};
 use ftb_browser::{FtbBrowser, FtbBrowserEvent};
@@ -131,10 +133,20 @@ const LANGUAGES: &[(&str, &str)] = &[
 /// event channel. A chatty game, or a launcher window that is hidden and not
 /// repainting, can therefore never queue more than `MAX_LOG_LINES` lines.
 #[derive(Clone, Default)]
-struct LogSink(Arc<Mutex<VecDeque<String>>>);
+struct LogSink(Arc<Mutex<LogSinkState>>);
+
+#[derive(Default)]
+struct LogSinkState {
+    queue: VecDeque<String>,
+    paused: bool,
+}
 
 impl LogSink {
-    fn push(&self, mut line: String) {
+    fn push(&self, mut line: String) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.paused {
+            return false;
+        }
         if line.len() > MAX_LOG_LINE_BYTES {
             let mut end = MAX_LOG_LINE_BYTES;
             while !line.is_char_boundary(end) {
@@ -143,28 +155,36 @@ impl LogSink {
             line.truncate(end);
             line.push('…');
         }
-        let mut queue = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while queue.len() >= MAX_LOG_LINES {
-            queue.pop_front();
+        while state.queue.len() >= MAX_LOG_LINES {
+            state.queue.pop_front();
         }
-        queue.push_back(line);
+        state.queue.push_back(line);
+        true
     }
 
     /// Moves every queued line into `target`, keeping at most `MAX_LOG_LINES` there.
     fn drain_into(&self, target: &mut VecDeque<String>) {
-        let mut queue = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if queue.is_empty() {
+        let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.queue.is_empty() {
             return;
         }
-        target.extend(queue.drain(..));
-        drop(queue);
+        target.extend(state.queue.drain(..));
+        drop(state);
         while target.len() > MAX_LOG_LINES {
             target.pop_front();
         }
     }
 
+    fn paused(&self) -> bool {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).paused
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).paused = paused;
+    }
+
     fn clear(&self) {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).queue.clear();
     }
 }
 
@@ -337,14 +357,6 @@ fn set_resource_enabled(path: &Path, enable: bool) -> Result<PathBuf> {
     Ok(destination)
 }
 
-fn read_pipe(pipe: Option<impl Read>) -> String {
-    let mut bytes = Vec::new();
-    if let Some(mut pipe) = pipe {
-        let _ = pipe.read_to_end(&mut bytes);
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
 fn default_detach_dialogs() -> bool {
     !cfg!(test)
 }
@@ -397,8 +409,11 @@ struct Preferences {
     cat_opacity: f32,
     cat_scaling: String,
     // Minecraft
+    #[serde(alias = "LaunchMaximized", alias = "MCWindowMaximize")]
     start_maximized: bool,
+    #[serde(alias = "MinecraftWinWidth", alias = "MCWindowWidth")]
     window_width: u32,
+    #[serde(alias = "MinecraftWinHeight", alias = "MCWindowHeight")]
     window_height: u32,
     hide_launcher_on_launch: bool,
     quit_launcher_on_close: bool,
@@ -419,9 +434,16 @@ struct Preferences {
     use_discrete_gpu: bool,
     use_zink: bool,
     custom_commands_enabled: bool,
+    #[serde(alias = "PreLoadCommand", alias = "PreLoadCmd")]
+    pre_load_cmd: String,
+    #[serde(alias = "PreLaunchCommand", alias = "PreLaunchCmd")]
     pre_launch_cmd: String,
+    #[serde(alias = "WrapperCommand")]
     wrapper_cmd: String,
+    #[serde(alias = "PostExitCommand", alias = "PostExitCmd")]
     post_exit_cmd: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    applied_instance_commands: BTreeMap<String, LaunchCommands>,
     env_vars: Vec<(String, String)>,
     // Java
     skip_java_checks: bool,
@@ -496,8 +518,8 @@ impl Default for Preferences {
             cat_opacity: 0.8,
             cat_scaling: "Fit".into(),
             start_maximized: false,
-            window_width: 1920,
-            window_height: 1200,
+            window_width: 854,
+            window_height: 480,
             hide_launcher_on_launch: true,
             quit_launcher_on_close: false,
             show_console_on_launch: false,
@@ -517,9 +539,11 @@ impl Default for Preferences {
             use_discrete_gpu: false,
             use_zink: false,
             custom_commands_enabled: false,
+            pre_load_cmd: String::new(),
             pre_launch_cmd: String::new(),
             wrapper_cmd: String::new(),
             post_exit_cmd: String::new(),
+            applied_instance_commands: BTreeMap::new(),
             env_vars: Vec::new(),
             skip_java_checks: false,
             skip_java_wizard: false,
@@ -617,7 +641,20 @@ impl Preferences {
             max_mb,
             jvm_args: self.jvm_args.clone(),
             target: None,
+            commands: if self.custom_commands_enabled {
+                self.custom_commands()
+            } else {
+                LaunchCommands::default()
+            },
+            environment: self.env_vars.iter().cloned().collect(),
+            demo: false,
+            window_size: None,
+            window_maximized: false,
         }
+    }
+
+    fn game_window(&self) -> GameWindow {
+        GameWindow { width: self.window_width, height: self.window_height, maximized: self.start_maximized }
     }
 }
 
@@ -879,11 +916,18 @@ enum Dialog {
     New(NewForm),
     Settings(SettingPage),
     Edit(Instance, EditPage, NotesDraft),
+    Demo(Instance, DemoNameDraft),
     Text(Action, Instance, String, bool, String),
     Copy(CopyForm),
     Delete(Instance),
     About(AboutTab),
     Export(PackExportForm),
+}
+
+struct DemoNameDraft {
+    name: String,
+    allow_invalid: bool,
+    focus: bool,
 }
 
 struct NotesDraft {
@@ -1321,6 +1365,8 @@ pub struct Launcher {
     log_sink: LogSink,
     launcher_cancel: Option<Arc<AtomicBool>>,
     selected_editor: Option<String>,
+    instance_commands_draft: Option<InstanceCommandsDraft>,
+    instance_window_draft: Option<(String, bool, GameWindow)>,
     managed_pack: Option<ManagedPackEditor>,
     loader_picker: LoaderPicker,
     mods: ModBrowser,
@@ -1398,6 +1444,8 @@ impl Launcher {
             log_sink: LogSink::default(),
             launcher_cancel: None,
             selected_editor: None,
+            instance_commands_draft: None,
+            instance_window_draft: None,
             managed_pack: None,
             loader_picker: LoaderPicker::default(),
             mods: ModBrowser::default(),
@@ -1672,6 +1720,8 @@ impl Launcher {
     }
 
     fn clear_editor_state(&mut self) {
+        self.instance_commands_draft = None;
+        self.instance_window_draft = None;
         self.selected_editor = None;
         self.managed_pack = None;
         self.loader_picker = LoaderPicker::default();
@@ -1761,11 +1811,15 @@ impl Launcher {
     }
 
     fn launch_offline(&mut self, ctx: &Context, instance: Instance) {
-        self.launch_with_mode(ctx, instance, None, None, true, false);
+        self.launch_with_mode(ctx, instance, None, None, None);
     }
 
-    fn launch_demo(&mut self, ctx: &Context, instance: Instance) {
-        self.launch_with_mode(ctx, instance, None, None, false, true);
+    fn launch_demo(&mut self, instance: Instance) {
+        if self.launcher_cancel.is_none() {
+            self.dialog = Some(Dialog::Demo(instance, DemoNameDraft {
+                name: "Player".into(), allow_invalid: false, focus: true,
+            }));
+        }
     }
 
     fn launch_with_target(
@@ -1775,7 +1829,7 @@ impl Launcher {
         target: Option<LaunchTarget>,
         profile: Option<&str>,
     ) {
-        self.launch_with_mode(ctx, instance, target, profile, false, false);
+        self.launch_with_mode(ctx, instance, target, profile, None);
     }
 
     fn launch_with_mode(
@@ -1784,8 +1838,7 @@ impl Launcher {
         instance: Instance,
         target: Option<LaunchTarget>,
         profile: Option<&str>,
-        _offline: bool,
-        demo: bool,
+        demo_name: Option<String>,
     ) {
         if self.launcher_cancel.is_some() {
             return;
@@ -1794,11 +1847,14 @@ impl Launcher {
             Some(profile) => account.username == profile,
             None => account.uuid == self.preferences.active_account,
         });
-        let Some(account) = account else {
-            if let Some(profile) = profile {
-                self.show_error(anyhow::anyhow!("Account {profile} was not found."));
-                return;
-            }
+        if let Some(profile) = profile
+            && account.is_none()
+            && demo_name.is_none()
+        {
+            self.show_error(anyhow::anyhow!("Account {profile} was not found."));
+            return;
+        }
+        if account.is_none() && demo_name.is_none() {
             if self.shell_busy() {
                 self.show_error(anyhow::anyhow!(
                     "Select a default account in Settings → Accounts before launching Minecraft."
@@ -1813,17 +1869,32 @@ impl Launcher {
                 "Select a default account to launch Minecraft.".into()
             };
             return;
-        };
+        }
         let (tx, ctx, root, uuid) = (
             self.tx.clone(),
             ctx.clone(),
             self.store.root.clone(),
-            account.uuid.clone(),
+            account.map(|account| account.uuid.clone()),
         );
-        let mut settings = self.settings_backup.as_ref().unwrap_or(&self.preferences).launch_settings();
+        let preferences = self.settings_backup.as_ref().unwrap_or(&self.preferences);
+        let mut settings = preferences.launch_settings();
         match instance.launch_overrides() {
             Ok(overrides) => {
                 settings.target = target.or(overrides.target);
+                let window = overrides.window.unwrap_or_else(|| preferences.game_window());
+                let bounds = ctx.input(|input| input.viewport().monitor_size);
+                settings.window_maximized = window.maximized;
+                settings.window_size = Some(match bounds {
+                    Some(bounds) if window.maximized && bounds.x > 0.0 && bounds.y > 0.0 => {
+                        (bounds.x.round() as u32, bounds.y.round() as u32)
+                    }
+                    _ => (window.width.clamp(1, 16_384), window.height.clamp(1, 16_384)),
+                });
+                if let Some(commands) = overrides.commands
+                    && preferences.instance_commands_allow(&instance.id, &commands)
+                {
+                    settings.commands = commands;
+                }
                 if let Some(java) = overrides.java
                     && !java.trim().is_empty()
                 {
@@ -1846,12 +1917,7 @@ impl Launcher {
                 return;
             }
         }
-        if demo {
-            if !settings.jvm_args.is_empty() {
-                settings.jvm_args.push(' ');
-            }
-            settings.jvm_args.push_str("--demo");
-        }
+        settings.demo = demo_name.is_some();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.launcher_cancel = Some(cancelled.clone());
         let profiler_msg = if let Some(p) = &self.selected_profiler {
@@ -1868,10 +1934,16 @@ impl Launcher {
             // `run_guarded` guarantees `Exited` is always sent, even if launching panics.
             // Without it the launcher would stay "running" forever and refuse new launches.
             let result = run_guarded(|| {
-                auth::session(&root, &uuid).and_then(|session| {
+                let session = if let Some(name) = demo_name {
+                    Ok(auth::demo_session(&name))
+                } else {
+                    auth::session(&root, uuid.as_deref().context("No account selected")?)
+                };
+                session.and_then(|session| {
                     minecraft::launch(&root, &instance, &settings, &session, &cancelled, |line| {
-                        sink.push(line);
-                        ctx.request_repaint_after(LOG_REPAINT_INTERVAL);
+                        if sink.push(line) {
+                            ctx.request_repaint_after(LOG_REPAINT_INTERVAL);
+                        }
                     })
                 })
             });
@@ -2028,9 +2100,8 @@ impl Launcher {
                     }
                 }
                 Event::Log(line) => {
-                    self.log.push_back(line);
-                    if self.log.len() > MAX_LOG_LINES {
-                        self.log.pop_front();
+                    if self.log_sink.push(line) {
+                        self.log_sink.drain_into(&mut self.log);
                     }
                 }
                 Event::Exited(result) => {
@@ -3204,7 +3275,7 @@ impl Launcher {
             ui.close_menu();
         }
         if self.menu_item_with_shortcut(ui, false, "Launch Demo", "Ctrl+Alt+O").clicked() {
-            self.launch_demo(ui.ctx(), instance.clone());
+            self.launch_demo(instance.clone());
             ui.close_menu();
         }
 
@@ -3878,7 +3949,7 @@ impl Launcher {
                 }
             } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::O))
                 && let Some(instance) = self.selected_instance().cloned() {
-                    self.launch_demo(ctx, instance);
+                    self.launch_demo(instance);
                 }
         }
     }
@@ -3931,6 +4002,27 @@ impl Launcher {
         match dialog {
             Dialog::New(form) => self.new_instance(ui, form, body_height),
             Dialog::Export(form) => self.pack_export_dialog(ui, form, body_height),
+            Dialog::Demo(instance, draft) => {
+                ui.label("Player name");
+                let input = ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(ui.available_width()));
+                if draft.focus && !ui.is_sizing_pass() {
+                    input.request_focus();
+                    draft.focus = false;
+                }
+                ui.checkbox(&mut draft.allow_invalid, "Allow invalid usernames")
+                    .on_hover_text("Valid names use 3–16 English letters, numbers, or underscores.");
+                let valid = auth::valid_demo_name(&draft.name, draft.allow_invalid);
+                let (play, cancel) = dialog_buttons(ui, |ui| (
+                    ui.add_enabled(valid, egui::Button::new("Play Demo")).clicked(),
+                    ui.button("Cancel").clicked(),
+                ));
+                if valid && (play || pressed_enter(ui, &input)) && !ui.is_sizing_pass() {
+                    self.launch_with_mode(ui.ctx(), instance.clone(), None, None, Some(draft.name.clone()));
+                    false
+                } else {
+                    !cancel
+                }
+            }
             Dialog::Settings(page) => {
                 let content_height = (ui.available_height() - 44.0).max(100.0);
                 self.settings(ui, page, content_height);
@@ -4180,6 +4272,9 @@ impl Launcher {
                 if delete {
                     match self.store.delete(instance) {
                         Ok(()) => {
+                            if self.preferences.applied_instance_commands.remove(&instance.id).is_some() {
+                                self.save_preferences();
+                            }
                             self.reload();
                             return false;
                         }
@@ -4268,6 +4363,7 @@ impl Launcher {
                 matches!(action, Action::Icon),
             ),
             Dialog::Copy(_) => ("Copy Instance".into(), "copy-instance", true),
+            Dialog::Demo(..) => ("Choose Demo Player Name".into(), "demo-name", false),
             Dialog::Delete(_) => ("Delete Instance".into(), "delete-instance", false),
             Dialog::About(_) => ("About Prism Launcher".into(), "about", false),
             Dialog::Export(form) => (
@@ -5854,20 +5950,7 @@ impl Launcher {
                 });
             }
             MinecraftSubTab::CustomCommands => {
-                group_box(ui, "Custom Commands", |ui| {
-                    ui.checkbox(&mut self.preferences.custom_commands_enabled, "Custom Commands");
-                    ui.add_space(6.0);
-                    ui.label("Pre-launch command:");
-                    ui.add(egui::TextEdit::singleline(&mut self.preferences.pre_launch_cmd).desired_width(ui.available_width()));
-                    ui.add_space(4.0);
-                    ui.label("Wrapper command:");
-                    ui.add(egui::TextEdit::singleline(&mut self.preferences.wrapper_cmd).desired_width(ui.available_width()));
-                    ui.add_space(4.0);
-                    ui.label("Post-exit command:");
-                    ui.add(egui::TextEdit::singleline(&mut self.preferences.post_exit_cmd).desired_width(ui.available_width()));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Pre-launch command runs before the game is started. Wrapper command is used to launch the game.").size(11.0).color(Color32::from_rgb(160, 160, 160)));
-                });
+                self.global_custom_commands(ui);
             }
             MinecraftSubTab::EnvironmentVariables => {
                 group_box(ui, "Environment Variables", |ui| {
@@ -5956,16 +6039,25 @@ impl Launcher {
                             .add_enabled(self.java_test_request.is_none(), egui::Button::new("Test Settings"))
                             .clicked()
                         {
-                            let exec = java_test_executable(self.preferences.java.trim());
+                            let settings = self.preferences.launch_settings();
                             let id = self.next_request_id();
                             self.java_test_request = Some(id);
                             self.java_test_status = None;
                             let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
                             thread::spawn(move || {
-                                let (ok, status) = std::panic::catch_unwind(
-                                    std::panic::AssertUnwindSafe(|| test_java_executable(&exec)),
-                                )
-                                .unwrap_or_else(|_| (false, "The Java test stopped unexpectedly.".to_owned()));
+                                let result = std::panic::catch_unwind(|| {
+                                    crate::java_detector::test_java_settings(
+                                        &settings.java,
+                                        Some(settings.min_mb),
+                                        Some(settings.max_mb),
+                                        &settings.jvm_args,
+                                    )
+                                });
+                                let (ok, status) = match result {
+                                    Ok(Ok(message)) => (true, message),
+                                    Ok(Err(error)) => (false, format!("{error:#}")),
+                                    Err(_) => (false, "The Java test stopped unexpectedly.".into()),
+                                };
                                 let _ = tx.send(Event::JavaTestFinished(id, ok, status));
                                 ctx.request_repaint();
                             });
@@ -6009,6 +6101,8 @@ impl Launcher {
                             ui.horizontal(|ui| {
                                 if ui.add(egui::DragValue::new(&mut min).range(128..=max).suffix(" MiB")).changed() {
                                     self.preferences.min_mb = Some(min);
+                                    self.java_test_request = None;
+                                    self.java_test_status = None;
                                 }
                                 ui.label("(-Xms)");
                             });
@@ -6018,6 +6112,8 @@ impl Launcher {
                             ui.horizontal(|ui| {
                                 if ui.add(egui::DragValue::new(&mut max).range(min..=1_048_576).suffix(" MiB")).changed() {
                                     self.preferences.max_mb = Some(max);
+                                    self.java_test_request = None;
+                                    self.java_test_status = None;
                                 }
                                 ui.label("(-Xmx)");
                             });
@@ -6037,7 +6133,10 @@ impl Launcher {
                 });
                 ui.add_space(8.0);
                 group_box(ui, "Java Arguments", |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut self.preferences.jvm_args).desired_rows(3).desired_width(ui.available_width()));
+                    if ui.add(egui::TextEdit::multiline(&mut self.preferences.jvm_args).desired_rows(3).desired_width(ui.available_width())).changed() {
+                        self.java_test_request = None;
+                        self.java_test_status = None;
+                    }
                 });
             }
             JavaSubTab::Installations => {
@@ -6160,11 +6259,6 @@ impl Launcher {
             // Right action buttons column
             ui.vertical(|ui| {
                 ui.set_width(130.0);
-                if ui.add_sized([128.0, 24.0], egui::Button::new("Add Microsoft")).clicked() {
-                    self.show_error(anyhow::anyhow!(
-                        "Microsoft sign-in is not available in this build. Use “Add Offline” instead."
-                    ));
-                }
                 if ui.add_sized([128.0, 24.0], egui::Button::new("Add Offline")).clicked() {
                     self.show_offline_account_input = true;
                 }
@@ -6756,20 +6850,28 @@ impl Launcher {
     }
 
     fn editor_log_tab(&mut self, ui: &mut Ui, instance: &Instance, height: f32) {
+        let owns_log = self.log_instance.as_ref() == Some(&instance.id);
         ui.horizontal(|ui| {
             ui.heading("Minecraft Log");
             ui.add_space(8.0);
-            ui.checkbox(&mut self.editor_log_keep_updating, "Keep updating");
+            let mut updating = !self.log_sink.paused();
+            if ui.add_enabled(
+                owns_log || self.log_instance.is_none(),
+                egui::Checkbox::new(&mut updating, "Keep updating"),
+            ).changed() {
+                self.log_sink.set_paused(!updating);
+            }
             ui.checkbox(&mut self.editor_log_wrap_lines, "Wrap lines");
             ui.checkbox(&mut self.editor_log_color_lines, "Color lines");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().button_padding = vec2(10.0, 3.0);
-                if ui.button("Clear").clicked() {
+                if ui.add_enabled(owns_log, egui::Button::new("Clear")).clicked() {
+                    self.log_sink.clear();
                     self.log.clear();
                 }
                 ui.add_enabled(false, egui::Button::new("Upload"))
                     .on_disabled_hover_text("Uploading logs is not available in this build.");
-                if ui.button("Copy").clicked() {
+                if ui.add_enabled(owns_log, egui::Button::new("Copy")).clicked() {
                     let mut text = String::with_capacity(self.log.iter().map(|line| line.len() + 1).sum());
                     for (index, line) in self.log.iter().enumerate() {
                         if index > 0 {
@@ -6793,11 +6895,12 @@ impl Launcher {
             .corner_radius(4.0)
             .inner_margin(Margin::same(6))
             .show(ui, |ui| {
-                if self.log.is_empty() || self.log_instance.as_ref() != Some(&instance.id) {
+                if self.log.is_empty() || !owns_log {
                     ui.colored_label(
                         Color32::from_gray(140),
                         "Launch an instance to see its console output here.",
                     );
+                    None
                 } else {
                     let matching: Vec<&String> = if filter.is_empty() {
                         self.log.iter().collect()
@@ -6806,10 +6909,10 @@ impl Launcher {
                     };
                     let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(15.0);
                     let count = matching.len();
-                    egui::ScrollArea::both()
+                    let scroll = egui::ScrollArea::both()
                         .id_salt(("editor_log_view", &instance.id))
                         .auto_shrink([false, false])
-                        .stick_to_bottom(self.editor_log_keep_updating)
+                        .stick_to_bottom(true)
                         .max_height(log_h)
                         .show_rows(ui, row_h, count, |ui, row_range| {
                             for idx in row_range {
@@ -6833,14 +6936,9 @@ impl Launcher {
                                 }
                             }
                         });
+                    Some(scroll)
                 }
             });
-
-        if log_resp.response.hovered()
-            && ui.input(|i| i.raw_scroll_delta.y > 0.0 || i.smooth_scroll_delta.y > 0.0)
-        {
-            self.editor_log_keep_updating = false;
-        }
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -6851,8 +6949,13 @@ impl Launcher {
                     .desired_width(search_w),
             );
             ui.button("Find").clicked();
-            if ui.button("Bottom").clicked() {
-                self.editor_log_keep_updating = true;
+            if ui.add_enabled(log_resp.inner.is_some(), egui::Button::new("Bottom")).clicked()
+                && let Some(scroll) = log_resp.inner
+            {
+                let mut state = scroll.state;
+                state.offset.y = (scroll.content_size.y - scroll.inner_rect.height()).max(0.0);
+                state.store(ui.ctx(), scroll.id);
+                ui.ctx().request_repaint();
             }
         });
     }
@@ -7409,16 +7512,7 @@ impl Launcher {
                 });
                 ui.add_space(6.0);
 
-                group_box(ui, "Game Window", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Window size:");
-                        ui.add(egui::DragValue::new(&mut self.preferences.window_width).range(320..=7680));
-                        ui.label("×");
-                        ui.add(egui::DragValue::new(&mut self.preferences.window_height).range(240..=4320));
-                    });
-                    ui.add_space(4.0);
-                    ui.checkbox(&mut self.preferences.hide_launcher_on_launch, "Hide launcher when Minecraft opens");
-                });
+                self.editor_game_window_settings(ui, instance);
 
                 ui.add_space(8.0);
 
@@ -7467,11 +7561,51 @@ impl Launcher {
 
                 ui.add_space(8.0);
 
+                self.instance_custom_commands(ui, instance);
+                ui.add_space(8.0);
                 group_box(ui, "Game Time", |ui| {
                     let total_dur = format_playtime(instance.total_time_played, true);
                     ui.label(format!("Total playtime for this instance: {total_dur}"));
                 });
             });
+    }
+
+    fn editor_game_window_settings(&mut self, ui: &mut Ui, instance: &Instance) {
+        if self.instance_window_draft.as_ref().is_none_or(|(id, _, _)| id != &instance.id) {
+            match instance.launch_overrides() {
+                Ok(overrides) => {
+                    let window = overrides.window.unwrap_or_else(|| self.preferences.game_window());
+                    self.instance_window_draft = Some((instance.id.clone(), overrides.window.is_some(), window));
+                }
+                Err(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
+                    return;
+                }
+            }
+        }
+        let (_, enabled, window) = self.instance_window_draft.as_mut().unwrap();
+        let save = group_box(ui, "Game Window", |ui| {
+            ui.checkbox(enabled, "Override global window settings");
+            ui.add_enabled_ui(*enabled, |ui| {
+                ui.checkbox(&mut window.maximized, "Start Minecraft maximized");
+                ui.add_enabled_ui(!window.maximized, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Window size");
+                        ui.add(egui::DragValue::new(&mut window.width).range(1..=16_384));
+                        ui.label("×");
+                        ui.add(egui::DragValue::new(&mut window.height).range(1..=16_384));
+                    });
+                });
+            });
+            ui.button("Save Window Settings").clicked()
+        });
+        if save && !ui.is_sizing_pass() {
+            let window = (*enabled).then_some(*window);
+            match self.store.set_game_window_override(instance, window) {
+                Ok(()) => self.flash = "Window settings saved.".into(),
+                Err(error) => self.show_error(error),
+            }
+        }
     }
 
     fn editor_other_logs_tab(&mut self, ui: &mut Ui, instance: &Instance, height: f32) {
@@ -8195,67 +8329,6 @@ fn is_dropped_archive(path: &Path) -> bool {
         .and_then(|mut file| file.read_exact(&mut signature))
         .is_ok()
         && matches!(&signature, b"PK\x03\x04" | b"PK\x05\x06")
-}
-
-fn java_test_executable(configured: &str) -> String {
-    if configured.is_empty() {
-        return "java".into();
-    }
-    #[cfg(windows)]
-    {
-        let path = Path::new(configured);
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("javaw.exe") || name.eq_ignore_ascii_case("javaw"))
-        {
-            let sibling = path.with_file_name("java.exe");
-            if sibling.is_file() {
-                return sibling.to_string_lossy().into_owned();
-            }
-        }
-    }
-    configured.to_owned()
-}
-
-fn test_java_executable(exec: &str) -> (bool, String) {
-    use std::process::Stdio;
-    const TIMEOUT: Duration = Duration::from_secs(15);
-    let mut child = match Command::new(exec)
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => return (false, format!("Failed to run '{exec}': {error}")),
-    };
-    let deadline = Instant::now() + TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return (
-                    false,
-                    format!("Java did not respond within {} seconds.", TIMEOUT.as_secs()),
-                );
-            }
-            Err(error) => return (false, format!("Failed to wait for '{exec}': {error}")),
-        }
-    };
-    let stderr = read_pipe(child.stderr.take());
-    let stdout = read_pipe(child.stdout.take());
-    let first_line = stderr.lines().chain(stdout.lines()).find(|line| !line.trim().is_empty());
-    if status.success() {
-        (true, format!("Test succeeded: {}", first_line.unwrap_or("Java detected")))
-    } else {
-        let detail = first_line.unwrap_or("non-zero exit status");
-        (false, format!("Java test failed ({status}): {detail}"))
-    }
 }
 
 fn infer_java_version_label(folder_name: &str) -> String {
@@ -9238,6 +9311,26 @@ mod helper_tests {
         let mut again = VecDeque::new();
         sink.drain_into(&mut again);
         assert!(again.is_empty());
+    }
+
+    #[test]
+    fn paused_log_sink_preserves_existing_lines_and_resumes_without_backlog() {
+        let sink = LogSink::default();
+        let producer = sink.clone();
+        assert!(producer.push("before pause".into()));
+        sink.set_paused(true);
+        assert!(sink.paused());
+        assert!(!producer.push("while paused".into()));
+
+        let mut visible = VecDeque::new();
+        sink.drain_into(&mut visible);
+        assert_eq!(visible[0], "before pause");
+        assert_eq!(visible.len(), 1);
+
+        sink.set_paused(false);
+        assert!(producer.push("after resume".into()));
+        sink.drain_into(&mut visible);
+        assert_eq!(visible.iter().map(String::as_str).collect::<Vec<_>>(), ["before pause", "after resume"]);
     }
 
     #[test]

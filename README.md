@@ -4,7 +4,8 @@
 
 # Prism Launcher (Rust)
 
-**A pure Rust, 1:1 visual and functional reimplementation of [Prism Launcher](https://prismlauncher.org/).**  
+**A native Rust implementation of Prism Launcher with local offline player identities.**
+
 *Fast, memory-safe, lightweight, and cross-platform native execution for Windows, macOS, and Linux.*
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
@@ -21,7 +22,7 @@
 
 ## Overview
 
-**Prism Launcher (Rust)** is an independent, native Rust desktop instance manager and Minecraft launcher. It recreates the full interface and functionality of upstream Prism Launcher with strict 1:1 visual and structural fidelity while benefiting from Rust's zero-cost abstractions, robust memory safety, minimal CPU/RAM overhead, and fast cold-start performance.
+**Prism Launcher (Rust)** is an independent, native Rust desktop instance manager and Minecraft launcher. It follows the upstream interface and workflows for instance management, modpacks and launching Minecraft with local player identities. See the [parity coverage matrix](prism-rust/docs/parity/coverage.md) for verified workflows and open comparisons.
 
 Upstream Qt Designer forms, C++ logic, and resource bundles from Prism Launcher serve as the ground truth for widget layouts, action hierarchies, component schemas, and design semantics.
 
@@ -44,7 +45,7 @@ Upstream Qt Designer forms, C++ logic, and resource bundles from Prism Launcher 
 * **Recycle Bin & Safe Recovery**: Delete instances with an instant "Undo Last Instance Deletion" restore action.
 
 ### ⚡ Mod Loaders & Component Engine
-* **Supported Loaders**: Full component orchestration for **Vanilla**, **Fabric Loader**, **Quilt Loader**, **NeoForge**, **Forge**, and **LiteLoader**.
+* **Minecraft Components**: Browse compatible releases for **Vanilla**, **Fabric Loader**, **Quilt Loader**, **NeoForge**, **Forge**, and **LiteLoader**. The [launch coverage matrix](prism-rust/docs/parity/coverage.md) lists the verified launch paths and remaining work.
 * **Automatic Compatibility**: Dynamically queries loader meta APIs to present only valid loader releases compatible with the selected Minecraft version.
 * **Component Matrix**: Inspect and customize `mmc-pack.json` components directly within the instance editor.
 
@@ -53,17 +54,17 @@ Upstream Qt Designer forms, C++ logic, and resource bundles from Prism Launcher 
 * **Automatic Dependency Resolution**: Automatically pulls required libraries, fabric-api, and engine dependencies.
 * **Version Switching**: Toggle, enable, disable, and update mods with one click.
 
-### 👤 Offline Accounts
-* **Username-Only Setup**: Add an offline username and receive a randomly generated player UUID, with no network authentication.
-* **Account Persistence**: Store usernames and UUIDs in `accounts.json`. On first use, existing offline profiles migrate from `microsoft-accounts.json`; online profiles are excluded, and the original file is retained.
-* **Active Account Switching**: Switch between offline profiles from the main toolbar and manage the default account in Settings.
+### 👤 Local Player Identities
+* **Username-Only Setup**. Add an offline player from Settings → Accounts, then select it as the default for regular launches. Each local profile has its own stored player UUID.
+* **Account Persistence**. `accounts.json` stores local usernames and UUIDs. Existing offline profiles can migrate from the legacy `microsoft-accounts.json` file using the same two fields.
+* **Launch Demo**. Choose **Launch Demo** from the instance's Launch menu and enter a player name. This works without creating a saved profile.
 
-Minecraft metadata, game files, libraries, assets, and mods still download over the network when needed.
+The launcher uses local identities for singleplayer and multiplayer servers that accept offline identities. Servers and services that require an authenticated Minecraft account are outside this workflow. Minecraft metadata, game files, libraries, assets, and mods still download over the network when needed.
 
 ### 🚀 Process Supervision & Console
 * **Isolated Process Supervision**: Spawns Java in a separate supervised process family.
 * **Live Game Log Streaming**: Dedicated live console window with ANSI color coding, error highlighting, and exportable logs.
-* **Runtime Customization**: Configure memory bounds (Min/Max MB), Java runtime paths, and custom JVM arguments per-instance or globally.
+* **Runtime Customization**: Configure memory bounds (Min/Max MB), Java runtime paths, and custom JVM arguments per-instance or globally. Use **Test Settings** to check the global Java executable, memory limits, and arguments.
 
 ---
 
@@ -249,7 +250,7 @@ flowchart TD
 | [mclogs.rs](file:///prism-rust/src/mclogs.rs) | Sensitive log anonymization (paths, tokens, UUIDs) and direct upload to `api.mclo.gs/1/log`. |
 | [worlds.rs](file:///prism-rust/src/worlds.rs) | GZip NBT `level.dat` parsing (game modes, hardcore, last played), ZIP world backups, and duplication. |
 | [mod_meta.rs](file:///prism-rust/src/mod_meta.rs) | Multi-loader mod JAR metadata extractor (Fabric, Quilt, Forge, NeoForge), toggler, and Markdown exporter. |
-| [java_detector.rs](file:///prism-rust/src/java_detector.rs) | Multi-vendor Java scanner (Adoptium, Oracle, Microsoft, BellSoft, Corretto, Zulu) and JVM `-version` tester. |
+| [java_detector.rs](file:///prism-rust/src/java_detector.rs) | Java discovery and two-pass validation of the executable and configured JVM settings. |
 | [news.rs](file:///prism-rust/src/news.rs) | RSS/Atom feed reader for `prismlauncher.org/feed/feed.xml` streaming live community updates. |
 | [macos_menu.rs](file:///prism-rust/src/macos_menu.rs) | Native macOS system menu integration with Cocoa keyboard accelerators. |
 | [shortcut.rs](file:///prism-rust/src/shortcut.rs) | Cross-platform desktop shortcut generation (`.cmd`, `.command`, `.desktop`). |

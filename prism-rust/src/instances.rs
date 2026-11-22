@@ -13,7 +13,7 @@ use std::{
 use tempfile::{Builder, NamedTempFile, TempDir};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-use crate::minecraft::LaunchTarget;
+use crate::minecraft::{LaunchCommands, LaunchTarget};
 
 mod atlauncher;
 mod flame;
@@ -132,6 +132,25 @@ impl Instance {
                     .filter(|world| !world.is_empty())
                     .map(LaunchTarget::World));
         }
+        overrides.commands = read_instance_commands(&ini);
+        overrides.window = ini.enabled("OverrideWindow").then(|| {
+            let dimension = |name, alias, fallback| {
+                ini.get(name).or_else(|| ini.get(alias))
+                    .and_then(|value| value.parse().ok())
+                    .filter(|value| (1..=16_384).contains(value))
+                    .unwrap_or(fallback)
+            };
+            let maximized = if ini.get("LaunchMaximized").is_some() {
+                ini.enabled("LaunchMaximized")
+            } else {
+                ini.enabled("MCWindowMaximize")
+            };
+            GameWindow {
+                width: dimension("MinecraftWinWidth", "MCWindowWidth", 854),
+                height: dimension("MinecraftWinHeight", "MCWindowHeight", 480),
+                maximized,
+            }
+        });
         Ok(overrides)
     }
 }
@@ -143,6 +162,28 @@ pub struct LaunchOverrides {
     pub min_mb: Option<u32>,
     pub max_mb: Option<u32>,
     pub(crate) target: Option<LaunchTarget>,
+    pub(crate) commands: Option<LaunchCommands>,
+    pub(crate) window: Option<GameWindow>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GameWindow {
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+fn read_instance_commands(ini: &Ini) -> Option<LaunchCommands> {
+    let overrides = ini.get("OverrideCommands").map_or_else(
+        || ini.enabled("OverrideLaunchCmd"),
+        |_| ini.enabled("OverrideCommands"),
+    );
+    overrides.then(|| LaunchCommands {
+        pre_load: ini.get("PreLoadCommand").or_else(|| ini.get("PreLoadCmd")).unwrap_or_default(),
+        pre_launch: ini.get("PreLaunchCommand").or_else(|| ini.get("PreLaunchCmd")).unwrap_or_default(),
+        wrapper: ini.get("WrapperCommand").unwrap_or_default(),
+        post_exit: ini.get("PostExitCommand").or_else(|| ini.get("PostExitCmd")).unwrap_or_default(),
+    })
 }
 
 #[derive(Debug)]
@@ -172,6 +213,43 @@ pub fn default_root() -> PathBuf {
 }
 
 impl Store {
+    pub(crate) fn set_game_window_override(&self, instance: &Instance, window: Option<GameWindow>) -> Result<()> {
+        let _lock = self.lock()?;
+        let directory = self.checked_instance(instance)?;
+        let mut ini = read_config(&directory)?;
+        ini.set("OverrideWindow", if window.is_some() { "true" } else { "false" });
+        if let Some(window) = window {
+            ensure!((1..=16_384).contains(&window.width) && (1..=16_384).contains(&window.height), "Invalid game window size");
+            ini.set("LaunchMaximized", if window.maximized { "true" } else { "false" });
+            ini.set("MinecraftWinWidth", &window.width.to_string());
+            ini.set("MinecraftWinHeight", &window.height.to_string());
+        }
+        write_atomic(&directory.join(CONFIG), (ini.lines.join("\n") + "\n").as_bytes())
+    }
+
+    pub(crate) fn set_launch_commands(
+        &self,
+        instance: &Instance,
+        commands: Option<&LaunchCommands>,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let directory = self.checked_instance(instance)?;
+        let mut ini = read_config(&directory)?;
+        ini.set("OverrideCommands", if commands.is_some() { "true" } else { "false" });
+        if let Some(commands) = commands {
+            for (key, value) in [
+                ("PreLoadCommand", &commands.pre_load),
+                ("PreLaunchCommand", &commands.pre_launch),
+                ("WrapperCommand", &commands.wrapper),
+                ("PostExitCommand", &commands.post_exit),
+            ] {
+                ensure!(!value.contains('\0'), "Invalid NUL in {key}");
+                ini.set(key, value);
+            }
+        }
+        write_atomic(&directory.join(CONFIG), (ini.lines.join("\n") + "\n").as_bytes())
+    }
+
     pub fn new(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root)
             .with_context(|| format!("Create data folder {}", root.display()))?;
@@ -1508,6 +1586,12 @@ mod tests {
         assert_eq!(overrides.min_mb, Some(768));
         assert_eq!(overrides.max_mb, Some(3072));
         assert_eq!(overrides.target, Some(LaunchTarget::Server("localhost:4444".into())));
+        assert_eq!(overrides.window, None);
+        let window = GameWindow { width: 1024, height: 720, maximized: false };
+        store.set_game_window_override(&instance, Some(window))?;
+        assert_eq!(instance.launch_overrides()?.window, Some(window));
+        store.set_game_window_override(&instance, None)?;
+        assert_eq!(instance.launch_overrides()?.window, None);
         Ok(())
     }
 

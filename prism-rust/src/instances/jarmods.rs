@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,6 +14,13 @@ use super::{PACK, is_directory, is_file, is_instance_id, safe_zip_path};
 
 const PREFIX: &str = "custom.jarmod.";
 const MAX_PATCH: u64 = 1024 * 1024;
+const MAX_JAR_MODS: usize = 256;
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_INPUT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ENTRIES: usize = 65_536;
+const MAX_ENTRY_NAME_BYTES: usize = 4096;
+const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_EXPANDED_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub(crate) fn is_local_jar_mod(uid: &str) -> bool {
     uid.strip_prefix(PREFIX)
@@ -124,45 +131,115 @@ pub(crate) fn merge_local_jar_mods(
     paths: &[PathBuf],
     cancelled: &AtomicBool,
 ) -> Result<()> {
+    ensure!(paths.len() <= MAX_JAR_MODS, "Too many Minecraft jar mods");
+    check_merge_cancelled(cancelled)?;
     let mut temporary =
         tempfile::NamedTempFile::new_in(output.parent().context("Invalid client jar path")?)?;
     let mut out = ZipWriter::new(temporary.as_file_mut());
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut used = HashSet::new();
     let mut buffer = [0; 64 * 1024];
+    let mut input_bytes = 0;
+    let mut entries = 0;
+    let mut expanded_bytes = 0;
+    // Prism's MMCZip visits the last component first. The first archive to
+    // contribute a given name owns it. Only the base jar loses META-INF paths.
     for (path, base) in paths
         .iter()
         .rev()
         .map(|path| (path.as_path(), false))
         .chain([(client, true)])
     {
-        let mut archive =
-            ZipArchive::new(File::open(path)?).context("Read Minecraft jar archive")?;
+        check_merge_cancelled(cancelled)?;
+        let source = fs::symlink_metadata(path)
+            .with_context(|| format!("Inspect Minecraft jar archive {}", path.display()))?;
+        ensure!(
+            source.is_file(),
+            "Minecraft jar archive must be a regular file"
+        );
+        let file = File::open(path)
+            .with_context(|| format!("Open Minecraft jar archive {}", path.display()))?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file(),
+            "Minecraft jar archive must be a regular file"
+        );
+        ensure!(
+            metadata.len() <= MAX_ARCHIVE_BYTES && metadata.len() <= MAX_INPUT_BYTES - input_bytes,
+            "Minecraft jar archives exceed their input size limit"
+        );
+        input_bytes += metadata.len();
+        let mut archive = ZipArchive::new(BufReader::new(file))
+            .with_context(|| format!("Read Minecraft jar archive {}", path.display()))?;
+        ensure!(
+            archive.len() <= MAX_ENTRIES - entries,
+            "Minecraft jar archives contain too many entries"
+        );
+        entries += archive.len();
         for index in 0..archive.len() {
-            ensure!(!cancelled.load(Ordering::Relaxed), "Launch cancelled");
-            let mut entry = archive.by_index(index)?;
+            check_merge_cancelled(cancelled)?;
+            let entry = archive.by_index_raw(index)?;
+            ensure!(
+                entry.name().len() <= MAX_ENTRY_NAME_BYTES,
+                "Minecraft jar entry name is too long"
+            );
             safe_zip_path(&entry)?;
             let name = entry.name().to_owned();
-            if base && name.contains("META-INF") || !used.insert(name.clone()) {
+            if (base && name.contains("META-INF")) || !used.insert(name.clone()) {
                 continue;
             }
             if entry.is_dir() {
                 out.add_directory(name, options)?;
             } else {
+                let size = entry.size();
+                ensure!(
+                    size <= MAX_ENTRY_BYTES && size <= MAX_EXPANDED_BYTES - expanded_bytes,
+                    "Minecraft jar entry {name} exceeds the expanded size limit"
+                );
+                expanded_bytes += size;
+                drop(entry);
+                let entry = archive.by_index(index)?;
                 out.start_file(name, options)?;
-                loop {
-                    ensure!(!cancelled.load(Ordering::Relaxed), "Launch cancelled");
-                    let count = entry.read(&mut buffer)?;
-                    if count == 0 {
-                        break;
-                    }
-                    out.write_all(&buffer[..count])?;
-                }
+                copy_jar_entry(entry, &mut out, size, &mut buffer, cancelled)?;
             }
         }
     }
     out.finish()?;
+    check_merge_cancelled(cancelled)?;
     temporary.persist_noclobber(output)?;
+    Ok(())
+}
+
+fn copy_jar_entry(
+    mut entry: impl Read,
+    mut destination: impl Write,
+    expected_size: u64,
+    buffer: &mut [u8],
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    let mut remaining = expected_size;
+    loop {
+        check_merge_cancelled(cancelled)?;
+        let count = entry.read(buffer)?;
+        if count == 0 {
+            break;
+        }
+        ensure!(
+            count as u64 <= remaining,
+            "Minecraft jar entry exceeds its declared size"
+        );
+        remaining -= count as u64;
+        destination.write_all(&buffer[..count])?;
+    }
+    ensure!(
+        remaining == 0,
+        "Minecraft jar entry is shorter than its declared size"
+    );
+    Ok(())
+}
+
+fn check_merge_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    ensure!(!cancelled.load(Ordering::Relaxed), "Launch cancelled");
     Ok(())
 }
 
@@ -176,19 +253,28 @@ mod tests {
         let base = root.path().join("base.jar");
         let older = root.path().join("older.jar");
         let latest = root.path().join("latest.jar");
-        for (file, primary, entry) in [
-            (&base, "base", "META-INF/example.SF"),
-            (&older, "older", "older.txt"),
-            (&latest, "latest", "latest.txt"),
-        ] {
-            let mut jar = ZipWriter::new(File::create(file)?);
-            let options = SimpleFileOptions::default();
-            jar.start_file("Override.class", options)?;
-            jar.write_all(primary.as_bytes())?;
-            jar.start_file(entry, options)?;
-            jar.write_all(b"other")?;
-            jar.finish()?;
-        }
+        write_jar(
+            &base,
+            &[
+                ("Override.class", "base"),
+                ("META-INF/example.SF", "base signature"),
+                ("nested/META-INF.marker", "filtered substring"),
+                ("meta-inf/lowercase.txt", "not filtered"),
+                ("game.txt", "base only"),
+            ],
+        )?;
+        write_jar(
+            &older,
+            &[("Override.class", "older"), ("older.txt", "older only")],
+        )?;
+        write_jar(
+            &latest,
+            &[
+                ("Override.class", "latest"),
+                ("META-INF/example.SF", "mod signature"),
+                ("latest.txt", "latest only"),
+            ],
+        )?;
         let merged = root.path().join("merged.jar");
         merge_local_jar_mods(&base, &merged, &[older, latest], &AtomicBool::new(false))?;
         let mut result = ZipArchive::new(File::open(merged)?)?;
@@ -197,9 +283,94 @@ mod tests {
             .by_name("Override.class")?
             .read_to_string(&mut value)?;
         assert_eq!(value, "latest");
-        assert!(result.by_name("older.txt").is_ok());
-        assert!(result.by_name("latest.txt").is_ok());
-        assert!(result.by_name("META-INF/example.SF").is_err());
+        assert_eq!(
+            result.file_names().collect::<Vec<_>>(),
+            [
+                "Override.class",
+                "META-INF/example.SF",
+                "latest.txt",
+                "older.txt",
+                "meta-inf/lowercase.txt",
+                "game.txt",
+            ]
+        );
+        value.clear();
+        result
+            .by_name("META-INF/example.SF")?
+            .read_to_string(&mut value)?;
+        assert_eq!(value, "mod signature");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_large_declarations_and_corrupt_jar_data_before_publication() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().join("base.jar");
+        let merged = root.path().join("merged.jar");
+        let cancelled = AtomicBool::new(false);
+        write_jar(&base, &[("Test.class", "fixture data")])?;
+        let mut archive = ZipArchive::new(File::open(&base)?)?;
+        let central = archive.central_directory_start() as usize;
+        let data = archive.by_index(0)?.data_start() as usize;
+        drop(archive);
+        let bytes = fs::read(&base)?;
+        let mut large = bytes.clone();
+        large[central + 24..central + 28]
+            .copy_from_slice(&((MAX_ENTRY_BYTES + 1) as u32).to_le_bytes());
+        fs::write(&base, large)?;
+        let error = merge_local_jar_mods(&base, &merged, &[], &cancelled).unwrap_err();
+        assert!(error.to_string().contains("expanded size limit"));
+        assert!(!merged.exists());
+
+        let mut bad_crc = bytes;
+        bad_crc[data] ^= 1;
+        fs::write(&base, bad_crc)?;
+        assert!(merge_local_jar_mods(&base, &merged, &[], &cancelled).is_err());
+        assert!(!merged.exists());
+
+        write_jar(&base, &[("Test.class", "restored data")])?;
+        fs::write(&merged, b"previous output")?;
+        assert!(merge_local_jar_mods(&base, &merged, &[], &cancelled).is_err());
+        assert_eq!(fs::read(&merged)?, b"previous output");
+        assert_eq!(fs::read_dir(root.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_actual_entry_sizes_and_observes_cancellation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().join("base.jar");
+        let merged = root.path().join("merged.jar");
+        write_jar(&base, &[("Test.class", "fixture data")])?;
+        assert!(merge_local_jar_mods(&base, &merged, &[], &AtomicBool::new(true)).is_err());
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        let mut destination = Vec::new();
+        let cancelled = AtomicBool::new(false);
+        assert!(
+            copy_jar_entry(
+                &b"oversize"[..],
+                &mut destination,
+                4,
+                &mut [0; 16],
+                &cancelled
+            )
+            .is_err()
+        );
+        assert!(destination.is_empty());
+        assert!(
+            copy_jar_entry(&b"short"[..], &mut destination, 6, &mut [0; 16], &cancelled).is_err()
+        );
+        Ok(())
+    }
+
+    fn write_jar(path: &Path, entries: &[(&str, &str)]) -> Result<()> {
+        let mut jar = ZipWriter::new(File::create(path)?);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, content) in entries {
+            jar.start_file(*name, options)?;
+            jar.write_all(content.as_bytes())?;
+        }
+        jar.finish()?;
         Ok(())
     }
 }

@@ -1,6 +1,8 @@
 use crate::minecraft::Session;
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use md5::{Digest, Md5};
+use serde::{Deserialize, Deserializer, Serialize, de::Visitor};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -18,7 +20,30 @@ pub struct Account {
 #[derive(Deserialize)]
 struct LegacyAccount {
     account: Account,
-    client_id: String,
+    #[serde(
+        default,
+        rename = "client_id",
+        deserialize_with = "legacy_offline_marker"
+    )]
+    is_offline: bool,
+}
+
+fn legacy_offline_marker<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    struct OfflineMarker;
+    impl Visitor<'_> for OfflineMarker {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a legacy account marker")
+        }
+
+        fn visit_str<E>(self, value: &str) -> std::result::Result<bool, E> {
+            Ok(value == "offline")
+        }
+    }
+    deserializer.deserialize_str(OfflineMarker)
 }
 
 pub fn accounts(root: &Path) -> Result<Vec<Account>> {
@@ -34,10 +59,27 @@ pub fn session(root: &Path, uuid: &str) -> Result<Session> {
     Ok(Session {
         username: account.username.clone(),
         uuid: account.uuid.clone(),
-        access_token: "0".into(),
-        xuid: String::new(),
-        client_id: String::new(),
     })
+}
+
+pub(crate) fn valid_demo_name(name: &str, allow_invalid: bool) -> bool {
+    !name.trim().is_empty()
+        && !name.chars().any(char::is_control)
+        && (allow_invalid
+            || ((3..=16).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')))
+}
+
+pub(crate) fn demo_session(name: &str) -> Session {
+    let mut digest: [u8; 16] = Md5::digest(format!("OfflinePlayer:{name}")).into();
+    digest[6] = (digest[6] & 0x0f) | 0x30;
+    digest[8] = (digest[8] & 0x3f) | 0x80;
+    Session {
+        username: name.to_owned(),
+        uuid: Uuid::from_bytes(digest).simple().to_string(),
+    }
 }
 
 pub fn remove(root: &Path, uuid: &str) -> Result<()> {
@@ -82,7 +124,7 @@ fn read_accounts(root: &Path) -> Result<Vec<Account>> {
         serde_json::from_reader(legacy).context("Could not read the legacy accounts store")?;
     let accounts: Vec<Account> = legacy
         .into_iter()
-        .filter(|record| record.client_id == "offline")
+        .filter(|record| record.is_offline)
         .map(|record| record.account)
         .collect();
     // Keep the original store for recovery, but never copy its online credentials.
@@ -110,6 +152,18 @@ fn write_accounts(root: &Path, accounts: &[Account]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_session_uses_the_expected_name_uuid_without_storing_an_account() {
+        assert!(valid_demo_name("Demo_User", false));
+        assert!(!valid_demo_name("a name with spaces", false));
+        assert!(valid_demo_name("a name with spaces", true));
+        assert!(!valid_demo_name("   ", true));
+        assert!(!valid_demo_name("A\nname", true));
+        let session = demo_session("Notch");
+        assert_eq!(session.username, "Notch");
+        assert_eq!(session.uuid, "b50ad385829d3141a2167e7d7539ba7f");
+    }
 
     #[test]
     fn offline_accounts_persist_and_removing_one_preserves_the_other() -> Result<()> {
@@ -154,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn sessions_use_persisted_offline_identity_and_dummy_tokens() -> Result<()> {
+    fn sessions_use_persisted_offline_identity() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         assert!(session(root, "missing").is_err());
@@ -162,9 +216,6 @@ mod tests {
         let session = session(root, &account.uuid)?;
         assert_eq!(session.username, account.username);
         assert_eq!(session.uuid, account.uuid);
-        assert_eq!(session.access_token, "0");
-        assert!(session.xuid.is_empty());
-        assert!(session.client_id.is_empty());
         remove(root, &account.uuid)?;
         assert!(super::session(root, &account.uuid).is_err());
         Ok(())
@@ -188,7 +239,10 @@ mod tests {
             {
                 "account": {"username": "OnlinePlayer", "uuid": "online-uuid"},
                 "client_id": "old-application",
-                "refresh_token": "old-credential",
+                "refresh_token": {"shape": "ignored"},
+            },
+            {
+                "account": {"username": "UnmarkedPlayer", "uuid": "unmarked-uuid"},
             },
         ]))?;
         fs::write(root.join(LEGACY_ACCOUNTS_FILE), &legacy)?;
@@ -201,6 +255,7 @@ mod tests {
         remove(root, &offline.uuid)?;
         assert!(accounts(root)?.is_empty());
         assert!(session(root, "online-uuid").is_err());
+        assert!(session(root, "unmarked-uuid").is_err());
         Ok(())
     }
 

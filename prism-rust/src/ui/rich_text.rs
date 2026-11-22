@@ -735,6 +735,11 @@ fn is_centered(s: &str) -> bool {
         || lower.contains("text-align:center")
         || lower.contains("text-align: center")
         || lower.contains("text-align : center")
+        || lower.contains("margin-left:auto;margin-right:auto")
+        || lower.contains("margin-left: auto; margin-right: auto")
+        || lower.contains("margin-left:auto; margin-right:auto")
+        || lower.contains("margin: auto")
+        || lower.contains("margin:auto")
 }
 
 fn normalize_html_input(input: &str) -> String {
@@ -1222,23 +1227,23 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
         if ch == '*' && sub.starts_with("**") {
             if let Some((text, len)) = parse_enclosed(sub, "**", "**") {
                 flush_buf(&mut spans, &mut buf);
-                spans.push(InlineSpan::Bold(decode_html_entities(&text).into_owned()));
+                push_bold_spans(&mut spans, &text);
                 advance_bytes(&chars, &mut i, byte_idx + len);
                 continue;
             }
         }
-        if ch == '<' && sub.starts_with("<strong>") {
-            if let Some((text, len)) = parse_enclosed(sub, "<strong>", "</strong>") {
+        if ch == '<' && (sub.starts_with("<strong>") || sub.starts_with("<strong ") || sub.starts_with("<strong\t")) {
+            if let Some((text, len)) = parse_tag_enclosed(sub, "strong") {
                 flush_buf(&mut spans, &mut buf);
-                spans.push(InlineSpan::Bold(decode_html_entities(&text).into_owned()));
+                push_bold_spans(&mut spans, &text);
                 advance_bytes(&chars, &mut i, byte_idx + len);
                 continue;
             }
         }
-        if ch == '<' && sub.starts_with("<b>") {
-            if let Some((text, len)) = parse_enclosed(sub, "<b>", "</b>") {
+        if ch == '<' && (sub.starts_with("<b>") || sub.starts_with("<b ") || sub.starts_with("<b\t")) {
+            if let Some((text, len)) = parse_tag_enclosed(sub, "b") {
                 flush_buf(&mut spans, &mut buf);
-                spans.push(InlineSpan::Bold(decode_html_entities(&text).into_owned()));
+                push_bold_spans(&mut spans, &text);
                 advance_bytes(&chars, &mut i, byte_idx + len);
                 continue;
             }
@@ -1248,23 +1253,23 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
         if ch == '*' && !sub.starts_with("**") {
             if let Some((text, len)) = parse_enclosed(sub, "*", "*") {
                 flush_buf(&mut spans, &mut buf);
-                spans.push(InlineSpan::Italic(decode_html_entities(&text).into_owned()));
+                push_italic_spans(&mut spans, &text);
                 advance_bytes(&chars, &mut i, byte_idx + len);
                 continue;
             }
         }
-        if ch == '<' && sub.starts_with("<em>") {
-            if let Some((text, len)) = parse_enclosed(sub, "<em>", "</em>") {
+        if ch == '<' && (sub.starts_with("<em>") || sub.starts_with("<em ") || sub.starts_with("<em\t")) {
+            if let Some((text, len)) = parse_tag_enclosed(sub, "em") {
                 flush_buf(&mut spans, &mut buf);
-                spans.push(InlineSpan::Italic(decode_html_entities(&text).into_owned()));
+                push_italic_spans(&mut spans, &text);
                 advance_bytes(&chars, &mut i, byte_idx + len);
                 continue;
             }
         }
-        if ch == '<' && sub.starts_with("<i>") {
-            if let Some((text, len)) = parse_enclosed(sub, "<i>", "</i>") {
+        if ch == '<' && (sub.starts_with("<i>") || sub.starts_with("<i ") || sub.starts_with("<i\t")) {
+            if let Some((text, len)) = parse_tag_enclosed(sub, "i") {
                 flush_buf(&mut spans, &mut buf);
-                spans.push(InlineSpan::Italic(decode_html_entities(&text).into_owned()));
+                push_italic_spans(&mut spans, &text);
                 advance_bytes(&chars, &mut i, byte_idx + len);
                 continue;
             }
@@ -1336,6 +1341,65 @@ fn parse_enclosed(s: &str, open: &str, close: &str) -> Option<(String, usize)> {
     }
     let total_len = open.len() + end + close.len();
     Some((content.to_owned(), total_len))
+}
+
+fn parse_tag_enclosed(s: &str, tag_name: &str) -> Option<(String, usize)> {
+    let lower = s.to_ascii_lowercase();
+    let open_prefix = format!("<{tag_name}");
+    if !lower.starts_with(&open_prefix) {
+        return None;
+    }
+    let after_prefix = &lower[open_prefix.len()..];
+    if !after_prefix.starts_with('>') && !after_prefix.starts_with(' ') && !after_prefix.starts_with('\t') {
+        return None;
+    }
+    let open_end = s.find('>')?;
+    let close_tag = format!("</{tag_name}>");
+    let close_pos = lower.find(&close_tag)?;
+    if close_pos < open_end {
+        return None;
+    }
+    let content = &s[open_end + 1..close_pos];
+    let total_len = close_pos + close_tag.len();
+    Some((content.to_owned(), total_len))
+}
+
+fn push_bold_spans(spans: &mut Vec<InlineSpan>, text: &str) {
+    if !text.contains('<') && !text.contains('*') && !text.contains('[') {
+        spans.push(InlineSpan::Bold(decode_html_entities(text).into_owned()));
+        return;
+    }
+    let inner = parse_inline(text);
+    for span in inner {
+        match span {
+            InlineSpan::Text(t) => spans.push(InlineSpan::Bold(t)),
+            InlineSpan::Italic(t) => spans.push(InlineSpan::BoldItalic(t)),
+            InlineSpan::Bold(t) => spans.push(InlineSpan::Bold(t)),
+            InlineSpan::BoldItalic(t) => spans.push(InlineSpan::BoldItalic(t)),
+            InlineSpan::Code(c) => spans.push(InlineSpan::Code(c)),
+            InlineSpan::Link { text, url } => spans.push(InlineSpan::Link { text, url }),
+            InlineSpan::Image { alt, url, link_url } => spans.push(InlineSpan::Image { alt, url, link_url }),
+        }
+    }
+}
+
+fn push_italic_spans(spans: &mut Vec<InlineSpan>, text: &str) {
+    if !text.contains('<') && !text.contains('*') && !text.contains('[') {
+        spans.push(InlineSpan::Italic(decode_html_entities(text).into_owned()));
+        return;
+    }
+    let inner = parse_inline(text);
+    for span in inner {
+        match span {
+            InlineSpan::Text(t) => spans.push(InlineSpan::Italic(t)),
+            InlineSpan::Bold(t) => spans.push(InlineSpan::BoldItalic(t)),
+            InlineSpan::Italic(t) => spans.push(InlineSpan::Italic(t)),
+            InlineSpan::BoldItalic(t) => spans.push(InlineSpan::BoldItalic(t)),
+            InlineSpan::Code(c) => spans.push(InlineSpan::Code(c)),
+            InlineSpan::Link { text, url } => spans.push(InlineSpan::Link { text, url }),
+            InlineSpan::Image { alt, url, link_url } => spans.push(InlineSpan::Image { alt, url, link_url }),
+        }
+    }
 }
 
 fn parse_md_linked_image(s: &str) -> Option<(InlineSpan, usize)> {
@@ -1936,5 +2000,80 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
             extract_clean_url(url2.to_owned()),
             Some("https://github.com/foo/bar".to_owned())
         );
+    }
+
+    #[test]
+    fn parses_user_spotify_link_snippet() {
+        let snippet = r#"<a href="/linkout?remoteUrl=https%253a%252f%252fopen.spotify.com%252falbum%252f5z6NRIdWGJ6tpRC36mrxx3%253fsi%253dFTIZfVr4RYOH4SWWqvD6WA" rel="nofollow">Link to the Official OST!</a>"#;
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 1);
+        if let Block::Paragraph { spans, .. } = &blocks[0] {
+            assert_eq!(spans.len(), 1);
+            if let InlineSpan::Link { text, url } = &spans[0] {
+                assert_eq!(text, "Link to the Official OST!");
+                assert_eq!(url, "https://open.spotify.com/album/5z6NRIdWGJ6tpRC36mrxx3?si=FTIZfVr4RYOH4SWWqvD6WA");
+            } else {
+                panic!("Expected Link span, got {:?}", spans[0]);
+            }
+        } else {
+            panic!("Expected paragraph, got {:?}", blocks[0]);
+        }
+    }
+
+    #[test]
+    fn parses_user_spotify_link_with_centered_p_and_spaces() {
+        let snippet = r#"<p style="text-align:center"> <a href="/linkout?remoteUrl=https%253a%252f%252fopen.spotify.com%252falbum%252f5z6NRIdWGJ6tpRC36mrxx3%253fsi%253dFTIZfVr4RYOH4SWWqvD6WA" rel="nofollow">Link to the Official OST!</a> </p>"#;
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 1);
+        if let Block::Paragraph { spans, centered } = &blocks[0] {
+            assert!(centered);
+            let link = spans.iter().find(|s| matches!(s, InlineSpan::Link { .. }));
+            assert!(link.is_some(), "Expected Link span in {:?}", spans);
+            if let Some(InlineSpan::Link { text, url }) = link {
+                assert_eq!(text, "Link to the Official OST!");
+                assert_eq!(url, "https://open.spotify.com/album/5z6NRIdWGJ6tpRC36mrxx3?si=FTIZfVr4RYOH4SWWqvD6WA");
+            }
+        } else {
+            panic!("Expected centered paragraph, got {:?}", blocks[0]);
+        }
+    }
+
+    #[test]
+    fn parses_create_astral_real_line_6_spotify() {
+        let snippet = r#"<p style="text-align:center"><span style="font-size:14px;color:#000"><strong><span style="font-size:18px"><a href="/linkout?remoteUrl=https%253a%252f%252fopen.spotify.com%252falbum%252f5z6NRIdWGJ6tpRC36mrxx3%253fsi%253dFTIZfVr4RYOH4SWWqvD6WA" rel="nofollow"><span style="color:#36f">Link to the Official OST!</span></a></span></strong></span></p>"#;
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 1);
+        if let Block::Paragraph { spans, centered } = &blocks[0] {
+            assert!(centered);
+            assert_eq!(spans.len(), 1);
+            if let InlineSpan::Link { text, url } = &spans[0] {
+                assert_eq!(text, "Link to the Official OST!");
+                assert_eq!(url, "https://open.spotify.com/album/5z6NRIdWGJ6tpRC36mrxx3?si=FTIZfVr4RYOH4SWWqvD6WA");
+            } else {
+                panic!("Expected Link span, got {:?}", spans[0]);
+            }
+        } else {
+            panic!("Expected paragraph, got {:?}", blocks[0]);
+        }
+    }
+
+    #[test]
+    fn parses_entire_create_astral_curseforge_html() {
+        let path = std::path::Path::new("create_astral_desc.html");
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let blocks = parse(&content);
+            assert!(!blocks.is_empty());
+            let has_spotify_link = blocks.iter().any(|b| {
+                if let Block::Paragraph { spans, .. } = b {
+                    spans.iter().any(|s| match s {
+                        InlineSpan::Link { text, .. } => text.contains("Official OST"),
+                        _ => false,
+                    })
+                } else {
+                    false
+                }
+            });
+            assert!(has_spotify_link, "Expected Spotify link in parsed blocks of Create: Astral");
+        }
     }
 }

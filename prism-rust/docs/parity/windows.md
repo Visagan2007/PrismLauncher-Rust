@@ -169,7 +169,86 @@ Evidence under `C:/Users/Public/Documents/prism-parity-15125f1/windows-pair-6111
 | Launch recorder opt-in | Passed. In addition to the effective classpath and Quick Play arguments above, the child interleaves Log4j fragments and plain stderr. The launch log retains the plain line and writes the formatted Log4j message. |
 | Forge metadata opt-in | Passed for modern Forge 47.2.6, NeoForge 21.1.180, and Forge 14.23.5.2855 and 14.23.5.2860. The two legacy profiles passed Forge's exact artifact rules for all 19 library declarations apiece. Downloads were limited to the metadata indexes and component JSON. |
 | WorldSaveParse opt-in | The four pinned fixture layouts have empty `level.dat` placeholders. The Rust tests compare these as invalid metadata while retaining discoverable saves, and use synthetic gzip/NBT for positive metadata coverage. |
-| Windows bundle | The recorder and parser build bundled successfully and returned 0 for `--help`, SHA-256 `86edaa0d41ca0257f94842cf91c84d7c4d2ce8137654957d60bbcb6e77de6f14`. A final rebuild includes the console color heuristic integration. |
+| Windows bundle | The recorder and parser build returned 0 for `--help`, SHA-256 `86edaa0d41ca0257f94842cf91c84d7c4d2ce8137654957d60bbcb6e77de6f14`. The final rebuild includes the console color heuristic integration and also returned 0 for `--help`. Its executable SHA-256 is `88f0de8ad67ff1c2d3b54d7319fa4a071ee6b1c693d8adb374b6e643bd6574f1`. The exact bundle and assets are retained separately under `rust-package-6-retained/`. |
 | Graphify | The local structural index covers 51 Rust source files, 2,389 nodes, 7,043 edges and 89 communities. The query found `select_libraries` → `ordered_libraries` as an inferred edge, confirmed in `minecraft.rs`. Graph outputs are in `launch-graph/graphify-out/`. |
 
 The macOS bundle and real client execution remain open. Graphify indexed Rust code with zero semantic token usage. The REA archive evidence establishes shipped class presence, and the recorded Windows process establishes the classpath and stdin handoff.
+
+## Windows custom command recorder
+
+The pinned upstream executable from the launch recorder comparison ran against fresh `launch-hooks-slice7/upstream-success/` and `upstream-pre-failure/` profiles. Both reuse the local Minecraft 1.21.1 patches, library fixtures and empty asset index. The profiles had no `accounts.json` before or after launch. The generated `hook-recorder.exe` has SHA-256 `84f4a10a167528698d4d6a1dd9d9874b79322711cd352286eef867d4080f5041`. It answers the Java checker, records the JVM invocation and accepts the launcher script on stdin. In wrapper mode it accepts only its own executable as the Java child and returns the child's exit status. The fixture runs no Java bytecode.
+
+To reproduce the upstream runs, set `OverrideCommands=true` and `JavaPath` to the fixture executable in `instance.cfg`. Set the three command strings below, substituting the same executable path for `$RECORDER`. Escape interior quotes as `\"` when writing `instance.cfg` directly. Use `--dir <disposable-root> --launch Launch-Fixture --show-window` and confirm the account-free demo with player name `Fixture` as described above.
+
+```text
+PreLaunchCommand=$RECORDER pre "hook value" ${INST_NAME} literal:$FIXTURE_UNSET
+WrapperCommand=$RECORDER wrapper "wrapper value" ${INST_NAME}
+PostExitCommand=$RECORDER post "hook value" ${INST_NAME}
+```
+
+| Pinned upstream case | Recorded behavior |
+| --- | --- |
+| Successful recorder | The phases were `pre → wrapper → java → wrapper-exit → post` in the instance's `minecraft` directory. The pre-launch and post-exit commands received `hook value` and `Launch Fixture` as individual arguments. The unset `$FIXTURE_UNSET` remained literal. |
+| Wrapper handoff | The wrapper received `wrapper value`, `Launch Fixture`, the recorder path and the complete JVM argument vector. Its child received exactly that JVM vector, ending in the shipped helper entrypoint. The helper stdin script carried `mainClass fixture.Minecraft`, `param --demo`, `launcher standard` and `launch`. The wrapper reported exit 0. |
+| Pre-launch failure | Adding `fail-19` to the pre-launch command produced a single pre-launch event. The console reported `Pre-Launch command failed with code 19.` The wrapper, Java launch and post-exit command did not run. |
+
+The Rust debug executable, SHA-256 `7ae1555b2fb82a0303bce8bcb2d1f9a8b7ec69446df1b0eb866e1f50e57eb47c`, ran the same recorder from a fresh `rust-demo-success/` profile. The profile uses cached synthetic Mojang metadata and the same four effective game libraries. The three command strings are local global preferences in `prism-rust.json`. With `--data-dir <disposable-root>`, select `Launch Fixture`, open the Launch dropdown, choose **Launch Demo**, enter `Fixture` and select **Play Demo**. Rust displayed `Game exited.` and the probe recorded the same phase order, hook arguments, working directory layout, environment fields and wrapper forwarding as the successful upstream run. Rust invoked `fixture.Minecraft` directly with `--username Fixture --demo`. Its classpath contains `first-1.jar`, `shared-2.jar`, `last-1.jar`, `tail-1.jar` and the synthetic client `1.21.1.jar`. No account files were present before or after launch.
+
+The Windows Rust test `minecraft::tests::offline_launch_passes_exact_classpath_and_quick_play_argv` passed after adding custom commands. It exercises the production launch entry point with a synthetic session and cached fixture metadata. It records `pre-load → pre-launch → wrapper → java → wrapper-exit → post-exit` in the game directory. It checks that the expanded `fixture value with spaces` stays one argument, verifies `INST_NAME`, and compares the wrapped child's classpath and complete JVM and game argv for world and server targets. Its nonzero game exit suppresses post-exit. Its pre-launch exit 19 stops after pre-load and the failed pre-launch. The desktop comparison covers success on both launchers and pre-launch failure on upstream. Rust failure handling has automated coverage. Pre-load, game failure and the Rust editor controls remain open for paired desktop comparison.
+
+All recorded processes saw `INST_NAME=Launch Fixture`, `INST_ID=Launch-Fixture`, `INST_MC_DIR` pointing to the working directory, `INST_JAVA` pointing to the recorder and `NO_COLOR=1`. The upstream `Commandline::process` source splits the configured command before expanding variables. `MinecraftInstance::createLaunchTask` places pre-launch after Java validation and schedules post-exit after `LauncherPartLaunch`. `LaunchTask::onStepFinished` advances only after success. The existing Graphify snapshot identifies the Rust `minecraft::launch` call to `run_game` as an extracted edge. The pinned executable comes from the portable package inventoried by REA under `ev_711ef383e33d1c56f63c9e01080abb1b7c3cac42092c5e91d82e8ea4f825d875`. These source, graph and archive records complement the recorder observations.
+
+Retained evidence in `launch-hooks-slice7/` includes `hook_recorder.rs`, `upstream-hook-evidence.json` and `rust-demo-hook-evidence.json`. The upstream JSON, SHA-256 `f2c36b1af6f7aa02093b6ff56c3fc7ff6aadd6f0e4a54dd742a6a1fe3fa9de72`, contains both upstream event sequences, recorded arguments and the demo launch script with session fields omitted. The Rust JSON, SHA-256 `b2776a455bf43ebe45f51abb1e6103e7b9d46fc3f6ba81cee0530124cd552c53`, contains the normalized successful Rust event sequence and complete child arguments. The pinned process exited after the successful case. The owned failed-case and Rust processes were closed after their results were observed.
+
+### Work package 7 checks
+
+| Check | Result |
+| --- | --- |
+| `cargo check --offline --locked --manifest-path prism-rust/Cargo.toml` | Passed. |
+| `cargo test --offline --locked --manifest-path prism-rust/Cargo.toml` | 207 passed, 13 opted-out, 0 failed. |
+| Launch recorder opt-in | Passed after the account and window settings changes. The Java recorder observed the demo flag after the game main class, a literal offline access token value, dimensions 864 × 486, world/server arguments and the command phases described above. |
+| Legacy FML preparation | Four offline fixtures and `live_official_fml_and_universal_zip_preparation` passed. The live case downloaded and checked the upstream Forge 7.8.1.738 overlay and six legacy libraries for Minecraft 1.5.2. No JAR was executed. |
+| Local offline profiles | All seven account tests passed. The Rust account surface contains **Add Offline**. Legacy migration accepts records explicitly marked offline and ignores credential fields. |
+| Windows release bundle | Built from the final source snapshot and returned 0 for `--help`. Executable SHA-256 `58b6f5de0a156a787a95288f41abc7a5bb2bae436dc4fc5758fdfff05661a01d`. |
+| Graphify | The local AST index covered 56 Rust source files, 2,592 nodes, 7,622 edges and 92 communities. The extracted path from `minecraft::launch` covers `run_game` and the `CommandContext` used for wrapper preparation. |
+
+REA inventoried the pinned `JavaCheck.jar`, SHA-256 `a241ff9865b1864f40abdbfa62ad56e790f46c0906c29abc86b546f7ab09d678`. Inventory `ev_60f1d22495f72e60c399e296b61f1c01a92bc8c82263e44343034be7d98c27ba` and view `ev_75b5fc1cf6a62aa5694dfd2346dd86ec4b564092bb5d4188a579f33346fb405c` identify `JavaCheck.class` and the manifest. The retained bundle is `launch-hooks-slice7/javacheck-rea-evidence.json`. A standalone `java -jar JavaCheck.jar` exited 0 and reported Oracle Java 27.0.1.1, amd64. Its output is saved in the same directory. The paired launch recorder uses synthetic Java checker results. Real gameplay and macOS packaging remain open.
+
+## Windows legacy applet comparison
+
+Work package 8 used Eclipse Temurin 8u512-b09 on Windows x64 and a synthetic client JAR containing two Java classes. The fixture never contacts a server. The published JRE ZIP and its downloaded bytes match SHA-256 `ae1ae12f817d7735477c6555107eece73854da0654da69077309ef9bff0b78bf`. See `legacy-applet-slice8/temurin-java8-provenance.json`. [Eclipse Adoptium release](https://github.com/adoptium/temurin8-binaries/releases/tag/jdk8u512-b09)
+
+REA verified the upstream JAR's `LegacyProxy`, `LegacyLauncher`, `LegacyFrame` and `net.minecraft.Launcher` entries in inventory `ev_9bc4f75198b9aef573bcab5ed41fbc3739c23338b25c972c69918c810f6b226e` and view `ev_50219022b8c0e23196858038afb0821f18ef3c02b09e4373fa7f8f1211def226`. The upstream `NewLaunchLegacy.jar` SHA-256 is `44d8ba17801861ac7acee571e94c0dbf4284888575c8a0ce5ffc8991ad110b4c`. The evidence bundle is `legacy-applet-slice8/newlaunchlegacy-rea-evidence.json`. The Rust helper uses its own Java 8 bytecode and the class and stub shape Early Forge expects.
+
+The paired normal and demo launches matched applet initialization, startup, shutdown, active state, window size, working directory, applet directory and local identity. The normal cases both delivered the synthetic server and port. The demo cases set `demo=true` and omitted server fields. Both normal headless launches fell back to the main class and preserved the argument containing spaces. Upstream passes `haspaid=true` and attempts the same fallback for headless demo. Rust leaves `haspaid` unset and reports demo initialization failure without invoking the fallback. The normalized eight-case results are in `legacy-applet-slice8/Runtime Comparison Final/synthetic-applet-evidence.json`, SHA-256 `eb33094ecb3a598dc2b661eed4edb88b9f9debacad0bbe7cf21ba6311bbe257f`. Replay with `python run-synthetic-applet.py <fresh-output-directory>` from the evidence directory.
+
+The Rust applet path uses the verified Intel portion of the LWJGL 2.9.4 nightly component. Its classpath contains the embedded helper, JInput, JUtils, LWJGL, LWJGL Util and the unmodified or merged client JAR. The pinned upstream Launcher class checks the JVM's private static game directory field and supplies applet parameters. The Rust helper reproduces these local operations. The downloaded artifacts and native extraction passed for the Windows, Linux and macOS selections on the Windows test host. The comparison does not exercise non-Windows runtimes. [Prism Minecraft component](https://meta.prismlauncher.org/v1/net.minecraft/1.5.2.json) · [Prism LWJGL component](https://meta.prismlauncher.org/v1/org.lwjgl/2.9.4-nightly-20150209.json)
+
+The Rust production-path test runs vanilla and Forge 7.8.1.738 with the cached synthetic client and an empty asset index. In the Forge case a later local fixture overlay keeps the synthetic classes intact after the authentic universal ZIP is applied. The test observes the real Java 8 child, an applet at 480 × 270, individual server and port parameters, the close lifecycle and six FML files present in the game directory. The tested launch path uses no account file, starts no Minecraft code and does not execute Forge loader classes. The two certificate and patch-discrepancy properties set by pinned Prism do not appear in the hash-verified 7.8.1.738 source or universal archive. The Rust launch omits both. [Official Forge 1.5.2 archives](https://files.minecraftforge.net/net/minecraftforge/forge/index_1.5.2.html)
+
+To replay the Rust production-path test, use the retained JRE and synthetic JAR from `legacy-applet-slice8/`. The test pins the fixture JAR to SHA-256 `2516c077ee27bcd2d3fe13a10a454c115a5690cd52b699c4b3f33707507d9ddb` and downloads public FML and LWJGL artifacts.
+
+```powershell
+$env:PRISM_TEST_LEGACY_APPLET_JAVA8 = '<evidence>/java8-runtime/jdk8u512-b09-jre/bin/java.exe'
+$env:PRISM_TEST_LEGACY_APPLET_CLIENT = '<evidence>/synthetic-app/Synthetic Client.jar'
+cargo test --offline --locked --manifest-path prism-rust/Cargo.toml launches_the_legacy_applet_with_vanilla_and_fml_preparation -- --ignored
+```
+
+The embedded helper's SHA-256 is `7bd2fe3deae32604213006a9243376def37ccc7d26a7667a0555f60667e2c11d`. To regenerate it with the tested JDK 21.0.12, create an empty temporary `classes` directory and run the following from `prism-rust/src/minecraft/legacy_java`. Cargo builds with the checked-in helper and requires no JDK to compile the Rust launcher.
+
+```powershell
+javac --release 8 -g:none -d $classes Launcher.java LegacyApplet.java
+jar --create --date '2022-01-01T00:00:00Z' --file legacy-applet.jar -C $classes .
+```
+
+### Work package 8 checks
+
+| Check | Result |
+| --- | --- |
+| `cargo check --offline --locked --manifest-path prism-rust/Cargo.toml` | Passed. |
+| `cargo test --offline --locked --manifest-path prism-rust/Cargo.toml` | 218 passed, 15 opted-out, 0 failed. |
+| Applet and FML | Eight paired helper cases, the Rust production-path synthetic applet test and the verified LWJGL transfer and extraction test passed. The current standard launch recorder also passed. |
+| Java Test Settings | Seven focused tests passed. Temurin 8 accepted a quoted property and 128/256 MiB, then rejected an invalid JVM option during the configured settings pass. |
+| Console | The bounded buffer and pause/resume tests passed. Desktop scroll and Java settings controls still need paired captures. |
+| Windows release bundle | Built with the checkout's `build.rs`, assets, Cargo files and 62 source entries. Executable SHA-256 `91ba367a0fd912d581c649e1cb3eb7d12d50ed1e7bf456f4a276bcddda84ee07`. |
+| Graphify | `legacy-applet-slice8/launch-graph/graphify-out/` covers 61 source files, 2,689 nodes, 7,857 edges and 103 communities. The graph inferred the call from `minecraft::launch` to `prepare_legacy_fml`, confirmed directly in source. |

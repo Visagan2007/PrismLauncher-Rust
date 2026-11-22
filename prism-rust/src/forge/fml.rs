@@ -1,0 +1,584 @@
+use std::{
+    fs::{self, File},
+    io::{ErrorKind, Read},
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use reqwest::Url;
+use serde::Deserialize;
+use tempfile::NamedTempFile;
+
+use super::{
+    Artifact, ForgeLoader, Library, artifact_matches, check_cancelled, checked_destination,
+    coordinate_path, digest_stream, ensure_cached_artifact, http_client, load_verified_plan,
+    metadata_cache_path, metadata_url_allowed, read_metadata, release_digest, request,
+    trusted_https, valid_digest, validate_segment, verify_minecraft, verify_profile_digest,
+};
+use crate::meta::{MetaRequirement, PRISM_META_BASE};
+
+const FML_BASE: &str = "https://files.prismlauncher.org/fmllibs/";
+const FORGE_HOST: &str = "maven.minecraftforge.net";
+
+#[derive(Clone, Copy)]
+struct PinnedLibrary {
+    name: &'static str,
+    size: u64,
+    sha1: &'static str,
+    sha256: &'static str,
+}
+
+// SHA-1 values are pinned by VersionFilterData.cpp. Lengths and SHA-256 values
+// were measured on the official Prism assets after checking those SHA-1 values.
+const ARGO: PinnedLibrary = PinnedLibrary {
+    name: "argo-2.25.jar",
+    size: 123_642,
+    sha1: "bb672829fde76cb163004752b86b0484bd0a7f4b",
+    sha256: "23c0d36b2a2fb96e4ade1f5f9773a3a4995b72de730a40519b5b85f4139e4f20",
+};
+const GUAVA: PinnedLibrary = PinnedLibrary {
+    name: "guava-12.0.1.jar",
+    size: 1_795_932,
+    sha1: "b8e78b9af7bf45900e14c6f958486b6ca682195f",
+    sha256: "ec7f9928bc0cd5ca36b32bc3965055c49843d69ac1a9ccf380fdcc3f686af7fc",
+};
+const ASM: PinnedLibrary = PinnedLibrary {
+    name: "asm-all-4.0.jar",
+    size: 212_767,
+    sha1: "98308890597acb64047f7e896638e0d98753ae82",
+    sha256: "3a927e615f0b521ea10e051d38030cc50a7cd2bc8f716b959050c178792b6e82",
+};
+const BEFORE_14: &[PinnedLibrary] = &[ARGO, GUAVA, ASM];
+const SERIES_14: &[PinnedLibrary] = &[
+    ARGO,
+    GUAVA,
+    ASM,
+    PinnedLibrary {
+        name: "bcprov-jdk15on-147.jar",
+        size: 1_997_327,
+        sha1: "b6f5d9926b0afbde9f4dbe3db88c5247be7794bb",
+        sha256: "7fb12d09f041c294f08a0a51a2808438092273b51628eecaf2e0d0030b7556f5",
+    },
+];
+const SERIES_15: &[PinnedLibrary] = &[
+    PinnedLibrary {
+        name: "argo-small-3.2.jar",
+        size: 91_333,
+        sha1: "58912ea2858d168c50781f956fa5b59f0f7c6b51",
+        sha256: "9a3d63f25122930933b901e5bff0567cc6a09c0de28ca3a05f84ca95a9d822c6",
+    },
+    PinnedLibrary {
+        name: "guava-14.0-rc3.jar",
+        size: 2_189_140,
+        sha1: "931ae21fa8014c3ce686aaa621eae565fefb1a6a",
+        sha256: "0c77cd986e6addd3a7a2daf8cdd0df76d28f21c1c3cc0d4d1c70855ab482b373",
+    },
+    PinnedLibrary {
+        name: "asm-all-4.1.jar",
+        size: 214_592,
+        sha1: "054986e962b88d8660ae4566475658469595ef58",
+        sha256: "165b583b0b548405dd97019666f94a86ee1d1e3af227ae4dc82c6e27d6885bb1",
+    },
+    PinnedLibrary {
+        name: "bcprov-jdk15on-148.jar",
+        size: 2_318_161,
+        sha1: "960dea7c9181ba0b17e8bab0c06a43f0a5f04e65",
+        sha256: "804b7e2e3b9ac771dfd3b43de16666ac6008f8600f48f28ddc94e39a114e2288",
+    },
+    PinnedLibrary {
+        name: "scala-library.jar",
+        size: 7_114_640,
+        sha1: "458d046151ad179c85429ed7420ffb1eaf6ddf85",
+        sha256: "b616fa1b3c22c66b50cb6ca28dff6c6341f2ac1cba170ebaa0a7b5d09c220af8",
+    },
+];
+const DEOBFUSCATION: &[PinnedLibrary] = &[
+    PinnedLibrary {
+        name: "deobfuscation_data_1.5.zip",
+        size: 200_547,
+        sha1: "5f7c142d53776f16304c0bbe10542014abad6af8",
+        sha256: "03d159beb025971d84acd7454b181e3e5549629c4ebda371d4cf4588412802fd",
+    },
+    PinnedLibrary {
+        name: "deobfuscation_data_1.5.1.zip",
+        size: 200_886,
+        sha1: "22e221a0d89516c1f721d6cab056a7e37471d0a6",
+        sha256: "4c3b840f36846e94b3d40d44595849cd605a1a96b96cd4fa9d8ab58ded2b6a4a",
+    },
+    PinnedLibrary {
+        name: "deobfuscation_data_1.5.2.zip",
+        size: 201_404,
+        sha1: "446e55cd986582c70fcf12cb27bc00114c5adfd9",
+        sha256: "538fcf0fa9c033f0ed81db06852a652de5cac42acc58c6c5aa221ba1f866d1ec",
+    },
+];
+
+fn pinned_libraries(minecraft: &str) -> Result<Vec<PinnedLibrary>> {
+    Ok(match minecraft {
+        "1.3.2" => BEFORE_14.to_vec(),
+        "1.4" | "1.4.1" | "1.4.2" | "1.4.3" | "1.4.4" | "1.4.5" | "1.4.6" | "1.4.7" => {
+            SERIES_14.to_vec()
+        }
+        "1.5" | "1.5.1" | "1.5.2" => {
+            let deobfuscation = match minecraft {
+                "1.5" => DEOBFUSCATION[0],
+                "1.5.1" => DEOBFUSCATION[1],
+                _ => DEOBFUSCATION[2],
+            };
+            let mut libraries = SERIES_15.to_vec();
+            libraries.insert(4, deobfuscation);
+            libraries
+        }
+        _ => bail!("Minecraft {minecraft} has no pinned pre-LaunchWrapper FML dependencies"),
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct PreparedLegacyFml {
+    pub(crate) jar_mod: PathBuf,
+    pub(crate) lib_dir: PathBuf,
+}
+
+struct Plan {
+    jar_mod: Artifact,
+    libraries: Vec<Artifact>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FmlProfile {
+    format_version: u32,
+    uid: String,
+    version: String,
+    #[serde(rename = "+traits")]
+    traits: Vec<String>,
+    requires: Vec<MetaRequirement>,
+    jar_mods: Vec<Library>,
+    #[serde(rename = "name")]
+    _name: Option<String>,
+    #[serde(rename = "order")]
+    _order: Option<u32>,
+    #[serde(rename = "releaseTime")]
+    _release_time: Option<String>,
+}
+
+/// Prepares legacy Forge archives without modifying the client JAR or starting
+/// the legacy Java bootstrap.
+pub(crate) fn prepare_legacy_fml(
+    forge_version: &str,
+    minecraft: &str,
+    cache_root: &Path,
+    game_dir: &Path,
+    cancelled: &AtomicBool,
+) -> Result<PreparedLegacyFml> {
+    check_cancelled(cancelled)?;
+    validate_segment(forge_version)?;
+    let pinned = pinned_libraries(minecraft)?;
+    let loader = ForgeLoader::Forge;
+    let base = Url::parse(PRISM_META_BASE)?.join(&format!("{}/", loader.uid()))?;
+    let index_url = base.join("index.json")?;
+    let component_url = base.join(&format!("{forge_version}.json"))?;
+    let metadata_client = http_client(metadata_url_allowed, Duration::from_secs(20))?;
+    let cache_path = metadata_cache_path(cache_root, loader, forge_version).ok();
+    let (plan, metadata) = load_verified_plan(
+        loader,
+        forge_version,
+        minecraft,
+        cache_path.as_deref(),
+        cancelled,
+        |is_index| {
+            let url = if is_index { &index_url } else { &component_url };
+            read_metadata(&metadata_client, url.clone(), cancelled)
+        },
+        |index, bytes| Plan::parse(forge_version, minecraft, index, bytes, &pinned),
+    )?;
+    let downloads = http_client(artifact_url_allowed, Duration::from_secs(120))?;
+    let prepared = plan.materialize(cache_root, game_dir, cancelled, |artifact| {
+        request(&downloads, artifact.url.clone())
+    })?;
+    if let (Some(path), Some(metadata)) = (cache_path, metadata)
+        && let Err(error) = metadata.save(&path)
+    {
+        eprintln!("Could not cache verified legacy Forge metadata for offline use: {error:#}");
+    }
+    Ok(prepared)
+}
+
+impl Plan {
+    fn parse(
+        forge_version: &str,
+        minecraft: &str,
+        index: &[u8],
+        bytes: &[u8],
+        pinned: &[PinnedLibrary],
+    ) -> Result<Self> {
+        verify_profile_digest(
+            bytes,
+            &release_digest(ForgeLoader::Forge, forge_version, minecraft, index)?,
+        )?;
+        let profile: FmlProfile =
+            serde_json::from_slice(bytes).context("Read legacy FML profile")?;
+        ensure!(
+            profile.format_version == 1
+                && profile.uid == ForgeLoader::Forge.uid()
+                && profile.version == forge_version,
+            "Legacy Forge profile has the wrong identity"
+        );
+        verify_minecraft(&profile.requires, minecraft)?;
+        ensure!(
+            profile.requires.len() == 1
+                && profile.traits == ["legacyFML"]
+                && profile.jar_mods.len() == 1,
+            "Legacy FML profile has unsupported requirements, traits, or jar mods"
+        );
+        let library = &profile.jar_mods[0];
+        let coordinate = format!("net.minecraftforge:forge:{minecraft}-{forge_version}:universal");
+        ensure!(
+            library.name == coordinate
+                && library.rules.is_empty()
+                && library.natives.is_empty()
+                && library.extra.is_empty()
+                && library.downloads.extra.is_empty(),
+            "Legacy Forge profile requires an unsupported jar mod"
+        );
+        let path = coordinate_path(&format!("{coordinate}@zip"))?;
+        let artifact = &library.downloads.artifact;
+        let relative = path.to_string_lossy().replace('\\', "/");
+        let url = Url::parse(&artifact.url).context("Invalid legacy Forge jar mod URL")?;
+        ensure!(
+            artifact.path.as_deref().is_none_or(|path| path == relative)
+                && artifact_url_allowed(&url)
+                && url.host_str() == Some(FORGE_HOST)
+                && url.path().strip_prefix('/') == Some(&relative),
+            "Legacy Forge jar mod URL disagrees with its Maven coordinate"
+        );
+        ensure!(
+            valid_digest(&artifact.sha1, 40) && (1..=16 * 1024 * 1024).contains(&artifact.size),
+            "Legacy Forge jar mod has invalid integrity metadata"
+        );
+        let fml_base = Url::parse(FML_BASE)?;
+        let libraries = pinned
+            .iter()
+            .map(|library| {
+                Ok(Artifact {
+                    path: Path::new("fmllibs").join(library.name),
+                    url: fml_base.join(library.name)?,
+                    sha1: library.sha1.into(),
+                    sha256: Some(library.sha256.into()),
+                    size: library.size,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            jar_mod: Artifact {
+                path: Path::new("libraries").join(path),
+                url,
+                sha1: artifact.sha1.clone(),
+                sha256: None,
+                size: artifact.size,
+            },
+            libraries,
+        })
+    }
+
+    fn materialize<R: Read>(
+        &self,
+        cache_root: &Path,
+        game_dir: &Path,
+        cancelled: &AtomicBool,
+        mut fetch: impl FnMut(&Artifact) -> Result<R>,
+    ) -> Result<PreparedLegacyFml> {
+        check_cancelled(cancelled)?;
+        ensure!(
+            local_directory(&fs::symlink_metadata(game_dir)?),
+            "Expected a local directory for the Minecraft instance"
+        );
+        let game_dir = game_dir.canonicalize()?;
+        let lib_dir = game_dir.join("lib");
+        let mut missing = Vec::new();
+        match fs::symlink_metadata(&lib_dir) {
+            Ok(metadata) => ensure!(
+                local_directory(&metadata),
+                "Invalid instance FML library folder"
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        // Check all existing files before downloading or adding anything to the instance.
+        for artifact in &self.libraries {
+            let name = artifact
+                .path
+                .file_name()
+                .context("No FML library filename")?;
+            let path = lib_dir.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => ensure!(
+                    artifact_matches(artifact, &path, cancelled)?,
+                    "Existing instance FML library differs from the pinned file: {}",
+                    path.display()
+                ),
+                Err(error) if error.kind() == ErrorKind::NotFound => missing.push((artifact, path)),
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        fs::create_dir_all(cache_root)?;
+        let cache_root = cache_root.canonicalize()?;
+        let jar_mod = ensure_cached_artifact(&cache_root, &self.jar_mod, cancelled, &mut fetch)?;
+        let mut sources = Vec::new();
+        for (artifact, destination) in missing {
+            let cache_path = ensure_cached_artifact(&cache_root, artifact, cancelled, &mut fetch)?;
+            sources.push((artifact, cache_path, destination));
+        }
+        for (artifact, cache_path, destination) in sources {
+            check_cancelled(cancelled)?;
+            let relative = destination.strip_prefix(&game_dir)?;
+            let destination = checked_destination(&game_dir, relative)?;
+            ensure!(
+                local_directory(&fs::symlink_metadata(&lib_dir)?),
+                "Invalid instance FML library folder"
+            );
+            let mut output = NamedTempFile::new_in(&lib_dir)?;
+            ensure!(
+                digest_stream(File::open(cache_path)?, &mut output, artifact, cancelled)?,
+                "Cached FML library changed before copying: {}",
+                destination.display()
+            );
+            output.as_file().sync_all()?;
+            check_cancelled(cancelled)?;
+            match output.persist_noclobber(&destination) {
+                Ok(_) => {}
+                Err(error) if error.error.kind() == ErrorKind::AlreadyExists => ensure!(
+                    artifact_matches(artifact, &destination, cancelled)?,
+                    "An existing instance FML library differs from the pinned file: {}",
+                    destination.display()
+                ),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(PreparedLegacyFml { jar_mod, lib_dir })
+    }
+}
+
+fn local_directory(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.is_dir()
+    }
+}
+
+fn artifact_url_allowed(url: &Url) -> bool {
+    if !trusted_https(url) {
+        return false;
+    }
+    match url.host_str() {
+        Some("files.prismlauncher.org") => {
+            url.path().strip_prefix("/fmllibs/").is_some_and(|name| {
+                SERIES_14
+                    .iter()
+                    .chain(SERIES_15)
+                    .chain(DEOBFUSCATION)
+                    .any(|library| library.name == name)
+            })
+        }
+        Some(FORGE_HOST) => url
+            .path()
+            .strip_prefix("/net/minecraftforge/forge/")
+            .is_some_and(|path| {
+                let Some((version, filename)) = path.split_once('/') else {
+                    return false;
+                };
+                let name = format!("forge-{version}-universal.zip");
+                validate_segment(version).is_ok() && filename == name
+            }),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use sha1::{Digest, Sha1};
+    use sha2::Sha256;
+    use std::io::Cursor;
+
+    const FORGE: &str = "7.8.1.738";
+    const MINECRAFT: &str = "1.5.2";
+    const CONTENT: &[u8] = b"verified synthetic FML archive";
+    const TEST_LIBRARY: &str = "argo-small-3.2.jar";
+
+    fn fixture() -> Value {
+        let version = format!("{MINECRAFT}-{FORGE}");
+        json!({
+            "uid": "net.minecraftforge",
+            "version": FORGE,
+            "formatVersion": 1,
+            "name": "Legacy Forge test",
+            "order": 5,
+            "+traits": ["legacyFML"],
+            "requires": [{"uid":"net.minecraft","equals":MINECRAFT}],
+            "jarMods": [{
+                "name": format!("net.minecraftforge:forge:{version}:universal"),
+                "downloads": {"artifact": {
+                    "url": format!("https://{FORGE_HOST}/net/minecraftforge/forge/{version}/forge-{version}-universal.zip"),
+                    "size": CONTENT.len(),
+                    "sha1": format!("{:x}", Sha1::digest(CONTENT)),
+                }}
+            }]
+        })
+    }
+
+    fn plan(profile: &Value) -> Result<Plan> {
+        let bytes = serde_json::to_vec(profile)?;
+        let index = serde_json::to_vec(&json!({
+            "formatVersion": 1,
+            "name": "Forge",
+            "uid": "net.minecraftforge",
+            "versions": [{
+                "version": FORGE,
+                "requires": [{"uid":"net.minecraft","equals":MINECRAFT}],
+                "sha256": format!("{:x}", Sha256::digest(&bytes)),
+            }]
+        }))?;
+        let mut plan = Plan::parse(
+            FORGE,
+            MINECRAFT,
+            &index,
+            &bytes,
+            &pinned_libraries(MINECRAFT)?,
+        )?;
+        for library in &mut plan.libraries {
+            library.size = CONTENT.len() as u64;
+            library.sha1 = format!("{:x}", Sha1::digest(CONTENT));
+            library.sha256 = Some(format!("{:x}", Sha256::digest(CONTENT)));
+        }
+        Ok(plan)
+    }
+
+    #[test]
+    fn maps_the_upstream_fml_sets() -> Result<()> {
+        assert_eq!(pinned_libraries("1.3.2")?.len(), 3);
+        for minecraft in [
+            "1.4", "1.4.1", "1.4.2", "1.4.3", "1.4.4", "1.4.5", "1.4.6", "1.4.7",
+        ] {
+            assert_eq!(pinned_libraries(minecraft)?.len(), 4);
+        }
+        for minecraft in ["1.5", "1.5.1", MINECRAFT] {
+            let libraries = pinned_libraries(minecraft)?;
+            assert_eq!(libraries.len(), 6);
+            assert_eq!(
+                libraries[4].name,
+                format!("deobfuscation_data_{minecraft}.zip")
+            );
+        }
+        assert!(pinned_libraries("1.6.1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stages_the_universal_zip_and_reuses_verified_local_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("minecraft");
+        let cache = temp.path().join("cache");
+        fs::create_dir(&game)?;
+        let plan = plan(&fixture())?;
+        let cancelled = AtomicBool::new(false);
+        let mut downloads = 0;
+        let prepared = plan.materialize(&cache, &game, &cancelled, |_| {
+            downloads += 1;
+            Ok(Cursor::new(CONTENT))
+        })?;
+        assert_eq!(downloads, 7);
+        assert_eq!(fs::read(&prepared.jar_mod)?, CONTENT);
+        assert_eq!(prepared.jar_mod.extension().unwrap(), "zip");
+        assert_eq!(prepared.lib_dir, game.canonicalize()?.join("lib"));
+        assert_eq!(fs::read(prepared.lib_dir.join(TEST_LIBRARY))?, CONTENT);
+        fs::remove_file(prepared.lib_dir.join(TEST_LIBRARY))?;
+        let repeated =
+            plan.materialize(&cache, &game, &cancelled, |_| -> Result<Cursor<&[u8]>> {
+                bail!("verified files should already be cached")
+            })?;
+        assert_eq!(fs::read(repeated.lib_dir.join(TEST_LIBRARY))?, CONTENT);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_user_files_and_stages_nothing_if_a_dependency_fails_validation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("minecraft");
+        let lib = game.join("lib");
+        let cache = temp.path().join("cache");
+        fs::create_dir_all(&lib)?;
+        let conflict = lib.join(TEST_LIBRARY);
+        fs::write(&conflict, b"custom library")?;
+        let mut plan = plan(&fixture())?;
+        let cancelled = AtomicBool::new(false);
+        let result = plan.materialize(&cache, &game, &cancelled, |_| -> Result<Cursor<&[u8]>> {
+            panic!("unexpected download before conflict is reported")
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("differs from the pinned file")
+        );
+        assert_eq!(fs::read(&conflict)?, b"custom library");
+        fs::remove_file(&conflict)?;
+        plan.libraries[5].sha256 = Some("0".repeat(64));
+        let result = plan.materialize(&cache, &game, &cancelled, |_| Ok(Cursor::new(CONTENT)));
+        assert!(result.unwrap_err().to_string().contains("SHA-256"));
+        assert_eq!(fs::read_dir(lib)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unexpected_bootstrap_metadata_and_unsafe_artifacts() -> Result<()> {
+        let mut changed = fixture();
+        changed["mainClass"] = json!("some.EntryPoint");
+        assert!(plan(&changed).is_err());
+        let mut changed = fixture();
+        changed["jarMods"][0]["downloads"]["artifact"]["url"] = json!(
+            "https://maven.minecraftforge.net/net/minecraftforge/forge/other/forge-other-universal.zip"
+        );
+        assert!(plan(&changed).is_err());
+        let mut changed = fixture();
+        changed["jarMods"][0]["downloads"]["artifact"]["size"] = json!(17 * 1024 * 1024);
+        assert!(plan(&changed).is_err());
+        for url in [
+            "https://files.prismlauncher.org/fmllibs/wrong.jar",
+            "https://files.prismlauncher.org/fmllibs/asm-all-4.1.jar?other=true",
+            "http://files.prismlauncher.org/fmllibs/asm-all-4.1.jar",
+            "https://maven.minecraftforge.net/net/minecraftforge/forge/1.5.2-forge/installer.jar",
+        ] {
+            assert!(!artifact_url_allowed(&Url::parse(url)?));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Downloads official legacy Forge preparation files into an isolated directory"]
+    fn live_official_fml_and_universal_zip_preparation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("minecraft");
+        fs::create_dir(&game)?;
+        let prepared = prepare_legacy_fml(
+            FORGE,
+            MINECRAFT,
+            temp.path(),
+            &game,
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(fs::metadata(prepared.jar_mod)?.len(), 2_033_732);
+        assert_eq!(fs::read_dir(prepared.lib_dir)?.count(), 6);
+        Ok(())
+    }
+}

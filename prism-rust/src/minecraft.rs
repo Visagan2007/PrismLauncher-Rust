@@ -21,11 +21,16 @@ use sha1::{Digest, Sha1};
 use tempfile::{NamedTempFile, TempDir};
 use zip::ZipArchive;
 
-use crate::forge::{ForgeLoader, PreparedForge, prepare_forge};
+use crate::forge::{ForgeLoader, PreparedForge, prepare_forge, prepare_legacy_fml};
 use crate::instances::{Instance, is_local_jar_mod, jar_mod_paths, merge_local_jar_mods};
 
+mod custom_commands;
+mod legacy_applet;
+mod legacy_lwjgl;
 mod library_order;
 mod log_format;
+pub(crate) use custom_commands::LaunchCommands;
+use custom_commands::{CommandContext, CommandPhase};
 use library_order::{LibraryKind, ordered_libraries};
 pub(crate) use log_format::LogLevel;
 use log_format::{LogItem, LogParser};
@@ -62,6 +67,11 @@ pub struct LaunchSettings {
     pub max_mb: u32,
     pub jvm_args: String,
     pub(crate) target: Option<LaunchTarget>,
+    pub(crate) commands: LaunchCommands,
+    pub(crate) environment: BTreeMap<String, String>,
+    pub(crate) demo: bool,
+    pub(crate) window_size: Option<(u32, u32)>,
+    pub(crate) window_maximized: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,9 +83,6 @@ pub(crate) enum LaunchTarget {
 pub struct Session {
     pub username: String,
     pub uuid: String,
-    pub access_token: String,
-    pub xuid: String,
-    pub client_id: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -257,6 +264,7 @@ struct Component {
 
 struct LaunchComponents {
     loader: Option<(Loader, String)>,
+    lwjgl2_version: Option<String>,
     jar_mods: Vec<PathBuf>,
 }
 
@@ -466,10 +474,12 @@ pub fn launch(
         "Set a valid minimum and maximum Java memory allocation"
     );
     check_cancelled(cancelled)?;
-    let components = launch_components(instance)?;
-
-    let extra_args =
+    let mut configured_jvm_args =
         shlex::split(&settings.jvm_args).context("Invalid quoting in Java arguments")?;
+    configured_jvm_args.extend([
+        format!("-Xms{}m", settings.min_mb),
+        format!("-Xmx{}m", settings.max_mb),
+    ]);
     let root = root.canonicalize().context("Open launcher data folder")?;
     let instance_dir = instance
         .path
@@ -479,6 +489,35 @@ pub fn launch(
     fs::create_dir_all(&game_dir).context("Create Minecraft folder")?;
     let game_dir = game_dir.canonicalize().context("Open Minecraft folder")?;
     let java = java_executable(&settings.java)?;
+    let log = NamedTempFile::new_in(&instance_dir)?
+        .persist(instance_dir.join("prism-rust-launch.log"))
+        .context("Create launch log")?;
+    let hook = CommandContext {
+        instance_name: &instance.name,
+        instance_id: &instance.id,
+        instance_dir: &instance_dir,
+        game_dir: &game_dir,
+        java: &java,
+        java_arguments: &configured_jvm_args,
+        environment: &settings.environment,
+    };
+    let run_hook = |phase, input: &str| -> Result<()> {
+        let mut output = &log;
+        let mut write_error = None;
+        let result = hook.run(phase, input, cancelled, |line| {
+            if let Err(error) = writeln!(output, "{line}") {
+                write_error.get_or_insert(error);
+            }
+            notify(line);
+        });
+        result?;
+        if let Some(error) = write_error {
+            return Err(error).context("Write custom command output");
+        }
+        Ok(())
+    };
+    run_hook(CommandPhase::PreLoad, &settings.commands.pre_load)?;
+    let components = launch_components(instance)?;
     // The natives must outlive the game process, so they live outside the
     // preparation scope below.
     let natives = TempDir::new_in(&instance_dir).context("Create native library directory")?;
@@ -490,9 +529,28 @@ pub fn launch(
         let client = download_client()?;
 
         notify(format!("Reading Minecraft {} metadata…", instance.version));
-        let details = version_details(&client, &root, &instance.version, cancelled)?;
+        let mut details = version_details(&client, &root, &instance.version, cancelled)?;
+        let legacy_applet = details.id == "1.5.2"
+            && components
+                .loader
+                .as_ref()
+                .is_none_or(|(loader, _)| matches!(loader, Loader::Forge));
         let required_java = details.java_version.as_ref().map_or(8, |v| v.major_version);
         let platform = inspect_java(&java, required_java)?;
+        if legacy_applet {
+            ensure!(
+                components
+                    .lwjgl2_version
+                    .as_deref()
+                    .is_none_or(|version| version == legacy_lwjgl::VERSION),
+                "Minecraft 1.5.2 applet launch supports LWJGL {}",
+                legacy_lwjgl::VERSION
+            );
+            // Prism's 1.5.2 component only supplies the game JAR and uses
+            // its own LWJGL component. Mojang's current manifest uses LaunchWrapper.
+            details.libraries = legacy_lwjgl::libraries(&platform)?;
+        }
+        run_hook(CommandPhase::PreLaunch, &settings.commands.pre_launch)?;
         let cache = root.join("versions").join(segment(&details.id)?);
         let libraries = root.join("libraries");
         let assets = root.join("assets");
@@ -500,17 +558,26 @@ pub fn launch(
         notify("Checking Minecraft client and libraries…".into());
         download(&client, &details.downloads.client, &jar, cancelled)
             .context("Install Minecraft client")?;
-        let client_jar = if components.jar_mods.is_empty() {
+        let mut jar_mods = components.jar_mods;
+        if legacy_applet
+            && let Some((Loader::Forge, version)) = &components.loader
+        {
+            notify(format!("Checking Forge {version} legacy FML libraries…"));
+            let prepared = prepare_legacy_fml(version, &details.id, &libraries, &game_dir, cancelled)?;
+            debug_assert_eq!(prepared.lib_dir, game_dir.join("lib"));
+            jar_mods.insert(0, prepared.jar_mod);
+        }
+        let client_jar = if jar_mods.is_empty() {
             jar
         } else {
-            notify("Applying local jar mods…".into());
+            notify("Applying Minecraft jar mods…".into());
             let patched = natives.path().join("minecraft-patched.jar");
-            merge_local_jar_mods(&jar, &patched, &components.jar_mods, cancelled)?;
+            merge_local_jar_mods(&jar, &patched, &jar_mods, cancelled)?;
             patched
         };
         let mut loader_profile = None;
         let mut forge_profile = None;
-        if let Some((loader, version)) = components.loader {
+        if !legacy_applet && let Some((loader, version)) = components.loader {
             notify(format!("Checking {} {version} libraries…", loader.name()));
             if let Some(forge) = loader.forge_loader() {
                 forge_profile = Some(prepare_forge(
@@ -546,7 +613,10 @@ pub fn launch(
             natives.path(),
             cancelled,
         )?;
-        let classpath = classpath.into_iter().chain([client_jar]);
+        let applet_jar = legacy_applet
+            .then(|| legacy_applet::stage(natives.path()))
+            .transpose()?;
+        let classpath = applet_jar.into_iter().chain(classpath).chain([client_jar]);
 
         notify("Checking Minecraft assets…".into());
         let virtual_assets =
@@ -565,10 +635,10 @@ pub fn launch(
         let values = BTreeMap::from([
             ("auth_player_name", session.username.as_str()),
             ("auth_uuid", session.uuid.as_str()),
-            ("auth_access_token", session.access_token.as_str()),
+            ("auth_access_token", "0"),
             ("auth_session", "-"),
-            ("auth_xuid", session.xuid.as_str()),
-            ("clientid", session.client_id.as_str()),
+            ("auth_xuid", ""),
+            ("clientid", ""),
             ("user_properties", "{}"),
             ("user_type", "legacy"),
             ("version_name", details.id.as_str()),
@@ -586,7 +656,11 @@ pub fn launch(
         ]);
 
         let (mut jvm_args, mut game_args) = launch_arguments(&details, &platform, &values)?;
-        let (main_class, loader_jvm) = if let Some(forge) = forge_profile {
+        let standard_window =
+            details.arguments.is_some() || details.main_class == "net.minecraft.client.main.Main";
+        let (main_class, loader_jvm) = if legacy_applet {
+            (legacy_applet::MAIN_CLASS.to_owned(), Vec::new())
+        } else if let Some(forge) = forge_profile {
             let loader_arguments = forge
                 .game_arguments
                 .iter()
@@ -605,7 +679,22 @@ pub fn launch(
         } else {
             (details.main_class, Vec::new())
         };
-        if let Some(target) = &settings.target {
+        if settings.demo {
+            game_args.push("--demo".into());
+        }
+        if let Some((width, height)) = settings.window_size
+            && standard_window
+        {
+            game_args.extend([
+                "--width".into(),
+                width.to_string(),
+                "--height".into(),
+                height.to_string(),
+            ]);
+        }
+        if legacy_applet {
+            game_args = legacy_applet::arguments(&instance.name, settings, session, game_args);
+        } else if let Some(target) = &settings.target {
             append_target_arguments(
                 &mut game_args,
                 details.arguments.as_ref(),
@@ -616,38 +705,38 @@ pub fn launch(
         let log_arg =
             install_log_configuration(&client, details.logging.as_ref(), &assets, cancelled)?;
         check_cancelled(cancelled)?;
-        let mut command = Command::new(java);
+        let arguments = configured_jvm_args
+            .iter()
+            .cloned()
+            .chain(jvm_args)
+            .map(std::ffi::OsString::from)
+            .chain(loader_jvm)
+            .chain(log_arg.into_iter().map(std::ffi::OsString::from))
+            .chain([std::ffi::OsString::from(main_class)])
+            .chain(game_args.into_iter().map(std::ffi::OsString::from));
+        let mut command = hook.prepare_game(&settings.commands.wrapper, arguments)?;
         command
-            .current_dir(&game_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .args(extra_args)
-            .arg(format!("-Xms{}m", settings.min_mb))
-            .arg(format!("-Xmx{}m", settings.max_mb))
-            .args(jvm_args)
-            .args(loader_jvm)
-            .args(log_arg)
-            .arg(main_class)
-            .args(game_args);
+            .stderr(Stdio::piped());
         notify(format!("Launching Minecraft {}…", details.id));
         command
     };
-    let log = NamedTempFile::new_in(&instance_dir)?
-        .persist(instance_dir.join("prism-rust-launch.log"))
-        .context("Create launch log")?;
-    run_game(command, log, cancelled, &notify)
+    run_game(command, log.try_clone()?, cancelled, &notify)?;
+    run_hook(CommandPhase::PostExit, &settings.commands.post_exit)
 }
 
 fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
     let pack: Components = read_json_file(&instance.path.join("mmc-pack.json"), METADATA_LIMIT)
         .context("Read instance components")?;
     let mut selected = None;
+    let mut lwjgl2_version = None;
     let mut mappings_present = false;
     let mut jar_mods = Vec::new();
     for component in pack.components {
         match component.uid.as_str() {
-            "net.minecraft" | "org.lwjgl" | "org.lwjgl3" => {}
+            "net.minecraft" | "org.lwjgl3" => {}
+            "org.lwjgl" => lwjgl2_version = component.version,
             "net.fabricmc.intermediary" | "org.quiltmc.hashed" if component.dependency_only => {
                 mappings_present = true
             }
@@ -669,6 +758,7 @@ fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
     );
     Ok(LaunchComponents {
         loader: selected,
+        lwjgl2_version,
         jar_mods: jar_mod_paths(&instance.path, &jar_mods)?,
     })
 }
@@ -2091,7 +2181,7 @@ mod tests {
             "arguments":{
                 "jvm":["-cp", "${classpath}"],
                 "game":[
-                    "--username", "${auth_player_name}",
+                    "--username", "${auth_player_name}", "--accessToken", "${auth_access_token}",
                     {"rules":[{"action":"allow","features":{"is_quick_play_singleplayer":true}}], "value":["--quickPlaySingleplayer","${quickPlaySingleplayer}"]},
                     {"rules":[{"action":"allow","features":{"is_quick_play_multiplayer":true}}], "value":["--quickPlayMultiplayer","${quickPlayMultiplayer}"]}
                 ]
@@ -2112,11 +2202,42 @@ mod tests {
             &source,
             r#"
 use std::io::Write;
+fn phase(name: &str) -> std::io::Result<()> {
+    writeln!(std::fs::OpenOptions::new().create(true).append(true).open("fixture.phases")?, "{name}")
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "-XshowSettings:properties") {
         eprintln!("java.specification.version = 21\nos.arch = x86_64");
         return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "--phase") {
+        let label = &args[1];
+        if label == "wrapper" {
+            phase(label)?;
+            if std::path::Path::new(&args[3]).canonicalize()? != std::env::current_exe()?.canonicalize()? {
+                return Err(std::io::Error::other("wrapper must forward to fixture"));
+            }
+            if args[2] != "fixture value with spaces" || std::env::var("INST_NAME").as_deref() != Ok("Launch Fixture") {
+                return Err(std::io::Error::other("wrapper argument or environment mismatch"));
+            }
+            let status = std::process::Command::new(&args[3]).args(&args[4..]).status()?;
+            phase("wrapper-exit")?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        if args[2] != "fixture value with spaces" || std::env::var("INST_NAME").as_deref() != Ok("Launch Fixture") {
+            return Err(std::io::Error::other("hook argument or environment mismatch"));
+        }
+        phase(label)?;
+        if label == "pre-fail" {
+            std::process::exit(19);
+        }
+        return Ok(());
+    }
+    phase("java")?;
+    if std::env::var_os("PRISM_FIXTURE_GAME_FAILURE").is_some() {
+        std::process::exit(17);
     }
     let mut output = std::fs::File::create("fixture.argv")?;
     for arg in args {
@@ -2150,13 +2271,35 @@ fn main() -> std::io::Result<()> {
             max_mb: 2048,
             jvm_args: "-Dfixture=yes".into(),
             target: None,
+            commands: LaunchCommands {
+                pre_load: format!(
+                    "\"{}\" --phase pre-load ${{PRISM_FIXTURE_ARG}}",
+                    java.display()
+                ),
+                pre_launch: format!(
+                    "\"{}\" --phase pre-launch ${{PRISM_FIXTURE_ARG}}",
+                    java.display()
+                ),
+                wrapper: format!(
+                    "\"{}\" --phase wrapper ${{PRISM_FIXTURE_ARG}}",
+                    java.display()
+                ),
+                post_exit: format!(
+                    "\"{}\" --phase post-exit ${{PRISM_FIXTURE_ARG}}",
+                    java.display()
+                ),
+            },
+            environment: BTreeMap::from([(
+                "PRISM_FIXTURE_ARG".into(),
+                "fixture value with spaces".into(),
+            )]),
+            demo: false,
+            window_size: Some((864, 486)),
+            window_maximized: false,
         };
         let session = Session {
             username: "Fixture".into(),
             uuid: "123456781234423482341234567890ab".into(),
-            access_token: "0".into(),
-            xuid: String::new(),
-            client_id: String::new(),
         };
         let expected = [0, 3, 2, 4]
             .into_iter()
@@ -2164,6 +2307,17 @@ fn main() -> std::io::Result<()> {
             .chain([client_path.canonicalize()])
             .collect::<io::Result<Vec<_>>>()?;
         let classpath = std::env::join_paths(expected)?;
+        let phases = instance.game_dir().join("fixture.phases");
+        let run = |settings: &LaunchSettings| {
+            launch(
+                &store.root,
+                &instance,
+                settings,
+                &session,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+        };
         for (target, flag, value) in [
             (
                 LaunchTarget::World("A world with spaces".into()),
@@ -2176,34 +2330,35 @@ fn main() -> std::io::Result<()> {
                 "example.invalid:25566",
             ),
         ] {
+            fs::write(&phases, [])?;
             settings.target = Some(target);
-            launch(
-                &store.root,
-                &instance,
-                &settings,
-                &session,
-                &AtomicBool::new(false),
-                |_| {},
-            )?;
+            settings.demo = flag == "--quickPlaySingleplayer";
+            run(&settings)?;
+            assert_eq!(
+                fs::read_to_string(&phases)?,
+                "pre-load\npre-launch\nwrapper\njava\nwrapper-exit\npost-exit\n"
+            );
             let invocation = fs::read(instance.game_dir().join("fixture.argv"))?;
             let actual: Vec<_> = std::str::from_utf8(&invocation)?
                 .split_terminator('\0')
                 .collect();
-            assert_eq!(
-                actual,
-                [
-                    "-Dfixture=yes",
-                    "-Xms512m",
-                    "-Xmx2048m",
-                    "-cp",
-                    classpath.to_str().unwrap(),
-                    "fixture.Minecraft",
-                    "--username",
-                    "Fixture",
-                    flag,
-                    value
-                ]
-            );
+            let mut expected = vec![
+                "-Dfixture=yes",
+                "-Xms512m",
+                "-Xmx2048m",
+                "-cp",
+                classpath.to_str().unwrap(),
+                "fixture.Minecraft",
+                "--username",
+                "Fixture",
+                "--accessToken",
+                "0",
+            ];
+            if settings.demo {
+                expected.push("--demo");
+            }
+            expected.extend(["--width", "864", "--height", "486", flag, value]);
+            assert_eq!(actual, expected);
             let log = fs::read_to_string(instance.path.join("prism-rust-launch.log"))?;
             assert!(log.lines().any(|line| line == "plain stderr"));
             assert!(
@@ -2211,6 +2366,33 @@ fn main() -> std::io::Result<()> {
                     .any(|line| line == "[01:01:01] [main/WARN] [fixture]: decoded & intact")
             );
         }
+        fs::write(&phases, [])?;
+        settings
+            .environment
+            .insert("PRISM_FIXTURE_GAME_FAILURE".into(), "1".into());
+        assert!(
+            run(&settings)
+                .unwrap_err()
+                .to_string()
+                .contains("Minecraft exited")
+        );
+        assert_eq!(
+            fs::read_to_string(&phases)?,
+            "pre-load\npre-launch\nwrapper\njava\nwrapper-exit\n"
+        );
+
+        fs::write(&phases, [])?;
+        settings.commands.pre_launch = format!(
+            "\"{}\" --phase pre-fail ${{PRISM_FIXTURE_ARG}}",
+            java.display()
+        );
+        assert!(
+            run(&settings)
+                .unwrap_err()
+                .to_string()
+                .contains("Pre-Launch command failed")
+        );
+        assert_eq!(fs::read_to_string(&phases)?, "pre-load\npre-fail\n");
         Ok(())
     }
 
@@ -2313,13 +2495,15 @@ fn main() -> std::io::Result<()> {
             max_mb: 2048,
             jvm_args: String::new(),
             target: None,
+            commands: LaunchCommands::default(),
+            environment: BTreeMap::new(),
+            demo: false,
+            window_size: None,
+            window_maximized: false,
         };
         let mut session = Session {
             username: "OfflinePlayer".into(),
             uuid: "123456781234423482341234567890ab".into(),
-            access_token: String::new(),
-            xuid: String::new(),
-            client_id: String::new(),
         };
         // Cancellation stops the launch before filesystem, Java, or network access.
         let cancelled = AtomicBool::new(true);
