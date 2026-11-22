@@ -124,25 +124,17 @@ impl FtbBrowser {
                         ui.label("No modpacks found.");
                     }
                     for pack in visible {
-                        let icon =
-                            self.icons
-                                .get(&pack.id)
-                                .and_then(Request::ready)
-                                .map(|texture| {
-                                    egui::Image::new((texture.id(), egui::vec2(48.0, 48.0)))
-                                });
-                        let title = format!("{}\n{}", pack.name, pack.synopsis);
-                        let row = ui
-                            .push_id(pack.id, |ui| {
-                                ui.add_sized(
-                                    [ui.available_width(), 58.0],
-                                    egui::Button::opt_image_and_text(icon, Some(title.into()))
-                                        .selected(selected.is_some_and(|(id, _)| id == pack.id))
-                                        .truncate(),
-                                )
-                            })
-                            .inner;
-                        if row.clicked() && !selected.is_some_and(|(id, _)| id == pack.id) {
+                        let icon = self.icons.get(&pack.id).and_then(Request::ready);
+                        let is_selected = selected.is_some_and(|(id, _)| id == pack.id);
+                        let item = super::ProjectItem::new(
+                            &pack.name,
+                            &pack.synopsis,
+                            icon,
+                            egui::vec2(48.0, 48.0),
+                            is_selected,
+                        );
+                        let row = item.show(ui);
+                        if row.clicked() && !is_selected {
                             selected = pack
                                 .versions
                                 .len()
@@ -165,7 +157,7 @@ impl FtbBrowser {
                     {
                         ui.strong(&pack.name);
                         ui.separator();
-                        ui.label(&pack.description);
+                        super::rich_text::render(ui, &pack.description);
                     }
                 });
         });

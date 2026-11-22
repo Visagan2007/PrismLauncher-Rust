@@ -1,10 +1,12 @@
+use anyhow::{Context, Result, ensure};
+use flate2::read::GzDecoder;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use anyhow::{Context, Result, ensure};
-use flate2::read::GzDecoder;
-use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+mod nbt;
 
 #[derive(Debug, Clone)]
 pub struct WorldInfo {
@@ -50,7 +52,9 @@ fn chrono_or_fallback(secs: i64) -> Option<String> {
     let day_of_year = days % 365;
     let approx_month = 1 + day_of_year / 30;
     let approx_day = 1 + day_of_year % 30;
-    Some(format!("{approx_year:04}-{approx_month:02}-{approx_day:02} {hours:02}:{mins:02}"))
+    Some(format!(
+        "{approx_year:04}-{approx_month:02}-{approx_day:02} {hours:02}:{mins:02}"
+    ))
 }
 
 /// Discovers all worlds inside an instance's saves directory
@@ -86,7 +90,11 @@ pub(crate) fn list_worlds_in_saves(saves_dir: &Path) -> Result<Vec<WorldInfo>> {
                 if let Ok(info) = parse_world(&path) {
                     worlds.push(info);
                 } else {
-                    let folder_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    let folder_name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
                     worlds.push(WorldInfo {
                         level_name: folder_name.clone(),
                         folder_name,
@@ -106,15 +114,18 @@ pub(crate) fn list_worlds_in_saves(saves_dir: &Path) -> Result<Vec<WorldInfo>> {
     Ok(worlds)
 }
 
-/// Parses level.dat by decompressing gzip and extracting key string/int tokens
+/// Reads the typed world metadata inside the NBT Data compound in level.dat.
 pub fn parse_world(world_dir: &Path) -> Result<WorldInfo> {
     const MAX_LEVEL_DAT_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_COMPRESSED_BYTES: u64 = MAX_LEVEL_DAT_BYTES + 1024 * 1024;
 
     let level_dat = world_dir.join("level.dat");
     let file = File::open(&level_dat).context("Failed to open level.dat")?;
-    let mut decoder = GzDecoder::new(file).take(MAX_LEVEL_DAT_BYTES + 1);
+    let mut decoder = GzDecoder::new(file.take(MAX_COMPRESSED_BYTES)).take(MAX_LEVEL_DAT_BYTES + 1);
     let mut bytes = Vec::new();
-    decoder.read_to_end(&mut bytes).context("Failed to decompress level.dat gzip")?;
+    decoder
+        .read_to_end(&mut bytes)
+        .context("Failed to decompress level.dat gzip")?;
     ensure!(
         bytes.len() as u64 <= MAX_LEVEL_DAT_BYTES,
         "Decompressed level.dat exceeds {MAX_LEVEL_DAT_BYTES} bytes"
@@ -126,82 +137,28 @@ pub fn parse_world(world_dir: &Path) -> Result<WorldInfo> {
         .to_string_lossy()
         .to_string();
 
-    let mut level_name = folder_name.clone();
-    let mut game_mode = "Survival".to_string();
-    let mut last_played = None;
-    let mut hardcore = false;
-    let mut cheats = false;
-
-    // Scan decompressed NBT buffer for string "LevelName"
-    if let Some(pos) = find_subsequence(&bytes, b"LevelName") {
-        let name_start = pos + 9;
-        if name_start + 2 <= bytes.len() {
-            let len = u16::from_be_bytes([bytes[name_start], bytes[name_start + 1]]) as usize;
-            let str_start = name_start + 2;
-            if str_start + len <= bytes.len()
-                && let Ok(parsed) = std::str::from_utf8(&bytes[str_start..str_start + len]) {
-                    level_name = parsed.to_string();
-                }
-        }
-    }
-
-    // Scan for "GameType" (int)
-    if let Some(pos) = find_subsequence(&bytes, b"GameType") {
-        let val_pos = pos + 8;
-        if val_pos + 4 <= bytes.len() {
-            let val = i32::from_be_bytes([bytes[val_pos], bytes[val_pos + 1], bytes[val_pos + 2], bytes[val_pos + 3]]);
-            game_mode = match val {
-                0 => "Survival".into(),
-                1 => "Creative".into(),
-                2 => "Adventure".into(),
-                3 => "Spectator".into(),
-                _ => "Survival".into(),
-            };
-        }
-    }
-
-    // Scan for "hardcore" (byte)
-    if let Some(pos) = find_subsequence(&bytes, b"hardcore") {
-        let val_pos = pos + 8;
-        if val_pos < bytes.len() {
-            hardcore = bytes[val_pos] != 0;
-            if hardcore {
-                game_mode = "Hardcore".into();
-            }
-        }
-    }
-
-    // Scan for "allowCommands" (byte)
-    if let Some(pos) = find_subsequence(&bytes, b"allowCommands") {
-        let val_pos = pos + 13;
-        if val_pos < bytes.len() {
-            cheats = bytes[val_pos] != 0;
-        }
-    }
-
-    // Scan for "LastPlayed" (long, 8 bytes)
-    if let Some(pos) = find_subsequence(&bytes, b"LastPlayed") {
-        let val_pos = pos + 10;
-        if val_pos + 8 <= bytes.len() {
-            let val = u64::from_be_bytes([
-                bytes[val_pos], bytes[val_pos + 1], bytes[val_pos + 2], bytes[val_pos + 3],
-                bytes[val_pos + 4], bytes[val_pos + 5], bytes[val_pos + 6], bytes[val_pos + 7],
-            ]);
-            last_played = Some(val);
-        }
-    }
-
-    let size_bytes = directory_size(world_dir);
+    let metadata = nbt::read_level_data(&bytes).context("Failed to parse level.dat NBT")?;
+    let level_name = metadata.name.unwrap_or_else(|| folder_name.clone());
+    let game_mode = match metadata.game_type {
+        Some(0) => "Survival".into(),
+        Some(1) => "Creative".into(),
+        Some(2) => "Adventure".into(),
+        Some(3) => "Spectator".into(),
+        Some(value) => format!("Unknown ({value})"),
+        None => "Undefined".into(),
+    };
 
     Ok(WorldInfo {
         folder_name,
         path: world_dir.to_path_buf(),
         level_name,
         game_mode,
-        last_played,
-        hardcore,
-        cheats,
-        size_bytes,
+        last_played: metadata
+            .last_played
+            .and_then(|time| u64::try_from(time).ok()),
+        hardcore: metadata.hardcore,
+        cheats: metadata.cheats,
+        size_bytes: directory_size(world_dir),
     })
 }
 
@@ -229,19 +186,12 @@ pub fn directory_size(path: &Path) -> u64 {
     total
 }
 
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
-}
-
 /// Backs up a world directory to a zip archive in the instance's backups folder
 pub fn backup_world(world_path: &Path, instance_dir: &Path) -> Result<PathBuf> {
     let backups_dir = instance_dir.join("backups");
     fs::create_dir_all(&backups_dir)?;
 
-    let world_name = world_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
+    let world_name = world_path.file_name().unwrap_or_default().to_string_lossy();
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
@@ -284,7 +234,9 @@ fn add_dir_to_zip<W: Write + std::io::Seek>(
 
 /// Duplicates a world directory to `<folder_name>_Copy`
 pub fn duplicate_world(world_path: &Path) -> Result<PathBuf> {
-    let parent = world_path.parent().context("World path has no parent directory")?;
+    let parent = world_path
+        .parent()
+        .context("World path has no parent directory")?;
     let folder_name = world_path.file_name().unwrap_or_default().to_string_lossy();
     let new_folder = format!("{folder_name}_Copy");
     let dest = parent.join(new_folder);
@@ -310,13 +262,49 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::{Compression, write::GzEncoder};
+
+    fn named_tag(buffer: &mut Vec<u8>, tag: u8, name: &str, payload: &[u8]) {
+        buffer.push(tag);
+        buffer.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        buffer.extend_from_slice(name.as_bytes());
+        buffer.extend_from_slice(payload);
+    }
+
+    fn string_tag(buffer: &mut Vec<u8>, name: &str, value: &str) {
+        let mut payload = (value.len() as u16).to_be_bytes().to_vec();
+        payload.extend_from_slice(value.as_bytes());
+        named_tag(buffer, 8, name, &payload);
+    }
+
+    fn write_level_dat(directory: &Path, bytes: &[u8]) -> Result<()> {
+        let mut encoder = GzEncoder::new(
+            File::create(directory.join("level.dat"))?,
+            Compression::fast(),
+        );
+        encoder.write_all(bytes)?;
+        encoder.finish()?;
+        Ok(())
+    }
+
+    fn root_with_data(mut data: Vec<u8>) -> Vec<u8> {
+        data.push(0);
+        let mut root = vec![10, 0, 0];
+        named_tag(&mut root, 10, "Data", &data);
+        root.push(0);
+        root
+    }
 
     #[test]
     fn scans_only_the_supplied_saves_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
         let saves = root.path().join("saves");
         let target = saves.join("Selected world");
-        let other = root.path().join(".minecraft").join("saves").join("Other world");
+        let other = root
+            .path()
+            .join(".minecraft")
+            .join("saves")
+            .join("Other world");
         for path in [&target, &other] {
             fs::create_dir_all(path)?;
             fs::write(path.join("level.dat"), b"Unreadable world metadata")?;
@@ -326,6 +314,9 @@ mod tests {
         assert_eq!(worlds.len(), 1);
         assert_eq!(worlds[0].path, target);
         assert_eq!(worlds[0].folder_name, "Selected world");
+        assert_eq!(worlds[0].level_name, "Selected world");
+        assert_eq!(worlds[0].game_mode, "Unknown");
+        assert!(worlds[0].last_played.is_none());
         assert!(list_worlds_in_saves(&root.path().join("missing"))?.is_empty());
         Ok(())
     }
@@ -344,23 +335,141 @@ mod tests {
     }
 
     #[test]
-    fn parses_simulated_nbt_buffer() {
-        // Construct a synthetic NBT byte slice with LevelName and GameType
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"SomeHeader");
-        buf.extend_from_slice(b"LevelName");
-        let name = "My Hardcore World";
-        let len = (name.len() as u16).to_be_bytes();
-        buf.extend_from_slice(&len);
-        buf.extend_from_slice(name.as_bytes());
+    fn reads_only_direct_data_fields_from_the_world_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let world_dir = root.path().join("Säves 世界");
+        fs::create_dir(&world_dir)?;
+        let last_played = 1_755_305_109_123_i64;
+        let mut nested = vec![];
+        string_tag(&mut nested, "LevelName", "Misleading nested name");
+        named_tag(&mut nested, 4, "LastPlayed", &42_i64.to_be_bytes());
+        named_tag(&mut nested, 3, "GameType", &3_i32.to_be_bytes());
+        nested.push(0);
 
-        buf.extend_from_slice(b"GameType");
-        buf.extend_from_slice(&1_i32.to_be_bytes()); // Creative
+        let mut data = vec![];
+        let mut list = vec![10, 0, 0, 0, 1];
+        list.extend_from_slice(&nested);
+        named_tag(&mut data, 9, "Players", &list);
+        named_tag(&mut data, 10, "Player", &nested);
+        named_tag(&mut data, 11, "Position", &[0, 0, 0, 1, 0, 0, 0, 2]);
+        named_tag(
+            &mut data,
+            12,
+            "Seeds",
+            &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9],
+        );
+        string_tag(&mut data, "LevelName", "München 世界");
+        string_tag(&mut data, "LevelName", "Duplicate name");
+        named_tag(&mut data, 4, "LastPlayed", &last_played.to_be_bytes());
+        named_tag(&mut data, 3, "GameType", &1_i32.to_be_bytes());
+        named_tag(&mut data, 1, "hardcore", &[1]);
+        named_tag(&mut data, 1, "allowCommands", &[1]);
+        let mut root_nbt = vec![10, 0, 0];
+        string_tag(&mut root_nbt, "LevelName", "Ignore a name at the root");
+        data.push(0);
+        named_tag(&mut root_nbt, 10, "Data", &data);
+        root_nbt.push(0);
+        write_level_dat(&world_dir, &root_nbt)?;
 
-        let pos = find_subsequence(&buf, b"LevelName").unwrap();
-        let name_start = pos + 9;
-        let str_len = u16::from_be_bytes([buf[name_start], buf[name_start + 1]]) as usize;
-        let parsed = std::str::from_utf8(&buf[name_start + 2..name_start + 2 + str_len]).unwrap();
-        assert_eq!(parsed, "My Hardcore World");
+        let world = parse_world(&world_dir)?;
+        assert_eq!(world.folder_name, "Säves 世界");
+        assert_eq!(world.level_name, "München 世界");
+        assert_eq!(world.game_mode, "Creative");
+        assert_eq!(world.last_played, Some(last_played as u64));
+        assert!(world.hardcore && world.cheats);
+        let scans = list_worlds_in_saves(root.path())?;
+        assert_eq!(scans[0].level_name, world.level_name);
+        assert_eq!(scans[0].last_played, world.last_played);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_wrongly_typed_optional_tags_keep_fallbacks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut data = vec![];
+        named_tag(&mut data, 1, "LevelName", &[1]);
+        string_tag(&mut data, "GameType", "1");
+        named_tag(&mut data, 4, "LastPlayed", &(-1_i64).to_be_bytes());
+        named_tag(&mut data, 3, "hardcore", &1_i32.to_be_bytes());
+        write_level_dat(root.path(), &root_with_data(data))?;
+
+        let world = parse_world(root.path())?;
+        assert_eq!(world.level_name, world.folder_name);
+        assert_eq!(world.game_mode, "Undefined");
+        assert_eq!(world.last_played, None);
+        assert!(!world.hardcore && !world.cheats);
+
+        let mut data = vec![];
+        string_tag(&mut data, "LevelName", "");
+        named_tag(&mut data, 3, "GameType", &(-17_i32).to_be_bytes());
+        write_level_dat(root.path(), &root_with_data(data))?;
+        let world = parse_world(root.path())?;
+        assert_eq!(world.level_name, "");
+        assert_eq!(world.game_mode, "Unknown (-17)");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_and_overdeep_level_dat() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut wrong_data_type = vec![10, 0, 0];
+        named_tag(&mut wrong_data_type, 1, "Data", &[0]);
+        wrong_data_type.push(0);
+        let mut array = vec![];
+        named_tag(&mut array, 12, "Broken", &i32::MAX.to_be_bytes());
+        let mut overdeep = vec![10, 0, 0];
+        for _ in 0..1025 {
+            overdeep.extend_from_slice(&[10, 0, 0]);
+        }
+        overdeep.extend_from_slice(&[0; 1026]);
+        let mut truncated = root_with_data(vec![]);
+        truncated.pop();
+        for bytes in [
+            vec![10, 0, 0, 0],
+            vec![10, 0, 1, b'x', 0],
+            wrong_data_type,
+            root_with_data(array),
+            overdeep,
+            truncated,
+        ] {
+            write_level_dat(root.path(), &bytes)?;
+            assert!(parse_world(root.path()).is_err());
+        }
+
+        write_level_dat(root.path(), &root_with_data(vec![]))?;
+        let file = root.path().join("level.dat");
+        let mut gzip = fs::read(&file)?;
+        gzip.truncate(gzip.len() - 4);
+        fs::write(file, gzip)?;
+        assert!(parse_world(root.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the pinned upstream source export alongside prism-rust"]
+    fn pinned_worldsaveparse_fixtures_are_empty_level_dat_placeholders() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../PrismLauncher/tests/testdata/WorldSaveParse");
+        let target = tempfile::tempdir()?;
+        for (zip, entry) in [
+            ("minecraft_save_1.zip", "world_1/level.dat"),
+            ("minecraft_save_2.zip", "saves/world_2/level.dat"),
+        ] {
+            let mut archive = zip::ZipArchive::new(File::open(fixtures.join(zip))?)?;
+            let mut level_dat = archive.by_name(entry)?;
+            assert_eq!(level_dat.size(), 0);
+            std::io::copy(
+                &mut level_dat,
+                &mut File::create(target.path().join("level.dat"))?,
+            )?;
+            assert!(parse_world(target.path()).is_err());
+        }
+        for folder in ["minecraft_save_3/world_3", "minecraft_save_4/saves/world_4"] {
+            let world = fixtures.join(folder);
+            assert_eq!(fs::metadata(world.join("level.dat"))?.len(), 0);
+            assert!(parse_world(&world).is_err());
+            assert_eq!(list_worlds_in_saves(world.parent().unwrap())?.len(), 1);
+        }
+        Ok(())
     }
 }

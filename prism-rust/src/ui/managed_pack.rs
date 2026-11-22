@@ -156,11 +156,15 @@ impl ManagedPackEditor {
                         }
                     });
                 if is_modrinth {
-                    let changelog = versions[self.selected]
+                    if let Some(changelog) = versions[self.selected]
                         .changelog
                         .as_deref()
-                        .filter(|text| !text.is_empty());
-                    ui.label(changelog.unwrap_or("No changelog is available."));
+                        .filter(|text| !text.is_empty())
+                    {
+                        super::rich_text::render(ui, changelog);
+                    } else {
+                        ui.label("No changelog is available.");
+                    }
                 } else {
                     if !ui.is_sizing_pass()
                         && (previous != self.selected || matches!(self.changelog, Request::Idle))
@@ -175,13 +179,11 @@ impl ManagedPackEditor {
                     }
                     match &self.changelog {
                         Request::Ready(changelog) => {
-                            // Display provider HTML as text without executing it or loading its resources.
-                            let text = plain_html(changelog);
-                            ui.label(if text.trim().is_empty() {
-                                "No changelog is available.".into()
+                            if !changelog.trim().is_empty() {
+                                super::rich_text::render(ui, changelog);
                             } else {
-                                text
-                            });
+                                ui.label("No changelog is available.");
+                            }
                         }
                         Request::Failed(error) => {
                             ui.label("Failed to request changelog data for this modpack.")

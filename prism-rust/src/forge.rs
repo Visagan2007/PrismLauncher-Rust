@@ -21,6 +21,8 @@ use tempfile::NamedTempFile;
 
 use crate::meta::{MetaIndex, MetaRequirement, PRISM_META_BASE};
 
+mod legacy;
+
 const METADATA_LIMIT: u64 = 32 * 1024 * 1024;
 const WRAPPER_CLASS: &str = "io.github.zekerzhayard.forgewrapper.installer.Main";
 
@@ -66,6 +68,7 @@ pub(crate) struct PreparedForge {
     pub classpath: Vec<(String, PathBuf)>,
     pub main_class: String,
     pub game_arguments: Vec<String>,
+    pub append_game_arguments: bool,
     pub jvm_args: Vec<OsString>,
 }
 
@@ -94,11 +97,15 @@ struct Library {
     rules: Vec<Value>,
     #[serde(default)]
     natives: BTreeMap<String, String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
 struct Downloads {
     artifact: RawArtifact,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -119,8 +126,13 @@ struct Artifact {
 struct ForgePlan {
     artifacts: Vec<Artifact>,
     classpath: Vec<(String, PathBuf)>,
-    installer: PathBuf,
+    launch: ForgeLaunch,
     game_arguments: Vec<String>,
+}
+
+enum ForgeLaunch {
+    Wrapper(PathBuf),
+    LaunchWrapper,
 }
 
 struct ForgeMetadata {
@@ -160,14 +172,19 @@ pub(crate) fn prepare_forge(
             read_metadata(&metadata_client, url.clone(), cancelled)
         },
     )?;
-    let downloads = http_client(artifact_url_allowed, Duration::from_secs(300))?;
+    let allowed = match plan.launch {
+        ForgeLaunch::Wrapper(_) => artifact_url_allowed,
+        ForgeLaunch::LaunchWrapper => legacy::artifact_url_allowed,
+    };
+    let downloads = http_client(allowed, Duration::from_secs(300))?;
     let prepared = plan.materialize(library_root, client_jar, cancelled, |artifact| {
         request(&downloads, artifact.url.clone())
     })?;
     if let (Some(path), Some(metadata)) = (cache, metadata)
-        && let Err(error) = metadata.save(&path) {
-            eprintln!("Could not cache verified Forge metadata for offline use: {error:#}");
-        }
+        && let Err(error) = metadata.save(&path)
+    {
+        eprintln!("Could not cache verified Forge metadata for offline use: {error:#}");
+    }
     Ok(prepared)
 }
 
@@ -311,8 +328,8 @@ impl ForgePlan {
         profile: &[u8],
     ) -> Result<Self> {
         verify_profile_digest(profile, &release_digest(loader, version, minecraft, index)?)?;
-        let profile: Profile =
-            serde_json::from_slice(profile).context("Read Prism ForgeWrapper profile")?;
+        let profile: Profile = serde_json::from_slice(profile)
+            .context("Read verified Prism Forge component profile")?;
         ensure!(
             profile.format_version == 1
                 && profile.uid == loader.uid()
@@ -320,6 +337,9 @@ impl ForgePlan {
             "Prism loader profile has the wrong identity"
         );
         verify_minecraft(&profile.requires, minecraft)?;
+        if matches!(loader, ForgeLoader::Forge) && profile.main_class == legacy::MAIN_CLASS {
+            return legacy::plan(version, minecraft, profile);
+        }
         ensure!(
             profile.main_class == WRAPPER_CLASS,
             "This loader profile requires a different Forge launch mechanism"
@@ -424,8 +444,9 @@ impl ForgePlan {
         Ok(Self {
             artifacts,
             classpath,
-            installer: installer
-                .context("Prism profile is missing the selected Forge installer")?,
+            launch: ForgeLaunch::Wrapper(
+                installer.context("Prism profile is missing the selected Forge installer")?,
+            ),
             game_arguments,
         })
     }
@@ -469,22 +490,30 @@ impl ForgePlan {
             output.persist(&path)?;
         }
         check_cancelled(cancelled)?;
-        let installer = libraries.join(self.installer);
         let classpath = self
             .classpath
             .into_iter()
             .map(|(name, path)| (name, libraries.join(path)))
             .collect();
+        let (main_class, append_game_arguments, jvm_args) = match self.launch {
+            ForgeLaunch::Wrapper(installer) => (
+                WRAPPER_CLASS,
+                false,
+                vec![
+                    property("forgewrapper.librariesDir", &libraries),
+                    property("forgewrapper.installer", &libraries.join(installer)),
+                    property("forgewrapper.minecraft", &client_jar),
+                    OsString::from("-Dforgewrapper.skipHashCheck=false"),
+                ],
+            ),
+            ForgeLaunch::LaunchWrapper => (legacy::MAIN_CLASS, true, Vec::new()),
+        };
         Ok(PreparedForge {
             classpath,
-            main_class: WRAPPER_CLASS.into(),
+            main_class: main_class.into(),
             game_arguments: self.game_arguments,
-            jvm_args: vec![
-                property("forgewrapper.librariesDir", &libraries),
-                property("forgewrapper.installer", &installer),
-                property("forgewrapper.minecraft", &client_jar),
-                OsString::from("-Dforgewrapper.skipHashCheck=false"),
-            ],
+            append_game_arguments,
+            jvm_args,
         })
     }
 }
@@ -804,6 +833,8 @@ mod tests {
         for (loader, version, minecraft) in [
             (ForgeLoader::Forge, "47.2.6", "1.20.1"),
             (ForgeLoader::NeoForge, "21.1.180", "1.21.1"),
+            (ForgeLoader::Forge, "14.23.5.2855", "1.12.2"),
+            (ForgeLoader::Forge, "14.23.5.2860", "1.12.2"),
         ] {
             let base = Url::parse(PRISM_META_BASE)?.join(&format!("{}/", loader.uid()))?;
             let index = base.join("index.json")?;
@@ -819,12 +850,18 @@ mod tests {
                     &cancelled,
                 )
             })?;
+            if minecraft == "1.12.2" {
+                assert!(matches!(plan.launch, ForgeLaunch::LaunchWrapper));
+                assert_eq!(plan.artifacts.len(), 19);
+                assert_eq!(plan.classpath.len(), plan.artifacts.len());
+                continue;
+            }
             assert!(plan.classpath.iter().any(|(name, _)| {
                 name.starts_with("io.github.zekerzhayard:ForgeWrapper:prism-")
             }));
-            assert_eq!(
-                plan.installer,
-                coordinate_path(&loader.installer(minecraft, version))?
+            let expected_installer = coordinate_path(&loader.installer(minecraft, version))?;
+            assert!(
+                matches!(plan.launch, ForgeLaunch::Wrapper(path) if path == expected_installer)
             );
             assert!(plan.artifacts.len() > plan.classpath.len());
         }
@@ -1032,6 +1069,7 @@ mod tests {
                 [WRAPPER, RUNTIME]
             );
             assert_eq!(prepared.main_class, WRAPPER_CLASS);
+            assert!(!prepared.append_game_arguments);
             assert_eq!(
                 unique_arg_value(&prepared.game_arguments, loader.version_flag()),
                 Some(version)

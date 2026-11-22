@@ -2,10 +2,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     env,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -44,6 +44,10 @@ const CONFIG: &str = "instance.cfg";
 const PACK: &str = "mmc-pack.json";
 const GROUPS: &str = "instgroups.json";
 const TRASH: &str = ".prism-rust-trash";
+/// Largest text/JSON file we are willing to load into memory.
+const MAX_TEXT_FILE: u64 = 32 * 1024 * 1024;
+/// Chunk size used when extracting ZIP entries.
+const ZIP_BUFFER: usize = 64 * 1024;
 const SUPPORTED_LOADERS: &[&str] = &["net.fabricmc.fabric-loader", "org.quiltmc.quilt-loader"];
 const OTHER_LOADERS: &[&str] = &[
     "net.minecraftforge",
@@ -159,6 +163,7 @@ pub fn default_root() -> PathBuf {
     } else {
         env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
             .or_else(|| home.map(|path| path.join(".local/share")))
     };
     platform_data
@@ -205,8 +210,11 @@ impl Store {
     pub fn list(&self) -> Result<Vec<Instance>> {
         self.check_instances_dir()?;
         let groups = self.read_groups()?;
+        let membership = groups.membership();
         let mut instances = Vec::new();
-        for entry in sorted_entries(&self.instances)? {
+        // Unsorted on purpose: the final sort key ends with the unique id.
+        for entry in fs::read_dir(&self.instances)? {
+            let entry = entry?;
             let Ok(id) = entry.file_name().into_string() else {
                 continue;
             };
@@ -217,8 +225,15 @@ impl Store {
             if !is_file(&path.join(CONFIG)) {
                 continue;
             }
-            let group = groups.group_for(&id);
-            instances.push(load_instance(id, path, group)?);
+            let group = membership
+                .get(id.as_str())
+                .copied()
+                .unwrap_or_default()
+                .to_owned();
+            // One unreadable instance must not hide every other instance.
+            if let Ok(instance) = load_instance(id, path, group) {
+                instances.push(instance);
+            }
         }
         instances.sort_by_cached_key(|instance| {
             (
@@ -378,10 +393,13 @@ impl Store {
                 continue;
             }
             let slot = entry.path();
-            let Some(data) = read_optional(&slot.join("deletion.json"))? else {
+            // A damaged trash slot must not block restoring the others.
+            let Ok(Some(data)) = read_optional(&slot.join("deletion.json")) else {
                 continue;
             };
-            let deletion: Deletion = serde_json::from_str(&data)?;
+            let Ok(deletion) = serde_json::from_str::<Deletion>(&data) else {
+                continue;
+            };
             if !is_instance_id(&deletion.id) || !is_directory(&slot.join("instance")) {
                 continue;
             }
@@ -445,7 +463,7 @@ impl Store {
         let _lock = self.lock()?;
         let staging = self.stage()?;
         let prefix = zip_instance_prefix(&mut archive)?;
-        let mut buffer = [0; 64 * 1024];
+        let mut buffer = [0; ZIP_BUFFER];
         for index in 0..archive.len() {
             check_cancelled()?;
             let mut item = archive.by_index(index)?;
@@ -500,7 +518,17 @@ impl Store {
         self.commit(staging.path(), name, group)
     }
 
+    #[allow(dead_code)]
     pub fn export_zip(&self, instance: &Instance, destination: &Path) -> Result<()> {
+        self.export_zip_filtered(instance, destination, None)
+    }
+
+    pub fn export_zip_filtered(
+        &self,
+        instance: &Instance,
+        destination: &Path,
+        included: Option<&[PathBuf]>,
+    ) -> Result<()> {
         let _lock = self.lock()?;
         let source = self.checked_instance(instance)?;
         ensure!(!destination.exists(), "The ZIP destination already exists");
@@ -511,11 +539,17 @@ impl Store {
             .canonicalize()?;
         ensure!(
             !parent.starts_with(&source),
-            "Export outside the instance folder"
+            "Cannot export into the instance folder itself"
         );
         let mut temp = NamedTempFile::new_in(parent)?;
         let mut archive = ZipWriter::new(temp.as_file_mut());
-        export_children(&mut archive, &source, Path::new(""))?;
+        let included_set = included.map(|files| {
+            files
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect::<std::collections::HashSet<String>>()
+        });
+        export_children(&mut archive, &source, Path::new(""), included_set.as_ref())?;
         archive.finish()?;
         temp.as_file().sync_all()?;
         temp.persist_noclobber(destination)?;
@@ -592,7 +626,8 @@ impl Store {
                 continue;
             }
             let id = fs::read_to_string(&marker)?;
-            if !is_instance_id(&id) {
+            let id = id.trim();
+            if !is_instance_id(id) {
                 continue;
             }
             let destination = self.instances.join(id);
@@ -664,10 +699,10 @@ impl Store {
     fn update_group(&self, id: &str, group: &str) -> Result<()> {
         let mut groups = self.read_groups()?;
         let group = group.trim();
-        if groups.group_for(id) == group {
+        let previous = groups.group_for(id);
+        if previous == group {
             return Ok(());
         }
-        let previous = groups.group_for(id);
         for data in groups.groups.values_mut() {
             data.instances.retain(|member| member != id);
         }
@@ -718,6 +753,19 @@ impl Default for Groups {
 }
 
 impl Groups {
+    /// Instance id -> group name, built once so `list()` is linear.
+    /// When an id is (wrongly) in several groups the first one wins,
+    /// exactly like `group_for`.
+    fn membership(&self) -> HashMap<&str, &str> {
+        let mut map = HashMap::new();
+        for (name, group) in &self.groups {
+            for member in &group.instances {
+                map.entry(member.as_str()).or_insert(name.as_str());
+            }
+        }
+        map
+    }
+
     fn group_for(&self, id: &str) -> String {
         self.groups
             .iter()
@@ -799,19 +847,21 @@ fn load_instance(id: String, path: PathBuf, group: String) -> Result<Instance> {
 }
 
 pub fn format_epoch_date(millis: i64) -> String {
-    let secs = millis / 1000;
-    let days = (secs / 86400) + 719468;
-    let era = (if days >= 0 { days } else { days - 146096 }) / 146097;
-    let doe = (days - era * 146097) as u32;
-    let yoe = (doe - doe / 1024 + doe / 1461 - doe / 14241) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
+    // Howard Hinnant's `civil_from_days`, with floor division so instants
+    // before 1970 land on the right day.
+    let secs = millis.div_euclid(1000);
+    let days = secs.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days.rem_euclid(146_097) as u32; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = i64::from(yoe) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
 
-    let time_of_day = (secs % 86400).rem_euclid(86400);
+    let time_of_day = secs.rem_euclid(86_400);
     let hour24 = time_of_day / 3600;
     let minute = (time_of_day % 3600) / 60;
     let am_pm = if hour24 >= 12 { "PM" } else { "AM" };
@@ -823,6 +873,7 @@ pub fn format_epoch_date(millis: i64) -> String {
 }
 
 pub fn prettify_duration(seconds: i64) -> String {
+    let seconds = seconds.max(0);
     let secs = seconds % 60;
     let mins = (seconds / 60) % 60;
     let hours = (seconds / 3600) % 24;
@@ -942,24 +993,46 @@ fn is_directory(path: &Path) -> bool {
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => ensure!(
-            meta.is_file(),
-            "Expected a regular file at {}",
-            path.display()
-        ),
+    let length = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file(),
+                "Expected a regular file at {}",
+                path.display()
+            );
+            ensure!(
+                meta.len() <= MAX_TEXT_FILE,
+                "{} is too large to read ({} bytes)",
+                path.display(),
+                meta.len()
+            );
+            meta.len()
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
-    }
-    Ok(Some(
-        fs::read_to_string(path).with_context(|| format!("Read {}", path.display()))?,
-    ))
+    };
+    // Bound the read itself as well, in case the file grows after the check.
+    let mut text = String::with_capacity(length as usize);
+    File::open(path)
+        .and_then(|file| file.take(MAX_TEXT_FILE + 1).read_to_string(&mut text))
+        .with_context(|| format!("Read {}", path.display()))?;
+    ensure!(
+        text.len() as u64 <= MAX_TEXT_FILE,
+        "{} is too large to read",
+        path.display()
+    );
+    Ok(Some(text))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp = NamedTempFile::new_in(path.parent().context("No parent directory")?)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
+    // `NamedTempFile` is created private (0600); keep the mode of the file we replace.
+    #[cfg(unix)]
+    if let Ok(existing) = fs::metadata(path) {
+        let _ = temp.as_file().set_permissions(existing.permissions());
+    }
     temp.persist(path)
         .with_context(|| format!("Write {}", path.display()))?;
     Ok(())
@@ -967,7 +1040,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn sorted_entries(directory: &Path) -> Result<Vec<fs::DirEntry>> {
     let mut children = fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()?;
-    children.sort_by_key(fs::DirEntry::file_name);
+    children.sort_by_cached_key(fs::DirEntry::file_name);
     Ok(children)
 }
 
@@ -992,7 +1065,7 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn safe_zip_path(item: &zip::read::ZipFile<'_, File>) -> Result<PathBuf> {
+fn safe_zip_path<R: Read>(item: &zip::read::ZipFile<'_, R>) -> Result<PathBuf> {
     let mode = item.unix_mode().unwrap_or_default() & 0o170000;
     ensure!(
         matches!(mode, 0 | 0o040000 | 0o100000),
@@ -1000,7 +1073,7 @@ fn safe_zip_path(item: &zip::read::ZipFile<'_, File>) -> Result<PathBuf> {
         item.name()
     );
     ensure!(
-        !item.name().contains('\\') && !(cfg!(windows) && item.name().contains(':')),
+        !(item.name().contains('\\') || cfg!(windows) && item.name().contains(':')),
         "Unsafe ZIP entry {}",
         item.name()
     );
@@ -1016,11 +1089,12 @@ fn safe_zip_path(item: &zip::read::ZipFile<'_, File>) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn zip_instance_prefix(archive: &mut ZipArchive<File>) -> Result<PathBuf> {
+fn zip_instance_prefix<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<PathBuf> {
     let mut configs = Vec::new();
     let mut profiles = std::collections::BTreeSet::new();
     for index in 0..archive.len() {
-        let item = archive.by_index(index)?;
+        // Only names and modes are needed here; `_raw` skips building a decompressor per entry.
+        let item = archive.by_index_raw(index)?;
         let path = safe_zip_path(&item)?;
         if item.is_dir() {
             continue;
@@ -1059,29 +1133,70 @@ fn zip_name(path: &Path) -> Result<String> {
         .map(|components| components.join("/"))
 }
 
-fn export_children(
-    archive: &mut ZipWriter<&mut File>,
+/// Formats that are already compressed; deflating them again only burns CPU.
+fn is_precompressed(name: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "jar", "zip", "mrpack", "png", "jpg", "jpeg", "webp", "gif", "ogg", "mp3", "mp4", "gz",
+        "xz", "zst", "bz2", "7z", "rar",
+    ];
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| EXTENSIONS.iter().any(|known| ext.eq_ignore_ascii_case(known)))
+}
+
+fn file_options(name: &str, size: u64) -> SimpleFileOptions {
+    let method = if is_precompressed(name) {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    };
+    // ZIP64 only where it can matter, instead of bloating every entry.
+    SimpleFileOptions::default()
+        .compression_method(method)
+        .large_file(size >= 0x7FFF_FFFF)
+}
+
+fn export_children<W: Write + Seek>(
+    archive: &mut ZipWriter<W>,
     source: &Path,
     relative: &Path,
+    included: Option<&std::collections::HashSet<String>>,
 ) -> Result<()> {
-    let options = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .large_file(true);
     for child in sorted_entries(&source.join(relative))? {
-        let relative = relative.join(child.file_name());
-        let name = zip_name(&relative)?;
+        let rel_child = relative.join(child.file_name());
+        let name = zip_name(&rel_child)?;
         let kind = child.file_type()?;
         if kind.is_dir() {
-            archive.add_directory(format!("{name}/"), options)?;
-            export_children(archive, source, &relative)?;
+            let dir_needed = match included {
+                None => true,
+                Some(set) => {
+                    let prefix = format!("{name}/");
+                    set.iter().any(|p| p.starts_with(&prefix))
+                }
+            };
+            if dir_needed {
+                archive.add_directory(format!("{name}/"), SimpleFileOptions::default())?;
+                export_children(archive, source, &rel_child, included)?;
+            }
         } else {
+            let file_needed = match included {
+                None => true,
+                Some(set) => set.contains(&name),
+            };
+            // Files that are not exported are not inspected, so an unrelated
+            // symlink cannot make a filtered export fail.
+            if !file_needed {
+                continue;
+            }
             ensure!(
                 kind.is_file(),
                 "Cannot export non-regular file {}",
                 child.path().display()
             );
+            let options = file_options(&name, child.metadata()?.len());
             archive.start_file(name, options)?;
-            io::copy(&mut File::open(child.path())?, archive)?;
+            let path = child.path();
+            let mut file = File::open(&path).with_context(|| format!("Read {}", path.display()))?;
+            io::copy(&mut file, archive)?;
         }
     }
     Ok(())
@@ -1094,7 +1209,11 @@ struct Ini {
 impl Ini {
     fn new(source: &str) -> Self {
         Self {
-            lines: source.lines().map(str::to_owned).collect(),
+            lines: source
+                .trim_start_matches('\u{feff}')
+                .lines()
+                .map(str::to_owned)
+                .collect(),
         }
     }
 
@@ -1416,7 +1535,7 @@ mod tests {
         assert_eq!(store.list()?.len(), 1);
         Ok(())
     }
-}
+
     #[test]
     fn reopens_instance_after_interrupted_pack_publication() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -1434,3 +1553,230 @@ mod tests {
         assert!(!backup.exists());
         Ok(())
     }
+
+    fn days_in_month(year: i64, month: u32) -> u32 {
+        match month {
+            2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        }
+    }
+
+    #[test]
+    fn formats_known_epoch_dates() {
+        for (millis, expected) in [
+            (0, "01-01-1970 12:00 AM"),
+            (951_782_400_000, "29-02-2000 12:00 AM"),
+            (1_078_012_800_000, "29-02-2004 12:00 AM"),
+            (1_700_000_000_000, "14-11-2023 10:13 PM"),
+            (1_709_164_800_000, "29-02-2024 12:00 AM"),
+            (1_785_000_000_000, "25-07-2026 05:20 PM"),
+            (4_102_444_800_000, "01-01-2100 12:00 AM"),
+            (-86_400_000, "31-12-1969 12:00 AM"),
+            (-1_000, "31-12-1969 11:59 PM"),
+        ] {
+            assert_eq!(format_epoch_date(millis), expected, "millis = {millis}");
+        }
+    }
+
+    #[test]
+    fn epoch_dates_match_a_naive_calendar_walk() {
+        // Forward from 1970-01-01 to well past 2100 ...
+        let (mut y, mut m, mut d) = (1970_i64, 1_u32, 1_u32);
+        for day in 0..47_500_i64 {
+            assert_eq!(
+                format_epoch_date(day * 86_400_000),
+                format!("{d:02}-{m:02}-{y} 12:00 AM"),
+                "day {day}"
+            );
+            d += 1;
+            if d > days_in_month(y, m) {
+                d = 1;
+                m += 1;
+                if m > 12 {
+                    m = 1;
+                    y += 1;
+                }
+            }
+        }
+        // ... and backward from 1969-12-31.
+        let (mut y, mut m, mut d) = (1969_i64, 12_u32, 31_u32);
+        for day in 1..=25_000_i64 {
+            assert_eq!(
+                format_epoch_date(-day * 86_400_000),
+                format!("{d:02}-{m:02}-{y} 12:00 AM"),
+                "day -{day}"
+            );
+            if d == 1 {
+                if m == 1 {
+                    m = 12;
+                    y -= 1;
+                } else {
+                    m -= 1;
+                }
+                d = days_in_month(y, m);
+            } else {
+                d -= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn prettifies_durations() {
+        assert_eq!(prettify_duration(-5), "0min 0s");
+        assert_eq!(prettify_duration(59), "0min 59s");
+        assert_eq!(prettify_duration(3_725), "1h 2min");
+        assert_eq!(prettify_duration(90_061), "1d 1h 1min");
+    }
+
+    #[test]
+    fn restore_skips_damaged_trash_slots() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let instance = store.create("Keep me", "", "1.21.1", "default")?;
+        store.delete(&instance)?;
+        let damaged = store.instances_dir().join(TRASH).join("deleted-damaged");
+        fs::create_dir_all(damaged.join("instance"))?;
+        fs::write(damaged.join("deletion.json"), "{not json")?;
+        assert_eq!(store.restore_last_deleted()?.id, instance.id);
+        Ok(())
+    }
+
+    #[test]
+    fn list_skips_a_broken_instance_instead_of_failing() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        store.create("Good", "", "1.21.1", "default")?;
+        let broken = store.create("Broken", "", "1.21.1", "default")?;
+        fs::write(broken.path.join(PACK), "{broken")?;
+        let listed = store.list()?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Good");
+        Ok(())
+    }
+
+    #[test]
+    fn list_assigns_each_instance_to_its_group() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        store.create("A", "One", "1.21.1", "default")?;
+        store.create("B", "Two", "1.21.1", "default")?;
+        store.create("C", "", "1.21.1", "default")?;
+        store.create("D", "One", "1.21.1", "default")?;
+        let groups: BTreeMap<_, _> = store
+            .list()?
+            .into_iter()
+            .map(|instance| (instance.name, instance.group))
+            .collect();
+        assert_eq!(groups["A"], "One");
+        assert_eq!(groups["B"], "Two");
+        assert_eq!(groups["C"], "");
+        assert_eq!(groups["D"], "One");
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_load_oversized_text_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let instance = store.create("Huge", "", "1.21.1", "default")?;
+        let config = File::options()
+            .write(true)
+            .open(instance.path.join(CONFIG))?;
+        config.set_len(MAX_TEXT_FILE + 1)?; // sparse: nothing is really allocated
+        assert!(store.notes(&instance).is_err());
+        assert!(store.list()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn config_edits_stay_inside_general_when_the_file_has_a_bom() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let instance = store.create("Bom", "", "1.21.1", "default")?;
+        fs::write(
+            instance.path.join(CONFIG),
+            "\u{feff}[General]\niconKey=default\n[Other]\nx=1\n",
+        )?;
+        store.rename(&instance, "Renamed")?;
+        let config = fs::read_to_string(instance.path.join(CONFIG))?;
+        assert!(config.starts_with("[General]\nname=Renamed\n"), "{config:?}");
+        assert_eq!(store.list()?[0].name, "Renamed");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writes_keep_file_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let instance = store.create("Modes", "", "1.21.1", "default")?;
+        let config = instance.path.join(CONFIG);
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o640))?;
+        store.set_notes(&instance, "hello")?;
+        assert_eq!(fs::metadata(&config)?.permissions().mode() & 0o777, 0o640);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filtered_export_ignores_unrelated_symlinks() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().join("data"))?;
+        let instance = store.create("Instance", "", "1.21.1", "default")?;
+        std::os::unix::fs::symlink(directory.path(), instance.game_dir().join("link"))?;
+        fs::write(instance.game_dir().join("keep.txt"), "x")?;
+        let included = [CONFIG, PACK, "minecraft/keep.txt"].map(PathBuf::from);
+        let archive = directory.path().join("filtered.zip");
+        store.export_zip_filtered(&instance, &archive, Some(&included))?;
+        let mut zip = ZipArchive::new(File::open(&archive)?)?;
+        assert!(zip.by_name("minecraft/keep.txt").is_ok());
+        assert!(zip.by_name("minecraft/link").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn export_stores_precompressed_files_and_still_round_trips() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let instance = store.create("Mods", "", "1.21.1", "default")?;
+        let mods = instance.game_dir().join("mods");
+        fs::create_dir(&mods)?;
+        fs::write(mods.join("a.JAR"), vec![7_u8; 4096])?;
+        fs::write(instance.game_dir().join("options.txt"), "x".repeat(4096))?;
+        let archive = directory.path().join("mods.zip");
+        store.export_zip(&instance, &archive)?;
+        let mut zip = ZipArchive::new(File::open(&archive)?)?;
+        assert_eq!(
+            zip.by_name("minecraft/mods/a.JAR")?.compression(),
+            CompressionMethod::Stored
+        );
+        assert_eq!(
+            zip.by_name("minecraft/options.txt")?.compression(),
+            CompressionMethod::Deflated
+        );
+        let imported = store.import_zip(&archive, Some("Mods copy"), "")?;
+        assert_eq!(
+            fs::read(imported.game_dir().join("mods/a.JAR"))?,
+            vec![7_u8; 4096]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recovers_interrupted_update_when_the_marker_ends_with_a_newline() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let store = Store::new(temporary.path().into())?;
+        let instance = store.create("Newline marker", "", "1.21.1", "grass")?;
+        let backup = store.stage()?.keep();
+        fs::write(backup.join("target-id"), format!("{}\n", instance.id))?;
+        fs::rename(&instance.path, backup.join("previous-instance"))?;
+
+        let recovered = Store::new(temporary.path().into())?.list()?;
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, instance.id);
+        Ok(())
+    }
+}

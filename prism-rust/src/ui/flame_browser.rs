@@ -331,19 +331,14 @@ impl FlameBrowser {
             let icon = url
                 .and_then(|url| self.icons.get(url))
                 .and_then(Request::ready);
-            let label = format!("{}\n{}", pack.name, pack.summary);
-            let button = egui::Button::opt_image_and_text(
-                icon.map(|icon| egui::Image::new((icon.id(), egui::vec2(48.0, 48.0)))),
-                Some(label.into()),
+            let item = super::ProjectItem::new(
+                &pack.name,
+                &pack.summary,
+                icon,
+                egui::vec2(48.0, 48.0),
+                selected,
             );
-            let row = ui
-                .push_id(pack.id, |ui| {
-                    ui.add_sized(
-                        [ui.available_width(), 58.0],
-                        button.selected(selected).truncate(),
-                    )
-                })
-                .inner;
+            let row = item.show(ui);
             if row.clicked() && !selected {
                 *picked = Some(index);
             }
@@ -352,7 +347,6 @@ impl FlameBrowser {
             {
                 visible_icons.push(url.to_owned());
             }
-            row.on_hover_text(&pack.summary);
         }
     }
 
@@ -381,22 +375,31 @@ impl FlameBrowser {
                 }
             });
         }
-        ui.separator();
-        ui.label(&pack.summary);
-        if let Some(description) = &pack.description {
-            let description = super::managed_pack::plain_html(description);
-            if !description.trim().is_empty() {
-                ui.label(description);
-            }
-        }
-        for (label, url) in [
+        let links: Vec<_> = [
             ("Issues", &pack.links.issues_url),
             ("Wiki", &pack.links.wiki_url),
             ("Source code", &pack.links.source_url),
-        ] {
-            if let Some(url) = safe_link(url.as_deref()) {
-                ui.hyperlink_to(label, url);
+        ]
+        .into_iter()
+        .filter_map(|(label, url)| safe_link(url.as_deref()).map(|u| (label, u)))
+        .collect();
+        if !links.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("External links:");
+                for (label, url) in links {
+                    ui.hyperlink_to(label, url);
+                }
+            });
+        }
+        ui.separator();
+        if let Some(description) = &pack.description {
+            if !description.trim().is_empty() {
+                super::rich_text::render(ui, description);
+            } else {
+                super::rich_text::render(ui, &pack.summary);
             }
+        } else {
+            super::rich_text::render(ui, &pack.summary);
         }
     }
 

@@ -7,6 +7,7 @@ use std::io::{Cursor, Read};
 use std::time::Duration;
 
 const PUBLIC_API: &str = "https://api.atlauncher.com/v1/";
+const DEFAULT_DOWNLOAD_SERVER: &str = "https://download.nodecdn.net/containers/atl/";
 const CONTENT_SOURCE_VARIABLE: &str = "PRISM_ATLAUNCHER_CONTENT_URL";
 const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
@@ -69,12 +70,12 @@ impl AtlSort {
 
 pub(crate) fn fetch_catalog() -> Result<Vec<AtlPack>> {
     let client = client()?;
-    if let Some(source) = AtlContentSource::from_config()? {
-        let url = source.file_url("launcher/json/packsnew.json")?;
-        let packs = get_json::<Vec<AtlPack>>(&client, url, "Load ATLauncher catalog")?;
-        return Ok(visible_catalog(packs, false));
+    let source = AtlContentSource::from_config_or_default()?;
+    let url = source.file_url("launcher/json/packsnew.json")?;
+    match get_json::<Vec<AtlPack>>(&client, url, "Load ATLauncher catalog") {
+        Ok(packs) => Ok(visible_catalog(packs, false)),
+        Err(_) => fetch_public_catalog(&client, &Url::parse(PUBLIC_API)?),
     }
-    fetch_public_catalog(&client, &Url::parse(PUBLIC_API)?)
 }
 
 fn fetch_public_catalog(client: &Client, api: &Url) -> Result<Vec<AtlPack>> {
@@ -184,6 +185,18 @@ pub(crate) struct AtlContentSource {
 }
 
 impl AtlContentSource {
+    pub(crate) fn default_source() -> Result<Self> {
+        Self::new(DEFAULT_DOWNLOAD_SERVER)
+    }
+
+    pub(crate) fn from_config_or_default() -> Result<Self> {
+        if let Some(source) = Self::from_config()? {
+            Ok(source)
+        } else {
+            Self::default_source()
+        }
+    }
+
     pub(crate) fn from_config() -> Result<Option<Self>> {
         match std::env::var(CONTENT_SOURCE_VARIABLE) {
             Ok(value) if !value.trim().is_empty() => Self::new(value.trim()).map(Some),
@@ -315,9 +328,7 @@ fn is_loopback(url: &Url) -> bool {
 }
 
 fn required_source() -> Result<AtlContentSource> {
-    AtlContentSource::from_config()?.with_context(|| format!(
-        "Installing ATLauncher packs requires an authorized content source in {CONTENT_SOURCE_VARIABLE}."
-    ))
+    AtlContentSource::from_config_or_default()
 }
 
 pub(crate) fn fetch_manifest(pack: &AtlPack, release: &AtlRelease) -> Result<AtlManifest> {
@@ -333,7 +344,7 @@ pub(crate) fn fetch_manifest(pack: &AtlPack, release: &AtlRelease) -> Result<Atl
 }
 
 pub(crate) fn pack_icon(pack: &AtlPack) -> Result<image::RgbaImage> {
-    let source = required_source()?;
+    let source = AtlContentSource::from_config_or_default()?;
     let name = pack.safe_name().to_ascii_lowercase();
     ensure!(!name.is_empty(), "Invalid ATLauncher pack name");
     let url = source.file_url(&format!("launcher/images/{name}.png"))?;

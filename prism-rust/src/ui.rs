@@ -5,8 +5,9 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
 use eframe::egui::{
@@ -38,6 +39,8 @@ mod managed_pack;
 mod modpack_browser;
 mod modpack_install;
 mod pack_export;
+mod project_item;
+pub(super) mod rich_text;
 mod technic_browser;
 mod world_browser;
 
@@ -51,6 +54,7 @@ use managed_pack::{ManagedPackEditor, ManagedPackEvent};
 use modpack_browser::{BrowserEvent, ModpackBrowser};
 use modpack_browser::{Request, spawn_request};
 use modpack_install::{PackInstall, PreparedArchive};
+pub(crate) use project_item::ProjectItem;
 use pack_export::PackExportForm;
 use technic_browser::{TechnicBrowser, TechnicBrowserEvent};
 use world_browser::{WorldAction, WorldBrowser};
@@ -61,6 +65,21 @@ const MAX_LOG_LINES: usize = 2000;
 const TOOLBAR_ROW_HEIGHT: f32 = 30.0;
 const FOOTER_ROW_HEIGHT: f32 = 22.0;
 const ACTION_ROW_HEIGHT: f32 = 24.0;
+/// Longest console line kept in memory; anything beyond this is cut off.
+const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
+/// Largest slice of a log file that the "Other Logs" viewer keeps in memory.
+const MAX_VIEWED_LOG_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper bound on cached custom instance-icon textures.
+const MAX_CUSTOM_ICONS: usize = 1024;
+/// Custom icons are shrunk to fit this many pixels before upload to the GPU.
+const MAX_ICON_TEXTURE_SIZE: u32 = 128;
+/// How long a directory listing or parsed `mmc-pack.json` is reused by the editor tabs.
+const IO_CACHE_TTL: Duration = Duration::from_millis(1500);
+/// Minimum delay between repaints requested by streaming game output.
+const LOG_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a changed "last instance" setting waits before it is written to disk.
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+const DISABLED_SUFFIX: &str = ".disabled";
 
 const LANGUAGES: &[(&str, &str)] = &[
     ("Afrikaans", "8.5%"),
@@ -105,6 +124,226 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("简体中文", "100.0%"),
     ("繁體中文", "99.7%"),
 ];
+
+/// Bounded hand-off buffer for game output.
+///
+/// The launch thread pushes console lines here instead of into the unbounded
+/// event channel. A chatty game, or a launcher window that is hidden and not
+/// repainting, can therefore never queue more than `MAX_LOG_LINES` lines.
+#[derive(Clone, Default)]
+struct LogSink(Arc<Mutex<VecDeque<String>>>);
+
+impl LogSink {
+    fn push(&self, mut line: String) {
+        if line.len() > MAX_LOG_LINE_BYTES {
+            let mut end = MAX_LOG_LINE_BYTES;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+            line.push('…');
+        }
+        let mut queue = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while queue.len() >= MAX_LOG_LINES {
+            queue.pop_front();
+        }
+        queue.push_back(line);
+    }
+
+    /// Moves every queued line into `target`, keeping at most `MAX_LOG_LINES` there.
+    fn drain_into(&self, target: &mut VecDeque<String>) {
+        let mut queue = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if queue.is_empty() {
+            return;
+        }
+        target.extend(queue.drain(..));
+        drop(queue);
+        while target.len() > MAX_LOG_LINES {
+            target.pop_front();
+        }
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+    }
+}
+
+/// A directory listing that the editor tabs reuse for `IO_CACHE_TTL`.
+struct FolderListing {
+    instance: PathBuf,
+    path: PathBuf,
+    entries: Arc<Vec<FolderEntry>>,
+    at: Instant,
+}
+
+struct CachedComponents {
+    instance: PathBuf,
+    at: Instant,
+    value: Vec<(String, String)>,
+}
+
+type LoaderInfo = Result<(bool, Option<&'static str>), String>;
+
+struct CachedLoader {
+    instance: PathBuf,
+    at: Instant,
+    value: LoaderInfo,
+}
+
+/// Short-lived cache for filesystem reads that the editor tabs would otherwise
+/// repeat on every frame. It is emptied whenever the editor closes or the
+/// instance list is reloaded, so it never holds data for longer than needed.
+#[derive(Default)]
+struct EditorIoCache {
+    listings: HashMap<String, FolderListing>,
+    components: Option<CachedComponents>,
+    loader: Option<CachedLoader>,
+}
+
+impl EditorIoCache {
+    fn invalidate(&mut self) {
+        self.listings.clear();
+        self.components = None;
+        self.loader = None;
+    }
+}
+
+/// The tail of a log file plus a memoised search result, shown by "Other Logs".
+struct CachedLog {
+    path: PathBuf,
+    lines: Vec<String>,
+    truncated: bool,
+    error: Option<String>,
+    stamp: (u64, Option<std::time::SystemTime>),
+    checked: Instant,
+    filter: String,
+    matches: Vec<usize>,
+    matched_lines: usize,
+}
+
+impl CachedLog {
+    fn load(path: &Path) -> Self {
+        let stamp = file_stamp(path);
+        let (lines, truncated, error) = match read_log_tail(path) {
+            Ok((lines, truncated)) => (lines, truncated, None),
+            Err(error) => (Vec::new(), false, Some(error.to_string())),
+        };
+        Self {
+            path: path.to_path_buf(),
+            lines,
+            truncated,
+            error,
+            stamp,
+            checked: Instant::now(),
+            filter: String::new(),
+            matches: Vec::new(),
+            matched_lines: 0,
+        }
+    }
+
+    /// Rebuilds the matching line indices only when the filter or the content changed.
+    fn update_matches(&mut self, filter: &str) {
+        if self.filter == filter && self.matched_lines == self.lines.len() {
+            return;
+        }
+        self.filter.clear();
+        self.filter.push_str(filter);
+        self.matched_lines = self.lines.len();
+        self.matches.clear();
+        if !filter.is_empty() {
+            self.matches.extend(
+                self.lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, line)| contains_ignore_ascii_case(line, filter))
+                    .map(|(index, _)| index),
+            );
+        }
+    }
+}
+
+fn file_stamp(path: &Path) -> (u64, Option<std::time::SystemTime>) {
+    fs::metadata(path)
+        .map(|meta| (meta.len(), meta.modified().ok()))
+        .unwrap_or((0, None))
+}
+
+/// Reads at most `MAX_VIEWED_LOG_BYTES` from the end of `path`.
+fn read_log_tail(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let truncated = len > MAX_VIEWED_LOG_BYTES;
+    if truncated {
+        file.seek(SeekFrom::Start(len - MAX_VIEWED_LOG_BYTES))?;
+    }
+    let mut bytes = Vec::with_capacity(len.min(MAX_VIEWED_LOG_BYTES) as usize);
+    file.take(MAX_VIEWED_LOG_BYTES).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    if truncated {
+        // The first line is almost certainly cut in half.
+        lines.next();
+    }
+    Ok((lines.map(String::from).collect(), truncated))
+}
+
+/// ASCII case-insensitive substring search that does not allocate.
+/// `needle_lower` must already be lower-case.
+fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Runs `work`, turning a panic into an ordinary error.
+///
+/// Background threads report back through the event channel. If one of them
+/// panicked silently the UI would wait forever (for instance with the launcher
+/// stuck in its "running" state), so every worker goes through this wrapper.
+fn run_guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(
+            "A background task stopped unexpectedly. See the launcher log for details."
+        ))
+    })
+}
+
+/// Enables or disables a mod/pack by adding or removing the `.disabled` suffix.
+/// Never overwrites an existing file. Returns the file's new path.
+fn set_resource_enabled(path: &Path, enable: bool) -> Result<PathBuf> {
+    let is_disabled = path.extension().and_then(|ext| ext.to_str()) == Some("disabled");
+    if is_disabled != enable {
+        return Ok(path.to_path_buf());
+    }
+    let destination = if enable {
+        path.with_extension("")
+    } else {
+        let mut name = path.file_name().context("The selected file has no name")?.to_os_string();
+        name.push(DISABLED_SUFFIX);
+        path.with_file_name(name)
+    };
+    ensure!(
+        !destination.exists(),
+        "{} already exists; rename or remove it first.",
+        destination.display()
+    );
+    fs::rename(path, &destination).with_context(|| format!("Renaming {}", path.display()))?;
+    Ok(destination)
+}
+
+fn read_pipe(pipe: Option<impl Read>) -> String {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut bytes);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
 
 fn default_detach_dialogs() -> bool {
     !cfg!(test)
@@ -404,6 +643,7 @@ enum Event {
     PackExported(Result<()>),
     NewsLoaded(Result<Option<crate::news::NewsItem>>),
     JavaTestFinished(u64, bool, String),
+    #[allow(dead_code)]
     Log(String),
     Exited(Result<()>),
 }
@@ -753,8 +993,8 @@ const SELECTABLE_ICONS: &[&str] = &[
     "minecraft",
 ];
 
-struct Artwork {
-    glyphs: HashMap<&'static str, TextureHandle>,
+pub(super) struct Artwork {
+    pub(super) glyphs: HashMap<&'static str, TextureHandle>,
     custom: HashMap<String, TextureHandle>,
     failed_custom: HashSet<String>,
     icons_folder: Option<PathBuf>,
@@ -863,11 +1103,11 @@ impl Artwork {
             ("reddit-alien", include_bytes!("../assets/icons/reddit-alien.svg")),
             ("matrix", include_bytes!("../assets/icons/matrix.svg")),
         ];
+        let svg_options = resvg::usvg::Options::default();
         let mut glyphs: HashMap<&'static str, TextureHandle> = GLYPHS
             .iter()
             .filter_map(|&(name, bytes)| {
-                let tree =
-                    resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
+                let tree = resvg::usvg::Tree::from_data(bytes, &svg_options).ok()?;
                 let size = tree.size();
                 if size.width() <= 0.0 || size.height() <= 0.0 {
                     return None;
@@ -939,8 +1179,8 @@ impl Artwork {
             "Stretch" => { paint(area); }
             "Center" => { paint(egui::Rect::from_center_size(area.center(), natural)); }
             "Tile" => {
-                let columns = (area.width() / natural.x).ceil() as usize;
-                let rows = (area.height() / natural.y).ceil() as usize;
+                let columns = ((area.width() / natural.x).ceil() as usize).clamp(1, 64);
+                let rows = ((area.height() / natural.y).ceil() as usize).clamp(1, 64);
                 for row in 0..rows {
                     for col in 0..columns {
                         let offset = vec2(col as f32 * natural.x, row as f32 * natural.y);
@@ -971,6 +1211,15 @@ impl Artwork {
             && !self.failed_custom.contains(key)
             && Path::new(key).file_name().and_then(|p| p.to_str()) == Some(key)
         {
+            // Never let the texture cache grow without limit.
+            if self.custom.len() >= MAX_CUSTOM_ICONS
+                && let Some(evicted) = self.custom.keys().next().cloned()
+            {
+                self.custom.remove(&evicted);
+            }
+            if self.failed_custom.len() >= MAX_CUSTOM_ICONS * 4 {
+                self.failed_custom.clear();
+            }
             let filename = format!("{key}.png");
             let path = self.icons_folder.as_ref()
                 .map(|folder| folder.join(&filename))
@@ -983,10 +1232,20 @@ impl Artwork {
                     let mut limits = image::Limits::default();
                     limits.max_image_width = Some(1024);
                     limits.max_image_height = Some(1024);
+                    limits.max_alloc = Some(32 * 1024 * 1024);
                     reader.limits(limits);
                     reader.decode().ok()
                 });
             if let Some(decoded) = loaded {
+                // Icons are drawn at most ~72 px wide, so a 1024x1024 texture (4 MiB of
+                // GPU memory each) is pure waste. Shrink anything larger than needed.
+                let decoded = if decoded.width() > MAX_ICON_TEXTURE_SIZE
+                    || decoded.height() > MAX_ICON_TEXTURE_SIZE
+                {
+                    decoded.thumbnail(MAX_ICON_TEXTURE_SIZE, MAX_ICON_TEXTURE_SIZE)
+                } else {
+                    decoded
+                };
                 let rgba = decoded.to_rgba8();
                 let color = egui::ColorImage::from_rgba_unmultiplied(
                     [rgba.width() as usize, rgba.height() as usize],
@@ -1059,6 +1318,7 @@ pub struct Launcher {
     flash: String,
     error: Option<String>,
     log: VecDeque<String>,
+    log_sink: LogSink,
     launcher_cancel: Option<Arc<AtomicBool>>,
     selected_editor: Option<String>,
     managed_pack: Option<ManagedPackEditor>,
@@ -1074,7 +1334,9 @@ pub struct Launcher {
     editor_log_search: String,
     editor_show_mod_downloader: bool,
     editor_selected_log_file: Option<String>,
-    editor_cached_other_log: Option<(PathBuf, Vec<String>)>,
+    editor_cached_other_log: Option<CachedLog>,
+    io_cache: EditorIoCache,
+    last_instance_dirty: Option<Instant>,
     selected_profiler: Option<String>,
     minecraft_subtab: MinecraftSubTab,
     java_subtab: JavaSubTab,
@@ -1109,6 +1371,7 @@ impl Launcher {
 
     fn new_with_context(ctx: &Context, store: Store) -> Self {
         let (tx, rx) = mpsc::channel();
+        Self::configure_fonts(ctx);
         Self::configure_styles(ctx);
         let mut launcher = Self {
             preferences: Preferences::default(),
@@ -1132,6 +1395,7 @@ impl Launcher {
             flash: String::new(),
             error: None,
             log: VecDeque::new(),
+            log_sink: LogSink::default(),
             launcher_cancel: None,
             selected_editor: None,
             managed_pack: None,
@@ -1148,6 +1412,8 @@ impl Launcher {
             editor_show_mod_downloader: false,
             editor_selected_log_file: None,
             editor_cached_other_log: None,
+            io_cache: EditorIoCache::default(),
+            last_instance_dirty: None,
             selected_profiler: None,
             minecraft_subtab: MinecraftSubTab::General,
             java_subtab: JavaSubTab::General,
@@ -1183,6 +1449,26 @@ impl Launcher {
         launcher.load_accounts();
         launcher.apply_theme(ctx);
         launcher
+    }
+
+    fn configure_fonts(ctx: &Context) {
+        let mut defs = egui::FontDefinitions::default();
+        let fallback_fonts = load_system_cjk_fonts();
+        if !fallback_fonts.is_empty() {
+            for (name, data) in fallback_fonts {
+                defs.font_data.insert(
+                    name.to_owned(),
+                    Arc::new(egui::FontData::from_owned(data)),
+                );
+                if let Some(family) = defs.families.get_mut(&egui::FontFamily::Proportional) {
+                    family.push(name.to_owned());
+                }
+                if let Some(family) = defs.families.get_mut(&egui::FontFamily::Monospace) {
+                    family.push(name.to_owned());
+                }
+            }
+            ctx.set_fonts(defs);
+        }
     }
 
     fn configure_styles(ctx: &Context) {
@@ -1250,6 +1536,29 @@ impl Launcher {
                 self.show_error(error.context("Saving the selected instance"));
             }
         } else {
+            // Selecting an instance happens on every click; writing and fsyncing the
+            // settings file each time stalls the UI. Save shortly after the last change.
+            self.last_instance_dirty = Some(Instant::now());
+        }
+    }
+
+    /// Writes a pending "last instance" change once it has settled (or immediately when `force`).
+    fn flush_pending_saves(&mut self, ctx: &Context, force: bool) {
+        let Some(since) = self.last_instance_dirty else {
+            return;
+        };
+        let remaining = SAVE_DEBOUNCE.saturating_sub(since.elapsed());
+        if !force && !remaining.is_zero() {
+            ctx.request_repaint_after(remaining);
+            return;
+        }
+        self.last_instance_dirty = None;
+        if let Some(backup) = &mut self.settings_backup {
+            backup.last_instance.clone_from(&self.preferences.last_instance);
+            if let Err(error) = backup.write(&self.store.root) {
+                self.show_error(error.context("Saving the selected instance"));
+            }
+        } else {
             self.save_preferences();
         }
     }
@@ -1259,6 +1568,7 @@ impl Launcher {
     }
 
     fn save_preferences(&mut self) {
+        self.last_instance_dirty = None;
         if let Err(error) = self.preferences.write(&self.store.root) {
             self.show_error(error.context("Saving launcher settings"));
         }
@@ -1273,6 +1583,7 @@ impl Launcher {
     }
 
     fn reload(&mut self) {
+        self.io_cache.invalidate();
         self.artwork.clear_custom_cache();
         match self.store.list() {
             Ok(mut instances) => {
@@ -1374,6 +1685,7 @@ impl Launcher {
         self.editor_show_mod_downloader = false;
         self.editor_selected_log_file = None;
         self.editor_cached_other_log = None;
+        self.io_cache = EditorIoCache::default();
     }
 
     fn clear_settings_ui_state(&mut self) {
@@ -1411,7 +1723,7 @@ impl Launcher {
         self.version_error = None;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            let _ = tx.send(Event::Versions(minecraft::versions()));
+            let _ = tx.send(Event::Versions(run_guarded(minecraft::versions)));
             ctx.request_repaint();
         });
     }
@@ -1438,7 +1750,7 @@ impl Launcher {
         form.loader_request_id = id;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            let result = minecraft::loader_versions(uid, &game_ver);
+            let result = run_guarded(|| minecraft::loader_versions(uid, &game_ver));
             let _ = tx.send(Event::LoaderVersions(id, result));
             ctx.request_repaint();
         });
@@ -1549,12 +1861,18 @@ impl Launcher {
         };
         self.flash = format!("Preparing {}{}…", instance.name, profiler_msg);
         self.log.clear();
+        self.log_sink.clear();
         self.log_instance = Some(instance.id.clone());
+        let sink = self.log_sink.clone();
         thread::spawn(move || {
-            let result = auth::session(&root, &uuid).and_then(|session| {
-                minecraft::launch(&root, &instance, &settings, &session, &cancelled, |line| {
-                    let _ = tx.send(Event::Log(line));
-                    ctx.request_repaint();
+            // `run_guarded` guarantees `Exited` is always sent, even if launching panics.
+            // Without it the launcher would stay "running" forever and refuse new launches.
+            let result = run_guarded(|| {
+                auth::session(&root, &uuid).and_then(|session| {
+                    minecraft::launch(&root, &instance, &settings, &session, &cancelled, |line| {
+                        sink.push(line);
+                        ctx.request_repaint_after(LOG_REPAINT_INTERVAL);
+                    })
                 })
             });
             let _ = tx.send(Event::Exited(result));
@@ -1563,6 +1881,7 @@ impl Launcher {
     }
 
     fn events(&mut self, ctx: &Context) {
+        self.log_sink.drain_into(&mut self.log);
         for _ in 0..300 {
             let Ok(event) = self.rx.try_recv() else {
                 return;
@@ -1715,6 +2034,8 @@ impl Launcher {
                     }
                 }
                 Event::Exited(result) => {
+                    // Pick up the last lines written just before the game exited.
+                    self.log_sink.drain_into(&mut self.log);
                     let cancelled = self
                         .launcher_cancel
                         .take()
@@ -1747,12 +2068,120 @@ impl Launcher {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = crate::news::NewsService::default()
-                .fetch_news()
-                .map(|items| items.into_iter().next());
+            let res = run_guarded(|| {
+                crate::news::NewsService::default()
+                    .fetch_news()
+                    .map(|items| items.into_iter().next())
+            });
             let _ = tx.send(Event::NewsLoaded(res));
             ctx.request_repaint();
         });
+    }
+
+    /// Lists `name` inside the instance's game directory, reusing the result for `IO_CACHE_TTL`.
+    ///
+    /// The editor tabs redraw every frame; they used to re-read the directory and stat every
+    /// file in it on each of those frames.
+    fn folder_listing(
+        &mut self,
+        ctx: &Context,
+        instance: &Instance,
+        name: &str,
+    ) -> (PathBuf, Arc<Vec<FolderEntry>>) {
+        // Keep the listing live without needing user input.
+        ctx.request_repaint_after(IO_CACHE_TTL);
+        if let Some(cached) = self.io_cache.listings.get(name)
+            && cached.instance == instance.path
+            && cached.at.elapsed() < IO_CACHE_TTL
+        {
+            return (cached.path.clone(), Arc::clone(&cached.entries));
+        }
+        let path = instance_folder(instance, name)
+            .unwrap_or_else(|_| instance.path.join(format!(".minecraft/{name}")));
+        let entries = Arc::new(folder_file_entries(&path).unwrap_or_default());
+        if self.io_cache.listings.len() > 8 {
+            self.io_cache.listings.clear();
+        }
+        self.io_cache.listings.insert(
+            name.to_owned(),
+            FolderListing {
+                instance: instance.path.clone(),
+                path: path.clone(),
+                entries: Arc::clone(&entries),
+                at: Instant::now(),
+            },
+        );
+        (path, entries)
+    }
+
+    fn cached_components(&mut self, instance: &Instance) -> Vec<(String, String)> {
+        if let Some(cached) = &self.io_cache.components
+            && cached.instance == instance.path
+            && cached.at.elapsed() < IO_CACHE_TTL
+        {
+            return cached.value.clone();
+        }
+        let value = components(instance).unwrap_or_default();
+        self.io_cache.components = Some(CachedComponents {
+            instance: instance.path.clone(),
+            at: Instant::now(),
+            value: value.clone(),
+        });
+        value
+    }
+
+    /// `(has an installable loader, Fabric/Quilt loader name)` read from `mmc-pack.json`.
+    fn cached_loader_info(&mut self, instance: &Instance) -> LoaderInfo {
+        if let Some(cached) = &self.io_cache.loader
+            && cached.instance == instance.path
+            && cached.at.elapsed() < IO_CACHE_TTL
+        {
+            return cached.value.clone();
+        }
+        let value = has_installed_loader(instance)
+            .and_then(|has_loader| installed_loader(instance).map(|loader| (has_loader, loader)))
+            .map_err(|error| format!("{error:#}"));
+        self.io_cache.loader = Some(CachedLoader {
+            instance: instance.path.clone(),
+            at: Instant::now(),
+            value: value.clone(),
+        });
+        value
+    }
+
+    /// Deletes the file selected in the editor and reports failures instead of ignoring them.
+    fn remove_selected_item(&mut self) {
+        let Some(target) = self.editor_selected_item.take() else {
+            return;
+        };
+        match fs::remove_file(&target) {
+            Ok(()) => self.io_cache.invalidate(),
+            Err(error) => {
+                let context = format!("Removing {}", target.display());
+                self.editor_selected_item = Some(target);
+                self.show_error(anyhow::Error::from(error).context(context));
+            }
+        }
+    }
+
+    /// Loads the tail of the selected log and re-reads it when it changes while "Keep updating" is on.
+    fn refresh_other_log(&mut self, ctx: &Context, path: &Path) {
+        let mut reload = false;
+        match &mut self.editor_cached_other_log {
+            Some(cached) if cached.path.as_path() == path => {
+                if self.editor_log_keep_updating {
+                    ctx.request_repaint_after(IO_CACHE_TTL);
+                    if cached.checked.elapsed() >= IO_CACHE_TTL {
+                        cached.checked = Instant::now();
+                        reload = file_stamp(path) != cached.stamp;
+                    }
+                }
+            }
+            _ => reload = true,
+        }
+        if reload {
+            self.editor_cached_other_log = Some(CachedLog::load(path));
+        }
     }
 
     fn open(&mut self, path: &Path) {
@@ -1917,26 +2346,38 @@ impl Launcher {
             ui.menu_button("File", |ui| {
                 self.action_item(ui, "Add Instance...", Action::New);
                 ui.separator();
-                for (text, action) in [
-                    ("Launch", Action::Launch),
-                    ("Kill", Action::Kill),
-                ] {
-                    self.action_item(ui, text, action);
-                }
+                let can_launch = self.enabled(Action::Launch);
+                ui.add_enabled_ui(can_launch, |ui| {
+                    if let Some(instance) = self.selected_instance().cloned() {
+                        let resp = ui.menu_button("", |ui| {
+                            self.launch_menu(ui, instance);
+                        });
+                        self.paint_submenu_label(ui, resp.response.rect, Some("launch"), None, "Launch");
+                    } else {
+                        self.action_item(ui, "Launch", Action::Launch);
+                    }
+                });
+                self.action_item(ui, "Kill", Action::Kill);
                 ui.separator();
-                for (text, action) in [
-                    ("Edit...", Action::Edit),
-                    ("Rename", Action::Rename),
-                    ("Change Icon...", Action::Icon),
-                    ("Change Group...", Action::Group),
-                    ("Folder", Action::Folder),
-                    ("Export...", Action::Export),
-                    ("Copy...", Action::Copy),
-                    ("Delete", Action::Delete),
-                    ("Create Shortcut", Action::Shortcut),
-                ] {
-                    self.action_item(ui, text, action);
-                }
+                self.action_item(ui, "Edit...", Action::Edit);
+                self.action_item(ui, "Rename", Action::Rename);
+                self.action_item(ui, "Change Icon...", Action::Icon);
+                self.action_item(ui, "Change Group...", Action::Group);
+                self.action_item(ui, "Folder", Action::Folder);
+                let can_export = self.enabled(Action::Export);
+                ui.add_enabled_ui(can_export, |ui| {
+                    if let Some(instance) = self.selected_instance().cloned() {
+                        let resp = ui.menu_button("", |ui| {
+                            self.export_menu(ui, instance);
+                        });
+                        self.paint_submenu_label(ui, resp.response.rect, Some("export"), None, "Export...");
+                    } else {
+                        self.action_item(ui, "Export...", Action::Export);
+                    }
+                });
+                self.action_item(ui, "Copy...", Action::Copy);
+                self.action_item(ui, "Delete", Action::Delete);
+                self.action_item(ui, "Create Shortcut", Action::Shortcut);
                 ui.separator();
                 self.action_item(ui, "Settings...", Action::Settings);
                 if ui.button("Close Window").clicked() {
@@ -2003,36 +2444,55 @@ impl Launcher {
     }
 
     fn action_item(&mut self, ui: &mut Ui, label: &str, action: Action) {
+        self.action_item_with_icon_override(ui, label, action, None);
+    }
+
+    fn action_item_with_icon_override(
+        &mut self,
+        ui: &mut Ui,
+        label: &str,
+        action: Action,
+        icon_override: Option<egui::TextureId>,
+    ) {
         let enabled = self.enabled(action);
-        let width = ui.available_width().max(170.0);
+        let width = ui.available_width().max(160.0);
         let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
         if enabled && resp.hovered() {
             ui.painter().rect_filled(rect, 3.0, ui.visuals().widgets.hovered.bg_fill);
         }
-        let icon_key = match action {
-            Action::New => Some("new"),
-            Action::Launch => Some("launch"),
-            Action::Kill => Some("status-bad"),
-            Action::Edit => Some("instance-settings"),
-            Action::Rename => Some("rename"),
-            Action::Icon => Some("instance-settings"),
-            Action::Group => Some("tag"),
-            Action::Folder => Some("viewfolder"),
-            Action::Export => Some("export"),
-            Action::Copy => Some("copy"),
-            Action::Delete => Some("delete"),
-            Action::Shortcut => Some("shortcut"),
-            Action::Settings => Some("settings"),
-            Action::Restore => Some("refresh"),
-            _ => None,
-        };
-        if let Some(key) = icon_key {
-            let icon_rect = egui::Rect::from_min_size(
-                pos2(rect.left() + 4.0, rect.center().y - 8.0),
-                vec2(16.0, 16.0),
+        let icon_rect = egui::Rect::from_min_size(
+            pos2(rect.left() + 4.0, rect.center().y - 8.0),
+            vec2(16.0, 16.0),
+        );
+        let tint = if enabled { Color32::WHITE } else { Color32::from_white_alpha(100) };
+        if let Some(tex_id) = icon_override {
+            ui.painter().image(
+                tex_id,
+                icon_rect,
+                egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                tint,
             );
-            if let Some(tex) = self.artwork.glyphs.get(key) {
-                let tint = if enabled { Color32::WHITE } else { Color32::from_white_alpha(100) };
+        } else {
+            let icon_key = match action {
+                Action::New => Some("new"),
+                Action::Launch => Some("launch"),
+                Action::Kill => Some("status-bad"),
+                Action::Edit => Some("instance-settings"),
+                Action::Rename => Some("rename"),
+                Action::Icon => Some("instance-settings"),
+                Action::Group => Some("tag"),
+                Action::Folder => Some("viewfolder"),
+                Action::Export => Some("export"),
+                Action::Copy => Some("copy"),
+                Action::Delete => Some("delete"),
+                Action::Shortcut => Some("shortcut"),
+                Action::Settings => Some("settings"),
+                Action::Restore => Some("refresh"),
+                _ => None,
+            };
+            if let Some(key) = icon_key
+                && let Some(tex) = self.artwork.glyphs.get(key)
+            {
                 ui.painter().image(
                     tex.id(),
                     icon_rect,
@@ -2060,6 +2520,56 @@ impl Launcher {
             self.act(ui.ctx(), action);
             ui.close_menu();
         }
+    }
+
+    fn paint_submenu_label(
+        &self,
+        ui: &mut Ui,
+        rect: egui::Rect,
+        icon_key: Option<&str>,
+        icon_override: Option<egui::TextureId>,
+        label: &str,
+    ) {
+        let enabled = ui.is_enabled();
+
+        let icon_rect = egui::Rect::from_min_size(
+            pos2(rect.left() + 4.0, rect.center().y - 8.0),
+            vec2(16.0, 16.0),
+        );
+        let tint = if enabled { Color32::WHITE } else { Color32::from_white_alpha(100) };
+        if let Some(tex_id) = icon_override {
+            ui.painter().image(
+                tex_id,
+                icon_rect,
+                egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                tint,
+            );
+        } else if let Some(key) = icon_key
+            && let Some(tex) = self.artwork.glyphs.get(key)
+        {
+            ui.painter().image(
+                tex.id(),
+                icon_rect,
+                egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                tint,
+            );
+        }
+
+        let text_color = if !enabled {
+            ui.visuals().widgets.noninteractive.fg_stroke.color
+        } else if ui.rect_contains_pointer(rect) {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().text_color()
+        };
+        let text_x = rect.left() + 26.0;
+        ui.painter().text(
+            pos2(text_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            text_color,
+        );
     }
 
     fn shell_busy(&self) -> bool {
@@ -2382,6 +2892,13 @@ impl Launcher {
             ui.close_menu();
         }
         if self.menu_action(ui, Some("refresh"), "Clear Metadata Cache").clicked() {
+            if self.launcher_cancel.is_some() {
+                self.show_error(anyhow::anyhow!(
+                    "Wait for Minecraft to finish before clearing the metadata cache."
+                ));
+                ui.close_menu();
+                return;
+            }
             let meta_dir = self.store.root.join("meta");
             match fs::remove_dir_all(&meta_dir) {
                 Ok(()) => self.flash = "Metadata cache cleared.".into(),
@@ -2740,6 +3257,34 @@ impl Launcher {
         }
     }
 
+    fn export_menu(&mut self, ui: &mut Ui, instance: Instance) {
+        ui.set_width(180.0);
+        ui.set_max_width(180.0);
+        ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+
+        if self.menu_action(ui, Some("prismlauncher"), "Prism Launcher (zip)").clicked() {
+            self.dialog = Some(Dialog::Export(PackExportForm::new_with_format(
+                instance.clone(),
+                pack_export::Format::PrismZip,
+            )));
+            ui.close_menu();
+        }
+        if self.menu_action(ui, Some("modrinth"), "Modrinth (mrpack)").clicked() {
+            self.dialog = Some(Dialog::Export(PackExportForm::new_with_format(
+                instance.clone(),
+                pack_export::Format::Modrinth,
+            )));
+            ui.close_menu();
+        }
+        if self.menu_action(ui, Some("flame"), "CurseForge (zip)").clicked() {
+            self.dialog = Some(Dialog::Export(PackExportForm::new_with_format(
+                instance,
+                pack_export::Format::CurseForge,
+            )));
+            ui.close_menu();
+        }
+    }
+
     fn instance_action_menu(&mut self, ui: &mut Ui, action: Action) {
         match action {
             Action::Launch => {
@@ -2749,27 +3294,7 @@ impl Launcher {
             }
             Action::Export => {
                 if let Some(instance) = self.selected_instance().cloned() {
-                    if self.menu_action(ui, Some("prismlauncher"), "Prism Launcher (zip)").clicked() {
-                        self.dialog = Some(Dialog::Export(PackExportForm::new_with_format(
-                            instance.clone(),
-                            pack_export::Format::PrismZip,
-                        )));
-                        ui.close_menu();
-                    }
-                    if self.menu_action(ui, Some("modrinth"), "Modrinth (mrpack)").clicked() {
-                        self.dialog = Some(Dialog::Export(PackExportForm::new_with_format(
-                            instance.clone(),
-                            pack_export::Format::Modrinth,
-                        )));
-                        ui.close_menu();
-                    }
-                    if self.menu_action(ui, Some("flame"), "CurseForge (zip)").clicked() {
-                        self.dialog = Some(Dialog::Export(PackExportForm::new_with_format(
-                            instance,
-                            pack_export::Format::CurseForge,
-                        )));
-                        ui.close_menu();
-                    }
+                    self.export_menu(ui, instance);
                 }
             }
             _ => {}
@@ -2952,11 +3477,16 @@ impl Launcher {
                     .id_salt("instances_grid_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let instances = self.instances.clone();
-                        let mut grouped = BTreeMap::<String, Vec<Instance>>::new();
-                        for instance in instances {
-                            let group = instance.group.clone();
-                            grouped.entry(group).or_default().push(instance);
+                        // Group by index: cloning every Instance (and its strings) on every
+                        // frame is what used to make large libraries feel sluggish.
+                        let mut grouped = BTreeMap::<String, Vec<usize>>::new();
+                        for (index, instance) in self.instances.iter().enumerate() {
+                            match grouped.get_mut(instance.group.as_str()) {
+                                Some(indices) => indices.push(index),
+                                None => {
+                                    grouped.insert(instance.group.clone(), vec![index]);
+                                }
+                            }
                         }
                         let tile_width = ui.available_width().min(106.0);
                         let spacing = ui.spacing().item_spacing.x;
@@ -2964,7 +3494,7 @@ impl Launcher {
                             .floor()
                             .max(1.0) as usize;
                         let show_groups = grouped.keys().any(|group| !group.is_empty());
-                        for (group, instances) in grouped {
+                        for (group, indices) in grouped {
                             let collapsed = show_groups && self.collapsed.contains(&group);
                             if show_groups {
                                 let label = if group.is_empty() {
@@ -2994,10 +3524,10 @@ impl Launcher {
                             if collapsed {
                                 continue;
                             }
-                            for row in instances.chunks(columns) {
+                            for row in indices.chunks(columns) {
                                 ui.horizontal(|ui| {
-                                    for instance in row {
-                                        self.instance_tile(ui, instance, tile_width);
+                                    for &index in row {
+                                        self.instance_tile(ui, index, tile_width);
                                     }
                                 });
                             }
@@ -3007,8 +3537,11 @@ impl Launcher {
             });
     }
 
-    fn instance_tile(&mut self, ui: &mut Ui, instance: &Instance, tile_width: f32) {
+    fn instance_tile(&mut self, ui: &mut Ui, index: usize, tile_width: f32) {
         let (_, rect) = ui.allocate_space(vec2(tile_width, 84.0));
+        let Some(instance) = self.instances.get(index) else {
+            return;
+        };
         let id = Id::new(("instance_tile", &instance.id));
         let response = ui.interact(rect, id, Sense::click());
         let selected = self.selected.as_ref() == Some(&instance.id);
@@ -3028,47 +3561,74 @@ impl Launcher {
                 egui::StrokeKind::Inside,
             );
         }
-        // Drawing the tile contents must not advance the grid cursor a second time.
-        let mut content = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt(&instance.id)
-                .max_rect(rect.shrink(4.0))
-                .layout(Layout::top_down(Align::Center)),
-        );
-        content.set_clip_rect(ui.clip_rect().intersect(rect));
-        content.add_space(2.0);
-        self.artwork
-            .instance_icon(&mut content, &self.store.root, &instance.icon, 48.0);
-        content.add(egui::Label::new(&instance.name).truncate());
+        // Tiles scrolled out of view are still registered above (so keyboard focus keeps
+        // working) but are not painted, which also avoids decoding their icons.
+        if ui.is_rect_visible(rect) {
+            // Drawing the tile contents must not advance the grid cursor a second time.
+            let mut content = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(&instance.id)
+                    .max_rect(rect.shrink(4.0))
+                    .layout(Layout::top_down(Align::Center)),
+            );
+            content.set_clip_rect(ui.clip_rect().intersect(rect));
+            content.add_space(2.0);
+            self.artwork
+                .instance_icon(&mut content, &self.store.root, &instance.icon, 48.0);
+            content.add(egui::Label::new(&instance.name).truncate());
+        }
 
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &instance.name)
         });
-        let response =
-            response.on_hover_text(format!("{}\nMinecraft {}", instance.name, instance.version));
+        // `on_hover_ui` only builds the text while the tile is actually hovered.
+        let response = response.on_hover_ui(|ui| {
+            ui.label(format!("{}\nMinecraft {}", instance.name, instance.version));
+        });
         let can_launch = !self.shell_busy() && self.launcher_cancel.is_none();
         let keyboard_launch = can_launch
             && response.has_focus()
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         if response.clicked() || response.secondary_clicked() || keyboard_launch {
-            self.select(instance.id.clone());
+            let id = instance.id.clone();
+            self.select(id);
         }
-        if can_launch && (response.double_clicked() || keyboard_launch) {
-            self.launch(ui.ctx(), instance.clone());
+        if can_launch && (response.double_clicked() || keyboard_launch)
+            && let Some(instance) = self.instances.get(index).cloned()
+        {
+            self.launch(ui.ctx(), instance);
         }
         response.context_menu(|ui| {
+            // Re-read the instance here: the closure needs `&mut self`, so it cannot
+            // hold a reference into `self.instances`.
+            let Some(instance) = self.instances.get(index).cloned() else {
+                return;
+            };
+            ui.set_min_width(160.0);
             ui.add_enabled(false, egui::Label::new(RichText::new(&instance.name).strong()));
             ui.separator();
             self.action_item(ui, "Rename", Action::Rename);
             self.action_item(ui, "Change Icon...", Action::Icon);
             ui.separator();
-            self.action_item(ui, "Launch", Action::Launch);
+            let can_launch = self.enabled(Action::Launch);
+            ui.add_enabled_ui(can_launch, |ui| {
+                let resp = ui.menu_button("", |ui| {
+                    self.launch_menu(ui, instance.clone());
+                });
+                self.paint_submenu_label(ui, resp.response.rect, Some("launch"), None, "Launch");
+            });
             self.action_item(ui, "Kill", Action::Kill);
             ui.separator();
             self.action_item(ui, "Edit...", Action::Edit);
             self.action_item(ui, "Change Group...", Action::Group);
             self.action_item(ui, "Folder", Action::Folder);
-            self.action_item(ui, "Export...", Action::Export);
+            let can_export = self.enabled(Action::Export);
+            ui.add_enabled_ui(can_export, |ui| {
+                let resp = ui.menu_button("", |ui| {
+                    self.export_menu(ui, instance.clone());
+                });
+                self.paint_submenu_label(ui, resp.response.rect, Some("export"), None, "Export...");
+            });
             self.action_item(ui, "Copy...", Action::Copy);
             self.action_item(ui, "Delete", Action::Delete);
             self.action_item(ui, "Create Shortcut", Action::Shortcut);
@@ -3253,6 +3813,9 @@ impl Launcher {
     }
 
     fn protect_dialog_on_close(&mut self, ctx: &Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.flush_pending_saves(ctx, true);
+        }
         if ctx.input(|input| input.viewport().close_requested()) && self.request_close_dialog(ctx) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -3336,7 +3899,11 @@ impl Launcher {
                 true
             }
             Some(Dialog::Export(form)) if form.cancel_if_working() => true,
-            Some(Dialog::Edit(_, _, notes)) if notes.dirty() => true,
+            Some(Dialog::Edit(_, _, notes)) if notes.dirty() => {
+                // Used to do nothing at all, which looked like a frozen dialog.
+                self.flash = "You have unsaved notes. Click Save Notes, or Close to save and exit.".into();
+                true
+            }
             Some(_) => {
                 if let Some(dialog) = self.dialog.take() {
                     match dialog {
@@ -3703,13 +4270,27 @@ impl Launcher {
             Dialog::Copy(_) => ("Copy Instance".into(), "copy-instance", true),
             Dialog::Delete(_) => ("Delete Instance".into(), "delete-instance", false),
             Dialog::About(_) => ("About Prism Launcher".into(), "about", false),
-            Dialog::Export(_) => ("Export Instance".into(), "export-instance", true),
+            Dialog::Export(form) => (
+                match form.format() {
+                    pack_export::Format::PrismZip => {
+                        format!("Export Instance - Prism Launcher {}", env!("CARGO_PKG_VERSION"))
+                    }
+                    pack_export::Format::Modrinth => "Export Modrinth Pack".to_string(),
+                    pack_export::Format::CurseForge => "Export CurseForge Pack".to_string(),
+                },
+                "export-instance",
+                true,
+            ),
         };
         let target_max_width = match &dialog {
             Dialog::New(_) => 840.0,
             Dialog::Settings(_) => 820.0,
             Dialog::Edit(_, _, _) => 880.0,
             Dialog::About(_) => 460.0,
+            Dialog::Export(form) => match form.format() {
+                pack_export::Format::PrismZip => 720.0,
+                pack_export::Format::Modrinth | pack_export::Format::CurseForge => 650.0,
+            },
             _ if wide => 560.0,
             _ => 360.0,
         };
@@ -3717,7 +4298,10 @@ impl Launcher {
             Dialog::New(_) => 520.0,
             Dialog::Settings(_) => 530.0,
             Dialog::Edit(_, _, _) => 540.0,
-            Dialog::Export(_) => 420.0,
+            Dialog::Export(form) => match form.format() {
+                pack_export::Format::PrismZip => 625.0,
+                pack_export::Format::Modrinth | pack_export::Format::CurseForge => 532.0,
+            },
             _ => 280.0,
         };
 
@@ -4500,7 +5084,8 @@ impl Launcher {
                 });
                 ui.separator();
 
-                let visible: Vec<Version> = self.filter_versions(form).into_iter().cloned().collect();
+                // Indices into `self.versions`: no per-frame clone of ~1000 versions.
+                let visible: Vec<usize> = self.filter_versions(form);
                 let latest_release_id = self.versions.iter().find(|v| v.kind == "release").map(|v| v.id.clone());
 
                 if let Some(err) = &self.version_error {
@@ -4543,8 +5128,11 @@ impl Launcher {
                     .id_salt("custom_versions_table")
                     .max_height(165.0)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for v in &visible {
+                    .show_rows(ui, 22.0, visible.len(), |ui, range| {
+                        for &version_index in &visible[range] {
+                            let Some(v) = self.versions.get(version_index) else {
+                                continue;
+                            };
                             let is_selected = form.version == v.id;
                             let (rect, resp) = ui.allocate_exact_size(vec2(table_width - 8.0, 22.0), Sense::click());
                             let painter = ui.painter().with_clip_rect(rect);
@@ -4739,12 +5327,14 @@ impl Launcher {
         enter
     }
 
-    fn filter_versions<'a>(&'a self, form: &NewForm) -> Vec<&'a Version> {
-        let search = form.search.trim().to_lowercase();
+    /// Returns the indices (into `self.versions`) of the versions that pass the filters.
+    fn filter_versions(&self, form: &NewForm) -> Vec<usize> {
+        let search = form.search.trim().to_ascii_lowercase();
         self.versions
             .iter()
-            .filter(|v| {
-                if !search.is_empty() && !v.id.to_lowercase().contains(&search) {
+            .enumerate()
+            .filter(|(_, v)| {
+                if !search.is_empty() && !contains_ignore_ascii_case(&v.id, &search) {
                     return false;
                 }
                 match v.kind.as_str() {
@@ -4756,6 +5346,7 @@ impl Launcher {
                     _ => form.filter_snapshots,
                 }
             })
+            .map(|(index, _)| index)
             .collect()
     }
 
@@ -5371,7 +5962,10 @@ impl Launcher {
                             self.java_test_status = None;
                             let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
                             thread::spawn(move || {
-                                let (ok, status) = test_java_executable(&exec);
+                                let (ok, status) = std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| test_java_executable(&exec)),
+                                )
+                                .unwrap_or_else(|_| (false, "The Java test stopped unexpectedly.".to_owned()));
                                 let _ = tx.send(Event::JavaTestFinished(id, ok, status));
                                 ctx.request_repaint();
                             });
@@ -5567,8 +6161,9 @@ impl Launcher {
             ui.vertical(|ui| {
                 ui.set_width(130.0);
                 if ui.add_sized([128.0, 24.0], egui::Button::new("Add Microsoft")).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://login.live.com/oauth20_authorize.srf"));
-                    self.flash = "Opened Microsoft login in your default browser.".into();
+                    self.show_error(anyhow::anyhow!(
+                        "Microsoft sign-in is not available in this build. Use “Add Offline” instead."
+                    ));
                 }
                 if ui.add_sized([128.0, 24.0], egui::Button::new("Add Offline")).clicked() {
                     self.show_offline_account_input = true;
@@ -5907,7 +6502,9 @@ impl Launcher {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().button_padding = vec2(12.0, 4.0);
                 if ui.button("Close").clicked() {
-                    close_dialog = true;
+                    // Closing used to throw away unsaved notes without a word.
+                    // Save them first; stay open if saving fails (the error is shown).
+                    close_dialog = !notes.dirty() || self.save_notes(instance, notes);
                 }
                 let is_running = self.launcher_cancel.is_some();
                 if ui
@@ -5994,11 +6591,11 @@ impl Launcher {
                     ui.heading("Version");
                     ui.separator();
                     ui.add_space(2.0);
-                    let comps = components(instance).unwrap_or_default();
+                    let comps = self.cached_components(instance);
                     if self.editor_selected_component.is_none() && !comps.is_empty() {
                         self.editor_selected_component = Some(0);
                     }
-                    let filter = self.editor_search.to_lowercase();
+                    let filter = self.editor_search.to_ascii_lowercase();
                     let scroll_h = (height - 80.0).max(80.0);
 
                     // Table Header
@@ -6018,8 +6615,8 @@ impl Launcher {
                             let table_w = left_width - 8.0;
                             for (idx, (name, version)) in comps.iter().enumerate() {
                                 if !filter.is_empty()
-                                    && !name.to_lowercase().contains(&filter)
-                                    && !version.to_lowercase().contains(&filter)
+                                    && !contains_ignore_ascii_case(name, &filter)
+                                    && !contains_ignore_ascii_case(version, &filter)
                                 {
                                     continue;
                                 }
@@ -6150,9 +6747,8 @@ impl Launcher {
                             if ui.add_sized([btn_w, 24.0], egui::Button::new("Reload")).clicked() {
                                 self.reload();
                             }
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("Download all")).clicked() {
-                                self.flash = "Downloading missing libraries...".into();
-                            }
+                            ui.add_enabled(false, egui::Button::new("Download all").min_size(vec2(btn_w, 24.0)))
+                                .on_disabled_hover_text("Not available in this build.");
                         });
                     });
             });
@@ -6171,11 +6767,16 @@ impl Launcher {
                 if ui.button("Clear").clicked() {
                     self.log.clear();
                 }
-                if ui.button("Upload").clicked() {
-                    self.flash = "Uploaded log to paste service.".into();
-                }
+                ui.add_enabled(false, egui::Button::new("Upload"))
+                    .on_disabled_hover_text("Uploading logs is not available in this build.");
                 if ui.button("Copy").clicked() {
-                    let text = self.log.iter().cloned().collect::<Vec<_>>().join("\n");
+                    let mut text = String::with_capacity(self.log.iter().map(|line| line.len() + 1).sum());
+                    for (index, line) in self.log.iter().enumerate() {
+                        if index > 0 {
+                            text.push('\n');
+                        }
+                        text.push_str(line);
+                    }
                     ui.ctx().copy_text(text);
                     self.flash = "Log copied to clipboard.".into();
                 }
@@ -6184,7 +6785,7 @@ impl Launcher {
 
         ui.add_space(4.0);
         let log_h = (height - 75.0).max(60.0);
-        let filter = self.editor_log_search.to_lowercase();
+        let filter = self.editor_log_search.to_ascii_lowercase();
 
         let log_resp = egui::Frame::new()
             .fill(Color32::from_rgb(18, 18, 18))
@@ -6201,7 +6802,7 @@ impl Launcher {
                     let matching: Vec<&String> = if filter.is_empty() {
                         self.log.iter().collect()
                     } else {
-                        self.log.iter().filter(|l| l.to_lowercase().contains(&filter)).collect()
+                        self.log.iter().filter(|l| contains_ignore_ascii_case(l, &filter)).collect()
                     };
                     let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(15.0);
                     let count = matching.len();
@@ -6214,14 +6815,12 @@ impl Launcher {
                             for idx in row_range {
                                 let Some(line) = matching.get(idx) else { continue };
                                 let color = if self.editor_log_color_lines {
-                                    if line.contains("[ERROR]") || line.contains("[FATAL]") {
-                                        Color32::from_rgb(255, 85, 85)
-                                    } else if line.contains("[WARN]") {
-                                        Color32::from_rgb(255, 170, 0)
-                                    } else if line.contains("[DEBUG]") {
-                                        Color32::from_rgb(85, 255, 255)
-                                    } else {
-                                        Color32::from_rgb(215, 215, 215)
+                                    use minecraft::LogLevel;
+                                    match LogLevel::guess(line, LogLevel::Unknown) {
+                                        LogLevel::Error | LogLevel::Fatal => Color32::from_rgb(255, 85, 85),
+                                        LogLevel::Warning => Color32::from_rgb(255, 170, 0),
+                                        LogLevel::Debug => Color32::from_rgb(85, 255, 255),
+                                        _ => Color32::from_rgb(215, 215, 215),
                                     }
                                 } else {
                                     Color32::from_rgb(215, 215, 215)
@@ -6259,8 +6858,7 @@ impl Launcher {
     }
 
     fn editor_mods_tab(&mut self, ui: &mut Ui, instance: &Instance, height: f32) {
-        let mods_path = instance_folder(instance, "mods").unwrap_or_else(|_| instance.path.join(".minecraft/mods"));
-        let entries = folder_file_entries(&mods_path).unwrap_or_default();
+        let (mods_path, entries) = self.folder_listing(ui.ctx(), instance, "mods");
         let total = entries.len();
         let enabled_count = entries.iter().filter(|e| !e.name.ends_with(".disabled")).count();
 
@@ -6280,7 +6878,7 @@ impl Launcher {
                         ui.add_space(4.0);
                     }
 
-                    let filter = self.editor_search.to_lowercase();
+                    let filter = self.editor_search.to_ascii_lowercase();
                     egui::ScrollArea::vertical()
                         .id_salt("editor_mods_scroll")
                         .auto_shrink([false, false])
@@ -6296,23 +6894,22 @@ impl Launcher {
                                     ui.strong("Last Modified");
                                     ui.end_row();
 
-                                    for entry in &entries {
-                                        if !filter.is_empty() && !entry.name.to_lowercase().contains(&filter) {
+                                    for entry in entries.iter() {
+                                        if !filter.is_empty() && !contains_ignore_ascii_case(&entry.name, &filter) {
                                             continue;
                                         }
 
                                         let mut enabled = !entry.name.ends_with(".disabled");
 
                                         if ui.checkbox(&mut enabled, "").changed() {
-                                            let destination = if enabled {
-                                                entry.path.with_extension("")
-                                            } else {
-                                                let mut disabled_name = entry.name.clone();
-                                                disabled_name.push_str(".disabled");
-                                                entry.path.with_file_name(disabled_name)
-                                            };
-                                            if let Err(e) = fs::rename(&entry.path, &destination) {
-                                                self.show_error(e.into());
+                                            match set_resource_enabled(&entry.path, enabled) {
+                                                Ok(new_path) => {
+                                                    if self.editor_selected_item.as_ref() == Some(&entry.path) {
+                                                        self.editor_selected_item = Some(new_path);
+                                                    }
+                                                    self.io_cache.invalidate();
+                                                }
+                                                Err(error) => self.show_error(error),
                                             }
                                         }
 
@@ -6366,15 +6963,15 @@ impl Launcher {
                             if ui.add_sized([btn_w, 24.0], egui::Button::new(dl_label)).clicked() {
                                 self.editor_show_mod_downloader = !self.editor_show_mod_downloader;
                             }
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("Check for Updates ▾")).clicked() {
-                                self.flash = "Checking mod updates...".into();
-                            }
+                            ui.add_enabled(false, egui::Button::new("Check for Updates ▾").min_size(vec2(btn_w, 24.0)))
+                                .on_disabled_hover_text("Not available in this build.");
                             ui.add_sized([btn_w, 24.0], egui::Button::new("Change Version")).clicked();
                             if ui.add_sized([btn_w, 24.0], egui::Button::new("Add File")).clicked()
                                 && let Some(picked) = rfd::FileDialog::new()
                                     .add_filter("Mods (*.jar;*.zip)", &["jar", "zip"])
                                     .pick_file()
                                 {
+                                    self.io_cache.invalidate();
                                     if let Err(e) = add_resource(&picked, &mods_path) {
                                         self.show_error(e);
                                     } else {
@@ -6385,26 +6982,22 @@ impl Launcher {
                             ui.separator();
 
                             let has_sel = self.editor_selected_item.is_some();
-                            if ui.add_enabled(has_sel, egui::Button::new("Remove").min_size(vec2(btn_w, 24.0))).clicked()
-                                && let Some(target) = self.editor_selected_item.take() {
-                                    let _ = fs::remove_file(target);
+                            if ui.add_enabled(has_sel, egui::Button::new("Remove").min_size(vec2(btn_w, 24.0))).clicked() {
+                                self.remove_selected_item();
+                            }
+                            for (label, enable) in [("Enable", true), ("Disable", false)] {
+                                if ui.add_enabled(has_sel, egui::Button::new(label).min_size(vec2(btn_w, 24.0))).clicked()
+                                    && let Some(target) = self.editor_selected_item.clone()
+                                {
+                                    match set_resource_enabled(&target, enable) {
+                                        Ok(new_path) => {
+                                            self.editor_selected_item = Some(new_path);
+                                            self.io_cache.invalidate();
+                                        }
+                                        Err(error) => self.show_error(error),
+                                    }
                                 }
-                            if ui.add_enabled(has_sel, egui::Button::new("Enable").min_size(vec2(btn_w, 24.0))).clicked()
-                                && let Some(target) = &self.editor_selected_item
-                                    && target.to_string_lossy().ends_with(".disabled") {
-                                        let dest = target.with_extension("");
-                                        let _ = fs::rename(target, &dest);
-                                        self.editor_selected_item = Some(dest);
-                                    }
-                            if ui.add_enabled(has_sel, egui::Button::new("Disable").min_size(vec2(btn_w, 24.0))).clicked()
-                                && let Some(target) = &self.editor_selected_item
-                                    && !target.to_string_lossy().ends_with(".disabled") {
-                                        let mut disabled_name = target.file_name().unwrap_or_default().to_os_string();
-                                        disabled_name.push(".disabled");
-                                        let dest = target.with_file_name(disabled_name);
-                                        let _ = fs::rename(target, &dest);
-                                        self.editor_selected_item = Some(dest);
-                                    }
+                            }
 
                             ui.separator();
 
@@ -6442,8 +7035,7 @@ impl Launcher {
         ext: &str,
         height: f32,
     ) {
-        let pack_path = instance_folder(instance, folder).unwrap_or_else(|_| instance.path.join(format!(".minecraft/{folder}")));
-        let entries = folder_file_entries(&pack_path).unwrap_or_default();
+        let (pack_path, entries) = self.folder_listing(ui.ctx(), instance, folder);
         let total = entries.len();
         let enabled_count = entries.iter().filter(|e| !e.name.ends_with(".disabled")).count();
 
@@ -6458,7 +7050,7 @@ impl Launcher {
                     ui.label(format!("{total} installed, {enabled_count} enabled"));
                     ui.add_space(2.0);
 
-                    let filter = self.editor_search.to_lowercase();
+                    let filter = self.editor_search.to_ascii_lowercase();
                     egui::ScrollArea::vertical()
                         .id_salt(format!("editor_{folder}_scroll"))
                         .auto_shrink([false, false])
@@ -6474,23 +7066,22 @@ impl Launcher {
                                     ui.strong("Last Modified");
                                     ui.end_row();
 
-                                    for entry in &entries {
-                                        if !filter.is_empty() && !entry.name.to_lowercase().contains(&filter) {
+                                    for entry in entries.iter() {
+                                        if !filter.is_empty() && !contains_ignore_ascii_case(&entry.name, &filter) {
                                             continue;
                                         }
 
                                         let mut enabled = !entry.name.ends_with(".disabled");
 
                                         if ui.checkbox(&mut enabled, "").changed() {
-                                            let destination = if enabled {
-                                                entry.path.with_extension("")
-                                            } else {
-                                                let mut disabled_name = entry.name.clone();
-                                                disabled_name.push_str(".disabled");
-                                                entry.path.with_file_name(disabled_name)
-                                            };
-                                            if let Err(e) = fs::rename(&entry.path, &destination) {
-                                                self.show_error(e.into());
+                                            match set_resource_enabled(&entry.path, enabled) {
+                                                Ok(new_path) => {
+                                                    if self.editor_selected_item.as_ref() == Some(&entry.path) {
+                                                        self.editor_selected_item = Some(new_path);
+                                                    }
+                                                    self.io_cache.invalidate();
+                                                }
+                                                Err(error) => self.show_error(error),
                                             }
                                         }
 
@@ -6543,6 +7134,7 @@ impl Launcher {
                                     .add_filter(label, &[ext])
                                     .pick_file()
                                 {
+                                    self.io_cache.invalidate();
                                     if let Err(e) = add_resource(&picked, &pack_path) {
                                         self.show_error(e);
                                     } else {
@@ -6553,26 +7145,22 @@ impl Launcher {
                             ui.separator();
 
                             let has_sel = self.editor_selected_item.is_some();
-                            if ui.add_enabled(has_sel, egui::Button::new("Remove").min_size(vec2(btn_w, 24.0))).clicked()
-                                && let Some(target) = self.editor_selected_item.take() {
-                                    let _ = fs::remove_file(target);
+                            if ui.add_enabled(has_sel, egui::Button::new("Remove").min_size(vec2(btn_w, 24.0))).clicked() {
+                                self.remove_selected_item();
+                            }
+                            for (label, enable) in [("Enable", true), ("Disable", false)] {
+                                if ui.add_enabled(has_sel, egui::Button::new(label).min_size(vec2(btn_w, 24.0))).clicked()
+                                    && let Some(target) = self.editor_selected_item.clone()
+                                {
+                                    match set_resource_enabled(&target, enable) {
+                                        Ok(new_path) => {
+                                            self.editor_selected_item = Some(new_path);
+                                            self.io_cache.invalidate();
+                                        }
+                                        Err(error) => self.show_error(error),
+                                    }
                                 }
-                            if ui.add_enabled(has_sel, egui::Button::new("Enable").min_size(vec2(btn_w, 24.0))).clicked()
-                                && let Some(target) = &self.editor_selected_item
-                                    && target.to_string_lossy().ends_with(".disabled") {
-                                        let dest = target.with_extension("");
-                                        let _ = fs::rename(target, &dest);
-                                        self.editor_selected_item = Some(dest);
-                                    }
-                            if ui.add_enabled(has_sel, egui::Button::new("Disable").min_size(vec2(btn_w, 24.0))).clicked()
-                                && let Some(target) = &self.editor_selected_item
-                                    && !target.to_string_lossy().ends_with(".disabled") {
-                                        let mut disabled_name = target.file_name().unwrap_or_default().to_os_string();
-                                        disabled_name.push(".disabled");
-                                        let dest = target.with_file_name(disabled_name);
-                                        let _ = fs::rename(target, &dest);
-                                        self.editor_selected_item = Some(dest);
-                                    }
+                            }
 
                             ui.separator();
 
@@ -6700,9 +7288,7 @@ impl Launcher {
     }
 
     fn editor_screenshots_tab(&mut self, ui: &mut Ui, instance: &Instance, height: f32) {
-        let shots_path = instance_folder(instance, "screenshots")
-            .unwrap_or_else(|_| instance.path.join(".minecraft/screenshots"));
-        let entries = folder_file_entries(&shots_path).unwrap_or_default();
+        let (shots_path, entries) = self.folder_listing(ui.ctx(), instance, "screenshots");
         let total = entries.len();
 
         ui.horizontal(|ui| {
@@ -6719,7 +7305,7 @@ impl Launcher {
                     if entries.is_empty() {
                         ui.label("No screenshots captured yet. Press F2 in-game to take screenshots.");
                     } else {
-                        let filter = self.editor_search.to_lowercase();
+                        let filter = self.editor_search.to_ascii_lowercase();
                         egui::ScrollArea::vertical()
                             .id_salt("editor_screenshots_scroll")
                             .auto_shrink([false, false])
@@ -6734,8 +7320,8 @@ impl Launcher {
                                         ui.strong("Date Modified");
                                         ui.end_row();
 
-                                        for entry in &entries {
-                                            if !filter.is_empty() && !entry.name.to_lowercase().contains(&filter) {
+                                        for entry in entries.iter() {
+                                            if !filter.is_empty() && !contains_ignore_ascii_case(&entry.name, &filter) {
                                                 continue;
                                             }
 
@@ -6776,9 +7362,8 @@ impl Launcher {
                             let btn_w = 132.0;
 
                             let has_sel = self.editor_selected_item.is_some();
-                            if ui.add_enabled(has_sel, egui::Button::new("Upload").min_size(vec2(btn_w, 24.0))).clicked() {
-                                self.flash = "Uploaded screenshot.".into();
-                            }
+                            ui.add_enabled(false, egui::Button::new("Upload").min_size(vec2(btn_w, 24.0)))
+                                .on_disabled_hover_text("Uploading screenshots is not available in this build.");
                             if ui.add_enabled(has_sel, egui::Button::new("Copy Image").min_size(vec2(btn_w, 24.0))).clicked()
                                 && let Some(target) = &self.editor_selected_item {
                                     ui.ctx().copy_text(target.display().to_string());
@@ -6789,11 +7374,11 @@ impl Launcher {
                                     ui.ctx().copy_text(target.display().to_string());
                                     self.flash = "File path copied to clipboard.".into();
                                 }
-                            if ui.add_enabled(has_sel, egui::Button::new("Delete").min_size(vec2(btn_w, 24.0))).clicked()
-                                && let Some(target) = self.editor_selected_item.take() {
-                                    let _ = fs::remove_file(target);
-                                }
-                            ui.add_enabled(has_sel, egui::Button::new("Rename").min_size(vec2(btn_w, 24.0))).clicked();
+                            if ui.add_enabled(has_sel, egui::Button::new("Delete").min_size(vec2(btn_w, 24.0))).clicked() {
+                                self.remove_selected_item();
+                            }
+                            ui.add_enabled(false, egui::Button::new("Rename").min_size(vec2(btn_w, 24.0)))
+                                .on_disabled_hover_text("Not available in this build.");
 
                             ui.separator();
 
@@ -6893,65 +7478,57 @@ impl Launcher {
         ui.heading("Other Logs");
         ui.separator();
         ui.add_space(4.0);
-        let game_dir = instance.checked_game_dir().unwrap_or_else(|_| instance.path.clone());
-        let logs_folder = game_dir.join("logs");
-        let crash_folder = game_dir.join("crash-reports");
-
-        let mut log_files = Vec::new();
-        if let Ok(entries) = folder_entries(&logs_folder) {
-            for e in entries {
-                if let Some(name) = e.file_name() {
-                    log_files.push((format!("logs/{}", name.to_string_lossy()), e));
-                }
-            }
-        }
-        if let Ok(entries) = folder_entries(&crash_folder) {
-            for e in entries {
-                if let Some(name) = e.file_name() {
-                    log_files.push((format!("crash-reports/{}", name.to_string_lossy()), e));
-                }
-            }
-        }
+        let (logs_folder, log_entries) = self.folder_listing(ui.ctx(), instance, "logs");
+        let (_, crash_entries) = self.folder_listing(ui.ctx(), instance, "crash-reports");
+        let has_logs = !log_entries.is_empty() || !crash_entries.is_empty();
 
         ui.horizontal(|ui| {
             let selected_label = self
                 .editor_selected_log_file
                 .as_deref()
-                .unwrap_or({
-                    if log_files.is_empty() {
-                        "No log files found"
-                    } else {
-                        "Select a log file"
-                    }
-                });
+                .unwrap_or(if has_logs { "Select a log file" } else { "No log files found" });
 
             egui::ComboBox::from_id_salt("other_logs_combo")
                 .selected_text(selected_label)
                 .width(220.0)
                 .show_ui(ui, |ui| {
-                    for (label, path) in &log_files {
-                        let is_sel = self.editor_selected_log_file.as_deref() == Some(label.as_str());
-                        if ui.selectable_label(is_sel, label).clicked() {
-                            self.editor_selected_log_file = Some(label.clone());
-                            self.editor_selected_item = Some(path.clone());
+                    for (prefix, entries) in [("logs", &log_entries), ("crash-reports", &crash_entries)] {
+                        for entry in entries.iter() {
+                            let label = format!("{prefix}/{}", entry.name);
+                            let is_sel = self.editor_selected_log_file.as_deref() == Some(label.as_str());
+                            if ui.selectable_label(is_sel, &label).clicked() {
+                                self.editor_selected_item = Some(entry.path.clone());
+                                self.editor_selected_log_file = Some(label);
+                            }
                         }
                     }
                 });
 
             let has_sel = self.editor_selected_item.is_some();
-            if ui.add_enabled(has_sel, egui::Button::new("Delete Selected")).clicked()
-                && let Some(target) = self.editor_selected_item.take() {
-                    let _ = fs::remove_file(target);
+            if ui.add_enabled(has_sel, egui::Button::new("Delete Selected")).clicked() {
+                self.remove_selected_item();
+                if self.editor_selected_item.is_none() {
                     self.editor_selected_log_file = None;
-        self.editor_cached_other_log = None;
+                    self.editor_cached_other_log = None;
                 }
+            }
             if ui.button("Delete All").clicked() {
-                for (_, path) in &log_files {
-                    let _ = fs::remove_file(path);
+                let mut failures = Vec::new();
+                for entry in log_entries.iter().chain(crash_entries.iter()) {
+                    if let Err(error) = fs::remove_file(&entry.path) {
+                        failures.push(format!("{}: {error}", entry.name));
+                    }
                 }
+                self.io_cache.invalidate();
                 self.editor_selected_item = None;
                 self.editor_selected_log_file = None;
-        self.editor_cached_other_log = None;
+                self.editor_cached_other_log = None;
+                if !failures.is_empty() {
+                    self.show_error(anyhow::anyhow!(
+                        "Some files could not be removed:\n{}",
+                        failures.join("\n")
+                    ));
+                }
             }
         });
 
@@ -6960,15 +7537,22 @@ impl Launcher {
             ui.checkbox(&mut self.editor_log_keep_updating, "Keep updating");
             ui.checkbox(&mut self.editor_log_wrap_lines, "Wrap lines");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Upload").clicked() {
-                    self.flash = "Uploaded log to paste service.".into();
-                }
+                ui.add_enabled(false, egui::Button::new("Upload"))
+                    .on_disabled_hover_text("Uploading logs is not available in this build.");
                 if ui.button("Copy").clicked()
-                    && let Some(path) = &self.editor_selected_item
-                        && let Ok(content) = fs::read_to_string(path) {
+                    && let Some(path) = self.editor_selected_item.clone()
+                {
+                    match fs::read_to_string(&path) {
+                        Ok(content) => {
                             ui.ctx().copy_text(content);
                             self.flash = "Log copied to clipboard.".into();
                         }
+                        Err(error) => {
+                            let context = format!("Reading {}", path.display());
+                            self.show_error(anyhow::Error::from(error).context(context));
+                        }
+                    }
+                }
                 if ui.button("Open Folder").clicked() {
                     self.open(&logs_folder);
                 }
@@ -6977,56 +7561,67 @@ impl Launcher {
 
         ui.add_space(4.0);
         let log_h = (height - 110.0).max(60.0);
-        let filter = self.editor_log_search.to_lowercase();
+        let filter = self.editor_log_search.to_ascii_lowercase();
 
+        match self.editor_selected_item.clone() {
+            Some(path) => self.refresh_other_log(ui.ctx(), &path),
+            None => self.editor_cached_other_log = None,
+        }
+
+        let wrap_lines = self.editor_log_wrap_lines;
+        let keep_updating = self.editor_log_keep_updating;
         let log_resp = egui::Frame::new()
             .fill(Color32::from_rgb(18, 18, 18))
             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 45, 45)))
             .corner_radius(4.0)
             .inner_margin(Margin::same(6))
-            .show(ui, |ui| {
-                if let Some(path) = &self.editor_selected_item {
-                    let needs_reload = match &self.editor_cached_other_log {
-                        Some((cached_path, _)) => cached_path != path,
-                        None => true,
-                    };
-                    if needs_reload {
-                        let lines = fs::read_to_string(path)
-                            .map(|content| content.lines().map(String::from).collect::<Vec<_>>())
-                            .unwrap_or_default();
-                        self.editor_cached_other_log = Some((path.clone(), lines));
-                    }
-                    if let Some((_, lines)) = &self.editor_cached_other_log {
-                        let matching: Vec<&String> = if filter.is_empty() {
-                            lines.iter().collect()
-                        } else {
-                            lines.iter().filter(|l| l.to_lowercase().contains(&filter)).collect()
-                        };
-                        let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(15.0);
-                        let count = matching.len();
-                        egui::ScrollArea::both()
-                            .id_salt("other_log_view_scroll")
-                            .auto_shrink([false, false])
-                            .stick_to_bottom(self.editor_log_keep_updating)
-                            .max_height(log_h)
-                            .show_rows(ui, row_h, count, |ui, row_range| {
-                                for idx in row_range {
-                                    let Some(line) = matching.get(idx) else { continue };
-                                    let rich = RichText::new(*line)
-                                        .monospace()
-                                        .color(Color32::from_rgb(215, 215, 215));
-                                    if self.editor_log_wrap_lines {
-                                        ui.label(rich);
-                                    } else {
-                                        ui.add(egui::Label::new(rich).truncate());
-                                    }
-                                }
-                            });
-                    } else {
-                        ui.label("Could not read selected log file.");
-                    }
-                } else {
+            .show(ui, |ui| match &mut self.editor_cached_other_log {
+                None => {
                     ui.colored_label(Color32::from_gray(140), "Select a log file above to view its contents.");
+                }
+                Some(cached) => {
+                    if let Some(error) = &cached.error {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            format!("Could not read the selected log file: {error}"),
+                        );
+                        return;
+                    }
+                    if cached.truncated {
+                        ui.label(RichText::new("Only the last 4 MiB of this file is shown.").weak());
+                    }
+                    // The search result is memoised, so typing in the box does not rescan
+                    // every line on every frame.
+                    cached.update_matches(&filter);
+                    let cached = &*cached;
+                    let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(15.0);
+                    let count = if filter.is_empty() { cached.lines.len() } else { cached.matches.len() };
+                    egui::ScrollArea::both()
+                        .id_salt("other_log_view_scroll")
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(keep_updating)
+                        .max_height(log_h)
+                        .show_rows(ui, row_h, count, |ui, row_range| {
+                            for idx in row_range {
+                                let line_index = if filter.is_empty() {
+                                    idx
+                                } else {
+                                    match cached.matches.get(idx) {
+                                        Some(&line_index) => line_index,
+                                        None => continue,
+                                    }
+                                };
+                                let Some(line) = cached.lines.get(line_index) else { continue };
+                                let rich = RichText::new(line.as_str())
+                                    .monospace()
+                                    .color(Color32::from_rgb(215, 215, 215));
+                                if wrap_lines {
+                                    ui.label(rich);
+                                } else {
+                                    ui.add(egui::Label::new(rich).truncate());
+                                }
+                            }
+                        });
                 }
             });
 
@@ -7123,10 +7718,10 @@ impl Launcher {
     fn loader_settings(&mut self, ui: &mut Ui, instance: &Instance) {
         ui.add_space(9.0);
         ui.separator();
-        let has_loader = match has_installed_loader(instance) {
-            Ok(found) => found,
+        let has_loader = match self.cached_loader_info(instance) {
+            Ok((found, _)) => found,
             Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
+                ui.colored_label(ui.visuals().error_fg_color, error);
                 return;
             }
         };
@@ -7154,7 +7749,7 @@ impl Launcher {
                         instance.version.clone(),
                     );
                     thread::spawn(move || {
-                        let result = minecraft::loader_versions(uid, &version);
+                        let result = run_guarded(|| minecraft::loader_versions(uid, &version));
                         let _ = tx.send(Event::LoaderVersions(id, result));
                         ctx.request_repaint();
                     });
@@ -7247,14 +7842,14 @@ impl Launcher {
         if !self.mods.visible {
             return;
         }
-        let loader = match installed_loader(instance) {
-            Ok(Some(loader)) => loader,
-            Ok(None) => {
+        let loader = match self.cached_loader_info(instance) {
+            Ok((_, Some(loader))) => loader,
+            Ok((_, None)) => {
                 ui.label("Install Fabric or Quilt on the Version page to download compatible mods.");
                 return;
             }
             Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
+                ui.colored_label(ui.visuals().error_fg_color, error);
                 return;
             }
         };
@@ -7281,7 +7876,7 @@ impl Launcher {
                     self.mods.query.clone(),
                 );
                 thread::spawn(move || {
-                    let result = modrinth::search(&query, &version, loader);
+                    let result = run_guarded(|| modrinth::search(&query, &version, loader));
                     let _ = tx.send(Event::ModResults(id, result));
                     ctx.request_repaint();
                 });
@@ -7320,7 +7915,7 @@ impl Launcher {
             self.mods.installing = true;
             let (tx, ctx, instance) = (self.tx.clone(), ui.ctx().clone(), instance.clone());
             thread::spawn(move || {
-                let result = modrinth::install(&instance, &project_id, loader);
+                let result = run_guarded(|| modrinth::install(&instance, &project_id, loader));
                 let _ = tx.send(Event::ModInstalled(result));
                 ctx.request_repaint();
             });
@@ -7333,6 +7928,7 @@ impl eframe::App for Launcher {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.process_forwarded_startup(ctx);
         self.events(ctx);
+        self.flush_pending_saves(ctx, false);
         if !self.shell_busy() && let Some(id) = self.pending_instance_editor.take() {
             self.show_instance_on_startup(ctx, id);
         }
@@ -7380,7 +7976,7 @@ impl eframe::App for Launcher {
         if !self.preferences.hide_instance_toolbar {
             egui::SidePanel::right("instance_toolbar")
                 .resizable(false)
-                .exact_width(114.0)
+                .exact_width(98.0)
                 .frame(
                     Frame::new()
                         .fill(if ctx.style().visuals.dark_mode {
@@ -7444,21 +8040,9 @@ fn dialog_buttons<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
+/// Same footer as `dialog_buttons`; kept as a separate name for the three-button dialogs.
 fn dialog_buttons_3<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(6.0);
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), 26.0),
-        Layout::right_to_left(Align::Center),
-        |ui| {
-            ui.spacing_mut().button_padding = vec2(14.0, 4.0);
-            ui.spacing_mut().interact_size.x = 75.0;
-            ui.spacing_mut().interact_size.y = 24.0;
-            add(ui)
-        },
-    )
-    .inner
+    dialog_buttons(ui, add)
 }
 
 fn format_playtime(seconds: i64, hours_only: bool) -> String {
@@ -7496,6 +8080,66 @@ fn format_date(iso: &str) -> String {
         return format!("{day}-{month}-{year}");
     }
     iso.to_string()
+}
+
+fn load_system_cjk_fonts() -> Vec<(&'static str, Vec<u8>)> {
+    let mut fonts = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        let font_dir = Path::new(&windir).join("Fonts");
+        for candidate in ["msyh.ttc", "msyh.ttf", "simsun.ttc", "malgun.ttf", "msgothic.ttc", "meiryo.ttc"] {
+            let path = font_dir.join(candidate);
+            if path.exists()
+                && let Ok(data) = fs::read(&path)
+            {
+                fonts.push((candidate, data));
+                if candidate.starts_with("msyh") {
+                    let malgun_path = font_dir.join("malgun.ttf");
+                    if malgun_path.exists() && let Ok(malgun_data) = fs::read(&malgun_path) {
+                        fonts.push(("malgun.ttf", malgun_data));
+                    }
+                }
+                break;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "/Library/Fonts/Arial Unicode.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        ] {
+            let path = Path::new(candidate);
+            if path.exists() && let Ok(data) = fs::read(path) {
+                fonts.push((candidate, data));
+                break;
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        for candidate in [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        ] {
+            let path = Path::new(candidate);
+            if path.exists() && let Ok(data) = fs::read(path) {
+                fonts.push((candidate, data));
+                break;
+            }
+        }
+    }
+    fonts
 }
 
 fn dialog_escape<T>(ctx: &Context, modal: &egui::ModalResponse<T>) -> bool {
@@ -7575,18 +8219,42 @@ fn java_test_executable(configured: &str) -> String {
 }
 
 fn test_java_executable(exec: &str) -> (bool, String) {
-    let output = match Command::new(exec).arg("-version").output() {
-        Ok(output) => output,
+    use std::process::Stdio;
+    const TIMEOUT: Duration = Duration::from_secs(15);
+    let mut child = match Command::new(exec)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
         Err(error) => return (false, format!("Failed to run '{exec}': {error}")),
     };
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (
+                    false,
+                    format!("Java did not respond within {} seconds.", TIMEOUT.as_secs()),
+                );
+            }
+            Err(error) => return (false, format!("Failed to wait for '{exec}': {error}")),
+        }
+    };
+    let stderr = read_pipe(child.stderr.take());
+    let stdout = read_pipe(child.stdout.take());
     let first_line = stderr.lines().chain(stdout.lines()).find(|line| !line.trim().is_empty());
-    if output.status.success() {
+    if status.success() {
         (true, format!("Test succeeded: {}", first_line.unwrap_or("Java detected")))
     } else {
         let detail = first_line.unwrap_or("non-zero exit status");
-        (false, format!("Java test failed ({}): {detail}", output.status))
+        (false, format!("Java test failed ({status}): {detail}"))
     }
 }
 
@@ -7985,7 +8653,7 @@ fn icon_button_impl(
     } else if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
         painter.rect_filled(rect, 3.0, visuals.bg_fill);
     }
-    let mut label_x = rect.left() + 4.0;
+    let mut label_x = rect.left() + 3.0;
     if let Some(icon) = artwork.glyphs.get(key) {
         let icon_x = if label.is_empty() {
             rect.center().x - icon_size / 2.0
@@ -8007,13 +8675,13 @@ fn icon_button_impl(
             egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
             icon_tint,
         );
-        label_x = icon_rect.right() + 5.0;
+        label_x = icon_rect.right() + 4.0;
     }
     if !label.is_empty() {
         let extra_right = match arrow {
-            DropdownArrow::SolidTriangleRight => 14.0,
-            DropdownArrow::OpenChevron => 12.0,
-            DropdownArrow::None => 4.0,
+            DropdownArrow::SolidTriangleRight => 12.0,
+            DropdownArrow::OpenChevron => 10.0,
+            DropdownArrow::None => 3.0,
         };
         let galley = egui::WidgetText::from(label).into_galley(
             ui,
@@ -8096,6 +8764,24 @@ fn open_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Best guess of the LWJGL version for a Minecraft version that lists no LWJGL component.
+fn guessed_lwjgl_version(mc_ver: &str) -> &'static str {
+    // Compare the minor version number: as a string prefix "1.2" also matches the
+    // 2012-era 1.2.x releases, which use LWJGL 2.
+    let minor = mc_ver
+        .strip_prefix("1.")
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|digits| digits.parse::<u32>().ok());
+    match minor {
+        Some(minor) if minor >= 20 => "3.4.3",
+        Some(minor) if minor >= 13 => "3.3.1",
+        Some(_) => "2.9.4-nightly-20150209",
+        // Year-based versions ("26.1") and 20xx snapshots.
+        None if mc_ver.starts_with('2') => "3.4.3",
+        None => "2.9.4-nightly-20150209",
+    }
+}
+
 fn components(instance: &Instance) -> Result<Vec<(String, String)>> {
     #[derive(Deserialize)]
     struct Pack {
@@ -8129,20 +8815,7 @@ fn components(instance: &Instance) -> Result<Vec<(String, String)>> {
     }
 
     if !has_lwjgl && !mc_ver.is_empty() {
-        let lwjgl_ver = if mc_ver.starts_with("1.2") || mc_ver.starts_with("2") {
-            "3.4.3"
-        } else if mc_ver.starts_with("1.13")
-            || mc_ver.starts_with("1.14")
-            || mc_ver.starts_with("1.15")
-            || mc_ver.starts_with("1.16")
-            || mc_ver.starts_with("1.17")
-            || mc_ver.starts_with("1.18")
-            || mc_ver.starts_with("1.19")
-        {
-            "3.3.1"
-        } else {
-            "2.9.4-nightly-20150209"
-        };
+        let lwjgl_ver = guessed_lwjgl_version(&mc_ver);
         let lwjgl_name = if lwjgl_ver.starts_with('3') {
             "LWJGL 3"
         } else {
@@ -8217,6 +8890,7 @@ fn instance_folder(instance: &Instance, name: &str) -> Result<PathBuf> {
     Ok(folder)
 }
 
+#[allow(dead_code)]
 fn folder_entries(folder: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
@@ -8540,5 +9214,121 @@ mod shell_layout_tests {
         });
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+
+    #[test]
+    fn log_sink_is_bounded_and_truncates_long_lines() {
+        let sink = LogSink::default();
+        for i in 0..(MAX_LOG_LINES * 3) {
+            sink.push(format!("line {i}"));
+        }
+        // Multi-byte characters must never be split when a line is cut.
+        sink.push("é".repeat(MAX_LOG_LINE_BYTES));
+        let mut drained = VecDeque::new();
+        sink.drain_into(&mut drained);
+        assert_eq!(drained.len(), MAX_LOG_LINES);
+        let last = drained.back().expect("a line was pushed");
+        assert!(last.ends_with('…'));
+        assert!(last.len() <= MAX_LOG_LINE_BYTES + '…'.len_utf8());
+        let mut again = VecDeque::new();
+        sink.drain_into(&mut again);
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn case_insensitive_search_does_not_need_allocation() {
+        assert!(contains_ignore_ascii_case("Fabric-Loader 0.15", "fabric"));
+        assert!(contains_ignore_ascii_case("anything", ""));
+        assert!(!contains_ignore_ascii_case("ab", "abc"));
+        assert!(!contains_ignore_ascii_case("", "a"));
+    }
+
+    #[test]
+    fn disabling_and_enabling_a_resource_never_overwrites_a_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let jar = dir.path().join("mod.jar");
+        fs::write(&jar, b"a")?;
+        let disabled = set_resource_enabled(&jar, false)?;
+        assert_eq!(disabled, dir.path().join("mod.jar.disabled"));
+        assert!(!jar.exists());
+        assert_eq!(set_resource_enabled(&disabled, false)?, disabled);
+        fs::write(&jar, b"b")?;
+        assert!(set_resource_enabled(&disabled, true).is_err());
+        assert_eq!(fs::read(&jar)?, b"b");
+        fs::remove_file(&jar)?;
+        assert_eq!(set_resource_enabled(&disabled, true)?, jar);
+        Ok(())
+    }
+
+    #[test]
+    fn log_viewer_only_loads_the_tail_of_huge_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let big = dir.path().join("big.log");
+        let line = "x".repeat(99) + "\n";
+        let mut data = String::new();
+        while (data.len() as u64) < MAX_VIEWED_LOG_BYTES + 10_000 {
+            data.push_str(&line);
+        }
+        fs::write(&big, &data)?;
+        let (lines, truncated) = read_log_tail(&big)?;
+        assert!(truncated);
+        assert!(lines.len() as u64 * 100 <= MAX_VIEWED_LOG_BYTES);
+        assert!(lines.iter().all(|line| line.len() == 99), "the partial first line is dropped");
+
+        let small = dir.path().join("small.log");
+        fs::write(&small, "a\nb\n")?;
+        assert_eq!(read_log_tail(&small)?, (vec!["a".to_owned(), "b".to_owned()], false));
+        assert!(read_log_tail(&dir.path().join("missing.log")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn log_search_results_are_memoised_per_filter() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a.log");
+        fs::write(&path, "INFO a\nERROR b\ninfo c\n")?;
+        let mut log = CachedLog::load(&path);
+        log.update_matches("info");
+        assert_eq!(log.matches, vec![0, 2]);
+        log.update_matches("error");
+        assert_eq!(log.matches, vec![1]);
+        log.update_matches("");
+        assert!(log.matches.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_panicking_worker_becomes_an_error_instead_of_a_hang() {
+        let failed: Result<()> = run_guarded(|| panic!("boom"));
+        assert!(failed.is_err());
+        assert_eq!(run_guarded(|| Ok(3)).expect("no panic"), 3);
+    }
+
+    #[test]
+    fn lwjgl_is_not_guessed_from_a_string_prefix() {
+        assert_eq!(guessed_lwjgl_version("1.2.5"), "2.9.4-nightly-20150209");
+        assert_eq!(guessed_lwjgl_version("1.12.2"), "2.9.4-nightly-20150209");
+        assert_eq!(guessed_lwjgl_version("1.16.5"), "3.3.1");
+        assert_eq!(guessed_lwjgl_version("1.20.1"), "3.4.3");
+        assert_eq!(guessed_lwjgl_version("1.21.4"), "3.4.3");
+        assert_eq!(guessed_lwjgl_version("26.1"), "3.4.3");
+        assert_eq!(guessed_lwjgl_version("b1.7.3"), "2.9.4-nightly-20150209");
+    }
+
+    #[test]
+    fn test_font_definitions_with_system_cjk() {
+        let ctx = egui::Context::default();
+        Launcher::configure_fonts(&ctx);
+        // Run a dummy frame to trigger font atlas building
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("丧尸围城 100 天 军备竞赛");
+            });
+        });
     }
 }

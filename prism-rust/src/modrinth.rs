@@ -1,6 +1,6 @@
 use crate::instances::Instance;
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::blocking::{Client, ClientBuilder, RequestBuilder, Response};
 use reqwest::{StatusCode, Url, redirect};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tempfile::NamedTempFile;
@@ -22,6 +23,10 @@ const PACK_SEARCH_LIMIT: usize = 25;
 const PACK_SEARCH_STEP: usize = 20;
 const PACK_ICON_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const PACK_ICON_MAX_DIMENSION: u32 = 1024;
+// Upper bound for any JSON body read into memory (search pages, version lists).
+const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
+// Slowest transfer rate a download must sustain before its timeout expires.
+const MIN_DOWNLOAD_BYTES_PER_SECOND: u64 = 256 * 1024;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Project {
@@ -158,29 +163,31 @@ impl PackFilters {
         json!(facets).to_string()
     }
 
-    fn matches_version(&self, version: &PackVersion) -> bool {
+    fn matches_version(&self, version: &PackVersion, wanted_game_versions: &[String]) -> bool {
         // ModrinthPackIndex.cpp ignores loader names it does not recognize.
-        let known_loaders = version.loaders.iter().filter(|loader| {
-            matches!(
-                loader.as_str(),
-                "neoforge" | "forge" | "cauldron" | "liteloader" | "fabric" | "quilt"
-            )
-        });
+        let mut known_loaders = version
+            .loaders
+            .iter()
+            .filter(|loader| {
+                matches!(
+                    loader.as_str(),
+                    "neoforge" | "forge" | "cauldron" | "liteloader" | "fabric" | "quilt"
+                )
+            })
+            .peekable();
         let matches_loader = self.loaders.is_empty()
-            || known_loaders.clone().next().is_none()
-            || known_loaders
-                .into_iter()
-                .any(|loader| self.loaders.contains(loader));
+            || known_loaders.peek().is_none()
+            || known_loaders.any(|loader| self.loaders.contains(loader));
         let matches_release = self.release_types.is_empty()
             || self.release_types.iter().any(|release| {
                 release
                     .eq_ignore_ascii_case(release_label(&version.version_type).unwrap_or("Unknown"))
             });
-        let matches_minecraft = self.minecraft_versions.is_empty()
-            || self.minecraft_versions.iter().any(|selected| {
-                let api_version = modrinth_game_version(selected);
-                version.game_versions.contains(&api_version)
-            });
+        // `wanted_game_versions` is converted to Modrinth's naming once per list, not once per version.
+        let matches_minecraft = wanted_game_versions.is_empty()
+            || wanted_game_versions
+                .iter()
+                .any(|wanted| version.game_versions.contains(wanted));
         matches_loader && matches_release && matches_minecraft
     }
 }
@@ -248,29 +255,37 @@ pub struct PackVersion {
 
 impl PackVersion {
     pub fn display_name(&self) -> String {
-        let minecraft = self
-            .game_versions
-            .iter()
-            .flat_map(|version| [launcher_game_version(version), version.clone()]);
-        let game_version = if minecraft
-            .clone()
-            .any(|version| self.name.contains(&version))
-        {
+        let names_game_version = self.game_versions.iter().any(|version| {
+            self.name.contains(version.as_str())
+                || self.name.contains(launcher_game_version(version).as_str())
+        });
+        let game_version = if names_game_version {
             String::new()
         } else {
-            minecraft
-                .into_iter()
-                .next()
-                .map_or_else(String::new, |version| format!(" for {version}"))
+            self.game_versions
+                .first()
+                .map_or_else(String::new, |version| {
+                    format!(" for {}", launcher_game_version(version))
+                })
         };
-        let version_number = if self.name.contains(&self.version_number) {
-            ""
+        let mut detail = if self.name.contains(&self.version_number) {
+            String::new()
         } else {
-            &self.version_number
+            self.version_number.clone()
         };
-        let release = release_label(&self.version_type)
-            .map_or_else(String::new, |label| format!(" [{label}]"));
-        format!("{}{game_version} — {version_number}{release}", self.name)
+        if let Some(label) = release_label(&self.version_type) {
+            if !detail.is_empty() {
+                detail.push(' ');
+            }
+            detail.push('[');
+            detail.push_str(label);
+            detail.push(']');
+        }
+        if detail.is_empty() {
+            format!("{}{game_version}", self.name)
+        } else {
+            format!("{}{game_version} — {detail}", self.name)
+        }
     }
 }
 
@@ -331,12 +346,10 @@ fn launcher_game_version(version: &str) -> String {
 }
 
 fn release_label(version_type: &str) -> Option<&'static str> {
-    match version_type.to_ascii_lowercase().as_str() {
-        "release" => Some("Release"),
-        "beta" => Some("Beta"),
-        "alpha" => Some("Alpha"),
-        _ => None,
-    }
+    [("release", "Release"), ("beta", "Beta"), ("alpha", "Alpha")]
+        .into_iter()
+        .find(|(name, _)| version_type.eq_ignore_ascii_case(name))
+        .map(|(_, label)| label)
 }
 
 pub fn search_packs(
@@ -345,7 +358,7 @@ pub fn search_packs(
     filters: &PackFilters,
     offset: usize,
 ) -> Result<PackSearchPage> {
-    search_packs_at(&client()?, API, query, sort, filters, offset)
+    search_packs_at(client()?, API, query, sort, filters, offset)
 }
 
 fn search_packs_at(
@@ -408,7 +421,7 @@ fn decode_pack_search<T: DeserializeOwned>(response: Response, action: &str) -> 
 pub fn pack_details(project_id: &str) -> Result<PackProject> {
     validate_identifier(project_id)?;
     decode_json(
-        request_pack_details(&client()?, API, project_id)?,
+        request_pack_details(client()?, API, project_id)?,
         "Modrinth modpack details",
     )
 }
@@ -422,7 +435,7 @@ fn request_pack_details(client: &Client, api: &str, project_id: &str) -> Result<
 
 pub fn pack_versions(project_id: &str, filters: &PackFilters) -> Result<Vec<PackVersion>> {
     validate_identifier(project_id)?;
-    pack_versions_at(&client()?, API, project_id, filters)
+    pack_versions_at(client()?, API, project_id, filters)
 }
 
 pub fn managed_pack_versions(project_id: &str) -> Result<Vec<PackVersion>> {
@@ -454,6 +467,11 @@ fn parse_pack_versions(
     project_id: &str,
     filters: &PackFilters,
 ) -> Vec<PackVersion> {
+    let wanted_game_versions: Vec<String> = filters
+        .minecraft_versions
+        .iter()
+        .map(|version| modrinth_game_version(version))
+        .collect();
     let mut versions: Vec<_> = results
         .into_iter()
         .filter_map(|value| serde_json::from_value::<PackVersion>(value).ok())
@@ -462,7 +480,7 @@ fn parse_pack_versions(
                 && !version.id.is_empty()
                 && !version.archive.url.is_empty()
                 && !version.game_versions.is_empty()
-                && filters.matches_version(version)
+                && filters.matches_version(version, &wanted_game_versions)
         })
         .collect();
     versions.sort_by(|left, right| right.date_published.cmp(&left.date_published));
@@ -574,7 +592,7 @@ pub fn download_pack_archive(
     );
     let response = pack_cdn_client()?
         .get(url)
-        .timeout(Duration::from_secs(300))
+        .timeout(download_timeout(Duration::from_secs(300), archive.size))
         .send()
         .map_err(reqwest::Error::without_url)
         .context("Download Modrinth modpack archive")?;
@@ -619,9 +637,9 @@ fn is_pack_cdn(url: &Url) -> bool {
         && url.password().is_none()
 }
 
-fn pack_cdn_client() -> Result<Client> {
-    client_builder()
-        .redirect(redirect::Policy::custom(|attempt| {
+fn pack_cdn_client() -> Result<&'static Client> {
+    shared_client(&CDN_CLIENT, "Set up the Modrinth CDN client", |builder| {
+        builder.redirect(redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 || !is_pack_cdn(attempt.url()) {
                 attempt.error(
                     "Modrinth redirect left the download origin or exceeded the redirect limit",
@@ -630,16 +648,14 @@ fn pack_cdn_client() -> Result<Client> {
                 attempt.follow()
             }
         }))
-        .build()
-        .context("Set up the Modrinth CDN client")
+    })
 }
 
 pub fn search(query: &str, minecraft: &str, loader: &str) -> Result<Vec<Project>> {
     let loader = mod_loader(loader)?;
-    ensure!(
-        !minecraft.trim().is_empty(),
-        "Select a Minecraft version first"
-    );
+    let minecraft = minecraft.trim();
+    ensure!(!minecraft.is_empty(), "Select a Minecraft version first");
+    let query = query.trim();
     let facets = json!([
         ["project_type:mod"],
         [format!("versions:{minecraft}")],
@@ -655,14 +671,13 @@ pub fn search(query: &str, minecraft: &str, loader: &str) -> Result<Vec<Project>
         ],
     ])
     .to_string();
-    let client = client()?;
     let results: SearchResults = get_json(
-        client.get(format!("{API}/search")).query(&[
-            ("query", query.trim()),
+        client()?.get(format!("{API}/search")).query(&[
+            ("query", query),
             ("facets", facets.as_str()),
             (
                 "index",
-                if query.trim().is_empty() {
+                if query.is_empty() {
                     "downloads"
                 } else {
                     "relevance"
@@ -679,7 +694,7 @@ pub fn install(instance: &Instance, project_id: &str, loader: &str) -> Result<St
     let loader = mod_loader(loader)?;
     let client = client()?;
     let mut plan = InstallPlan {
-        client: &client,
+        client,
         minecraft: &instance.version,
         loader,
         selected: HashMap::new(),
@@ -709,7 +724,7 @@ pub fn install(instance: &Instance, project_id: &str, loader: &str) -> Result<St
         if verify_existing(&target, file)? {
             continue;
         }
-        let temporary = download(&client, &mods, url, file)?;
+        let temporary = download(client, &mods, url, file)?;
         staged.push((temporary, target, file));
     }
 
@@ -955,7 +970,13 @@ fn admitted_download(file: &VersionFile, project_id: &str) -> Result<Url> {
         || stem
             .strip_prefix("COM")
             .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|suffix| suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9'));
+            .is_some_and(|suffix| {
+            let mut chars = suffix.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+            )
+        });
     ensure!(
         filename.len() > 4
             && !filename.starts_with('.')
@@ -1023,7 +1044,8 @@ fn verify_existing(target: &Path, file: &VersionFile) -> Result<bool> {
         "{} already exists with different contents",
         target.display()
     );
-    verify_contents(File::open(target)?, io::sink(), file).with_context(|| {
+    let existing = File::open(target).with_context(|| format!("Open {}", target.display()))?;
+    verify_contents(existing, io::sink(), file).with_context(|| {
         format!(
             "{} already exists with different contents",
             target.display()
@@ -1040,7 +1062,7 @@ fn download(
 ) -> Result<NamedTempFile> {
     let response = client
         .get(url)
-        .timeout(Duration::from_secs(180))
+        .timeout(download_timeout(Duration::from_secs(180), file.size))
         .send()
         .with_context(|| format!("Download {} from Modrinth", file.filename))?;
     ensure!(
@@ -1090,7 +1112,11 @@ fn verify_download(
     let mut buffer = [0; 64 * 1024];
     loop {
         progress(size)?;
-        let read = source.read(&mut buffer)?;
+        let read = match source.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).with_context(|| format!("Read {label} download")),
+        };
         if read == 0 {
             break;
         }
@@ -1108,7 +1134,9 @@ fn verify_download(
         if expected_sha512.is_some() {
             sha512.update(chunk);
         }
-        output.write_all(chunk)?;
+        output
+            .write_all(chunk)
+            .with_context(|| format!("Write {label} download"))?;
     }
     ensure!(
         size == expected_size
@@ -1121,19 +1149,47 @@ fn verify_download(
     Ok(())
 }
 
-fn client() -> Result<Client> {
-    client_builder()
-        .redirect(redirect::Policy::none())
-        .build()
-        .context("Set up the Modrinth client")
+static API_CLIENT: OnceLock<Client> = OnceLock::new();
+static CDN_CLIENT: OnceLock<Client> = OnceLock::new();
+
+/// The process-wide Modrinth API client.
+///
+/// A blocking reqwest client owns a worker thread, a connection pool and a TLS
+/// configuration. Building one per call spawned a thread and repeated the TLS
+/// handshake for every request (once per pack icon, for example), so each client
+/// is built once and shared.
+fn client() -> Result<&'static Client> {
+    shared_client(&API_CLIENT, "Set up the Modrinth client", |builder| {
+        builder.redirect(redirect::Policy::none())
+    })
 }
 
-fn client_builder() -> reqwest::blocking::ClientBuilder {
+fn shared_client(
+    cell: &'static OnceLock<Client>,
+    context: &'static str,
+    configure: impl FnOnce(ClientBuilder) -> ClientBuilder,
+) -> Result<&'static Client> {
+    if let Some(client) = cell.get() {
+        return Ok(client);
+    }
+    let client = configure(client_builder()).build().context(context)?;
+    // If another thread finished first, its client is kept and this one is dropped.
+    Ok(cell.get_or_init(|| client))
+}
+
+fn client_builder() -> ClientBuilder {
     Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
+}
+
+/// `base` plus enough time to move `size` bytes at `MIN_DOWNLOAD_BYTES_PER_SECOND`.
+/// reqwest's per-request timeout covers the whole body, so a flat limit would
+/// abort large downloads on slow connections.
+fn download_timeout(base: Duration, size: u64) -> Duration {
+    base.saturating_add(Duration::from_secs(size / MIN_DOWNLOAD_BYTES_PER_SECOND))
 }
 
 fn get_json<T: DeserializeOwned>(request: RequestBuilder, action: &str) -> Result<T> {
@@ -1147,9 +1203,23 @@ fn get_json<T: DeserializeOwned>(request: RequestBuilder, action: &str) -> Resul
 fn decode_json<T: DeserializeOwned>(response: Response, action: &str) -> Result<T> {
     let status = response.status();
     ensure!(status.is_success(), "{action} failed ({status})");
+    let declared = response.content_length();
+    ensure!(
+        declared.is_none_or(|size| size <= MAX_JSON_BYTES),
+        "{action} response exceeds the size limit"
+    );
+    // Never buffer more than the cap, whatever the server sends or claims.
+    let capacity = declared.map_or(0, |size| size.min(MAX_JSON_BYTES));
+    let mut body = Vec::with_capacity(capacity as usize);
     response
-        .json()
-        .with_context(|| format!("Read response for {action}"))
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_end(&mut body)
+        .with_context(|| format!("Read response for {action}"))?;
+    ensure!(
+        body.len() as u64 <= MAX_JSON_BYTES,
+        "{action} response exceeds the size limit"
+    );
+    serde_json::from_slice(&body).with_context(|| format!("Read response for {action}"))
 }
 
 #[cfg(test)]
@@ -1477,6 +1547,93 @@ mod tests {
         assert!(verify_contents(&b"bad data"[..], io::sink(), &file).is_err());
         file.filename = "../mod.jar".to_owned();
         assert!(admitted_download(&file, "pr0j3ct0").is_err());
+        for name in ["COM0.jar", "lpt9.jar", "NUL.tar.jar", "COM\u{b9}.jar"] {
+            file.filename = name.to_owned();
+            assert!(admitted_download(&file, "pr0j3ct0").is_err(), "{name}");
+        }
+        file.filename = "COM10.jar".to_owned();
+        assert!(admitted_download(&file, "pr0j3ct0").is_ok());
+    }
+
+    fn pack_version(name: &str, number: &str, kind: &str) -> PackVersion {
+        PackVersion {
+            id: "id".to_owned(),
+            project_id: "project".to_owned(),
+            name: name.to_owned(),
+            version_number: number.to_owned(),
+            version_type: kind.to_owned(),
+            date_published: String::new(),
+            game_versions: vec!["1.21-pre1".to_owned()],
+            loaders: Vec::new(),
+            changelog: None,
+            archive: PackArchive {
+                url: String::new(),
+                filename: String::new(),
+                size: 0,
+                sha1: None,
+                sha512: None,
+            },
+        }
+    }
+
+    #[test]
+    fn display_name_omits_empty_segments() {
+        assert_eq!(
+            pack_version("Pack", "", "release").display_name(),
+            "Pack for 1.21 Pre-Release 1 \u{2014} [Release]"
+        );
+        assert_eq!(
+            pack_version("Pack 1.21 Pre-Release 1 v2", "v2", "weird").display_name(),
+            "Pack 1.21 Pre-Release 1 v2"
+        );
+        assert_eq!(release_label("BETA"), Some("Beta"));
+        assert_eq!(release_label("snapshot"), None);
+    }
+
+    struct InterruptedOnce<'a> {
+        data: &'a [u8],
+        interrupted: bool,
+    }
+
+    impl Read for InterruptedOnce<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.data.read(buffer)
+        }
+    }
+
+    #[test]
+    fn download_verification_retries_interrupted_reads() -> Result<()> {
+        let bytes = b"modpack archive";
+        let sha512 = format!("{:x}", Sha512::digest(bytes));
+        let mut received = Vec::new();
+        verify_download(
+            InterruptedOnce {
+                data: bytes,
+                interrupted: false,
+            },
+            &mut received,
+            bytes.len() as u64,
+            None,
+            Some(&sha512),
+            "Modpack archive",
+            |_| Ok(()),
+        )?;
+        assert_eq!(received, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn download_timeout_grows_with_size() {
+        let base = Duration::from_secs(300);
+        assert_eq!(download_timeout(base, 0), base);
+        assert_eq!(
+            download_timeout(base, 100 * MIN_DOWNLOAD_BYTES_PER_SECOND),
+            Duration::from_secs(400)
+        );
     }
 
     #[test]

@@ -23,7 +23,9 @@ impl Default for AtlBrowser {
     fn default() -> Self {
         Self {
             catalog: Request::Idle,
-            source: AtlContentSource::from_config().map_err(|error| format!("{error:#}")),
+            source: AtlContentSource::from_config_or_default()
+                .map(Some)
+                .map_err(|error| format!("{error:#}")),
             icons: HashMap::new(),
             sort: AtlSort::default(),
             selected_pack: None,
@@ -41,7 +43,7 @@ impl AtlBrowser {
                     request.receive(
                         id,
                         result.map(|rgba| {
-                            let rgba = image::imageops::thumbnail(&rgba, 128, 96);
+                            let rgba = image::imageops::thumbnail(&rgba, 192, 96);
                             let size = [rgba.width() as usize, rgba.height() as usize];
                             let color =
                                 egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
@@ -79,6 +81,14 @@ impl AtlBrowser {
         search: &mut String,
         height: f32,
     ) {
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new("Warning: This is still a work in progress. If you run into issues with the imported modpack, it may be a bug.")
+                    .italics()
+                    .weak(),
+            );
+        });
+        ui.add_space(4.0);
         ui.add(
             egui::TextEdit::singleline(search)
                 .hint_text("Search and filter...")
@@ -107,7 +117,7 @@ impl AtlBrowser {
                     self.selected_pack = None;
                     self.selected_release = 0;
                 }
-                let list_height = (height - 108.0).max(142.0);
+                let list_height = (height - 128.0).max(142.0);
                 ui.columns(2, |panels| {
                     egui::ScrollArea::vertical()
                         .id_salt("atl_catalog")
@@ -120,31 +130,15 @@ impl AtlBrowser {
                             }
                             for pack in entries {
                                 let texture = self.icons.get(&pack.id).and_then(Request::ready);
-                                let icon = texture.map(|texture| {
-                                    let size = texture.size_vec2();
-                                    egui::Image::new((
-                                        texture.id(),
-                                        size * (48.0 / size.y.max(1.0)).min(96.0 / size.x.max(1.0)),
-                                    ))
-                                });
-                                let text = format!(
-                                    "{}\n{}",
-                                    pack.name,
-                                    description_preview(&pack.description)
+                                let desc = description_preview(&pack.description);
+                                let item = super::ProjectItem::new(
+                                    &pack.name,
+                                    &desc,
+                                    texture,
+                                    egui::vec2(96.0, 48.0),
+                                    self.selected_pack == Some(pack.id),
                                 );
-                                let row = ui
-                                    .push_id(pack.id, |ui| {
-                                        ui.add_sized(
-                                            [ui.available_width(), 58.0],
-                                            egui::Button::opt_image_and_text(
-                                                icon,
-                                                Some(text.into()),
-                                            )
-                                            .selected(self.selected_pack == Some(pack.id))
-                                            .truncate(),
-                                        )
-                                    })
-                                    .inner;
+                                let row = item.show(ui);
                                 if row.clicked() && self.selected_pack != Some(pack.id) {
                                     self.selected_pack = Some(pack.id);
                                     self.selected_release = 0;
@@ -168,7 +162,7 @@ impl AtlBrowser {
                             {
                                 ui.strong(&pack.name);
                                 ui.separator();
-                                ui.label(plain_html(&pack.description));
+                                super::rich_text::render(ui, &pack.description);
                             }
                         });
                 });
@@ -210,25 +204,13 @@ impl AtlBrowser {
             }
         }
 
-        if self.selection().is_some() {
-            match &self.source {
-                Ok(None) => {
-                    ui.label("Set PRISM_ATLAUNCHER_CONTENT_URL to a content source you are authorized to use before installing.");
-                }
-                Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-                Ok(Some(_)) => {}
-            }
-        }
-
         if !ui.is_sizing_pass() {
             if refresh {
                 self.selected_pack = None;
                 self.catalog = spawn_request(ui.ctx(), tx, |id| {
                     Event::AtlBrowser(AtlBrowserEvent::Catalog(id, atlauncher::fetch_catalog()))
                 });
-            } else if self.source.as_ref().is_ok_and(Option::is_some) {
+            } else {
                 let out = self
                     .icons
                     .values()

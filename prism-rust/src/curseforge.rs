@@ -11,6 +11,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use zip::ZipArchive;
@@ -25,6 +26,14 @@ const FILE_PAGE_SIZE: usize = 50;
 const API_RESULT_LIMIT: usize = 10_000;
 const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ICON_DIMENSION: u32 = 1024;
+/// Upper bound for any single JSON API response held in memory.
+const MAX_API_BODY_BYTES: u64 = 32 * 1024 * 1024;
+/// Upper bound for `manifest.json` after decompression (zip-bomb guard).
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const COPY_BUFFER_BYTES: usize = 64 * 1024;
+const MIN_DOWNLOAD_TIMEOUT_SECS: u64 = 300;
+/// Slowest transfer rate a download is allowed to have before timing out.
+const MIN_DOWNLOAD_BYTES_PER_SEC: u64 = 32 * 1024;
 const FILE_ORIGINS: &[&str] = &[
     "edge.forgecdn.net",
     "media.forgecdn.net",
@@ -87,7 +96,7 @@ pub struct FlameSearchItem {
     pub slug: String,
     #[serde(default)]
     pub summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u64")]
     pub download_count: u64,
     pub logo: Option<FlameLogo>,
     #[serde(default)]
@@ -101,6 +110,18 @@ pub struct FlameSearchItem {
 }
 
 pub type CurseForgeModpack = FlameSearchItem;
+
+/// CurseForge counts are doubles server-side, so large values may arrive as
+/// `1.5E7`; a plain `u64` would reject the whole page for that.
+fn lenient_u64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let number = serde_json::Number::deserialize(deserializer)?;
+    Ok(number.as_u64().unwrap_or_else(|| {
+        number
+            .as_f64()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map_or(0, |value| value as u64)
+    }))
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,6 +181,14 @@ impl FlameSort {
         Self::Author,
         Self::Downloads,
     ];
+
+    /// Text sorts read naturally A-Z; everything else is biggest/newest first.
+    pub fn order(self) -> &'static str {
+        match self {
+            Self::Name | Self::Author => "asc",
+            _ => "desc",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -238,7 +267,7 @@ impl FlameVersion {
         };
         let release = release_label(self.release_type)
             .map_or_else(String::new, |label| format!(" [{label}]"));
-        format!("{}{game} — {release}", self.name)
+        format!("{}{game}{release}", self.name)
     }
 }
 
@@ -352,13 +381,19 @@ impl FlameFileMetadata {
         let loaders = self
             .game_versions
             .iter()
-            .map(|value| value.to_ascii_lowercase())
-            .filter(|loader| {
-                matches!(
-                    loader.as_str(),
-                    "neoforge" | "forge" | "cauldron" | "liteloader" | "fabric" | "quilt"
-                )
+            .filter(|value| {
+                [
+                    "neoforge",
+                    "forge",
+                    "cauldron",
+                    "liteloader",
+                    "fabric",
+                    "quilt",
+                ]
+                .iter()
+                .any(|loader| value.eq_ignore_ascii_case(loader))
             })
+            .map(|value| value.to_ascii_lowercase())
             .collect();
         Ok(FlameVersion {
             id: self.id,
@@ -452,13 +487,16 @@ pub struct CurseForgeClient {
 }
 
 impl CurseForgeClient {
+    pub const DEFAULT_API_KEY: &str =
+        "$2a$10$wuAJuNZuted3NORVmpgUC.m8sI.pv1tOPKZyBgLFGjxFp/br0lZCC";
+
     pub fn from_config() -> Result<Self> {
         let key = std::env::var("PRISM_CURSEFORGE_API_KEY").ok();
         let key = key
             .as_deref()
             .filter(|key| !key.trim().is_empty())
             .or(option_env!("PRISM_CURSEFORGE_BUILD_API_KEY"))
-            .ok_or(FlameApiError::MissingCredential)?;
+            .unwrap_or(Self::DEFAULT_API_KEY);
         Self::new(key)
     }
 
@@ -499,20 +537,14 @@ impl CurseForgeClient {
                 .strip_prefix('#')
                 .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
                 .and_then(|id| id.parse::<u32>().ok())
+            && let Some(project) = self.direct_pack(project_id)?
         {
-            match self.pack_details(project_id) {
-                Ok(project) => {
-                    return Ok(FlameSearchPage {
-                        packs: vec![project],
-                        total: 1,
-                        next_offset: None,
-                        direct_match: true,
-                    });
-                }
-                Err(error)
-                    if error.downcast_ref::<FlameApiError>() == Some(&FlameApiError::NotFound) => {}
-                Err(error) => return Err(error),
-            }
+            return Ok(FlameSearchPage {
+                packs: vec![project],
+                total: 1,
+                next_offset: None,
+                direct_match: true,
+            });
         }
         ensure!(
             offset < API_RESULT_LIMIT,
@@ -533,7 +565,7 @@ impl CurseForgeClient {
                 ("pageSize", page_size.to_string()),
                 ("searchFilter", query.to_owned()),
                 ("sortField", (sort as u8).to_string()),
-                ("sortOrder", "desc".to_owned()),
+                ("sortOrder", sort.order().to_owned()),
             ]);
         let loaders: Vec<_> = [("neoforge", 6), ("forge", 1), ("fabric", 4), ("quilt", 5)]
             .into_iter()
@@ -581,13 +613,37 @@ impl CurseForgeClient {
 
     pub fn pack_details(&self, project_id: u32) -> Result<FlameSearchItem> {
         let mut project = self.project(project_id)?;
+        project.description = self.description(project_id)?;
+        Ok(project)
+    }
+
+    /// Resolves a `#<id>` query. `Ok(None)` means "not a modpack we can show"
+    /// (unknown id, or the id belongs to a regular mod/world/etc.), so the
+    /// caller falls back to a normal text search.
+    fn direct_pack(&self, project_id: u32) -> Result<Option<FlameSearchItem>> {
+        let mut project = match self.project(project_id) {
+            Ok(project) => project,
+            Err(error)
+                if error.downcast_ref::<FlameApiError>() == Some(&FlameApiError::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if project.class_id != Some(MODPACK_CLASS_ID) {
+            return Ok(None);
+        }
+        project.description = self.description(project_id)?;
+        Ok(Some(project))
+    }
+
+    fn description(&self, project_id: u32) -> Result<Option<String>> {
         let description: DataResponse<Option<String>> = self.request(
             self.client
                 .get(format!("{}/mods/{project_id}/description", self.api_base)),
             "Load CurseForge project description",
         )?;
-        project.description = description.data;
-        Ok(project)
+        Ok(description.data)
     }
 
     fn project(&self, project_id: u32) -> Result<FlameSearchItem> {
@@ -648,7 +704,10 @@ impl CurseForgeClient {
 
     pub fn pack_changelog(&self, project_id: u32, file_id: u32) -> Result<String> {
         let response: DataResponse<String> = self.request(
-            self.client.get(format!("{}/mods/{project_id}/files/{file_id}/changelog", self.api_base)),
+            self.client.get(format!(
+                "{}/mods/{project_id}/files/{file_id}/changelog",
+                self.api_base
+            )),
             "Load CurseForge pack changelog",
         )?;
         Ok(response.data)
@@ -656,12 +715,21 @@ impl CurseForgeClient {
 
     pub fn pack_archive(&self, project_id: u32, file_id: u32) -> Result<FlameResolvedFile> {
         let project = self.project(project_id)?;
-        ensure!(project.class_id == Some(MODPACK_CLASS_ID), "The CurseForge link does not identify a modpack");
+        ensure!(
+            project.class_id == Some(MODPACK_CLASS_ID),
+            "The CurseForge link does not identify a modpack"
+        );
         let response: DataResponse<FlameFileMetadata> = self.request(
-            self.client.get(format!("{}/mods/{project_id}/files/{file_id}", self.api_base)),
+            self.client.get(format!(
+                "{}/mods/{project_id}/files/{file_id}",
+                self.api_base
+            )),
             "Load CurseForge pack archive",
         )?;
-        ensure!(response.data.id == file_id, "CurseForge returned a different file than requested");
+        ensure!(
+            response.data.id == file_id,
+            "CurseForge returned a different file than requested"
+        );
         response.data.resolve(&project)
     }
 
@@ -755,10 +823,19 @@ impl CurseForgeClient {
             .map_err(reqwest::Error::without_url)
             .with_context(|| action.to_owned())?;
         check_response(&response).with_context(|| action.to_owned())?;
-        response
-            .json()
-            .map_err(reqwest::Error::without_url)
-            .with_context(|| format!("Read response for {action}"))
+        ensure!(
+            response
+                .content_length()
+                .is_none_or(|size| size <= MAX_API_BODY_BYTES),
+            "CurseForge response for {action} exceeds the size limit"
+        );
+        // Not `Response::json()`: that buffers an unbounded body. The io error is
+        // reduced to its kind so the request URL never ends up in the message.
+        let body = read_limited(response, MAX_API_BODY_BYTES)
+            .map_err(|error| anyhow::anyhow!("connection error ({:?})", error.kind()))
+            .with_context(|| format!("Read response for {action}"))?
+            .with_context(|| format!("CurseForge response for {action} exceeds the size limit"))?;
+        serde_json::from_slice(&body).with_context(|| format!("Parse response for {action}"))
     }
 }
 
@@ -801,9 +878,9 @@ pub fn download_file(
         is_https_origin(&url, FILE_ORIGINS),
         "CurseForge file URL is outside the download origin"
     );
-    let response = cdn_client(FILE_ORIGINS)?
+    let response = cdn_client(Cdn::Files)?
         .get(url)
-        .timeout(Duration::from_secs(300))
+        .timeout(download_timeout(metadata.size))
         .send()
         .map_err(reqwest::Error::without_url)
         .context("Download CurseForge file")?;
@@ -828,6 +905,12 @@ pub fn download_file(
     )?;
     downloaded.rewind()?;
     Ok(downloaded)
+}
+
+/// The timeout covers the whole transfer, so a flat value fails large files on
+/// slower links. Keep the 5 minute floor and grow it for bigger files.
+fn download_timeout(size: u64) -> Duration {
+    Duration::from_secs(MIN_DOWNLOAD_TIMEOUT_SECS.max(size / MIN_DOWNLOAD_BYTES_PER_SEC))
 }
 
 pub fn verify_file(
@@ -867,7 +950,7 @@ fn copy_verified(
 ) -> Result<()> {
     let mut sha1 = metadata.sha1.as_ref().map(|_| Sha1::new());
     let mut md5 = metadata.md5.as_ref().map(|_| Md5::new());
-    let mut buffer = [0; 64 * 1024];
+    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
     let mut size = 0_u64;
     loop {
         check_cancelled(cancelled)?;
@@ -926,7 +1009,7 @@ pub fn pack_icon(url: &str) -> Result<image::RgbaImage> {
         is_https_origin(&url, ARTWORK_ORIGINS),
         "CurseForge pack icon URL is outside the download origin"
     );
-    let response = cdn_client(ARTWORK_ORIGINS)?
+    let response = cdn_client(Cdn::Artwork)?
         .get(url)
         .timeout(Duration::from_secs(15))
         .send()
@@ -947,12 +1030,8 @@ pub fn pack_icon(url: &str) -> Result<image::RgbaImage> {
 }
 
 fn decode_icon(source: impl Read) -> Result<image::RgbaImage> {
-    let mut bytes = Vec::new();
-    source.take(MAX_ICON_BYTES + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_ICON_BYTES,
-        "CurseForge pack icon exceeds the download size limit"
-    );
+    let bytes = read_limited(source, MAX_ICON_BYTES)?
+        .context("CurseForge pack icon exceeds the download size limit")?;
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     ensure!(
         matches!(
@@ -972,6 +1051,16 @@ fn decode_icon(source: impl Read) -> Result<image::RgbaImage> {
         .into_rgba8())
 }
 
+/// Reads at most `limit` bytes. `Ok(None)` means the source held more than that,
+/// so callers never buffer an attacker-controlled amount of data.
+fn read_limited(source: impl Read, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    source
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
 fn is_https_origin(url: &Url, origins: &[&str]) -> bool {
     url.scheme() == "https"
         && url.host_str().is_some_and(|host| origins.contains(&host))
@@ -980,7 +1069,39 @@ fn is_https_origin(url: &Url, origins: &[&str]) -> bool {
         && url.password().is_none()
 }
 
-fn cdn_client(origins: &'static [&'static str]) -> Result<Client> {
+#[derive(Clone, Copy)]
+enum Cdn {
+    Files,
+    Artwork,
+}
+
+impl Cdn {
+    fn origins(self) -> &'static [&'static str] {
+        match self {
+            Self::Files => FILE_ORIGINS,
+            Self::Artwork => ARTWORK_ORIGINS,
+        }
+    }
+}
+
+/// One shared client per CDN. A blocking `reqwest` client owns a worker thread,
+/// a TLS config and a connection pool, so building one per download or per icon
+/// churns threads and sockets and never reuses connections.
+fn cdn_client(cdn: Cdn) -> Result<&'static Client> {
+    static FILES: OnceLock<Client> = OnceLock::new();
+    static ARTWORK: OnceLock<Client> = OnceLock::new();
+    let cell = match cdn {
+        Cdn::Files => &FILES,
+        Cdn::Artwork => &ARTWORK,
+    };
+    if let Some(client) = cell.get() {
+        return Ok(client);
+    }
+    let client = build_cdn_client(cdn.origins())?;
+    Ok(cell.get_or_init(|| client))
+}
+
+fn build_cdn_client(origins: &'static [&'static str]) -> Result<Client> {
     client_builder()
         .https_only(true)
         .redirect(redirect::Policy::custom(move |attempt| {
@@ -1005,17 +1126,27 @@ fn client_builder() -> ClientBuilder {
 
 /// Parses manifest.json from a CurseForge modpack zip archive
 pub fn read_manifest_from_zip(zip_path: &Path) -> Result<FlameManifest> {
-    let file = File::open(zip_path)?;
-    let mut zip = ZipArchive::new(file)?;
-    let mut entry = zip
+    let file = File::open(zip_path)
+        .with_context(|| format!("Open CurseForge pack {}", zip_path.display()))?;
+    read_manifest(file)
+}
+
+fn read_manifest(archive: impl Read + Seek) -> Result<FlameManifest> {
+    let mut zip = ZipArchive::new(archive).context("CurseForge pack is not a valid zip archive")?;
+    let entry = zip
         .by_name("manifest.json")
         .context("Archive is missing manifest.json (not a valid CurseForge pack)")?;
+    parse_manifest(entry)
+}
 
-    let mut content = String::new();
-    entry.read_to_string(&mut content)?;
-    let manifest: FlameManifest =
-        serde_json::from_str(&content).context("Failed to parse CurseForge manifest.json")?;
-    Ok(manifest)
+fn parse_manifest(source: impl Read) -> Result<FlameManifest> {
+    // The declared zip size can lie, so the limit is enforced while reading.
+    let bytes = read_limited(source, MAX_MANIFEST_BYTES)
+        .context("Read CurseForge manifest.json")?
+        .context("CurseForge manifest.json exceeds the size limit")?;
+    // Some pack tools write a UTF-8 BOM, which serde_json rejects.
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    serde_json::from_slice(json).context("Failed to parse CurseForge manifest.json")
 }
 
 #[cfg(test)]
@@ -1253,7 +1384,7 @@ mod tests {
         assert_eq!(versions[1].archive.download_url.as_deref(), download);
         assert_eq!(
             versions[1].display_name(),
-            "Pack title for 1.21.1 —  [Release]"
+            "Pack title for 1.21.1 [Release]"
         );
         let requests = requests.join().unwrap();
         assert_eq!(requests[1].url.query(), Some("index=0&pageSize=50"));
@@ -1465,6 +1596,119 @@ mod tests {
             let icon = pack_icon(url)?;
             assert!(icon.width() > 0 && icon.height() > 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn download_counts_accept_integer_and_float_forms() {
+        let parse = |count: &str| -> u64 {
+            let item: FlameSearchItem =
+                serde_json::from_str(&format!(r#"{{"id":1,"name":"P","downloadCount":{count}}}"#))
+                    .unwrap();
+            item.download_count
+        };
+        assert_eq!(parse("1234"), 1234);
+        assert_eq!(parse("1.5E7"), 15_000_000);
+        assert_eq!(parse("-3"), 0);
+    }
+
+    #[test]
+    fn text_sorts_ascend_and_the_rest_descend() {
+        assert_eq!(FlameSort::Name.order(), "asc");
+        assert_eq!(FlameSort::Author.order(), "asc");
+        assert!(
+            [
+                FlameSort::Featured,
+                FlameSort::Popularity,
+                FlameSort::LastUpdated,
+                FlameSort::Downloads
+            ]
+            .iter()
+            .all(|sort| sort.order() == "desc")
+        );
+    }
+
+    #[test]
+    fn display_name_has_no_dangling_separator() {
+        let mut version = FlameVersion {
+            id: 1,
+            name: "Pack 1.21.1".into(),
+            date_published: String::new(),
+            game_versions: vec!["1.21.1".into()],
+            loaders: vec![],
+            release_type: 9,
+            archive: FlameResolvedFile {
+                project_id: 1,
+                file_id: 1,
+                file_name: "a.zip".into(),
+                target_folder: "mods".into(),
+                size: 1,
+                sha1: None,
+                md5: None,
+                download_url: None,
+                browser_download_url: None,
+            },
+        };
+        assert_eq!(version.display_name(), "Pack 1.21.1");
+        version.release_type = 2;
+        assert_eq!(version.display_name(), "Pack 1.21.1 [Beta]");
+    }
+
+    #[test]
+    fn direct_id_lookup_ignores_non_modpack_projects() -> Result<()> {
+        let (client, requests) = mock_api(vec![
+            ("200 OK", "", json!({"data":project(7, MOD_CLASS_ID, true)})),
+            ("200 OK", "", json!({"data":[]})),
+        ]);
+        let page = client.search_packs("#7", FlameSort::Featured, &FlameFilters::default(), 0)?;
+        assert!(!page.direct_match);
+        assert!(page.packs.is_empty());
+        let requests = requests.join().unwrap();
+        assert_eq!(requests[0].url.path(), "/v1/mods/7");
+        assert_eq!(requests[1].url.path(), "/v1/mods/search");
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_reads_reject_oversized_input() -> Result<()> {
+        assert_eq!(read_limited(&b"abcd"[..], 4)?, Some(b"abcd".to_vec()));
+        assert_eq!(read_limited(&b"abcde"[..], 4)?, None);
+        assert_eq!(read_limited(io::repeat(7), 1024)?, None);
+        let error = parse_manifest(io::repeat(b' ')).unwrap_err();
+        assert!(error.to_string().contains("size limit"));
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_parsing_tolerates_a_utf8_bom() -> Result<()> {
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend_from_slice(br#"{"minecraft":{"version":"1.20.1"},"name":"P","version":"1"}"#);
+        let manifest = parse_manifest(&bytes[..])?;
+        assert_eq!(manifest.name, "P");
+        assert_eq!(manifest.overrides, "overrides");
+        assert!(parse_manifest(&b"not json"[..]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn download_timeout_scales_for_large_files() {
+        assert_eq!(download_timeout(1), Duration::from_secs(300));
+        assert_eq!(
+            download_timeout(100 * 1024 * 1024),
+            Duration::from_secs(3200)
+        );
+    }
+
+    #[test]
+    fn cdn_clients_are_built_once_and_reused() -> Result<()> {
+        assert!(std::ptr::eq(
+            cdn_client(Cdn::Files)?,
+            cdn_client(Cdn::Files)?
+        ));
+        assert!(!std::ptr::eq(
+            cdn_client(Cdn::Files)?,
+            cdn_client(Cdn::Artwork)?
+        ));
         Ok(())
     }
 

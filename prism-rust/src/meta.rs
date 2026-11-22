@@ -107,26 +107,7 @@ impl MetaClient {
     /// Fetches available loader versions that match a specific Minecraft version
     pub fn fetch_compatible_versions(&self, uid: &str, mc_version: &str) -> Result<Vec<String>> {
         let index = self.fetch_index(uid)?;
-        let mut matching: Vec<String> = index
-            .versions
-            .into_iter()
-            .filter(|entry| {
-                if mc_version.is_empty() {
-                    return true;
-                }
-                entry.requires.iter().any(|req| {
-                    req.uid == "net.minecraft"
-                        && req.equals.as_deref().map(|eq| eq == mc_version).unwrap_or(false)
-                })
-            })
-            .map(|entry| entry.version)
-            .collect();
-        // Fallback: if no version matched with strict equals, return all if non-empty
-        if matching.is_empty() && !mc_version.is_empty() {
-            let index = self.fetch_index(uid)?;
-            matching = index.versions.into_iter().map(|e| e.version).collect();
-        }
-        Ok(matching)
+        Ok(compatible_versions(index, uid, mc_version))
     }
 
     /// Fetches component specification JSON
@@ -143,6 +124,38 @@ impl MetaClient {
         resp.json::<MetaComponent>()
             .with_context(|| format!("Failed to parse component JSON from {url}"))
     }
+}
+
+fn compatible_versions(mut index: MetaIndex, uid: &str, minecraft: &str) -> Vec<String> {
+    let has_exact_parent = matches!(
+        uid,
+        "net.minecraftforge" | "net.neoforged" | "com.mumfrey.liteloader"
+    );
+    index.versions.retain(|entry| {
+        minecraft.is_empty() || {
+            let parent = entry
+                .requires
+                .iter()
+                .find(|req| req.uid == "net.minecraft")
+                .and_then(|req| req.equals.as_deref())
+                .filter(|version| !version.is_empty());
+            match parent {
+                Some(parent) => parent == minecraft,
+                None => !has_exact_parent,
+            }
+        }
+    });
+    if let Some(recommended) = index.versions.iter().position(|entry| entry.recommended) {
+        let entry = index.versions.remove(recommended);
+        index.versions.insert(0, entry);
+    }
+    let mut seen = std::collections::HashSet::new();
+    index
+        .versions
+        .into_iter()
+        .map(|entry| entry.version)
+        .filter(|version| seen.insert(version.clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -177,15 +190,29 @@ mod tests {
         assert_eq!(index.name, "Forge");
         assert_eq!(index.versions.len(), 2);
 
-        let v1_20_1: Vec<String> = index
-            .versions
-            .iter()
-            .filter(|e| {
-                e.requires.iter().any(|r| r.uid == "net.minecraft" && r.equals.as_deref() == Some("1.20.1"))
-            })
-            .map(|e| e.version.clone())
-            .collect();
+        assert_eq!(
+            compatible_versions(index.clone(), "net.minecraftforge", "1.20.1"),
+            ["47.4.29"]
+        );
+        assert!(compatible_versions(index, "net.minecraftforge", "1.19.2").is_empty());
+    }
 
-        assert_eq!(v1_20_1, vec!["47.4.29"]);
+    #[test]
+    fn independent_loader_can_recommend_a_release_without_a_minecraft_parent() {
+        let index = serde_json::from_value(serde_json::json!({
+            "name":"Fabric Loader",
+            "uid":"net.fabricmc.fabric-loader",
+            "versions":[
+                {"version":"0.17.0"},
+                {"version":"0.16.10","recommended":true},
+                {"version":"0.16.10"},
+                {"version":"0.15.0","requires":[{"uid":"net.minecraft","equals":"1.20.4"}]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            compatible_versions(index, "net.fabricmc.fabric-loader", "1.21.1"),
+            ["0.16.10", "0.17.0"]
+        );
     }
 }

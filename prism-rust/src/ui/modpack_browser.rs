@@ -326,28 +326,24 @@ impl ModpackBrowser {
                 .as_ref()
                 .is_some_and(|selection| selection.project_id == pack.id);
             ui.push_id(&pack.id, |ui| {
-                let label = if let Some(author) = &pack.author {
-                    format!("{}\nby {author}", pack.title)
+                let desc = if let Some(author) = &pack.author {
+                    format!("by {author} — {}", pack.description)
                 } else {
-                    pack.title.clone()
+                    pack.description.clone()
                 };
                 let icon = pack
                     .icon_url
                     .as_ref()
                     .and_then(|url| self.icons.get(url))
                     .and_then(Request::ready);
-                let button = if let Some(icon) = icon {
-                    egui::Button::image_and_text(
-                        egui::Image::new((icon.id(), egui::vec2(48.0, 48.0))),
-                        label,
-                    )
-                } else {
-                    egui::Button::new(label)
-                };
-                let row = ui.add_sized(
-                    [ui.available_width(), 58.0],
-                    button.selected(selected).wrap(),
+                let item = super::ProjectItem::new(
+                    &pack.title,
+                    &desc,
+                    icon,
+                    egui::vec2(48.0, 48.0),
+                    selected,
                 );
+                let row = item.show(ui);
                 if row.clicked() && !selected {
                     *picked = Some(pack.id.clone());
                 }
@@ -357,7 +353,6 @@ impl ModpackBrowser {
                 {
                     visible_icons.push(url.clone());
                 }
-                row.on_hover_text(&pack.description);
             });
         }
     }
@@ -395,23 +390,36 @@ impl ModpackBrowser {
                 }
             });
         }
-        ui.separator();
-        ui.label(&pack.description);
-        if let Some(body) = &pack.body {
-            ui.label(body);
-        }
-        for (label, url) in [
+        let links: Vec<_> = [
             ("Issues", &pack.issues_url),
             ("Wiki", &pack.wiki_url),
             ("Source code", &pack.source_url),
             ("Discord", &pack.discord_url),
-        ] {
-            if let Some(url) = url
-                .as_ref()
-                .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
-            {
-                ui.hyperlink_to(label, url);
+        ]
+        .into_iter()
+        .filter_map(|(label, url)| {
+            url.as_ref()
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                .map(|u| (label, u))
+        })
+        .collect();
+        if !links.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("External links:");
+                for (label, url) in links {
+                    ui.hyperlink_to(label, url);
+                }
+            });
+        }
+        ui.separator();
+        if let Some(body) = &pack.body {
+            if !body.trim().is_empty() {
+                super::rich_text::render(ui, body);
+            } else {
+                super::rich_text::render(ui, &pack.description);
             }
+        } else {
+            super::rich_text::render(ui, &pack.description);
         }
         if let Request::Failed(error) = &selection.details {
             ui.label(error);

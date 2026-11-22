@@ -1,17 +1,404 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::modpack_install::Progress;
 use super::{
-    Arc, AtomicBool, Dialog, Event, Instance, Launcher, Ordering, PathBuf, Result, Store, Ui,
-    dialog_buttons, egui, thread,
+    dialog_buttons, egui, thread, Arc, Artwork, AtomicBool, Color32, Dialog, Event, FontId,
+    Instance, Launcher, Ordering, Pos2, Result, Sense, Store, Stroke, Ui, pos2, vec2,
 };
+use egui::Rect;
 use crate::instances::MrpackExportOptions;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Format {
     PrismZip,
     Modrinth,
     CurseForge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckState {
+    Unchecked,
+    Checked,
+    PartiallyChecked,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ExportTreeNode {
+    pub name: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub checked: bool,
+    pub expanded: bool,
+    pub children: Vec<ExportTreeNode>,
+}
+
+impl ExportTreeNode {
+    pub fn check_state(&self) -> CheckState {
+        if !self.is_dir || self.children.is_empty() {
+            if self.checked {
+                CheckState::Checked
+            } else {
+                CheckState::Unchecked
+            }
+        } else {
+            let mut any_checked = false;
+            let mut any_unchecked = false;
+            for child in &self.children {
+                match child.check_state() {
+                    CheckState::Checked => any_checked = true,
+                    CheckState::Unchecked => any_unchecked = true,
+                    CheckState::PartiallyChecked => {
+                        any_checked = true;
+                        any_unchecked = true;
+                    }
+                }
+                if any_checked && any_unchecked {
+                    return CheckState::PartiallyChecked;
+                }
+            }
+            if any_checked {
+                CheckState::Checked
+            } else {
+                CheckState::Unchecked
+            }
+        }
+    }
+
+    pub fn set_checked_recursive(&mut self, checked: bool) {
+        self.checked = checked;
+        for child in &mut self.children {
+            child.set_checked_recursive(checked);
+        }
+    }
+
+    pub fn collect_included_files(&self, list: &mut Vec<PathBuf>) {
+        if self.is_dir {
+            for child in &self.children {
+                child.collect_included_files(list);
+            }
+        } else if self.checked {
+            list.push(PathBuf::from(&self.rel_path));
+        }
+    }
+
+    pub fn collect_blocked_paths(&self, list: &mut Vec<String>) {
+        match self.check_state() {
+            CheckState::Unchecked => {
+                list.push(self.rel_path.clone());
+            }
+            CheckState::PartiallyChecked => {
+                if self.is_dir {
+                    for child in &self.children {
+                        child.collect_blocked_paths(list);
+                    }
+                }
+            }
+            CheckState::Checked => {}
+        }
+    }
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 bytes".to_string();
+    }
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let kib = bytes as f64 / 1024.0;
+    if kib < 1024.0 {
+        return format!("{kib:.2} KiB");
+    }
+    let mib = kib / 1024.0;
+    if mib < 1024.0 {
+        return format!("{mib:.2} MiB");
+    }
+    let gib = mib / 1024.0;
+    format!("{gib:.2} GiB")
+}
+
+fn load_packignore(instance_root: &Path) -> HashSet<String> {
+    let path = instance_root.join(".packignore");
+    let Ok(content) = fs::read_to_string(&path) else {
+        return HashSet::new();
+    };
+    content
+        .lines()
+        .map(|line| line.trim().replace('\\', "/"))
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+fn scan_export_tree(
+    instance_root: &Path,
+    rel_dir: &Path,
+    blocked: &HashSet<String>,
+) -> Vec<ExportTreeNode> {
+    let dir_path = instance_root.join(rel_dir);
+    let Ok(entries) = fs::read_dir(&dir_path) else {
+        return Vec::new();
+    };
+    let mut nodes = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if matches!(file_name.as_str(), ".DS_Store" | "thumbs.db" | "Thumbs.db") {
+            continue;
+        }
+        let rel_path_buf = if rel_dir.as_os_str().is_empty() {
+            PathBuf::from(&file_name)
+        } else {
+            rel_dir.join(&file_name)
+        };
+        let rel_path_str = rel_path_buf.to_string_lossy().replace('\\', "/");
+        if matches!(
+            rel_path_str.as_str(),
+            "logs"
+                | "crash-reports"
+                | ".cache"
+                | ".fabric"
+                | ".quilt"
+                | "minecraft/logs"
+                | "minecraft/crash-reports"
+                | "minecraft/.cache"
+                | "minecraft/.fabric"
+                | "minecraft/.quilt"
+                | ".minecraft/logs"
+                | ".minecraft/crash-reports"
+                | ".minecraft/.cache"
+                | ".minecraft/.fabric"
+                | ".minecraft/.quilt"
+        ) {
+            continue;
+        }
+
+        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        let is_blocked = blocked.contains(&rel_path_str)
+            || blocked.iter().any(|b| rel_path_str.starts_with(&format!("{b}/")));
+
+        if is_dir {
+            let children = scan_export_tree(instance_root, &rel_path_buf, blocked);
+            let size = children.iter().map(|c| c.size).sum();
+            let has_unchecked = children.iter().any(|c| !c.checked);
+            nodes.push(ExportTreeNode {
+                name: file_name,
+                rel_path: rel_path_str,
+                is_dir: true,
+                size,
+                checked: !is_blocked && !has_unchecked,
+                expanded: false,
+                children,
+            });
+        } else {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            nodes.push(ExportTreeNode {
+                name: file_name,
+                rel_path: rel_path_str,
+                is_dir: false,
+                size,
+                checked: !is_blocked,
+                expanded: false,
+                children: Vec::new(),
+            });
+        }
+    }
+
+    nodes.sort_by(|a, b| {
+        match (a.is_dir, b.is_dir) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        }
+    });
+
+    nodes
+}
+
+fn render_tree_header(ui: &mut Ui, width: f32) {
+    let height = 24.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(34, 34, 34));
+    ui.painter().line_segment(
+        [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+        Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 52)),
+    );
+
+    ui.painter().text(
+        pos2(rect.left() + 28.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Name",
+        FontId::proportional(12.0),
+        Color32::from_gray(225),
+    );
+
+    // Centered sort indicator for Section 0 (Name) matching upstream Qt QHeaderView
+    let name_sec_width = (rect.width() - 90.0).max(60.0);
+    ui.painter().text(
+        pos2(rect.left() + name_sec_width * 0.5, rect.top() + 4.0),
+        egui::Align2::CENTER_TOP,
+        "^",
+        FontId::proportional(11.0),
+        Color32::from_gray(160),
+    );
+
+    ui.painter().text(
+        pos2(rect.right() - 20.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        "Size",
+        FontId::proportional(12.0),
+        Color32::from_gray(225),
+    );
+}
+
+fn render_tree_node(
+    ui: &mut Ui,
+    artwork: &Artwork,
+    node: &mut ExportTreeNode,
+    depth: usize,
+    row_index: &mut usize,
+    table_width: f32,
+) {
+    let row_height = 22.0;
+    let (row_rect, row_resp) = ui.allocate_exact_size(vec2(table_width, row_height), Sense::click());
+    *row_index += 1;
+
+    let bg_color = if row_resp.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+    } else if *row_index % 2 == 1 {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 4)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg_color != Color32::TRANSPARENT {
+        ui.painter().rect_filled(row_rect, 0.0, bg_color);
+    }
+
+    let indent = depth as f32 * 18.0 + 8.0;
+    let x_cursor = row_rect.left() + indent;
+
+    if node.is_dir {
+        let arrow_rect = Rect::from_min_size(pos2(x_cursor, row_rect.top() + 3.0), vec2(14.0, 16.0));
+        let arrow_resp = ui.interact(
+            arrow_rect,
+            ui.id().with("arr").with(&node.rel_path),
+            Sense::click(),
+        );
+        let arrow_symbol = if node.expanded { "▾" } else { "▸" };
+        ui.painter().text(
+            arrow_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            arrow_symbol,
+            FontId::proportional(11.0),
+            if arrow_resp.hovered() { Color32::WHITE } else { Color32::from_gray(160) },
+        );
+        if arrow_resp.clicked() {
+            node.expanded = !node.expanded;
+        }
+    }
+
+    // Checkbox is aligned at x_cursor + 16.0 for both folders and files
+    let cb_rect = Rect::from_min_size(pos2(x_cursor + 16.0, row_rect.top() + 4.0), vec2(14.0, 14.0));
+    let cb_resp = ui.interact(
+        cb_rect,
+        ui.id().with("cb").with(&node.rel_path),
+        Sense::click(),
+    );
+    let state = node.check_state();
+
+    let (cb_fill, cb_stroke, mark_color) = match state {
+        CheckState::Checked | CheckState::PartiallyChecked => (
+            Color32::from_rgb(34, 146, 240),
+            Stroke::new(1.0_f32, Color32::from_rgb(34, 146, 240)),
+            Color32::WHITE,
+        ),
+        CheckState::Unchecked => (
+            if cb_resp.hovered() { Color32::from_gray(45) } else { Color32::from_gray(28) },
+            Stroke::new(1.0_f32, if cb_resp.hovered() { Color32::from_gray(140) } else { Color32::from_gray(90) }),
+            Color32::TRANSPARENT,
+        ),
+    };
+    ui.painter().rect(cb_rect, 2.0, cb_fill, cb_stroke, egui::StrokeKind::Inside);
+    match state {
+        CheckState::Checked => {
+            let p1 = pos2(cb_rect.left() + 3.0, cb_rect.center().y);
+            let p2 = pos2(cb_rect.left() + 5.5, cb_rect.bottom() - 3.5);
+            let p3 = pos2(cb_rect.right() - 3.0, cb_rect.top() + 3.5);
+            ui.painter().line_segment([p1, p2], Stroke::new(1.6_f32, mark_color));
+            ui.painter().line_segment([p2, p3], Stroke::new(1.6_f32, mark_color));
+        }
+        CheckState::PartiallyChecked => {
+            let p1 = pos2(cb_rect.left() + 3.0, cb_rect.center().y);
+            let p2 = pos2(cb_rect.right() - 3.0, cb_rect.center().y);
+            ui.painter().line_segment([p1, p2], Stroke::new(1.6_f32, mark_color));
+        }
+        CheckState::Unchecked => {}
+    }
+
+    if cb_resp.clicked() {
+        let new_val = match state {
+            CheckState::Checked => false,
+            CheckState::Unchecked | CheckState::PartiallyChecked => true,
+        };
+        node.set_checked_recursive(new_val);
+    }
+
+    // Icon slot at x_cursor + 36.0 (16x16px)
+    let icon_rect = Rect::from_min_size(pos2(x_cursor + 36.0, row_rect.top() + 3.0), vec2(16.0, 16.0));
+    let glyph_key = if node.is_dir { "viewfolder" } else { "notes" };
+    if let Some(tex) = artwork.glyphs.get(glyph_key) {
+        ui.painter().image(
+            tex.id(),
+            icon_rect,
+            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        ui.painter().text(
+            icon_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            if node.is_dir { "📁" } else { "📄" },
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        );
+    }
+
+    let text_x = x_cursor + 58.0;
+    let text_color = if row_resp.hovered() {
+        Color32::WHITE
+    } else {
+        Color32::from_gray(220)
+    };
+    ui.painter().text(
+        pos2(text_x, row_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &node.name,
+        FontId::proportional(12.5),
+        text_color,
+    );
+
+    if !node.is_dir {
+        let size_str = format_file_size(node.size);
+        ui.painter().text(
+            pos2(row_rect.right() - 20.0, row_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            size_str,
+            FontId::proportional(12.0),
+            Color32::from_gray(180),
+        );
+    }
+
+    if node.is_dir && row_resp.double_clicked() {
+        node.expanded = !node.expanded;
+    }
+
+    if node.is_dir && node.expanded {
+        for child in &mut node.children {
+            render_tree_node(ui, artwork, child, depth + 1, row_index, table_width);
+        }
+    }
 }
 
 struct ExportTask {
@@ -25,8 +412,12 @@ pub(super) struct PackExportForm {
     name: String,
     version: String,
     summary: String,
+    author: String,
+    recommended_memory_enabled: bool,
+    recommended_memory_mb: u32,
     optional_files: bool,
     files: Option<Vec<(PathBuf, bool)>>,
+    tree: Option<Vec<ExportTreeNode>>,
     job: Option<ExportTask>,
 }
 
@@ -36,16 +427,26 @@ impl PackExportForm {
     }
 
     pub(super) fn new_with_format(instance: Instance, format: Format) -> Self {
+        let blocked = load_packignore(&instance.path);
+        let tree = scan_export_tree(&instance.path, Path::new(""), &blocked);
         Self {
             name: instance.name.clone(),
             version: String::from("1.0.0"),
             summary: String::new(),
+            author: String::new(),
+            recommended_memory_enabled: false,
+            recommended_memory_mb: 4096,
             optional_files: true,
             instance,
             format,
             files: None,
+            tree: Some(tree),
             job: None,
         }
+    }
+
+    pub(super) fn format(&self) -> Format {
+        self.format
     }
 
     pub(super) fn cancel_if_working(&self) -> bool {
@@ -56,54 +457,6 @@ impl PackExportForm {
             false
         }
     }
-
-    fn mrpack_fields(&mut self, ui: &mut Ui, height: f32) {
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("Description").strong());
-            ui.horizontal(|ui| {
-                ui.label("Name:");
-                ui.text_edit_singleline(&mut self.name);
-                ui.label("Version:");
-                ui.text_edit_singleline(&mut self.version);
-            });
-            ui.label("Summary:");
-            ui.add(
-                egui::TextEdit::multiline(&mut self.summary)
-                    .desired_rows(2)
-                    .desired_width(ui.available_width()),
-            );
-        });
-
-        ui.add_space(4.0);
-        ui.checkbox(&mut self.optional_files, "Mark disabled files as optional");
-
-        if let Some(files) = &mut self.files {
-            ui.add_space(4.0);
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("Files to include").strong());
-                ui.horizontal(|ui| {
-                    if ui.button("Select all").clicked() {
-                        for (_, selected) in files.iter_mut() {
-                            *selected = true;
-                        }
-                    }
-                    if ui.button("Clear selection").clicked() {
-                        for (_, selected) in files.iter_mut() {
-                            *selected = false;
-                        }
-                    }
-                });
-                egui::ScrollArea::vertical()
-                    .id_salt("pack_export_files")
-                    .max_height((height - 180.0).max(90.0))
-                    .show_rows(ui, ui.spacing().interact_size.y, files.len(), |ui, rows| {
-                        for (path, selected) in &mut files[rows] {
-                            ui.checkbox(selected, path.display().to_string());
-                        }
-                    });
-            });
-        }
-    }
 }
 
 impl Launcher {
@@ -111,7 +464,7 @@ impl Launcher {
         &mut self,
         ui: &mut Ui,
         form: &mut PackExportForm,
-        height: f32,
+        _height: f32,
     ) -> bool {
         if let Some(job) = &form.job {
             let cancelling = job.cancelled.load(Ordering::Relaxed);
@@ -137,68 +490,188 @@ impl Launcher {
             return true;
         }
 
-        ui.horizontal(|ui| {
-            ui.label("Format:");
-            ui.selectable_value(&mut form.format, Format::PrismZip, "Prism Launcher (zip)");
-            ui.selectable_value(&mut form.format, Format::Modrinth, "Modrinth (mrpack)");
-            ui.selectable_value(&mut form.format, Format::CurseForge, "CurseForge (zip)");
-        });
-        if form.format == Format::Modrinth {
-            if form.files.is_none() && !ui.is_sizing_pass() {
-                match self.store.mrpack_export_files(&form.instance) {
-                    Ok(files) => {
-                        form.files = Some(files.into_iter().map(|path| (path, true)).collect())
-                    }
-                    Err(error) => {
-                        self.show_error(error);
-                        form.format = Format::PrismZip;
-                        return true;
-                    }
-                }
-            }
-            form.mrpack_fields(ui, height);
+        match form.format {
+            Format::PrismZip => self.render_export_instance_zip(ui, form),
+            Format::Modrinth => self.render_export_modrinth_pack(ui, form),
+            Format::CurseForge => self.render_export_curseforge_pack(ui, form),
+        }
+    }
+
+    fn render_export_instance_zip(&mut self, ui: &mut Ui, form: &mut PackExportForm) -> bool {
+        if form.tree.is_none() && !ui.is_sizing_pass() {
+            let blocked = load_packignore(&form.instance.path);
+            form.tree = Some(scan_export_tree(&form.instance.path, Path::new(""), &blocked));
         }
 
-        let ready = form.format != Format::Modrinth
-            || (!form.version.trim().is_empty() && form.files.is_some());
-        let (export, cancel) = dialog_buttons(ui, |ui| {
-            (
-                ui.add_enabled(ready, egui::Button::new("Export")).clicked(),
-                ui.button("Cancel").clicked(),
-            )
+        let table_width = ui.available_width();
+        render_tree_header(ui, table_width);
+
+        let tree_height = (ui.available_height() - 48.0).max(120.0);
+        egui::ScrollArea::vertical()
+            .id_salt("export_tree_scroll")
+            .auto_shrink([false, false])
+            .max_height(tree_height)
+            .show(ui, |ui| {
+                let mut row_index = 0;
+                if let Some(tree) = &mut form.tree {
+                    for node in tree {
+                        render_tree_node(ui, &self.artwork, node, 0, &mut row_index, table_width);
+                    }
+                }
+            });
+
+        let mut included = Vec::new();
+        if let Some(tree) = &form.tree {
+            for node in tree {
+                node.collect_included_files(&mut included);
+            }
+        }
+        let ready = !included.is_empty();
+
+        let (ok, cancel) = dialog_buttons(ui, |ui| {
+            let cancel = ui.button("Cancel").clicked();
+            let ok = ui.add_enabled(ready, egui::Button::new("OK")).clicked();
+            (ok, cancel)
         });
+
         if cancel {
             return false;
         }
-        if !export {
+        if !ok {
             return true;
         }
-        let (filter, extension) = match form.format {
-            Format::PrismZip => ("Prism Launcher", "zip"),
-            Format::Modrinth => ("Modrinth", "mrpack"),
-            Format::CurseForge => ("CurseForge", "zip"),
-        };
+
+        // Save unchecked paths to .packignore
+        if let Some(tree) = &form.tree {
+            let mut blocked = Vec::new();
+            for node in tree {
+                node.collect_blocked_paths(&mut blocked);
+            }
+            let _ = fs::write(form.instance.path.join(".packignore"), blocked.join("\n"));
+        }
+
         let Some(mut destination) = rfd::FileDialog::new()
-            .add_filter(filter, &[extension])
-            .set_file_name(format!("{}.{extension}", form.instance.id))
+            .set_title(format!("Export {}", form.instance.name))
+            .add_filter("Zip (*.zip)", &["zip"])
+            .set_file_name(format!("{}.zip", form.instance.name))
             .save_file()
         else {
             return true;
         };
         if destination.extension().is_none() {
-            destination.set_extension(extension);
+            destination.set_extension("zip");
         }
-        if form.format == Format::PrismZip || form.format == Format::CurseForge {
-            return match self.store.export_zip(&form.instance, &destination) {
-                Ok(()) => {
-                    self.flash = format!("Exported {}.", form.instance.name);
-                    false
+
+        match self.store.export_zip_filtered(&form.instance, &destination, Some(&included)) {
+            Ok(()) => {
+                self.flash = format!("Exported {}.", form.instance.name);
+                false
+            }
+            Err(error) => {
+                self.show_error(error);
+                true
+            }
+        }
+    }
+
+    fn render_export_modrinth_pack(&mut self, ui: &mut Ui, form: &mut PackExportForm) -> bool {
+        if form.files.is_none() && !ui.is_sizing_pass() {
+            match self.store.mrpack_export_files(&form.instance) {
+                Ok(files) => {
+                    form.files = Some(files.into_iter().map(|path| (path, true)).collect());
                 }
                 Err(error) => {
                     self.show_error(error);
-                    true
+                    return false;
                 }
-            };
+            }
+        }
+
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("Description").strong());
+            egui::Grid::new("mrpack_desc_grid")
+                .num_columns(2)
+                .spacing(vec2(8.0, 6.0))
+                .show(ui, |ui| {
+                    ui.label("Name:");
+                    ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(ui.available_width()));
+                    ui.end_row();
+
+                    ui.label("Version:");
+                    ui.add(egui::TextEdit::singleline(&mut form.version).desired_width(ui.available_width()));
+                    ui.end_row();
+                });
+            ui.add_space(4.0);
+            ui.label("Summary:");
+            ui.add(
+                egui::TextEdit::multiline(&mut form.summary)
+                    .desired_rows(3)
+                    .desired_width(ui.available_width()),
+            );
+        });
+
+        ui.add_space(4.0);
+        let max_opts_h = (ui.available_height() - 48.0).max(120.0);
+        ui.group(|ui| {
+            ui.set_max_height(max_opts_h);
+            ui.label(egui::RichText::new("Options").strong());
+            ui.label("Files");
+            if let Some(files) = &mut form.files {
+                ui.horizontal(|ui| {
+                    if ui.button("Select all").clicked() {
+                        for (_, selected) in files.iter_mut() {
+                            *selected = true;
+                        }
+                    }
+                    if ui.button("Clear selection").clicked() {
+                        for (_, selected) in files.iter_mut() {
+                            *selected = false;
+                        }
+                    }
+                });
+                let files_height = (ui.available_height() - 56.0).max(80.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("mrpack_files_scroll")
+                    .max_height(files_height)
+                    .show_rows(ui, ui.spacing().interact_size.y, files.len(), |ui, rows| {
+                        for (path, selected) in &mut files[rows] {
+                            ui.checkbox(selected, path.display().to_string());
+                        }
+                    });
+            }
+            ui.add_space(4.0);
+            ui.checkbox(&mut form.optional_files, "Mark disabled files as optional");
+        });
+
+        let ready = !form.name.trim().is_empty() && !form.version.trim().is_empty() && form.files.is_some();
+        let (ok, cancel) = dialog_buttons(ui, |ui| {
+            let cancel = ui.button("Cancel").clicked();
+            let ok = ui.add_enabled(ready, egui::Button::new("OK")).clicked();
+            (ok, cancel)
+        });
+
+        if cancel {
+            return false;
+        }
+        if !ok {
+            return true;
+        }
+
+        let name = if form.name.trim().is_empty() {
+            form.instance.name.clone()
+        } else {
+            form.name.trim().to_string()
+        };
+        let Some(mut destination) = rfd::FileDialog::new()
+            .set_title(format!("Export {name}"))
+            .add_filter("Modrinth pack (*.mrpack *.zip)", &["mrpack", "zip"])
+            .set_file_name(format!("{name}.mrpack"))
+            .save_file()
+        else {
+            return true;
+        };
+        if destination.extension().is_none() {
+            destination.set_extension("mrpack");
         }
         let Some(files) = &form.files else {
             return true;
@@ -210,8 +683,7 @@ impl Launcher {
             .collect::<Vec<_>>();
         let (tx, ctx, root) = (self.tx.clone(), ui.ctx().clone(), self.store.root.clone());
         let instance = form.instance.clone();
-        let (name, version, summary, optional) = (
-            form.name.clone(),
+        let (version, summary, optional) = (
             form.version.clone(),
             form.summary.clone(),
             form.optional_files,
@@ -244,6 +716,125 @@ impl Launcher {
         true
     }
 
+    fn render_export_curseforge_pack(&mut self, ui: &mut Ui, form: &mut PackExportForm) -> bool {
+        if form.tree.is_none() && !ui.is_sizing_pass() {
+            let blocked = load_packignore(&form.instance.path);
+            form.tree = Some(scan_export_tree(&form.instance.path, Path::new(""), &blocked));
+        }
+
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("Description").strong());
+            egui::Grid::new("curseforge_desc_grid")
+                .num_columns(2)
+                .spacing(vec2(8.0, 6.0))
+                .show(ui, |ui| {
+                    ui.label("Name:");
+                    ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(ui.available_width()));
+                    ui.end_row();
+
+                    ui.label("Version:");
+                    ui.add(egui::TextEdit::singleline(&mut form.version).desired_width(ui.available_width()));
+                    ui.end_row();
+
+                    ui.label("Author:");
+                    ui.add(egui::TextEdit::singleline(&mut form.author).desired_width(ui.available_width()));
+                    ui.end_row();
+                });
+        });
+
+        ui.add_space(4.0);
+        let max_opts_h = (ui.available_height() - 48.0).max(120.0);
+        ui.group(|ui| {
+            ui.set_max_height(max_opts_h);
+            ui.label(egui::RichText::new("Options").strong());
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut form.recommended_memory_enabled, "Recommended Memory:");
+                ui.add_enabled(
+                    form.recommended_memory_enabled,
+                    egui::DragValue::new(&mut form.recommended_memory_mb)
+                        .speed(128.0)
+                        .range(8..=32768)
+                        .suffix(" MiB"),
+                );
+            });
+            ui.add_space(4.0);
+            ui.label("Files");
+            let table_width = ui.available_width();
+            render_tree_header(ui, table_width);
+            let tree_height = (ui.available_height() - 56.0).max(80.0);
+            egui::ScrollArea::vertical()
+                .id_salt("curseforge_tree_scroll")
+                .max_height(tree_height)
+                .show(ui, |ui| {
+                    let mut row_index = 0;
+                    if let Some(tree) = &mut form.tree {
+                        for node in tree {
+                            render_tree_node(ui, &self.artwork, node, 0, &mut row_index, table_width);
+                        }
+                    }
+                });
+            ui.add_space(4.0);
+            ui.checkbox(&mut form.optional_files, "Mark disabled files as optional");
+        });
+
+        let mut included = Vec::new();
+        if let Some(tree) = &form.tree {
+            for node in tree {
+                node.collect_included_files(&mut included);
+            }
+        }
+        let ready = !form.name.trim().is_empty() && !form.version.trim().is_empty() && !included.is_empty();
+
+        let (ok, cancel) = dialog_buttons(ui, |ui| {
+            let cancel = ui.button("Cancel").clicked();
+            let ok = ui.add_enabled(ready, egui::Button::new("OK")).clicked();
+            (ok, cancel)
+        });
+
+        if cancel {
+            return false;
+        }
+        if !ok {
+            return true;
+        }
+
+        if let Some(tree) = &form.tree {
+            let mut blocked = Vec::new();
+            for node in tree {
+                node.collect_blocked_paths(&mut blocked);
+            }
+            let _ = fs::write(form.instance.path.join(".packignore"), blocked.join("\n"));
+        }
+
+        let name = if form.name.trim().is_empty() {
+            form.instance.name.clone()
+        } else {
+            form.name.trim().to_string()
+        };
+        let Some(mut destination) = rfd::FileDialog::new()
+            .set_title(format!("Export {name}"))
+            .add_filter("CurseForge pack (*.zip)", &["zip"])
+            .set_file_name(format!("{name}.zip"))
+            .save_file()
+        else {
+            return true;
+        };
+        if destination.extension().is_none() {
+            destination.set_extension("zip");
+        }
+
+        match self.store.export_zip_filtered(&form.instance, &destination, Some(&included)) {
+            Ok(()) => {
+                self.flash = format!("Exported {}.", form.instance.name);
+                false
+            }
+            Err(error) => {
+                self.show_error(error);
+                true
+            }
+        }
+    }
+
     pub(super) fn finish_pack_export(&mut self, result: Result<()>) {
         let Some(Dialog::Export(form)) = &mut self.dialog else {
             return;
@@ -259,5 +850,135 @@ impl Launcher {
             }
             Err(error) => self.show_error(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_file_size_formats_correctly() {
+        assert_eq!(format_file_size(0), "0 bytes");
+        assert_eq!(format_file_size(500), "500 bytes");
+        assert_eq!(format_file_size(2918), "2.85 KiB");
+        assert_eq!(format_file_size(1320), "1.29 KiB");
+        assert_eq!(format_file_size(1048576), "1.00 MiB");
+    }
+
+    #[test]
+    fn export_tree_node_check_states_and_recursion() {
+        let child1 = ExportTreeNode {
+            name: "file1.txt".into(),
+            rel_path: "dir/file1.txt".into(),
+            is_dir: false,
+            size: 100,
+            checked: true,
+            expanded: false,
+            children: Vec::new(),
+        };
+        let child2 = ExportTreeNode {
+            name: "file2.txt".into(),
+            rel_path: "dir/file2.txt".into(),
+            is_dir: false,
+            size: 200,
+            checked: true,
+            expanded: false,
+            children: Vec::new(),
+        };
+        let mut parent = ExportTreeNode {
+            name: "dir".into(),
+            rel_path: "dir".into(),
+            is_dir: true,
+            size: 300,
+            checked: true,
+            expanded: false,
+            children: vec![child1, child2],
+        };
+
+        assert_eq!(parent.check_state(), CheckState::Checked);
+
+        // Uncheck child1 -> parent becomes partially checked
+        parent.children[0].checked = false;
+        assert_eq!(parent.check_state(), CheckState::PartiallyChecked);
+
+        // Uncheck child2 -> parent becomes unchecked
+        parent.children[1].checked = false;
+        assert_eq!(parent.check_state(), CheckState::Unchecked);
+
+        // Check recursive
+        parent.set_checked_recursive(true);
+        assert_eq!(parent.check_state(), CheckState::Checked);
+        assert!(parent.children[0].checked);
+        assert!(parent.children[1].checked);
+
+        // Collect included files
+        let mut included = Vec::new();
+        parent.collect_included_files(&mut included);
+        assert_eq!(included.len(), 2);
+        assert_eq!(included[0], PathBuf::from("dir/file1.txt"));
+        assert_eq!(included[1], PathBuf::from("dir/file2.txt"));
+
+        // Uncheck recursive and collect blocked paths
+        parent.children[0].checked = false;
+        let mut blocked = Vec::new();
+        parent.collect_blocked_paths(&mut blocked);
+        assert_eq!(blocked, vec!["dir/file1.txt".to_string()]);
+    }
+
+    #[test]
+    fn export_tree_sorting_directories_first_and_alphabetical() {
+        let mut nodes = [
+            ExportTreeNode {
+                name: "instance.cfg".into(),
+                rel_path: "instance.cfg".into(),
+                is_dir: false,
+                size: 2918,
+                checked: true,
+                expanded: false,
+                children: Vec::new(),
+            },
+            ExportTreeNode {
+                name: "minecraft".into(),
+                rel_path: "minecraft".into(),
+                is_dir: true,
+                size: 0,
+                checked: true,
+                expanded: false,
+                children: Vec::new(),
+            },
+            ExportTreeNode {
+                name: "mmc-pack.json".into(),
+                rel_path: "mmc-pack.json".into(),
+                is_dir: false,
+                size: 1320,
+                checked: true,
+                expanded: false,
+                children: Vec::new(),
+            },
+            ExportTreeNode {
+                name: ".packignore".into(),
+                rel_path: ".packignore".into(),
+                is_dir: false,
+                size: 0,
+                checked: true,
+                expanded: false,
+                children: Vec::new(),
+            },
+        ];
+
+        nodes.sort_by(|a, b| {
+            match (a.is_dir, b.is_dir) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            }
+        });
+
+        // Verifies exact order in media_1795280640520_460b1116.png
+        assert_eq!(nodes[0].name, "minecraft");
+        assert_eq!(nodes[1].name, ".packignore");
+        assert_eq!(nodes[2].name, "instance.cfg");
+        assert_eq!(nodes[3].name, "mmc-pack.json");
     }
 }

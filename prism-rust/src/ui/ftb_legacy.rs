@@ -204,44 +204,21 @@ impl LegacyFtbBrowser {
                     if visible.is_empty() && show_empty {
                         ui.label("No modpacks found.");
                     }
-                    for (index, pack) in visible.iter().enumerate() {
-                        let icon =
-                            self.icons
-                                .get(&pack.logo)
-                                .and_then(Request::ready)
-                                .map(|texture| {
-                                    let size = texture.size_vec2();
-                                    egui::Image::new((
-                                        texture.id(),
-                                        size * (42.0 / size.x.max(size.y).max(1.0)),
-                                    ))
-                                });
+                    for pack in &visible {
+                        let icon = self.icons.get(&pack.logo).and_then(Request::ready);
                         let active = selected
                             .as_ref()
                             .is_some_and(|selected| selected.matches(pack));
                         let description = plain_html(&pack.description);
                         let short: String = description.chars().take(100).collect();
-                        let title = if short.is_empty() {
-                            pack.name.clone()
-                        } else {
-                            format!("{}\n{short}", pack.name)
-                        };
-                        let mut title = egui::RichText::new(title);
-                        if pack.broken {
-                            title = title.color(egui::Color32::from_rgb(255, 0, 50));
-                        } else if pack.bugged {
-                            title = title.color(egui::Color32::from_rgb(244, 229, 66));
-                        }
-                        let row = ui
-                            .push_id(index, |ui| {
-                                ui.add_sized(
-                                    [ui.available_width(), 52.0],
-                                    egui::Button::opt_image_and_text(icon, Some(title.into()))
-                                        .selected(active)
-                                        .truncate(),
-                                )
-                            })
-                            .inner;
+                        let row = super::ProjectItem::new(
+                            &pack.name,
+                            &short,
+                            icon,
+                            egui::vec2(48.0, 48.0),
+                            active,
+                        )
+                        .show(ui);
                         if row.clicked() && !active {
                             *selected = Some(SelectedPack::new(pack));
                             *release = 0;
@@ -571,7 +548,7 @@ fn show_description(ui: &mut Ui, pack: &LegacyFtbPack) {
     }
     if !pack.description.is_empty() {
         ui.add_space(6.0);
-        ui.label(plain_html(&pack.description));
+        super::rich_text::render(ui, &pack.description);
     }
     for item in pack.mods.iter().filter(|item| !item.trim().is_empty()) {
         ui.label(format!("• {}", plain_html(item)));

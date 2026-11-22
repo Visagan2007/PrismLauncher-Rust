@@ -4,7 +4,6 @@ use std::time::Instant;
 
 use reqwest::Url;
 
-use super::managed_pack::plain_html;
 use super::modpack_browser::{Request, SEARCH_DELAY, spawn_request};
 use super::{Context, Event, Result, Ui, egui, mpsc, pressed_enter};
 use crate::technic::{
@@ -256,18 +255,22 @@ impl TechnicBrowser {
             });
             let icon = logo
                 .and_then(|url| self.icons.get(url))
-                .and_then(Request::ready)
-                .map(|texture| egui::Image::new((texture.id(), egui::vec2(48.0, 48.0))));
-            let row = ui
-                .push_id(&pack.slug, |ui| {
-                    ui.add_sized(
-                        [ui.available_width(), 58.0],
-                        egui::Button::opt_image_and_text(icon, Some((&pack.name).into()))
-                            .selected(selected)
-                            .truncate(),
-                    )
-                })
-                .inner;
+                .and_then(Request::ready);
+            let desc = self
+                .selected
+                .as_ref()
+                .filter(|choice| choice.slug == pack.slug)
+                .and_then(|choice| choice.details.ready())
+                .map(|details| details.description.as_str())
+                .unwrap_or("");
+            let item = super::ProjectItem::new(
+                &pack.name,
+                desc,
+                icon,
+                egui::vec2(48.0, 48.0),
+                selected,
+            );
+            let row = item.show(ui);
             if row.clicked() && !selected {
                 *picked = Some(pack.slug.clone());
             }
@@ -326,7 +329,7 @@ fn show_details(ui: &mut Ui, request: &Request<TechnicPackDetails>) -> bool {
             }
             if !details.description.is_empty() {
                 ui.separator();
-                ui.label(plain_html(&details.description));
+                super::rich_text::render(ui, &details.description);
             }
             false
         }

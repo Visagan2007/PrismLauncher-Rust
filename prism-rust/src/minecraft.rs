@@ -3,13 +3,13 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
@@ -21,13 +21,28 @@ use sha1::{Digest, Sha1};
 use tempfile::{NamedTempFile, TempDir};
 use zip::ZipArchive;
 
-use crate::forge::{ForgeLoader, prepare_forge};
+use crate::forge::{ForgeLoader, PreparedForge, prepare_forge};
 use crate::instances::{Instance, is_local_jar_mod, jar_mod_paths, merge_local_jar_mods};
+
+mod library_order;
+mod log_format;
+use library_order::{LibraryKind, ordered_libraries};
+pub(crate) use log_format::LogLevel;
+use log_format::{LogItem, LogParser};
 
 const VERSION_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const METADATA_LIMIT: u64 = 16 * 1024 * 1024;
 const MAVEN_LIBRARY_LIMIT: u64 = 256 * 1024 * 1024;
 const MANIFEST_FRESHNESS: Duration = Duration::from_secs(24 * 60 * 60);
+/// Largest single file accepted from a native library archive.
+const NATIVE_FILE_LIMIT: u64 = 256 * 1024 * 1024;
+/// Longest log line held in memory; longer output is split into several lines.
+const MAX_LOG_LINE: usize = 64 * 1024;
+/// How long to keep draining game output after the process exits, in case a
+/// stray descendant still holds the pipes open.
+const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(2);
+const DOWNLOAD_ATTEMPTS: u32 = 3;
+const ASSET_WORKERS: usize = 12;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Version {
@@ -273,6 +288,15 @@ impl Loader {
         }
     }
 
+    fn uid(self) -> &'static str {
+        match self {
+            Self::Fabric => "net.fabricmc.fabric-loader",
+            Self::Quilt => "org.quiltmc.quilt-loader",
+            Self::Forge => "net.minecraftforge",
+            Self::NeoForge => "net.neoforged",
+        }
+    }
+
     fn metadata_url(self) -> Option<&'static str> {
         match self {
             Self::Fabric => Some("https://meta.fabricmc.net/v2/versions/loader"),
@@ -328,8 +352,6 @@ struct MavenCoordinate<'a> {
     classifier: Option<&'a str>,
 }
 
-type MavenIdentity<'a> = (&'a str, &'a str, Option<&'a str>);
-
 impl<'a> MavenCoordinate<'a> {
     fn parse(name: &'a str) -> Result<Self> {
         let (coordinates, packaging) = name.split_once('@').unwrap_or((name, "jar"));
@@ -358,10 +380,6 @@ impl<'a> MavenCoordinate<'a> {
             version,
             classifier,
         })
-    }
-
-    fn identity(&self) -> MavenIdentity<'a> {
-        (self.group, self.artifact, self.classifier)
     }
 
     fn file_name(&self) -> String {
@@ -397,28 +415,34 @@ pub(crate) fn supports_world_join(root: &Path, version: &str) -> Result<bool> {
     )
 }
 
+/// Loader versions straight from the Fabric or Quilt metadata service, stable
+/// builds first and newest first within each group.
+fn direct_loader_versions(base: &str, minecraft_version: &str) -> Result<Vec<String>> {
+    let url = extend_url(base, [segment(minecraft_version)?])?;
+    let mut entries: Vec<LoaderVersionEntry> = fetch_json(&download_client()?, url.as_ref())?;
+    entries.sort_by_key(|entry| {
+        let loader = &entry.loader;
+        let stable = loader.stable.unwrap_or(!loader.version.contains('-'));
+        Reverse((stable, loader.build))
+    });
+    let mut seen = HashSet::new();
+    Ok(entries
+        .into_iter()
+        .map(|entry| entry.loader.version)
+        .filter(|version| seen.insert(version.clone()))
+        .collect())
+}
+
 pub fn loader_versions(loader_uid: &str, minecraft_version: &str) -> Result<Vec<String>> {
-    if let Some(base) = Loader::from_uid(loader_uid).and_then(Loader::metadata_url)
-        && let Ok(url) = extend_url(base, [segment(minecraft_version)?])
-            && let Ok(client) = download_client()
-                && let Ok(mut entries) =
-                    fetch_json::<Vec<LoaderVersionEntry>>(&client, url.as_ref())
-                {
-                    entries.sort_by_key(|entry| {
-                        let loader = &entry.loader;
-                        let stable = loader.stable.unwrap_or(!loader.version.contains('-'));
-                        Reverse((stable, loader.build))
-                    });
-                    let mut seen = HashSet::new();
-                    let vers: Vec<String> = entries
-                        .into_iter()
-                        .map(|entry| entry.loader.version)
-                        .filter(|version| seen.insert(version.clone()))
-                        .collect();
-                    if !vers.is_empty() {
-                        return Ok(vers);
-                    }
-                }
+    if let Some(base) = Loader::from_uid(loader_uid).and_then(Loader::metadata_url) {
+        segment(minecraft_version)?;
+        if library_order::compare_versions(minecraft_version, "1.14").is_lt() {
+            return Ok(Vec::new());
+        }
+        if let Ok(versions) = direct_loader_versions(base, minecraft_version) {
+            return Ok(versions);
+        }
+    }
 
     // Query Prism Meta for all loaders (Forge, NeoForge, LiteLoader, Fabric, Quilt)
     let meta_client = crate::meta::MetaClient::default();
@@ -455,159 +479,160 @@ pub fn launch(
     fs::create_dir_all(&game_dir).context("Create Minecraft folder")?;
     let game_dir = game_dir.canonicalize().context("Open Minecraft folder")?;
     let java = java_executable(&settings.java)?;
-    let client = download_client()?;
-
-    notify(format!("Reading Minecraft {} metadata…", instance.version));
-    let details = version_details(&client, &root, &instance.version, cancelled)?;
-    let required_java = details.java_version.as_ref().map_or(8, |v| v.major_version);
-    let platform = inspect_java(&java, required_java)?;
-    let cache = root.join("versions").join(segment(&details.id)?);
-    let libraries = root.join("libraries");
-    let assets = root.join("assets");
+    // The natives must outlive the game process, so they live outside the
+    // preparation scope below.
     let natives = TempDir::new_in(&instance_dir).context("Create native library directory")?;
-    let jar = cache.join(format!("{}.jar", details.id));
-    notify("Checking Minecraft client and libraries…".into());
-    download(&client, &details.downloads.client, &jar, cancelled)
-        .context("Install Minecraft client")?;
-    let client_jar = if components.jar_mods.is_empty() {
-        jar
-    } else {
-        notify("Applying local jar mods…".into());
-        let patched = natives.path().join("minecraft-patched.jar");
-        merge_local_jar_mods(&jar, &patched, &components.jar_mods, cancelled)?;
-        patched
-    };
-    let mut loader_profile = None;
-    let mut forge_profile = None;
-    if let Some((loader, version)) = components.loader {
-        notify(format!("Checking {} {version} libraries…", loader.name()));
-        if let Some(forge) = loader.forge_loader() {
-            forge_profile = Some(prepare_forge(
-                forge,
-                &version,
-                &details.id,
-                &libraries,
-                &client_jar,
-                cancelled,
-            )?);
+    // Everything only needed to prepare the launch (the HTTP client with its
+    // runtime thread, connection pool and TLS state, the parsed version
+    // metadata and the argument tables) is dropped when this block ends,
+    // instead of being held for as long as the game keeps running.
+    let command = {
+        let client = download_client()?;
+
+        notify(format!("Reading Minecraft {} metadata…", instance.version));
+        let details = version_details(&client, &root, &instance.version, cancelled)?;
+        let required_java = details.java_version.as_ref().map_or(8, |v| v.major_version);
+        let platform = inspect_java(&java, required_java)?;
+        let cache = root.join("versions").join(segment(&details.id)?);
+        let libraries = root.join("libraries");
+        let assets = root.join("assets");
+        let jar = cache.join(format!("{}.jar", details.id));
+        notify("Checking Minecraft client and libraries…".into());
+        download(&client, &details.downloads.client, &jar, cancelled)
+            .context("Install Minecraft client")?;
+        let client_jar = if components.jar_mods.is_empty() {
+            jar
         } else {
-            loader_profile = Some(read_loader_profile(
-                &client,
-                loader,
-                &details.id,
-                &version,
-                cancelled,
-            )?);
+            notify("Applying local jar mods…".into());
+            let patched = natives.path().join("minecraft-patched.jar");
+            merge_local_jar_mods(&jar, &patched, &components.jar_mods, cancelled)?;
+            patched
+        };
+        let mut loader_profile = None;
+        let mut forge_profile = None;
+        if let Some((loader, version)) = components.loader {
+            notify(format!("Checking {} {version} libraries…", loader.name()));
+            if let Some(forge) = loader.forge_loader() {
+                forge_profile = Some(prepare_forge(
+                    forge,
+                    &version,
+                    &details.id,
+                    &libraries,
+                    &client_jar,
+                    cancelled,
+                )?);
+            } else {
+                loader_profile = Some(read_loader_profile(
+                    &client,
+                    &root,
+                    loader,
+                    &details.id,
+                    &version,
+                    cancelled,
+                )?);
+            }
         }
-    }
-    let classpath = if let Some(profile) = &forge_profile {
-        profile
-            .classpath
-            .iter()
-            .map(|(coordinate, path)| Ok((MavenCoordinate::parse(coordinate)?, path.clone())))
-            .collect::<Result<_>>()?
-    } else if let Some(profile) = &loader_profile {
-        install_loader_libraries(&client, profile, &platform, &libraries, cancelled)?
-    } else {
-        Vec::new()
-    };
-    let replaced_libraries: HashSet<_> = classpath
-        .iter()
-        .map(|(coordinate, _)| coordinate.identity())
-        .collect();
-
-    let vanilla_libraries = install_libraries(
-        &client,
-        &details.libraries,
-        &platform,
-        &libraries,
-        natives.path(),
-        cancelled,
-        &replaced_libraries,
-    )?;
-    let classpath = classpath
-        .into_iter()
-        .map(|(_, path)| path)
-        .chain(vanilla_libraries)
-        .chain([client_jar]);
-
-    notify("Checking Minecraft assets…".into());
-    let virtual_assets =
-        install_assets(&client, &details.asset_index, &assets, &game_dir, cancelled)?;
-    let classpath = std::env::join_paths(classpath).context("Build Minecraft classpath")?;
-    let classpath = classpath.to_string_lossy();
-    let game_assets = virtual_assets
-        .as_deref()
-        .unwrap_or(&assets)
-        .to_string_lossy();
-    let game_dir_text = game_dir.to_string_lossy();
-    let assets_text = assets.to_string_lossy();
-    let libraries_text = libraries.to_string_lossy();
-    let natives_text = natives.path().to_string_lossy();
-    let separator = if cfg!(windows) { ";" } else { ":" };
-    let values = BTreeMap::from([
-        ("auth_player_name", session.username.as_str()),
-        ("auth_uuid", session.uuid.as_str()),
-        ("auth_access_token", session.access_token.as_str()),
-        ("auth_session", "-"),
-        ("auth_xuid", session.xuid.as_str()),
-        ("clientid", session.client_id.as_str()),
-        ("user_properties", "{}"),
-        ("user_type", "legacy"),
-        ("version_name", details.id.as_str()),
-        ("version_type", details.kind.as_str()),
-        ("game_directory", game_dir_text.as_ref()),
-        ("game_assets", game_assets.as_ref()),
-        ("assets_root", assets_text.as_ref()),
-        ("assets_index_name", details.asset_index.id.as_str()),
-        ("library_directory", libraries_text.as_ref()),
-        ("natives_directory", natives_text.as_ref()),
-        ("classpath", classpath.as_ref()),
-        ("classpath_separator", separator),
-        ("launcher_name", "prism-rust"),
-        ("launcher_version", env!("CARGO_PKG_VERSION")),
-    ]);
-
-    let (mut jvm_args, mut game_args) = launch_arguments(&details, &platform, &values)?;
-    let (main_class, loader_jvm) = if let Some(forge) = forge_profile {
-        game_args = forge
-            .game_arguments
-            .iter()
-            .map(|value| expand_values(value, &values))
-            .collect::<Result<_>>()?;
-        (forge.main_class, forge.jvm_args)
-    } else if let Some(profile) = loader_profile {
-        jvm_args.extend(interpolate(&profile.arguments.jvm, &platform, &values)?);
-        game_args.extend(interpolate(&profile.arguments.game, &platform, &values)?);
-        (profile.main_class, Vec::new())
-    } else {
-        (details.main_class, Vec::new())
-    };
-    if let Some(target) = &settings.target {
-        append_target_arguments(
-            &mut game_args,
-            details.arguments.as_ref(),
+        let selected_libraries = select_libraries(
+            &details.libraries,
+            loader_profile.as_ref(),
+            forge_profile.as_ref(),
             &platform,
-            target,
         )?;
-    }
-    let log_arg = install_log_configuration(&client, details.logging.as_ref(), &assets, cancelled)?;
-    check_cancelled(cancelled)?;
-    let mut command = Command::new(java);
-    command
-        .current_dir(&game_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args(extra_args)
-        .arg(format!("-Xms{}m", settings.min_mb))
-        .arg(format!("-Xmx{}m", settings.max_mb))
-        .args(jvm_args)
-        .args(loader_jvm)
-        .args(log_arg)
-        .arg(main_class)
-        .args(game_args);
-    notify(format!("Launching Minecraft {}…", details.id));
+        let classpath = install_libraries(
+            &client,
+            selected_libraries,
+            &platform,
+            &libraries,
+            natives.path(),
+            cancelled,
+        )?;
+        let classpath = classpath.into_iter().chain([client_jar]);
+
+        notify("Checking Minecraft assets…".into());
+        let virtual_assets =
+            install_assets(&client, &details.asset_index, &assets, &game_dir, cancelled)?;
+        let classpath = std::env::join_paths(classpath).context("Build Minecraft classpath")?;
+        let classpath = classpath.to_string_lossy();
+        let game_assets = virtual_assets
+            .as_deref()
+            .unwrap_or(&assets)
+            .to_string_lossy();
+        let game_dir_text = game_dir.to_string_lossy();
+        let assets_text = assets.to_string_lossy();
+        let libraries_text = libraries.to_string_lossy();
+        let natives_text = natives.path().to_string_lossy();
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let values = BTreeMap::from([
+            ("auth_player_name", session.username.as_str()),
+            ("auth_uuid", session.uuid.as_str()),
+            ("auth_access_token", session.access_token.as_str()),
+            ("auth_session", "-"),
+            ("auth_xuid", session.xuid.as_str()),
+            ("clientid", session.client_id.as_str()),
+            ("user_properties", "{}"),
+            ("user_type", "legacy"),
+            ("version_name", details.id.as_str()),
+            ("version_type", details.kind.as_str()),
+            ("game_directory", game_dir_text.as_ref()),
+            ("game_assets", game_assets.as_ref()),
+            ("assets_root", assets_text.as_ref()),
+            ("assets_index_name", details.asset_index.id.as_str()),
+            ("library_directory", libraries_text.as_ref()),
+            ("natives_directory", natives_text.as_ref()),
+            ("classpath", classpath.as_ref()),
+            ("classpath_separator", separator),
+            ("launcher_name", "prism-rust"),
+            ("launcher_version", env!("CARGO_PKG_VERSION")),
+        ]);
+
+        let (mut jvm_args, mut game_args) = launch_arguments(&details, &platform, &values)?;
+        let (main_class, loader_jvm) = if let Some(forge) = forge_profile {
+            let loader_arguments = forge
+                .game_arguments
+                .iter()
+                .map(|value| expand_values(value, &values))
+                .collect::<Result<Vec<_>>>()?;
+            if forge.append_game_arguments {
+                game_args.extend(loader_arguments);
+            } else {
+                game_args = loader_arguments;
+            }
+            (forge.main_class, forge.jvm_args)
+        } else if let Some(profile) = loader_profile {
+            jvm_args.extend(interpolate(&profile.arguments.jvm, &platform, &values)?);
+            game_args.extend(interpolate(&profile.arguments.game, &platform, &values)?);
+            (profile.main_class, Vec::new())
+        } else {
+            (details.main_class, Vec::new())
+        };
+        if let Some(target) = &settings.target {
+            append_target_arguments(
+                &mut game_args,
+                details.arguments.as_ref(),
+                &platform,
+                target,
+            )?;
+        }
+        let log_arg =
+            install_log_configuration(&client, details.logging.as_ref(), &assets, cancelled)?;
+        check_cancelled(cancelled)?;
+        let mut command = Command::new(java);
+        command
+            .current_dir(&game_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(extra_args)
+            .arg(format!("-Xms{}m", settings.min_mb))
+            .arg(format!("-Xmx{}m", settings.max_mb))
+            .args(jvm_args)
+            .args(loader_jvm)
+            .args(log_arg)
+            .arg(main_class)
+            .args(game_args);
+        notify(format!("Launching Minecraft {}…", details.id));
+        command
+    };
     let log = NamedTempFile::new_in(&instance_dir)?
         .persist(instance_dir.join("prism-rust-launch.log"))
         .context("Create launch log")?;
@@ -615,9 +640,8 @@ pub fn launch(
 }
 
 fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
-    let pack =
-        File::open(instance.path.join("mmc-pack.json")).context("Read instance components")?;
-    let pack: Components = serde_json::from_reader(pack).context("Parse instance components")?;
+    let pack: Components = read_json_file(&instance.path.join("mmc-pack.json"), METADATA_LIMIT)
+        .context("Read instance components")?;
     let mut selected = None;
     let mut mappings_present = false;
     let mut jar_mods = Vec::new();
@@ -672,6 +696,7 @@ fn java_executable(configured: &str) -> Result<PathBuf> {
 fn inspect_java(java: &Path, required: u32) -> Result<Platform> {
     let output = Command::new(java)
         .args(["-XshowSettings:properties", "-version"])
+        .stdin(Stdio::null())
         .output()
         .with_context(|| {
             format!(
@@ -692,7 +717,11 @@ fn inspect_java(java: &Path, required: u32) -> Result<Platform> {
     };
     let installed =
         property("java.specification.version").context("Unable to determine Java version")?;
-    let installed: u32 = installed.strip_prefix("1.").unwrap_or(installed).parse()?;
+    let installed: u32 = installed
+        .strip_prefix("1.")
+        .unwrap_or(installed)
+        .parse()
+        .with_context(|| format!("Unable to parse the Java version {installed:?}"))?;
     ensure!(
         installed == required,
         "This Minecraft version requires Java {required}. The selected runtime is Java {installed}"
@@ -757,16 +786,49 @@ fn trusted_download(url: &Url) -> bool {
 }
 
 fn get(client: &Client, url: &str) -> Result<Response> {
+    get_within(client, url, None)
+}
+
+/// Fetches a trusted URL. `timeout` replaces the client-wide limit, which is
+/// sized for small metadata documents and would abort large files on slow
+/// links.
+fn get_within(client: &Client, url: &str, timeout: Option<Duration>) -> Result<Response> {
     let url = Url::parse(url).context("Parse Minecraft download URL")?;
     ensure!(
         trusted_download(&url),
         "Unrecognized Minecraft download URL {url}"
     );
-    client
-        .get(url.clone())
+    let mut request = client.get(url.clone());
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
+    request
         .send()
         .and_then(Response::error_for_status)
         .with_context(|| format!("Download {url}"))
+}
+
+/// Time allowed for a whole transfer: a fixed allowance plus the expected size
+/// at a floor of 128 KiB/s.
+fn transfer_timeout(limit: u64) -> Duration {
+    Duration::from_secs((30 + limit / (128 * 1024)).min(60 * 60))
+}
+
+/// Reads a JSON file through a size cap in one buffered pass. Handing a bare
+/// `File` to `serde_json::from_reader` costs a syscall per byte.
+fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
+    let mut body = Vec::new();
+    File::open(path)
+        .with_context(|| format!("Open {}", path.display()))?
+        .take(limit + 1)
+        .read_to_end(&mut body)
+        .with_context(|| format!("Read {}", path.display()))?;
+    ensure!(
+        body.len() as u64 <= limit,
+        "{} exceeds the size limit",
+        path.display()
+    );
+    serde_json::from_slice(&body).with_context(|| format!("Parse {}", path.display()))
 }
 
 fn fetch_manifest(client: &Client) -> Result<VersionManifest> {
@@ -800,29 +862,78 @@ fn extend_url<'a>(base: &str, parts: impl IntoIterator<Item = &'a str>) -> Resul
 
 fn read_loader_profile(
     client: &Client,
+    root: &Path,
     loader: Loader,
     game_version: &str,
     loader_version: &str,
     cancelled: &AtomicBool,
 ) -> Result<LoaderProfile> {
     check_cancelled(cancelled)?;
+    let game_version = segment(game_version)?;
+    let loader_version = segment(loader_version)?;
     let url = extend_url(
         loader
             .metadata_url()
             .context("The loader has no Fabric or Quilt profile endpoint")?,
-        [
-            segment(game_version)?,
-            segment(loader_version)?,
-            "profile",
-            "json",
-        ],
+        [game_version, loader_version, "profile", "json"],
     )?;
-    let profile: LoaderProfile = fetch_json(client, url.as_ref()).with_context(|| {
-        format!(
-            "Read {} {loader_version} profile for Minecraft {game_version}",
-            loader.name()
-        )
-    })?;
+    let path = root
+        .join("loader-profiles")
+        .join(loader.uid())
+        .join(game_version)
+        .join(format!("{loader_version}.json"));
+    let cached = || -> Result<LoaderProfile> {
+        let profile = read_json_file(&path, METADATA_LIMIT)?;
+        validate_loader_profile(&profile, game_version)?;
+        Ok(profile)
+    };
+    if fs::symlink_metadata(&path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .and_then(|metadata| metadata.modified().ok()?.elapsed().ok())
+        .is_some_and(|age| age < MANIFEST_FRESHNESS)
+        && let Ok(profile) = cached()
+    {
+        return Ok(profile);
+    }
+    let mut body = Vec::new();
+    let response = match get(client, url.as_ref()) {
+        Ok(response) => response,
+        Err(error)
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|error| error.is_connect() || error.is_timeout()) =>
+        {
+            return cached().or(Err(error));
+        }
+        Err(error) => return Err(error),
+    };
+    response.take(METADATA_LIMIT + 1).read_to_end(&mut body)?;
+    ensure!(
+        body.len() as u64 <= METADATA_LIMIT,
+        "Loader metadata exceeds the size limit"
+    );
+    check_cancelled(cancelled)?;
+    let profile = serde_json::from_slice(&body)
+        .with_context(|| format!("Parse {} {loader_version} profile", loader.name()))?;
+    validate_loader_profile(&profile, game_version)?;
+    let save = (|| -> Result<()> {
+        let parent = path
+            .parent()
+            .context("Loader metadata has no cache directory")?;
+        fs::create_dir_all(parent)?;
+        let mut file = NamedTempFile::new_in(parent)?;
+        file.write_all(&body)?;
+        file.persist(&path)?;
+        Ok(())
+    })();
+    if let Err(error) = save {
+        eprintln!("Could not cache loader metadata: {error:#}");
+    }
+    Ok(profile)
+}
+
+fn validate_loader_profile(profile: &LoaderProfile, game_version: &str) -> Result<()> {
     ensure!(
         profile.inherits_from == game_version,
         "Loader profile targets a different Minecraft version"
@@ -837,7 +948,7 @@ fn read_loader_profile(
             }),
         "Loader profile has an invalid main class"
     );
-    Ok(profile)
+    Ok(())
 }
 
 fn get_maven_sha1(client: &Client, url: &Url) -> Result<String> {
@@ -858,72 +969,81 @@ fn get_maven_sha1(client: &Client, url: &Url) -> Result<String> {
     Ok(hash.to_string())
 }
 
-fn install_loader_libraries<'a>(
+fn checksum_sidecar(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".sha1");
+    PathBuf::from(name)
+}
+
+fn install_loader_library(
     client: &Client,
-    profile: &'a LoaderProfile,
-    platform: &Platform,
+    lib: &MavenLibrary,
     destination: &Path,
     cancelled: &AtomicBool,
-) -> Result<Vec<(MavenCoordinate<'a>, PathBuf)>> {
-    let mut installed = Vec::new();
-    let mut seen = HashSet::new();
-    for lib in &profile.libraries {
-        check_cancelled(cancelled)?;
-        if !allowed(lib.rules.as_deref(), platform)? {
-            continue;
-        }
-        let coordinate = MavenCoordinate::parse(&lib.name)?;
-        if !seen.insert(coordinate.identity()) {
-            continue;
-        }
-        let file = coordinate.file_name();
-        let path = destination.join(
-            coordinate
-                .directory_parts()
-                .chain([file.as_str()])
-                .collect::<PathBuf>(),
-        );
-        let url = extend_url(
-            &lib.url,
-            coordinate.directory_parts().chain([file.as_str()]),
-        )?;
-        ensure!(
-            matches!(
-                url.host_str(),
-                Some(
-                    "maven.fabricmc.net"
-                        | "maven.quiltmc.org"
-                        | "repo.maven.apache.org"
-                        | "repo1.maven.org"
-                        | "libraries.minecraft.net"
-                )
-            ),
-            "Unsupported loader library repository {}",
-            lib.url
-        );
-        let hash = if let Some(hash) = &lib.sha1 {
-            hash.clone()
-        } else {
-            get_maven_sha1(client, &url)
-                .with_context(|| format!("Read the checksum for {}", lib.name))?
-        };
-        let limit = lib
-            .size
-            .unwrap_or(MAVEN_LIBRARY_LIMIT)
-            .min(MAVEN_LIBRARY_LIMIT);
-        verified_download(
-            client,
-            url.as_ref(),
-            &hash,
-            lib.size,
-            limit,
-            &path,
-            cancelled,
-        )
-        .with_context(|| format!("Install loader library {}", lib.name))?;
-        installed.push((coordinate, path));
+) -> Result<PathBuf> {
+    let coordinate = MavenCoordinate::parse(&lib.name)?;
+    let file = coordinate.file_name();
+    let path = destination.join(
+        coordinate
+            .directory_parts()
+            .chain([file.as_str()])
+            .collect::<PathBuf>(),
+    );
+    let url = extend_url(
+        &lib.url,
+        coordinate.directory_parts().chain([file.as_str()]),
+    )?;
+    ensure!(
+        matches!(
+            url.host_str(),
+            Some(
+                "maven.fabricmc.net"
+                    | "maven.quiltmc.org"
+                    | "repo.maven.apache.org"
+                    | "repo1.maven.org"
+                    | "libraries.minecraft.net"
+            )
+        ),
+        "Unsupported loader library repository {}",
+        lib.url
+    );
+    let limit = lib
+        .size
+        .unwrap_or(MAVEN_LIBRARY_LIMIT)
+        .min(MAVEN_LIBRARY_LIMIT);
+    // Profiles without checksums (Quilt) would otherwise cost one request
+    // per library on every launch, and could not launch offline at all.
+    // The checksum fetched at install time is kept beside the jar.
+    let sidecar = checksum_sidecar(&path);
+    let hash = if let Some(hash) = &lib.sha1 {
+        hash.clone()
+    } else if let Some(hash) = fs::read_to_string(&sidecar)
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|hash| check_hash(hash).is_ok())
+        .filter(|hash| matching_file(&path, hash, lib.size, limit, cancelled).unwrap_or(false))
+    {
+        hash
+    } else {
+        get_maven_sha1(client, &url)
+            .with_context(|| format!("Read the checksum for {}", lib.name))?
+    };
+    verified_download(
+        client,
+        url.as_ref(),
+        &hash,
+        lib.size,
+        limit,
+        &path,
+        cancelled,
+    )
+    .with_context(|| format!("Install loader library {}", lib.name))?;
+    if lib.sha1.is_none() {
+        // Only a cache of what was just verified; failing to store it costs
+        // a request next launch, nothing more.
+        let _ = fs::write(&sidecar, &hash);
     }
-    Ok(installed)
+    Ok(path)
 }
 
 fn version_details(
@@ -951,7 +1071,7 @@ fn version_details(
         cancelled,
     )?;
     let details: VersionDetails =
-        serde_json::from_reader(File::open(path)?).context("Parse Minecraft version metadata")?;
+        read_json_file(&path, METADATA_LIMIT).context("Read Minecraft version metadata")?;
     ensure!(
         details.id == id,
         "Minecraft version metadata does not match the selected version"
@@ -968,13 +1088,18 @@ fn launch_manifest(
     let contains_version =
         |manifest: &VersionManifest| manifest.versions.iter().any(|entry| entry.id == version);
     let cached = (|| {
-        let file = File::open(&path).ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > METADATA_LIMIT {
+        let metadata = fs::metadata(&path).ok()?;
+        if !metadata.is_file() {
             return None;
         }
-        let fresh = metadata.modified().ok()?.elapsed().ok()? < MANIFEST_FRESHNESS;
-        let manifest = serde_json::from_reader(file.take(METADATA_LIMIT)).ok()?;
+        // A modification time in the future (clock change) only makes the copy
+        // stale; it must not make the offline fallback unusable.
+        let fresh = metadata
+            .modified()
+            .ok()?
+            .elapsed()
+            .is_ok_and(|age| age < MANIFEST_FRESHNESS);
+        let manifest = read_json_file(&path, METADATA_LIMIT).ok()?;
         contains_version(&manifest).then_some((manifest, fresh))
     })();
     if let Some((manifest, true)) = cached {
@@ -989,7 +1114,7 @@ fn launch_manifest(
         let saved = (|| -> Result<()> {
             fs::create_dir_all(parent)?;
             let mut file = NamedTempFile::new_in(parent)?;
-            serde_json::to_writer(&mut file, &manifest)?;
+            file.write_all(&serde_json::to_vec(&manifest)?)?;
             file.persist(&path)?;
             Ok(())
         })();
@@ -1104,17 +1229,47 @@ fn verified_download(
         .parent()
         .context("Minecraft download path has no parent")?;
     fs::create_dir_all(parent)?;
-    let mut file = NamedTempFile::new_in(parent)?;
-    let mut body = get(client, url)?;
+    // A launch pulls thousands of small files, so one dropped connection should
+    // not throw the whole launch away. A partial file never reaches `path`: it
+    // lives in a temporary file that is removed on failure.
+    let mut attempt = 1;
+    let file = loop {
+        match fetch_verified(client, url, hash, size, limit, parent, cancelled) {
+            Ok(file) => break file,
+            Err(error) if attempt >= DOWNLOAD_ATTEMPTS || cancelled.load(Ordering::Relaxed) => {
+                return Err(error);
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(400 * u64::from(attempt)));
+                attempt += 1;
+            }
+        }
+    };
+    file.persist(path)
+        .with_context(|| format!("Store {}", path.display()))?;
+    Ok(())
+}
+
+/// Downloads `url` into a new temporary file in `dir` and checks it against
+/// the expected size and SHA-1.
+fn fetch_verified(
+    client: &Client,
+    url: &str,
+    hash: &str,
+    size: Option<u64>,
+    limit: u64,
+    dir: &Path,
+    cancelled: &AtomicBool,
+) -> Result<NamedTempFile> {
+    let mut file = NamedTempFile::new_in(dir)?;
+    let mut body = get_within(client, url, Some(transfer_timeout(limit)))?;
     let (length, actual_hash) = copy_hash(&mut body, &mut file, limit, cancelled)
         .with_context(|| format!("Read Minecraft download {url}"))?;
     ensure!(
         size.is_none_or(|size| size == length) && actual_hash.eq_ignore_ascii_case(hash),
         "Minecraft download failed its integrity check: {url}"
     );
-    file.persist(path)
-        .with_context(|| format!("Store {}", path.display()))?;
-    Ok(())
+    Ok(file)
 }
 
 fn allowed(rules: Option<&[Rule]>, platform: &Platform) -> Result<bool> {
@@ -1225,10 +1380,13 @@ fn server_address(target: &str) -> (&str, u16) {
     } else {
         (target, None)
     };
+    // An out-of-range port (e.g. 70000) must fall back to the default rather
+    // than wrap around to some unrelated port.
     let port = parts
         .1
-        .and_then(|port| port.trim().parse::<u32>().ok())
-        .map_or(DEFAULT_PORT, |port| port as u16);
+        .and_then(|port| port.trim().parse::<u16>().ok())
+        .filter(|&port| port != 0)
+        .unwrap_or(DEFAULT_PORT);
     (parts.0, port)
 }
 
@@ -1255,40 +1413,105 @@ fn native_artifact_matches(name: &str, platform: &Platform) -> bool {
     }
 }
 
+enum LaunchLibrary<'a> {
+    Mojang(&'a Library),
+    Loader(&'a MavenLibrary),
+    Prepared(&'a Path),
+}
+
+fn select_libraries<'a>(
+    mojang: &'a [Library],
+    loader: Option<&'a LoaderProfile>,
+    forge: Option<&'a PreparedForge>,
+    platform: &Platform,
+) -> Result<library_order::LibraryOrder<LaunchLibrary<'a>>> {
+    let mut candidates = Vec::new();
+    for library in mojang {
+        if !allowed(library.rules.as_deref(), platform)? {
+            continue;
+        }
+        let kind = if library.natives.contains_key(platform.name) {
+            LibraryKind::Native
+        } else if library.natives.is_empty()
+            && library.downloads.artifact.is_some()
+            && native_artifact_matches(&library.name, platform)
+        {
+            LibraryKind::Regular
+        } else {
+            continue;
+        };
+        candidates.push((library.name.as_str(), kind, LaunchLibrary::Mojang(library)));
+    }
+    if let Some(profile) = loader {
+        for library in &profile.libraries {
+            if allowed(library.rules.as_deref(), platform)? {
+                candidates.push((
+                    library.name.as_str(),
+                    LibraryKind::Regular,
+                    LaunchLibrary::Loader(library),
+                ));
+            }
+        }
+    }
+    if let Some(profile) = forge {
+        candidates.extend(profile.classpath.iter().map(|(name, path)| {
+            (
+                name.as_str(),
+                LibraryKind::Regular,
+                LaunchLibrary::Prepared(path),
+            )
+        }));
+    }
+    Ok(ordered_libraries(candidates))
+}
+
 fn install_libraries(
     client: &Client,
-    libraries: &[Library],
+    libraries: library_order::LibraryOrder<LaunchLibrary<'_>>,
     platform: &Platform,
     destination: &Path,
     natives: &Path,
     cancelled: &AtomicBool,
-    overrides: &HashSet<MavenIdentity<'_>>,
 ) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
+    let mut paths = Vec::with_capacity(libraries.regular.len());
+    let mut added_paths = HashSet::new();
     let mut has_lwjgl = false;
     let mut has_lwjgl_native = false;
-    for library in libraries {
-        if !allowed(library.rules.as_deref(), platform)? {
-            continue;
-        }
-        if !overrides.is_empty()
-            && overrides.contains(&MavenCoordinate::parse(&library.name)?.identity())
-        {
-            continue;
-        }
-        let lwjgl = library.name.starts_with("org.lwjgl:lwjgl:")
-            || library.name.starts_with("org.lwjgl.lwjgl:lwjgl-platform:");
-        has_lwjgl |= lwjgl;
-        if let Some(artifact) = &library.downloads.artifact
-            && native_artifact_matches(&library.name, platform)
-        {
-            let path = destination.join(relative(&artifact.path)?);
-            if !paths.contains(&path) {
+    let is_lwjgl = |name: &str| {
+        name.starts_with("org.lwjgl:lwjgl:") || name.starts_with("org.lwjgl.lwjgl:lwjgl-platform:")
+    };
+    for library in libraries.regular {
+        check_cancelled(cancelled)?;
+        let path = match library {
+            LaunchLibrary::Mojang(library) => {
+                let lwjgl = is_lwjgl(&library.name);
+                has_lwjgl |= lwjgl;
+                has_lwjgl_native |= lwjgl && library.name.contains(":natives-");
+                let artifact = library
+                    .downloads
+                    .artifact
+                    .as_ref()
+                    .context("A classpath library has no artifact")?;
+                let path = destination.join(relative(&artifact.path)?);
                 download(client, &artifact.file, &path, cancelled)?;
-                paths.push(path);
+                path
             }
-            has_lwjgl_native |= lwjgl && library.name.contains(":natives-");
+            LaunchLibrary::Loader(library) => {
+                has_lwjgl |= is_lwjgl(&library.name);
+                has_lwjgl_native |= is_lwjgl(&library.name) && library.name.contains(":natives-");
+                install_loader_library(client, library, destination, cancelled)?
+            }
+            LaunchLibrary::Prepared(path) => path.to_path_buf(),
+        };
+        if added_paths.insert(path.clone()) {
+            paths.push(path);
         }
+    }
+    for library in libraries.native {
+        let LaunchLibrary::Mojang(library) = library else {
+            bail!("Unsupported native library source");
+        };
+        let lwjgl = is_lwjgl(&library.name);
         if let Some(classifier) = library.natives.get(platform.name) {
             let bits = if matches!(
                 platform.arch.as_str(),
@@ -1352,8 +1575,22 @@ fn extract_natives(
                 .is_none_or(|mode| mode & 0o170000 != 0o120000),
             "Native library archive contains a symbolic link"
         );
+        ensure!(
+            file.size() <= NATIVE_FILE_LIMIT,
+            "Native library archive entry {} is too large",
+            file.name()
+        );
         fs::create_dir_all(path.parent().context("Native library path has no parent")?)?;
-        io::copy(&mut file, &mut File::create(path)?)?;
+        // The declared size can lie, so the copy itself is capped too.
+        let written = io::copy(
+            &mut (&mut file).take(NATIVE_FILE_LIMIT + 1),
+            &mut File::create(path)?,
+        )?;
+        ensure!(
+            written <= NATIVE_FILE_LIMIT,
+            "Native library archive entry {} is too large",
+            file.name()
+        );
     }
     Ok(())
 }
@@ -1370,7 +1607,7 @@ fn install_assets(
     download(client, &source.file, &index_path, cancelled)
         .context("Download Minecraft asset index")?;
     let index: AssetIndex =
-        serde_json::from_reader(File::open(index_path)?).context("Parse Minecraft asset index")?;
+        read_json_file(&index_path, METADATA_LIMIT).context("Read Minecraft asset index")?;
     let objects = assets.join("objects");
     let mut hashes = HashSet::new();
     let unique: Vec<_> = index
@@ -1378,40 +1615,45 @@ fn install_assets(
         .values()
         .filter(|object| hashes.insert(&object.hash))
         .collect();
-    let per_worker = unique.len().div_ceil(12).max(1);
+    // Workers take the next object from a shared counter, so a few large files
+    // cannot leave the other workers idle, and the first failure stops the
+    // rest instead of letting them download everything else first.
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
     thread::scope(|scope| -> Result<()> {
-        let jobs: Vec<_> = unique
-            .chunks(per_worker)
-            .map(|batch| {
-                let objects = &objects;
-                scope.spawn(move || -> Result<()> {
-                    for object in batch {
-                        check_hash(&object.hash)?;
-                        let prefix = &object.hash[..2];
-                        let path = objects.join(prefix).join(&object.hash);
-                        let url = format!(
-                            "https://resources.download.minecraft.net/{prefix}/{}",
-                            object.hash
-                        );
-                        verified_download(
-                            client,
-                            &url,
-                            &object.hash,
-                            Some(object.size),
-                            object.size,
-                            &path,
-                            cancelled,
-                        )?;
+        let jobs: Vec<_> = (0..unique.len().min(ASSET_WORKERS))
+            .map(|_| {
+                scope.spawn(|| -> Result<()> {
+                    while !failed.load(Ordering::Relaxed) {
+                        let Some(object) = unique.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
+                        if let Err(error) =
+                            install_asset_object(client, &objects, object, cancelled)
+                        {
+                            failed.store(true, Ordering::Relaxed);
+                            return Err(error);
+                        }
                     }
                     Ok(())
                 })
             })
             .collect();
-        let outcomes: Vec<_> = jobs.into_iter().map(|job| job.join()).collect();
-        for outcome in outcomes {
-            outcome.map_err(|_| anyhow::anyhow!("Minecraft asset download worker failed"))??;
+        let mut first_error = None;
+        for job in jobs {
+            match job.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    first_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    first_error.get_or_insert_with(|| {
+                        anyhow::anyhow!("Minecraft asset download worker failed")
+                    });
+                }
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     })?;
     let virtual_path = index
         .virtual_assets
@@ -1425,13 +1667,7 @@ fn install_assets(
             let source = objects.join(&object.hash[..2]).join(&object.hash);
             if let Some(root) = &virtual_path {
                 let path = root.join(&relative);
-                if !matching_file(
-                    &path,
-                    &object.hash,
-                    Some(object.size),
-                    object.size,
-                    cancelled,
-                )? {
+                if !has_size(&path, object.size) {
                     copy_asset(&source, &path, false)?;
                 }
             }
@@ -1444,6 +1680,41 @@ fn install_assets(
         }
     }
     Ok(virtual_path.or(resources))
+}
+
+/// Whether `path` is a regular file of exactly `size` bytes.
+fn has_size(path: &Path, size: u64) -> bool {
+    fs::metadata(path).is_ok_and(|info| info.is_file() && info.len() == size)
+}
+
+fn install_asset_object(
+    client: &Client,
+    objects: &Path,
+    object: &AssetObject,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    check_hash(&object.hash)?;
+    let prefix = &object.hash[..2];
+    let path = objects.join(prefix).join(&object.hash);
+    // Objects are content-addressed and only ever stored by renaming a fully
+    // verified temporary file, so a file of the right size is the right file.
+    // Hashing every asset again on every launch was the bulk of the launch time.
+    if has_size(&path, object.size) {
+        return Ok(());
+    }
+    let url = format!(
+        "https://resources.download.minecraft.net/{prefix}/{}",
+        object.hash
+    );
+    verified_download(
+        client,
+        &url,
+        &object.hash,
+        Some(object.size),
+        object.size,
+        &path,
+        cancelled,
+    )
 }
 
 fn copy_asset(source: &Path, path: &Path, preserve: bool) -> Result<()> {
@@ -1565,51 +1836,90 @@ fn install_log_configuration(
     )?))
 }
 
+/// Owns the game process so that every way out of `run_game` (cancellation,
+/// an error while polling, a panic in the relay) stops and reaps it, instead of
+/// leaving an orphaned JVM or a zombie behind.
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+        }
+        // Reaps the process; returns the cached status if it was reaped already.
+        let _ = self.0.wait();
+    }
+}
+
 fn run_game(
     mut command: Command,
-    mut log: File,
+    log: File,
     cancelled: &AtomicBool,
     notify: &impl Fn(String),
 ) -> Result<()> {
-    let mut child = command.spawn().context("Start Minecraft Java process")?;
-    let stdout = child.stdout.take().context("Open Minecraft stdout")?;
-    let stderr = child.stderr.take().context("Open Minecraft stderr")?;
+    const POLL: Duration = Duration::from_millis(100);
+    let mut child = ChildGuard(command.spawn().context("Start Minecraft Java process")?);
+    let stdout = child.0.stdout.take().context("Open Minecraft stdout")?;
+    let stderr = child.0.stderr.take().context("Open Minecraft stderr")?;
     let (tx, rx) = mpsc::sync_channel(256);
+    let err_tx = tx.clone();
+    // Detached on purpose. A scoped thread would have to be joined before this
+    // function could return, and a descendant of the game that keeps the pipes
+    // open after the game exits would then block the launcher indefinitely.
+    // Both threads end once their pipe closes or the receiver is dropped.
+    thread::spawn(move || read_game_output(stdout, |line| tx.send((0, line)).is_ok()));
+    thread::spawn(move || read_game_output(stderr, |line| err_tx.send((1, line)).is_ok()));
+
+    // One write syscall per line is wasteful for a chatty game, so lines are
+    // buffered and flushed whenever output pauses and when the game ends.
+    let mut log = BufWriter::new(log);
     let mut log_error = None;
-    let status: ExitStatus = thread::scope(|scope| -> Result<ExitStatus> {
-        let err_tx = tx.clone();
-        scope.spawn(move || read_game_output(stdout, tx));
-        scope.spawn(move || read_game_output(stderr, err_tx));
-        let mut streams_closed = false;
-        loop {
-            if cancelled.load(Ordering::Relaxed) {
-                if child.try_wait()?.is_none() {
-                    child.kill().context("Stop Minecraft")?;
-                }
-                child.wait().context("Wait for Minecraft to stop")?;
-                drop(rx);
-                bail!("Launch was canceled");
-            }
-            if streams_closed {
-                if let Some(status) = child.try_wait()? {
-                    return Ok(status);
-                }
-                thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(bytes) => {
+    let mut parsers = [LogParser::default(), LogParser::default()];
+    let mut streams_open = true;
+    let mut exited_at: Option<Instant> = None;
+    let mut last_poll = Instant::now();
+    let status = loop {
+        // Dropping `child` on the way out kills and reaps the game.
+        if let Err(error) = check_cancelled(cancelled) {
+            break Err(error);
+        }
+        if streams_open {
+            match rx.recv_timeout(POLL) {
+                Ok((stream, bytes)) => {
                     let line = String::from_utf8_lossy(&bytes);
-                    if let Err(err) = writeln!(log, "{line}") {
+                    for item in parsers[stream].push_line(&line) {
+                        publish_game_output(item, &mut log, &mut log_error, notify);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Err(err) = log.flush() {
                         log_error.get_or_insert(err);
                     }
-                    notify(line.into_owned());
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => streams_closed = true,
+                Err(RecvTimeoutError::Disconnected) => streams_open = false,
+            }
+        } else {
+            thread::sleep(POLL);
+        }
+        if !streams_open || last_poll.elapsed() >= POLL {
+            last_poll = Instant::now();
+            if let Some(status) = child.0.try_wait().context("Check on Minecraft")? {
+                // The game is gone. Its output normally ends with it; if a stray
+                // descendant still holds the pipes, stop waiting after a grace period.
+                let exited = *exited_at.get_or_insert_with(Instant::now);
+                if !streams_open || exited.elapsed() >= OUTPUT_DRAIN_GRACE {
+                    break Ok(status);
+                }
             }
         }
-    })?;
+    };
+    for item in parsers.iter_mut().filter_map(LogParser::finish) {
+        publish_game_output(item, &mut log, &mut log_error, notify);
+    }
+    if let Err(err) = log.flush() {
+        log_error.get_or_insert(err);
+    }
+    let status = status?;
     ensure!(
         status.success(),
         "Minecraft exited with {status}. See the instance launch log"
@@ -1620,19 +1930,72 @@ fn run_game(
     Ok(())
 }
 
-fn read_game_output(reader: impl Read, tx: mpsc::SyncSender<Vec<u8>>) {
-    for line in BufReader::new(reader).split(b'\n') {
-        match line {
-            Ok(mut line) => {
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-            Err(_) => break,
+fn publish_game_output(
+    item: LogItem,
+    log: &mut impl Write,
+    log_error: &mut Option<io::Error>,
+    notify: &impl Fn(String),
+) {
+    let text = match item {
+        LogItem::PlainText(text) => text,
+        LogItem::Record(record) => {
+            let clock = record.timestamp_ms.map(|millis| {
+                let seconds = millis.div_euclid(1000).rem_euclid(86_400);
+                format!(
+                    "{:02}:{:02}:{:02}",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60
+                )
+            });
+            record.formatted(clock.as_deref().unwrap_or_default())
         }
+    };
+    if let Err(error) = writeln!(log, "{text}") {
+        log_error.get_or_insert(error);
+    }
+    for line in text.split('\n') {
+        notify(line.to_owned());
+    }
+}
+
+/// Relays `reader` line by line. Lines are capped at `MAX_LOG_LINE` bytes (the
+/// excess is sent as further lines), so a process that never prints a newline
+/// cannot grow this buffer without bound.
+fn read_game_output(reader: impl Read, mut sink: impl FnMut(Vec<u8>) -> bool) {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut send = |line: &mut Vec<u8>| {
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        sink(std::mem::take(line))
+    };
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        // A full line is split only when more text follows it on the same
+        // line; a line of exactly the cap stays one line.
+        if line.len() >= MAX_LOG_LINE && chunk[0] != b'\n' && !send(&mut line) {
+            return;
+        }
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let available = newline.unwrap_or(chunk.len());
+        let copied = available.min(MAX_LOG_LINE - line.len());
+        line.extend_from_slice(&chunk[..copied]);
+        // A newline is consumed only once the whole line before it was copied.
+        let complete = newline.is_some() && copied == available;
+        reader.consume(if complete { copied + 1 } else { copied });
+        if complete && !send(&mut line) {
+            return;
+        }
+    }
+    if !line.is_empty() {
+        send(&mut line);
     }
 }
 
@@ -1642,7 +2005,7 @@ mod tests {
 
     #[test]
     #[ignore = "compiles and runs a disposable Java command recorder"]
-    fn offline_launch_passes_exact_quick_play_argv_to_the_child() -> Result<()> {
+    fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = crate::instances::Store::new(root.path().join("profile"))?;
         let game_version = "parity-fixture";
@@ -1664,6 +2027,57 @@ mod tests {
                 "size":content.len()
             })
         };
+        let coordinates = [
+            "org.prismfixture:first:1",
+            "org.prismfixture:shared:1",
+            "org.prismfixture:last:1",
+            "org.prismfixture:shared:2",
+            "org.prismfixture:tail:1",
+        ];
+        let mut vanilla = Vec::new();
+        let mut overlay = Vec::new();
+        let mut fixture_paths = Vec::new();
+        for (index, coordinate) in coordinates.iter().enumerate() {
+            let maven = MavenCoordinate::parse(coordinate)?;
+            let filename = maven.file_name();
+            let relative = maven
+                .directory_parts()
+                .chain([filename.as_str()])
+                .collect::<Vec<_>>()
+                .join("/");
+            let path = store.root.join("libraries").join(&relative);
+            if index != 1 {
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(&path, coordinate)?;
+            }
+            fixture_paths.push(path);
+            let mut download = artifact(coordinate.as_bytes(), &filename);
+            if index < 3 {
+                download["path"] = relative.into();
+                vanilla.push(serde_json::json!({
+                    "name": coordinate, "downloads": { "artifact": download }
+                }));
+            } else {
+                download["name"] = (*coordinate).into();
+                download["url"] = "https://maven.fabricmc.net/".into();
+                overlay.push(download);
+            }
+        }
+        let fabric_version = "0.16.10";
+        let profile = store
+            .root
+            .join("loader-profiles")
+            .join(Loader::Fabric.uid())
+            .join(game_version)
+            .join(format!("{fabric_version}.json"));
+        fs::create_dir_all(profile.parent().unwrap())?;
+        fs::write(
+            profile,
+            serde_json::to_vec(&serde_json::json!({
+                "inheritsFrom":game_version, "mainClass":"fixture.Minecraft", "libraries":overlay
+            }))?,
+        )?;
+        store.set_loader(&instance, Some((Loader::Fabric.uid(), fabric_version)))?;
         let mut index_download = artifact(asset_index, "fixture-index.json");
         index_download["id"] = "fixture-assets".into();
         let metadata = serde_json::to_vec(&serde_json::json!({
@@ -1673,6 +2087,7 @@ mod tests {
             "javaVersion":{"majorVersion":21},
             "assetIndex":index_download,
             "downloads":{"client":artifact(client, "fixture-client.jar")},
+            "libraries":vanilla,
             "arguments":{
                 "jvm":["-cp", "${classpath}"],
                 "game":[
@@ -1708,6 +2123,10 @@ fn main() -> std::io::Result<()> {
         output.write_all(arg.as_bytes())?;
         output.write_all(&[0])?;
     }
+    println!("<log4j:Event logger=\"fixture\" timestamp=\"3661000\" level=\"WARN\" thread=\"main\">");
+    eprintln!("plain stderr");
+    println!("<log4j:Message><![CDATA[decoded & intact]]></log4j:Message>");
+    println!("</log4j:Event>");
     Ok(())
 }
 "#,
@@ -1739,7 +2158,12 @@ fn main() -> std::io::Result<()> {
             xuid: String::new(),
             client_id: String::new(),
         };
-        let classpath = std::env::join_paths([client_path.canonicalize()?])?;
+        let expected = [0, 3, 2, 4]
+            .into_iter()
+            .map(|index| fixture_paths[index].canonicalize())
+            .chain([client_path.canonicalize()])
+            .collect::<io::Result<Vec<_>>>()?;
+        let classpath = std::env::join_paths(expected)?;
         for (target, flag, value) in [
             (
                 LaunchTarget::World("A world with spaces".into()),
@@ -1779,6 +2203,12 @@ fn main() -> std::io::Result<()> {
                     flag,
                     value
                 ]
+            );
+            let log = fs::read_to_string(instance.path.join("prism-rust-launch.log"))?;
+            assert!(log.lines().any(|line| line == "plain stderr"));
+            assert!(
+                log.lines()
+                    .any(|line| line == "[01:01:01] [main/WARN] [fixture]: decoded & intact")
             );
         }
         Ok(())
@@ -2035,16 +2465,203 @@ fn main() -> std::io::Result<()> {
             (Loader::Quilt, "org.quiltmc.quilt-loader"),
         ] {
             let available = loader_versions(uid, game).unwrap();
-            let profile =
-                read_loader_profile(&client, loader, game, &available[0], &cancelled).unwrap();
             let cache = TempDir::new().unwrap();
-            let paths =
-                install_loader_libraries(&client, &profile, &platform, cache.path(), &cancelled)
-                    .unwrap();
+            let profile = read_loader_profile(
+                &client,
+                cache.path(),
+                loader,
+                game,
+                &available[0],
+                &cancelled,
+            )
+            .unwrap();
+            let libraries = select_libraries(&[], Some(&profile), None, &platform).unwrap();
+            let paths = install_libraries(
+                &client,
+                libraries,
+                &platform,
+                cache.path(),
+                cache.path(),
+                &cancelled,
+            )
+            .unwrap();
             assert!(!paths.is_empty());
-            for (_, path) in paths {
+            for path in paths {
                 assert!(ZipArchive::new(File::open(path).unwrap()).is_ok());
             }
         }
+    }
+
+    #[test]
+    fn server_port_out_of_range_falls_back_instead_of_wrapping() {
+        // 70000 as u16 would silently become 4464.
+        assert_eq!(server_address("server.test:70000"), ("server.test", 25565));
+        assert_eq!(server_address("server.test:0"), ("server.test", 25565));
+        assert_eq!(server_address("server.test:65535"), ("server.test", 65535));
+        assert_eq!(server_address("[::1]:70000"), ("::1", 25565));
+    }
+
+    fn relayed(input: &[u8]) -> Vec<Vec<u8>> {
+        let (tx, rx) = mpsc::sync_channel(1024);
+        read_game_output(input, |line| tx.send(line).is_ok());
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn output_relay_splits_lines_and_bounds_their_length() {
+        assert_eq!(
+            relayed(b"one\r\ntwo\n\nthree"),
+            [&b"one"[..], b"two", b"", b"three"]
+        );
+        assert!(relayed(b"").is_empty());
+
+        // No newline at all: memory stays bounded and no byte is lost.
+        let long = vec![b'x'; MAX_LOG_LINE * 2 + 5];
+        let lines = relayed(&long);
+        assert_eq!(
+            lines.iter().map(Vec::len).collect::<Vec<_>>(),
+            [MAX_LOG_LINE, MAX_LOG_LINE, 5]
+        );
+
+        // A line of exactly the cap is one line, not one line plus an empty one.
+        let mut exact = vec![b'y'; MAX_LOG_LINE];
+        exact.extend_from_slice(b"\nnext\n");
+        let lines = relayed(&exact);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), MAX_LOG_LINE);
+        assert_eq!(lines[1], b"next");
+    }
+
+    #[test]
+    fn output_relay_stops_when_the_receiver_is_gone() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        // Must return rather than block or spin.
+        read_game_output(&b"a\nb\nc\n"[..], |line| tx.send(line).is_ok());
+    }
+
+    #[test]
+    fn json_files_are_read_through_a_size_cap() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("data.json");
+        fs::write(&path, br#"{"components":[]}"#)?;
+        assert!(
+            read_json_file::<Components>(&path, 1024)?
+                .components
+                .is_empty()
+        );
+        assert!(read_json_file::<Components>(&path, 4).is_err());
+        assert!(read_json_file::<Components>(&dir.path().join("missing.json"), 1024).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_with_a_future_timestamp_still_serves_as_the_offline_fallback() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let document = br#"{"versions":[{"id":"fixture","type":"release","url":"https://piston-meta.mojang.com/fixture.json","sha1":"0123456789012345678901234567890123456789"}]}"#;
+        launch_manifest(root.path(), "fixture", || {
+            Ok(serde_json::from_slice(document)?)
+        })?;
+        let path = root.path().join("versions/version_manifest_v2.json");
+        File::options().write(true).open(path)?.set_times(
+            fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600)),
+        )?;
+        let offline = launch_manifest(root.path(), "fixture", || bail!("Offline"))?;
+        assert_eq!(offline.versions[0].id, "fixture");
+        Ok(())
+    }
+
+    #[test]
+    fn cached_assets_are_trusted_by_size_without_touching_the_network() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let content = b"asset";
+        let hash = format!("{:x}", Sha1::digest(content));
+        let path = dir.path().join(&hash[..2]).join(&hash);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, content)?;
+        let object = AssetObject {
+            hash,
+            size: content.len() as u64,
+        };
+        // A cache hit never issues a request, so no network is needed.
+        install_asset_object(
+            &download_client()?,
+            dir.path(),
+            &object,
+            &AtomicBool::new(false),
+        )?;
+        assert!(has_size(&path, 5));
+        assert!(!has_size(&path, 6));
+        assert!(!has_size(dir.path(), 0));
+        Ok(())
+    }
+
+    #[test]
+    fn checksum_sidecar_sits_next_to_the_jar() {
+        assert_eq!(
+            checksum_sidecar(Path::new("libs/a/b/c-1.0.jar")),
+            Path::new("libs/a/b/c-1.0.jar.sha1")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn game_that_leaves_a_pipe_holder_behind_does_not_hang_the_launcher() {
+        // `sleep` is a stray descendant that inherits both pipes and outlives
+        // the shell, so the output streams stay open after the game exited.
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 8 & echo done"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let log = NamedTempFile::new().unwrap().reopen().unwrap();
+        let started = Instant::now();
+        run_game(command, log, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "run_game waited for the stray process: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_stops_and_reaps_the_game() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "echo started; sleep 30"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let log = NamedTempFile::new().unwrap().reopen().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let started = Instant::now();
+        let error = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                cancelled.store(true, Ordering::Relaxed);
+            });
+            run_game(command, log, &cancelled, &|_| {}).unwrap_err()
+        });
+        assert_eq!(error.to_string(), "Launch was canceled");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failing_game_reports_its_exit_status_and_flushes_the_log() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "echo crash-report; exit 3"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let temporary = NamedTempFile::new().unwrap();
+        let log = temporary.reopen().unwrap();
+        let error = run_game(command, log, &AtomicBool::new(false), &|_| {}).unwrap_err();
+        assert!(error.to_string().contains("exited with"), "{error}");
+        assert_eq!(
+            fs::read_to_string(temporary.path()).unwrap(),
+            "crash-report\n"
+        );
     }
 }
