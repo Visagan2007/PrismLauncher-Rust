@@ -36,11 +36,14 @@ mod flame_install;
 mod ftb_app;
 mod ftb_browser;
 mod ftb_legacy;
+mod instance_java;
+mod java_discovery;
 mod managed_pack;
 mod modpack_browser;
 mod modpack_install;
 mod pack_export;
 mod project_item;
+mod screenshot;
 pub(super) mod rich_text;
 mod technic_browser;
 mod world_browser;
@@ -52,6 +55,8 @@ use flame_browser::{FlameBrowser, FlameBrowserEvent};
 use ftb_app::{FtbAppBrowser, FtbAppEvent};
 use ftb_browser::{FtbBrowser, FtbBrowserEvent};
 use ftb_legacy::{LegacyFtbBrowser, LegacyFtbBrowserEvent};
+use instance_java::InstanceJavaDraft;
+use java_discovery::{DiscoveryResult, JavaDiscovery};
 use managed_pack::{ManagedPackEditor, ManagedPackEvent};
 use modpack_browser::{BrowserEvent, ModpackBrowser};
 use modpack_browser::{Request, spawn_request};
@@ -640,6 +645,8 @@ impl Preferences {
             min_mb,
             max_mb,
             jvm_args: self.jvm_args.clone(),
+            ignore_java_compatibility: self.skip_java_checks,
+            java_search_root: None,
             target: None,
             commands: if self.custom_commands_enabled {
                 self.custom_commands()
@@ -680,6 +687,7 @@ enum Event {
     PackExported(Result<()>),
     NewsLoaded(Result<Option<crate::news::NewsItem>>),
     JavaTestFinished(u64, bool, String),
+    JavaDiscovered(u64, DiscoveryResult),
     #[allow(dead_code)]
     Log(String),
     Exited(Result<()>),
@@ -997,7 +1005,6 @@ enum EditPage {
     OtherLogs,
 }
 
-type JavaInstallation = (String, String, String, String);
 
 const SELECTABLE_ICONS: &[&str] = &[
     "prismlauncher",
@@ -1366,6 +1373,7 @@ pub struct Launcher {
     launcher_cancel: Option<Arc<AtomicBool>>,
     selected_editor: Option<String>,
     instance_commands_draft: Option<InstanceCommandsDraft>,
+    instance_java_draft: Option<InstanceJavaDraft>,
     instance_window_draft: Option<(String, bool, GameWindow)>,
     managed_pack: Option<ManagedPackEditor>,
     loader_picker: LoaderPicker,
@@ -1392,7 +1400,7 @@ pub struct Launcher {
     java_test_status: Option<String>,
     java_test_ok: bool,
     java_test_request: Option<u64>,
-    java_installations: Option<Vec<JavaInstallation>>,
+    java_discovery: JavaDiscovery,
     settings_backup: Option<Preferences>,
     new_instance_draft: Option<Box<NewForm>>,
     latest_news: Option<crate::news::NewsItem>,
@@ -1445,6 +1453,7 @@ impl Launcher {
             launcher_cancel: None,
             selected_editor: None,
             instance_commands_draft: None,
+            instance_java_draft: None,
             instance_window_draft: None,
             managed_pack: None,
             loader_picker: LoaderPicker::default(),
@@ -1471,7 +1480,7 @@ impl Launcher {
             java_test_status: None,
             java_test_ok: true,
             java_test_request: None,
-            java_installations: None,
+            java_discovery: JavaDiscovery::default(),
             settings_backup: None,
             new_instance_draft: None,
             latest_news: None,
@@ -1721,6 +1730,7 @@ impl Launcher {
 
     fn clear_editor_state(&mut self) {
         self.instance_commands_draft = None;
+        self.instance_java_draft = None;
         self.instance_window_draft = None;
         self.selected_editor = None;
         self.managed_pack = None;
@@ -1744,7 +1754,7 @@ impl Launcher {
         self.java_test_status = None;
         self.java_test_ok = true;
         self.java_test_request = None;
-        self.java_installations = None;
+        self.java_discovery = JavaDiscovery::default();
     }
 
     fn restore_settings_backup(&mut self, ctx: &Context) {
@@ -1878,8 +1888,12 @@ impl Launcher {
         );
         let preferences = self.settings_backup.as_ref().unwrap_or(&self.preferences);
         let mut settings = preferences.launch_settings();
+        if preferences.autodetect_java {
+            settings.java_search_root = Some(preferences.java_managed_directory(&root));
+        }
         match instance.launch_overrides() {
             Ok(overrides) => {
+                settings.apply_java_overrides(&overrides);
                 settings.target = target.or(overrides.target);
                 let window = overrides.window.unwrap_or_else(|| preferences.game_window());
                 let bounds = ctx.input(|input| input.viewport().monitor_size);
@@ -1895,22 +1909,6 @@ impl Launcher {
                 {
                     settings.commands = commands;
                 }
-                if let Some(java) = overrides.java
-                    && !java.trim().is_empty()
-                {
-                    settings.java = java.trim().into();
-                }
-                if let Some(args) = overrides.jvm_args {
-                    settings.jvm_args = args;
-                }
-                if let Some(min) = overrides.min_mb {
-                    settings.min_mb = min;
-                }
-                if let Some(max) = overrides.max_mb {
-                    settings.max_mb = max;
-                }
-                settings.max_mb = settings.max_mb.max(128);
-                settings.min_mb = settings.min_mb.clamp(128, settings.max_mb);
             }
             Err(error) => {
                 self.show_error(error);
@@ -2090,8 +2088,11 @@ impl Launcher {
                         self.java_test_request = None;
                         self.java_test_ok = ok;
                         self.java_test_status = Some(status);
+                    } else if let Some(draft) = &mut self.instance_java_draft {
+                        draft.receive_test(id, ok, status);
                     }
                 }
+                Event::JavaDiscovered(id, result) => self.java_discovery.finish(id, result),
                 Event::ModInstalled(result) => {
                     self.mods.installing = false;
                     match result {
@@ -4045,6 +4046,7 @@ impl Launcher {
                         if ui.button("OK").clicked() {
                             match self.preferences.write(&self.store.root) {
                                 Ok(()) => {
+                                    self.java_discovery = JavaDiscovery::default();
                                     let sorting_changed = self.settings_backup.take().is_some_and(|backup| {
                                         backup.instance_sorting != self.preferences.instance_sorting
                                     });
@@ -6019,15 +6021,8 @@ impl Launcher {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui.button("Detect").clicked() {
-                            self.java_test_request = None;
-                            if let Some(detected) = detect_system_java() {
-                                self.preferences.java = detected.clone();
-                                self.java_test_ok = true;
-                                self.java_test_status = Some(format!("Detected: {detected}"));
-                            } else {
-                                self.java_test_ok = false;
-                                self.java_test_status = Some("No Java installation auto-detected. Please browse manually.".into());
-                            }
+                            self.start_java_discovery(ui.ctx());
+                            self.java_subtab = JavaSubTab::Installations;
                         }
                         if ui.button("Browse").clicked()
                             && let Some(picked) = rfd::FileDialog::new().pick_file() {
@@ -6039,28 +6034,9 @@ impl Launcher {
                             .add_enabled(self.java_test_request.is_none(), egui::Button::new("Test Settings"))
                             .clicked()
                         {
-                            let settings = self.preferences.launch_settings();
-                            let id = self.next_request_id();
+                            let id = self.start_java_test(ui.ctx(), self.preferences.launch_settings());
                             self.java_test_request = Some(id);
                             self.java_test_status = None;
-                            let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
-                            thread::spawn(move || {
-                                let result = std::panic::catch_unwind(|| {
-                                    crate::java_detector::test_java_settings(
-                                        &settings.java,
-                                        Some(settings.min_mb),
-                                        Some(settings.max_mb),
-                                        &settings.jvm_args,
-                                    )
-                                });
-                                let (ok, status) = match result {
-                                    Ok(Ok(message)) => (true, message),
-                                    Ok(Err(error)) => (false, format!("{error:#}")),
-                                    Err(_) => (false, "The Java test stopped unexpectedly.".into()),
-                                };
-                                let _ = tx.send(Event::JavaTestFinished(id, ok, status));
-                                ctx.request_repaint();
-                            });
                         }
                     });
                     if self.java_test_request.is_some() {
@@ -6139,42 +6115,7 @@ impl Launcher {
                     }
                 });
             }
-            JavaSubTab::Installations => {
-                ui.horizontal(|ui| {
-                    if ui.button("Download").clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab("https://adoptium.net/"));
-                    }
-                    if ui.button("Refresh").clicked() {
-                        self.java_installations = None;
-                        self.flash = "Refreshed Java installations.".into();
-                    }
-                });
-                ui.add_space(6.0);
-                let installs = self.java_installations.get_or_insert_with(list_java_installations).iter();
-                egui::Grid::new("java_installs_grid")
-                    .num_columns(4)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Version").strong());
-                        ui.label(RichText::new("Vendor").strong());
-                        ui.label(RichText::new("Architecture").strong());
-                        ui.label(RichText::new("Path").strong());
-                        ui.end_row();
-                        for (ver, vendor, arch, path) in installs {
-                            let is_curr = self.preferences.java == *path;
-                            let text_color = if is_curr { Color32::from_rgb(0, 120, 212) } else { ui.visuals().text_color() };
-                            if ui.link(RichText::new(ver.as_str()).color(text_color)).clicked() {
-                                self.preferences.java = path.clone();
-                                self.java_test_request = None;
-                                self.java_test_status = None;
-                            }
-                            ui.label(vendor.as_str());
-                            ui.label(arch.as_str());
-                            ui.label(path.as_str());
-                            ui.end_row();
-                        }
-                    });
-            }
+            JavaSubTab::Installations => self.java_installations(ui),
         }
     }
 
@@ -7465,12 +7406,22 @@ impl Launcher {
                             let btn_w = 132.0;
 
                             let has_sel = self.editor_selected_item.is_some();
+                            let image_to_copy = entries.iter().find(|entry| {
+                                self.editor_selected_item.as_ref() == Some(&entry.path)
+                                    && screenshot::is_png(&entry.path)
+                            });
                             ui.add_enabled(false, egui::Button::new("Upload").min_size(vec2(btn_w, 24.0)))
                                 .on_disabled_hover_text("Uploading screenshots is not available in this build.");
-                            if ui.add_enabled(has_sel, egui::Button::new("Copy Image").min_size(vec2(btn_w, 24.0))).clicked()
-                                && let Some(target) = &self.editor_selected_item {
-                                    ui.ctx().copy_text(target.display().to_string());
-                                    self.flash = "Screenshot path copied to clipboard.".into();
+                            if ui.add_enabled(image_to_copy.is_some(), egui::Button::new("Copy Image").min_size(vec2(btn_w, 24.0))).clicked()
+                                && let Some(entry) = image_to_copy {
+                                    let result = instance_folder(instance, "screenshots").and_then(|folder| {
+                                        ensure!(entry.path.parent() == Some(folder.as_path()), "Select an image in this instance's screenshots folder");
+                                        screenshot::copy_image(ui.ctx(), &entry.path)
+                                    });
+                                    match result {
+                                        Ok(()) => self.flash = "Screenshot copied to clipboard.".into(),
+                                        Err(error) => self.show_error(error.context("Copy screenshot image")),
+                                    }
                                 }
                             if ui.add_enabled(has_sel, egui::Button::new("Copy File(s)").min_size(vec2(btn_w, 24.0))).clicked()
                                 && let Some(target) = &self.editor_selected_item {
@@ -7516,48 +7467,7 @@ impl Launcher {
 
                 ui.add_space(8.0);
 
-                group_box(ui, "Java & Memory", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Minimum memory allocation:");
-                        let mut min_mem = self.preferences.min_mb.unwrap_or(1024);
-                        if ui.add(egui::DragValue::new(&mut min_mem).range(128..=65536).suffix(" MB")).changed() {
-                            self.preferences.min_mb = Some(min_mem);
-                            self.save_preferences();
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Maximum memory allocation:");
-                        let mut max_mem = self.preferences.max_mb.unwrap_or(4096);
-                        if ui.add(egui::DragValue::new(&mut max_mem).range(128..=65536).suffix(" MB")).changed() {
-                            self.preferences.max_mb = Some(max_mem);
-                            self.save_preferences();
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Java Path:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.preferences.java)
-                                .hint_text("Default (auto-detect)")
-                                .desired_width((ui.available_width() - 90.0).max(100.0)),
-                        );
-                        if ui.button("Browse...").clicked()
-                            && let Some(picked) = rfd::FileDialog::new().pick_file() {
-                                self.preferences.java = picked.display().to_string();
-                                self.save_preferences();
-                            }
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label("JVM Arguments:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.preferences.jvm_args)
-                                .hint_text("Optional JVM flags")
-                                .desired_width(ui.available_width()),
-                        );
-                    });
-                });
+                self.instance_java_settings(ui, instance);
 
                 ui.add_space(8.0);
 
@@ -8329,193 +8239,6 @@ fn is_dropped_archive(path: &Path) -> bool {
         .and_then(|mut file| file.read_exact(&mut signature))
         .is_ok()
         && matches!(&signature, b"PK\x03\x04" | b"PK\x05\x06")
-}
-
-fn infer_java_version_label(folder_name: &str) -> String {
-    for token in folder_name.split(|c: char| !c.is_ascii_digit() && c != '.') {
-        let token = token.trim_start_matches('.');
-        let version = token.strip_prefix("1.").unwrap_or(token);
-        if let Some(major) = version.split('.').next().and_then(|part| part.parse::<u32>().ok())
-            && (7..=99).contains(&major)
-        {
-            return format!("Java {major}");
-        }
-    }
-    "Java Runtime".into()
-}
-
-fn detect_system_java() -> Option<String> {
-    if let Ok(jh) = std::env::var("JAVA_HOME") {
-        let bin = PathBuf::from(&jh).join("bin");
-        #[cfg(windows)]
-        let candidates = ["javaw.exe", "java.exe"];
-        #[cfg(not(windows))]
-        let candidates = ["java"];
-        for exe in candidates {
-            let candidate = bin.join(exe);
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().into_owned());
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        for root in &[
-            r"C:\Program Files\Eclipse Adoptium",
-            r"C:\Program Files\Java",
-            r"C:\Program Files\Microsoft",
-            r"C:\Program Files (x86)\Java",
-        ] {
-            if let Ok(entries) = fs::read_dir(root) {
-                for entry in entries.flatten() {
-                    let javaw = entry.path().join("bin").join("javaw.exe");
-                    if javaw.is_file() {
-                        return Some(javaw.to_string_lossy().into_owned());
-                    }
-                    let java = entry.path().join("bin").join("java.exe");
-                    if java.is_file() {
-                        return Some(java.to_string_lossy().into_owned());
-                    }
-                }
-            }
-        }
-        if let Some(path) = std::env::var_os("PATH") {
-            for directory in std::env::split_paths(&path).filter(|path| path.is_absolute()) {
-                for executable in ["javaw.exe", "java.exe"] {
-                    let candidate = directory.join(executable);
-                    if candidate.is_file() {
-                        return Some(candidate.to_string_lossy().into_owned());
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(entries) = fs::read_dir("/Library/Java/JavaVirtualMachines") {
-            for entry in entries.flatten() {
-                let java = entry.path().join("Contents/Home/bin/java");
-                if java.is_file() {
-                    return Some(java.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        for root in ["/usr/lib/jvm", "/usr/java"] {
-            if let Ok(entries) = fs::read_dir(root) {
-                for entry in entries.flatten() {
-                    let java = entry.path().join("bin").join("java");
-                    if java.is_file() {
-                        return Some(java.to_string_lossy().into_owned());
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(output) = Command::new("which").arg("java").output()
-            && output.status.success()
-            && let Some(line) = String::from_utf8_lossy(&output.stdout).lines().next()
-            && !line.trim().is_empty()
-        {
-            return Some(line.trim().to_string());
-        }
-    }
-    None
-}
-
-fn list_java_installations() -> Vec<JavaInstallation> {
-    let mut list = Vec::new();
-    let mut seen = HashSet::new();
-    let arch = std::env::consts::ARCH.to_string();
-    #[cfg(windows)]
-    {
-        for root in &[
-            (r"C:\Program Files\Eclipse Adoptium", "Eclipse Adoptium"),
-            (r"C:\Program Files\Java", "Oracle"),
-            (r"C:\Program Files\Microsoft", "Microsoft"),
-            (r"C:\Program Files (x86)\Java", "Oracle (x86)"),
-        ] {
-            if let Ok(entries) = fs::read_dir(root.0) {
-                for entry in entries.flatten() {
-                    let path = entry.path().join("bin").join("javaw.exe");
-                    let path = if path.is_file() {
-                        path
-                    } else {
-                        entry.path().join("bin").join("java.exe")
-                    };
-                    if path.is_file() {
-                        let path_str = path.to_string_lossy().into_owned();
-                        if seen.insert(path_str.clone()) {
-                            let folder_name = entry.file_name().to_string_lossy().into_owned();
-                            list.push((
-                                infer_java_version_label(&folder_name),
-                                root.1.to_string(),
-                                arch.clone(),
-                                path_str,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(entries) = fs::read_dir("/Library/Java/JavaVirtualMachines") {
-            for entry in entries.flatten() {
-                let path = entry.path().join("Contents/Home/bin/java");
-                if path.is_file() {
-                    let path_str = path.to_string_lossy().into_owned();
-                    if seen.insert(path_str.clone()) {
-                        let folder_name = entry.file_name().to_string_lossy().into_owned();
-                        list.push((
-                            infer_java_version_label(&folder_name),
-                            "macOS JVM".to_string(),
-                            arch.clone(),
-                            path_str,
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        for root in ["/usr/lib/jvm", "/usr/java"] {
-            if let Ok(entries) = fs::read_dir(root) {
-                for entry in entries.flatten() {
-                    let path = entry.path().join("bin").join("java");
-                    if path.is_file() {
-                        let path_str = path.to_string_lossy().into_owned();
-                        if seen.insert(path_str.clone()) {
-                            let folder_name = entry.file_name().to_string_lossy().into_owned();
-                            list.push((
-                                infer_java_version_label(&folder_name),
-                                "System JVM".to_string(),
-                                arch.clone(),
-                                path_str,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(detected) = detect_system_java()
-        && seen.insert(detected.clone())
-    {
-        list.push((
-            "Java (System)".into(),
-            "System Default".into(),
-            arch,
-            detected,
-        ));
-    }
-    list
 }
 
 fn apply_copy_options(instance: &Instance, form: &CopyForm) -> Result<()> {

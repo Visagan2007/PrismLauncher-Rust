@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -10,7 +10,8 @@ use serde_json::json;
 use sha1::{Digest, Sha1};
 
 use crate::instances::Instance;
-use crate::minecraft::{LaunchSettings, LaunchTarget, launch};
+use crate::java_detector::JavaRuntime;
+use crate::minecraft::{LaunchSettings, LaunchTarget, launch, select_launch_java};
 
 fn seed_cache(root: &Path, client: &[u8]) -> Result<()> {
     let versions = root.join("versions/1.5.2");
@@ -104,11 +105,13 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
             instance.path.join("mmc-pack.json"),
             serde_json::to_vec(&json!({"components": components}))?,
         )?;
-        let settings = LaunchSettings {
+        let mut settings = LaunchSettings {
             java: java.clone(),
             min_mb: 128,
             max_mb: 512,
             jvm_args: String::new(),
+            ignore_java_compatibility: false,
+            java_search_root: None,
             target: Some(LaunchTarget::Server("[::1]:25566".into())),
             commands: Default::default(),
             environment: Default::default(),
@@ -118,6 +121,34 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
         };
         let session = crate::auth::demo_session("Fixture");
         let cancelled = AtomicBool::new(false);
+        if !forge {
+            let missing = root.join("Missing Java");
+            let selected =
+                select_launch_java(&missing, 8, &settings, &cancelled, &|_| {}, |_, _| {
+                    panic!("manual Java must not start discovery");
+                });
+            assert!(selected.is_err());
+
+            settings.java_search_root = Some(root.join("Managed Java"));
+            let selected =
+                select_launch_java(&missing, 8, &settings, &cancelled, &|_| {}, |managed, _| {
+                    assert_eq!(managed, root.join("Managed Java"));
+                    let runtime = |path: PathBuf, major_version: u32| JavaRuntime {
+                        path,
+                        version: major_version.to_string(),
+                        major_version,
+                        arch: "amd64".into(),
+                        vendor: "Fixture".into(),
+                    };
+                    vec![
+                        runtime(missing.clone(), 27),
+                        runtime(java.clone().into(), 8),
+                    ]
+                })?;
+            assert_eq!(selected.executable, Path::new(&java));
+            assert_eq!(selected.major_version, 8);
+            settings.java_search_root = None;
+        }
         let (finished, monitor) = mpsc::channel();
         let result = thread::scope(|scope| {
             let watch = &cancelled;

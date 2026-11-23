@@ -111,18 +111,22 @@ impl Instance {
         Ok(path)
     }
 
+    pub(crate) fn java_settings(&self) -> Result<InstanceJavaSettings> {
+        Ok(InstanceJavaSettings::from_ini(&read_config(&self.path)?))
+    }
+
     pub fn launch_overrides(&self) -> Result<LaunchOverrides> {
         let ini = read_config(&self.path)?;
-        let mut overrides = LaunchOverrides::default();
-        if ini.enabled("OverrideJavaLocation") {
-            overrides.java = ini.get("JavaPath").filter(|path| !path.trim().is_empty());
-        }
-        if ini.enabled("OverrideJavaArgs") {
-            overrides.jvm_args = ini.get("JvmArgs");
-        }
-        if ini.enabled("OverrideMemory") {
-            overrides.min_mb = ini.memory("MinMemAlloc", "MinMemoryAlloc")?;
-            overrides.max_mb = ini.memory("MaxMemAlloc", "MaxMemoryAlloc")?;
+        let java = InstanceJavaSettings::from_ini(&ini);
+        let mut overrides = java.launch_overrides();
+        if java.override_memory {
+            // The editor can recover malformed values, but launch still reports active errors.
+            if overrides.min_mb.is_none() {
+                overrides.min_mb = ini.memory("MinMemAlloc", "MinMemoryAlloc")?;
+            }
+            if overrides.max_mb.is_none() {
+                overrides.max_mb = ini.memory("MaxMemAlloc", "MaxMemoryAlloc")?;
+            }
         }
         if ini.enabled("JoinServerOnLaunch") {
             overrides.target = ini.get("JoinServerOnLaunchAddress")
@@ -158,12 +162,56 @@ impl Instance {
 #[derive(Debug, Default)]
 pub struct LaunchOverrides {
     pub java: Option<String>,
+    pub ignore_java_compatibility: Option<bool>,
     pub jvm_args: Option<String>,
     pub min_mb: Option<u32>,
     pub max_mb: Option<u32>,
     pub(crate) target: Option<LaunchTarget>,
     pub(crate) commands: Option<LaunchCommands>,
     pub(crate) window: Option<GameWindow>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct InstanceJavaSettings {
+    pub override_location: bool,
+    pub java_path: Option<String>,
+    pub ignore_compatibility: Option<bool>,
+    pub override_args: bool,
+    pub jvm_args: Option<String>,
+    pub override_memory: bool,
+    pub min_mb: Option<u32>,
+    pub max_mb: Option<u32>,
+}
+
+impl InstanceJavaSettings {
+    fn from_ini(ini: &Ini) -> Self {
+        Self {
+            override_location: ini.enabled("OverrideJavaLocation"),
+            java_path: ini.get("JavaPath"),
+            ignore_compatibility: ini.boolean("IgnoreJavaCompatibility"),
+            override_args: ini.enabled("OverrideJavaArgs"),
+            jvm_args: ini.get("JvmArgs"),
+            override_memory: ini.enabled("OverrideMemory"),
+            min_mb: ini.memory("MinMemAlloc", "MinMemoryAlloc").ok().flatten(),
+            max_mb: ini.memory("MaxMemAlloc", "MaxMemoryAlloc").ok().flatten(),
+        }
+    }
+
+    pub(crate) fn launch_overrides(&self) -> LaunchOverrides {
+        let mut overrides = LaunchOverrides::default();
+        if self.override_location {
+            overrides.java = self.java_path.clone().filter(|path| !path.trim().is_empty());
+            overrides.ignore_java_compatibility = self.ignore_compatibility;
+        }
+        if self.override_args {
+            overrides.jvm_args = self.jvm_args.clone();
+        }
+        if self.override_memory {
+            overrides.min_mb = self.min_mb;
+            overrides.max_mb = self.max_mb;
+        }
+        overrides
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -213,6 +261,84 @@ pub fn default_root() -> PathBuf {
 }
 
 impl Store {
+    pub(crate) fn set_instance_java_settings(
+        &self,
+        instance: &Instance,
+        settings: &InstanceJavaSettings,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let directory = self.checked_instance(instance)?;
+        let mut ini = read_config(&directory)?;
+        let original = ini.lines.clone();
+        for (key, enabled) in [
+            ("OverrideJavaLocation", settings.override_location),
+            ("OverrideJavaArgs", settings.override_args),
+            ("OverrideMemory", settings.override_memory),
+        ] {
+            if ini.enabled(key) != enabled {
+                ini.set(key, if enabled { "true" } else { "false" });
+            }
+        }
+        for (key, enabled, value) in [
+            (
+                "JavaPath",
+                settings.override_location,
+                settings.java_path.as_deref(),
+            ),
+            (
+                "IgnoreJavaCompatibility",
+                settings.override_location,
+                settings
+                    .ignore_compatibility
+                    .map(|ignore| if ignore { "true" } else { "false" }),
+            ),
+            (
+                "JvmArgs",
+                settings.override_args,
+                settings.jvm_args.as_deref(),
+            ),
+        ] {
+            if !enabled {
+                continue;
+            }
+            if let Some(value) = value {
+                ensure!(!value.contains('\0'), "Invalid NUL in {key}");
+                if ini.get(key).as_deref() != Some(value) {
+                    ini.set(key, value);
+                }
+            } else {
+                ini.remove(key);
+            }
+        }
+        if settings.override_memory {
+            for (key, alias, value) in [
+                ("MinMemAlloc", "MinMemoryAlloc", settings.min_mb),
+                ("MaxMemAlloc", "MaxMemoryAlloc", settings.max_mb),
+            ] {
+                if let Some(value) = value {
+                    if ini.memory(key, alias).ok().flatten() != Some(value) {
+                        let key = if ini.get(key).is_none() && ini.get(alias).is_some() {
+                            alias
+                        } else {
+                            key
+                        };
+                        ini.set(key, &value.to_string());
+                    }
+                } else {
+                    ini.remove(key);
+                    ini.remove(alias);
+                }
+            }
+        }
+        if ini.lines == original {
+            return Ok(());
+        }
+        write_atomic(
+            &directory.join(CONFIG),
+            (ini.lines.join("\n") + "\n").as_bytes(),
+        )
+    }
+
     pub(crate) fn set_game_window_override(&self, instance: &Instance, window: Option<GameWindow>) -> Result<()> {
         let _lock = self.lock()?;
         let directory = self.checked_instance(instance)?;
@@ -1319,9 +1445,16 @@ impl Ini {
         Some(unquote_ini(value.trim()))
     }
 
+    fn boolean(&self, key: &str) -> Option<bool> {
+        match self.get(key)?.to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        }
+    }
+
     fn enabled(&self, key: &str) -> bool {
-        self.get(key)
-            .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "1"))
+        self.boolean(key).unwrap_or_default()
     }
 
     fn memory(&self, key: &str, alias: &str) -> Result<Option<u32>> {
@@ -1348,6 +1481,22 @@ impl Ini {
         } else {
             self.lines.insert(0, line);
         }
+    }
+
+    fn remove(&mut self, key: &str) {
+        let mut general = true;
+        self.lines.retain(|line| {
+            let line = line.trim_start_matches('\u{feff}').trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                general = line == "[General]";
+                true
+            } else {
+                !general
+                    || !line
+                        .split_once('=')
+                        .is_some_and(|(candidate, _)| candidate.trim() == key)
+            }
+        });
     }
 }
 
@@ -1592,6 +1741,157 @@ mod tests {
         assert_eq!(instance.launch_overrides()?.window, Some(window));
         store.set_game_window_override(&instance, None)?;
         assert_eq!(instance.launch_overrides()?.window, None);
+        Ok(())
+    }
+
+    #[test]
+    fn saves_instance_java_groups_independently_and_retains_disabled_values() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let instance = store.create("Java settings", "", "1.21.1", "default")?;
+        let config = instance.path.join(CONFIG);
+        let global = store.root.join("prismlauncher.cfg");
+        fs::write(&global, b"[General]\nJavaPath=global\nJvmArgs=global arguments\n")?;
+        let mut seed = fs::read_to_string(&config)?;
+        seed.push_str(concat!(
+            "JavaPath=old executable\nJvmArgs=-ea\n",
+            "MinMemoryAlloc=768\nMaxMemAlloc=3072\n",
+            "IgnoreJavaCompatibility=true\nPermGen=128\n",
+            "[Other]\nJavaPath=other executable\nMinMemoryAlloc=11\n",
+        ));
+        fs::write(&config, &seed)?;
+
+        let mut settings = instance.java_settings()?;
+        assert_eq!(settings.java_path.as_deref(), Some("old executable"));
+        assert_eq!(settings.jvm_args.as_deref(), Some("-ea"));
+        assert_eq!(settings.min_mb, Some(768));
+        assert_eq!(settings.max_mb, Some(3072));
+        let inherited = settings.launch_overrides();
+        assert!(inherited.java.is_none());
+        assert!(inherited.jvm_args.is_none());
+        assert!(inherited.min_mb.is_none() && inherited.max_mb.is_none());
+        store.set_instance_java_settings(&instance, &settings)?;
+        assert_eq!(fs::read_to_string(&config)?, seed);
+
+        settings.override_location = true;
+        settings.java_path = Some(r"C:\Prism Java\bin\javaw.exe".into());
+        store.set_instance_java_settings(&instance, &settings)?;
+        let overrides = instance.launch_overrides()?;
+        assert_eq!(overrides.java, settings.java_path);
+        assert!(overrides.jvm_args.is_none());
+        assert!(overrides.min_mb.is_none() && overrides.max_mb.is_none());
+
+        settings.override_location = false;
+        settings.java_path = None;
+        settings.override_args = true;
+        settings.jvm_args = Some(r#"-Dfixture.dir="C:\Spaced Path""#.into());
+        settings.override_memory = true;
+        settings.min_mb = Some(1200);
+        settings.max_mb = Some(3200);
+        store.set_instance_java_settings(&instance, &settings)?;
+        let reopened = instance.java_settings()?;
+        assert_eq!(
+            reopened.java_path.as_deref(),
+            Some(r"C:\Prism Java\bin\javaw.exe")
+        );
+        let overrides = instance.launch_overrides()?;
+        assert!(overrides.java.is_none());
+        assert_eq!(overrides.jvm_args, settings.jvm_args);
+        assert_eq!(
+            (overrides.min_mb, overrides.max_mb),
+            (Some(1200), Some(3200))
+        );
+        let cfg = read_config(&instance.path)?;
+        assert_eq!(cfg.get("MinMemoryAlloc").as_deref(), Some("1200"));
+        assert!(cfg.get("MinMemAlloc").is_none());
+        assert_eq!(cfg.get("MaxMemAlloc").as_deref(), Some("3200"));
+
+        settings.override_memory = false;
+        settings.min_mb = None;
+        settings.max_mb = None;
+        store.set_instance_java_settings(&instance, &settings)?;
+        assert!(instance.launch_overrides()?.min_mb.is_none());
+        let disabled = instance.java_settings()?;
+        assert_eq!((disabled.min_mb, disabled.max_mb), (Some(1200), Some(3200)));
+
+        settings.override_memory = true;
+        settings.jvm_args = Some(String::new());
+        store.set_instance_java_settings(&instance, &settings)?;
+        let overrides = instance.launch_overrides()?;
+        assert_eq!(overrides.jvm_args.as_deref(), Some(""));
+        assert!(overrides.min_mb.is_none() && overrides.max_mb.is_none());
+        let saved = fs::read_to_string(&config)?;
+        assert!(saved.contains("IgnoreJavaCompatibility=true\nPermGen=128\n"));
+        assert!(saved.ends_with("[Other]\nJavaPath=other executable\nMinMemoryAlloc=11\n"));
+        assert_eq!(
+            fs::read(&global)?,
+            b"[General]\nJavaPath=global\nJvmArgs=global arguments\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repairs_invalid_active_java_memory_and_keeps_a_failed_edit_atomic() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let instance = store.create("Java settings", "", "1.21.1", "default")?;
+        let config = instance.path.join(CONFIG);
+        let mut seed = fs::read_to_string(&config)?;
+        seed.push_str("OverrideMemory=true\nMinMemAlloc=malformed\nMaxMemAlloc=3072\n");
+        fs::write(&config, &seed)?;
+        assert!(
+            instance
+                .launch_overrides()
+                .unwrap_err()
+                .to_string()
+                .contains("MinMemAlloc")
+        );
+
+        let mut settings = instance.java_settings()?;
+        assert!(settings.min_mb.is_none());
+        settings.min_mb = Some(1024);
+        settings.override_args = true;
+        settings.jvm_args = Some("invalid\0argument".into());
+        assert!(store.set_instance_java_settings(&instance, &settings).is_err());
+        assert_eq!(fs::read_to_string(&config)?, seed);
+
+        settings.override_args = false;
+        store.set_instance_java_settings(&instance, &settings)?;
+        let overrides = instance.launch_overrides()?;
+        assert_eq!(overrides.min_mb, Some(1024));
+        assert_eq!(overrides.max_mb, Some(3072));
+        assert!(overrides.jvm_args.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn java_compatibility_setting_follows_the_location_override() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let instance = store.create("Java compatibility", "", "1.21.1", "default")?;
+        let mut settings = instance.java_settings()?;
+        assert_eq!(settings.ignore_compatibility, None);
+
+        settings.override_location = true;
+        for ignore in [Some(true), Some(false)] {
+            settings.ignore_compatibility = ignore;
+            store.set_instance_java_settings(&instance, &settings)?;
+            let reopened = instance.java_settings()?;
+            assert_eq!(reopened.ignore_compatibility, ignore);
+            assert_eq!(reopened.launch_overrides().ignore_java_compatibility, ignore);
+            assert_eq!(instance.launch_overrides()?.ignore_java_compatibility, ignore);
+        }
+
+        settings.override_location = false;
+        settings.ignore_compatibility = None;
+        store.set_instance_java_settings(&instance, &settings)?;
+        assert_eq!(instance.java_settings()?.ignore_compatibility, Some(false));
+        assert_eq!(instance.launch_overrides()?.ignore_java_compatibility, None);
+
+        settings.override_location = true;
+        store.set_instance_java_settings(&instance, &settings)?;
+        assert_eq!(instance.java_settings()?.ignore_compatibility, None);
+        assert_eq!(instance.launch_overrides()?.ignore_java_compatibility, None);
         Ok(())
     }
 

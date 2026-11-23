@@ -15,6 +15,7 @@ pub struct WorldInfo {
     pub level_name: String,
     pub game_mode: String,
     pub last_played: Option<u64>,
+    pub seed: i64,
     pub hardcore: bool,
     pub cheats: bool,
     pub size_bytes: u64,
@@ -101,6 +102,7 @@ pub(crate) fn list_worlds_in_saves(saves_dir: &Path) -> Result<Vec<WorldInfo>> {
                         path: path.clone(),
                         game_mode: "Unknown".into(),
                         last_played: None,
+                        seed: 0,
                         hardcore: false,
                         cheats: false,
                         size_bytes: directory_size(&path),
@@ -116,21 +118,8 @@ pub(crate) fn list_worlds_in_saves(saves_dir: &Path) -> Result<Vec<WorldInfo>> {
 
 /// Reads the typed world metadata inside the NBT Data compound in level.dat.
 pub fn parse_world(world_dir: &Path) -> Result<WorldInfo> {
-    const MAX_LEVEL_DAT_BYTES: u64 = 64 * 1024 * 1024;
-    const MAX_COMPRESSED_BYTES: u64 = MAX_LEVEL_DAT_BYTES + 1024 * 1024;
-
     let level_dat = world_dir.join("level.dat");
-    let file = File::open(&level_dat).context("Failed to open level.dat")?;
-    let mut decoder = GzDecoder::new(file.take(MAX_COMPRESSED_BYTES)).take(MAX_LEVEL_DAT_BYTES + 1);
-    let mut bytes = Vec::new();
-    decoder
-        .read_to_end(&mut bytes)
-        .context("Failed to decompress level.dat gzip")?;
-    ensure!(
-        bytes.len() as u64 <= MAX_LEVEL_DAT_BYTES,
-        "Decompressed level.dat exceeds {MAX_LEVEL_DAT_BYTES} bytes"
-    );
-
+    let bytes = read_gzip_nbt(&level_dat).context("Failed to read level.dat")?;
     let folder_name = world_dir
         .file_name()
         .unwrap_or_default()
@@ -138,7 +127,13 @@ pub fn parse_world(world_dir: &Path) -> Result<WorldInfo> {
         .to_string();
 
     let metadata = nbt::read_level_data(&bytes).context("Failed to parse level.dat NBT")?;
+    drop(bytes);
     let level_name = metadata.name.unwrap_or_else(|| folder_name.clone());
+    let seed = if metadata.seed == 0 {
+        world_gen_settings_seed(world_dir).unwrap_or_default()
+    } else {
+        metadata.seed
+    };
     let game_mode = match metadata.game_type {
         Some(0) => "Survival".into(),
         Some(1) => "Creative".into(),
@@ -156,10 +151,45 @@ pub fn parse_world(world_dir: &Path) -> Result<WorldInfo> {
         last_played: metadata
             .last_played
             .and_then(|time| u64::try_from(time).ok()),
+        seed,
         hardcore: metadata.hardcore,
         cheats: metadata.cheats,
         size_bytes: directory_size(world_dir),
     })
+}
+
+fn read_gzip_nbt(path: &Path) -> Result<Vec<u8>> {
+    const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_COMPRESSED_BYTES: u64 = MAX_DECOMPRESSED_BYTES + 1024 * 1024;
+    let file = File::open(path)?;
+    let mut decoder =
+        GzDecoder::new(file.take(MAX_COMPRESSED_BYTES)).take(MAX_DECOMPRESSED_BYTES + 1);
+    let mut bytes = Vec::new();
+    decoder
+        .read_to_end(&mut bytes)
+        .context("Decompress Minecraft NBT metadata")?;
+    ensure!(
+        bytes.len() as u64 <= MAX_DECOMPRESSED_BYTES,
+        "Decompressed NBT metadata exceeds {MAX_DECOMPRESSED_BYTES} bytes"
+    );
+    Ok(bytes)
+}
+
+fn world_gen_settings_seed(world_dir: &Path) -> Option<i64> {
+    let data = world_dir.join("data");
+    let minecraft = data.join("minecraft");
+    let file = minecraft.join("world_gen_settings.dat");
+    // A linked world can be open in the browser, but the optional sidecar is
+    // a fixed file within that world. Do not follow additional links to it.
+    if !fs::symlink_metadata(data).ok()?.is_dir()
+        || !fs::symlink_metadata(minecraft).ok()?.is_dir()
+        || !fs::symlink_metadata(&file).ok()?.is_file()
+    {
+        return None;
+    }
+    nbt::read_world_gen_seed(&read_gzip_nbt(&file).ok()?)
+        .ok()
+        .flatten()
 }
 
 /// Computes the total byte size of a directory
@@ -278,10 +308,11 @@ mod tests {
     }
 
     fn write_level_dat(directory: &Path, bytes: &[u8]) -> Result<()> {
-        let mut encoder = GzEncoder::new(
-            File::create(directory.join("level.dat"))?,
-            Compression::fast(),
-        );
+        write_gzip_nbt(&directory.join("level.dat"), bytes)
+    }
+
+    fn write_gzip_nbt(path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut encoder = GzEncoder::new(File::create(path)?, Compression::fast());
         encoder.write_all(bytes)?;
         encoder.finish()?;
         Ok(())
@@ -406,6 +437,60 @@ mod tests {
         let world = parse_world(root.path())?;
         assert_eq!(world.level_name, "");
         assert_eq!(world.game_mode, "Unknown (-17)");
+        Ok(())
+    }
+
+    #[test]
+    fn reads_the_first_typed_seed_at_the_supported_nbt_paths() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut generation = Vec::new();
+        named_tag(&mut generation, 4, "seed", &i64::MIN.to_be_bytes());
+        named_tag(&mut generation, 4, "seed", &27_i64.to_be_bytes());
+        generation.push(0);
+        let mut level = Vec::new();
+        named_tag(&mut level, 10, "WorldGenSettings", &generation);
+        named_tag(&mut level, 4, "RandomSeed", &(-17_i64).to_be_bytes());
+        write_level_dat(root.path(), &root_with_data(level))?;
+        assert_eq!(parse_world(root.path())?.seed, i64::MIN);
+
+        let mut misleading = Vec::new();
+        named_tag(&mut misleading, 10, "SomeFeature", &generation);
+        named_tag(&mut misleading, 3, "seed", &57_i32.to_be_bytes());
+        misleading.push(0);
+        let mut level = Vec::new();
+        named_tag(&mut level, 10, "WorldGenSettings", &misleading);
+        named_tag(&mut level, 4, "RandomSeed", &(-17_i64).to_be_bytes());
+        write_level_dat(root.path(), &root_with_data(level))?;
+        assert_eq!(parse_world(root.path())?.seed, -17);
+        Ok(())
+    }
+
+    #[test]
+    fn falls_back_to_the_fixed_world_gen_settings_file_for_zero_seed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut generation = Vec::new();
+        named_tag(&mut generation, 4, "seed", &0_i64.to_be_bytes());
+        generation.push(0);
+        let mut level = Vec::new();
+        named_tag(&mut level, 10, "WorldGenSettings", &generation);
+        named_tag(&mut level, 4, "RandomSeed", &23_i64.to_be_bytes());
+        write_level_dat(root.path(), &root_with_data(level))?;
+        assert_eq!(parse_world(root.path())?.seed, 0);
+
+        let directory = root.path().join("data/minecraft");
+        fs::create_dir_all(&directory)?;
+        let settings = directory.join("world_gen_settings.dat");
+        let mut file_data = Vec::new();
+        named_tag(&mut file_data, 4, "seed", &(-42_i64).to_be_bytes());
+        file_data.push(0);
+        let mut document = vec![10, 0, 0];
+        named_tag(&mut document, 10, "data", &file_data);
+        document.push(0);
+        write_gzip_nbt(&settings, &document)?;
+        assert_eq!(parse_world(root.path())?.seed, -42);
+
+        fs::write(&settings, b"malformed optional metadata")?;
+        assert_eq!(parse_world(root.path())?.seed, 0);
         Ok(())
     }
 

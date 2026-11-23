@@ -52,11 +52,24 @@ pub(super) struct LevelData {
     pub(super) name: Option<String>,
     pub(super) last_played: Option<i64>,
     pub(super) game_type: Option<i32>,
+    pub(super) seed: i64,
     pub(super) hardcore: bool,
     pub(super) cheats: bool,
 }
 
 pub(super) fn read_level_data(bytes: &[u8]) -> Result<LevelData> {
+    read_root_compound(bytes, "Data", Reader::level_data)
+}
+
+pub(super) fn read_world_gen_seed(bytes: &[u8]) -> Result<Option<i64>> {
+    read_root_compound(bytes, "data", |reader| reader.seed(2))
+}
+
+fn read_root_compound<'a, T>(
+    bytes: &'a [u8],
+    field: &str,
+    read: impl Fn(&mut Reader<'a>) -> Result<T>,
+) -> Result<T> {
     let mut reader = Reader(bytes);
     ensure!(
         reader.tag()? == Tag::Compound && reader.string()?.is_empty(),
@@ -65,28 +78,30 @@ pub(super) fn read_level_data(bytes: &[u8]) -> Result<LevelData> {
 
     let mut data = None;
     while let Some((tag, name)) = reader.named_tag()? {
-        if name == b"Data" && data.is_none() {
-            ensure!(tag == Tag::Compound, "Expected an NBT Data compound");
-            data = Some(reader.level_data()?);
+        if name == field.as_bytes() && data.is_none() {
+            ensure!(tag == Tag::Compound, "Expected an NBT {field} compound");
+            data = Some(read(&mut reader)?);
         } else {
             reader.skip(tag, 1)?;
         }
     }
-    data.context("Missing NBT Data compound")
+    data.with_context(|| format!("Missing NBT {field} compound"))
 }
 
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
     fn level_data(&mut self) -> Result<LevelData> {
-        let field_names: [&[u8]; 5] = [
+        let field_names: [&[u8]; 7] = [
             b"LevelName",
             b"LastPlayed",
             b"GameType",
             b"hardcore",
             b"allowCommands",
+            b"WorldGenSettings",
+            b"RandomSeed",
         ];
-        let mut fields = [None; 5];
+        let mut fields = [None; 7];
         while let Some((tag, name)) = self.named_tag()? {
             let before = self.0;
             self.skip(tag, 2)?;
@@ -95,7 +110,15 @@ impl<'a> Reader<'a> {
                 fields[index].get_or_insert((tag, &before[..before.len() - self.0.len()]));
             }
         }
-        let [name, last_played, game_type, hardcore, cheats] = fields;
+        let [
+            name,
+            last_played,
+            game_type,
+            hardcore,
+            cheats,
+            world_gen,
+            legacy_seed,
+        ] = fields;
         let name = typed(name, Tag::String)
             .map(|mut reader| {
                 reader
@@ -109,14 +132,38 @@ impl<'a> Reader<'a> {
         let game_type = typed(game_type, Tag::Int)
             .map(|mut reader| reader.bytes().map(i32::from_be_bytes))
             .transpose()?;
+        let modern_seed = typed(world_gen, Tag::Compound)
+            .map(|mut reader| reader.seed(3))
+            .transpose()?
+            .flatten();
+        let legacy_seed = typed(legacy_seed, Tag::Long)
+            .map(|mut reader| reader.bytes().map(i64::from_be_bytes))
+            .transpose()?;
 
         Ok(LevelData {
             name,
             last_played,
             game_type,
+            seed: modern_seed.or(legacy_seed).unwrap_or_default(),
             hardcore: byte_flag(hardcore)?,
             cheats: byte_flag(cheats)?,
         })
+    }
+
+    fn seed(&mut self, depth: usize) -> Result<Option<i64>> {
+        let mut found = false;
+        let mut seed = None;
+        while let Some((tag, name)) = self.named_tag()? {
+            if !found && name == b"seed" {
+                found = true;
+                if tag == Tag::Long {
+                    seed = Some(i64::from_be_bytes(self.bytes()?));
+                    continue;
+                }
+            }
+            self.skip(tag, depth)?;
+        }
+        Ok(seed)
     }
 
     fn tag(&mut self) -> Result<Tag> {

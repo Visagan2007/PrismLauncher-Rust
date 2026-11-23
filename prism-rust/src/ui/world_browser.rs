@@ -91,7 +91,9 @@ impl WorldBrowser {
                     }
 
                 let seed = egui::Button::new("Copy Seed").min_size(vec2(toolbar_width, 24.0));
-                ui.add_enabled(has_sel, seed).clicked();
+                if ui.add_enabled(has_sel, seed).clicked() {
+                    self.copy_selected_seed(ui.ctx());
+                }
 
                 ui.separator();
 
@@ -106,6 +108,14 @@ impl WorldBrowser {
             });
         });
         action
+    }
+
+    fn copy_selected_seed(&self, ctx: &egui::Context) {
+        if let Some(selected) = self.selected_world.as_ref()
+            && let Some(world) = self.worlds.iter().find(|world| &world.path == selected)
+        {
+            ctx.copy_text(world.seed.to_string());
+        }
     }
 
     fn refresh(&mut self, ctx: &egui::Context, saves_dir: PathBuf) {
@@ -332,5 +342,32 @@ mod tests {
             Some(LaunchTarget::World("World copy [2]".into())),
         );
         assert_eq!(join_target(Path::new(""), true), None);
+    }
+
+    #[test]
+    fn copies_the_selected_worlds_signed_seed_to_the_clipboard_output() {
+        let world = |name: &str, seed| WorldInfo {
+            folder_name: name.into(),
+            path: Path::new("saves").join(name),
+            level_name: name.into(),
+            game_mode: "Survival".into(),
+            last_played: None,
+            seed,
+            hardcore: false,
+            cheats: false,
+            size_bytes: 0,
+        };
+        let mut browser = WorldBrowser {
+            worlds: vec![world("first", 42), world("selected", i64::MIN)],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let empty = ctx.run(Default::default(), |ctx| browser.copy_selected_seed(ctx));
+        assert!(empty.platform_output.commands.is_empty());
+
+        browser.selected_world = Some(Path::new("saves").join("selected"));
+        let output = ctx.run(Default::default(), |ctx| browser.copy_selected_seed(ctx));
+        assert!(matches!(output.platform_output.commands.as_slice(),
+            [egui::OutputCommand::CopyText(seed)] if seed == &i64::MIN.to_string()));
     }
 }

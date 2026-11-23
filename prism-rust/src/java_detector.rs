@@ -1,8 +1,13 @@
 use std::{
+    collections::HashSet,
+    env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -10,6 +15,18 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::java_version::JavaVersion;
+
+pub(crate) const AMBIENT_JAVA_ENVIRONMENT_VARIABLES: &[&str] = &[
+    "JAVA_ARGS",
+    "CLASSPATH",
+    "CONFIGPATH",
+    "JAVA_HOME",
+    "JRE_HOME",
+    "_JAVA_OPTIONS",
+    "JAVA_OPTIONS",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+];
 
 #[derive(Debug, Clone)]
 pub struct JavaRuntime {
@@ -21,137 +38,200 @@ pub struct JavaRuntime {
 }
 
 pub fn detect_java_runtimes() -> Vec<JavaRuntime> {
-    let mut runtimes = Vec::new();
-    let mut seen_paths = std::collections::HashSet::new();
+    discover(None, &AtomicBool::new(false))
+}
 
-    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+pub(crate) fn discover_java_runtimes(
+    managed_root: &Path,
+    cancelled: &AtomicBool,
+) -> Vec<JavaRuntime> {
+    discover(Some(managed_root), cancelled)
+}
 
+fn discover(managed_root: Option<&Path>, cancelled: &AtomicBool) -> Vec<JavaRuntime> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for root in system_installation_roots() {
+        collect_installation_root(&root, &mut candidates, cancelled);
+    }
+    if let Some(root) = managed_root {
+        collect_installation_root(root, &mut candidates, cancelled);
+    }
+    if !cancelled.load(Ordering::Relaxed)
+        && let Some(home) = env::var_os("JAVA_HOME").filter(|home| !home.is_empty())
+    {
+        collect_installation(&PathBuf::from(home), &mut candidates);
+    }
+    if let Some(path) = env::var_os("PATH") {
+        for directory in
+            env::split_paths(&path).filter(|directory| !directory.as_os_str().is_empty())
+        {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            collect_executables(&directory, &mut candidates);
+        }
+    }
+    verify_candidates(candidates, cancelled, query_runtime)
+}
+
+fn system_installation_roots() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
-        let prog_files = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
-        let prog_files_x86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| "C:\\Program Files (x86)".into());
-
-        for base in &[&prog_files, &prog_files_x86] {
-            let base_path = Path::new(base);
-            for vendor_sub in &[
-                "Java",
-                "Eclipse Adoptium",
-                "Microsoft",
-                "BellSoft",
-                "Amazon Corretto",
-                "Zulu",
-                "Semeru",
-            ] {
-                let vendor_dir = base_path.join(vendor_sub);
-                if vendor_dir.is_dir()
-                    && let Ok(entries) = std::fs::read_dir(&vendor_dir) {
-                        for e in entries.flatten() {
-                            if e.path().is_dir() {
-                                candidate_dirs.push(e.path());
-                            }
-                        }
-                    }
-            }
-        }
+        let vendors = [
+            "Java",
+            "Eclipse Adoptium",
+            "Eclipse Foundation",
+            "AdoptOpenJDK",
+            "Microsoft",
+            "BellSoft",
+            "Amazon Corretto",
+            "Zulu",
+            "Semeru",
+        ];
+        [
+            ("ProgramFiles", r"C:\Program Files"),
+            ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ]
+        .into_iter()
+        .flat_map(|(variable, fallback)| {
+            let base = env::var_os(variable)
+                .filter(|value| !value.is_empty())
+                .map_or_else(|| PathBuf::from(fallback), PathBuf::from);
+            vendors.into_iter().map(move |vendor| base.join(vendor))
+        })
+        .collect()
     }
-
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     {
-        for p in &["/usr/lib/jvm", "/usr/java", "/Library/Java/JavaVirtualMachines"] {
-            let dir = Path::new(p);
-            if dir.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(dir) {
-                    for e in entries.flatten() {
-                        if e.path().is_dir() {
-                            candidate_dirs.push(e.path());
-                        }
-                    }
-                }
-            }
+        let mut roots: Vec<_> = [
+            "/Library/Java/JavaVirtualMachines",
+            "/System/Library/Java/JavaVirtualMachines",
+        ]
+        .map(PathBuf::from)
+        .into();
+        if let Some(home) = env::var_os("HOME").filter(|home| !home.is_empty()) {
+            roots.push(PathBuf::from(home).join("Library/Java/JavaVirtualMachines"));
+        }
+        roots
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        [
+            "/usr/lib/jvm",
+            "/usr/lib64/jvm",
+            "/usr/lib32/jvm",
+            "/usr/java",
+            "/opt/jdk",
+            "/opt/jdks",
+        ]
+        .map(PathBuf::from)
+        .into()
+    }
+    #[cfg(not(any(windows, unix)))]
+    Vec::new()
+}
+
+fn collect_installation_root(root: &Path, candidates: &mut Vec<PathBuf>, cancelled: &AtomicBool) {
+    if cancelled.load(Ordering::Relaxed) || !root.is_dir() {
+        return;
+    }
+    collect_installation(root, candidates);
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut installations = Vec::new();
+    for entry in entries.flatten() {
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            installations.push(path);
         }
     }
-
-    if let Ok(jh) = std::env::var("JAVA_HOME") {
-        candidate_dirs.push(PathBuf::from(jh));
-    }
-
-    // Check each candidate directory for bin/javaw or bin/java
-    for dir in candidate_dirs {
-        #[cfg(windows)]
-        let exe = dir.join("bin").join("javaw.exe");
-        #[cfg(not(windows))]
-        let exe = dir.join("bin").join("java");
-
-        if exe.is_file() {
-            let canon = exe.canonicalize().unwrap_or_else(|_| exe.clone());
-            if seen_paths.insert(canon)
-                && let Ok(runtime) = query_java_runtime(&exe) {
-                    runtimes.push(runtime);
-                }
+    installations.sort();
+    for installation in installations {
+        if cancelled.load(Ordering::Relaxed) {
+            return;
         }
+        collect_installation(&installation, candidates);
     }
+}
 
-    // Check system PATH
+fn collect_installation(home: &Path, candidates: &mut Vec<PathBuf>) {
+    for layout in [
+        "bin",
+        "jre/bin",
+        "Contents/Home/bin",
+        "Contents/Home/jre/bin",
+        "Contents/Commands",
+        "",
+    ] {
+        collect_executables(&home.join(layout), candidates);
+    }
+}
+
+fn collect_executables(directory: &Path, candidates: &mut Vec<PathBuf>) {
     #[cfg(windows)]
-    let sys_java = PathBuf::from("javaw.exe");
+    let filenames = ["javaw.exe", "java.exe"];
     #[cfg(not(windows))]
-    let sys_java = PathBuf::from("java");
+    let filenames = ["java"];
+    candidates.extend(
+        filenames
+            .into_iter()
+            .map(|filename| directory.join(filename))
+            .filter(|path| path.is_file()),
+    );
+}
 
-    if let Ok(runtime) = query_java_runtime(&sys_java)
-        && seen_paths.insert(runtime.path.clone()) {
+fn verify_candidates(
+    candidates: Vec<PathBuf>,
+    cancelled: &AtomicBool,
+    mut query: impl FnMut(&Path, &AtomicBool) -> Result<JavaRuntime>,
+) -> Vec<JavaRuntime> {
+    let mut runtimes = Vec::new();
+    let mut seen = HashSet::new();
+    for path in candidates {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(path) = path.canonicalize() else {
+            continue;
+        };
+        #[cfg(windows)]
+        let key = console_executable(path.clone())
+            .canonicalize()
+            .unwrap_or_else(|_| path.clone());
+        #[cfg(not(windows))]
+        let key = path.clone();
+        if path.is_file()
+            && seen.insert(key)
+            && let Ok(runtime) = query(&path, cancelled)
+        {
             runtimes.push(runtime);
         }
-
-    runtimes.sort_by(|a, b| {
-        let left = JavaVersion::parse(&a.version);
-        let right = JavaVersion::parse(&b.version);
-        right
-            .is_parseable()
-            .cmp(&left.is_parseable())
-            .then_with(|| right.compare(&left))
+    }
+    runtimes.sort_by(|left, right| {
+        JavaVersion::parse(&right.version).compare(&JavaVersion::parse(&left.version))
     });
     runtimes
 }
 
 pub fn query_java_runtime(java_exe: &Path) -> Result<JavaRuntime> {
-    let output = Command::new(java_exe)
-        .arg("-version")
-        .output()
-        .with_context(|| format!("Failed to run {java_exe:?} -version"))?;
+    query_runtime(java_exe, &AtomicBool::new(false))
+}
 
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-
-    let (version, major) = parse_java_version(&text);
-    let arch = if text.contains("64-Bit") || text.contains("x86_64") || text.contains("aarch64") {
-        "64-bit".to_string()
-    } else {
-        "32-bit".to_string()
-    };
-
-    let vendor = if text.contains("Adoptium") || text.contains("Temurin") {
-        "Eclipse Adoptium".into()
-    } else if text.contains("Microsoft") {
-        "Microsoft".into()
-    } else if text.contains("Corretto") {
-        "Amazon Corretto".into()
-    } else if text.contains("Zulu") {
-        "Azul Zulu".into()
-    } else if text.contains("BellSoft") || text.contains("Liberica") {
-        "BellSoft Liberica".into()
-    } else {
-        "Java Runtime".into()
-    };
-
+fn query_runtime(java_exe: &Path, cancelled: &AtomicBool) -> Result<JavaRuntime> {
+    let properties = launch_java_properties(java_exe, cancelled)?;
     Ok(JavaRuntime {
         path: java_exe.to_path_buf(),
-        version,
-        major_version: major,
-        arch,
-        vendor,
+        version: properties.version,
+        major_version: properties.major_version,
+        arch: properties.arch,
+        vendor: properties.vendor,
     })
 }
 
@@ -165,7 +245,11 @@ pub fn parse_java_version(version_text: &str) -> (String, u32) {
         })
         .unwrap_or("Unknown");
     let parsed = JavaVersion::parse(version);
-    let major = if parsed.is_parseable() { parsed.major() } else { 8 };
+    let major = if parsed.is_parseable() {
+        parsed.major()
+    } else {
+        8
+    };
     (version.to_owned(), major)
 }
 
@@ -178,8 +262,19 @@ pub fn test_java_settings(
 ) -> Result<String> {
     let executable = test_executable(java_path).context("Java executable check failed")?;
     check_settings(min_mb, max_mb, jvm_args, |arguments| {
-        probe(&executable, arguments)
+        probe(&executable, arguments, None)
     })
+}
+
+pub(crate) fn launch_java_properties(
+    executable: &Path,
+    cancelled: &AtomicBool,
+) -> Result<JavaProperties> {
+    #[cfg(windows)]
+    let console = console_executable(executable.to_path_buf());
+    #[cfg(windows)]
+    let executable = console.as_path();
+    probe(executable, &[], Some(cancelled))
 }
 
 fn check_settings(
@@ -245,30 +340,26 @@ fn console_executable(executable: PathBuf) -> PathBuf {
         .is_some_and(|name| {
             name.eq_ignore_ascii_case("javaw.exe") || name.eq_ignore_ascii_case("javaw")
         });
-    if !is_javaw {
+    if !is_javaw || !executable.is_file() {
+        // Leave unresolved command names to Windows. A sibling in the current
+        // directory or on PATH may belong to a different Java installation.
         return executable;
     }
-    let sibling = executable.with_file_name("java.exe");
-    if sibling.is_file() {
-        return sibling;
-    }
-    if executable.components().count() == 1
-        && let Some(path) = std::env::var_os("PATH")
-    {
-        for directory in std::env::split_paths(&path) {
-            let sibling = directory.join("java.exe");
-            if directory.join("javaw.exe").is_file() && sibling.is_file() {
-                return sibling;
-            }
-        }
-    }
     executable
+        .canonicalize()
+        .ok()
+        .map(|resolved| resolved.with_file_name("java.exe"))
+        .filter(|sibling| sibling.is_file())
+        .unwrap_or(executable)
 }
 
-struct JavaProperties {
-    version: String,
-    vendor: String,
-    arch: String,
+pub(crate) struct JavaProperties {
+    pub(crate) version: String,
+    pub(crate) vendor: String,
+    pub(crate) arch: String,
+    pub(crate) bits: Option<u8>,
+    pub(crate) os_version: String,
+    pub(crate) major_version: u32,
 }
 
 impl JavaProperties {
@@ -283,20 +374,40 @@ impl JavaProperties {
             })
         };
         let version = property("java.version").context("Java did not report its version")?;
+        let parsed = JavaVersion::parse(&version);
         ensure!(
-            JavaVersion::parse(&version).is_parseable(),
+            parsed.is_parseable(),
             "Java reported an invalid version: {version}"
         );
+        let arch = property("os.arch").context("Java did not report its architecture")?;
+        let bits = property("sun.arch.data.model")
+            .and_then(|model| model.parse::<u8>().ok())
+            .filter(|bits| matches!(bits, 32 | 64))
+            .or_else(|| architecture_bits(&arch));
         Ok(Self {
             version,
             vendor: property("java.vendor").context("Java did not report its vendor")?,
-            arch: property("os.arch").context("Java did not report its architecture")?,
+            arch,
+            bits,
+            os_version: property("os.version").unwrap_or_default(),
+            major_version: parsed.major(),
         })
     }
 }
 
-fn probe(executable: &Path, arguments: &[String]) -> Result<JavaProperties> {
-    const TIMEOUT: Duration = Duration::from_secs(15);
+fn architecture_bits(arch: &str) -> Option<u8> {
+    match arch.to_ascii_lowercase().as_str() {
+        "x86" | "i386" | "i486" | "i586" | "i686" | "arm" | "arm32" | "aarch32" | "armv6l"
+        | "armv7l" | "armv8l" | "ppc" | "sparc" | "s390" | "mips" | "mipsel" => Some(32),
+        "amd64" | "x86_64" | "x64" | "arm64" | "aarch64" | "riscv64" | "ppc64" | "ppc64le"
+        | "sparcv9" | "s390x" | "loongarch64" | "mips64" | "mips64el" => Some(64),
+        _ => None,
+    }
+}
+
+const PROBE_POLL: Duration = Duration::from_millis(25);
+
+fn probe_command(executable: &Path, arguments: &[String]) -> Command {
     let mut command = Command::new(executable);
     #[cfg(windows)]
     {
@@ -304,21 +415,46 @@ fn probe(executable: &Path, arguments: &[String]) -> Result<JavaProperties> {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = command
+    for variable in AMBIENT_JAVA_ENVIRONMENT_VARIABLES {
+        command.env_remove(variable);
+    }
+    command
         .args(arguments)
         .args(["-XshowSettings:properties", "-version"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn probe(
+    executable: &Path,
+    arguments: &[String],
+    cancelled: Option<&AtomicBool>,
+) -> Result<JavaProperties> {
+    const TIMEOUT: Duration = Duration::from_secs(15);
+    check_probe_cancelled(cancelled)?;
+    let deadline = Instant::now() + TIMEOUT;
+    let mut child = probe_command(executable, arguments)
         .spawn()
         .with_context(|| format!("Run Java executable {}", executable.display()))?;
-    let deadline = Instant::now() + TIMEOUT;
     let stdout = drain_output(child.stdout.take().expect("piped Java stdout"));
     let stderr = drain_output(child.stderr.take().expect("piped Java stderr"));
     let status = loop {
+        if let Err(error) = check_probe_cancelled(cancelled) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(PROBE_POLL),
+                );
+            }
             stopped => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -329,8 +465,9 @@ fn probe(executable: &Path, arguments: &[String]) -> Result<JavaProperties> {
             }
         }
     };
-    let stdout = read_output(stdout, deadline)?;
-    let stderr = read_output(stderr, deadline)?;
+    let stdout = read_output(stdout, deadline, cancelled)?;
+    let stderr = read_output(stderr, deadline, cancelled)?;
+    check_probe_cancelled(cancelled)?;
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
         let stdout = String::from_utf8_lossy(&stdout);
@@ -362,16 +499,130 @@ fn drain_output(mut stream: impl Read + Send + 'static) -> Receiver<io::Result<V
     rx
 }
 
-fn read_output(reader: Receiver<io::Result<Vec<u8>>>, deadline: Instant) -> Result<Vec<u8>> {
-    reader
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .context("Java output did not close before the test deadline")?
-        .context("Read Java test output")
+fn check_probe_cancelled(cancelled: Option<&AtomicBool>) -> Result<()> {
+    ensure!(
+        !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+        "Launch cancelled"
+    );
+    Ok(())
+}
+
+fn read_output(
+    reader: Receiver<io::Result<Vec<u8>>>,
+    deadline: Instant,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<u8>> {
+    loop {
+        check_probe_cancelled(cancelled)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = if cancelled.is_some() {
+            remaining.min(PROBE_POLL)
+        } else {
+            remaining
+        };
+        match reader.recv_timeout(wait) {
+            Ok(output) => return output.context("Read Java test output"),
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(error) => {
+                return Err(error).context("Java output did not close before the test deadline");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_executable(bin: &Path, version: &str) -> Result<PathBuf> {
+        let filename = if cfg!(windows) { "java.exe" } else { "java" };
+        fs::create_dir_all(bin)?;
+        let path = bin.join(filename);
+        fs::write(&path, version)?;
+        Ok(path)
+    }
+
+    fn fixture_runtime(path: &Path, _: &AtomicBool) -> Result<JavaRuntime> {
+        let version = fs::read_to_string(path)?;
+        let parsed = JavaVersion::parse(&version);
+        ensure!(
+            parsed.is_parseable() && parsed.major() > 0,
+            "Invalid Java fixture"
+        );
+        Ok(JavaRuntime {
+            path: path.to_path_buf(),
+            version,
+            major_version: parsed.major(),
+            arch: "amd64".into(),
+            vendor: "Fixture".into(),
+        })
+    }
+
+    #[test]
+    fn discovers_java_layouts_verifies_candidates_and_orders_versions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let legacy = fixture_executable(&root.path().join("A Java 8/jre/bin"), "1.8.0_512")?;
+        let modern = fixture_executable(
+            &root.path().join("B Java 21.jdk/Contents/Home/bin"),
+            "21.0.5",
+        )?;
+        fixture_executable(&root.path().join("C Fake Java/bin"), "not Java")?;
+
+        let cancelled = AtomicBool::new(false);
+        let mut candidates = Vec::new();
+        collect_installation_root(root.path(), &mut candidates, &cancelled);
+        assert_eq!(candidates.len(), 3);
+        // The same executable may also be found by JAVA_HOME or PATH.
+        candidates.push(legacy.clone());
+        let mut checked = 0;
+        let runtimes = verify_candidates(candidates, &cancelled, |path, cancelled| {
+            checked += 1;
+            fixture_runtime(path, cancelled)
+        });
+        assert_eq!(checked, 3);
+        assert_eq!(runtimes.len(), 2);
+        assert_eq!(runtimes[0].path, modern.canonicalize()?);
+        assert_eq!(runtimes[0].major_version, 21);
+        assert_eq!(runtimes[1].path, legacy.canonicalize()?);
+        assert_eq!(runtimes[1].major_version, 8);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deduplicates_a_windows_java_and_javaw_pair() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let console = fixture_executable(&root.path().join("bin"), "21.0.5")?;
+        let graphical = console.with_file_name("javaw.exe");
+        fs::write(&graphical, "21.0.5")?;
+        let mut candidates = Vec::new();
+        collect_installation(root.path(), &mut candidates);
+        let runtimes = verify_candidates(candidates, &AtomicBool::new(false), fixture_runtime);
+        assert_eq!(runtimes.len(), 1);
+        assert_eq!(runtimes[0].path, graphical.canonicalize()?);
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_stops_before_probing_another_candidate() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let first = fixture_executable(&root.path().join("first/bin"), "17.0.5")?;
+        let second = fixture_executable(&root.path().join("second/bin"), "21.0.5")?;
+        let cancelled = AtomicBool::new(false);
+        let runtimes = verify_candidates(
+            vec![first.clone(), second],
+            &cancelled,
+            |path, cancelled| {
+                assert_eq!(path, first.canonicalize()?);
+                let result = fixture_runtime(path, cancelled);
+                cancelled.store(true, Ordering::Relaxed);
+                result
+            },
+        );
+        assert_eq!(runtimes.len(), 1);
+        assert!(discover_java_runtimes(root.path(), &cancelled).is_empty());
+        Ok(())
+    }
 
     const JAVA_PROPERTIES: &[u8] =
         b"    java.version = 1.8.0_452\n    java.vendor = Eclipse Adoptium\n    os.arch = amd64\n";
@@ -452,11 +703,98 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn requires_a_real_selected_javaw_before_replacing_it_with_a_sibling() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let console = fixture_executable(&root.path().join("bin"), "21.0.5")?;
+        let selected = console.with_file_name("javaw.exe");
+        assert_eq!(console_executable(selected.clone()), selected);
+        fs::write(&selected, "21.0.5")?;
+        assert_eq!(console_executable(selected), console.canonicalize()?);
+        Ok(())
+    }
+
+    #[test]
+    fn probe_strips_ambient_java_options_without_changing_explicit_arguments() {
+        let command = probe_command(Path::new("java"), &["-Dname=value with spaces".into()]);
+        let removed = command
+            .get_envs()
+            .filter_map(|(key, value)| value.is_none().then_some(key.to_str().unwrap()))
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            removed,
+            AMBIENT_JAVA_ENVIRONMENT_VARIABLES.iter().copied().collect()
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "-Dname=value with spaces",
+                "-XshowSettings:properties",
+                "-version"
+            ]
+        );
+    }
+
     #[test]
     fn drains_verbose_output_without_retaining_unbounded_bytes() -> Result<()> {
         let reader = drain_output(io::Cursor::new(vec![b'x'; 128 * 1024]));
-        let output = read_output(reader, Instant::now() + Duration::from_secs(2))?;
+        let output = read_output(reader, Instant::now() + Duration::from_secs(2), None)?;
         assert_eq!(output.len(), 64 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_launch_properties_and_honors_cancellation() -> Result<()> {
+        let legacy = JavaProperties::parse(b"os.version = 10.0\n", JAVA_PROPERTIES)?;
+        assert_eq!(legacy.version, "1.8.0_452");
+        assert_eq!(legacy.major_version, 8);
+        assert_eq!(legacy.vendor, "Eclipse Adoptium");
+        assert_eq!(legacy.arch, "amd64");
+        assert_eq!(legacy.os_version, "10.0");
+        let modern = JavaProperties::parse(
+            b"java.version = 21.0.5\njava.vendor = Test Vendor\nos.arch = aarch64\n",
+            b"",
+        )?;
+        assert_eq!(modern.major_version, 21);
+        assert!(modern.os_version.is_empty());
+
+        let cancelled = AtomicBool::new(true);
+        let missing_executable = Path::new("does-not-exist").join("java");
+        let error = launch_java_properties(&missing_executable, &cancelled)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "Launch cancelled");
+        let (_tx, rx) = mpsc::channel();
+        let error = read_output(
+            rx,
+            Instant::now() + Duration::from_secs(1),
+            Some(&cancelled),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Launch cancelled");
+        Ok(())
+    }
+
+    #[test]
+    fn prefers_reported_jvm_bitness_and_falls_back_only_for_known_architectures() -> Result<()> {
+        for (arch, model, expected) in [
+            ("amd64", "32", Some(32)),
+            ("x86", "64", Some(64)),
+            ("x86", "", Some(32)),
+            ("amd64", "16", Some(64)),
+            ("armv7l", "", Some(32)),
+            ("aarch64", "", Some(64)),
+            ("ppc64le", "", Some(64)),
+            ("unknown64", "", None),
+            ("unknown", "invalid", None),
+        ] {
+            let fixture = format!(
+                "java.version=21\njava.vendor=Fixture\nos.arch={arch}\nsun.arch.data.model={model}\n"
+            );
+            let properties = JavaProperties::parse(b"", fixture.as_bytes())?;
+            assert_eq!(properties.bits, expected, "arch={arch}, model={model}");
+        }
         Ok(())
     }
 

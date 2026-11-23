@@ -1,5 +1,6 @@
 //! Minecraft installation and launch from verified game and loader metadata.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -23,12 +24,14 @@ use zip::ZipArchive;
 
 use crate::forge::{ForgeLoader, PreparedForge, prepare_forge, prepare_legacy_fml};
 use crate::instances::{Instance, is_local_jar_mod, jar_mod_paths, merge_local_jar_mods};
+use crate::java_detector::{JavaRuntime, discover_java_runtimes, launch_java_properties};
 
 mod custom_commands;
 mod legacy_applet;
 mod legacy_lwjgl;
 mod library_order;
 mod log_format;
+mod server_lookup;
 pub(crate) use custom_commands::LaunchCommands;
 use custom_commands::{CommandContext, CommandPhase};
 use library_order::{LibraryKind, ordered_libraries};
@@ -48,6 +51,7 @@ const MAX_LOG_LINE: usize = 64 * 1024;
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(2);
 const DOWNLOAD_ATTEMPTS: u32 = 3;
 const ASSET_WORKERS: usize = 12;
+const DEFAULT_MINECRAFT_PORT: u16 = 25565;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Version {
@@ -66,6 +70,8 @@ pub struct LaunchSettings {
     pub min_mb: u32,
     pub max_mb: u32,
     pub jvm_args: String,
+    pub(crate) ignore_java_compatibility: bool,
+    pub(crate) java_search_root: Option<PathBuf>,
     pub(crate) target: Option<LaunchTarget>,
     pub(crate) commands: LaunchCommands,
     pub(crate) environment: BTreeMap<String, String>,
@@ -78,6 +84,12 @@ pub struct LaunchSettings {
 pub(crate) enum LaunchTarget {
     Server(String),
     World(String),
+}
+
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+enum ResolvedLaunchTarget<'a> {
+    Server { address: Cow<'a, str>, port: u16 },
+    World(&'a str),
 }
 
 pub struct Session {
@@ -488,7 +500,15 @@ pub fn launch(
     let game_dir = instance.checked_game_dir()?;
     fs::create_dir_all(&game_dir).context("Create Minecraft folder")?;
     let game_dir = game_dir.canonicalize().context("Open Minecraft folder")?;
-    let java = java_executable(&settings.java)?;
+    let target = settings
+        .target
+        .as_ref()
+        .filter(|_| !settings.demo || instance.version != "1.5.2")
+        .map(|target| resolve_launch_target(target, cancelled, &notify, server_lookup::lookup))
+        .transpose()?;
+    let configured_path = Path::new(settings.java.trim());
+    let preload_java =
+        java_executable(&settings.java).unwrap_or_else(|_| configured_path.to_owned());
     let log = NamedTempFile::new_in(&instance_dir)?
         .persist(instance_dir.join("prism-rust-launch.log"))
         .context("Create launch log")?;
@@ -497,11 +517,11 @@ pub fn launch(
         instance_id: &instance.id,
         instance_dir: &instance_dir,
         game_dir: &game_dir,
-        java: &java,
+        java: &preload_java,
         java_arguments: &configured_jvm_args,
         environment: &settings.environment,
     };
-    let run_hook = |phase, input: &str| -> Result<()> {
+    let run_hook = |hook: &CommandContext<'_>, phase, input: &str| -> Result<()> {
         let mut output = &log;
         let mut write_error = None;
         let result = hook.run(phase, input, cancelled, |line| {
@@ -516,7 +536,7 @@ pub fn launch(
         }
         Ok(())
     };
-    run_hook(CommandPhase::PreLoad, &settings.commands.pre_load)?;
+    run_hook(&hook, CommandPhase::PreLoad, &settings.commands.pre_load)?;
     let components = launch_components(instance)?;
     // The natives must outlive the game process, so they live outside the
     // preparation scope below.
@@ -525,7 +545,7 @@ pub fn launch(
     // runtime thread, connection pool and TLS state, the parsed version
     // metadata and the argument tables) is dropped when this block ends,
     // instead of being held for as long as the game keeps running.
-    let command = {
+    let (command, java) = {
         let client = download_client()?;
 
         notify(format!("Reading Minecraft {} metadata…", instance.version));
@@ -536,7 +556,42 @@ pub fn launch(
                 .as_ref()
                 .is_none_or(|(loader, _)| matches!(loader, Loader::Forge));
         let required_java = details.java_version.as_ref().map_or(8, |v| v.major_version);
-        let platform = inspect_java(&java, required_java)?;
+        let configured_java = match java_executable(&settings.java) {
+            Ok(java) => java,
+            Err(_) if settings.java_search_root.is_some() => configured_path.to_owned(),
+            Err(error) => return Err(error),
+        };
+        let LaunchJava {
+            executable: java,
+            platform,
+            major_version,
+            bits,
+        } = select_launch_java(
+            &configured_java,
+            required_java,
+            settings,
+            cancelled,
+            &notify,
+            discover_java_runtimes,
+        )?;
+        if java != configured_java {
+            let message = format!("Using detected Java {major_version} at {}", java.display());
+            writeln!(&log, "{message}").context("Write Java selection")?;
+            notify(message);
+        }
+        if let Some(message) = java_compatibility_warning(
+            major_version,
+            required_java,
+            settings.ignore_java_compatibility,
+        )? {
+            writeln!(&log, "{message}").context("Write Java compatibility warning")?;
+            notify(message);
+        }
+        if bits == Some(32) && settings.max_mb > 2048 {
+            let message = "Warning: Maximum memory exceeds 2048 MiB on 32-bit Java.";
+            writeln!(&log, "{message}").context("Write Java memory warning")?;
+            notify(message.into());
+        }
         if legacy_applet {
             ensure!(
                 components
@@ -550,7 +605,15 @@ pub fn launch(
             // its own LWJGL component. Mojang's current manifest uses LaunchWrapper.
             details.libraries = legacy_lwjgl::libraries(&platform)?;
         }
-        run_hook(CommandPhase::PreLaunch, &settings.commands.pre_launch)?;
+        let game_hook = CommandContext {
+            java: &java,
+            ..hook
+        };
+        run_hook(
+            &game_hook,
+            CommandPhase::PreLaunch,
+            &settings.commands.pre_launch,
+        )?;
         let cache = root.join("versions").join(segment(&details.id)?);
         let libraries = root.join("libraries");
         let assets = root.join("assets");
@@ -693,8 +756,14 @@ pub fn launch(
             ]);
         }
         if legacy_applet {
-            game_args = legacy_applet::arguments(&instance.name, settings, session, game_args);
-        } else if let Some(target) = &settings.target {
+            game_args = legacy_applet::arguments(
+                &instance.name,
+                settings,
+                session,
+                target.as_ref(),
+                game_args,
+            );
+        } else if let Some(target) = &target {
             append_target_arguments(
                 &mut game_args,
                 details.arguments.as_ref(),
@@ -714,16 +783,20 @@ pub fn launch(
             .chain(log_arg.into_iter().map(std::ffi::OsString::from))
             .chain([std::ffi::OsString::from(main_class)])
             .chain(game_args.into_iter().map(std::ffi::OsString::from));
-        let mut command = hook.prepare_game(&settings.commands.wrapper, arguments)?;
+        let mut command = game_hook.prepare_game(&settings.commands.wrapper, arguments)?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         notify(format!("Launching Minecraft {}…", details.id));
-        command
+        (command, java)
     };
     run_game(command, log.try_clone()?, cancelled, &notify)?;
-    run_hook(CommandPhase::PostExit, &settings.commands.post_exit)
+    let game_hook = CommandContext {
+        java: &java,
+        ..hook
+    };
+    run_hook(&game_hook, CommandPhase::PostExit, &settings.commands.post_exit)
 }
 
 fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
@@ -783,46 +856,74 @@ fn java_executable(configured: &str) -> Result<PathBuf> {
         .with_context(|| format!("Open Java executable {}", binary.display()))
 }
 
-fn inspect_java(java: &Path, required: u32) -> Result<Platform> {
-    let output = Command::new(java)
-        .args(["-XshowSettings:properties", "-version"])
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| {
-            format!(
-                "Run Java {}. Configure a Java {required} runtime in Settings",
-                java.display()
-            )
-        })?;
+struct LaunchJava {
+    executable: PathBuf,
+    platform: Platform,
+    major_version: u32,
+    bits: Option<u8>,
+}
+
+fn select_launch_java(
+    configured: &Path,
+    required: u32,
+    settings: &LaunchSettings,
+    cancelled: &AtomicBool,
+    notify: &impl Fn(String),
+    discover: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
+) -> Result<LaunchJava> {
+    let checked = inspect_java(configured, required, cancelled);
+    check_cancelled(cancelled)?;
+    let needs_compatible_runtime = !checked.as_ref().is_ok_and(|java| {
+        java.major_version == required || settings.ignore_java_compatibility
+    });
+    if needs_compatible_runtime && let Some(root) = &settings.java_search_root {
+        notify(format!("Looking for a local Java {required} installation…"));
+        let installations = discover(root, cancelled);
+        check_cancelled(cancelled)?;
+        if let Some(runtime) = installations
+            .into_iter()
+            .find(|runtime| runtime.major_version == required)
+        {
+            return inspect_java(&runtime.path, required, cancelled);
+        }
+    }
+    checked
+}
+
+fn inspect_java(java: &Path, required: u32, cancelled: &AtomicBool) -> Result<LaunchJava> {
+    let properties = launch_java_properties(java, cancelled).with_context(|| {
+        format!(
+            "Check Java {}. Configure a Java {required} runtime in Settings",
+            java.display()
+        )
+    })?;
+    Ok(LaunchJava {
+        executable: java.to_path_buf(),
+        platform: Platform {
+            name: platform_name()?,
+            arch: properties.arch,
+            version: properties.os_version,
+        },
+        major_version: properties.major_version,
+        bits: properties.bits,
+    })
+}
+
+fn java_compatibility_warning(
+    installed: u32,
+    required: u32,
+    ignore_compatibility: bool,
+) -> Result<Option<String>> {
+    if installed == required {
+        return Ok(None);
+    }
     ensure!(
-        output.status.success(),
-        "The selected Java executable failed to start"
-    );
-    let properties = String::from_utf8_lossy(&output.stderr);
-    let property = |key: &str| {
-        properties.lines().find_map(|line| {
-            let (name, value) = line.split_once('=')?;
-            (name.trim() == key).then(|| value.trim())
-        })
-    };
-    let installed =
-        property("java.specification.version").context("Unable to determine Java version")?;
-    let installed: u32 = installed
-        .strip_prefix("1.")
-        .unwrap_or(installed)
-        .parse()
-        .with_context(|| format!("Unable to parse the Java version {installed:?}"))?;
-    ensure!(
-        installed == required,
+        ignore_compatibility,
         "This Minecraft version requires Java {required}. The selected runtime is Java {installed}"
     );
-    Ok(Platform {
-        name: platform_name()?,
-        arch: property("os.arch")
-            .unwrap_or(std::env::consts::ARCH)
-            .to_string(),
-        version: property("os.version").unwrap_or_default().to_string(),
-    })
+    Ok(Some(format!(
+        "Warning: Minecraft expects Java {required}. Continuing with Java {installed} because compatibility checks are disabled."
+    )))
 }
 
 fn platform_name() -> Result<&'static str> {
@@ -1422,11 +1523,10 @@ fn append_target_arguments(
     args: &mut Vec<String>,
     arguments: Option<&Arguments>,
     platform: &Platform,
-    target: &LaunchTarget,
+    target: &ResolvedLaunchTarget<'_>,
 ) -> Result<()> {
     match target {
-        LaunchTarget::Server(target) => {
-            let (address, port) = server_address(target);
+        ResolvedLaunchTarget::Server { address, port } => {
             if !address.is_empty() {
                 if supports_quick_play(arguments, platform, "is_quick_play_multiplayer")? {
                     let address = if address.contains(':') {
@@ -1438,26 +1538,25 @@ fn append_target_arguments(
                 } else {
                     args.extend([
                         "--server".into(),
-                        address.into(),
+                        address.as_ref().to_owned(),
                         "--port".into(),
                         port.to_string(),
                     ]);
                 }
             }
         }
-        LaunchTarget::World(world)
+        ResolvedLaunchTarget::World(world)
             if !world.is_empty()
                 && supports_quick_play(arguments, platform, "is_quick_play_singleplayer")? =>
         {
-            args.extend(["--quickPlaySingleplayer".into(), world.clone()]);
+            args.extend(["--quickPlaySingleplayer".into(), (*world).into()]);
         }
-        LaunchTarget::World(_) => {}
+        ResolvedLaunchTarget::World(_) => {}
     }
     Ok(())
 }
 
 fn server_address(target: &str) -> (&str, u16) {
-    const DEFAULT_PORT: u16 = 25565;
     let parts = if let Some((address, remainder)) = target
         .strip_prefix('[')
         .and_then(|target| target.split_once(']'))
@@ -1476,8 +1575,43 @@ fn server_address(target: &str) -> (&str, u16) {
         .1
         .and_then(|port| port.trim().parse::<u16>().ok())
         .filter(|&port| port != 0)
-        .unwrap_or(DEFAULT_PORT);
+        .unwrap_or(DEFAULT_MINECRAFT_PORT);
     (parts.0, port)
+}
+
+fn resolve_launch_target<'a>(
+    target: &'a LaunchTarget,
+    cancelled: &AtomicBool,
+    notify: &impl Fn(String),
+    lookup: impl FnOnce(&str, &AtomicBool) -> Result<Option<(String, u16)>>,
+) -> Result<ResolvedLaunchTarget<'a>> {
+    check_cancelled(cancelled)?;
+    let server = match target {
+        LaunchTarget::World(world) => return Ok(ResolvedLaunchTarget::World(world)),
+        LaunchTarget::Server(server) => server,
+    };
+    let (address, port) = server_address(server);
+    if port == DEFAULT_MINECRAFT_PORT
+        && !address.is_empty()
+        && address.parse::<std::net::IpAddr>().is_err()
+    {
+        let result = lookup(&format!("_minecraft._tcp.{address}"), cancelled);
+        check_cancelled(cancelled)?;
+        match result {
+            Ok(Some((address, port))) => {
+                return Ok(ResolvedLaunchTarget::Server {
+                    address: Cow::Owned(address),
+                    port,
+                });
+            }
+            Ok(None) => {}
+            Err(_) => notify("Server SRV lookup failed. Using the configured address.".into()),
+        }
+    }
+    Ok(ResolvedLaunchTarget::Server {
+        address: Cow::Borrowed(address),
+        port,
+    })
 }
 
 fn native_artifact_matches(name: &str, platform: &Platform) -> bool {
@@ -2209,7 +2343,7 @@ fn phase(name: &str) -> std::io::Result<()> {
 fn main() -> std::io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "-XshowSettings:properties") {
-        eprintln!("java.specification.version = 21\nos.arch = x86_64");
+        eprintln!("java.version = 21.0.1\njava.vendor = Prism fixture\nos.arch = x86_64");
         return Ok(());
     }
     if args.first().is_some_and(|arg| arg == "--phase") {
@@ -2270,6 +2404,8 @@ fn main() -> std::io::Result<()> {
             min_mb: 512,
             max_mb: 2048,
             jvm_args: "-Dfixture=yes".into(),
+            ignore_java_compatibility: false,
+            java_search_root: None,
             target: None,
             commands: LaunchCommands {
                 pre_load: format!(
@@ -2438,14 +2574,14 @@ fn main() -> std::io::Result<()> {
             &mut args,
             None,
             &platform,
-            &LaunchTarget::World("One World".into()),
+            &ResolvedLaunchTarget::World("One World"),
         )?;
         assert!(args.is_empty());
         append_target_arguments(
             &mut args,
             Some(&arguments),
             &platform,
-            &LaunchTarget::World("One World".into()),
+            &ResolvedLaunchTarget::World("One World"),
         )?;
         assert_eq!(args, ["--quickPlaySingleplayer", "One World"]);
 
@@ -2454,7 +2590,7 @@ fn main() -> std::io::Result<()> {
             &mut args,
             None,
             &platform,
-            &LaunchTarget::Server("localhost:25566".into()),
+            &ResolvedLaunchTarget::Server { address: "localhost".into(), port: 25566 },
         )?;
         assert_eq!(args, ["--server", "localhost", "--port", "25566"]);
 
@@ -2463,7 +2599,7 @@ fn main() -> std::io::Result<()> {
             &mut args,
             Some(&arguments),
             &platform,
-            &LaunchTarget::Server("[::1]:25566".into()),
+            &ResolvedLaunchTarget::Server { address: "::1".into(), port: 25566 },
         )?;
         assert_eq!(args, ["--quickPlayMultiplayer", "[::1]:25566"]);
 
@@ -2473,6 +2609,56 @@ fn main() -> std::io::Result<()> {
             ("server.test", 25565)
         );
         assert_eq!(server_address("2001:db8::1"), ("2001:db8::1", 25565));
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_default_port_server_targets_and_preserves_fallback() -> Result<()> {
+        let cancelled = AtomicBool::new(false);
+        for input in ["play.fixture.invalid", "play.fixture.invalid:25565", "play.fixture.invalid:bad"] {
+            let target = LaunchTarget::Server(input.into());
+            let resolved = resolve_launch_target(&target, &cancelled, &|_| {}, |query, _| {
+                assert_eq!(query, "_minecraft._tcp.play.fixture.invalid");
+                Ok(Some(("edge.fixture.invalid".into(), 24444)))
+            })?;
+            assert_eq!(resolved, ResolvedLaunchTarget::Server {
+                address: "edge.fixture.invalid".into(), port: 24444,
+            });
+        }
+        let target = LaunchTarget::Server("play.fixture.invalid".into());
+        for outcome in [Ok(None), Err(anyhow::anyhow!("fixture resolver failure"))] {
+            let resolved = resolve_launch_target(&target, &cancelled, &|_| {}, |_, _| outcome)?;
+            assert_eq!(resolved, ResolvedLaunchTarget::Server {
+                address: "play.fixture.invalid".into(), port: DEFAULT_MINECRAFT_PORT,
+            });
+        }
+        assert!(resolve_launch_target(&target, &cancelled, &|_| {}, |_, cancel| {
+            cancel.store(true, Ordering::Relaxed);
+            Ok(Some(("edge.fixture.invalid".into(), 24444)))
+        }).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn world_ip_and_nondefault_port_targets_skip_dns() -> Result<()> {
+        let cancelled = AtomicBool::new(false);
+        for target in [
+            LaunchTarget::World("One World".into()),
+            LaunchTarget::Server("play.fixture.invalid:25566".into()),
+            LaunchTarget::Server("[::1]:25565".into()),
+        ] {
+            resolve_launch_target(&target, &cancelled, &|_| {}, |_, _| panic!("unexpected DNS lookup"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn java_major_mismatch_requires_an_explicit_override() -> Result<()> {
+        assert!(java_compatibility_warning(8, 21, false).is_err());
+        assert_eq!(java_compatibility_warning(21, 21, false)?, None);
+        let warning = java_compatibility_warning(8, 21, true)?.unwrap();
+        assert!(warning.contains("expects Java 21"));
+        assert!(warning.contains("Continuing with Java 8"));
         Ok(())
     }
 
@@ -2494,6 +2680,8 @@ fn main() -> std::io::Result<()> {
             min_mb: 512,
             max_mb: 2048,
             jvm_args: String::new(),
+            ignore_java_compatibility: false,
+            java_search_root: None,
             target: None,
             commands: LaunchCommands::default(),
             environment: BTreeMap::new(),

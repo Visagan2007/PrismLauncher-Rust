@@ -252,3 +252,52 @@ jar --create --date '2022-01-01T00:00:00Z' --file legacy-applet.jar -C $classes 
 | Console | The bounded buffer and pause/resume tests passed. Desktop scroll and Java settings controls still need paired captures. |
 | Windows release bundle | Built with the checkout's `build.rs`, assets, Cargo files and 62 source entries. Executable SHA-256 `91ba367a0fd912d581c649e1cb3eb7d12d50ed1e7bf456f4a276bcddda84ee07`. |
 | Graphify | `legacy-applet-slice8/launch-graph/graphify-out/` covers 61 source files, 2,689 nodes, 7,857 edges and 103 communities. The graph inferred the call from `minecraft::launch` to `prepare_legacy_fml`, confirmed directly in source. |
+
+## Work package 9 server targeting and Java settings
+
+The pinned Windows portable package's `Qt6Network.dll` reports version 6.11.2. Prism's `LookupServerAddress` consumes the first ordered SRV record for the default-port server target. Rust uses the system's configured DNS resolver and selects the lowest numeric priority group with Qt's inclusive weighted draw. The original host and port remain the fallback on empty answers, resolver errors or the three-second deadline. The Rust tests inject answers and check priority, weight, default and malformed-port queries, fallback, cancellation and bypass for literals and nondefault ports. The standard launch recorder and the Java 8 synthetic applet test separately verify argument handoff. No live DNS request was needed for these checks. [Qt 6.11.2 DNS ordering](https://github.com/qt/qtbase/blob/v6.11.2/src/network/kernel/qdnslookup.cpp#L74-L132)
+
+Both the pinned `JavaCheck.jar` and the Rust checker reported Temurin 1.8.0_512, major 8, vendor Temurin and amd64 for the verified Windows runtime. Both accepted `-Dprism.fixture="with spaces"` with 128/256 MiB and rejected `-XX:BadPrismFixtureFlag` with the same JVM diagnostic. The Rust launch probe uses the console sibling for a configured `javaw.exe`, applies bounded output and waits, and keeps the selected executable for the game command. The paired checker fixture executes no game or user profile. The normalized results in `java-srv-slice9/java-check-normalized.json` have SHA-256 `ac78eda4dc0f3d8d79f4482356fd7c18d5f83236f3d185749b786a454a27cdd1`. See `verify-java.ps1` and `probe-fixture.rs` beside the results for replay.
+
+Instance Java path, JVM arguments and memory now persist to `instance.cfg` and retain disabled values. Instance Java settings and the launch path apply the same effective overrides. The global compatibility setting and an explicit location-group override control the major-version check. A mismatch is rejected by default. Skipping the check records a warning and proceeds. The launcher continues to enforce the major version from Mojang metadata when compatibility checking is enabled. Desktop interaction and upstream allowed-major metadata remain open.
+
+The Worlds clipboard fixture checks signed seed precedence and the optional world-generation sidecar. The selected synthetic world emits the exact decimal seed through egui. The screenshot fixture checks the native image clipboard command's decoded pixel data and preserves alpha. Both are headless tests. Native clipboard delivery remains open.
+
+| Check | Result |
+| --- | --- |
+| Offline Cargo check and test | Passed. 233 tests passed, 15 opted-out, 0 failed. |
+| Runtime opt-ins | The synthetic vanilla and Forge 7.8.1.738 applet launches passed. The standard launch recorder passed. |
+| Windows release bundle | 65 source files matched the verified working copy when the build started. The retained executable returned 0 for `--version`. SHA-256 `668b96c40b6e718d7062fb72a96e66fe79f91b43455c90c76719ec45a86cb340`. Bundle and assets are in `rust-package-9-retained/`. |
+| Graphify | The initial index had 64 code files, 2,772 nodes, 8,102 edges and 102 communities. The launch calls to the target resolver and the Java probe were confirmed in source. The graph in `java-srv-slice9/launch-graph/graphify-out/` advances with the working tree. |
+
+## Work package 10 local Java discovery
+
+Global **Detect** and **Installations** now run the bounded Java probe on discovered candidates in the background. The list displays verified vendor, version and JVM architecture. Choosing a result updates the Java path in the dialog. Applying Settings saves it. Candidates include the configured local managed-runtime directory, `JAVA_HOME`, `PATH` and known platform locations. The fixtures cover different JDK layouts, macOS bundles, invalid candidates, version ordering, alias deduplication, cancellation and stale requests.
+
+The command policy blocked the optional host discovery harness before execution. The real Java 8 applet runtime fixture did pass with a configured `javaw.exe`. The actual discovery list and platform-specific location coverage remain open for paired desktop comparison.
+
+| Check | Result |
+| --- | --- |
+| Offline Cargo check and test | Passed. 237 tests passed, 15 opted-out, 0 failed. |
+| Windows release bundle | `rust-package-10-retained/prism-rust.exe` returned 0 for `--version`. SHA-256 `4aa324d54672b96ac480f408f69d322a0d2f99a7e0ab0f9946a3fe13a1479f4c`. |
+| Graphify | 65 code files, 2,794 nodes, 8,162 edges and 101 communities. The graph extracted the call from `start_java_discovery` to `discover_java_runtimes`. |
+
+## Work package 11 local runtime selection
+
+Launch retains a usable configured Java at the required major. With automatic Java selection enabled, a missing or incompatible configured runtime can fall back to a verified local installation at the required major. An explicit instance Java path bypasses the search. Pre-load sees the original configured Java and path resolution runs again after the hook. Pre-launch, the wrapper, the game and post-exit receive the selected executable. The Java probe and game both strip ambient JVM options, including `JDK_JAVA_OPTIONS`. The probe retains configured JVM arguments for Test Settings, uses the console sibling only for a resolved `javaw.exe`, and detects 32-bit runtimes for the heap warning.
+
+The Windows Java 8 opt-in uses an injected candidate list and a real Temurin `javaw.exe`, with no host discovery. It checks the failure of a missing configured runtime while detection is disabled and a successful selection of the candidate at the exact Minecraft Java major. It then launches the vanilla and Forge synthetic applets. The original standard launch recorder passed through the production entry point after the changes.
+
+| Check | Result |
+| --- | --- |
+| Offline Cargo check and test | Passed. 240 tests passed, 15 opted-out, 0 failed. |
+| Runtime opt-ins | The automatic Java fallback, synthetic vanilla and Forge applets, and standard launch recorder passed. |
+| Windows release bundle | All 66 source files matched the isolated build. `rust-package-11-retained/prism-rust.exe` returned 0 for `--version` and `--help`. SHA-256 `16ea785b101b4c513bb3add0aa22c67b2793ffb585f87c41bfaecfe482e4ca43`. |
+| macOS packaging | `bash -n prism-rust/scripts/bundle-macos.sh` passed. This host has the Windows MSVC Rust target. A macOS bundle and runtime check remain open. |
+| Graphify | 65 code files, 2,803 nodes, 8,198 edges and 97 communities. The graph extracted the call from `minecraft::launch` to `select_launch_java`. |
+
+## Managed Java installation checkpoint
+
+The Windows x64 `jre-legacy` and `java-runtime-delta` records use Mojang's manifest format. Both component digests match the Prism index. Both manifest digests match their respective runtime records. The Java 8 manifest declares 192 files and 16 directories totaling 150,204,599 bytes. The Java 21 manifest declares 402 files and 82 directories totaling 99,041,788 bytes. Both contain `bin/java.exe` and `bin/javaw.exe`. All raw files have sizes and SHA-1 digests and use `piston-data.mojang.com`. This check fetched metadata only. [Prism Java 8 metadata](https://meta.prismlauncher.org/v1/net.minecraft.java/java8.json) · [Prism Java 21 metadata](https://meta.prismlauncher.org/v1/net.minecraft.java/java21.json)
+
+From `java-managed-slice12/`, run `python verify-managed-metadata.py java8` and `python verify-managed-metadata.py java21` to replay the digest and Windows path checks. Run `python verify-managed-negative-fixtures.py` for synthetic manifest digest, traversal, Windows alias and file-parent rejection cases. The directory retains both official manifests and the verified layout summaries. Resume with staging and validating these files through the existing verified download helpers, then publish the runtime and refresh discovery.

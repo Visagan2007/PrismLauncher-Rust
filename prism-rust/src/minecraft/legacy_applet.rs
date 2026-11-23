@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use super::{LaunchSettings, LaunchTarget, Session, server_address};
+use super::{LaunchSettings, ResolvedLaunchTarget, Session};
 
 #[cfg(test)]
 mod test_runtime;
@@ -21,12 +21,12 @@ pub(super) fn arguments(
     title: &str,
     settings: &LaunchSettings,
     session: &Session,
+    target: Option<&ResolvedLaunchTarget<'_>>,
     fallback: Vec<String>,
 ) -> Vec<String> {
-    let (host, port) = match &settings.target {
-        Some(LaunchTarget::Server(server)) if !settings.demo => {
-            let (host, port) = server_address(server);
-            (host.to_owned(), port.to_string())
+    let (host, port) = match target {
+        Some(ResolvedLaunchTarget::Server { address, port }) if !settings.demo => {
+            (address.as_ref().to_owned(), port.to_string())
         }
         _ => (String::new(), String::new()),
     };
@@ -77,7 +77,9 @@ mod tests {
             min_mb: 128,
             max_mb: 512,
             jvm_args: String::new(),
-            target: Some(LaunchTarget::Server("[::1]:25566".into())),
+            ignore_java_compatibility: false,
+            java_search_root: None,
+            target: None,
             commands: Default::default(),
             environment: Default::default(),
             demo: false,
@@ -89,10 +91,15 @@ mod tests {
             uuid: "123456781234423482341234567890ab".into(),
         };
         let args = ["LocalPlayer", "-", "--gameDir", "One Game"];
+        let target = ResolvedLaunchTarget::Server {
+            address: "::1".into(),
+            port: 25566,
+        };
         let actual = arguments(
             "App Window",
             &settings,
             &player,
+            Some(&target),
             args.map(String::from).to_vec(),
         );
         assert_eq!(
@@ -115,7 +122,7 @@ mod tests {
 
         settings.demo = true;
         settings.window_maximized = true;
-        let actual = arguments("App Window", &settings, &player, Vec::new());
+        let actual = arguments("App Window", &settings, &player, Some(&target), Vec::new());
         assert_eq!(
             actual,
             [

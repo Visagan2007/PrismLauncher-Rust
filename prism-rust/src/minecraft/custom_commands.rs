@@ -312,16 +312,7 @@ fn is_variable_name_character(character: char) -> bool {
 pub(super) fn clean_environment(
     variables: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> BTreeMap<OsString, OsString> {
-    const IGNORED: &[&str] = &[
-        "JAVA_ARGS",
-        "CLASSPATH",
-        "CONFIGPATH",
-        "JAVA_HOME",
-        "JRE_HOME",
-        "_JAVA_OPTIONS",
-        "JAVA_OPTIONS",
-        "JAVA_TOOL_OPTIONS",
-    ];
+    use crate::java_detector::AMBIENT_JAVA_ENVIRONMENT_VARIABLES;
     let raw: Environment = variables
         .into_iter()
         .map(|(key, value)| (environment_key(&key), value))
@@ -338,7 +329,7 @@ pub(super) fn clean_environment(
     for (key, value) in &raw {
         let mut value = value.clone();
         if let Some(name) = key.to_str() {
-            if IGNORED.contains(&name) || name.starts_with("LAUNCHER_") {
+            if AMBIENT_JAVA_ENVIRONMENT_VARIABLES.contains(&name) || name.starts_with("LAUNCHER_") {
                 continue;
             }
             if stripped(name)
