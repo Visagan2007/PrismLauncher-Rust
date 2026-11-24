@@ -11,7 +11,9 @@ use sha1::{Digest, Sha1};
 
 use crate::instances::Instance;
 use crate::java_detector::JavaRuntime;
-use crate::minecraft::{LaunchSettings, LaunchTarget, launch, select_launch_java};
+use crate::minecraft::{
+    LaunchSettings, LaunchTarget, launch, launch_with_java_discovery, select_launch_java,
+};
 
 fn seed_cache(root: &Path, client: &[u8]) -> Result<()> {
     let versions = root.join("versions/1.5.2");
@@ -32,7 +34,7 @@ fn seed_cache(root: &Path, client: &[u8]) -> Result<()> {
     index["id"] = json!("fixture");
     let version = serde_json::to_vec(&json!({
         "id": "1.5.2", "type": "release", "mainClass": "net.minecraft.launchwrapper.Launch",
-        "javaVersion": { "majorVersion": 8 },
+        "javaVersion": { "majorVersion": 8, "component": "jre-legacy" },
         "minecraftArguments": "${auth_player_name} ${auth_session} --gameDir ${game_directory}",
         "assetIndex": index,
         "downloads": { "client": cached_artifact(client) }
@@ -68,6 +70,8 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
         .tempdir()?;
     let root = workspace.path();
     seed_cache(root, &client)?;
+    let test_automatic = cfg!(all(windows, target_arch = "x86_64"))
+        && std::env::var_os("PRISM_TEST_AUTOMATIC_MANAGED_JAVA").is_some();
 
     for (id, forge) in [("Vanilla", false), ("Forge", true)] {
         let instance = Instance {
@@ -112,6 +116,7 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
             jvm_args: String::new(),
             ignore_java_compatibility: false,
             java_search_root: None,
+            autodownload_java: false,
             target: Some(LaunchTarget::Server("[::1]:25566".into())),
             commands: Default::default(),
             environment: Default::default(),
@@ -123,15 +128,28 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
         let cancelled = AtomicBool::new(false);
         if !forge {
             let missing = root.join("Missing Java");
-            let selected =
-                select_launch_java(&missing, 8, &settings, &cancelled, &|_| {}, |_, _| {
+            let selected = select_launch_java(
+                &missing,
+                8,
+                &settings,
+                &cancelled,
+                &|_| {},
+                |_, _| {
                     panic!("manual Java must not start discovery");
-                });
+                },
+                |_, _| panic!("manual Java must not install"),
+            );
             assert!(selected.is_err());
 
             settings.java_search_root = Some(root.join("Managed Java"));
-            let selected =
-                select_launch_java(&missing, 8, &settings, &cancelled, &|_| {}, |managed, _| {
+            settings.autodownload_java = true;
+            let selected = select_launch_java(
+                &missing,
+                8,
+                &settings,
+                &cancelled,
+                &|_| {},
+                |managed, _| {
                     assert_eq!(managed, root.join("Managed Java"));
                     let runtime = |path: PathBuf, major_version: u32| JavaRuntime {
                         path,
@@ -144,20 +162,72 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
                         runtime(missing.clone(), 27),
                         runtime(java.clone().into(), 8),
                     ]
-                })?;
+                },
+                |_, _| panic!("an installed compatible Java must be reused"),
+            )?;
             assert_eq!(selected.executable, Path::new(&java));
             assert_eq!(selected.major_version, 8);
+            let downloaded = select_launch_java(
+                &missing,
+                8,
+                &settings,
+                &cancelled,
+                &|_| {},
+                |_, _| Vec::new(),
+                |managed, _| {
+                    assert_eq!(managed, root.join("Managed Java"));
+                    Ok(Some(crate::java_detector::query_java_runtime(Path::new(
+                        &java,
+                    ))?))
+                },
+            )?;
+            assert_eq!(downloaded.executable, Path::new(&java));
             settings.java_search_root = None;
+        }
+        let install_for_launch = test_automatic && !forge;
+        let managed_root = root.join("Managed Java");
+        if install_for_launch {
+            settings.java = root.join("Missing Java").to_string_lossy().into_owned();
+            settings.java_search_root = Some(managed_root.clone());
         }
         let (finished, monitor) = mpsc::channel();
         let result = thread::scope(|scope| {
             let watch = &cancelled;
             scope.spawn(move || {
-                if monitor.recv_timeout(Duration::from_secs(45)).is_err() {
+                let timeout = if install_for_launch { 150 } else { 45 };
+                if monitor.recv_timeout(Duration::from_secs(timeout)).is_err() {
                     watch.store(true, Ordering::Relaxed);
                 }
             });
-            let result = launch(root, &instance, &settings, &session, &cancelled, |_| {});
+            let result = if install_for_launch {
+                let began_installation = AtomicBool::new(false);
+                let result = launch_with_java_discovery(
+                    root,
+                    &instance,
+                    &settings,
+                    &session,
+                    &cancelled,
+                    |line| {
+                        if line == "Reading managed Java 8 metadata…" {
+                            began_installation.store(true, Ordering::Relaxed);
+                        }
+                    },
+                    |managed, _| {
+                        assert_eq!(managed, managed_root);
+                        Vec::new()
+                    },
+                );
+                if result.is_ok() {
+                    assert!(began_installation.load(Ordering::Relaxed));
+                    assert!(managed_root.join("jre-legacy/bin/javaw.exe").is_file());
+                    eprintln!(
+                        "Automatic installation published Mojang Java 8 before the synthetic applet started."
+                    );
+                }
+                result
+            } else {
+                launch(root, &instance, &settings, &session, &cancelled, |_| {})
+            };
             let _ = finished.send(());
             result
         });

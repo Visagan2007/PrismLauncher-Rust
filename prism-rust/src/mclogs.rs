@@ -1,8 +1,19 @@
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::Deserialize;
+use std::sync::LazyLock;
 
 pub const MCLOGS_API: &str = "https://api.mclo.gs/1/log";
+
+static WIN_PATH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)[a-z]:\\users\\[^\s\\/]+").unwrap());
+static UNIX_PATH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/(?:home|Users)/[^\s\\/]+").unwrap());
+static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(--accessToken\s+|accessToken=|\btoken[:=\s]\s*)[a-zA-Z0-9_\-\.]{8,}").unwrap()
+});
+static SESSION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(session:[a-f0-9\-]{36})").unwrap());
 
 #[derive(Debug, Deserialize)]
 pub struct McLogsResponse {
@@ -20,20 +31,16 @@ pub struct McLogsResponse {
 /// Anonymizes log content by stripping user paths and sensitive tokens
 pub fn anonymize_log(log: &str) -> String {
     // 1. Replace Windows user directory paths: C:\Users\<Username>\ -> C:\Users\<redacted>\
-    let win_path_re = Regex::new(r"(?i)[a-z]:\\users\\[^\s\\/]+").unwrap();
-    let res = win_path_re.replace_all(log, "C:\\Users\\<user>");
+    let res = WIN_PATH_RE.replace_all(log, "C:\\Users\\<user>");
 
     // 2. Replace Unix home paths: /home/<user>/ -> /home/<user>/
-    let unix_path_re = Regex::new(r"/(?:home|Users)/[^\s\\/]+").unwrap();
-    let res = unix_path_re.replace_all(&res, "/home/<user>");
+    let res = UNIX_PATH_RE.replace_all(&res, "/home/<user>");
 
     // 3. Mask access tokens or session ids
-    let token_re = Regex::new(r"(?i)(--accessToken\s+|accessToken=|\btoken[:=\s]\s*)[a-zA-Z0-9_\-\.]{8,}").unwrap();
-    let res = token_re.replace_all(&res, "$1<redacted>");
+    let res = TOKEN_RE.replace_all(&res, "$1<redacted>");
 
     // 4. Mask UUIDs in session contexts
-    let session_re = Regex::new(r"(?i)(session:[a-f0-9\-]{36})").unwrap();
-    let res = session_re.replace_all(&res, "session:<redacted>");
+    let res = SESSION_RE.replace_all(&res, "session:<redacted>");
 
     res.into_owned()
 }

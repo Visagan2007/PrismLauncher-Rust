@@ -12,9 +12,9 @@
 [![Rust: 1.85+](https://img.shields.io/badge/Rust-1.85%2B%20(2024%20edition)-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-brightgreen.svg?style=flat-square)]()
 [![UI: egui](https://img.shields.io/badge/GUI-egui%200.31-9cf.svg?style=flat-square)]()
-[![Parity: 1:1 Qt Form](https://img.shields.io/badge/Parity-1%3A1%20Upstream%20Qt-blueviolet.svg?style=flat-square)]()
+[![Parity tracking](https://img.shields.io/badge/Parity-In%20progress-blueviolet.svg?style=flat-square)](prism-rust/docs/parity/coverage.md)
 
-[Features](#key-features) · [1:1 UI Parity](#11-ui-parity-details) · [Getting Started](#getting-started) · [Platform Guides](#platform-support) · [CLI Usage](#command-line-interface) · [Architecture](#architecture) · [License](#license--attribution)
+[Features](#key-features) · [UI Parity](#ui-parity) · [Getting Started](#getting-started) · [Platform Guides](#platform-support) · [CLI Usage](#command-line-interface) · [Architecture](#architecture) · [License](#license--attribution)
 
 </div>
 
@@ -65,16 +65,17 @@ The launcher uses local identities for singleplayer and multiplayer servers that
 * **Isolated Process Supervision**: Spawns Java in a separate supervised process family.
 * **Live Game Log Streaming**: Dedicated live console window with ANSI color coding, error highlighting, and exportable logs.
 * **Runtime Customization**: Configure memory bounds (Min/Max MB), Java runtime paths, and custom JVM arguments per-instance or globally. Use **Test Settings** to check the global Java executable, memory limits, and arguments.
+* **Managed Java on Windows x64**. In **Settings → Java → Installations**, choose **Download** to install a verified Mojang Java 8, 16, 17, 21, or 25 runtime. During launch, automatic selection can install the exact Mojang runtime requested by Minecraft if no compatible local Java is available and automatic download is enabled.
 
 ---
 
-## 1:1 UI Parity Details
+## UI Parity
 
-Prism Launcher (Rust) has been engineered to match the official Prism Launcher Qt interface element-for-element:
+The interface follows the pinned Prism Launcher Qt forms. See the visual captures and open comparisons in the [Windows parity log](prism-rust/docs/parity/windows.md).
 
 ```
 +-----------------------------------------------------------------------------------------------+
-| [+] Add Instance   [v] Folders ▾   [*] Settings   [?] Help ▾   [^] Update   [Cat]   [Face] User ▾ |
+| [+] Add Instance   [v] Folders ▾   [*] Settings   [?] Help ▾   [^] Update        [Face] Accounts ▾ |
 +-----------------------------------------------------------------------------------------------+
 |                                                                     | INSTANCE ACTIONS        |
 |   +-------------------+   +-------------------+                     | [>] Launch              |
@@ -95,7 +96,6 @@ Prism Launcher (Rust) has been engineered to match the official Prism Launcher Q
 ### Main Window Toolbar
 * **Clean Toolbar Layout**: Redundant in-window menu bar (`File Edit View Folders Accounts Help`) is suppressed by default on Windows/Linux (toggleable at any time with <kbd>F10</kbd> or in Settings), exactly like upstream.
 * **Action Buttons**: `Add Instance`, `Folders ▾`, `Settings`, `Help ▾`, and `Update` with dynamic sizing to prevent label elision.
-* **Official Sitting Cat Button**: Recreates the upstream toolbar easter egg displaying the sitting black cat silhouette (`cat.png`, tooltip `"Meow"` with no text label).
 * **Account Selector Pill**: Right-aligned player head avatar + username + dropdown chevron (`[Avatar] Dragons_V ▾` / `No Account ▾`).
 
 ### New Instance Dialog (840x620 Modal)

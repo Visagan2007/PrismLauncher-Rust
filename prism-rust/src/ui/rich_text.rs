@@ -788,10 +788,17 @@ fn collapse_html_blocks(input: &str) -> String {
         let lower = trimmed.to_ascii_lowercase();
 
         // Check if this line opens an unclosed container tag that spans multiple lines
-        let opens_a = (lower.contains("<a ") || lower.contains("<a\t")) && !lower.contains("</a>");
-        let opens_p = (lower.starts_with("<p>") || lower.starts_with("<p ") || lower.starts_with("<p\t"))
+        let opens_a = find_tag_pos(&lower, "a").is_some() && !lower.contains("</a>");
+        let opens_p = (lower.starts_with("<p>")
+            || lower.starts_with("<p ")
+            || lower.starts_with("<p\t")
+            || lower.starts_with("<p\n")
+            || lower.starts_with("<p\r"))
             && !lower.contains("</p>");
-        let opens_center = (lower.starts_with("<center>") || lower.starts_with("<center "))
+        let opens_center = (lower.starts_with("<center>")
+            || lower.starts_with("<center ")
+            || lower.starts_with("<center\t")
+            || lower.starts_with("<center\n"))
             && !lower.contains("</center>");
 
         if opens_a || opens_p || opens_center {
@@ -810,14 +817,14 @@ fn collapse_html_blocks(input: &str) -> String {
                 let next_trim = next_l.trim();
                 let next_lower = next_trim.to_ascii_lowercase();
 
-                if next_trim.is_empty()
+                if (!opens_a && next_trim.is_empty())
                     || next_trim.starts_with("```")
                     || next_trim.starts_with("<pre")
                     || next_trim.starts_with('#')
                     || next_trim.starts_with("- ")
                     || next_trim.starts_with("* ")
                     || next_trim.starts_with("<h")
-                    || (opens_p && (next_lower.starts_with("<p ") || next_lower.starts_with("<p>")))
+                    || (opens_p && (next_lower.starts_with("<p ") || next_lower.starts_with("<p>") || next_lower.starts_with("<p\n")))
                 {
                     break;
                 }
@@ -844,6 +851,41 @@ fn collapse_html_blocks(input: &str) -> String {
     out
 }
 
+fn is_tag_start(sub: &str, tag_name: &str) -> bool {
+    let lower = sub.to_ascii_lowercase();
+    let prefix = format!("<{tag_name}");
+    if !lower.starts_with(&prefix) {
+        return false;
+    }
+    let rest = &lower[prefix.len()..];
+    rest.starts_with(' ')
+        || rest.starts_with('\t')
+        || rest.starts_with('\n')
+        || rest.starts_with('\r')
+        || rest.starts_with('>')
+        || rest.starts_with('/')
+}
+
+fn find_tag_pos(lower: &str, tag_name: &str) -> Option<usize> {
+    let prefix = format!("<{tag_name}");
+    let mut search_from = 0;
+    while let Some(pos) = lower[search_from..].find(&prefix) {
+        let abs_pos = search_from + pos;
+        let rest = &lower[abs_pos + prefix.len()..];
+        if rest.starts_with(' ')
+            || rest.starts_with('\t')
+            || rest.starts_with('\n')
+            || rest.starts_with('\r')
+            || rest.starts_with('>')
+            || rest.starts_with('/')
+        {
+            return Some(abs_pos);
+        }
+        search_from = abs_pos + prefix.len();
+    }
+    None
+}
+
 fn is_pure_wrapper_or_empty(s: &str) -> bool {
     strip_tags(s).trim().is_empty()
 }
@@ -854,7 +896,7 @@ fn try_parse_image_line(line: &str) -> Option<Block> {
     let lower = trimmed.to_ascii_lowercase();
 
     // 1. Check for <a ...><img ...></a>
-    if let Some(a_pos) = lower.find("<a ") {
+    if let Some(a_pos) = find_tag_pos(&lower, "a") {
         if let Some(close_a) = lower.find("</a>") {
             let a_tag = &trimmed[a_pos..close_a + 4];
             let a_lower = &lower[a_pos..close_a + 4];
@@ -863,7 +905,7 @@ fn try_parse_image_line(line: &str) -> Option<Block> {
                 let href = extract_clean_url(extract_html_attribute(&a_tag[..open_a_end + 1], "href")?)?;
                 let img_snippet = &a_tag[open_a_end + 1..];
                 let img_lower = &a_lower[open_a_end + 1..];
-                let img_rel_pos = img_lower.find("<img")?;
+                let img_rel_pos = find_tag_pos(img_lower, "img")?;
                 let img_tag_snippet = &img_snippet[img_rel_pos..];
                 let img_end = img_tag_snippet.find('>')?;
                 let img_tag = &img_tag_snippet[..img_end + 1];
@@ -884,7 +926,7 @@ fn try_parse_image_line(line: &str) -> Option<Block> {
     }
 
     // 2. Check for standalone <img ...>
-    if let Some(img_pos) = lower.find("<img") {
+    if let Some(img_pos) = find_tag_pos(&lower, "img") {
         let rest = &trimmed[img_pos..];
         let end = rest.find('>')?;
         let img_tag = &rest[..end + 1];
@@ -1187,7 +1229,7 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
         }
 
         // 3. HTML <a> link: <a href="url">text</a>
-        if ch == '<' && (sub.starts_with("<a ") || sub.starts_with("<a\t") || sub.starts_with("<A ") || sub.starts_with("<A\t")) {
+        if ch == '<' && is_tag_start(sub, "a") {
             if let Some((span, len)) = parse_html_a_tag(sub) {
                 flush_buf(&mut spans, &mut buf);
                 spans.push(span);
@@ -1204,7 +1246,7 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
         }
 
         // 4. HTML <img>: <img src="url" alt="alt">
-        if ch == '<' && (sub.starts_with("<img ") || sub.starts_with("<img/") || sub.starts_with("<IMG ") || sub.starts_with("<IMG/")) {
+        if ch == '<' && is_tag_start(sub, "img") {
             if let Some((span, len)) = parse_html_img_tag(sub) {
                 flush_buf(&mut spans, &mut buf);
                 spans.push(span);
@@ -1489,10 +1531,10 @@ fn parse_md_image(s: &str) -> Option<(InlineSpan, usize)> {
 }
 
 fn parse_html_a_tag(s: &str) -> Option<(InlineSpan, usize)> {
-    let lower = s.to_ascii_lowercase();
-    if !lower.starts_with("<a ") && !lower.starts_with("<a\t") {
+    if !is_tag_start(s, "a") {
         return None;
     }
+    let lower = s.to_ascii_lowercase();
     let open_end = s.find('>')?;
     let open_tag = &s[..open_end + 1];
     let href = extract_clean_url(extract_html_attribute(open_tag, "href")?)?;
@@ -1503,7 +1545,7 @@ fn parse_html_a_tag(s: &str) -> Option<(InlineSpan, usize)> {
 
     // Check if body is an <img>
     let body_lower = body.to_ascii_lowercase();
-    if let Some(img_pos) = body_lower.find("<img") {
+    if let Some(img_pos) = find_tag_pos(&body_lower, "img") {
         let img_snippet = &body[img_pos..];
         if let Some(img_end) = img_snippet.find('>') {
             let img_tag = &img_snippet[..img_end + 1];
@@ -1540,8 +1582,7 @@ fn parse_html_a_tag(s: &str) -> Option<(InlineSpan, usize)> {
 }
 
 fn parse_html_img_tag(s: &str) -> Option<(InlineSpan, usize)> {
-    let lower = s.to_ascii_lowercase();
-    if !lower.starts_with("<img ") && !lower.starts_with("<img/") && !lower.starts_with("<img\t") {
+    if !is_tag_start(s, "img") {
         return None;
     }
     let end = s.find('>')?;
@@ -2074,6 +2115,23 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
                 }
             });
             assert!(has_spotify_link, "Expected Spotify link in parsed blocks of Create: Astral");
+        }
+    }
+
+    #[test]
+    fn parses_multiline_a_tag_with_newline_after_tag_name() {
+        let snippet = "<a\nhref=\"/linkout?remoteUrl=https%253a%252f%252fopen.spotify.com%252falbum%252f5z6NRIdWGJ6tpRC36mrxx3%253fsi%253dFTIZfVr4RYOH4SWWqvD6WA\" rel=\"nofollow\">\nLink to the Official OST!</a>";
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 1);
+        if let Block::Paragraph { spans, .. } = &blocks[0] {
+            let link = spans.iter().find(|s| matches!(s, InlineSpan::Link { .. }));
+            assert!(link.is_some(), "Expected Link span, got {:?}", spans);
+            if let Some(InlineSpan::Link { text, url }) = link {
+                assert!(text.contains("Link to the Official OST!"));
+                assert_eq!(url, "https://open.spotify.com/album/5z6NRIdWGJ6tpRC36mrxx3?si=FTIZfVr4RYOH4SWWqvD6WA");
+            }
+        } else {
+            panic!("Expected paragraph, got {:?}", blocks[0]);
         }
     }
 }

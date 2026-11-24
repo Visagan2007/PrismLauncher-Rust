@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     env,
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -78,15 +78,18 @@ pub struct Instance {
 }
 
 impl Instance {
-    pub fn statusbar_description(&self) -> String {
+    pub fn statusbar_description(&self, show_playtime: bool, hours_only: bool) -> String {
         let mut desc = format!("Minecraft {}", self.version);
+        if !show_playtime {
+            return desc;
+        }
         if self.last_time_played > 0 && self.last_launch_time > 0 {
             let date = format_epoch_date(self.last_launch_time);
-            let last_dur = prettify_duration(self.last_time_played);
+            let last_dur = prettify_duration(self.last_time_played, hours_only);
             desc.push_str(&format!(", last played on {date} for {last_dur}"));
         }
         if self.total_time_played > 0 {
-            let total_dur = prettify_duration(self.total_time_played);
+            let total_dur = prettify_duration(self.total_time_played, hours_only);
             desc.push_str(&format!(", total played for {total_dur}"));
         }
         desc
@@ -411,7 +414,12 @@ impl Store {
         &self.instances
     }
 
+    #[cfg(test)]
     pub fn list(&self) -> Result<Vec<Instance>> {
+        self.list_with_group_visibility().map(|(instances, _)| instances)
+    }
+
+    pub(crate) fn list_with_group_visibility(&self) -> Result<(Vec<Instance>, HashSet<String>)> {
         self.check_instances_dir()?;
         let groups = self.read_groups()?;
         let membership = groups.membership();
@@ -446,15 +454,34 @@ impl Store {
                 instance.id.clone(),
             )
         });
-        Ok(instances)
+        Ok((instances, groups.into_collapsed_names()))
     }
 
+    #[cfg(test)]
     pub fn create(&self, name: &str, group: &str, version: &str, icon: &str) -> Result<Instance> {
+        self.create_with_loader(name, group, version, icon, None)
+    }
+
+    pub(crate) fn create_with_loader(
+        &self,
+        name: &str,
+        group: &str,
+        version: &str,
+        icon: &str,
+        loader: Option<(&str, &str)>,
+    ) -> Result<Instance> {
         validate_label("Instance name", name)?;
         validate_label("Minecraft version", version)?;
+        if let Some((uid, loader_version)) = loader {
+            ensure!(
+                SUPPORTED_LOADERS.contains(&uid) || OTHER_LOADERS.contains(&uid),
+                "Unsupported loader {uid}"
+            );
+            ensure!(is_loader_version(loader_version), "Specify an exact {uid} version");
+        }
         let _lock = self.lock()?;
         let staging = self.stage()?;
-        initialize_instance(staging.path(), name, version, icon, None)?;
+        initialize_instance(staging.path(), name, version, icon, loader)?;
         self.commit(staging.path(), name, group)
     }
 
@@ -900,6 +927,27 @@ impl Store {
         Ok(groups)
     }
 
+    pub(crate) fn set_group_collapsed(&self, name: &str, collapsed: bool) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut groups = self.read_groups()?;
+        if name.is_empty() {
+            let ungrouped = groups.other.entry("ungrouped".to_owned())
+                .or_insert_with(|| json!({}));
+            let data = ungrouped.as_object_mut().context("Invalid Ungrouped metadata")?;
+            if collapsed {
+                data.insert("hidden".to_owned(), Value::Bool(true));
+            } else {
+                data.remove("hidden");
+                if data.is_empty() {
+                    groups.other.remove("ungrouped");
+                }
+            }
+        } else {
+            groups.groups.get_mut(name).context("Instance group no longer exists")?.hidden = collapsed;
+        }
+        self.write_groups(&groups)
+    }
+
     fn update_group(&self, id: &str, group: &str) -> Result<()> {
         let mut groups = self.read_groups()?;
         let group = group.trim();
@@ -923,10 +971,11 @@ impl Store {
             members.push(id.to_owned());
             members.sort();
         }
-        write_atomic(
-            &self.root.join(GROUPS),
-            &serde_json::to_vec_pretty(&groups)?,
-        )
+        self.write_groups(&groups)
+    }
+
+    fn write_groups(&self, groups: &Groups) -> Result<()> {
+        write_atomic(&self.root.join(GROUPS), &serde_json::to_vec_pretty(groups)?)
     }
 }
 
@@ -957,6 +1006,19 @@ impl Default for Groups {
 }
 
 impl Groups {
+    fn into_collapsed_names(self) -> HashSet<String> {
+        let ungrouped_hidden = self.other.get("ungrouped")
+            .and_then(|group| group.get("hidden"))
+            .and_then(Value::as_bool) == Some(true);
+        let mut collapsed: HashSet<String> = self.groups.into_iter()
+            .filter_map(|(name, data)| data.hidden.then_some(name))
+            .collect();
+        if ungrouped_hidden {
+            collapsed.insert(String::new());
+        }
+        collapsed
+    }
+
     /// Instance id -> group name, built once so `list()` is linear.
     /// When an id is (wrongly) in several groups the first one wins,
     /// exactly like `group_for`.
@@ -1076,12 +1138,16 @@ pub fn format_epoch_date(millis: i64) -> String {
     format!("{d:02}-{m:02}-{y} {hour12:02}:{minute:02} {am_pm}")
 }
 
-pub fn prettify_duration(seconds: i64) -> String {
+pub fn prettify_duration(seconds: i64, hours_only: bool) -> String {
     let seconds = seconds.max(0);
     let secs = seconds % 60;
     let mins = (seconds / 60) % 60;
-    let hours = (seconds / 3600) % 24;
-    let days = seconds / 86400;
+    let total_hours = seconds / 3600;
+    let (days, hours) = if hours_only {
+        (0, total_hours)
+    } else {
+        (total_hours / 24, total_hours % 24)
+    };
 
     if hours == 0 && days == 0 {
         format!("{mins}min {secs}s")
@@ -1627,6 +1693,28 @@ mod tests {
     }
 
     #[test]
+    fn group_visibility_survives_restart_and_preserves_prism_metadata() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join(GROUPS), r#"{
+            "formatVersion":"1",
+            "groups":{"Worlds":{"instances":["World"],"hidden":true,"icon":"grass"}},
+            "ungrouped":{"hidden":true,"retained":42}
+        }"#)?;
+        let store = Store::new(root.path().to_owned())?;
+        let (_, collapsed) = store.list_with_group_visibility()?;
+        assert!(collapsed.contains("Worlds"));
+        assert!(collapsed.contains(""));
+        store.set_group_collapsed("Worlds", false)?;
+        store.set_group_collapsed("", false)?;
+        let metadata: Value = serde_json::from_slice(&fs::read(root.path().join(GROUPS))?)?;
+        assert_eq!(metadata["groups"]["Worlds"]["icon"], "grass");
+        assert_eq!(metadata["ungrouped"]["retained"], 42);
+        let reopened = Store::new(root.path().to_owned())?;
+        assert!(reopened.list_with_group_visibility()?.1.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn instance_lifecycle_and_zip_round_trip() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Store::new(directory.path().to_owned())?;
@@ -1652,6 +1740,44 @@ mod tests {
             fs::read_to_string(imported.game_dir().join("options.txt"))?,
             "music:0.5"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn statusbar_hides_playtime_or_uses_the_selected_duration_format() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let mut instance = store.create("A separate name", "", "1.21.1", "default")?;
+        instance.total_time_played = 90_061;
+        assert_eq!(instance.statusbar_description(false, false), "Minecraft 1.21.1");
+        assert_eq!(instance.statusbar_description(true, false), "Minecraft 1.21.1, total played for 1d 1h 1min");
+        assert_eq!(instance.statusbar_description(true, true), "Minecraft 1.21.1, total played for 25h 1min");
+        Ok(())
+    }
+
+    #[test]
+    fn custom_creation_publishes_the_chosen_loader_with_the_instance() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        for (name, game, uid, version) in [
+            ("Fabric", "1.21.1", "net.fabricmc.fabric-loader", "0.16.10"),
+            ("Quilt", "1.21.1", "org.quiltmc.quilt-loader", "0.28.0"),
+            ("Forge", "1.20.1", "net.minecraftforge", "47.2.6"),
+            ("NeoForge", "1.21.1", "net.neoforged", "21.1.169"),
+            ("LiteLoader", "1.12.2", "com.mumfrey.liteloader", "1.12.2-SNAPSHOT"),
+        ] {
+            let instance = store.create_with_loader(name, "", game, "default", Some((uid, version)))?;
+            let pack: Value = serde_json::from_slice(&fs::read(instance.path.join(PACK))?)?;
+            assert_eq!(pack["components"], json!([
+                {"uid": "net.minecraft", "version": game, "important": true},
+                {"uid": uid, "version": version},
+            ]));
+        }
+
+        for loader in [("not.a.loader", "1"), ("net.minecraftforge", "")] {
+            assert!(store.create_with_loader("Invalid", "", "1.21.1", "default", Some(loader)).is_err());
+        }
+        assert_eq!(store.list()?.len(), 5);
         Ok(())
     }
 
@@ -2008,10 +2134,11 @@ mod tests {
 
     #[test]
     fn prettifies_durations() {
-        assert_eq!(prettify_duration(-5), "0min 0s");
-        assert_eq!(prettify_duration(59), "0min 59s");
-        assert_eq!(prettify_duration(3_725), "1h 2min");
-        assert_eq!(prettify_duration(90_061), "1d 1h 1min");
+        assert_eq!(prettify_duration(-5, false), "0min 0s");
+        assert_eq!(prettify_duration(59, true), "0min 59s");
+        assert_eq!(prettify_duration(3_725, false), "1h 2min");
+        assert_eq!(prettify_duration(90_061, false), "1d 1h 1min");
+        assert_eq!(prettify_duration(90_061, true), "25h 1min");
     }
 
     #[test]

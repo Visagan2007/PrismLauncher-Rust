@@ -10,6 +10,8 @@ mod ftb;
 mod ftb_legacy;
 mod instances;
 pub mod java_detector;
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+mod managed_java;
 mod java_version;
 mod local_peer;
 #[cfg(target_os = "macos")]
@@ -168,14 +170,11 @@ fn app_icon() -> Result<egui::IconData> {
         tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    let rgba = pixmap
-        .pixels()
-        .iter()
-        .flat_map(|pixel| {
-            let color = pixel.demultiply();
-            [color.red(), color.green(), color.blue(), color.alpha()]
-        })
-        .collect();
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for pixel in pixmap.pixels() {
+        let color = pixel.demultiply();
+        rgba.extend_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
+    }
     Ok(egui::IconData {
         rgba,
         width: SIZE,

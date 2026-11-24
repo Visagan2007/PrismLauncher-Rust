@@ -79,6 +79,7 @@ mod tests {
             jvm_args: String::new(),
             ignore_java_compatibility: false,
             java_search_root: None,
+            autodownload_java: false,
             target: None,
             commands: Default::default(),
             environment: Default::default(),

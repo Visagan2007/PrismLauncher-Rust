@@ -20,6 +20,8 @@ pub const CURSEFORGE_API_BASE: &str = "https://api.curseforge.com/v1";
 pub const MINECRAFT_GAME_ID: u32 = 432;
 pub const MODPACK_CLASS_ID: u32 = 4471;
 pub const MOD_CLASS_ID: u32 = 6;
+pub(crate) const WORLD_CLASS_ID: u32 = 17;
+pub(crate) const DATAPACK_CLASS_ID: u32 = 6945;
 
 const SEARCH_PAGE_SIZE: usize = 25;
 const FILE_PAGE_SIZE: usize = 50;
@@ -283,6 +285,7 @@ fn release_label(release_type: u8) -> Option<&'static str> {
 #[derive(Clone, Debug)]
 pub struct FlameResolvedFile {
     pub project_id: u32,
+    pub project_class_id: Option<u32>,
     pub file_id: u32,
     pub file_name: String,
     pub target_folder: String,
@@ -351,9 +354,10 @@ impl FlameFileMetadata {
         };
         Ok(FlameResolvedFile {
             project_id: project.id,
+            project_class_id: project.class_id,
             file_id: self.id,
             file_name: self.file_name.clone(),
-            target_folder: if project.class_id == Some(17) {
+            target_folder: if project.class_id == Some(WORLD_CLASS_ID) {
                 "saves"
             } else {
                 "mods"
@@ -1495,6 +1499,7 @@ mod tests {
         let bytes = b"content";
         let mut metadata = FlameResolvedFile {
             project_id: 1,
+            project_class_id: None,
             file_id: 2,
             file_name: "content.zip".into(),
             target_folder: "mods".into(),
@@ -1639,6 +1644,7 @@ mod tests {
             release_type: 9,
             archive: FlameResolvedFile {
                 project_id: 1,
+                project_class_id: Some(MODPACK_CLASS_ID),
                 file_id: 1,
                 file_name: "a.zip".into(),
                 target_folder: "mods".into(),

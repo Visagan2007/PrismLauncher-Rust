@@ -300,4 +300,69 @@ The Windows Java 8 opt-in uses an injected candidate list and a real Temurin `ja
 
 The Windows x64 `jre-legacy` and `java-runtime-delta` records use Mojang's manifest format. Both component digests match the Prism index. Both manifest digests match their respective runtime records. The Java 8 manifest declares 192 files and 16 directories totaling 150,204,599 bytes. The Java 21 manifest declares 402 files and 82 directories totaling 99,041,788 bytes. Both contain `bin/java.exe` and `bin/javaw.exe`. All raw files have sizes and SHA-1 digests and use `piston-data.mojang.com`. This check fetched metadata only. [Prism Java 8 metadata](https://meta.prismlauncher.org/v1/net.minecraft.java/java8.json) · [Prism Java 21 metadata](https://meta.prismlauncher.org/v1/net.minecraft.java/java21.json)
 
-From `java-managed-slice12/`, run `python verify-managed-metadata.py java8` and `python verify-managed-metadata.py java21` to replay the digest and Windows path checks. Run `python verify-managed-negative-fixtures.py` for synthetic manifest digest, traversal, Windows alias and file-parent rejection cases. The directory retains both official manifests and the verified layout summaries. Resume with staging and validating these files through the existing verified download helpers, then publish the runtime and refresh discovery.
+From `java-managed-slice12/`, run `python verify-managed-metadata.py java8` and `python verify-managed-metadata.py java21` to replay the digest and Windows path checks. Run `python verify-managed-negative-fixtures.py` for synthetic manifest digest, traversal, Windows alias and file-parent rejection cases. The directory retains both official manifests and the verified layout summaries.
+
+## Work package 12 explicit managed Java installation
+
+On Windows x64, select **Settings → Java → Installations → Download**, choose a Mojang Java major and select **Install**. The worker reads the indexed Prism component, verifies its SHA-256, verifies the Mojang manifest's SHA-1 and validates the Windows paths and raw downloads. Every file is checked against its manifest SHA-1 and size. The installer stages the runtime under the selected managed folder, probes the staged Java executable and publishes with a single no-clobber directory move. The installed Java list refreshes after success. The active Java remains the user's selection. The upstream installer opens a separate dialog and also offers archive packages and additional vendors. [Windows no-clobber move API](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefilew)
+
+The synthetic Windows staging fixtures covered success, cancellation during staging and after probing, transfer failure, and an existing destination created at publication time. UI state fixtures covered stale results, cancellation after closing Settings and refresh after publication. Network reads are bounded by their transfer timeout. A cancelled install removes its staging directory when the worker returns.
+
+The production installer verified downloads, staged, probed and published each offered runtime in a disposable Windows directory. The Java 17 choice selects Mojang's `java-runtime-gamma`. The retained beta, gamma and gamma-snapshot records share its manifest. The temporary packages were separate from the launcher data directory. See `java-managed-slice12/live-install-evidence.json` for manifest digests and run times. The window interaction still needs a paired desktop capture.
+
+| Java major | Mojang runtime | Verified raw files | Windows Java probe |
+| --- | --- | --- | --- |
+| 8 | `jre-legacy` | 192 | 1.8.0_51, amd64 |
+| 16 | `java-runtime-alpha` | 400 | 16.0.1, amd64 |
+| 17 | `java-runtime-gamma` | 403 | 17.0.15, amd64 |
+| 21 | `java-runtime-delta` | 402 | 21.0.7, amd64 |
+| 25 | `java-runtime-epsilon` | 411 | 25.0.1, amd64 |
+
+```powershell
+$env:PRISM_TEST_MANAGED_JAVA_MAJOR = '8'
+cargo test --offline --locked --manifest-path prism-rust/Cargo.toml installs_official_managed_java_in_a_disposable_directory -- --ignored --nocapture
+```
+
+Set `PRISM_TEST_MANAGED_JAVA_MAJOR` to one of the five majors above to replay a live install. For the offline catalog fixtures, set `PRISM_JAVA_CATALOG_FIXTURES` to the retained `java-managed-slice12/` directory for Java 8 and 21, or its `extended-catalog/` subdirectory for Java 16, 17 and 25. The extended test checks each index-to-manifest digest chain and runs the production parser. Set `PRISM_MANAGED_JAVA_REFERENCE_FIXTURES` to `java-managed-slice12/` for the exact standalone parser counts and digests.
+
+| Check | Result |
+| --- | --- |
+| Offline Cargo check and test | Passed. 253 tests passed, 19 opted-out, 0 failed. |
+| Runtime opt-ins | All five disposable Mojang installs passed, and the older launcher argument recorder passed. |
+| Windows release bundle | All 69 source files, Cargo inputs and the build script matched the isolated build. `rust-package-12-retained/prism-rust.exe` returned 0 for `--version` and `--help`. SHA-256 `3f5cce2c6b320b8cd6e0d14741f1120f5e3f72def8ca9e716eb835d8f556a30f`. |
+| Graphify | 68 code files, 2,905 nodes, 8,501 edges and 113 communities. The graph in `java-managed-slice12/launch-graph/graphify-out/` extracted the path from `start_managed_java_install` through `install_plan` to publication. |
+
+## Work package 13 automatic Java and main window
+
+On Windows x64 with automatic selection and download enabled, launch installs the exact Mojang component in the Minecraft version metadata when no configured or discovered Java can be used. The manual Java 17 choice remains `java-runtime-gamma`. Launch can also select the verified `java-runtime-beta` or `java-runtime-gamma-snapshot` record when Minecraft asks for it. An explicit instance Java path continues to bypass installation.
+
+The Windows applet opt-in used `PRISM_TEST_AUTOMATIC_MANAGED_JAVA=1`, the existing Java 8 and synthetic client fixture paths, and `cargo test --offline --locked --manifest-path prism-rust/Cargo.toml launches_the_legacy_applet_with_vanilla_and_fml_preparation -- --ignored --nocapture`. The worker used the live Mojang package through the normal install and launch code with an injected empty Java discovery result. It verified and published `jre-legacy` before starting the synthetic vanilla client. The synthetic Forge client then ran with the fixture Java. Both completed without account data.
+
+The 803 × 631 Windows empty-window comparison uses `upstream-main.jpg` and `ui-shell-slice13/rust-baseline-empty.jpg` in the retained reference evidence directory. `ui-shell-slice13/rust-current-empty.jpg` captures the first Rust layout update. It shows the wider sidebar, edge-to-edge instance canvas, visible news strip, zero-playtime label, flat toolbar icons, and accounts fallback. Later refinements use the pinned Settings glyph, grayscale disabled grass, and the Windows Tahoma Bold font for the welcome plaque, selected by comparing the text bounds. Windows Segoe UI remains the regular interface font. The pinned reference uses Qt 6 Widgets, also observed in the executable PE imports through REA record `ev_84aee2992223ffff7df1ce6728a8e606fa5b6d6a4556e61308c2c57b7e9752d3`. The captures still show differences in native chrome, text rendering, button geometry and disabled controls.
+
+| Check | Result |
+| --- | --- |
+| Offline Cargo check and test | Passed for the main window, Java, Appearance preview and Custom scroll changes. 262 passed, 20 opted out, 0 failed. |
+| Runtime opt-ins | The automatic Windows x64 Java 8 install, synthetic vanilla and Forge applets, and standard launcher argument recorder passed. |
+| Graphify | 70 code files, 2,964 nodes, 8,651 edges and 119 communities. `ui-shell-slice13/launch-graph/graphify-out/` includes the extracted `launch_with_java_discovery` call to `install_launch_java`. |
+| Windows release bundle | All 239 inputs matched the isolated build. `rust-package-13-retained/prism-rust.exe` returned 0 for `--help` and `--version`. SHA-256 `d39829758d275d98a6627205fdc905ec1cc6e8c5ae770d6fb7bf0c1929a94c35`. This build predates the requested cat removal. |
+| Packaged desktop | `ui-shell-slice13/rust-release-empty.jpg` captures the refined main window. The package opened the detached Custom dialog and listed Minecraft versions. The automated wheel regression verified the fixed footer and access to the lower loader options. |
+| macOS packaging | The bundle script passed Bash syntax checking. Building and running the macOS bundle still require a macOS host. |
+
+## Cat removal and Add Instance checkpoint
+
+The Windows bundle in `rust-package-14-retained/` passed `--help` and `--version` and opened a disposable profile seeded with `EnableCat=true`, `TheCat=true` and prior background settings. The toolbar and canvas stayed cat-free, and Settings → Appearance offered no cat controls. See `ui-shell-slice13/rust-cat-removal-empty.jpg` and `ui-shell-slice13/rust-cat-removal-appearance.jpg`. SHA-256 `a055eb9181b32fa450fcd76b740e439b5cd904605b6e2322c47f8917316bac3e`. The offline suite at the cat-removal checkpoint passed 263 tests, with 20 live or external cases opted out.
+
+The Add Instance header accepts a new group by typing and still lists existing groups. The Custom page updates suggested names after a loader version is selected. The selected loader component is staged with the instance before publication. Offline fixtures check persisted groups, exact component profiles for Fabric, Quilt, Forge, NeoForge and LiteLoader, and invalid loader rejection. F5 refresh reloads the instance list while retaining a valid selection.
+
+`rust-package-15-retained/` was built with 237 verified source and asset inputs and returned 0 for `--help` and `--version`. SHA-256 `ac4ebd3bb190323affa2e2ad2e8ff6c0c80c8fde36466e1f727339e797772651`. The packaged Add Instance dialog measured 733 pixels across including the Windows frame and suggested `26.3 Fabric` after selection of a Fabric release. See `ui-shell-slice13/rust-package-15-custom.jpg`. This capture used the live public version list. The reference Custom capture used an empty version list.
+
+After this bundle, the Rust grid gained the Ungrouped heading, a name-only selection highlight and the default grass icon. The status strip uses the playtime visibility and duration options for the same instance description. The Add Instance name selects the suggested text on first focus and preserves user edits on later focus. The integrated offline suite passed 271 tests, with 20 opted out.
+
+`rust-package-16-retained/` passed `--help` and `--version`. SHA-256 `457a517d8525c23e794c260dbf9914b76fc5dc8e3b1b1ffa4a93e0b086c2b24b`. Compare `ui-shell-slice13/rust-package-16-populated.jpg` with `upstream-imported-fixture.jpg` at 803 × 631 pixels. Both show the Ungrouped header, grass icon, green name-only selection, selected sidebar and Minecraft version in the status strip. The Rust first icon and selection sit about two pixels higher, and text and button glyphs still differ.
+
+Group visibility now uses the upstream `groups.<name>.hidden` and `ungrouped.hidden` fields. The read and write tests preserve existing group metadata. This change passed `cargo check` and the integrated offline suite with 272 passed and 20 opted out.
+
+`rust-package-17-retained/` rebuilt the group visibility checkpoint and passed `--help` and `--version`. SHA-256 `4d3294b7d626d214d1c4ec2eea515c2d57dddd9e699e37efdfe2b3f12cb974e3`. The build opened a fixture seeded with `ungrouped.hidden=true`. Clicking the heading expanded the grid and cleared the saved `hidden` field while preserving extra metadata. See `ui-shell-slice13/rust-group-restored-collapsed.jpg` and `ui-shell-slice13/rust-group-restored-expanded.jpg`.
+
+`rust-package-18-retained/` includes the grid spacing and name wrapping changes. The fixture in `ui-shell-slice13/rust-package-18-wrapped-grid.jpg` shows the single-line selected name and a three-line name with icons aligned along the same row. `--help` and `--version` returned 0. SHA-256 `324d73db8029ed4247dcf4259f713e4697fad30e2ab4402e41645baaba6c3cf5`. The final source passed `cargo check`, 272 offline tests, and `git diff --check`, with 20 opt-in tests skipped.

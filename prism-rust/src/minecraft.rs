@@ -72,6 +72,7 @@ pub struct LaunchSettings {
     pub jvm_args: String,
     pub(crate) ignore_java_compatibility: bool,
     pub(crate) java_search_root: Option<PathBuf>,
+    pub(crate) autodownload_java: bool,
     pub(crate) target: Option<LaunchTarget>,
     pub(crate) commands: LaunchCommands,
     pub(crate) environment: BTreeMap<String, String>,
@@ -123,6 +124,7 @@ struct VersionDetails {
 #[serde(rename_all = "camelCase")]
 struct JavaVersion {
     major_version: u32,
+    component: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -477,6 +479,26 @@ pub fn launch(
     cancelled: &AtomicBool,
     notify: impl Fn(String),
 ) -> Result<()> {
+    launch_with_java_discovery(
+        root,
+        instance,
+        settings,
+        session,
+        cancelled,
+        notify,
+        discover_java_runtimes,
+    )
+}
+
+fn launch_with_java_discovery(
+    root: &Path,
+    instance: &Instance,
+    settings: &LaunchSettings,
+    session: &Session,
+    cancelled: &AtomicBool,
+    notify: impl Fn(String),
+    discover_java: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
+) -> Result<()> {
     ensure!(
         !session.username.trim().is_empty() && !session.uuid.trim().is_empty(),
         "Add an offline account before launching"
@@ -556,6 +578,7 @@ pub fn launch(
                 .as_ref()
                 .is_none_or(|(loader, _)| matches!(loader, Loader::Forge));
         let required_java = details.java_version.as_ref().map_or(8, |v| v.major_version);
+        let java_component = details.java_version.as_ref().and_then(|v| v.component.as_deref());
         let configured_java = match java_executable(&settings.java) {
             Ok(java) => java,
             Err(_) if settings.java_search_root.is_some() => configured_path.to_owned(),
@@ -572,7 +595,8 @@ pub fn launch(
             settings,
             cancelled,
             &notify,
-            discover_java_runtimes,
+            discover_java,
+            |root, cancelled| install_launch_java(root, required_java, java_component, cancelled, &notify),
         )?;
         if java != configured_java {
             let message = format!("Using detected Java {major_version} at {}", java.display());
@@ -870,6 +894,7 @@ fn select_launch_java(
     cancelled: &AtomicBool,
     notify: &impl Fn(String),
     discover: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
+    install: impl FnOnce(&Path, &AtomicBool) -> Result<Option<JavaRuntime>>,
 ) -> Result<LaunchJava> {
     let checked = inspect_java(configured, required, cancelled);
     check_cancelled(cancelled)?;
@@ -886,8 +911,45 @@ fn select_launch_java(
         {
             return inspect_java(&runtime.path, required, cancelled);
         }
+        if settings.autodownload_java
+            && let Some(runtime) = install(root, cancelled)?
+        {
+            check_cancelled(cancelled)?;
+            return inspect_java(&runtime.path, required, cancelled);
+        }
     }
     checked
+}
+
+fn install_launch_java(
+    root: &Path,
+    major: u32,
+    component: Option<&str>,
+    cancelled: &AtomicBool,
+    notify: &impl Fn(String),
+) -> Result<Option<JavaRuntime>> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use crate::managed_java::{self, InstallProgress};
+        if let Some(component) = component
+            && managed_java::SUPPORTED_MAJORS.contains(&major)
+        {
+            return managed_java::install_for_component(root, major, component, cancelled, |phase| {
+                match phase {
+                    InstallProgress::ReadingMetadata => notify(format!("Reading managed Java {major} metadata…")),
+                    InstallProgress::Downloading { completed, total } if completed == 0 || completed == total || completed % 50 == 0 => {
+                        notify(format!("Downloading Java {major} ({completed}/{total} files)…"));
+                    }
+                    InstallProgress::Verifying => notify(format!("Verifying Java {major}…")),
+                    InstallProgress::Downloading { .. } => {}
+                }
+            })
+            .map(Some)
+            .context("Automatically install Mojang Java");
+        }
+    }
+    let _ = (root, major, component, cancelled, notify);
+    Ok(None)
 }
 
 fn inspect_java(java: &Path, required: u32, cancelled: &AtomicBool) -> Result<LaunchJava> {
@@ -1402,7 +1464,7 @@ fn download(client: &Client, source: &Download, path: &Path, cancelled: &AtomicB
     )
 }
 
-fn verified_download(
+pub(crate) fn verified_download(
     client: &Client,
     url: &str,
     hash: &str,
@@ -1454,6 +1516,7 @@ fn fetch_verified(
 ) -> Result<NamedTempFile> {
     let mut file = NamedTempFile::new_in(dir)?;
     let mut body = get_within(client, url, Some(transfer_timeout(limit)))?;
+    ensure!(body.status().is_success(), "Unexpected download response for {url}");
     let (length, actual_hash) = copy_hash(&mut body, &mut file, limit, cancelled)
         .with_context(|| format!("Read Minecraft download {url}"))?;
     ensure!(
@@ -2406,6 +2469,7 @@ fn main() -> std::io::Result<()> {
             jvm_args: "-Dfixture=yes".into(),
             ignore_java_compatibility: false,
             java_search_root: None,
+            autodownload_java: false,
             target: None,
             commands: LaunchCommands {
                 pre_load: format!(
@@ -2682,6 +2746,7 @@ fn main() -> std::io::Result<()> {
             jvm_args: String::new(),
             ignore_java_compatibility: false,
             java_search_root: None,
+            autodownload_java: false,
             target: None,
             commands: LaunchCommands::default(),
             environment: BTreeMap::new(),

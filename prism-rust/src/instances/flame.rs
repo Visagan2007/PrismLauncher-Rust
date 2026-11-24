@@ -10,7 +10,10 @@ use std::{
 use tempfile::{NamedTempFile, TempDir};
 use zip::ZipArchive;
 
-use crate::curseforge::{FlameFileRef, FlameModLoader, FlameResolvedFile, verify_file};
+use crate::curseforge::{
+    DATAPACK_CLASS_ID, FlameFileRef, FlameModLoader, FlameResolvedFile, MOD_CLASS_ID,
+    WORLD_CLASS_ID, verify_file,
+};
 use crate::meta::MetaClient;
 
 use super::{
@@ -19,6 +22,9 @@ use super::{
 
 const MANIFEST_NAME: &str = "manifest.json";
 const MANIFEST_LIMIT: u64 = 16 * 1024 * 1024;
+const PACK_METADATA_LIMIT: u64 = 1024 * 1024;
+const WORLD_ENTRY_LIMIT: usize = 100_000;
+const WORLD_BYTES_LIMIT: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -221,6 +227,8 @@ impl Store {
         if let Some(progress) = options.on_progress {
             progress(0, total);
         }
+        let game_dir = stage.path().join("minecraft");
+        let mut destinations = BTreeSet::new();
         for (index, item) in install.into_iter().enumerate() {
             check_cancelled(options.cancelled)?;
             let mut source = match item.manual {
@@ -228,8 +236,13 @@ impl Store {
                 None => fetch(item.metadata),
             }
             .with_context(|| format!("Acquire {}", item.metadata.file_name))?;
-            let destination = stage.path().join("minecraft").join(&item.destination);
-            install_file(item.metadata, &mut source, &destination, options.cancelled)?;
+            install_file(
+                &item,
+                &mut source,
+                &game_dir,
+                &mut destinations,
+                options.cancelled,
+            )?;
             if let Some(progress) = options.on_progress {
                 progress(index + 1, total);
             }
@@ -442,16 +455,14 @@ pub(crate) fn validate_flame_file(
 }
 
 fn install_file(
-    metadata: &FlameResolvedFile,
+    item: &InstallFile<'_>,
     source: &mut File,
-    destination: &Path,
+    game_dir: &Path,
+    destinations: &mut BTreeSet<PathBuf>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<()> {
-    let parent = destination
-        .parent()
-        .context("CurseForge file has no destination directory")?;
-    fs::create_dir_all(parent)?;
-    let mut output = NamedTempFile::new_in(parent)?;
+    let metadata = item.metadata;
+    let mut output = NamedTempFile::new_in(game_dir)?;
     let written = copy_checked(
         source.take(metadata.size.saturating_add(1)),
         &mut output,
@@ -464,8 +475,223 @@ fn install_file(
     );
     output.rewind()?;
     verify_file(metadata, output.as_file_mut(), cancelled)?;
-    output.persist(destination)?;
+    let folder = resource_folder(metadata, output.as_file_mut());
+    let classified = folder.map(|folder| {
+        Path::new(folder).join(item.destination.file_name().expect("planned filename"))
+    });
+    let destination = classified.as_deref().unwrap_or(&item.destination);
+    ensure!(
+        destinations.insert(normalized_key(destination)),
+        "Duplicate CurseForge resource destination {}",
+        destination.display()
+    );
+    check_cancelled(cancelled)?;
+    let expand_world = (folder == Some("saves")
+        || folder.is_none() && metadata.project_class_id == Some(WORLD_CLASS_ID))
+        && destination
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+    let destination = game_dir.join(destination);
+    fs::create_dir_all(
+        destination
+            .parent()
+            .context("CurseForge file has no destination directory")?,
+    )?;
+    let mut output = output.persist(destination)?;
+    if expand_world {
+        expand_world_zip(&mut output, &game_dir.join("saves"), cancelled)
+            .with_context(|| format!("Install CurseForge world {}", metadata.file_name))?;
+    }
     Ok(())
+}
+
+fn resource_folder(metadata: &FlameResolvedFile, file: &mut File) -> Option<&'static str> {
+    if metadata.project_class_id == Some(MOD_CLASS_ID)
+        || !Path::new(&metadata.file_name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        return None;
+    }
+    let mut archive = ZipArchive::new(file).ok()?;
+    let mod_markers = [
+        "META-INF/mods.toml",
+        "META-INF/neoforge.mods.toml",
+        "mcmod.info",
+        "fabric.mod.json",
+        "quilt.mod.json",
+        "forgeversion.properties",
+        "litemod.json",
+        "META-INF/nil/mappings.json",
+    ];
+    if mod_markers
+        .iter()
+        .any(|name| archive.index_for_name(name).is_some())
+    {
+        return Some("mods");
+    }
+    if valid_pack_metadata(&mut archive) {
+        // Both resources use pack.mcmeta. Keep a provider-classified data pack
+        // in datapacks when it does not also have resource-pack assets.
+        if metadata.project_class_id == Some(DATAPACK_CLASS_ID)
+            && !archive.file_names().any(|name| name.starts_with("assets/"))
+        {
+            return Some("datapacks");
+        }
+        return Some("resourcepacks");
+    }
+    if archive.by_name("pack.txt").is_ok_and(|item| item.is_file()) {
+        return Some("texturepacks");
+    }
+    // World archives take precedence over shaders in Prism's classifier.
+    if archive
+        .file_names()
+        .any(|name| world_prefix(name).is_some())
+    {
+        return Some("saves");
+    }
+    archive
+        .file_names()
+        .any(|name| {
+            name.rsplit_once('/').is_some_and(|(parent, _)| {
+                parent
+                    .split('/')
+                    .any(|folder| folder.eq_ignore_ascii_case("shaders"))
+            })
+        })
+        .then_some("shaderpacks")
+}
+
+fn world_prefix(name: &str) -> Option<&str> {
+    let (prefix, file) = name.rsplit_once('/')?;
+    let world = match prefix.split_once('/') {
+        Some((parent, world)) if parent.eq_ignore_ascii_case("saves") => world,
+        Some(_) => return None,
+        None => prefix,
+    };
+    (file == "level.dat"
+        && !world.is_empty()
+        && !world.contains('/')
+        && !world.eq_ignore_ascii_case("saves"))
+    .then_some(prefix)
+}
+
+fn expand_world_zip(file: &mut File, saves: &Path, cancelled: Option<&AtomicBool>) -> Result<()> {
+    let mut archive = ZipArchive::new(file).context("Read world ZIP archive")?;
+    ensure!(
+        archive.len() <= WORLD_ENTRY_LIMIT,
+        "World ZIP has too many entries"
+    );
+    let mut paths = BTreeSet::new();
+    let mut entries = Vec::with_capacity(archive.len());
+    let mut world = None;
+    for index in 0..archive.len() {
+        check_cancelled(cancelled)?;
+        let entry = archive.by_index_raw(index)?;
+        let path = safe_zip_path(&entry)?;
+        ensure!(
+            entry
+                .name()
+                .trim_end_matches('/')
+                .split('/')
+                .all(portable_world_component),
+            "Unsafe world ZIP entry {}",
+            entry.name()
+        );
+        ensure!(
+            paths.insert(path.to_string_lossy().to_lowercase()),
+            "Duplicate world ZIP entry {}",
+            entry.name()
+        );
+        if entry.is_file()
+            && let Some(prefix) = world_prefix(entry.name())
+        {
+            ensure!(world.is_none(), "World ZIP contains multiple world folders");
+            world = Some(PathBuf::from(prefix));
+        }
+        entries.push((path, entry.is_dir(), entry.size()));
+    }
+    let world = world.context("World ZIP does not contain a world folder with level.dat")?;
+    let name = world
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Invalid world folder name")?;
+    fs::create_dir_all(saves)?;
+    let destination = saves.join(super::next_id(saves, name)?);
+    fs::create_dir(&destination)?;
+    let mut total = 0_u64;
+    for (index, (path, directory, size)) in entries.into_iter().enumerate() {
+        check_cancelled(cancelled)?;
+        let Ok(relative) = path.strip_prefix(&world) else {
+            continue;
+        };
+        let path = destination.join(relative);
+        if directory {
+            fs::create_dir_all(path)?;
+            continue;
+        }
+        total = total
+            .checked_add(size)
+            .filter(|&bytes| bytes <= WORLD_BYTES_LIMIT)
+            .context("Expanded world ZIP exceeds the size limit")?;
+        fs::create_dir_all(path.parent().context("World ZIP entry has no parent")?)?;
+        let written = copy_checked(
+            archive.by_index(index)?.take(size + 1),
+            File::options().write(true).create_new(true).open(path)?,
+            cancelled,
+        )?;
+        ensure!(written == size, "Invalid declared size in world ZIP");
+    }
+    Ok(())
+}
+
+fn portable_world_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains(['<', '>', ':', '"', '\\', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !["COM", "LPT"].into_iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|suffix| {
+            suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit()
+                || matches!(suffix, "¹" | "²" | "³")
+        })
+    })
+}
+
+fn valid_pack_metadata(archive: &mut ZipArchive<&mut File>) -> bool {
+    let Ok(item) = archive.by_name("pack.mcmeta") else {
+        return false;
+    };
+    if !item.is_file() || item.size() > PACK_METADATA_LIMIT {
+        return false;
+    }
+    let Ok(metadata) =
+        serde_json::from_reader::<_, serde_json::Value>(item.take(PACK_METADATA_LIMIT + 1))
+    else {
+        return false;
+    };
+    let nonzero_format = |value: &serde_json::Value| {
+        value.as_i64().is_some_and(|value| value != 0)
+            || value
+                .get(0)
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|value| value != 0)
+    };
+    let pack = &metadata["pack"];
+    pack["pack_format"].as_i64().is_some_and(|value| value != 0)
+        || nonzero_format(&pack["min_format"]) && nonzero_format(&pack["max_format"])
 }
 
 fn copy_checked(
@@ -929,6 +1155,209 @@ mod tests {
     }
 
     #[test]
+    fn places_verified_pack_archives_in_their_resource_folders() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().join("launcher"))?;
+        let pack_meta = r#"{"pack":{"pack_format":15}}"#;
+        let version_range = r#"{"pack":{"min_format":[83,0],"max_format":83}}"#;
+        let inputs: &[_] = &[
+            (
+                "resource.zip",
+                12,
+                &[("pack.mcmeta", pack_meta), ("shaders/base.glsl", "")][..],
+            ),
+            ("textures.zip", 12, &[("pack.txt", "Texture pack")][..]),
+            (
+                "shader.zip",
+                6552,
+                &[("repo-main/shaders/base.glsl", "")][..],
+            ),
+            (
+                "data.zip",
+                DATAPACK_CLASS_ID,
+                &[("pack.mcmeta", version_range), ("data/example/test", "")][..],
+            ),
+            (
+                "mixed.zip",
+                DATAPACK_CLASS_ID,
+                &[("pack.mcmeta", pack_meta), ("assets/example/test", "")][..],
+            ),
+            ("mod.zip", MOD_CLASS_ID, &[("pack.mcmeta", pack_meta)][..]),
+            (
+                "mislabelled.zip",
+                12,
+                &[
+                    ("fabric.mod.json", r#"{"id":"example"}"#),
+                    ("pack.mcmeta", pack_meta),
+                ][..],
+            ),
+            ("unknown.zip", 12, &[("pack.mcmeta", "invalid")][..]),
+            (
+                "world.zip",
+                17,
+                &[("World/level.dat", ""), ("shaders/base.glsl", "")][..],
+            ),
+        ];
+        let mut files = Vec::new();
+        let mut bytes_by_id = BTreeMap::new();
+        let mut manifest_files = Vec::new();
+        for (index, &(name, class, entries)) in inputs.iter().enumerate() {
+            let id = index as u32 + 1;
+            let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (entry, content) in entries {
+                writer.start_file(*entry, SimpleFileOptions::default())?;
+                writer.write_all(content.as_bytes())?;
+            }
+            let bytes = writer.finish()?.into_inner();
+            let mut metadata = resolved_file(
+                id,
+                name,
+                (id != 3).then_some("https://fixture.example"),
+                &bytes,
+            );
+            metadata.project_class_id = Some(class);
+            if class == 17 {
+                metadata.target_folder = "saves".into();
+            }
+            files.push(metadata);
+            bytes_by_id.insert(id, bytes);
+            manifest_files.push(json!({"projectID":10,"fileID":id,"required": id != 3}));
+        }
+        let manifest = json!({
+            "manifestVersion": 1,
+            "manifestType": "minecraftModpack",
+            "minecraft": {"version": "1.20.1"},
+            "files": manifest_files,
+        });
+        let prepare = || Store::prepare_flame_pack_file(pack_archive(&manifest, &[])?);
+        let manual = root.path().join("shader.zip");
+        fs::write(&manual, &bytes_by_id[&3])?;
+        let manual_files = BTreeMap::from([(3, manual)]);
+        let options = || FlameInstallOptions {
+            name: Some("Resources"),
+            group: "",
+            icon: "default",
+            managed: None,
+            enabled_optional: &[],
+            manual_files: &manual_files,
+            skipped_blocked: &[],
+            allow_untrusted: false,
+            cancelled: None,
+            on_progress: None,
+        };
+        let fetch = |file: &FlameResolvedFile| file_with(&bytes_by_id[&file.file_id]);
+        let mut colliding = files.clone();
+        colliding[4].target_folder = "saves".into();
+        colliding[4].file_name = "resource.zip".into();
+        let error = store
+            .install_flame_pack(prepare()?, &colliding, options(), fetch)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Duplicate CurseForge resource destination")
+        );
+        assert!(store.list()?.is_empty());
+
+        let installed = store.install_flame_pack(prepare()?, &files, options(), fetch)?;
+        for (index, path) in [
+            "resourcepacks/resource.zip",
+            "texturepacks/textures.zip",
+            "shaderpacks/shader.zip.disabled",
+            "datapacks/data.zip",
+            "resourcepacks/mixed.zip",
+            "mods/mod.zip",
+            "mods/mislabelled.zip",
+            "mods/unknown.zip",
+            "saves/world.zip",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                fs::read(installed.game_dir().join(path))?,
+                bytes_by_id[&(index as u32 + 1)]
+            );
+        }
+        assert!(!installed.game_dir().join("mods/resource.zip").exists());
+        assert!(installed.game_dir().join("saves/World/level.dat").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn installs_only_the_verified_world_tree_and_rejects_unsafe_members() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().join("launcher"))?;
+        let manifest = json!({
+            "manifestVersion": 1,
+            "manifestType": "minecraftModpack",
+            "minecraft": {"version": "1.20.1"},
+            "files": [{"projectID": 10, "fileID": 1}],
+        });
+        let mut level = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        level.write_all(
+            b"\x0a\x00\x00\x0a\x00\x04Data\x08\x00\x09LevelName\x00\x07Fixture\x00\x00",
+        )?;
+        let level = level.finish()?;
+        let install = |extra: Option<&str>| -> Result<Instance> {
+            let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (path, bytes) in [
+                ("saves/World/level.dat", level.as_slice()),
+                ("saves/World/region/r.0.0.mca", b"region"),
+                ("README.md", b"outside the selected world"),
+            ] {
+                zip.start_file(path, SimpleFileOptions::default())?;
+                zip.write_all(bytes)?;
+            }
+            if let Some(path) = extra {
+                zip.start_file(path, SimpleFileOptions::default())?;
+                zip.write_all(b"unexpected")?;
+            }
+            let archive = zip.finish()?.into_inner();
+            let mut file = resolved_file(1, "world.zip", Some("https://fixture.example"), &archive);
+            file.project_class_id = Some(WORLD_CLASS_ID);
+            file.target_folder = "saves".into();
+            store.install_flame_pack(
+                Store::prepare_flame_pack_file(pack_archive(
+                    &manifest,
+                    &[("overrides/saves/World/existing", "original")],
+                )?)?,
+                &[file],
+                FlameInstallOptions {
+                    name: Some("World archive"),
+                    group: "",
+                    icon: "default",
+                    managed: None,
+                    enabled_optional: &[],
+                    manual_files: &BTreeMap::new(),
+                    skipped_blocked: &[],
+                    allow_untrusted: false,
+                    cancelled: None,
+                    on_progress: None,
+                },
+                |_| file_with(&archive),
+            )
+        };
+        for path in [
+            "../outside.txt",
+            "saves/World/NUL.txt",
+            "saves/World/region/R.0.0.mca",
+            "saves/Other/level.dat",
+        ] {
+            assert!(install(Some(path)).is_err(), "world ZIP accepted {path}");
+            assert!(store.list()?.is_empty());
+        }
+        let game = install(None)?.game_dir();
+        assert!(game.join("saves/world.zip").is_file());
+        assert_eq!(fs::read(game.join("saves/World/existing"))?, b"original");
+        let saves = game.join("saves/World(1)");
+        assert_eq!(crate::worlds::parse_world(&saves)?.level_name, "Fixture");
+        assert_eq!(fs::read(saves.join("region/r.0.0.mca"))?, b"region");
+        assert!(!saves.join("README.md").exists());
+        Ok(())
+    }
+
+    #[test]
     fn bad_manual_file_and_cancellation_leave_no_staged_or_published_instance() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::new(root.path().join("launcher"))?;
@@ -1004,6 +1433,7 @@ mod tests {
     fn resolved_file(id: u32, name: &str, url: Option<&str>, bytes: &[u8]) -> FlameResolvedFile {
         FlameResolvedFile {
             project_id: 10,
+            project_class_id: None,
             file_id: id,
             file_name: name.into(),
             target_folder: "mods".into(),

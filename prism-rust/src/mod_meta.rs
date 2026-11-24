@@ -173,15 +173,14 @@ pub fn inspect_jar(jar_path: &Path) -> Result<(String, String, String, String, V
 }
 
 fn parse_toml_val(line: &str, key: &str) -> Option<String> {
-    if line.starts_with(key) {
-        let parts: Vec<&str> = line.splitn(2, '=').collect();
-        if parts.len() == 2 && parts[0].trim() == key {
-            let raw = parts[1].trim();
-            let stripped = raw.trim_matches('"').trim_matches('\'');
-            return Some(stripped.to_string());
-        }
+    let (left, right) = line.trim().split_once('=')?;
+    if left.trim() == key {
+        let raw = right.trim();
+        let stripped = raw.trim_matches('"').trim_matches('\'');
+        Some(stripped.to_string())
+    } else {
+        None
     }
-    None
 }
 
 /// Toggles mod between enabled (.jar) and disabled (.jar.disabled)

@@ -650,6 +650,7 @@ mod tests {
     fn resolved(id: u32, bytes: &[u8], url: Option<&str>) -> FlameResolvedFile {
         FlameResolvedFile {
             project_id: 10,
+            project_class_id: None,
             file_id: id,
             file_name: "local.jar".into(),
             target_folder: "mods".into(),

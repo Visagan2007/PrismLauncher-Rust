@@ -34,7 +34,7 @@ All 778 unique literal C++, Objective-C++, header, form and resource paths in `l
 | A-04 | `ui/setupwizard/SetupWizard.cpp`, `Application.cpp`. Record language, Java selection or automatic install, first-run setup and paste-service prompts, then restart. | Existing Java and local account settings in `ui.rs` | Partial. Upstream first-run Microsoft sign-in is out of scope. |
 | A-05 | `Application.cpp`, `Commandline.cpp`, `main.cpp`. Compare help, version, aliases and exit behavior with the exact Windows reference. | `commandline.rs`, `main.rs` | Partial, CLI-01 |
 | A-06 | `Application.cpp` command parser. Exercise launch/profile/world/server/offline combinations, `--alive`, `--show`, `--show-window`, repeated imports, positional URLs and invalid arguments. | `commandline.rs`, `local_peer.rs`, `launch_on_startup` | Partial, CLI-01 and CLI-PEER-01 |
-| A-07 | `ui/MainWindow.ui`, `ui/MainWindow.cpp`, `ui/instanceview/`. Compare menu, toolbar, folders, selected and disabled actions, account and news controls, status and split-area sizing. | `PrismApp`, `instance_tools` | Partial |
+| A-07 | `ui/MainWindow.ui`, `ui/MainWindow.cpp`, `ui/instanceview/`. Compare menu, toolbar, folders, selected and disabled actions, account and news controls, status and split-area sizing. | `ui.rs`, `instance_tools`, `ui/icon_theme.rs` | Partial, UI-MAIN-01 and UI-REFRESH-01 |
 | A-08 | `ui/instanceview/InstanceView.cpp`, `InstanceProxyModel.cpp`, `AccessibleInstanceView.cpp`. Check selection, navigation, double-click, focus, grouping, sorting, context menus and drag/drop. | `instance_grid`, `instance_tile` | Partial |
 | A-09 | `ui/MainWindow.cpp` group actions. Compare rename, icon change, dismissal and removal and persist the results across a refresh and restart. | `Store::set_group`, group grid | Partial |
 | A-10 | `ui/dialogs/IconPickerDialog.cpp`, `icons/IconList.cpp`. Pick built-ins and import, select or remove custom icons. Exercise duplicates and broken images. | `Store::set_icon`, icon picker | Partial |
@@ -42,8 +42,8 @@ All 778 unique literal C++, Objective-C++, header, form and resource paths in `l
 | A-12 | `ui/dialogs/CopyInstanceDialog.cpp`, `InstanceCopyTask.cpp`, `InstanceCopyPrefs.cpp`. Compare each checkbox, linked and copied content, playtime, excluded files and an interrupted copy. | `Store::copy` | Partial |
 | A-13 | `ui/MainWindow.cpp`, `InstanceList.cpp`. Delete, cancel or undo trash and recover from a renamed, missing or occupied destination. | `Store::delete`, `restore_last_deleted` | Partial |
 | A-14 | `ui/dialogs/CreateShortcutDialog.cpp`, `minecraft/ShortcutUtils.cpp`, `DesktopServices.cpp`. Compare per-platform icon, name and launch arguments. | `shortcut.rs` | Partial |
-| A-15 | `ui/themes/ThemeManager.cpp`, `SystemTheme.cpp`, `CustomTheme.cpp`, `CatPack.cpp`. Change themes at runtime and restart. Exercise built-in, system, custom, broken and missing assets. | `appearance_settings` | Partial |
-| A-16 | `ui/MainWindow.cpp` and `KonamiCode.cpp`. Check status/news lifecycle, theme and cat controls, keyboard easter egg and platform-specific menus. | `ui.rs`, `macos_menu.rs`, `news.rs` | Open |
+| A-15 | `ui/themes/ThemeManager.cpp`, `SystemTheme.cpp` and `CustomTheme.cpp`. Change themes at runtime and restart. Exercise built-in, system, custom, broken and missing assets. | `appearance_settings` | Partial. Cat packs are out of scope. |
+| A-16 | `ui/MainWindow.cpp` and `KonamiCode.cpp`. Check status and news lifecycle, theme controls, keyboard easter egg and platform-specific menus. | `ui.rs`, `macos_menu.rs`, `news.rs` | Open. Cat controls are out of scope. |
 
 ## B. New Instance, providers and import
 
@@ -109,7 +109,7 @@ See the [coverage matrix](coverage.md) for Modrinth and implementation evidence.
 | E-06 | `minecraft/update/LibrariesTask.cpp`, `ui/dialogs/InstallLoaderDialog.cpp`. Verify Forge and NeoForge metadata, installer/post-processing and launch. | `forge.rs`, `forge/legacy.rs`, `minecraft.rs`, loader selector | Partial, LAUNCH-FORGE-01 and LAUNCH-FORGE-02 |
 | E-07 | `minecraft/ComponentUpdateTask.cpp`, `minecraft/update/LegacyFMLLibrariesTask.cpp`. Verify supported LiteLoader and older loader/library cases. | `forge/fml.rs` and loader selector | Partial, LAUNCH-FML-01 |
 | E-08 | `java/JavaUtils.cpp`, `java/JavaChecker.cpp`, `JavaCommon.cpp`. Verify OS-specific discovery, custom paths, vendor/version/architecture, bad executable and pinning. | `java_detector.rs`, `java_version.rs`, `minecraft::inspect_java` | Partial, JAVA-VERSION-01 and JAVA-SETTINGS-01 |
-| E-09 | `ui/java/InstallJavaDialog.cpp`, `java/download/`, `minecraft/launch/AutoInstallJava.cpp`. Compare manual download, auto-switch/install, overrides and errors on gated builds. | `java_settings` | Open |
+| E-09 | `ui/java/InstallJavaDialog.cpp`, `java/download/`, `minecraft/launch/AutoInstallJava.cpp`. Compare manual download, auto-switch/install, overrides and errors on gated builds. | `managed_java`, `ui/java_discovery.rs` and `minecraft::select_launch_java` | Partial, JAVA-MANAGED-01, LAUNCH-JAVA-02 and LAUNCH-JAVA-03 |
 
 ## F. Accounts and skins
 
