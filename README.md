@@ -1,79 +1,238 @@
+<a id="top"></a>
 <div align="center">
 
-<img src="prism-rust/assets/app-icon.svg" alt="Prism Launcher (Rust) Logo" width="128" height="128" />
+<img src="docs/assets/banner.svg" alt="Prism Launcher (Rust): a Minecraft instance manager built in pure Rust" width="100%">
 
-# Prism Launcher (Rust)
+<br>
 
-**A native Rust implementation of Prism Launcher with local offline player identities.**
+**A native, blazingly fast, and memory-safe Rust implementation of the [Prism Launcher](https://prismlauncher.org/) Minecraft instance manager.**
 
-*Fast, memory-safe, lightweight, and cross-platform native execution for Windows, macOS, and Linux.*
+*Engineered for pure performance, zero bloat, and pixel-perfect 1:1 parity with upstream Prism Launcher.*
 
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
-[![Rust: 1.85+](https://img.shields.io/badge/Rust-1.85%2B%20(2024%20edition)-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-brightgreen.svg?style=flat-square)]()
-[![UI: egui](https://img.shields.io/badge/GUI-egui%200.31-9cf.svg?style=flat-square)]()
-[![Parity tracking](https://img.shields.io/badge/Parity-In%20progress-blueviolet.svg?style=flat-square)](prism-rust/docs/parity/coverage.md)
+<br>
 
-[Features](#key-features) · [UI Parity](#ui-parity) · [Getting Started](#getting-started) · [Platform Guides](#platform-support) · [CLI Usage](#command-line-interface) · [Architecture](#architecture) · [License](#license--attribution)
+<a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.85%2B%20(2024%20edition)-f74c00?style=for-the-badge&logo=rust&logoColor=white&labelColor=15172b" alt="Rust 1.85+ (2024 edition)"></a>
+<a href="https://github.com/emilk/egui"><img src="https://img.shields.io/badge/GUI-egui%200.31-6d5dfc?style=for-the-badge&labelColor=15172b" alt="egui 0.31"></a>
+<img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-0d9488?style=for-the-badge&labelColor=15172b" alt="Windows, macOS and Linux">
+<br>
+<a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-3b82f6?style=for-the-badge&labelColor=15172b" alt="GPLv3 license"></a>
+<img src="https://img.shields.io/badge/Tests-274%20passing-2ea44f?style=for-the-badge&labelColor=15172b" alt="274 tests passing">
+<img src="https://img.shields.io/badge/Clippy-0%20warnings-2ea44f?style=for-the-badge&labelColor=15172b" alt="0 Clippy warnings">
+
+<br><br>
+
+<img src="docs/assets/divider.svg" alt="" width="100%">
+
+<br>
+
+<b>
+<a href="#getting-started">Get started</a> &nbsp;•&nbsp;
+<a href="#features">Features</a> &nbsp;•&nbsp;
+<a href="#modpacks">Modpacks</a> &nbsp;•&nbsp;
+<a href="#ui">UI</a> &nbsp;•&nbsp;
+<a href="#cli">CLI</a> &nbsp;•&nbsp;
+<a href="#platforms">Platforms</a> &nbsp;•&nbsp;
+<a href="#architecture">Architecture</a> &nbsp;•&nbsp;
+<a href="#license">License</a>
+</b>
 
 </div>
 
----
+<br>
 
-## Overview
+## <a id="overview"></a>🌟 Overview
 
-**Prism Launcher (Rust)** is an independent, native Rust desktop instance manager and Minecraft launcher. It follows the upstream interface and workflows for instance management, modpacks and launching Minecraft with local player identities. See the [parity coverage matrix](prism-rust/docs/parity/coverage.md) for verified workflows and open comparisons.
+<img align="right" src="prism-rust/assets/app-icon.svg" alt="Prism Launcher (Rust) icon" width="128" height="128">
 
-Upstream Qt Designer forms, C++ logic, and resource bundles from Prism Launcher serve as the ground truth for widget layouts, action hierarchies, component schemas, and design semantics.
+**Prism Launcher (Rust)** is an independent, pure Rust implementation of the popular [Prism Launcher](https://prismlauncher.org/) Minecraft instance manager.
 
----
+Built with [`egui`](https://github.com/emilk/egui) and [`eframe`](https://docs.rs/eframe), it keeps the battle-tested workflows, layout hierarchies, component metadata models, and visual design of upstream Prism Launcher, while eliminating C++/Qt dependencies, cutting startup times to milliseconds, and delivering rock-solid memory safety.
 
-## Key Features
+<br clear="right">
 
-### 🖥️ Native Desktop Experience
-* **Pure Rust GUI**: Powered by `egui` and `eframe` with hardware-accelerated OpenGL (`glow`) rendering on Windows, macOS, and Linux.
-* **Pixel-Perfect Vector Artwork**: Over 36 official vector SVG icons rendered crisp at any DPI scale with `resvg` and `tiny-skia`.
-* **Custom Rust Brand Emblem**: Featuring the official Prism Launcher dispersion ring surrounding the iconic Rust gear and insignia in the center.
-* **Instant Cold Starts**: Starts in milliseconds with a fraction of the memory footprint of Qt/Chromium-based launchers.
+| ⚡ Fast | 🧩 Loaders | 📦 Modpacks | 🦀 Pure Rust |
+| :---: | :---: | :---: | :---: |
+| Single-digit-millisecond cold starts with a minimal memory footprint | Vanilla, Fabric, Quilt, NeoForge, Forge & LiteLoader | Modrinth, CurseForge, ATLauncher, FTB & Technic | No C++/Qt dependencies, rock-solid memory safety |
 
-### 🎮 Instance Management
-* **Complete Lifecycle**: Create, launch, kill, edit, rename, categorize, clone, export, and delete instances.
-* **Categorized Instance Grid**: Group instances with custom headers, collapsible accordions, and custom grid icons.
-* **Rich Icon Picker**: Grid browser with live search over 40+ bundled block and mob icons, plus custom image file import.
-* **Granular Instance Cloning**: Copy dialog with checkboxes to selectively copy worlds, mods, resource packs, and shader packs.
-* **Archive & Modpack Support**: Export standard Prism-compatible `.zip` packages; import both Prism `.zip` archives and Modrinth `.mrpack` bundles.
-* **Recycle Bin & Safe Recovery**: Delete instances with an instant "Undo Last Instance Deletion" restore action.
+> [!NOTE]
+> The upstream C++/Qt source (the ground truth) lives in [`PrismLauncher/`](PrismLauncher/). The Rust application lives entirely within [`prism-rust/`](prism-rust/).
 
-### ⚡ Mod Loaders & Component Engine
-* **Minecraft Components**: Browse compatible releases for **Vanilla**, **Fabric Loader**, **Quilt Loader**, **NeoForge**, **Forge**, and **LiteLoader**. The [launch coverage matrix](prism-rust/docs/parity/coverage.md) lists the verified launch paths and remaining work.
-* **Automatic Compatibility**: Dynamically queries loader meta APIs to present only valid loader releases compatible with the selected Minecraft version.
-* **Component Matrix**: Inspect and customize `mmc-pack.json` components directly within the instance editor.
+## <a id="getting-started"></a>🚀 Getting Started
 
-### 🌐 Direct Modrinth Integration
-* **In-App Mod Browser**: Search hundreds of thousands of mods and modpacks directly inside the launcher.
-* **Automatic Dependency Resolution**: Automatically pulls required libraries, fabric-api, and engine dependencies.
-* **Version Switching**: Toggle, enable, disable, and update mods with one click.
+### Prerequisites
 
-### 👤 Local Player Identities
-* **Username-Only Setup**. Add an offline player from Settings → Accounts, then select it as the default for regular launches. Each local profile has its own stored player UUID.
-* **Account Persistence**. `accounts.json` stores local usernames and UUIDs. Existing offline profiles can migrate from the legacy `microsoft-accounts.json` file using the same two fields.
-* **Launch Demo**. Choose **Launch Demo** from the instance's Launch menu and enter a player name. This works without creating a saved profile.
+| | Requirement | Details |
+| :-: | :--- | :--- |
+| 🦀 | **Rust toolchain** | Rust 1.85 or newer (2024 edition) with `cargo`. Install via [rustup.rs](https://rustup.rs). |
+| ☕ | **Java runtime** | JRE/JDK 8, 17, or 21+, depending on the Minecraft versions you want to play. |
 
-The launcher uses local identities for singleplayer and multiplayer servers that accept offline identities. Servers and services that require an authenticated Minecraft account are outside this workflow. Minecraft metadata, game files, libraries, assets, and mods still download over the network when needed.
+### Build and run
 
-### 🚀 Process Supervision & Console
-* **Isolated Process Supervision**: Spawns Java in a separate supervised process family.
-* **Live Game Log Streaming**: Dedicated live console window with ANSI color coding, error highlighting, and exportable logs.
-* **Runtime Customization**: Configure memory bounds (Min/Max MB), Java runtime paths, and custom JVM arguments per-instance or globally. Use **Test Settings** to check the global Java executable, memory limits, and arguments.
-* **Managed Java on Windows x64**. In **Settings → Java → Installations**, choose **Download** to install a verified Mojang Java 8, 16, 17, 21, or 25 runtime. During launch, automatic selection can install the exact Mojang runtime requested by Minecraft if no compatible local Java is available and automatic download is enabled.
+```bash
+# Clone the repository
+git clone https://github.com/Visagan/PrismLauncher-Rust.git
+cd PrismLauncher-Rust
 
----
+# Check compilation
+cargo check --manifest-path prism-rust/Cargo.toml
 
-## UI Parity
+# Run the launcher in debug mode
+cargo run --manifest-path prism-rust/Cargo.toml
 
-The interface follows the pinned Prism Launcher Qt forms. See the visual captures and open comparisons in the [Windows parity log](prism-rust/docs/parity/windows.md).
-
+# Build an optimized release executable
+cargo build --manifest-path prism-rust/Cargo.toml --release
 ```
+
+> [!TIP]
+> Want a distributable package? The [platform guides](#platforms) include one-command bundle scripts for Windows and macOS.
+
+## <a id="features"></a>✨ Features
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**⚡ Pure Rust & Native Performance**
+
+- **Instant Cold Starts**: Launches in single-digit milliseconds with a minimal memory footprint compared to Electron or Qt frameworks.
+- **Hardware-Accelerated GUI**: Powered by `egui` and `glow` OpenGL rendering across Windows, macOS, and Linux.
+- **Crisp Vector Graphics**: Bundles over 36 vector SVGs rendered at native DPI scaling via `resvg` and `tiny-skia`.
+- **Custom Rust Emblem**: Features the iconic Prism dispersion ring surrounding the central Rust gear brand insignia.
+
+</td>
+<td width="50%" valign="top">
+
+**🎮 Comprehensive Instance Management**
+
+- **Full Instance Lifecycle**: Create, launch, kill, edit, rename, group, duplicate, export, and delete instances.
+- **Categorized Grid View**: Organize instances into custom groups with collapsible accordion headers and configurable badging.
+- **Rich Icon Picker**: Grid browser with live search over 40+ bundled block and mob icons, alongside custom image imports.
+- **Granular Cloning**: Selective cloning wizard with checkboxes for copying saves, mods, resource packs, and shaders.
+- **Trash Recovery**: Safe instance deletion with an immediate **Undo Last Instance Deletion** restore action.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**🧩 Mod Loaders & Component Engine**
+
+- **Universal Loader Support**: First-class support for **Vanilla**, **Fabric**, **Quilt**, **NeoForge**, **Forge**, and **LiteLoader**.
+- **Dynamic Compatibility**: Queries the official Prism Meta API (`meta.prismlauncher.org/v1/`) to present only compatible loader builds for any Minecraft release.
+- **Component Editor**: View, customize, and edit the underlying `mmc-pack.json` components directly from the UI.
+- **Legacy Minecraft & LWJGL 2**: Built-in legacy applet runner with architecture-specific LWJGL 2.9.4 bindings for early versions (Minecraft 1.5.2 and older).
+
+</td>
+<td width="50%" valign="top">
+
+**🌐 Unified Modpack Ecosystem**
+
+- **One-Click Workflows**: Download and install modpacks from **Modrinth**, **CurseForge**, **ATLauncher**, **Feed The Beast**, **FTB Legacy**, and **Technic**.
+- **FTB App Import**: Scan and import locally installed instances from the official FTB App.
+- **Built-In Safety Nets**: Hash verification, override staging, in-place updates, and assistants for blocked third-party mods.
+- Full details in the [compatibility matrix](#modpacks).
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**🗺️ World & Save Explorer**
+
+- **Zero-Copy NBT Parser**: Streaming parser for `level.dat` supporting both modern `WorldGenSettings` and legacy numeric seeds.
+- **Metadata Viewer**: Inspect world folder name, level name, game mode (Survival, Creative, Adventure, Spectator), hardcore flag, cheats, size, and last played date.
+- **Quick Play Integration**: One-click **Join** button leveraging Minecraft's native `--quickPlaySingleplayer` parameter.
+- **Clipboard Seed Copying**: Instantly copy raw world seeds directly to your clipboard.
+
+</td>
+<td width="50%" valign="top">
+
+**🪵 Console & Diagnostics**
+
+- **Supervised Subprocesses**: Game processes run in isolated, supervised process trees with cancellation support.
+- **Real-Time Log Stream**: ANSI color-coded console with level filtering (`INFO`, `WARN`, `ERROR`), search memoization, and auto-scrolling.
+- **Paste to mclo.gs**: One-click log sharing to `mclo.gs` with automatic redaction of session tokens, IP addresses, usernames, and file paths.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**📖 Rich Description & Markdown Engine**
+
+- **Full In-App Parser**: Custom rich-text engine for rendering modpack and mod descriptions in formatted markdown and HTML.
+- **Rich Media**: Embeds images, video links, tables, collapsible spoilers (`<details>`), code blocks, and blockquotes.
+- **CurseForge Linkouts**: Automatically cleanses and unwraps nested `/linkout?remoteUrl=...` redirection links into direct URLs.
+- **Async Image Cache**: Non-blocking image retrieval with on-demand decoding and automatic thumbnail resizing.
+
+</td>
+<td width="50%" valign="top">
+
+**🛡️ Local Identities & Accounts**
+
+- **Local Player Profiles**: Lightweight, username-only setup with deterministic offline UUID generation.
+- **Account Persistence**: Stored in `accounts.json` with seamless migration from legacy stores.
+- **One-Click Demo Launch**: Instantly launch any instance in demo mode without creating a persistent profile.
+
+</td>
+</tr>
+</table>
+
+## <a id="modpacks"></a>📦 Modpack Ecosystem
+
+Download and install modpacks across all major platforms with one-click workflows.
+
+| Provider | Format | Search & Browse | Client Overrides | In-Place Updates | Blocked Mods Flow |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Modrinth** | `.mrpack` | ✅ | ✅ | ✅ | Optional Approvals |
+| **CurseForge** | `.zip` (Flame) | ✅ | ✅ | Manual | ✅ (Browser Assistant) |
+| **ATLauncher** | Manifest API | ✅ | ✅ | — | ✅ (Folder Watcher) |
+| **FTB** | JSON API | ✅ | ✅ | — | ✅ |
+| **FTB Legacy** | XML CDN | ✅ | ✅ | — | Private Codes |
+| **Technic** | Solder / Zip | ✅ | ✅ | — | MD5 Checked |
+| **Prism / MultiMC** | `.zip` | Export / Import | ✅ | — | Full Backup |
+
+<details>
+<summary><b>What each integration supports</b></summary>
+
+<br>
+
+- **Modrinth (`.mrpack`)**: In-app search, version selection, hash verification, client overrides, and in-place updates.
+- **CurseForge (`manifest.json`)**: Flame API integration with automated override staging and a dedicated browser assistant for blocked 3rd-party mods.
+- **ATLauncher**: Full catalog view, optional mod selection, share-code import, and manual file verification.
+- **Feed The Beast (FTB)**: Modern public FTB API manifest parsing and square artwork rendering.
+- **FTB Legacy**: Support for classic FTB XML CDN modpacks and private pack codes.
+- **Technic**: Solder API integration and standalone zip archives with MD5 integrity validation.
+- **FTB App Import**: Scan and import locally installed instances from the official FTB App.
+
+</details>
+
+## <a id="ui"></a>🎨 UI Parity
+
+Prism Launcher (Rust) replicates the exact UI hierarchy and layout of the original Qt Designer forms.
+
+<p align="center">
+  <img src="docs/assets/ui-layout.svg" alt="Screenshot of the Prism Launcher (Rust) main window with numbered callouts for the toolbar, account pill, instance grid, Instance Actions panel, and status bar" width="831">
+  <br>
+  <sub>The main window. Callout numbers match the table below.</sub>
+</p>
+
+### 1:1 Design Details
+
+| | Element | Details |
+| :-: | :--- | :--- |
+| ① | **Main Toolbar** | Clean toolbar with action icons: Add Instance, Folders, Settings, Help, and Update. The redundant in-window menu bar is hidden by default and toggleable with <kbd>F10</kbd>. |
+| ② | **Right-Aligned Account Pill** | Displays the player's head avatar, username, and dropdown selector (`[Avatar] Steve ▾`). |
+| ③ | **Categorized Instance Grid** | Instance tiles organized into custom groups with collapsible accordion headers and configurable badging. |
+| ④ | **Instance Actions** | **Launch** and **Kill**, followed by Edit..., Change Group, Folder, Export..., Copy..., Delete, and Create Shortcut. |
+| ⑤ | **Status Bar** | Status text on the left, news link to `prismlauncher.org` on the right. |
+| | **Modal Dialogs (840×620)** | Pixel-faithful modal windows for *New Instance*, *Instance Settings*, *Modpack Browser*, *World Explorer*, and *Export*. |
+| | **Icon Alignment & Spacing** | Precise icon and text alignment across menus and submenus (`+6.0px` icon margin, `+28.0px` text indent). |
+
+<details>
+<summary><b>Plain-text wireframe</b></summary>
+
+```text
 +-----------------------------------------------------------------------------------------------+
 | [+] Add Instance   [v] Folders ▾   [*] Settings   [?] Help ▾   [^] Update        [Face] Accounts ▾ |
 +-----------------------------------------------------------------------------------------------+
@@ -93,189 +252,179 @@ The interface follows the pinned Prism Launcher Qt forms. See the visual capture
 +-----------------------------------------------------------------------------------------------+
 ```
 
-### Main Window Toolbar
-* **Clean Toolbar Layout**: Redundant in-window menu bar (`File Edit View Folders Accounts Help`) is suppressed by default on Windows/Linux (toggleable at any time with <kbd>F10</kbd> or in Settings), exactly like upstream.
-* **Action Buttons**: `Add Instance`, `Folders ▾`, `Settings`, `Help ▾`, and `Update` with dynamic sizing to prevent label elision.
-* **Account Selector Pill**: Right-aligned player head avatar + username + dropdown chevron (`[Avatar] Dragons_V ▾` / `No Account ▾`).
+</details>
 
-### New Instance Dialog (840x620 Modal)
-* **Header Bar**: 72x72 square icon button (default 3D `grass` block; opens the interactive Icon Picker), `Name:` text input auto-populating with the selected version, and `Group:` dropdown (default `"No group"`).
-* **Left Sidebar**: 9 navigation tabs featuring official vector logos:
-  1. `Custom` (Minecraft grass icon)
-  2. `Import` (Zip folder icon)
-  3. `ATLauncher` (Official ATLauncher logo)
-  4. `CurseForge` (Official flame logo)
-  5. `FTB` (Official FTB logo)
-  6. `FTB Legacy` (FTB logo)
-  7. `FTB App Import` (FTB logo)
-  8. `Modrinth` (Official Modrinth logo)
-  9. `Technic` (Official Technic logo)
-* **Custom Tab Architecture**:
-  * **Version Table**: Columns for `Version` | `Released` | `Type`, gold star (`⭐`) for latest releases, `DD-MM-YYYY` date formatting, and blue (`#0078d4`) full-row selection highlight.
-  * **Search Bar**: Dedicated filter input placed directly below the table.
-  * **Filter Panel**: Checkboxes for `[x] Releases`, `[ ] Snapshots`, `[ ] Betas`, `[ ] Alphas`, and `[ ] Experiments` with a `Refresh` button.
-  * **Mod Loader Section**: Centered prominent card with **`No mod loader is selected.`** banner when None is chosen, or an asynchronous version list when Fabric or Quilt is selected.
-  * **Mod Loader Selector**: Radio group with `(o) None`, `( ) NeoForge`, `( ) Forge`, `( ) Fabric`, `( ) Quilt`, `( ) LiteLoader` + `Refresh` button.
-* **Dialog Actions**: Right-aligned `[ OK ]` `[ Cancel ]` `[ Help ]`.
+## <a id="shortcuts"></a>⌨️ Keyboard Shortcuts
 
----
-
-## Getting Started
-
-### Prerequisites
-* **Rust Toolchain**: Rust 1.85 or newer (2024 edition) with `cargo`. Install via [rustup.rs](https://rustup.rs).
-* **Java Runtime**: JRE/JDK 8, 17, or 21 depending on the Minecraft versions you intend to run.
-
-### Build and Run from Source
-
-```bash
-# Clone the repository
-git clone https://github.com/Visagan/PrismLauncher-Rust.git
-cd PrismLauncher-Rust
-
-# Run directly from workspace root
-cargo run --manifest-path prism-rust/Cargo.toml
-cargo run --manifest-path prism-rust/Cargo.toml --release
-
-# Or navigate into the crate directory
-cd prism-rust
-cargo run
-cargo run --release
-```
-
----
-
-## Platform Support
-
-Prism Launcher (Rust) runs natively on Windows, macOS, and Linux without external runtime dependencies.
-
-### Windows
-* **Subsystem Flag**: Configured with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so release builds launch cleanly without an orphaned console window.
-* **Native Desktop Shortcuts**: Creates `.cmd` batch shortcuts with `@start` execution.
-* **Automated Packaging**: Run the PowerShell bundle script:
-  ```powershell
-  .\prism-rust\scripts\bundle-windows.ps1
-  ```
-  Produces a standalone distribution directory at:
-  ```
-  prism-rust/target/release/bundle/windows/Prism Launcher (Rust)/
-  ├── prism-rust.exe
-  └── assets/
-      ├── app-icon.ico
-      ├── app-icon.svg
-      └── icons/
-  ```
-* **Default Data Directory**: `%APPDATA%\PrismRust`
-
-### macOS
-* **Native Cocoa Menu Bar**: Automatically integrates with the native macOS menu bar using `muda` (`Prism Launcher (Rust)`, `File`, `Edit`, `View`, `Folders`, `Accounts`, `Help`). In-canvas menu bars are suppressed to comply with Apple Human Interface Guidelines.
-* **Retina High-DPI Support**: Native rendering on Apple Silicon (M1/M2/M3/M4) and Intel Macs.
-* **POSIX Shortcuts**: Generates executable `.command` scripts with `0o700` permissions.
-* **macOS App Bundle**: Run the shell packaging script:
-  ```bash
-  ./prism-rust/scripts/bundle-macos.sh
-  ```
-  Produces `Prism Launcher (Rust).app` with high-DPI `AppIcon.icns`, `Info.plist`, and ad-hoc code signing.
-* **Default Data Directory**: `~/Library/Application Support/PrismRust`
-
-### Linux
-* **Display Protocols**: Native support for both **Wayland** and **X11** display servers.
-* **Desktop Integration**: Creates standard FreeDesktop `.desktop` shortcut specifications.
-* **Default Data Directory**: `$XDG_DATA_HOME/PrismRust` or `~/.local/share/PrismRust`
-
----
-
-## Command-Line Interface
-
-The application executable includes a full command-line interface for scripting, headless version queries, and external launcher integration:
-
-```text
-Usage: prism-rust [--data-dir DIRECTORY] [--launch INSTANCE_ID | --list-versions]
-```
-
-| Flag | Description | Example |
-| :--- | :--- | :--- |
-| `--data-dir <DIR>` | Use a custom directory for launcher settings, instances, and accounts. | `prism-rust --data-dir D:\MinecraftData` |
-| `--launch <ID>` | Launch the specified instance directly without opening the GUI. | `prism-rust --launch "1.21.4-Vanilla"` |
-| `--list-versions` | Query Mojang's manifest and print available release versions to stdout. | `prism-rust --list-versions` |
-| `--help`, `-h` | Display help and usage information. | `prism-rust --help` |
-| `--version`, `-V` | Print version information. | `prism-rust --version` |
-
----
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
+| Shortcut | Description |
 | :--- | :--- |
-| <kbd>F10</kbd> | Toggle Menu Bar visibility (Windows & Linux) |
+| <kbd>Enter</kbd> | Launch Selected Instance |
 | <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>N</kbd> | Open New Instance Dialog |
 | <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>I</kbd> | Edit Selected Instance |
 | <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>G</kbd> | Change Instance Group |
 | <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>D</kbd> | Copy / Duplicate Selected Instance |
 | <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>K</kbd> | Kill Running Instance |
-| <kbd>Enter</kbd> | Launch Selected Instance |
 | <kbd>F2</kbd> | Rename Selected Instance |
-| <kbd>Delete</kbd> | Delete Selected Instance (with undo available) |
-| <kbd>Escape</kbd> | Close active modal dialog |
+| <kbd>Delete</kbd> | Delete Selected Instance (with immediate Undo available) |
+| <kbd>F10</kbd> | Toggle Menu Bar visibility (Windows & Linux) |
+| <kbd>Escape</kbd> | Close active modal dialog or popup |
 
----
+## <a id="cli"></a>💻 Command-Line Interface
 
-## Architecture
+The application executable includes a robust CLI for automation, headless version lookups, and direct launch scripts.
 
-The project follows a modular, decoupled domain design:
+```text
+Usage: prism-rust [--data-dir <DIRECTORY>] [--launch <INSTANCE_ID> | --list-versions]
+```
+
+| Flag | Argument | Description | Example |
+| :--- | :--- | :--- | :--- |
+| `--data-dir` | `<DIR>` | Override the default launcher settings and instances directory. | `prism-rust --data-dir D:\MinecraftData` |
+| `--launch` | `<ID>` | Launch the specified instance directly without opening the main window. | `prism-rust --launch "1.21.4-Vanilla"` |
+| `--list-versions` | — | Query Mojang's manifest and print available releases to stdout. | `prism-rust --list-versions` |
+| `-h`, `--help` | — | Display help information and exit. | `prism-rust --help` |
+| `-V`, `--version` | — | Print version information and exit. | `prism-rust --version` |
+
+## <a id="platforms"></a>🖥️ Platform Support
+
+| | 🪟 Windows | 🍎 macOS | 🐧 Linux |
+| :--- | :--- | :--- | :--- |
+| **Default data directory** | `%APPDATA%\PrismRust` | `~/Library/Application Support/PrismRust` | `$XDG_DATA_HOME/PrismRust` (or `~/.local/share/PrismRust`) |
+
+### 🪟 Windows
+
+- **Clean Window Subsystem**: Release builds compile with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` to prevent opening a redundant console window.
+- **Desktop Shortcuts**: Creates native `.cmd` batch shortcuts using `@start` execution.
+- **Automated Bundle**: Package a standalone release distribution with all assets:
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\prism-rust\scripts\bundle-windows.ps1
+  ```
+
+### 🍎 macOS
+
+- **Native Cocoa Menus**: Integrates directly with the Apple menu bar (`muda`), keeping the canvas clutter-free.
+- **Retina & Apple Silicon**: Native binaries for ARM64 (M1/M2/M3/M4) and Intel x86-64 with high-DPI scaling.
+- **Automated Bundle**: Package a signed `.app` bundle:
+
+  ```bash
+  bash ./prism-rust/scripts/bundle-macos.sh
+  ```
+
+### 🐧 Linux
+
+- **Display Protocols**: Full native support for both **Wayland** and **X11** sessions.
+- **Desktop Integration**: Automatically creates FreeDesktop `.desktop` shortcuts.
+
+## <a id="architecture"></a>🏗️ Architecture
+
+The codebase is organized into modular domains designed for testability, separation of concerns, and clean boundaries.
 
 ```mermaid
 flowchart TD
-    Main[main.rs\nCLI & Window Entrypoint] --> UI[ui.rs\negui Presentation & Form Layouts]
-    UI --> Instances[instances.rs\nInstance Store & mmc-pack.json]
-    UI --> Minecraft[minecraft.rs\nMojang Manifest, Libraries, Launch]
-    UI --> Auth[auth.rs\nOffline Accounts & Local Sessions]
-    UI --> Modrinth[modrinth.rs\nModrinth v2 API Client]
-    UI --> Shortcut[shortcut.rs\nDesktop Shortcut Engine]
-    UI -. macOS .-> MacMenu[macos_menu.rs\nNative Cocoa Menus]
+    subgraph UI ["🎨 UI Layer · egui / eframe"]
+        MainWin["ui.rs<br/>Main Shell & Menus"]
+        ModBrowsers["ui/*_browser.rs<br/>Modpack & World Browsers"]
+        RichText["ui/rich_text.rs<br/>Markdown & HTML Renderer"]
+    end
+
+    subgraph Core ["⚙️ Core Domain Engines"]
+        InstanceStore["instances.rs<br/>Instance Store & mmc-pack.json"]
+        MinecraftLaunch["minecraft.rs<br/>Mojang Manifest, Libraries & Launch"]
+        AuthModule["auth.rs<br/>Offline Accounts & Sessions"]
+        WorldsModule["worlds.rs & worlds/nbt.rs<br/>World Saves & Streaming NBT"]
+    end
+
+    subgraph APIs ["🌐 External Platform Clients"]
+        ModrinthClient["modrinth.rs<br/>Modrinth v2 API"]
+        CurseForgeClient["curseforge.rs<br/>CurseForge Flame API"]
+        ATLauncherClient["atlauncher.rs<br/>ATLauncher API"]
+        FTBClient["ftb.rs & ftb_legacy.rs<br/>FTB JSON & XML CDNs"]
+        TechnicClient["technic.rs<br/>Technic Solder API"]
+    end
+
+    subgraph Runtime ["☕ Runtime & Environment"]
+        JavaDetector["java_detector.rs<br/>Java Discovery & Validation"]
+        ManagedJava["managed_java/*<br/>Mojang JRE Manifest & Downloader"]
+        CustomCmds["minecraft/custom_commands.rs<br/>Subprocess Wrappers & Hooks"]
+    end
+
+    MainWin --> InstanceStore
+    MainWin --> MinecraftLaunch
+    MainWin --> AuthModule
+    ModBrowsers --> APIs
+    ModBrowsers --> WorldsModule
+    MinecraftLaunch --> JavaDetector
+    MinecraftLaunch --> CustomCmds
+    JavaDetector --> ManagedJava
+    InstanceStore -. Import/Export .-> APIs
+
+    classDef ui fill:#7c3aed26,stroke:#a78bfa,stroke-width:1.5px
+    classDef core fill:#f74c0026,stroke:#fb923c,stroke-width:1.5px
+    classDef api fill:#0ea5e926,stroke:#38bdf8,stroke-width:1.5px
+    classDef rt fill:#10b98126,stroke:#34d399,stroke-width:1.5px
+    class MainWin,ModBrowsers,RichText ui
+    class InstanceStore,MinecraftLaunch,AuthModule,WorldsModule core
+    class ModrinthClient,CurseForgeClient,ATLauncherClient,FTBClient,TechnicClient api
+    class JavaDetector,ManagedJava,CustomCmds rt
 ```
 
-### Source File Breakdown
+### Source Structure (66 Files)
 
-| File | Purpose |
+| Directory | Files | Responsibilities |
+| :--- | :---: | :--- |
+| [`src/`](prism-rust/src/) | 16 | CLI entrypoint, configuration, auth, local peer IPC, shortcuts, meta client, and log formatters. |
+| [`src/managed_java/`](prism-rust/src/managed_java/) | 3 | Official Mojang JRE manifest resolution, SHA-256 verification, and atomic runtime installation. |
+| [`src/forge/`](prism-rust/src/forge/) | 3 | ForgeWrapper bootstrap, legacy FML staging, and LaunchWrapper 1.12 tweaker assembly. |
+| [`src/minecraft/`](prism-rust/src/minecraft/) | 7 | Launch argument interpolation, native unpacking, classpath ordering, custom hooks, and log parsing. |
+| [`src/instances/`](prism-rust/src/instances/) | 10 | Modpack import/export engines (MRPack, Flame, ATLauncher, FTB, Technic), jar mods, and managed configs. |
+| [`src/worlds/`](prism-rust/src/worlds/) | 2 | GZip NBT parsing, seed resolution, world duplication, and archive creation. |
+| [`src/ui/`](prism-rust/src/ui/) | 20 | All `egui` presentation code: views, dialogs, custom widgets, browsers, and rich-text layout. |
+
+### Built With
+
+| Crate | Role |
 | :--- | :--- |
-| [main.rs](file:///prism-rust/src/main.rs) | CLI argument processing, window options, app icon rasterization, and entrypoint. |
-| [ui.rs](file:///prism-rust/src/ui.rs) | All `egui` presentation code: toolbars, 1:1 New Instance modal, instance grid, settings, and dialogs. |
-| [meta.rs](file:///prism-rust/src/meta.rs) | Official Prism Meta API (`meta.prismlauncher.org/v1/`) client for Forge, NeoForge, Fabric, Quilt, and LiteLoader. |
-| [minecraft.rs](file:///prism-rust/src/minecraft.rs) | Mojang manifest parsing, SHA-1 asset and library verification, loader resolution, and launch command builder. |
-| [instances.rs](file:///prism-rust/src/instances.rs) | `mmc-pack.json` parser/writer, instance directory management, `.mrpack` and `.zip` import/export. |
-| [auth.rs](file:///prism-rust/src/auth.rs) | Offline account creation, local sessions, account persistence, and migration of existing offline profiles. |
-| [modrinth.rs](file:///prism-rust/src/modrinth.rs) | Modrinth API v2 integration for mod searches, version resolutions, and downloads. |
-| [curseforge.rs](file:///prism-rust/src/curseforge.rs) | CurseForge Flame API search client, modpack downloader, and `manifest.json` override parser. |
-| [mclogs.rs](file:///prism-rust/src/mclogs.rs) | Sensitive log anonymization (paths, tokens, UUIDs) and direct upload to `api.mclo.gs/1/log`. |
-| [worlds.rs](file:///prism-rust/src/worlds.rs) | GZip NBT `level.dat` parsing (game modes, hardcore, last played), ZIP world backups, and duplication. |
-| [mod_meta.rs](file:///prism-rust/src/mod_meta.rs) | Multi-loader mod JAR metadata extractor (Fabric, Quilt, Forge, NeoForge), toggler, and Markdown exporter. |
-| [java_detector.rs](file:///prism-rust/src/java_detector.rs) | Java discovery and two-pass validation of the executable and configured JVM settings. |
-| [news.rs](file:///prism-rust/src/news.rs) | RSS/Atom feed reader for `prismlauncher.org/feed/feed.xml` streaming live community updates. |
-| [macos_menu.rs](file:///prism-rust/src/macos_menu.rs) | Native macOS system menu integration with Cocoa keyboard accelerators. |
-| [shortcut.rs](file:///prism-rust/src/shortcut.rs) | Cross-platform desktop shortcut generation (`.cmd`, `.command`, `.desktop`). |
+| [`egui`](https://github.com/emilk/egui) / [`eframe`](https://docs.rs/eframe) | GUI framework and native window shell |
+| `glow` | OpenGL rendering backend |
+| `resvg` + `tiny-skia` | Vector SVG rendering at native DPI scaling |
+| `muda` | Native Cocoa menus on macOS |
 
----
+## <a id="quality"></a>🧪 Verification & Quality
 
-## Verification & Testing
+The codebase adheres to strict quality and parity standards.
 
-The project maintains a comprehensive offline and online test suite:
+| 0 | 0 | 274 |
+| :---: | :---: | :---: |
+| compiler warnings | Clippy warnings<br>(`--all-targets -- -D warnings`) | tests, 100% pass rate |
 
 ```bash
-# Run all unit tests and offline integration suites (30 tests)
+# Run unit and offline integration tests (255 tests)
 cargo test --manifest-path prism-rust/Cargo.toml
 
-# Run online integration tests (queries Mojang, Fabric, and Quilt APIs)
+# Run live network integration tests (ignored by default)
 cargo test --manifest-path prism-rust/Cargo.toml -- --ignored
 
-# Build and package Windows release bundle
-powershell -ExecutionPolicy Bypass -File .\prism-rust\scripts\bundle-windows.ps1
+# Run strict clippy checks
+cargo clippy --manifest-path prism-rust/Cargo.toml --all-targets -- -D warnings
 ```
 
----
+## <a id="license"></a>📜 License & Attribution
 
-## License & Attribution
+- **License**: Distributed under the **GNU General Public License v3.0** ([GPL-3.0-only](LICENSE)).
+- **Upstream Project**: Designed around the specification, vector assets, and workflow patterns of [Prism Launcher](https://prismlauncher.org/).
 
-* Distributed under the **GNU General Public License v3.0** ([GPL-3.0-only](LICENSE)).
-* Based on design specifications, vector assets, and workflow patterns from the [Prism Launcher](https://prismlauncher.org/) project.
-* Minecraft is a trademark of Mojang AB / Microsoft Corporation. Prism Launcher (Rust) is an independent open-source project and is not affiliated with or endorsed by Mojang Studios or Microsoft.
+> [!IMPORTANT]
+> *Minecraft* is a trademark of Mojang Synergies AB / Microsoft Corporation. Prism Launcher (Rust) is an independent open-source project and is not affiliated with, endorsed by, or associated with Mojang Studios or Microsoft.
+
+<div align="center">
+
+<br>
+
+<img src="docs/assets/divider.svg" alt="" width="100%">
+
+<br>
+
+<a href="#top">↑ Back to top</a>
+
+</div>

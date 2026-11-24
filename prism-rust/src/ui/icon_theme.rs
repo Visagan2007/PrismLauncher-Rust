@@ -74,6 +74,7 @@ const GLYPHS: &[ThemeGlyph] = theme_glyphs![
     "star",
     "status-bad",
     "status-good",
+    "status-running",
     "status-yellow",
     "tag",
     "viewfolder",

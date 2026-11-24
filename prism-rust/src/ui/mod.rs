@@ -24,7 +24,7 @@ use crate::instances::{GameWindow, Instance, PreparedFlamePack, Store};
 use crate::local_peer::LocalPeer;
 #[cfg(target_os = "macos")]
 use crate::macos_menu::NativeMenu;
-use crate::minecraft::{self, LaunchCommands, LaunchSettings, LaunchTarget, Version};
+use crate::minecraft::{self, GameProcessState, LaunchCommands, LaunchSettings, LaunchTarget, Version};
 use crate::modrinth;
 use crate::shortcut;
 
@@ -393,12 +393,16 @@ struct Preferences {
     #[serde(default = "default_detach_dialogs", alias = "DetachDialogs")]
     pub detach_dialogs: bool,
     last_instance: String,
+    #[serde(alias = "LastUsedGroupForNewInstance")]
+    last_new_instance_group: String,
     // General
     instance_sorting: String,
     instance_renaming: String,
     check_updates: bool,
     update_interval: String,
     instances_folder: String,
+    #[serde(alias = "TemplateDir")]
+    template_folder: String,
     #[serde(alias = "FTBAppInstancesPath", skip_serializing_if = "Option::is_none")]
     ftb_app_instances_path: Option<PathBuf>,
     mods_folder: String,
@@ -499,11 +503,13 @@ impl Default for Preferences {
             hide_instance_toolbar: false,
             detach_dialogs: default_detach_dialogs(),
             last_instance: String::new(),
+            last_new_instance_group: String::new(),
             instance_sorting: "By name".into(),
             instance_renaming: "Ask what to do".into(),
             check_updates: true,
             update_interval: "Every 24 hours".into(),
             instances_folder: "instances".into(),
+            template_folder: "instance-template".into(),
             ftb_app_instances_path: None,
             mods_folder: "mods".into(),
             icons_folder: "icons".into(),
@@ -692,7 +698,14 @@ enum Event {
     ManagedJavaFinished(u64, Result<crate::java_detector::JavaRuntime>),
     #[allow(dead_code)]
     Log(String),
-    Exited(Result<()>),
+    GameProcess(String, GameProcessState),
+    Exited(String, Result<()>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TileBadge {
+    Running,
+    Crashed,
 }
 
 #[derive(Clone, Copy)]
@@ -796,6 +809,7 @@ struct NewForm {
     icon_search: String,
 
     // Custom tab:
+    use_instance_template: bool,
     version: String,
     search: String,
     filter_releases: bool,
@@ -840,6 +854,7 @@ impl Default for NewForm {
             last_suggested_name: String::new(),
             show_icon_picker: false,
             icon_search: String::new(),
+            use_instance_template: true,
             version: String::new(),
             search: String::new(),
             filter_releases: true,
@@ -985,9 +1000,17 @@ enum Dialog {
     Settings(SettingPage),
     Edit(Instance, EditPage, NotesDraft),
     Demo(Instance, DemoNameDraft),
+    GroupIcon {
+        group: String,
+        icon: String,
+        search: String,
+        keys: Vec<String>,
+    },
     Text(Action, Instance, String, bool, String),
     Copy(CopyForm),
     Delete(Instance),
+    RenameGroup { group: String, name: String, focus: bool },
+    DeleteGroup(String),
     About(AboutTab),
     Export(PackExportForm),
 }
@@ -1116,104 +1139,104 @@ pub(super) struct Artwork {
 impl Artwork {
     fn new(ctx: &Context) -> Self {
         const GLYPHS: &[(&str, &[u8])] = &[
-            ("new", include_bytes!("../assets/icons/new.svg")),
+            ("new", include_bytes!("../../assets/icons/new.svg")),
             (
                 "viewfolder",
-                include_bytes!("../assets/icons/viewfolder.svg"),
+                include_bytes!("../../assets/icons/viewfolder.svg"),
             ),
-            ("settings", include_bytes!("../assets/icons/settings.svg")),
-            ("help", include_bytes!("../assets/icons/help.svg")),
-            ("accounts", include_bytes!("../assets/icons/accounts.svg")),
-            ("news", include_bytes!("../assets/icons/news.svg")),
-            ("launch", include_bytes!("../assets/icons/launch.svg")),
-            ("about", include_bytes!("../assets/icons/about.svg")),
+            ("settings", include_bytes!("../../assets/icons/settings.svg")),
+            ("help", include_bytes!("../../assets/icons/help.svg")),
+            ("accounts", include_bytes!("../../assets/icons/accounts.svg")),
+            ("news", include_bytes!("../../assets/icons/news.svg")),
+            ("launch", include_bytes!("../../assets/icons/launch.svg")),
+            ("about", include_bytes!("../../assets/icons/about.svg")),
             (
                 "instance-settings",
-                include_bytes!("../assets/icons/instance-settings.svg"),
+                include_bytes!("../../assets/icons/instance-settings.svg"),
             ),
-            ("tag", include_bytes!("../assets/icons/tag.svg")),
-            ("export", include_bytes!("../assets/icons/export.svg")),
-            ("copy", include_bytes!("../assets/icons/copy.svg")),
-            ("delete", include_bytes!("../assets/icons/delete.svg")),
-            ("log", include_bytes!("../assets/icons/log.svg")),
-            ("notes", include_bytes!("../assets/icons/notes.svg")),
+            ("tag", include_bytes!("../../assets/icons/tag.svg")),
+            ("export", include_bytes!("../../assets/icons/export.svg")),
+            ("copy", include_bytes!("../../assets/icons/copy.svg")),
+            ("delete", include_bytes!("../../assets/icons/delete.svg")),
+            ("log", include_bytes!("../../assets/icons/log.svg")),
+            ("notes", include_bytes!("../../assets/icons/notes.svg")),
             (
                 "screenshots",
-                include_bytes!("../assets/icons/screenshots.svg"),
+                include_bytes!("../../assets/icons/screenshots.svg"),
             ),
             (
                 "resourcepacks",
-                include_bytes!("../assets/icons/resourcepacks.svg"),
+                include_bytes!("../../assets/icons/resourcepacks.svg"),
             ),
             (
                 "shaderpacks",
-                include_bytes!("../assets/icons/shaderpacks.svg"),
+                include_bytes!("../../assets/icons/shaderpacks.svg"),
             ),
             (
                 "loadermods",
-                include_bytes!("../assets/icons/loadermods.svg"),
+                include_bytes!("../../assets/icons/loadermods.svg"),
             ),
-            ("worlds", include_bytes!("../assets/icons/worlds.svg")),
-            ("java", include_bytes!("../assets/icons/java.svg")),
+            ("worlds", include_bytes!("../../assets/icons/worlds.svg")),
+            ("java", include_bytes!("../../assets/icons/java.svg")),
             (
                 "appearance",
-                include_bytes!("../assets/icons/appearance.svg"),
+                include_bytes!("../../assets/icons/appearance.svg"),
             ),
-            ("refresh", include_bytes!("../assets/icons/refresh.svg")),
-            ("shortcut", include_bytes!("../assets/icons/shortcut.svg")),
-            ("checkupdate", include_bytes!("../assets/icons/checkupdate.svg")),
-            ("rename", include_bytes!("../assets/icons/rename.svg")),
-            ("centralmods", include_bytes!("../assets/icons/centralmods.svg")),
-            ("minecraft", include_bytes!("../assets/icons/minecraft.svg")),
-            ("default", include_bytes!("../assets/icons/prismlauncher.svg")),
-            ("prismlauncher", include_bytes!("../assets/icons/prismlauncher.svg")),
-            ("grass", include_bytes!("../assets/icons/grass.svg")),
-            ("dirt", include_bytes!("../assets/icons/dirt.svg")),
-            ("stone", include_bytes!("../assets/icons/stone.svg")),
-            ("planks", include_bytes!("../assets/icons/planks.svg")),
-            ("brick", include_bytes!("../assets/icons/brick.svg")),
-            ("diamond", include_bytes!("../assets/icons/diamond.svg")),
-            ("gold", include_bytes!("../assets/icons/gold.svg")),
-            ("iron", include_bytes!("../assets/icons/iron.svg")),
-            ("creeper", include_bytes!("../assets/icons/creeper.svg")),
-            ("squarecreeper", include_bytes!("../assets/icons/squarecreeper.svg")),
-            ("tnt", include_bytes!("../assets/icons/tnt.svg")),
-            ("steve", include_bytes!("../assets/icons/steve.svg")),
-            ("herobrine", include_bytes!("../assets/icons/herobrine.svg")),
-            ("enderpearl", include_bytes!("../assets/icons/enderpearl.svg")),
-            ("enderman", include_bytes!("../assets/icons/enderman.svg")),
-            ("chicken", include_bytes!("../assets/icons/chicken.svg")),
-            ("bee", include_bytes!("../assets/icons/bee.svg")),
-            ("bee_legacy", include_bytes!("../assets/icons/bee_legacy.svg")),
-            ("fox", include_bytes!("../assets/icons/fox.svg")),
-            ("fox_legacy", include_bytes!("../assets/icons/fox_legacy.svg")),
-            ("skeleton", include_bytes!("../assets/icons/skeleton.svg")),
-            ("meat", include_bytes!("../assets/icons/meat.svg")),
-            ("gear", include_bytes!("../assets/icons/gear.svg")),
-            ("netherstar", include_bytes!("../assets/icons/netherstar.svg")),
-            ("magitech", include_bytes!("../assets/icons/magitech.svg")),
-            ("fabricmc", include_bytes!("../assets/icons/fabricmc.svg")),
-            ("quiltmc", include_bytes!("../assets/icons/quiltmc.svg")),
-            ("neoforged", include_bytes!("../assets/icons/neoforged.svg")),
-            ("modrinth", include_bytes!("../assets/icons/modrinth.svg")),
-            ("flame", include_bytes!("../assets/icons/flame.svg")),
-            ("ftb_logo", include_bytes!("../assets/icons/ftb_logo.svg")),
-            ("atlauncher", include_bytes!("../assets/icons/atlauncher.svg")),
-            ("technic", include_bytes!("../assets/icons/technic.svg")),
-            ("star", include_bytes!("../assets/icons/star.svg")),
-            ("cat", include_bytes!("../assets/icons/cat.svg")),
-            ("language", include_bytes!("../assets/icons/language.svg")),
-            ("externaltools", include_bytes!("../assets/icons/externaltools.svg")),
-            ("proxy", include_bytes!("../assets/icons/proxy.svg")),
-            ("status-bad", include_bytes!("../assets/icons/status-bad.svg")),
-            ("status-good", include_bytes!("../assets/icons/status-good.svg")),
-            ("status-yellow", include_bytes!("../assets/icons/status-yellow.svg")),
-            ("bug", include_bytes!("../assets/icons/bug.svg")),
-            ("server", include_bytes!("../assets/icons/server.svg")),
-            ("datapacks", include_bytes!("../assets/icons/datapacks.svg")),
-            ("discord", include_bytes!("../assets/icons/discord.svg")),
-            ("reddit-alien", include_bytes!("../assets/icons/reddit-alien.svg")),
-            ("matrix", include_bytes!("../assets/icons/matrix.svg")),
+            ("refresh", include_bytes!("../../assets/icons/refresh.svg")),
+            ("shortcut", include_bytes!("../../assets/icons/shortcut.svg")),
+            ("checkupdate", include_bytes!("../../assets/icons/checkupdate.svg")),
+            ("rename", include_bytes!("../../assets/icons/rename.svg")),
+            ("centralmods", include_bytes!("../../assets/icons/centralmods.svg")),
+            ("minecraft", include_bytes!("../../assets/icons/minecraft.svg")),
+            ("default", include_bytes!("../../assets/icons/prismlauncher.svg")),
+            ("prismlauncher", include_bytes!("../../assets/icons/prismlauncher.svg")),
+            ("grass", include_bytes!("../../assets/icons/grass.svg")),
+            ("dirt", include_bytes!("../../assets/icons/dirt.svg")),
+            ("stone", include_bytes!("../../assets/icons/stone.svg")),
+            ("planks", include_bytes!("../../assets/icons/planks.svg")),
+            ("brick", include_bytes!("../../assets/icons/brick.svg")),
+            ("diamond", include_bytes!("../../assets/icons/diamond.svg")),
+            ("gold", include_bytes!("../../assets/icons/gold.svg")),
+            ("iron", include_bytes!("../../assets/icons/iron.svg")),
+            ("creeper", include_bytes!("../../assets/icons/creeper.svg")),
+            ("squarecreeper", include_bytes!("../../assets/icons/squarecreeper.svg")),
+            ("tnt", include_bytes!("../../assets/icons/tnt.svg")),
+            ("steve", include_bytes!("../../assets/icons/steve.svg")),
+            ("herobrine", include_bytes!("../../assets/icons/herobrine.svg")),
+            ("enderpearl", include_bytes!("../../assets/icons/enderpearl.svg")),
+            ("enderman", include_bytes!("../../assets/icons/enderman.svg")),
+            ("chicken", include_bytes!("../../assets/icons/chicken.svg")),
+            ("bee", include_bytes!("../../assets/icons/bee.svg")),
+            ("bee_legacy", include_bytes!("../../assets/icons/bee_legacy.svg")),
+            ("fox", include_bytes!("../../assets/icons/fox.svg")),
+            ("fox_legacy", include_bytes!("../../assets/icons/fox_legacy.svg")),
+            ("skeleton", include_bytes!("../../assets/icons/skeleton.svg")),
+            ("meat", include_bytes!("../../assets/icons/meat.svg")),
+            ("gear", include_bytes!("../../assets/icons/gear.svg")),
+            ("netherstar", include_bytes!("../../assets/icons/netherstar.svg")),
+            ("magitech", include_bytes!("../../assets/icons/magitech.svg")),
+            ("fabricmc", include_bytes!("../../assets/icons/fabricmc.svg")),
+            ("quiltmc", include_bytes!("../../assets/icons/quiltmc.svg")),
+            ("neoforged", include_bytes!("../../assets/icons/neoforged.svg")),
+            ("modrinth", include_bytes!("../../assets/icons/modrinth.svg")),
+            ("flame", include_bytes!("../../assets/icons/flame.svg")),
+            ("ftb_logo", include_bytes!("../../assets/icons/ftb_logo.svg")),
+            ("atlauncher", include_bytes!("../../assets/icons/atlauncher.svg")),
+            ("technic", include_bytes!("../../assets/icons/technic.svg")),
+            ("star", include_bytes!("../../assets/icons/star.svg")),
+            ("cat", include_bytes!("../../assets/icons/cat.svg")),
+            ("language", include_bytes!("../../assets/icons/language.svg")),
+            ("externaltools", include_bytes!("../../assets/icons/externaltools.svg")),
+            ("proxy", include_bytes!("../../assets/icons/proxy.svg")),
+            ("status-bad", include_bytes!("../../assets/icons/status-bad.svg")),
+            ("status-good", include_bytes!("../../assets/icons/status-good.svg")),
+            ("status-yellow", include_bytes!("../../assets/icons/status-yellow.svg")),
+            ("bug", include_bytes!("../../assets/icons/bug.svg")),
+            ("server", include_bytes!("../../assets/icons/server.svg")),
+            ("datapacks", include_bytes!("../../assets/icons/datapacks.svg")),
+            ("discord", include_bytes!("../../assets/icons/discord.svg")),
+            ("reddit-alien", include_bytes!("../../assets/icons/reddit-alien.svg")),
+            ("matrix", include_bytes!("../../assets/icons/matrix.svg")),
         ];
         let mut glyphs: HashMap<&'static str, TextureHandle> = GLYPHS
             .iter()
@@ -1222,14 +1245,18 @@ impl Artwork {
         if let Some(disabled) = Self::load_svg(
             ctx,
             "grass-disabled",
-            include_bytes!("../assets/icons/grass.svg"),
+            include_bytes!("../../assets/icons/grass.svg"),
             true,
         ) {
             glyphs.insert("grass-disabled", disabled);
         }
         const PIXEL_GLYPHS: &[(&str, &[u8])] = &[
-            ("cat", include_bytes!("../assets/icons/cat.png")),
-            ("noaccount", include_bytes!("../assets/icon-themes/noaccount.png")),
+            ("cat", include_bytes!("../../assets/icons/cat.png")),
+            ("noaccount", include_bytes!("../../assets/icon-themes/noaccount.png")),
+            (
+                "status-running",
+                include_bytes!("../../assets/icon-themes/status-running.png"),
+            ),
         ];
         for &(name, bytes) in PIXEL_GLYPHS {
             if let Ok(img) = image::load_from_memory(bytes) {
@@ -1262,7 +1289,7 @@ impl Artwork {
             &mut pixmap.as_mut(),
         );
         if grayscale {
-            for rgba in pixmap.data_mut().chunks_exact_mut(4) {
+            for rgba in pixmap.data_mut().as_chunks_mut::<4>().0 {
                 let luminance = (11 * u16::from(rgba[0]) + 16 * u16::from(rgba[1]) + 5 * u16::from(rgba[2])) / 32;
                 rgba[..3].fill(luminance as u8);
             }
@@ -1404,6 +1431,7 @@ pub struct Launcher {
     instances: Vec<Instance>,
     accounts: Vec<Account>,
     collapsed: HashSet<String>,
+    group_icons: HashMap<String, String>,
     selected: Option<String>,
     preferences: Preferences,
     versions: Vec<Version>,
@@ -1420,6 +1448,7 @@ pub struct Launcher {
     log: VecDeque<String>,
     log_sink: LogSink,
     launcher_cancel: Option<Arc<AtomicBool>>,
+    instance_badges: HashMap<String, TileBadge>,
     selected_editor: Option<String>,
     instance_commands_draft: Option<InstanceCommandsDraft>,
     instance_java_draft: Option<InstanceJavaDraft>,
@@ -1487,6 +1516,7 @@ impl Launcher {
             instances: Vec::new(),
             accounts: Vec::new(),
             collapsed: HashSet::new(),
+            group_icons: HashMap::new(),
             selected: None,
             versions: Vec::new(),
             versions_loading: false,
@@ -1502,6 +1532,7 @@ impl Launcher {
             log: VecDeque::new(),
             log_sink: LogSink::default(),
             launcher_cancel: None,
+            instance_badges: HashMap::new(),
             selected_editor: None,
             instance_commands_draft: None,
             instance_java_draft: None,
@@ -1700,7 +1731,7 @@ impl Launcher {
         self.io_cache.invalidate();
         self.artwork.clear_custom_cache();
         match self.store.list_with_group_visibility() {
-            Ok((mut instances, collapsed)) => {
+            Ok((mut instances, collapsed, icons)) => {
                 let preferences = self.settings_backup.as_ref().unwrap_or(&self.preferences);
                 if preferences.instance_sorting == "By last launched" {
                     instances.sort_by_cached_key(|instance| {
@@ -1710,8 +1741,15 @@ impl Launcher {
                         Reverse(timestamp)
                     });
                 }
+                if !self.instance_badges.is_empty() {
+                    let current: HashSet<_> =
+                        instances.iter().map(|instance| instance.id.as_str()).collect();
+                    self.instance_badges
+                        .retain(|id, _| current.contains(id.as_str()));
+                }
                 self.instances = instances;
                 self.collapsed = collapsed;
+                self.group_icons = icons;
                 if self.selected_instance().is_none() {
                     self.selected = self.instances.first().map(|instance| instance.id.clone());
                 }
@@ -1978,6 +2016,7 @@ impl Launcher {
         settings.demo = demo_name.is_some();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.launcher_cancel = Some(cancelled.clone());
+        self.instance_badges.remove(&instance.id);
         let profiler_msg = if let Some(p) = &self.selected_profiler {
             format!(" with {p}")
         } else {
@@ -1998,14 +2037,25 @@ impl Launcher {
                     auth::session(&root, uuid.as_deref().context("No account selected")?)
                 };
                 session.and_then(|session| {
-                    minecraft::launch(&root, &instance, &settings, &session, &cancelled, |line| {
-                        if sink.push(line) {
-                            ctx.request_repaint_after(LOG_REPAINT_INTERVAL);
-                        }
-                    })
+                    minecraft::launch_with_game_state(
+                        &root,
+                        &instance,
+                        &settings,
+                        &session,
+                        &cancelled,
+                        |line| {
+                            if sink.push(line) {
+                                ctx.request_repaint_after(LOG_REPAINT_INTERVAL);
+                            }
+                        },
+                        |state| {
+                            let _ = tx.send(Event::GameProcess(instance.id.clone(), state));
+                            ctx.request_repaint();
+                        },
+                    )
                 })
             });
-            let _ = tx.send(Event::Exited(result));
+            let _ = tx.send(Event::Exited(instance.id, result));
             ctx.request_repaint();
         });
     }
@@ -2173,7 +2223,21 @@ impl Launcher {
                         self.log_sink.drain_into(&mut self.log);
                     }
                 }
-                Event::Exited(result) => {
+                Event::GameProcess(instance, state) => match state {
+                    GameProcessState::Started => {
+                        self.instance_badges.insert(instance, TileBadge::Running);
+                    }
+                    GameProcessState::Exited { success: true } => {
+                        self.instance_badges.remove(&instance);
+                    }
+                    GameProcessState::Exited { success: false } => {
+                        self.instance_badges.insert(instance, TileBadge::Crashed);
+                    }
+                },
+                Event::Exited(instance, result) => {
+                    if self.instance_badges.get(&instance) == Some(&TileBadge::Running) {
+                        self.instance_badges.remove(&instance);
+                    }
                     // Pick up the last lines written just before the game exited.
                     self.log_sink.drain_into(&mut self.log);
                     let cancelled = self
@@ -2344,6 +2408,11 @@ impl Launcher {
         self.store.root.join(if trimmed.is_empty() { fallback } else { trimmed })
     }
 
+    fn instance_template_directory(&self) -> Option<PathBuf> {
+        let path = self.preferences.template_folder.trim();
+        (!path.is_empty()).then(|| self.store.root.join(path))
+    }
+
     fn open_configured_folder(&mut self, configured: &str, fallback: &str) {
         let target = self.configured_folder(configured, fallback);
         if let Err(error) = fs::create_dir_all(&target) {
@@ -2356,30 +2425,8 @@ impl Launcher {
     fn act(&mut self, ctx: &Context, action: Action) {
         match action {
             Action::New => {
-                let group = self
-                    .selected_instance()
-                    .map(|instance| instance.group.clone())
-                    .unwrap_or_default();
-                let latest_release = self
-                    .versions
-                    .iter()
-                    .find(|v| v.kind == "release")
-                    .map(|v| v.id.clone())
-                    .unwrap_or_default();
-                let initial_name = latest_release.clone();
-                self.dialog = Some(Dialog::New(NewForm {
-                    group,
-                    version: latest_release,
-                    name: initial_name,
-                    flame: self
-                        .curseforge_client()
-                        .map(FlameBrowser::new)
-                        .map_err(|error| format!("{error:#}")),
-                    ..Default::default()
-                }));
-                if self.versions.is_empty() {
-                    self.load_versions(ctx);
-                }
+                let group = self.preferences.last_new_instance_group.clone();
+                self.open_new_instance(ctx, group);
             }
             Action::Settings => {
                 self.settings_backup = Some(self.preferences.clone());
@@ -2820,8 +2867,15 @@ impl Launcher {
             }
             ui.close_menu();
         }
-        if self.folder_item(ui, "viewfolder", "Templates").clicked() {
-            self.open_subfolder("templates");
+        let template = self.instance_template_directory();
+        if ui.add_enabled_ui(template.is_some(), |ui| {
+            self.folder_item(ui, "viewfolder", "Templates").clicked()
+        }).inner && let Some(directory) = template {
+            if let Err(error) = fs::create_dir_all(&directory) {
+                self.show_error(error.into());
+            } else {
+                self.open(&directory);
+            }
             ui.close_menu();
         }
         if self.folder_item(ui, "viewfolder", "Instance Icons").clicked() {
@@ -3544,6 +3598,24 @@ impl Launcher {
         );
     }
 
+    fn open_new_instance(&mut self, ctx: &Context, group: String) {
+        let version = self.versions.iter()
+            .find(|version| version.kind == "release")
+            .map(|version| version.id.clone())
+            .unwrap_or_default();
+        self.dialog = Some(Dialog::New(NewForm {
+            group,
+            name: version.clone(),
+            version,
+            flame: self.curseforge_client().map(FlameBrowser::new)
+                .map_err(|error| format!("{error:#}")),
+            ..Default::default()
+        }));
+        if self.versions.is_empty() {
+            self.load_versions(ctx);
+        }
+    }
+
     fn instance_grid(&mut self, ui: &mut Ui) {
         let fill = ui.visuals().extreme_bg_color;
         Frame::new()
@@ -3551,11 +3623,7 @@ impl Launcher {
             .show(ui, |ui| {
                 if self.instances.is_empty() {
                     let (grid_rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
-                    resp.context_menu(|ui| {
-                        ui.add_enabled(false, egui::Label::new(RichText::new("Prism Launcher").strong()));
-                        ui.separator();
-                        self.action_item(ui, "Create instance...", Action::New);
-                    });
+                    resp.context_menu(|ui| self.instance_grid_menu(ui, None));
                     let padding = 10.0;
                     let background = if ui.visuals().dark_mode {
                         Color32::WHITE
@@ -3598,6 +3666,8 @@ impl Launcher {
                     }
                     return;
                 }
+                let background = ui.interact(ui.max_rect(), ui.id().with("grid_background"), Sense::click());
+                background.context_menu(|ui| self.instance_grid_menu(ui, None));
                 egui::ScrollArea::vertical()
                     .id_salt("instances_grid_scroll")
                     .auto_shrink([false, false])
@@ -3620,7 +3690,18 @@ impl Launcher {
                             for (group, indices) in grouped {
                                 let collapsed = self.collapsed.contains(&group);
                                 let label = if group.is_empty() { "Ungrouped" } else { &group };
-                                if instance_group_header(ui, label, collapsed).clicked() {
+                                let group_icon = self.group_icons.get(&group);
+                                let response = instance_group_header(
+                                    ui, label, collapsed, group_icon.is_some(), |ui, rect| {
+                                        if let Some(icon) = group_icon {
+                                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                                            child.set_clip_rect(ui.clip_rect().intersect(rect));
+                                            self.artwork.instance_icon(&mut child, &self.store.root, icon, rect.width());
+                                        }
+                                    },
+                                );
+                                response.context_menu(|ui| self.instance_grid_menu(ui, Some(&group)));
+                                if response.clicked() {
                                     match self.store.set_group_collapsed(&group, !collapsed) {
                                         Ok(()) if collapsed => {
                                             self.collapsed.remove(&group);
@@ -3634,18 +3715,54 @@ impl Launcher {
                                 if collapsed {
                                     continue;
                                 }
-                                for row in indices.chunks(columns) {
-                                    ui.horizontal_top(|ui| {
-                                        for &index in row {
-                                            self.instance_tile(ui, index, tile_width);
-                                        }
-                                    });
-                                }
+                                ui.scope_builder(egui::UiBuilder::new().id_salt(("group_body", &group)).sense(Sense::click()), |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    for row in indices.chunks(columns) {
+                                        ui.horizontal_top(|ui| {
+                                            for &index in row {
+                                                self.instance_tile(ui, index, tile_width);
+                                            }
+                                        });
+                                    }
+                                }).response.context_menu(|ui| self.instance_grid_menu(ui, Some(&group)));
                                 ui.add_space(6.0);
                             }
                         });
                     });
             });
+    }
+
+    fn instance_grid_menu(&mut self, ui: &mut Ui, group: Option<&str>) {
+        let label = match group {
+            None => "Prism Launcher",
+            Some("") => "Ungrouped",
+            Some(name) => name,
+        };
+        ui.add_enabled(false, egui::Label::new(RichText::new(label).strong()));
+        ui.separator();
+        if ui.button("Create instance").clicked() {
+            let group = group.filter(|group| !group.is_empty())
+                .unwrap_or(&self.preferences.last_new_instance_group);
+            self.open_new_instance(ui.ctx(), group.to_owned());
+            ui.close_menu();
+        }
+        let Some(group) = group.filter(|group| !group.is_empty()) else { return };
+        if ui.button("Delete group").clicked() {
+            self.dialog = Some(Dialog::DeleteGroup(group.to_owned()));
+            ui.close_menu();
+        }
+        if ui.button("Rename group").clicked() {
+            self.dialog = Some(Dialog::RenameGroup { group: group.to_owned(), name: group.to_owned(), focus: true });
+            ui.close_menu();
+        }
+        if ui.button("Change group icon").clicked() {
+            self.choose_group_icon(group);
+            ui.close_menu();
+        }
+        if self.group_icons.contains_key(group) && ui.button("Delete group icon").clicked() {
+            self.remove_group_icon(group);
+            ui.close_menu();
+        }
     }
 
     fn instance_tile(&mut self, ui: &mut Ui, index: usize, tile_width: f32) {
@@ -3697,6 +3814,24 @@ impl Launcher {
             }
             let position = label_rect.center() - name.rect.center().to_vec2();
             content.painter().galley(position, name, text);
+            if let Some(badge) = self.instance_badges.get(&instance.id) {
+                let key = match badge {
+                    TileBadge::Running => "status-running",
+                    TileBadge::Crashed => "status-bad",
+                };
+                if let Some(icon) = self.artwork.glyphs.get(key) {
+                    let badge_rect = egui::Rect::from_min_size(
+                        rect.right_top() - vec2(24.0, 0.0),
+                        Vec2::splat(24.0),
+                    );
+                    content.painter().image(
+                        icon.id(),
+                        badge_rect,
+                        egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            }
         }
 
         response.widget_info(|| {
@@ -4123,6 +4258,9 @@ impl Launcher {
             Dialog::Edit(instance, page, notes) => {
                 self.edit(ui, instance, page, notes, body_height)
             }
+            Dialog::GroupIcon { group, icon, search, keys } => {
+                self.group_icon_picker(ui, group, icon, search, keys)
+            }
             Dialog::Text(action, instance, value, focus, search) => {
                 if matches!(action, Action::Icon) {
                     ui.horizontal(|ui| {
@@ -4342,6 +4480,48 @@ impl Launcher {
                 }
                 !cancel
             }
+            Dialog::RenameGroup { group, name, focus } => {
+                ui.label("Enter a new group name.");
+                let input = ui.add(egui::TextEdit::singleline(name).desired_width(ui.available_width()));
+                if *focus && !ui.is_sizing_pass() {
+                    input.request_focus();
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), input.id) {
+                        let end = egui::text::CCursor::new(name.chars().count());
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::default(), end)));
+                        state.store(ui.ctx(), input.id);
+                    }
+                    *focus = false;
+                }
+                let (ok, cancel) = dialog_buttons(ui, |ui| {
+                    (ui.button("OK").clicked(), ui.button("Cancel").clicked())
+                });
+                if ok || pressed_enter(ui, &input) {
+                    match self.store.rename_group(group, name) {
+                        Ok(()) => {
+                            self.reload();
+                            return false;
+                        }
+                        Err(error) => self.show_error(error.context("Cannot rename group")),
+                    }
+                }
+                !cancel
+            }
+            Dialog::DeleteGroup(group) => {
+                ui.label(format!("Are you sure you want to delete the group '{group}'?"));
+                let (yes, no) = dialog_buttons(ui, |ui| {
+                    (ui.button("Yes").clicked(), ui.button("No").clicked())
+                });
+                if yes {
+                    match self.store.delete_group(group) {
+                        Ok(()) => {
+                            self.reload();
+                            return false;
+                        }
+                        Err(error) => self.show_error(error),
+                    }
+                }
+                !no
+            }
             Dialog::About(tab) => {
                 ui.vertical_centered(|ui| {
                     self.artwork
@@ -4410,6 +4590,7 @@ impl Launcher {
                 "edit-instance",
                 true,
             ),
+            Dialog::GroupIcon { .. } => ("Pick Icon".into(), "group-icon", true),
             Dialog::Text(action, _, _, _, _) => (
                 match action {
                     Action::Rename => "Rename Instance",
@@ -4424,6 +4605,8 @@ impl Launcher {
             Dialog::Copy(_) => ("Copy Instance".into(), "copy-instance", true),
             Dialog::Demo(..) => ("Choose Demo Player Name".into(), "demo-name", false),
             Dialog::Delete(_) => ("Delete Instance".into(), "delete-instance", false),
+            Dialog::RenameGroup { .. } => ("Rename group".into(), "rename-group", false),
+            Dialog::DeleteGroup(_) => ("Delete group".into(), "delete-group", false),
             Dialog::About(_) => ("About Prism Launcher".into(), "about", false),
             Dialog::Export(form) => (
                 match form.format() {
@@ -4717,6 +4900,86 @@ impl Launcher {
         }
     }
 
+    fn choose_group_icon(&mut self, group: &str) {
+        let folder = self.configured_folder(&self.preferences.icons_folder, "icons");
+        let custom = fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|entry| {
+            let path = entry.path();
+            if !entry.file_type().ok()?.is_file() || path.extension()? != "png" {
+                return None;
+            }
+            Some(path.file_stem()?.to_str()?.to_owned())
+        });
+        let mut keys: Vec<_> = SELECTABLE_ICONS.iter().map(|&key| key.to_owned()).chain(custom).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        self.dialog = Some(Dialog::GroupIcon {
+            group: group.to_owned(),
+            icon: self.group_icons.get(group).cloned().unwrap_or_default(),
+            search: String::new(),
+            keys,
+        });
+    }
+
+    fn remove_group_icon(&mut self, group: &str) {
+        self.save_group_icon(group, "");
+    }
+
+    fn save_group_icon(&mut self, group: &str, icon: &str) -> bool {
+        match self.store.set_group_icon(group, icon) {
+            Ok(()) => {
+                if icon.is_empty() {
+                    self.group_icons.remove(group);
+                } else {
+                    self.group_icons.insert(group.to_owned(), icon.to_owned());
+                }
+                true
+            }
+            Err(error) => {
+                self.show_error(error.context("Saving group icon"));
+                false
+            }
+        }
+    }
+
+    fn group_icon_picker(&mut self, ui: &mut Ui, group: &str, icon: &mut String, search: &mut String, keys: &[String]) -> bool {
+        ui.add(egui::TextEdit::singleline(search).hint_text("Search Icons..."));
+        ui.separator();
+        let search = search.to_lowercase();
+        let mut accepted = false;
+        let visible: Vec<_> = keys.iter().filter(|key| key.to_lowercase().contains(&search)).collect();
+        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+            let size = 65.0;
+            let cols = (ui.available_width() / (size + ui.spacing().item_spacing.x)).max(1.0) as usize;
+            for row in visible.chunks(cols) {
+                ui.horizontal(|ui| {
+                    for &key in row {
+                        let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+                        let selected = *icon == *key;
+                        if selected || response.hovered() {
+                            let fill = if selected { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.hovered.bg_fill };
+                            ui.painter().rect_filled(rect, 4.0, fill);
+                        }
+                        if ui.is_rect_visible(rect) {
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Center)));
+                            child.add_space(4.0);
+                            self.artwork.instance_icon(&mut child, &self.store.root, key, 36.0);
+                            child.add(egui::Label::new(key).truncate());
+                        }
+                        if response.clicked() || response.double_clicked() {
+                            icon.clone_from(key);
+                            accepted |= response.double_clicked();
+                        }
+                    }
+                });
+            }
+        });
+        let (ok, cancel) = dialog_buttons(ui, |ui| (
+            ui.add_enabled(!icon.is_empty(), egui::Button::new("OK")).clicked(),
+            ui.button("Cancel").clicked(),
+        ));
+        !cancel && (!(ok || accepted) || !self.save_group_icon(group, icon))
+    }
+
     fn new_instance(&mut self, ui: &mut Ui, form: &mut NewForm, body_height: f32) -> bool {
         let mut enter = false;
         let mut configure_curseforge = false;
@@ -4857,7 +5120,8 @@ impl Launcher {
         ui.add_space(4.0);
 
         // Body: Fixed Left Sidebar + Right Content Area
-        let tab_body_height = (body_height - 125.0).max(250.0);
+        let template_height = if form.tab == NewInstanceTab::Custom { 22.0 } else { 0.0 };
+        let tab_body_height = (body_height - 125.0).max(250.0) - template_height;
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), tab_body_height),
             Layout::left_to_right(Align::Min),
@@ -5034,6 +5298,27 @@ impl Launcher {
             NewInstanceTab::Technic => form.technic.install_selection().is_some(),
         };
 
+        let template = if form.tab == NewInstanceTab::Custom {
+            let directory = self.instance_template_directory().filter(|path| path.is_dir());
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 22.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    let mut selected = directory.is_some() && form.use_instance_template;
+                    let checkbox = ui.add_enabled(
+                        directory.is_some(),
+                        egui::Checkbox::new(&mut selected, "Use instance template"),
+                    );
+                    if checkbox.changed() {
+                        form.use_instance_template = selected;
+                    }
+                    checkbox.on_disabled_hover_text("Template directory does not exist.");
+                },
+            );
+            directory
+        } else {
+            None
+        };
         let (help, cancel, ok) = dialog_buttons_3(ui, |ui| {
             let help = ui.button("Help").clicked();
             let cancel = ui.button("Cancel").clicked();
@@ -5061,6 +5346,10 @@ impl Launcher {
         }
         if !(ok || ready && enter) {
             return true;
+        }
+        if self.preferences.last_new_instance_group != form.group {
+            self.preferences.last_new_instance_group.clone_from(&form.group);
+            self.save_preferences();
         }
 
         if form.tab == NewInstanceTab::Import {
@@ -5157,8 +5446,9 @@ impl Launcher {
         }
 
         let loader = form.mod_loader.uid().map(|uid| (uid, form.loader_version.trim()));
+        let template = template.as_deref().filter(|_| form.use_instance_template);
         let result = self.store.create_with_loader(
-            form.name.trim(), &form.group, form.version.trim(), &form.icon, loader,
+            form.name.trim(), &form.group, form.version.trim(), &form.icon, loader, template,
         );
         match result {
             Ok(instance) => {
@@ -5677,6 +5967,7 @@ impl Launcher {
                         ui.end_row();
                     };
                     folder_row(ui, "Instances:", &mut self.preferences.instances_folder);
+                    folder_row(ui, "Instance Template:", &mut self.preferences.template_folder);
                     folder_row(ui, "Mods:", &mut self.preferences.mods_folder);
                     folder_row(ui, "Icons:", &mut self.preferences.icons_folder);
                     folder_row(ui, "Auto Java Download:", &mut self.preferences.auto_java_folder);
@@ -8308,7 +8599,13 @@ fn page_tab<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, value: T, label: 
     }
 }
 
-fn instance_group_header(ui: &mut Ui, label: &str, collapsed: bool) -> Response {
+fn instance_group_header(
+    ui: &mut Ui,
+    label: &str,
+    collapsed: bool,
+    has_icon: bool,
+    paint_icon: impl FnOnce(&mut Ui, egui::Rect),
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 29.0), Sense::click());
     let painter = ui.painter().with_clip_rect(rect);
     let center = rect.min + vec2(11.0, 15.0);
@@ -8319,11 +8616,20 @@ fn instance_group_header(ui: &mut Ui, label: &str, collapsed: bool) -> Response 
         [vec2(-6.0, -3.0), vec2(0.0, 3.0), vec2(6.0, -3.0)]
     };
     painter.add(egui::Shape::line(path.map(|offset| center + offset).into(), Stroke::new(1.5_f32, color)));
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let icon_size = ui.fonts(|fonts| fonts.row_height(&font)) * 1.2;
+    if has_icon && ui.is_rect_visible(rect) {
+        paint_icon(ui, egui::Rect::from_min_size(
+            pos2(rect.left() + 25.0, center.y - icon_size * 0.5),
+            vec2(icon_size, icon_size),
+        ));
+    }
+    let text_offset = if has_icon { 25.0 + icon_size + 3.0 } else { 25.0 };
     let text = painter.text(
-        rect.min + vec2(25.0, 15.0),
+        rect.min + vec2(text_offset, 15.0),
         Align2::LEFT_CENTER,
         label,
-        egui::TextStyle::Body.resolve(ui.style()),
+        font,
         color,
     );
     if text.right() + 8.0 < rect.right() {
@@ -8848,6 +9154,148 @@ mod shell_layout_tests {
     use egui::containers::panel::PanelState;
 
     #[test]
+    fn group_icon_chooser_and_header_follow_persisted_selection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        store.create("A world", "Worlds", "1.21.1", "grass")?;
+        store.set_group_icon("Worlds", "creeper")?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.choose_group_icon("Worlds");
+        assert!(matches!(&launcher.dialog, Some(Dialog::GroupIcon { icon, keys, .. })
+            if icon == "creeper" && keys.iter().any(|key| key == "creeper")));
+        launcher.dialog = None;
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+        let render = |launcher: &mut Launcher| {
+            ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| launcher.instance_grid(ui));
+            })
+        };
+        let icon = launcher.artwork.base_glyphs["creeper"].id();
+        let has_icon = |output: egui::FullOutput| {
+            output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(rect) if rect.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == icon)))
+        };
+        assert!(has_icon(render(&mut launcher)));
+        launcher.remove_group_icon("Worlds");
+        assert!(!has_icon(render(&mut launcher)));
+        assert!(launcher.store.list_with_group_visibility()?.2.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn custom_template_uses_the_saved_folder_and_is_checked_by_default() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let default = launcher.store.root.join("instance-template");
+        assert_eq!(launcher.instance_template_directory(), Some(default.clone()));
+        assert!(!default.exists());
+        assert!(NewForm::default().use_instance_template);
+        launcher.preferences.template_folder = "fixtures/world template".to_owned();
+        launcher.preferences.write(&launcher.store.root)?;
+        launcher.preferences = Preferences::read(&launcher.store.root)?;
+        assert_eq!(
+            launcher.instance_template_directory(),
+            Some(launcher.store.root.join("fixtures/world template"))
+        );
+        launcher.preferences.template_folder.clear();
+        assert_eq!(launcher.instance_template_directory(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_template_checkbox_controls_what_creation_copies() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let template = store.root.join("instance-template");
+        fs::create_dir(&template)?;
+        fs::write(template.join("options.txt"), "music:0.5")?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 650.0));
+        let mut render = |form: &mut NewForm, events| {
+            ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, form, 555.0));
+            })
+        };
+        let find = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            }).with_context(|| format!("Missing {label}"))
+        };
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        for (name, copy) in [("Omit template", false), ("Use template", true)] {
+            let mut form = NewForm {
+                version: "1.21.1".into(),
+                name: name.into(),
+                name_customized: true,
+                ..Default::default()
+            };
+            let _ = render(&mut form, vec![]);
+            let output = render(&mut form, vec![]);
+            if !copy {
+                let checkbox = find(&output, "Use instance template")?;
+                let _ = render(&mut form, vec![egui::Event::PointerMoved(checkbox), click(checkbox, true)]);
+                let _ = render(&mut form, vec![click(checkbox, false)]);
+                assert!(!form.use_instance_template);
+            }
+            let ok = find(&output, "OK")?;
+            let _ = render(&mut form, vec![egui::Event::PointerMoved(ok), click(ok, true)]);
+            let _ = render(&mut form, vec![click(ok, false)]);
+        }
+        let instances = launcher.store.list()?;
+        assert_eq!(instances.len(), 2);
+        for instance in instances {
+            assert_eq!(instance.game_dir().join("options.txt").is_file(), instance.name == "Use template");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grid_context_actions_follow_the_clicked_region() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        store.create("Fixture instance", "Worlds", "1.21.1", "default")?;
+        store.set_group_icon("Worlds", "grass")?;
+        for (pos, expected, excluded) in [
+            (pos2(80.0, 18.0), "Rename group", "Rename"),
+            (pos2(250.0, 70.0), "Delete group icon", "Rename"),
+            (pos2(40.0, 65.0), "Rename", "Rename group"),
+            (pos2(250.0, 400.0), "Create instance", "Rename group"),
+        ] {
+            let ctx = Context::default();
+            let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().to_owned())?);
+            let mut render = |events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(640.0, 500.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().frame(Frame::new()).show(ctx, |ui| launcher.instance_grid(ui));
+            });
+            let right_button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let _ = render(Vec::new());
+            let _ = render(vec![egui::Event::PointerMoved(pos), right_button(true)]);
+            let _ = render(vec![right_button(false)]);
+            let menu = render(Vec::new());
+            let has_label = |label: &str| menu.shapes.iter().any(|item| {
+                matches!(&item.shape, egui::Shape::Text(text) if text.galley.job.text == label)
+            });
+            assert!(has_label(expected), "Missing {expected} at {pos:?}");
+            assert!(!has_label(excluded), "Unexpected {excluded} at {pos:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ungrouped_instances_show_a_header_and_name_only_selection() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::new(root.path().to_owned())?;
@@ -8883,7 +9331,7 @@ mod shell_layout_tests {
         let collapsed = render(vec![]);
         assert!(!collapsed.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(text)
             if text.galley.job.text == "Parity Fixture")));
-        let (_, saved_visibility) = Store::new(root.path().to_owned())?.list_with_group_visibility()?;
+        let (_, saved_visibility, _) = Store::new(root.path().to_owned())?.list_with_group_visibility()?;
         assert!(saved_visibility.contains(""));
         Ok(())
     }
@@ -9192,6 +9640,54 @@ mod shell_layout_tests {
         );
         assert_eq!(launcher.preferences.flame_key_override, key);
         assert!(launcher.curseforge_client().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn instance_tile_badge_follows_child_state_and_uses_the_top_right_corner() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let instance = store.create("Badge fixture", "", "1.21.1", "grass")?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let running = launcher.artwork.glyphs["status-running"].id();
+        let crashed = launcher.artwork.glyphs["status-bad"].id();
+        let id = Id::new(("instance_tile", &instance.id));
+
+        for (state, expected) in [
+            (None, None),
+            (Some(GameProcessState::Started), Some(running)),
+            (
+                Some(GameProcessState::Exited { success: false }),
+                Some(crashed),
+            ),
+            (Some(GameProcessState::Exited { success: true }), None),
+        ] {
+            if let Some(state) = state {
+                launcher.tx.send(Event::GameProcess(instance.id.clone(), state))?;
+            }
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                launcher.events(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0));
+            });
+            let tile = ctx.read_response(id).expect("Tile response").rect;
+            let badges: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if [running, crashed].contains(&mesh.texture_id) => {
+                    Some((mesh.texture_id, mesh.calc_bounds()))
+                }
+                _ => None,
+            }).collect();
+            let bounds =
+                egui::Rect::from_min_size(tile.right_top() - vec2(24.0, 0.0), Vec2::splat(24.0));
+            assert_eq!(badges, expected.map(|key| (key, bounds)).as_slice());
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+        launcher.launcher_cancel = Some(cancelled);
+        launcher.tx.send(Event::GameProcess(instance.id.clone(), GameProcessState::Started))?;
+        launcher.tx.send(Event::Exited(instance.id, Err(anyhow::anyhow!("Cancellation fixture"))))?;
+        launcher.events(&ctx);
+        assert!(launcher.instance_badges.is_empty());
         Ok(())
     }
 

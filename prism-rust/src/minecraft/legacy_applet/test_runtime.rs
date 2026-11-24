@@ -212,6 +212,7 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
                             began_installation.store(true, Ordering::Relaxed);
                         }
                     },
+                    |_| {},
                     |managed, _| {
                         assert_eq!(managed, managed_root);
                         Vec::new()

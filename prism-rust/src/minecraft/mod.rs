@@ -471,6 +471,7 @@ pub fn loader_versions(loader_uid: &str, minecraft_version: &str) -> Result<Vec<
     meta_client.fetch_compatible_versions(loader_uid, minecraft_version)
 }
 
+#[cfg(test)]
 pub fn launch(
     root: &Path,
     instance: &Instance,
@@ -479,6 +480,24 @@ pub fn launch(
     cancelled: &AtomicBool,
     notify: impl Fn(String),
 ) -> Result<()> {
+    launch_with_game_state(root, instance, settings, session, cancelled, notify, |_| {})
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GameProcessState {
+    Started,
+    Exited { success: bool },
+}
+
+pub(crate) fn launch_with_game_state(
+    root: &Path,
+    instance: &Instance,
+    settings: &LaunchSettings,
+    session: &Session,
+    cancelled: &AtomicBool,
+    notify: impl Fn(String),
+    game_state: impl Fn(GameProcessState),
+) -> Result<()> {
     launch_with_java_discovery(
         root,
         instance,
@@ -486,10 +505,12 @@ pub fn launch(
         session,
         cancelled,
         notify,
+        game_state,
         discover_java_runtimes,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_with_java_discovery(
     root: &Path,
     instance: &Instance,
@@ -497,6 +518,7 @@ fn launch_with_java_discovery(
     session: &Session,
     cancelled: &AtomicBool,
     notify: impl Fn(String),
+    game_state: impl Fn(GameProcessState),
     discover_java: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
 ) -> Result<()> {
     ensure!(
@@ -815,7 +837,7 @@ fn launch_with_java_discovery(
         notify(format!("Launching Minecraft {}…", details.id));
         (command, java)
     };
-    run_game(command, log.try_clone()?, cancelled, &notify)?;
+    run_game(command, log.try_clone()?, cancelled, &notify, &game_state)?;
     let game_hook = CommandContext {
         java: &java,
         ..hook
@@ -2143,9 +2165,12 @@ fn run_game(
     log: File,
     cancelled: &AtomicBool,
     notify: &impl Fn(String),
+    game_state: &impl Fn(GameProcessState),
 ) -> Result<()> {
     const POLL: Duration = Duration::from_millis(100);
+    check_cancelled(cancelled)?;
     let mut child = ChildGuard(command.spawn().context("Start Minecraft Java process")?);
+    game_state(GameProcessState::Started);
     let stdout = child.0.stdout.take().context("Open Minecraft stdout")?;
     let stderr = child.0.stderr.take().context("Open Minecraft stderr")?;
     let (tx, rx) = mpsc::sync_channel(256);
@@ -2193,7 +2218,10 @@ fn run_game(
             if let Some(status) = child.0.try_wait().context("Check on Minecraft")? {
                 // The game is gone. Its output normally ends with it; if a stray
                 // descendant still holds the pipes, stop waiting after a grace period.
-                let exited = *exited_at.get_or_insert_with(Instant::now);
+                let exited = *exited_at.get_or_insert_with(|| {
+                    game_state(GameProcessState::Exited { success: status.success() });
+                    Instant::now()
+                });
                 if !streams_open || exited.elapsed() >= OUTPUT_DRAIN_GRACE {
                     break Ok(status);
                 }
@@ -2855,10 +2883,22 @@ fn main() -> std::io::Result<()> {
         let temporary = NamedTempFile::new().unwrap();
         let log = temporary.reopen().unwrap();
         let received = std::cell::RefCell::new(Vec::new());
-        run_game(command, log, &AtomicBool::new(false), &|line| {
-            received.borrow_mut().push(line);
-        })
+        let states = std::cell::RefCell::new(Vec::new());
+        run_game(
+            command,
+            log,
+            &AtomicBool::new(false),
+            &|line| received.borrow_mut().push(line),
+            &|state| states.borrow_mut().push(state),
+        )
         .unwrap();
+        assert_eq!(
+            states.into_inner(),
+            [
+                GameProcessState::Started,
+                GameProcessState::Exited { success: true },
+            ],
+        );
         let mut lines = received.into_inner();
         lines.sort_unstable();
         assert_eq!(lines, ["Minecraft 1.20.1 uses 2048 MB", "stderr"]);
@@ -3054,7 +3094,7 @@ fn main() -> std::io::Result<()> {
             .stderr(Stdio::piped());
         let log = NamedTempFile::new().unwrap().reopen().unwrap();
         let started = Instant::now();
-        run_game(command, log, &AtomicBool::new(false), &|_| {}).unwrap();
+        run_game(command, log, &AtomicBool::new(false), &|_| {}, &|_| {}).unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(6),
             "run_game waited for the stray process: {:?}",
@@ -3078,23 +3118,42 @@ fn main() -> std::io::Result<()> {
                 thread::sleep(Duration::from_millis(300));
                 cancelled.store(true, Ordering::Relaxed);
             });
-            run_game(command, log, &cancelled, &|_| {}).unwrap_err()
+            run_game(command, log, &cancelled, &|_| {}, &|_| {}).unwrap_err()
         });
         assert_eq!(error.to_string(), "Launch was canceled");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn failing_game_reports_its_exit_status_and_flushes_the_log() {
+        #[cfg(unix)]
         let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", "echo crash-report; exit 3"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        command.args(["-c", "echo crash-report; exit 3"]);
+        #[cfg(windows)]
+        let mut command = Command::new("cmd");
+        #[cfg(windows)]
+        command.args(["/D", "/C", "echo crash-report&exit /B 3"]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let temporary = NamedTempFile::new().unwrap();
         let log = temporary.reopen().unwrap();
-        let error = run_game(command, log, &AtomicBool::new(false), &|_| {}).unwrap_err();
+        let states = std::cell::RefCell::new(Vec::new());
+        let error = run_game(
+            command,
+            log,
+            &AtomicBool::new(false),
+            &|_| {},
+            &|state| states.borrow_mut().push(state),
+        )
+        .unwrap_err();
+        assert_eq!(
+            states.into_inner(),
+            [
+                GameProcessState::Started,
+                GameProcessState::Exited { success: false },
+            ],
+        );
         assert!(error.to_string().contains("exited with"), "{error}");
         assert_eq!(
             fs::read_to_string(temporary.path()).unwrap(),

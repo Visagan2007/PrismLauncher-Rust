@@ -1,31 +1,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod archive_input;
-mod atlauncher;
-mod auth;
-mod commandline;
-pub mod curseforge;
-mod forge;
-mod ftb;
-mod ftb_legacy;
-mod instances;
-pub mod java_detector;
-#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
-mod managed_java;
-mod java_version;
-mod local_peer;
-#[cfg(target_os = "macos")]
-mod macos_menu;
-pub mod mclogs;
-pub mod meta;
-mod minecraft;
-pub mod mod_meta;
-mod modrinth;
-pub mod news;
-mod shortcut;
-mod technic;
+pub mod forge;
+pub mod instances;
+pub mod java;
+pub mod minecraft;
+pub mod platform;
+pub mod services;
+pub mod system;
 mod ui;
 pub mod worlds;
+
+// Crate-root re-exports for backward compatibility and clean cross-crate access
+pub use java::{java_detector, java_version};
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+pub use java::managed_java;
+pub use platform::{atlauncher, curseforge, ftb, ftb_legacy, mod_meta, modrinth, technic};
+pub use services::{mclogs, meta, news};
+pub use system::{archive_input, auth, commandline, local_peer, shortcut};
+#[cfg(target_os = "macos")]
+pub use system::macos_menu;
 
 use std::{io::Write, path::Path};
 

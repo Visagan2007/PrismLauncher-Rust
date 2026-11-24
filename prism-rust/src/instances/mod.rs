@@ -416,10 +416,13 @@ impl Store {
 
     #[cfg(test)]
     pub fn list(&self) -> Result<Vec<Instance>> {
-        self.list_with_group_visibility().map(|(instances, _)| instances)
+        self.list_with_group_visibility().map(|(instances, _, _)| instances)
     }
 
-    pub(crate) fn list_with_group_visibility(&self) -> Result<(Vec<Instance>, HashSet<String>)> {
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn list_with_group_visibility(
+        &self,
+    ) -> Result<(Vec<Instance>, HashSet<String>, HashMap<String, String>)> {
         self.check_instances_dir()?;
         let groups = self.read_groups()?;
         let membership = groups.membership();
@@ -454,12 +457,16 @@ impl Store {
                 instance.id.clone(),
             )
         });
-        Ok((instances, groups.into_collapsed_names()))
+        let icons = groups.groups.iter()
+            .filter(|(name, data)| !name.is_empty() && is_instance_id(&data.icon))
+            .map(|(name, data)| (name.clone(), data.icon.clone()))
+            .collect();
+        Ok((instances, groups.into_collapsed_names(), icons))
     }
 
     #[cfg(test)]
     pub fn create(&self, name: &str, group: &str, version: &str, icon: &str) -> Result<Instance> {
-        self.create_with_loader(name, group, version, icon, None)
+        self.create_with_loader(name, group, version, icon, None, None)
     }
 
     pub(crate) fn create_with_loader(
@@ -469,6 +476,7 @@ impl Store {
         version: &str,
         icon: &str,
         loader: Option<(&str, &str)>,
+        template: Option<&Path>,
     ) -> Result<Instance> {
         validate_label("Instance name", name)?;
         validate_label("Minecraft version", version)?;
@@ -482,6 +490,19 @@ impl Store {
         let _lock = self.lock()?;
         let staging = self.stage()?;
         initialize_instance(staging.path(), name, version, icon, loader)?;
+        if let Some(template) = template {
+            let result = (|| {
+                let metadata = fs::symlink_metadata(template)?;
+                ensure!(metadata.is_dir() && plain_copy_entry(&metadata), "Expected a regular template directory");
+                let source = template.canonicalize()?;
+                ensure!(
+                    !self.instances.starts_with(&source),
+                    "The template directory cannot contain the instance store"
+                );
+                copy_directory(&source, &staging.path().join("minecraft"))
+            })();
+            result.with_context(|| format!("Copy instance template from {}", template.display()))?;
+        }
         self.commit(staging.path(), name, group)
     }
 
@@ -927,6 +948,19 @@ impl Store {
         Ok(groups)
     }
 
+    pub(crate) fn set_group_icon(&self, name: &str, icon: &str) -> Result<()> {
+        ensure!(!name.is_empty(), "Ungrouped cannot have an instance group icon");
+        ensure!(icon.is_empty() || is_instance_id(icon), "Invalid instance group icon");
+        let _lock = self.lock()?;
+        let mut groups = self.read_groups()?;
+        let group = groups.groups.get_mut(name).context("Instance group no longer exists")?;
+        if group.icon != icon {
+            group.icon = icon.to_owned();
+            self.write_groups(&groups)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_group_collapsed(&self, name: &str, collapsed: bool) -> Result<()> {
         let _lock = self.lock()?;
         let mut groups = self.read_groups()?;
@@ -976,6 +1010,33 @@ impl Store {
 
     fn write_groups(&self, groups: &Groups) -> Result<()> {
         write_atomic(&self.root.join(GROUPS), &serde_json::to_vec_pretty(groups)?)
+    }
+
+    pub(crate) fn rename_group(&self, old_name: &str, new_name: &str) -> Result<()> {
+        let new_name = new_name.split_whitespace().collect::<Vec<_>>().join(" ");
+        ensure!(!old_name.is_empty(), "Ungrouped cannot be renamed.");
+        ensure!(!new_name.is_empty(), "Cannot set empty name.");
+        if old_name == new_name {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let mut groups = self.read_groups()?;
+        let folded = new_name.to_lowercase();
+        ensure!(
+            !groups.groups.keys().any(|name| name != old_name && name.to_lowercase() == folded),
+            "Group already exists. :/"
+        );
+        let group = groups.groups.remove(old_name).context("Instance group no longer exists")?;
+        groups.groups.insert(new_name, group);
+        self.write_groups(&groups)
+    }
+
+    pub(crate) fn delete_group(&self, name: &str) -> Result<()> {
+        ensure!(!name.is_empty(), "Ungrouped cannot be deleted.");
+        let _lock = self.lock()?;
+        let mut groups = self.read_groups()?;
+        groups.groups.remove(name).context("Instance group no longer exists")?;
+        self.write_groups(&groups)
     }
 }
 
@@ -1319,13 +1380,18 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
         let relative = child.file_name();
         let source_path = child.path();
         let destination_path = destination.join(relative);
-        let kind = child.file_type()?;
-        if kind.is_dir() {
+        let metadata = child.metadata()?;
+        ensure!(
+            plain_copy_entry(&metadata),
+            "Cannot copy linked file or directory {}",
+            source_path.display()
+        );
+        if metadata.is_dir() {
             fs::create_dir(&destination_path)?;
             copy_directory(&source_path, &destination_path)?;
         } else {
             ensure!(
-                kind.is_file(),
+                metadata.is_file(),
                 "Cannot copy non-regular file {}",
                 source_path.display()
             );
@@ -1333,6 +1399,18 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn plain_copy_entry(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    !metadata.is_symlink()
 }
 
 fn safe_zip_path<R: Read>(item: &zip::read::ZipFile<'_, R>) -> Result<PathBuf> {
@@ -1693,6 +1771,35 @@ mod tests {
     }
 
     #[test]
+    fn renaming_and_deleting_groups_preserve_member_instances() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let first = store.create("First", "Worlds", "1.21.1", "default")?;
+        let second = store.create("Second", "Other", "1.21.1", "default")?;
+        store.set_group_icon("Worlds", "grass")?;
+        store.set_group_collapsed("Worlds", true)?;
+
+        assert!(store.rename_group("Worlds", " other ").is_err());
+        assert!(store.rename_group("Worlds", "  ").is_err());
+        store.rename_group("Worlds", "WORLDS")?;
+        store.rename_group("WORLDS", " Old   worlds ")?;
+        let (instances, hidden, icons) = store.list_with_group_visibility()?;
+        assert_eq!(instances.iter().find(|instance| instance.id == first.id).unwrap().group, "Old worlds");
+        assert!(hidden.contains("Old worlds"));
+        assert_eq!(icons.get("Old worlds").map(String::as_str), Some("grass"));
+
+        assert!(store.delete_group("").is_err());
+        store.delete_group("Old worlds")?;
+        let (instances, hidden, icons) = store.list_with_group_visibility()?;
+        assert!(instances.iter().any(|instance| instance.id == first.id && instance.group.is_empty()));
+        assert!(instances.iter().any(|instance| instance.id == second.id && instance.group == "Other"));
+        assert!(hidden.is_empty());
+        assert!(icons.is_empty());
+        assert!(first.path.is_dir());
+        Ok(())
+    }
+
+    #[test]
     fn group_visibility_survives_restart_and_preserves_prism_metadata() -> Result<()> {
         let root = tempfile::tempdir()?;
         fs::write(root.path().join(GROUPS), r#"{
@@ -1701,7 +1808,8 @@ mod tests {
             "ungrouped":{"hidden":true,"retained":42}
         }"#)?;
         let store = Store::new(root.path().to_owned())?;
-        let (_, collapsed) = store.list_with_group_visibility()?;
+        let (_, collapsed, icons) = store.list_with_group_visibility()?;
+        assert_eq!(icons.get("Worlds").map(String::as_str), Some("grass"));
         assert!(collapsed.contains("Worlds"));
         assert!(collapsed.contains(""));
         store.set_group_collapsed("Worlds", false)?;
@@ -1711,6 +1819,72 @@ mod tests {
         assert_eq!(metadata["ungrouped"]["retained"], 42);
         let reopened = Store::new(root.path().to_owned())?;
         assert!(reopened.list_with_group_visibility()?.1.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn group_icons_round_trip_without_changing_other_group_data() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let instance = store.create("A World", "Worlds", "1.21.1", "grass")?;
+        store.set_group_collapsed("Worlds", true)?;
+        store.set_group_icon("Worlds", "creeper")?;
+        assert!(store.set_group_icon("Worlds", "../invalid").is_err());
+        assert!(store.set_group_icon("", "grass").is_err());
+        assert!(store.set_group_icon("missing", "grass").is_err());
+
+        let reopened = Store::new(root.path().to_owned())?;
+        let (instances, collapsed, icons) = reopened.list_with_group_visibility()?;
+        assert_eq!(instances[0].id, instance.id);
+        assert_eq!(instances[0].group, "Worlds");
+        assert!(collapsed.contains("Worlds"));
+        assert_eq!(icons.get("Worlds").map(String::as_str), Some("creeper"));
+        reopened.set_group_icon("Worlds", "")?;
+        assert!(store.list_with_group_visibility()?.2.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn custom_creation_copies_only_template_contents_to_the_game_directory() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let template = directory.path().join("instance-template");
+        fs::create_dir_all(template.join("config"))?;
+        fs::create_dir(template.join("empty"))?;
+        fs::write(template.join("config/fixture.toml"), "fixture")?;
+        fs::write(template.join(CONFIG), "not a launcher config")?;
+
+        let instance = store.create_with_loader(
+            "With template", "Fixtures", "1.21.1", "grass", None, Some(&template),
+        )?;
+        assert_eq!(fs::read_to_string(instance.game_dir().join("config/fixture.toml"))?, "fixture");
+        assert!(instance.game_dir().join("empty").is_dir());
+        assert_eq!(fs::read_to_string(instance.game_dir().join(CONFIG))?, "not a launcher config");
+        assert_eq!(read_config(&instance.path)?.get("name").as_deref(), Some("With template"));
+
+        let plain = store.create("Without template", "", "1.21.1", "grass")?;
+        assert_eq!(fs::read_dir(plain.game_dir())?.count(), 0);
+        for source in [directory.path(), &template.join("missing")] {
+            assert!(store.create_with_loader("Unsafe", "", "1.21.1", "grass", None, Some(source)).is_err());
+            assert_eq!(store.list()?.len(), 2);
+        }
+        assert!(!fs::read_dir(store.instances_dir())?.any(|entry| entry.is_ok_and(|entry| {
+            entry.file_name().to_string_lossy().starts_with(".prism-rust-stage-")
+        })));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_creation_rejects_template_links_without_publish() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().join("launcher"))?;
+        let template = directory.path().join("template");
+        fs::create_dir(&template)?;
+        fs::write(template.join("file.txt"), "fixture")?;
+        std::os::unix::fs::symlink(directory.path(), template.join("link"))?;
+        assert!(store.create_with_loader("Linked", "", "1.21.1", "grass", None, Some(&template)).is_err());
+        assert!(store.list()?.is_empty());
         Ok(())
     }
 
@@ -1766,7 +1940,7 @@ mod tests {
             ("NeoForge", "1.21.1", "net.neoforged", "21.1.169"),
             ("LiteLoader", "1.12.2", "com.mumfrey.liteloader", "1.12.2-SNAPSHOT"),
         ] {
-            let instance = store.create_with_loader(name, "", game, "default", Some((uid, version)))?;
+            let instance = store.create_with_loader(name, "", game, "default", Some((uid, version)), None)?;
             let pack: Value = serde_json::from_slice(&fs::read(instance.path.join(PACK))?)?;
             assert_eq!(pack["components"], json!([
                 {"uid": "net.minecraft", "version": game, "important": true},
@@ -1775,7 +1949,7 @@ mod tests {
         }
 
         for loader in [("not.a.loader", "1"), ("net.minecraftforge", "")] {
-            assert!(store.create_with_loader("Invalid", "", "1.21.1", "default", Some(loader)).is_err());
+            assert!(store.create_with_loader("Invalid", "", "1.21.1", "default", Some(loader), None).is_err());
         }
         assert_eq!(store.list()?.len(), 5);
         Ok(())

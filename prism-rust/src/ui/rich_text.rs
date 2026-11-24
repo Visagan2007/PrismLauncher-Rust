@@ -84,6 +84,10 @@ fn fetch_and_decode_image(ctx: &egui::Context, url: &str) -> Option<egui::Textur
     let response = client
         .get(url)
         .header(reqwest::header::USER_AGENT, "PrismLauncher/1.0 (Rust)")
+        .header(
+            reqwest::header::ACCEPT,
+            "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        )
         .send()
         .ok()?;
 
@@ -945,18 +949,20 @@ fn try_parse_image_line(line: &str) -> Option<Block> {
     }
 
     // 3. Check for Markdown linked image: [![alt](img_url)](link_url)
-    if let Some(pos) = trimmed.find("[![") {
-        let snippet = &trimmed[pos..];
-        if let Some((InlineSpan::Image { alt, url, link_url }, len)) = parse_md_linked_image(snippet) {
-            let before = &trimmed[..pos];
-            let after = &trimmed[pos + len..];
-            if is_pure_wrapper_or_empty(before) && is_pure_wrapper_or_empty(after) {
-                return Some(Block::Image {
-                    url,
-                    alt,
-                    link_url,
-                    centered,
-                });
+    if let Some(pos) = trimmed.find('[') {
+        let sub = &trimmed[pos..];
+        if sub.len() > 1 && sub[1..].trim_start().starts_with("![") {
+            if let Some((InlineSpan::Image { alt, url, link_url }, len)) = parse_md_linked_image(sub) {
+                let before = &trimmed[..pos];
+                let after = &trimmed[pos + len..];
+                if is_pure_wrapper_or_empty(before) && is_pure_wrapper_or_empty(after) {
+                    return Some(Block::Image {
+                        url,
+                        alt,
+                        link_url,
+                        centered,
+                    });
+                }
             }
         }
     }
@@ -1199,7 +1205,7 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
         let sub = &clean[byte_idx..];
 
         // 0. Markdown Linked Image [![alt](img_url)](link_url)
-        if ch == '[' && (sub.starts_with("[![") || sub.starts_with("[ ![")) {
+        if ch == '[' && sub.len() > 1 && sub[1..].trim_start().starts_with("![") {
             if let Some((span, len)) = parse_md_linked_image(sub) {
                 flush_buf(&mut spans, &mut buf);
                 spans.push(span);
@@ -1461,14 +1467,27 @@ fn parse_md_linked_image(s: &str) -> Option<(InlineSpan, usize)> {
     };
     let rest = &trimmed_inner[img_len..];
     let trimmed_rest = rest.trim_start();
-    if !trimmed_rest.starts_with("](") {
+    if !trimmed_rest.starts_with(']') {
         return None;
     }
-    let after_link_open = &trimmed_rest[2..];
+    let after_close_b = &trimmed_rest[1..];
+    let trimmed_after_close = after_close_b.trim_start();
+    if !trimmed_after_close.starts_with('(') {
+        return None;
+    }
+    let after_link_open = &trimmed_after_close[1..];
     let close_paren = after_link_open.find(')')?;
     let raw_link = after_link_open[..close_paren].trim();
     let link_url = extract_clean_url(raw_link.to_owned()).unwrap_or_else(|| raw_link.to_owned());
-    let bytes_consumed = 1 + lead_spaces + img_len + (rest.len() - trimmed_rest.len()) + 2 + close_paren + 1;
+    let bytes_consumed = 1
+        + lead_spaces
+        + img_len
+        + (rest.len() - trimmed_rest.len())
+        + 1
+        + (after_close_b.len() - trimmed_after_close.len())
+        + 1
+        + close_paren
+        + 1;
     Some((
         InlineSpan::Image {
             alt,
@@ -1480,7 +1499,7 @@ fn parse_md_linked_image(s: &str) -> Option<(InlineSpan, usize)> {
 }
 
 fn parse_md_link(s: &str) -> Option<(InlineSpan, usize)> {
-    if !s.starts_with('[') || s.starts_with("[![") || s.starts_with("[ ![") {
+    if !s.starts_with('[') || (s.len() > 1 && s[1..].trim_start().starts_with("![")) {
         return None;
     }
     let close_bracket = s.find(']')?;
@@ -1853,6 +1872,20 @@ mod tests {
         assert!(!blocks.is_empty());
         assert!(blocks.iter().any(|b| matches!(b, Block::Image { .. })));
         assert!(blocks.iter().any(|b| matches!(b, Block::Video { .. })));
+    }
+
+    #[test]
+    fn parses_linked_image_with_spaces() {
+        let snippet = "[ ![COBBLEVERSE SERVER Apex Hosting Minecraft]( https://cdn.modrinth.com/image.webp ) ] ( https://apexhost.gg/LUMYVERSE )";
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 1);
+        if let Block::Image { url, alt, link_url, .. } = &blocks[0] {
+            assert_eq!(url, "https://cdn.modrinth.com/image.webp");
+            assert_eq!(alt, "COBBLEVERSE SERVER Apex Hosting Minecraft");
+            assert_eq!(link_url.as_deref(), Some("https://apexhost.gg/LUMYVERSE"));
+        } else {
+            panic!("Expected Block::Image, got {:?}", blocks[0]);
+        }
     }
 
     #[test]

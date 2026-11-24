@@ -1018,4 +1018,14 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    #[ignore = "contacts ATLauncher live catalog and downloads pack artwork"]
+    fn test_live_fetch_catalog() {
+        let packs = fetch_catalog().unwrap();
+        assert!(!packs.is_empty());
+        let view = catalog_view(&packs, "", AtlSort::Popularity);
+        assert_eq!(view[0].name, "All The Forge 10");
+        assert!(pack_icon(view[0]).is_ok());
+    }
 }
