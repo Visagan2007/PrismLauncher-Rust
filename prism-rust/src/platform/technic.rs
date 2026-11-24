@@ -6,7 +6,9 @@ use std::io::Read;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-const PLATFORM: &str = "https://api.technicpack.net/";
+fn platform_api() -> String {
+    crate::build_config::endpoints::technic_platform()
+}
 const PLATFORM_HOST: &str = "api.technicpack.net";
 // The upstream launcher uses the Platform's compatibility build identifier.
 const BUILD: &str = "multimc";
@@ -69,7 +71,7 @@ pub(crate) struct TechnicClient {
 
 impl TechnicClient {
     pub(crate) fn new() -> Result<Self> {
-        let platform = Url::parse(PLATFORM)?;
+        let platform = Url::parse(&platform_api())?;
         let client = Client::builder()
             .redirect(redirect::Policy::custom(|request| {
                 let target = request.url();
@@ -94,7 +96,7 @@ impl TechnicClient {
             .referer(false)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
-            .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
+            .user_agent(crate::build_config::user_agent())
             .build()
             .context("Set up the Technic client")?;
         Ok(Self {
@@ -532,7 +534,7 @@ mod tests {
 
     #[test]
     fn builds_trending_text_and_direct_platform_requests() -> Result<()> {
-        let platform = Url::parse(PLATFORM)?;
+        let platform = Url::parse(&platform_api())?;
         let (trending, direct) = search_request(&platform, " ", None)?;
         assert!(!direct);
         assert_eq!(

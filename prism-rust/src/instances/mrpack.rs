@@ -897,7 +897,7 @@ fn is_download_url(url: &Url) -> bool {
 
 fn download_client(allow_untrusted: bool) -> Result<Client> {
     Ok(Client::builder()
-        .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::build_config::user_agent())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(300))
         .redirect(Policy::custom(move |attempt| {

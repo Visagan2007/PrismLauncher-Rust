@@ -11,18 +11,33 @@
 # IDE and editor files
 .idea/
 .vscode/
+.vs/
 *.swp
 *.swo
 *~
+*.code-workspace
+.fleet/
 
 # Operating system files
 .DS_Store
 */.DS_Store
 **/.DS_Store
 Thumbs.db
+ehthumbs.db
 desktop.ini
+$RECYCLE.BIN/
 
 # Logs and environment
 *.log
+logs/
+crash-reports/
 .env
 .env.*
+
+# Superpowers and AI agent scratch / artifacts
+.superpowers/
+**/.superpowers/
+superpowers/
+**/superpowers/
+.antigravity/
+**/.antigravity/

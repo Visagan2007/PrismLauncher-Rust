@@ -468,7 +468,7 @@ pub(crate) fn fetch_atlauncher_asset(
     );
     let source = source.clone();
     let client = Client::builder()
-        .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::build_config::user_agent())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(300))
         .redirect(Policy::custom(move |attempt| {

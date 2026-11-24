@@ -12,13 +12,15 @@ pub struct MetaRequirement {
     pub suggests: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MetaVersionEntry {
     pub version: String,
     #[serde(default)]
     pub recommended: bool,
     #[serde(rename = "releaseTime", default)]
     pub release_time: Option<String>,
+    #[serde(rename = "type", default)]
+    pub kind: String,
     #[serde(default)]
     pub requires: Vec<MetaRequirement>,
     #[serde(default)]
@@ -72,14 +74,15 @@ pub struct MetaClient {
 
 impl Default for MetaClient {
     fn default() -> Self {
-        Self::new(PRISM_META_BASE)
+        let base = crate::build_config::endpoints::meta_base();
+        Self::new(&base)
     }
 }
 
 impl MetaClient {
     pub fn new(base_url: &str) -> Self {
         let client = reqwest::blocking::Client::builder()
-            .user_agent("PrismLauncher/11.1.1 (Rust)")
+            .user_agent(crate::build_config::user_agent())
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap_or_default();
@@ -104,10 +107,23 @@ impl MetaClient {
             .with_context(|| format!("Failed to parse meta index JSON from {url}"))
     }
 
+    /// Fetches available loader version entries with metadata that match a specific Minecraft version
+    pub fn fetch_compatible_entries(
+        &self,
+        uid: &str,
+        mc_version: &str,
+    ) -> Result<Vec<MetaVersionEntry>> {
+        let index = self.fetch_index(uid)?;
+        Ok(compatible_entries(index, uid, mc_version))
+    }
+
     /// Fetches available loader versions that match a specific Minecraft version
     pub fn fetch_compatible_versions(&self, uid: &str, mc_version: &str) -> Result<Vec<String>> {
-        let index = self.fetch_index(uid)?;
-        Ok(compatible_versions(index, uid, mc_version))
+        Ok(self
+            .fetch_compatible_entries(uid, mc_version)?
+            .into_iter()
+            .map(|entry| entry.version)
+            .collect())
     }
 
     /// Fetches component specification JSON
@@ -126,7 +142,7 @@ impl MetaClient {
     }
 }
 
-fn compatible_versions(mut index: MetaIndex, uid: &str, minecraft: &str) -> Vec<String> {
+fn compatible_entries(mut index: MetaIndex, uid: &str, minecraft: &str) -> Vec<MetaVersionEntry> {
     let has_exact_parent = matches!(
         uid,
         "net.minecraftforge" | "net.neoforged" | "com.mumfrey.liteloader"
@@ -153,8 +169,15 @@ fn compatible_versions(mut index: MetaIndex, uid: &str, minecraft: &str) -> Vec<
     index
         .versions
         .into_iter()
+        .filter(|entry| seen.insert(entry.version.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+fn compatible_versions(index: MetaIndex, uid: &str, minecraft: &str) -> Vec<String> {
+    compatible_entries(index, uid, minecraft)
+        .into_iter()
         .map(|entry| entry.version)
-        .filter(|version| seen.insert(version.clone()))
         .collect()
 }
 
@@ -213,6 +236,41 @@ mod tests {
         assert_eq!(
             compatible_versions(index, "net.fabricmc.fabric-loader", "1.21.1"),
             ["0.16.10", "0.17.0"]
+        );
+    }
+
+    #[test]
+    fn compatible_entries_preserves_type_release_time_and_recommended() {
+        let index: MetaIndex = serde_json::from_value(serde_json::json!({
+            "name": "NeoForge",
+            "uid": "net.neoforged",
+            "versions": [
+                {
+                    "version": "21.1.179",
+                    "releaseTime": "2026-06-10T10:00:00+00:00",
+                    "type": "release",
+                    "recommended": false,
+                    "requires": [{ "uid": "net.minecraft", "equals": "1.21.1" }]
+                },
+                {
+                    "version": "21.1.180",
+                    "releaseTime": "2026-06-12T12:34:56+00:00",
+                    "type": "release",
+                    "recommended": true,
+                    "requires": [{ "uid": "net.minecraft", "equals": "1.21.1" }]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let entries = compatible_entries(index, "net.neoforged", "1.21.1");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].version, "21.1.180");
+        assert!(entries[0].recommended);
+        assert_eq!(entries[0].kind, "release");
+        assert_eq!(
+            entries[0].release_time.as_deref(),
+            Some("2026-06-12T12:34:56+00:00")
         );
     }
 }

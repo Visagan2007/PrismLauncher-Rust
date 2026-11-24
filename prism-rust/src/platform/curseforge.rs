@@ -491,23 +491,21 @@ pub struct CurseForgeClient {
 }
 
 impl CurseForgeClient {
-    pub const DEFAULT_API_KEY: &str =
-        "$2a$10$wuAJuNZuted3NORVmpgUC.m8sI.pv1tOPKZyBgLFGjxFp/br0lZCC";
-
     pub fn from_config() -> Result<Self> {
         let key = std::env::var("PRISM_CURSEFORGE_API_KEY").ok();
         let key = key
             .as_deref()
-            .filter(|key| !key.trim().is_empty())
-            .or(option_env!("PRISM_CURSEFORGE_BUILD_API_KEY"))
-            .unwrap_or(Self::DEFAULT_API_KEY);
+            .filter(|k| !k.trim().is_empty())
+            .or_else(|| crate::build_config::curseforge_api_key());
+        let key = key.ok_or(FlameApiError::MissingCredential)?;
         Self::new(key)
     }
 
     pub fn new(api_key: &str) -> Result<Self> {
+        let api_base = crate::build_config::endpoints::curseforge_api();
         Self::with_builder(
             api_key,
-            CURSEFORGE_API_BASE,
+            &api_base,
             client_builder().https_only(true),
         )
     }
@@ -1125,7 +1123,7 @@ fn client_builder() -> ClientBuilder {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::build_config::user_agent())
 }
 
 /// Parses manifest.json from a CurseForge modpack zip archive
@@ -1744,5 +1742,15 @@ mod tests {
         assert_eq!(m.minecraft.mod_loaders[0].id, "forge-47.2.0");
         assert_eq!(m.files.len(), 1);
         assert_eq!(m.files[0].project_id, 238222);
+    }
+
+    #[test]
+    fn missing_credential_when_unconfigured() {
+        unsafe { std::env::remove_var("PRISM_CURSEFORGE_API_KEY") };
+        let client = CurseForgeClient::from_config();
+        assert!(matches!(
+            client.err().and_then(|e| e.downcast::<FlameApiError>().ok()),
+            Some(FlameApiError::MissingCredential)
+        ));
     }
 }

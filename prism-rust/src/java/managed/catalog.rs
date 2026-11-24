@@ -232,7 +232,7 @@ fn metadata_client() -> Result<Client> {
     Client::builder()
         .https_only(true)
         .redirect(Policy::none())
-        .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::build_config::user_agent())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(20))
         .build()

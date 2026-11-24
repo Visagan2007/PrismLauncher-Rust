@@ -45,7 +45,7 @@ pub(crate) struct FtbDownloads {
 impl FtbDownloads {
     pub(crate) fn new() -> Result<Self> {
         let client = Client::builder()
-            .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
+            .user_agent(crate::build_config::user_agent())
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
             .redirect(Policy::custom(|attempt| {

@@ -8,7 +8,9 @@ use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
 
-const API: &str = "https://api.feed-the-beast.com/v1/modpacks/public/";
+fn api_endpoint() -> String {
+    crate::build_config::endpoints::ftb_api()
+}
 const MAX_METADATA_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ART_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -244,16 +246,16 @@ fn natural_compare(mut left: &str, mut right: &str) -> Ordering {
 
 #[allow(dead_code)]
 pub(crate) fn fetch_catalog_ids() -> Result<Vec<u32>> {
-    catalog_ids_from(&client()?, &Url::parse(API)?)
+    catalog_ids_from(&client()?, &Url::parse(&api_endpoint())?)
 }
 
 #[allow(dead_code)]
 pub(crate) fn fetch_pack(pack_id: u32) -> Result<FtbPack> {
-    pack_from(&client()?, &Url::parse(API)?, pack_id)
+    pack_from(&client()?, &Url::parse(&api_endpoint())?, pack_id)
 }
 
 pub(crate) fn fetch_catalog(cancelled: &AtomicBool, on_pack: impl FnMut(FtbPack)) -> Result<()> {
-    catalog_from(&client()?, &Url::parse(API)?, cancelled, on_pack)
+    catalog_from(&client()?, &Url::parse(&api_endpoint())?, cancelled, on_pack)
 }
 
 fn catalog_from(
@@ -321,7 +323,7 @@ fn pack_from(client: &Client, api: &Url, pack_id: u32) -> Result<FtbPack> {
 }
 
 pub(crate) fn fetch_manifest(pack_id: u32, version_id: u32) -> Result<FtbManifest> {
-    manifest_from(&client()?, &Url::parse(API)?, pack_id, version_id)
+    manifest_from(&client()?, &Url::parse(&api_endpoint())?, pack_id, version_id)
 }
 
 fn manifest_from(client: &Client, api: &Url, pack_id: u32, version_id: u32) -> Result<FtbManifest> {
@@ -399,11 +401,7 @@ fn client() -> Result<Client> {
         .referer(false)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .user_agent(concat!(
-            "PrismRust/",
-            env!("CARGO_PKG_VERSION"),
-            " (+https://github.com/Darkreader404/PrismLauncher-Rust)"
-        ))
+        .user_agent(crate::build_config::user_agent())
         .build()
         .context("Set up the FTB client")
 }

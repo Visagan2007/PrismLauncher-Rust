@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tempfile::NamedTempFile;
 
-const API: &str = "https://api.modrinth.com/v2";
+fn api_base() -> String {
+    crate::build_config::endpoints::modrinth_api()
+}
 const MAX_REQUIRED_PROJECTS: usize = 64;
 const PACK_SEARCH_LIMIT: usize = 25;
 // The reference model advances by 20 even though its API requests 25 hits.
@@ -358,7 +360,7 @@ pub fn search_packs(
     filters: &PackFilters,
     offset: usize,
 ) -> Result<PackSearchPage> {
-    search_packs_at(client()?, API, query, sort, filters, offset)
+    search_packs_at(client()?, &api_base(), query, sort, filters, offset)
 }
 
 fn search_packs_at(
@@ -421,7 +423,7 @@ fn decode_pack_search<T: DeserializeOwned>(response: Response, action: &str) -> 
 pub fn pack_details(project_id: &str) -> Result<PackProject> {
     validate_identifier(project_id)?;
     decode_json(
-        request_pack_details(client()?, API, project_id)?,
+        request_pack_details(client()?, &api_base(), project_id)?,
         "Modrinth modpack details",
     )
 }
@@ -435,13 +437,13 @@ fn request_pack_details(client: &Client, api: &str, project_id: &str) -> Result<
 
 pub fn pack_versions(project_id: &str, filters: &PackFilters) -> Result<Vec<PackVersion>> {
     validate_identifier(project_id)?;
-    pack_versions_at(client()?, API, project_id, filters)
+    pack_versions_at(client()?, &api_base(), project_id, filters)
 }
 
 pub fn managed_pack_versions(project_id: &str) -> Result<Vec<PackVersion>> {
     validate_identifier(project_id)?;
     let results = get_json(
-        client()?.get(format!("{API}/project/{project_id}/version")),
+        client()?.get(format!("{}/project/{project_id}/version", api_base())),
         "Modrinth managed pack versions",
     )?;
     Ok(parse_pack_versions(results, project_id, &PackFilters::default()))
@@ -495,7 +497,7 @@ pub fn pack_categories() -> Result<Vec<String>> {
     }
 
     let categories: Vec<Category> = get_json(
-        client()?.get(format!("{API}/tag/category")),
+        client()?.get(format!("{}/tag/category", api_base())),
         "Modrinth modpack categories",
     )?;
     Ok(categories
@@ -672,7 +674,7 @@ pub fn search(query: &str, minecraft: &str, loader: &str) -> Result<Vec<Project>
     ])
     .to_string();
     let results: SearchResults = get_json(
-        client()?.get(format!("{API}/search")).query(&[
+        client()?.get(format!("{}/search", api_base())).query(&[
             ("query", query),
             ("facets", facets.as_str()),
             (
@@ -778,7 +780,7 @@ impl InstallPlan<'_> {
         let game_versions = json!([self.minecraft]).to_string();
         let versions: Vec<Version> = get_json(
             self.client
-                .get(format!("{API}/project/{project_id}/version"))
+                .get(format!("{}/project/{project_id}/version", api_base()))
                 .query(&[
                     ("game_versions", game_versions.as_str()),
                     ("loaders", loaders.as_str()),
@@ -810,7 +812,7 @@ impl InstallPlan<'_> {
     fn pinned_version(&self, version_id: &str, project_id: Option<&str>) -> Result<Version> {
         validate_identifier(version_id)?;
         let version: Version = get_json(
-            self.client.get(format!("{API}/version/{version_id}")),
+            self.client.get(format!("{}/version/{version_id}", api_base())),
             "Modrinth dependency lookup",
         )?;
         ensure!(
@@ -1182,7 +1184,7 @@ fn client_builder() -> ClientBuilder {
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::build_config::user_agent())
 }
 
 /// `base` plus enough time to move `size` bytes at `MIN_DOWNLOAD_BYTES_PER_SECOND`.

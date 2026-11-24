@@ -6,8 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 use std::time::Duration;
 
-const PUBLIC_API: &str = "https://api.atlauncher.com/v1/";
-const DEFAULT_DOWNLOAD_SERVER: &str = "https://download.nodecdn.net/containers/atl/";
+fn public_api() -> String {
+    crate::build_config::endpoints::atlauncher_api()
+}
+fn default_download_server() -> String {
+    crate::build_config::endpoints::atlauncher_cdn()
+}
 const CONTENT_SOURCE_VARIABLE: &str = "PRISM_ATLAUNCHER_CONTENT_URL";
 const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
@@ -74,7 +78,7 @@ pub(crate) fn fetch_catalog() -> Result<Vec<AtlPack>> {
     let url = source.file_url("launcher/json/packsnew.json")?;
     match get_json::<Vec<AtlPack>>(&client, url, "Load ATLauncher catalog") {
         Ok(packs) => Ok(visible_catalog(packs, false)),
-        Err(_) => fetch_public_catalog(&client, &Url::parse(PUBLIC_API)?),
+        Err(_) => fetch_public_catalog(&client, &Url::parse(&public_api())?),
     }
 }
 
@@ -186,7 +190,8 @@ pub(crate) struct AtlContentSource {
 
 impl AtlContentSource {
     pub(crate) fn default_source() -> Result<Self> {
-        Self::new(DEFAULT_DOWNLOAD_SERVER)
+        let server = default_download_server();
+        Self::new(&server)
     }
 
     pub(crate) fn from_config_or_default() -> Result<Self> {
@@ -641,7 +646,7 @@ impl AtlShareCode {
 }
 
 pub(crate) fn fetch_share_code(code: &str) -> Result<AtlShareCode> {
-    fetch_share_at(&client()?, &Url::parse(PUBLIC_API)?, code)
+    fetch_share_at(&client()?, &Url::parse(&public_api())?, code)
 }
 
 fn fetch_share_at(client: &Client, api: &Url, code: &str) -> Result<AtlShareCode> {
@@ -686,11 +691,7 @@ fn client() -> Result<Client> {
         .timeout(Duration::from_secs(30))
         .redirect(redirect::Policy::none())
         .referer(false)
-        .user_agent(concat!(
-            "PrismRust/",
-            env!("CARGO_PKG_VERSION"),
-            " (+https://github.com/Darkreader404/PrismLauncher-Rust)"
-        ))
+        .user_agent(crate::build_config::user_agent())
         .build()
         .context("Set up the ATLauncher client")
 }
@@ -1009,7 +1010,7 @@ mod tests {
     #[test]
     #[ignore = "contacts ATLauncher's documented public catalog endpoint"]
     fn live_public_catalog() -> Result<()> {
-        let packs = fetch_public_catalog(&client()?, &Url::parse(PUBLIC_API)?)?;
+        let packs = fetch_public_catalog(&client()?, &Url::parse(&public_api())?)?;
         assert!(!packs.is_empty());
         assert!(
             packs

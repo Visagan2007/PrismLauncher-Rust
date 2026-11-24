@@ -392,6 +392,13 @@ impl Store {
             .filter(|path| !path.is_empty())
             .unwrap_or("instances");
         let instances = root.join(instances_relative);
+        Self::with_instances_dir(root, instances)
+    }
+
+    pub(crate) fn with_instances_dir(root: PathBuf, instances: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&root)
+            .with_context(|| format!("Create data folder {}", root.display()))?;
+        let root = root.canonicalize()?;
         if !instances.exists() {
             fs::create_dir_all(&instances)?;
         }

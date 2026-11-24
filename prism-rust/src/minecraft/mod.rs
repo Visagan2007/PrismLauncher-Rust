@@ -1,8 +1,7 @@
 //! Minecraft installation and launch from verified game and loader metadata.
 
 use std::borrow::Cow;
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -38,7 +37,9 @@ use library_order::{LibraryKind, ordered_libraries};
 pub(crate) use log_format::LogLevel;
 use log_format::{LogItem, LogParser};
 
-const VERSION_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+fn version_manifest_url() -> String {
+    crate::build_config::endpoints::mojang_version_manifest()
+}
 const METADATA_LIMIT: u64 = 16 * 1024 * 1024;
 const MAVEN_LIBRARY_LIMIT: u64 = 256 * 1024 * 1024;
 const MANIFEST_FRESHNESS: Duration = Duration::from_secs(24 * 60 * 60);
@@ -437,38 +438,386 @@ pub(crate) fn supports_world_join(root: &Path, version: &str) -> Result<bool> {
     )
 }
 
+fn sort_loader_version_entries(entries: &mut [LoaderVersionEntry]) {
+    entries.sort_by(|a, b| {
+        let stable_a = a.loader.stable.unwrap_or(!a.loader.version.contains('-'));
+        let stable_b = b.loader.stable.unwrap_or(!b.loader.version.contains('-'));
+        stable_b
+            .cmp(&stable_a)
+            .then_with(|| library_order::compare_versions(&b.loader.version, &a.loader.version))
+    });
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoaderVersionInfo {
+    pub version: String,
+    pub release_time: String,
+    pub kind: String,
+    pub recommended: bool,
+}
+
+fn iso_from_epoch_secs(secs: i64) -> String {
+    let days = secs.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days.rem_euclid(146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::from(yoe) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+
+    let time_of_day = secs.rem_euclid(86_400);
+    let hour = time_of_day / 3600;
+    let minute = (time_of_day % 3600) / 60;
+    let second = time_of_day % 60;
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn direct_loader_infos_from_entries(mut entries: Vec<LoaderVersionEntry>) -> Vec<LoaderVersionInfo> {
+    sort_loader_version_entries(&mut entries);
+    let mut seen = HashSet::new();
+    let mut marked_recommended = false;
+    entries
+        .into_iter()
+        .filter(|entry| seen.insert(entry.loader.version.clone()))
+        .map(|entry| {
+            let stable = entry.loader.stable.unwrap_or(!entry.loader.version.contains('-'));
+            let recommended = if stable && !marked_recommended {
+                marked_recommended = true;
+                true
+            } else {
+                false
+            };
+            LoaderVersionInfo {
+                version: entry.loader.version,
+                release_time: String::new(),
+                kind: if stable { "release" } else { "beta" }.to_string(),
+                recommended,
+            }
+        })
+        .collect()
+}
+
 /// Loader versions straight from the Fabric or Quilt metadata service, stable
 /// builds first and newest first within each group.
-fn direct_loader_versions(base: &str, minecraft_version: &str) -> Result<Vec<String>> {
+fn direct_loader_version_infos(base: &str, minecraft_version: &str) -> Result<Vec<LoaderVersionInfo>> {
     let url = extend_url(base, [segment(minecraft_version)?])?;
-    let mut entries: Vec<LoaderVersionEntry> = fetch_json(&download_client()?, url.as_ref())?;
-    entries.sort_by_key(|entry| {
-        let loader = &entry.loader;
-        let stable = loader.stable.unwrap_or(!loader.version.contains('-'));
-        Reverse((stable, loader.build))
-    });
+    let entries: Vec<LoaderVersionEntry> = fetch_json(&download_client()?, url.as_ref())?;
+    Ok(direct_loader_infos_from_entries(entries))
+}
+
+#[derive(Deserialize, Default)]
+struct ForgePromotions {
+    #[serde(default)]
+    promos: HashMap<String, String>,
+}
+
+#[derive(Deserialize, Default)]
+struct LiteLoaderManifest {
+    #[serde(default)]
+    versions: HashMap<String, LiteLoaderVersionData>,
+}
+
+#[derive(Deserialize, Default)]
+struct LiteLoaderVersionData {
+    #[serde(default)]
+    snapshots: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    artefacts: Option<HashMap<String, serde_json::Value>>,
+}
+
+fn parse_maven_metadata_versions(xml: &str) -> Vec<String> {
+    let mut versions = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<version>") {
+        let after_tag = &rest[start + "<version>".len()..];
+        if let Some(end) = after_tag.find("</version>") {
+            let ver = after_tag[..end].trim();
+            if !ver.is_empty() {
+                versions.push(ver.to_string());
+            }
+            rest = &after_tag[end + "</version>".len()..];
+        } else {
+            break;
+        }
+    }
+    versions
+}
+
+fn neoforge_version_matches(neo_ver: &str, mc_ver: &str) -> bool {
+    if neo_ver.starts_with(&format!("{mc_ver}.")) {
+        return true;
+    }
+    if let Some(stripped) = mc_ver.strip_prefix("1.") {
+        if neo_ver.starts_with(&format!("{stripped}.")) {
+            return true;
+        }
+    }
+    if mc_ver == "1.20.1" && neo_ver.starts_with("47.1.") {
+        return true;
+    }
+    false
+}
+
+fn direct_neoforge_version_infos(minecraft_version: &str) -> Result<Vec<LoaderVersionInfo>> {
+    let url = crate::build_config::endpoints::neoforge_maven_metadata();
+    let body = get(&download_client()?, &url)?.text()?;
+    let mut versions = parse_maven_metadata_versions(&body);
+    versions.retain(|v| neoforge_version_matches(v, minecraft_version));
+    versions.sort_by(|a, b| library_order::compare_versions(b, a));
     let mut seen = HashSet::new();
-    Ok(entries
+    Ok(versions
         .into_iter()
-        .map(|entry| entry.loader.version)
-        .filter(|version| seen.insert(version.clone()))
+        .filter(|v| seen.insert(v.clone()))
+        .map(|version| LoaderVersionInfo {
+            version,
+            release_time: String::new(),
+            kind: String::new(),
+            recommended: false,
+        })
         .collect())
 }
 
-pub fn loader_versions(loader_uid: &str, minecraft_version: &str) -> Result<Vec<String>> {
-    if let Some(base) = Loader::from_uid(loader_uid).and_then(Loader::metadata_url) {
-        segment(minecraft_version)?;
-        if library_order::compare_versions(minecraft_version, "1.14").is_lt() {
-            return Ok(Vec::new());
-        }
-        if let Ok(versions) = direct_loader_versions(base, minecraft_version) {
-            return Ok(versions);
+fn filter_forge_versions(
+    all_versions: &[String],
+    minecraft_version: &str,
+    recommended: Option<&str>,
+) -> Vec<String> {
+    let prefix = format!("{minecraft_version}-");
+    let mut matching: Vec<String> = all_versions
+        .iter()
+        .filter_map(|raw| {
+            if let Some(stripped) = raw.strip_prefix(&prefix) {
+                let cleaned = match stripped.strip_suffix(&format!("-{minecraft_version}")) {
+                    Some(c) => c,
+                    None => stripped,
+                };
+                Some(cleaned.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    matching.sort_by(|a, b| library_order::compare_versions(b, a));
+    let mut seen = HashSet::new();
+    matching.retain(|v| seen.insert(v.clone()));
+
+    if let Some(rec) = recommended {
+        if let Some(pos) = matching.iter().position(|v| v == rec) {
+            let rec_ver = matching.remove(pos);
+            matching.insert(0, rec_ver);
         }
     }
 
-    // Query Prism Meta for all loaders (Forge, NeoForge, LiteLoader, Fabric, Quilt)
-    let meta_client = crate::meta::MetaClient::default();
-    meta_client.fetch_compatible_versions(loader_uid, minecraft_version)
+    matching
+}
+
+fn direct_forge_version_infos(minecraft_version: &str) -> Result<Vec<LoaderVersionInfo>> {
+    let maven_url = crate::build_config::endpoints::forge_maven_metadata();
+    let body = get(&download_client()?, &maven_url)?.text()?;
+    let raw_versions = parse_maven_metadata_versions(&body);
+
+    let promo_url = crate::build_config::endpoints::forge_promotions();
+    let recommended = fetch_json::<ForgePromotions>(&download_client()?, &promo_url)
+        .ok()
+        .and_then(|p| p.promos.get(&format!("{minecraft_version}-recommended")).cloned());
+
+    let versions = filter_forge_versions(&raw_versions, minecraft_version, recommended.as_deref());
+    Ok(versions
+        .into_iter()
+        .map(|version| LoaderVersionInfo {
+            recommended: recommended.as_deref() == Some(version.as_str()),
+            version,
+            release_time: String::new(),
+            kind: String::new(),
+        })
+        .collect())
+}
+
+fn parse_liteloader_timestamp(value: Option<&serde_json::Value>) -> String {
+    let secs = match value {
+        Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().ok(),
+        Some(serde_json::Value::Number(n)) => n.as_i64(),
+        _ => None,
+    };
+    match secs {
+        Some(ts) if ts > 0 => iso_from_epoch_secs(ts),
+        _ => String::new(),
+    }
+}
+
+fn liteloader_infos_from_manifest(
+    manifest: &LiteLoaderManifest,
+    minecraft_version: &str,
+) -> Vec<LoaderVersionInfo> {
+    let Some(data) = manifest.versions.get(minecraft_version) else {
+        return Vec::new();
+    };
+
+    let mut extracted: Vec<LoaderVersionInfo> = Vec::new();
+    let mut extract_from_obj = |obj: &serde_json::Map<String, serde_json::Value>, default_kind: &str| {
+        if let Some(ver) = obj.get("version").and_then(|v| v.as_str()) {
+            let release_time = parse_liteloader_timestamp(obj.get("timestamp"));
+            let kind = obj
+                .get("stream")
+                .and_then(|s| s.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_kind.to_string());
+            extracted.push(LoaderVersionInfo {
+                version: ver.to_string(),
+                release_time,
+                kind,
+                recommended: false,
+            });
+        }
+    };
+    let mut extract_versions = |map: &Option<HashMap<String, serde_json::Value>>, default_kind: &str| {
+        if let Some(entries) = map {
+            for (key, val) in entries {
+                if key == "latest" {
+                    continue;
+                }
+                if let Some(obj) = val.as_object() {
+                    for (k, v) in obj {
+                        if k == "latest" {
+                            continue;
+                        }
+                        if let Some(nested) = v.as_object() {
+                            extract_from_obj(nested, default_kind);
+                        }
+                    }
+                    extract_from_obj(obj, default_kind);
+                }
+            }
+        }
+    };
+
+    extract_versions(&data.artefacts, "");
+    extract_versions(&data.snapshots, "snapshot");
+
+    extracted.sort_by(|a, b| library_order::compare_versions(&b.version, &a.version));
+    let mut deduped: Vec<LoaderVersionInfo> = Vec::new();
+    for info in extracted {
+        if let Some(existing) = deduped.iter_mut().find(|item| item.version == info.version) {
+            if existing.release_time.is_empty() && !info.release_time.is_empty() {
+                existing.release_time = info.release_time;
+            }
+            if existing.kind.is_empty() && !info.kind.is_empty() {
+                existing.kind = info.kind;
+            }
+        } else {
+            deduped.push(info);
+        }
+    }
+    deduped
+}
+
+fn direct_liteloader_version_infos(minecraft_version: &str) -> Result<Vec<LoaderVersionInfo>> {
+    let url = crate::build_config::endpoints::liteloader_versions();
+    let manifest: LiteLoaderManifest = fetch_json(&download_client()?, &url)?;
+    Ok(liteloader_infos_from_manifest(&manifest, minecraft_version))
+}
+
+fn enrich_loader_versions_with_meta(
+    mut direct: Vec<LoaderVersionInfo>,
+    meta_entries: &[crate::meta::MetaVersionEntry],
+) -> Vec<LoaderVersionInfo> {
+    let mut meta_map: HashMap<&str, &crate::meta::MetaVersionEntry> = HashMap::new();
+    for entry in meta_entries {
+        meta_map.entry(entry.version.as_str()).or_insert(entry);
+    }
+
+    let direct_has_recommended = direct.iter().any(|item| item.recommended);
+    for item in &mut direct {
+        if let Some(meta) = meta_map.get(item.version.as_str()) {
+            if item.release_time.is_empty() {
+                if let Some(rt) = &meta.release_time {
+                    if !rt.is_empty() {
+                        item.release_time = rt.clone();
+                    }
+                }
+            }
+            if item.kind.is_empty() && !meta.kind.is_empty() {
+                item.kind = meta.kind.clone();
+            }
+            if !direct_has_recommended && meta.recommended {
+                item.recommended = true;
+            }
+        }
+    }
+
+    if !direct_has_recommended {
+        if let Some(pos) = direct.iter().position(|item| item.recommended) {
+            let entry = direct.remove(pos);
+            direct.insert(0, entry);
+        }
+    }
+
+    direct
+}
+
+pub fn loader_version_details(loader_uid: &str, minecraft_version: &str) -> Result<Vec<LoaderVersionInfo>> {
+    let result = match loader_uid {
+        "net.fabricmc.fabric-loader" => {
+            let base = crate::build_config::endpoints::fabric_meta();
+            if library_order::compare_versions(minecraft_version, "1.14").is_lt() {
+                Ok(Vec::new())
+            } else {
+                direct_loader_version_infos(&base, minecraft_version)
+            }
+        }
+        "org.quiltmc.quilt-loader" => {
+            let base = crate::build_config::endpoints::quilt_meta();
+            if library_order::compare_versions(minecraft_version, "1.14").is_lt() {
+                Ok(Vec::new())
+            } else {
+                direct_loader_version_infos(&base, minecraft_version)
+            }
+        }
+        "net.neoforged" => direct_neoforge_version_infos(minecraft_version),
+        "net.minecraftforge" => direct_forge_version_infos(minecraft_version),
+        "com.mumfrey.liteloader" => direct_liteloader_version_infos(minecraft_version),
+        _ => Err(anyhow::anyhow!("Unknown loader uid {loader_uid}")),
+    };
+
+    match result {
+        Ok(versions) => {
+            if versions.is_empty() {
+                Ok(versions)
+            } else if let Ok(meta_entries) =
+                crate::meta::MetaClient::default().fetch_compatible_entries(loader_uid, minecraft_version)
+            {
+                Ok(enrich_loader_versions_with_meta(versions, &meta_entries))
+            } else {
+                Ok(versions)
+            }
+        }
+        Err(_) => {
+            // Fallback to Prism Meta if direct upstream request fails
+            let meta_client = crate::meta::MetaClient::default();
+            let entries = meta_client.fetch_compatible_entries(loader_uid, minecraft_version)?;
+            Ok(entries
+                .into_iter()
+                .map(|entry| LoaderVersionInfo {
+                    version: entry.version,
+                    release_time: entry.release_time.unwrap_or_default(),
+                    kind: entry.kind,
+                    recommended: entry.recommended,
+                })
+                .collect())
+        }
+    }
+}
+
+pub fn loader_versions(loader_uid: &str, minecraft_version: &str) -> Result<Vec<String>> {
+    Ok(loader_version_details(loader_uid, minecraft_version)?
+        .into_iter()
+        .map(|info| info.version)
+        .collect())
 }
 
 #[cfg(test)]
@@ -1024,7 +1373,7 @@ fn download_client() -> Result<Client> {
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
-        .user_agent(concat!("prism-rust/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::build_config::user_agent())
         .redirect(Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 || !trusted_download(attempt.url()) {
                 attempt.error("Unexpected Minecraft download redirect")
@@ -1054,6 +1403,10 @@ fn trusted_download(url: &Url) -> bool {
                     | "maven.fabricmc.net"
                     | "meta.quiltmc.org"
                     | "maven.quiltmc.org"
+                    | "maven.neoforged.net"
+                    | "maven.minecraftforge.net"
+                    | "files.minecraftforge.net"
+                    | "dl.liteloader.com"
                     | "repo.maven.apache.org"
                     | "repo1.maven.org"
             )
@@ -1107,7 +1460,7 @@ fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Re
 }
 
 fn fetch_manifest(client: &Client) -> Result<VersionManifest> {
-    fetch_json(client, VERSION_MANIFEST).context("Parse Minecraft version catalog")
+    fetch_json(client, &version_manifest_url()).context("Parse Minecraft version catalog")
 }
 
 fn fetch_json<T: serde::de::DeserializeOwned>(client: &Client, url: &str) -> Result<T> {
@@ -3159,5 +3512,197 @@ fn main() -> std::io::Result<()> {
             fs::read_to_string(temporary.path()).unwrap(),
             "crash-report\n"
         );
+    }
+
+    #[test]
+    fn test_fabric_loader_sorting() {
+        let mut entries = vec![
+            LoaderVersionEntry {
+                loader: LoaderVersion {
+                    version: "0.10.6+build.214".into(),
+                    build: 214,
+                    stable: Some(true),
+                },
+            },
+            LoaderVersionEntry {
+                loader: LoaderVersion {
+                    version: "0.16.10".into(),
+                    build: 50,
+                    stable: Some(true),
+                },
+            },
+            LoaderVersionEntry {
+                loader: LoaderVersion {
+                    version: "0.20.1".into(),
+                    build: 1,
+                    stable: Some(true),
+                },
+            },
+            LoaderVersionEntry {
+                loader: LoaderVersion {
+                    version: "0.21.0-beta.1".into(),
+                    build: 10,
+                    stable: Some(false),
+                },
+            },
+        ];
+
+        sort_loader_version_entries(&mut entries);
+
+        let versions: Vec<_> = entries.into_iter().map(|e| e.loader.version).collect();
+        // Stable versions first, newest semver first:
+        // 0.20.1 > 0.16.10 > 0.10.6+build.214, followed by unstable beta
+        assert_eq!(
+            versions,
+            vec!["0.20.1", "0.16.10", "0.10.6+build.214", "0.21.0-beta.1"]
+        );
+    }
+
+    #[test]
+    fn test_neoforge_and_forge_parsers() {
+        let sample_xml = r#"
+            <metadata>
+              <versioning>
+                <versions>
+                  <version>26.3.0.115</version>
+                  <version>26.3.0.117</version>
+                  <version>26.3.0.116</version>
+                  <version>21.1.180</version>
+                  <version>47.1.2</version>
+                </versions>
+              </versioning>
+            </metadata>
+        "#;
+        let parsed = parse_maven_metadata_versions(sample_xml);
+        assert_eq!(
+            parsed,
+            vec!["26.3.0.115", "26.3.0.117", "26.3.0.116", "21.1.180", "47.1.2"]
+        );
+
+        assert!(neoforge_version_matches("26.3.0.117", "26.3"));
+        assert!(!neoforge_version_matches("21.1.180", "26.3"));
+        assert!(neoforge_version_matches("21.1.180", "1.21.1"));
+        assert!(neoforge_version_matches("47.1.2", "1.20.1"));
+
+        // Forge filtering and recommended prioritization
+        let forge_xml_versions = vec![
+            "26.3-66.1.5".to_string(),
+            "26.3-66.1.9".to_string(),
+            "26.3-66.1.8".to_string(),
+            "1.20.1-47.4.29".to_string(),
+        ];
+        let filtered = filter_forge_versions(&forge_xml_versions, "26.3", Some("66.1.8"));
+        // 66.1.8 recommended first, followed by semver descending (66.1.9, 66.1.5)
+        assert_eq!(filtered, vec!["66.1.8", "66.1.9", "66.1.5"]);
+    }
+
+    #[test]
+    fn test_liteloader_manifest_parsing() {
+        let json = r#"{
+            "versions": {
+                "1.12.2": {
+                    "snapshots": {
+                        "com.mumfrey:liteloader": {
+                            "hash1": { "version": "1.12.2-SNAPSHOT" },
+                            "latest": { "version": "1.12.2-SNAPSHOT" }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let manifest: LiteLoaderManifest = serde_json::from_str(json).unwrap();
+        assert!(manifest.versions.contains_key("1.12.2"));
+        assert!(!manifest.versions.contains_key("26.3"));
+    }
+
+    #[test]
+    fn loader_version_details_extracts_metadata_and_enriches_from_meta() {
+        // Fabric / Quilt direct entries: stable -> release & recommended on newest stable
+        let fabric_entries = vec![
+            LoaderVersionEntry {
+                loader: LoaderVersion {
+                    version: "0.21.0-beta.1".into(),
+                    build: 10,
+                    stable: Some(false),
+                },
+            },
+            LoaderVersionEntry {
+                loader: LoaderVersion {
+                    version: "0.16.10".into(),
+                    build: 2,
+                    stable: Some(true),
+                },
+            },
+            LoaderVersionEntry {
+                loader: LoaderVersion {
+                    version: "0.20.1".into(),
+                    build: 1,
+                    stable: Some(true),
+                },
+            },
+        ];
+        let fabric_info = direct_loader_infos_from_entries(fabric_entries);
+        assert_eq!(fabric_info.len(), 3);
+        assert_eq!(fabric_info[0].version, "0.20.1");
+        assert_eq!(fabric_info[0].kind, "release");
+        assert!(fabric_info[0].recommended);
+        assert_eq!(fabric_info[1].version, "0.16.10");
+        assert!(!fabric_info[1].recommended);
+        assert_eq!(fabric_info[2].version, "0.21.0-beta.1");
+        assert_eq!(fabric_info[2].kind, "beta");
+
+        // LiteLoader manifest extracts timestamp -> ISO date & stream -> kind
+        let ll_json = r#"{
+            "versions": {
+                "1.12.2": {
+                    "snapshots": {
+                        "com.mumfrey:liteloader": {
+                            "hash1": {
+                                "version": "1.12.2-SNAPSHOT",
+                                "timestamp": "1511880271",
+                                "stream": "SNAPSHOT"
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let ll_manifest: LiteLoaderManifest = serde_json::from_str(ll_json).unwrap();
+        let ll_infos = liteloader_infos_from_manifest(&ll_manifest, "1.12.2");
+        assert_eq!(ll_infos.len(), 1);
+        assert_eq!(ll_infos[0].version, "1.12.2-SNAPSHOT");
+        assert_eq!(ll_infos[0].kind, "snapshot");
+        assert!(ll_infos[0].release_time.starts_with("2017-11-28"));
+
+        // Meta enrichment populates release_time, kind, and promoted recommended without dropping direct builds
+        let direct = vec![
+            LoaderVersionInfo {
+                version: "26.3.0.117".into(),
+                release_time: String::new(),
+                kind: String::new(),
+                recommended: false,
+            },
+            LoaderVersionInfo {
+                version: "26.3.0.116".into(),
+                release_time: String::new(),
+                kind: String::new(),
+                recommended: false,
+            },
+        ];
+        let meta = vec![crate::meta::MetaVersionEntry {
+            version: "26.3.0.116".into(),
+            recommended: true,
+            release_time: Some("2026-09-16T08:00:00+00:00".into()),
+            kind: "release".into(),
+            requires: Vec::new(),
+            sha256: None,
+        }];
+        let merged = enrich_loader_versions_with_meta(direct, &meta);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].version, "26.3.0.116");
+        assert!(merged[0].recommended);
+        assert_eq!(merged[0].release_time, "2026-09-16T08:00:00+00:00");
+        assert_eq!(merged[0].kind, "release");
+        assert_eq!(merged[1].version, "26.3.0.117");
     }
 }

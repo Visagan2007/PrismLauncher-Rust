@@ -1,7 +1,7 @@
 <a id="top"></a>
 <div align="center">
 
-<img src="docs/assets/banner.svg" alt="Prism Launcher (Rust): a Minecraft instance manager built in pure Rust" width="100%">
+<img src="prism-rust/assets/docs/banner.svg" alt="Prism Launcher (Rust): a Minecraft instance manager built in pure Rust" width="100%">
 
 <br>
 
@@ -21,7 +21,7 @@
 
 <br><br>
 
-<img src="docs/assets/divider.svg" alt="" width="100%">
+<img src="prism-rust/assets/docs/divider.svg" alt="" width="100%">
 
 <br>
 
@@ -212,7 +212,7 @@ Download and install modpacks across all major platforms with one-click workflow
 Prism Launcher (Rust) replicates the exact UI hierarchy and layout of the original Qt Designer forms.
 
 <p align="center">
-  <img src="docs/assets/ui-layout.svg" alt="Screenshot of the Prism Launcher (Rust) main window with numbered callouts for the toolbar, account pill, instance grid, Instance Actions panel, and status bar" width="831">
+  <img src="prism-rust/assets/docs/ui-layout.svg" alt="Screenshot of the Prism Launcher (Rust) main window with numbered callouts for the toolbar, account pill, instance grid, Instance Actions panel, and status bar" width="831">
   <br>
   <sub>The main window. Callout numbers match the table below.</sub>
 </p>
@@ -421,7 +421,7 @@ cargo clippy --manifest-path prism-rust/Cargo.toml --all-targets -- -D warnings
 
 <br>
 
-<img src="docs/assets/divider.svg" alt="" width="100%">
+<img src="prism-rust/assets/docs/divider.svg" alt="" width="100%">
 
 <br>
 

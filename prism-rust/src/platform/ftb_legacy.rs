@@ -12,7 +12,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
 
-const CDN: &str = "https://dist.creeper.host/FTB2/";
+fn cdn_base() -> String {
+    crate::build_config::endpoints::ftb_legacy_cdn()
+}
 const PRIVATE_CODES_FILE: &str = "private_packs.txt";
 const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ART_BYTES: u64 = 4 * 1024 * 1024;
@@ -171,7 +173,7 @@ fn natural_compare(mut a: &str, mut b: &str) -> Ordering {
 }
 
 pub(crate) fn fetch_lists() -> Result<LegacyFtbLists> {
-    let base = Url::parse(CDN)?;
+    let base = Url::parse(&cdn_base())?;
     fetch_lists_from(&client(&base)?, &base)
 }
 
@@ -197,7 +199,7 @@ fn fetch_lists_from(client: &Client, base: &Url) -> Result<LegacyFtbLists> {
 }
 
 pub(crate) fn fetch_private(code: &str) -> Result<Vec<LegacyFtbPack>> {
-    let base = Url::parse(CDN)?;
+    let base = Url::parse(&cdn_base())?;
     fetch_private_from(&client(&base)?, &base, code)
 }
 
@@ -334,7 +336,7 @@ fn path_from(base: &Url, segments: &[&str]) -> Result<Url> {
 
 #[allow(dead_code)]
 pub(crate) fn archive_url(pack: &LegacyFtbPack, version: &str) -> Result<Url> {
-    archive_from(&Url::parse(CDN)?, pack, version)
+    archive_from(&Url::parse(&cdn_base())?, pack, version)
 }
 
 fn archive_from(base: &Url, pack: &LegacyFtbPack, version: &str) -> Result<Url> {
@@ -370,7 +372,7 @@ pub(crate) fn download_archive(
     cancelled: &AtomicBool,
     on_progress: impl FnMut(u64, u64),
 ) -> Result<File> {
-    let base = Url::parse(CDN)?;
+    let base = Url::parse(&cdn_base())?;
     let url = archive_from(&base, pack, version)?;
     download_from(&client(&base)?, url, cancelled, on_progress)
 }
@@ -427,7 +429,7 @@ fn download_from(
 }
 
 pub(crate) fn pack_icon(pack: &LegacyFtbPack) -> Result<image::RgbaImage> {
-    let base = Url::parse(CDN)?;
+    let base = Url::parse(&cdn_base())?;
     let url = path_from(&base, &["static", &pack.logo])?;
     let bytes = get_bytes(
         &client(&base)?,
@@ -469,11 +471,7 @@ fn client(base: &Url) -> Result<Client> {
                 )
             }
         }))
-        .user_agent(concat!(
-            "PrismRust/",
-            env!("CARGO_PKG_VERSION"),
-            " (+https://github.com/Darkreader404/PrismLauncher-Rust)"
-        ))
+        .user_agent(crate::build_config::user_agent())
         .build()
         .context("Set up the FTB Legacy client")
 }

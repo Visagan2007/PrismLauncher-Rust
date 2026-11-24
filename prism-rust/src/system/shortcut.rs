@@ -1,20 +1,123 @@
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use anyhow::{Context, ensure};
+use anyhow::{Context, Result, ensure};
 
-pub fn extension() -> &'static str {
+use crate::minecraft::LaunchTarget;
+
+pub(crate) struct ShortcutOptions<'a> {
+    pub name: &'a str,
+    pub target: Option<&'a LaunchTarget>,
+    pub profile: Option<&'a str>,
+    pub icon: Option<&'a Path>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Destination {
+    Desktop,
+    Applications,
+}
+
+pub(crate) fn extension() -> &'static str {
     match std::env::consts::OS {
         "macos" => "command",
         "linux" => "desktop",
-        "windows" => "cmd",
+        "windows" => "lnk",
         _ => "sh",
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub fn create(path: &Path, root: &Path, id: &str) -> Result<()> {
+pub(crate) fn file_name(name: &str) -> String {
+    let mut stem: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || "<>:\"/\\|?*".contains(ch) {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    stem.truncate(stem.trim_end_matches(['.', ' ']).len());
+    if stem.is_empty() {
+        stem.push_str("Instance");
+    }
+    let device = stem
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || device
+            .strip_prefix("COM")
+            .or_else(|| device.strip_prefix("LPT"))
+            .is_some_and(|number| {
+                matches!(
+                    number,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+    {
+        stem.insert(0, '_');
+    }
+    format!("{stem}.{}", extension())
+}
+
+pub(crate) fn destination_folder(destination: Destination) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_link::destination_folder(destination)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        Some(match destination {
+            Destination::Desktop => home.join("Desktop"),
+            Destination::Applications => home.join("Applications/Prism Launcher (Rust) Instances"),
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("FLATPAK_ID").is_some() {
+            return None;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        Some(match destination {
+            Destination::Desktop => home.join("Desktop"),
+            Destination::Applications => std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .unwrap_or_else(|| home.join(".local/share"))
+                .join("applications"),
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = destination;
+        None
+    }
+}
+
+pub(crate) fn create(path: &Path, root: &Path, id: &str) -> Result<()> {
+    create_with_options(
+        path,
+        root,
+        id,
+        ShortcutOptions {
+            name: id,
+            target: None,
+            profile: None,
+            icon: None,
+        },
+    )
+}
+
+pub(crate) fn create_with_options(
+    path: &Path,
+    root: &Path,
+    id: &str,
+    options: ShortcutOptions<'_>,
+) -> Result<()> {
     use std::io::Write;
 
     ensure!(!id.is_empty(), "Choose an instance to create a shortcut");
@@ -22,19 +125,25 @@ pub fn create(path: &Path, root: &Path, id: &str) -> Result<()> {
     let root = root
         .canonicalize()
         .context("Open the launcher data folder")?;
-    #[cfg(target_os = "macos")]
-    let contents = shell_script(&executable, &root, id)?;
-    #[cfg(target_os = "linux")]
-    let contents = desktop_file(&executable, &root, id)?.into_bytes();
-    #[cfg(target_os = "windows")]
-    let contents = cmd_script(&executable, &root, id)?;
+    let args = launch_arguments(&root, id, &options);
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(windows)]
+    let contents = windows_link::contents(parent, &executable, &root, &args, &options)?;
+    #[cfg(target_os = "macos")]
+    let contents = shell_script(&executable, &args)?;
+    #[cfg(target_os = "linux")]
+    let contents = desktop_file(&executable, &args, &options)?.into_bytes();
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let contents: Vec<u8> = return Err(anyhow::anyhow!(
+        "Instance shortcut creation is available on macOS, Linux, and Windows"
+    ));
+
     let mut file = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("Open shortcut folder {}", parent.display()))?;
-    file.write_all(contents.as_ref())
+    file.write_all(&contents)
         .context("Write instance shortcut")?;
     #[cfg(unix)]
     {
@@ -48,53 +157,224 @@ pub fn create(path: &Path, root: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-pub fn create(_path: &Path, _root: &Path, _id: &str) -> Result<()> {
-    anyhow::bail!("Instance shortcut creation is available on macOS, Linux, and Windows")
+fn launch_arguments<'a>(
+    root: &'a Path,
+    id: &'a str,
+    options: &ShortcutOptions<'a>,
+) -> Vec<&'a OsStr> {
+    let mut args = vec![
+        OsStr::new("--data-dir"),
+        root.as_os_str(),
+        OsStr::new("--launch"),
+        OsStr::new(id),
+    ];
+    match options.target {
+        Some(LaunchTarget::World(world)) => args.extend([OsStr::new("--world"), OsStr::new(world)]),
+        Some(LaunchTarget::Server(server)) => {
+            args.extend([OsStr::new("--server"), OsStr::new(server)])
+        }
+        None => {}
+    }
+    if let Some(profile) = options.profile {
+        args.extend([OsStr::new("--profile"), OsStr::new(profile)]);
+    }
+    args
+}
+
+#[cfg(windows)]
+mod windows_link {
+    use super::*;
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+    };
+    use windows::{
+        Win32::{
+            Foundation::RPC_E_CHANGED_MODE,
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize, IPersistFile,
+            },
+            UI::Shell::{
+                FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT,
+                SHGetKnownFolderPath, ShellLink,
+            },
+        },
+        core::{Interface, PCWSTR},
+    };
+
+    struct Apartment(bool);
+
+    impl Apartment {
+        fn enter() -> Result<Self> {
+            // Initialize the calling thread. An existing MTA can still create a shell link.
+            let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if result == RPC_E_CHANGED_MODE {
+                return Ok(Self(false));
+            }
+            result
+                .ok()
+                .context("Initialize the Windows shortcut writer")?;
+            Ok(Self(true))
+        }
+    }
+
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            if self.0 {
+                // This guard only balances COM initialization on this same thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    pub(super) fn destination_folder(destination: Destination) -> Option<PathBuf> {
+        let folder = match destination {
+            Destination::Desktop => &FOLDERID_Desktop,
+            Destination::Applications => &FOLDERID_Programs,
+        };
+        // The API returns a null-terminated UTF-16 path owned by the caller.
+        let result = unsafe { SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None).ok()? };
+        let mut path = PathBuf::from(unsafe { OsString::from_wide(result.as_wide()) });
+        unsafe { CoTaskMemFree(Some(result.0.cast())) };
+        if destination == Destination::Applications {
+            path.push("Prism Launcher (Rust) Instances");
+        }
+        Some(path)
+    }
+
+    pub(super) fn contents(
+        parent: &Path,
+        executable: &Path,
+        root: &Path,
+        args: &[&OsStr],
+        options: &ShortcutOptions<'_>,
+    ) -> Result<Vec<u8>> {
+        let _apartment = Apartment::enter()?;
+        let executable = wide(executable.as_os_str())?;
+        let directory = wide(root.as_os_str())?;
+        let description = wide(OsStr::new(options.name))?;
+        let icon = options
+            .icon
+            .map(|icon| wide(icon.as_os_str()))
+            .transpose()?;
+        let arguments = command_line(args)?;
+        let staging = tempfile::tempdir_in(parent).context("Open shortcut staging folder")?;
+        let staged = staging.path().join("instance.lnk");
+        let staged_name = wide(staged.as_os_str())?;
+        // COM is initialized above. UTF-16 buffers stay alive until the calls complete.
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                .context("Create Windows shell link")?;
+            link.SetPath(PCWSTR(executable.as_ptr()))
+                .context("Set shortcut executable")?;
+            link.SetWorkingDirectory(PCWSTR(directory.as_ptr()))
+                .context("Set shortcut working directory")?;
+            link.SetArguments(PCWSTR(arguments.as_ptr()))
+                .context("Set shortcut launch options")?;
+            link.SetDescription(PCWSTR(description.as_ptr()))
+                .context("Set shortcut description")?;
+            if let Some(icon) = &icon {
+                link.SetIconLocation(PCWSTR(icon.as_ptr()), 0)
+                    .context("Set shortcut icon")?;
+            }
+            let file: IPersistFile = link.cast()?;
+            file.Save(PCWSTR(staged_name.as_ptr()), false)
+                .context("Save Windows shell link")?;
+        }
+        std::fs::read(staged).context("Read staged Windows shell link")
+    }
+
+    fn wide(value: &OsStr) -> Result<Vec<u16>> {
+        let mut chars: Vec<u16> = value.encode_wide().collect();
+        ensure!(
+            !chars.contains(&0),
+            "A shortcut argument contains a NUL character"
+        );
+        chars.push(0);
+        Ok(chars)
+    }
+
+    pub(super) fn command_line(args: &[&OsStr]) -> Result<Vec<u16>> {
+        const QUOTE: u16 = b'"' as u16;
+        const SLASH: u16 = b'\\' as u16;
+        let mut command = Vec::new();
+        for (index, argument) in args.iter().enumerate() {
+            if index != 0 {
+                command.push(b' ' as u16);
+            }
+            // Use the Windows argv quoting rules, with no command interpreter involved.
+            command.push(QUOTE);
+            let mut slashes = 0;
+            for ch in argument.encode_wide() {
+                ensure!(ch != 0, "A shortcut argument contains a NUL character");
+                match ch {
+                    SLASH => slashes += 1,
+                    _ => {
+                        let count = if ch == QUOTE {
+                            slashes * 2 + 1
+                        } else {
+                            slashes
+                        };
+                        command.extend(std::iter::repeat_n(SLASH, count));
+                        command.push(ch);
+                        slashes = 0;
+                    }
+                }
+            }
+            command.extend(std::iter::repeat_n(SLASH, slashes * 2));
+            command.push(QUOTE);
+        }
+        command.push(0);
+        Ok(command)
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn shell_script(executable: &Path, root: &Path, id: &str) -> Result<Vec<u8>> {
+fn shell_script(executable: &Path, args: &[&OsStr]) -> Result<Vec<u8>> {
     use std::os::unix::ffi::OsStrExt;
 
     let mut result = b"#!/bin/sh\nexec ".to_vec();
-    result.extend(shlex::bytes::try_join([
-        executable.as_os_str().as_bytes(),
-        b"--data-dir",
-        root.as_os_str().as_bytes(),
-        b"--launch",
-        id.as_bytes(),
-    ])?);
+    result.extend(shlex::bytes::try_join(
+        std::iter::once(executable.as_os_str())
+            .chain(args.iter().copied())
+            .map(OsStr::as_bytes),
+    )?);
     result.push(b'\n');
     Ok(result)
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn desktop_file(executable: &Path, root: &Path, id: &str) -> Result<String> {
-    use anyhow::{Context, ensure};
-
+fn desktop_file(
+    executable: &Path,
+    args: &[&OsStr],
+    options: &ShortcutOptions<'_>,
+) -> Result<String> {
     let executable = executable
         .to_str()
         .context("The application path must be valid UTF-8 for a desktop shortcut")?;
-    let root = root
-        .to_str()
-        .context("The data folder path must be valid UTF-8 for a desktop shortcut")?;
     ensure!(
         !executable.contains('='),
         "The application path cannot contain '=' in a desktop shortcut"
     );
-    let args = [executable, "--data-dir", root, "--launch", id];
-    ensure!(
-        args.iter()
-            .flat_map(|arg| arg.chars())
-            .all(|ch| !ch.is_control() || matches!(ch, '\r' | '\n' | '\t')),
-        "A shortcut argument contains an unsupported control character"
-    );
-    let command = args.map(desktop_arg).join(" ");
-    let name = desktop_value(id);
-    Ok(format!(
-        "[Desktop Entry]\nType=Application\nName=Prism Rust - {name}\nExec={command}\nTerminal=false\n"
-    ))
+    let mut command = vec![desktop_arg(executable)];
+    for arg in args {
+        command.push(desktop_arg(
+            arg.to_str()
+                .context("Shortcut arguments must be valid UTF-8")?,
+        ));
+    }
+    let name = desktop_value(options.name);
+    let command = command.join(" ");
+    let mut file =
+        format!("[Desktop Entry]\nType=Application\nName={name}\nExec={command}\nTerminal=false\n");
+    if let Some(icon) = options.icon {
+        let icon = icon
+            .to_str()
+            .context("The shortcut icon path must be valid UTF-8")?;
+        file.push_str(&format!("Icon={}\n", desktop_value(icon)));
+    }
+    Ok(file)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -128,104 +408,103 @@ fn desktop_value(value: &str) -> String {
     result
 }
 
-#[cfg(any(target_os = "windows", test))]
-fn cmd_script(executable: &Path, root: &Path, id: &str) -> Result<Vec<u8>> {
-    let executable = executable
-        .to_str()
-        .context("The application path must be valid UTF-8 for a Windows shortcut")?;
-    let root = root
-        .to_str()
-        .context("The data folder path must be valid UTF-8 for a Windows shortcut")?;
-    let script = format!(
-        "@start \"\" \"{executable}\" --data-dir \"{root}\" --launch \"{id}\"\r\n"
-    );
-    Ok(script.into_bytes())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     #[test]
-    fn saves_windows_shortcut() {
-        use std::fs;
-
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join(format!("play.{}", extension()));
-        create(&path, folder.path(), "Cozy World").unwrap();
-        let contents = fs::read_to_string(&path).unwrap();
-        assert!(contents.starts_with("@start \"\""));
-        assert!(contents.contains("--launch \"Cozy World\""));
-    }
-
-    #[test]
-    fn formats_windows_cmd_shortcut() {
-        let contents = cmd_script(
-            Path::new(r"C:\Program Files\Prism Rust\prism-rust.exe"),
-            Path::new(r"C:\Users\Player\AppData\Roaming\PrismRust"),
-            "Vanilla 1.20",
-        )
-        .unwrap();
-        let text = String::from_utf8(contents).unwrap();
+    fn writes_native_windows_link_without_clobbering() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join(file_name("Cozy World"));
+        create(&path, folder.path(), "Cozy World")?;
+        let bytes = std::fs::read(&path)?;
         assert_eq!(
-            text,
-            "@start \"\" \"C:\\Program Files\\Prism Rust\\prism-rust.exe\" --data-dir \"C:\\Users\\Player\\AppData\\Roaming\\PrismRust\" --launch \"Vanilla 1.20\"\r\n"
+            &bytes[..20],
+            &[
+                76, 0, 0, 0, 1, 20, 2, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70
+            ]
         );
+        assert!(create(&path, folder.path(), "Another World").is_err());
+        assert_eq!(std::fs::read(path)?, bytes);
+        Ok(())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(windows)]
     #[test]
-    fn saves_executable_shortcuts_without_clobbering() {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
+    fn quotes_windows_arguments_for_the_os_argv_parser() -> Result<()> {
+        use windows::{
+            Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW},
+            core::PCWSTR,
+        };
+        let args = [
+            "launcher",
+            "World \"Summer\" %&",
+            r"C:\Trailing\",
+            "München",
+            "",
+        ];
+        let command = windows_link::command_line(&args.map(OsStr::new))?;
+        let mut count = 0;
+        // Read Windows' argv allocation before releasing its buffer.
+        let decoded = unsafe { CommandLineToArgvW(PCWSTR(command.as_ptr()), &mut count) };
+        ensure!(!decoded.is_null(), "Read Windows argument vector");
+        let actual = unsafe { std::slice::from_raw_parts(decoded, count as usize) }
+            .iter()
+            .map(|arg| unsafe { String::from_utf16_lossy(arg.as_wide()) })
+            .collect::<Vec<_>>();
+        unsafe { LocalFree(windows::Win32::Foundation::HLOCAL(decoded.cast())) };
+        assert_eq!(actual, args);
+        Ok(())
+    }
 
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join(format!("play.{}", extension()));
-        create(&path, folder.path(), "Cozy World").unwrap();
-        let original = fs::read(&path).unwrap();
+    #[test]
+    fn file_names_sanitize_separators_and_windows_device_names() {
         assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o700,
-            0o700
+            file_name("My/World ..."),
+            format!("My_World.{}", extension())
         );
-        assert!(create(&path, folder.path(), "New World").is_err());
-        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(file_name("CON.txt"), format!("_CON.txt.{}", extension()));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn quotes_shell_paths_and_instance_names_as_individual_arguments() {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
-
-        let folder = tempfile::tempdir().unwrap();
-        let executable = folder.path().join("print arguments");
-        fs::write(&executable, b"#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let root = Path::new("/Games/Mine & Saves/Worlds");
-        let id = "My 'World' $20";
-        let script = shell_script(&executable, root, id).unwrap();
-        let output = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(String::from_utf8(script).unwrap())
-            .output()
-            .unwrap();
-        assert!(output.status.success());
+    fn builds_exact_target_and_profile_arguments() {
+        let target = LaunchTarget::World("Cozy World".into());
+        let options = ShortcutOptions {
+            name: "A name",
+            target: Some(&target),
+            profile: Some("User"),
+            icon: None,
+        };
+        let args = launch_arguments(Path::new("./install"), "My Instance", &options);
         assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            format!("--data-dir\n{}\n--launch\n{id}\n", root.display())
+            args,
+            [
+                "--data-dir",
+                "./install",
+                "--launch",
+                "My Instance",
+                "--world",
+                "Cozy World",
+                "--profile",
+                "User"
+            ]
+            .map(OsStr::new)
         );
     }
 
     #[test]
     fn escapes_exec_metacharacters_and_desktop_entry_line_breaks() {
-        let contents = desktop_file(
-            Path::new("/opt/Prism Rust"),
-            Path::new("/tmp/data"),
-            "say \"hi\" \\ $HOME %F\nworld",
-        )
-        .unwrap();
-        assert!(contents.contains(r#"Name=Prism Rust - say "hi" \\ $HOME %F\nworld"#));
+        let name = "say \"hi\" \\ $HOME %F\nworld";
+        let options = ShortcutOptions {
+            name,
+            target: None,
+            profile: None,
+            icon: None,
+        };
+        let args = launch_arguments(Path::new("/tmp/data"), name, &options);
+        let contents = desktop_file(Path::new("/opt/Prism Rust"), &args, &options).unwrap();
+        assert!(contents.contains(r#"Name=say "hi" \\ $HOME %F\nworld"#));
         assert!(contents.contains(r#"Exec="/opt/Prism Rust" "--data-dir" "/tmp/data" "--launch" "say \\"hi\\" \\\\ \\$HOME %%F\nworld""#));
         assert_eq!(contents.lines().count(), 5);
     }

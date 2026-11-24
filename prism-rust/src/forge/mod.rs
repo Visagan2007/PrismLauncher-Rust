@@ -663,7 +663,7 @@ fn artifact_url_allowed(url: &Url) -> bool {
 
 fn http_client(allowed: fn(&Url) -> bool, timeout: Duration) -> Result<Client> {
     Ok(Client::builder()
-        .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::build_config::user_agent())
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
         .redirect(Policy::custom(move |attempt| {

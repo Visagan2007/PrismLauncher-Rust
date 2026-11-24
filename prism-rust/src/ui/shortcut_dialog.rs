@@ -1,0 +1,449 @@
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver},
+    thread,
+};
+
+use eframe::egui::{self, Align, Layout, Sense, Ui, WidgetInfo, WidgetType, vec2};
+
+use crate::{
+    auth::Account,
+    instances::format_epoch_date,
+    minecraft::LaunchTarget,
+    worlds::{WorldInfo, list_worlds_in_saves},
+};
+
+use super::{IconPickerDraft, dialog_buttons, pressed_enter};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ShortcutDestination {
+    Desktop,
+    Applications,
+    Other,
+}
+
+impl ShortcutDestination {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop",
+            Self::Applications => "Applications",
+            Self::Other => "Other...",
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct ShortcutRequest {
+    pub(super) name: String,
+    pub(super) icon: String,
+    pub(super) destination: ShortcutDestination,
+    pub(super) target: Option<LaunchTarget>,
+    pub(super) profile: Option<String>,
+}
+
+pub(super) enum ShortcutDialogAction {
+    KeepOpen,
+    PickIcon,
+    Create(ShortcutRequest),
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JoinKind {
+    World,
+    Server,
+}
+
+pub(super) struct ShortcutDraft {
+    pub(super) icon: String,
+    pub(super) icon_picker: Option<IconPickerDraft>,
+    name: String,
+    destinations: Vec<ShortcutDestination>,
+    destination: ShortcutDestination,
+    override_account: bool,
+    account_index: usize,
+    join_target: bool,
+    join_kind: Option<JoinKind>,
+    world_index: usize,
+    worlds: Vec<WorldInfo>,
+    world_scan: Option<Receiver<anyhow::Result<Vec<WorldInfo>>>>,
+    server: String,
+    focus: bool,
+}
+
+impl ShortcutDraft {
+    pub(super) fn new(
+        icon: String,
+        destinations: Vec<ShortcutDestination>,
+        default_account: Option<usize>,
+    ) -> Self {
+        Self {
+            icon,
+            icon_picker: None,
+            name: String::new(),
+            destination: destinations
+                .first()
+                .copied()
+                .unwrap_or(ShortcutDestination::Other),
+            destinations,
+            override_account: false,
+            account_index: default_account.unwrap_or(0),
+            join_target: false,
+            join_kind: None,
+            world_index: 0,
+            worlds: Vec::new(),
+            world_scan: None,
+            server: String::new(),
+            focus: true,
+        }
+    }
+
+    pub(super) fn scan_worlds(&mut self, ctx: &egui::Context, game: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.world_scan = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(list_worlds_in_saves(&game.join("saves")));
+            ctx.request_repaint();
+        });
+    }
+
+    fn refresh_worlds(&mut self) {
+        let Some(scan) = &self.world_scan else { return };
+        match scan.try_recv() {
+            Ok(result) => {
+                self.worlds = result.unwrap_or_default();
+                self.world_scan = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => self.world_scan = None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    pub(super) fn has_worlds(&mut self) -> bool {
+        self.refresh_worlds();
+        !self.worlds.is_empty()
+    }
+
+    fn world(&self, supported: bool) -> Option<&WorldInfo> {
+        supported
+            .then(|| self.worlds.get(self.world_index))
+            .flatten()
+    }
+
+    fn target_kind(&self, supported: bool) -> Option<JoinKind> {
+        if supported && !self.worlds.is_empty() {
+            self.join_kind
+        } else {
+            Some(JoinKind::Server)
+        }
+    }
+
+    fn placeholder(&self, instance_name: &str, supported: bool) -> String {
+        match self.target_kind(supported).filter(|_| self.join_target) {
+            Some(JoinKind::World) => {
+                let world = self
+                    .world(supported)
+                    .map_or("", |world| world.level_name.as_str());
+                format!("{instance_name} - {world}")
+            }
+            Some(JoinKind::Server) => format!("{instance_name} - Server {}", self.server),
+            None => instance_name.to_owned(),
+        }
+    }
+
+    fn target(&self, supported: bool) -> Option<LaunchTarget> {
+        if !self.join_target {
+            return None;
+        }
+        match self.target_kind(supported)? {
+            JoinKind::World => self
+                .world(supported)
+                .map(|world| LaunchTarget::World(world.folder_name.clone())),
+            JoinKind::Server => (!self.server.trim().is_empty())
+                .then(|| LaunchTarget::Server(self.server.trim().to_owned())),
+        }
+    }
+
+    fn request(
+        &self,
+        instance_name: &str,
+        accounts: &[Account],
+        supported: bool,
+    ) -> Option<ShortcutRequest> {
+        let target = self.target(supported);
+        if self.join_target && target.is_none() {
+            return None;
+        }
+        let profile = if self.override_account {
+            Some(accounts.get(self.account_index)?.username.clone())
+        } else {
+            None
+        };
+        let name = if self.name.trim().is_empty() {
+            self.placeholder(instance_name, supported)
+        } else {
+            self.name.clone()
+        };
+        Some(ShortcutRequest {
+            name,
+            icon: self.icon.clone(),
+            destination: self.destination,
+            target,
+            profile,
+        })
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        instance_name: &str,
+        accounts: &[Account],
+        supported: bool,
+        checking_world_support: bool,
+        mut icon: impl FnMut(&mut Ui, &str),
+    ) -> ShortcutDialogAction {
+        let mut pick_icon = false;
+        let mut enter = false;
+        let placeholder = self.placeholder(instance_name, supported);
+        ui.horizontal(|ui| {
+            let (rect, button) = ui.allocate_exact_size(vec2(86.0, 86.0), Sense::click());
+            ui.painter().rect(
+                rect,
+                4.0,
+                ui.style().interact(&button).bg_fill,
+                ui.style().interact(&button).bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+            let mut preview = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
+            );
+            icon(&mut preview, &self.icon);
+            button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Choose icon"));
+            if self.focus && !ui.is_sizing_pass() {
+                button.request_focus();
+                self.focus = false;
+            }
+            pick_icon = button.clicked();
+            ui.vertical(|ui| {
+                let width = (ui.available_width() - 68.0).max(110.0);
+                egui::Grid::new("shortcut_details")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Save To:");
+                        egui::ComboBox::from_id_salt("shortcut_destination")
+                            .width(width)
+                            .selected_text(self.destination.label())
+                            .show_ui(ui, |ui| {
+                                for &destination in &self.destinations {
+                                    ui.selectable_value(
+                                        &mut self.destination,
+                                        destination,
+                                        destination.label(),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Name:");
+                        let name = ui.add(
+                            egui::TextEdit::singleline(&mut self.name)
+                                .desired_width(width)
+                                .hint_text(placeholder),
+                        );
+                        enter = pressed_enter(ui, &name);
+                        ui.end_row();
+                    });
+            });
+        });
+
+        ui.add_enabled(
+            !accounts.is_empty(),
+            egui::Checkbox::new(&mut self.override_account, "Override the default account"),
+        )
+        .on_hover_text("Use a different account than the default specified.");
+        ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add_enabled_ui(self.override_account && !accounts.is_empty(), |ui| {
+                let label = accounts
+                    .get(self.account_index)
+                    .map_or("", |account| account.username.as_str());
+                egui::ComboBox::from_id_salt("shortcut_account")
+                    .width(ui.available_width())
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for (index, account) in accounts.iter().enumerate() {
+                            ui.selectable_value(&mut self.account_index, index, &account.username);
+                        }
+                    });
+            });
+        });
+
+        ui.checkbox(&mut self.join_target, "Select a target to join on launch")
+            .on_hover_text("Specify a world or server to automatically join on launch.");
+        ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add_enabled_ui(self.join_target, |ui| {
+                let width = (ui.available_width() - 132.0).max(110.0);
+                egui::Grid::new("shortcut_target")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        let show_worlds = supported && !self.worlds.is_empty();
+                        if show_worlds {
+                            ui.radio_value(&mut self.join_kind, Some(JoinKind::World), "World:");
+                            ui.add_enabled_ui(self.join_kind == Some(JoinKind::World), |ui| {
+                                let label =
+                                    self.world(supported).map_or(String::new(), world_label);
+                                egui::ComboBox::from_id_salt("shortcut_world")
+                                    .width(width)
+                                    .truncate()
+                                    .selected_text(label)
+                                    .show_ui(ui, |ui| {
+                                        for (index, world) in self.worlds.iter().enumerate() {
+                                            ui.selectable_value(
+                                                &mut self.world_index,
+                                                index,
+                                                world_label(world),
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.end_row();
+                            ui.radio_value(
+                                &mut self.join_kind,
+                                Some(JoinKind::Server),
+                                "Server Address:",
+                            );
+                        } else {
+                            ui.label("Server Address:");
+                        }
+                        let server = ui.add_enabled(
+                            self.target_kind(supported) == Some(JoinKind::Server),
+                            egui::TextEdit::singleline(&mut self.server)
+                                .desired_width(width)
+                                .hint_text("Server Address"),
+                        );
+                        if server.changed() {
+                            self.join_kind = Some(JoinKind::Server);
+                        }
+                        enter |= pressed_enter(ui, &server);
+                        ui.end_row();
+                    });
+            });
+            if checking_world_support {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking Quick Play support…");
+                });
+            }
+        });
+
+        ui.label("Shortcuts must be removed manually after deleting the instance.");
+        let request = self.request(instance_name, accounts, supported);
+        let (ok, cancel) = dialog_buttons(ui, |ui| {
+            let add_ok = |ui: &mut Ui| {
+                ui.add_enabled(request.is_some(), egui::Button::new("OK"))
+                    .clicked()
+            };
+            if cfg!(target_os = "macos") {
+                (add_ok(ui), ui.button("Cancel").clicked())
+            } else {
+                let cancel = ui.button("Cancel").clicked();
+                (add_ok(ui), cancel)
+            }
+        });
+        if cancel {
+            ShortcutDialogAction::Cancel
+        } else if pick_icon {
+            ShortcutDialogAction::PickIcon
+        } else if (ok || enter)
+            && let Some(request) = request
+        {
+            ShortcutDialogAction::Create(request)
+        } else {
+            ShortcutDialogAction::KeepOpen
+        }
+    }
+}
+
+fn world_label(world: &WorldInfo) -> String {
+    let last_played = world
+        .last_played
+        .and_then(|millis| i64::try_from(millis).ok())
+        .map_or_else(String::new, format_epoch_date);
+    format!(
+        "{} [{}] - Last Played: {last_played}",
+        world.level_name, world.game_mode
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_defaults_to_the_first_location_and_uses_a_fresh_suggestion() {
+        let mut draft = ShortcutDraft::new(
+            "grass".into(),
+            vec![ShortcutDestination::Desktop, ShortcutDestination::Other],
+            None,
+        );
+        let ready = draft.request("Fixture", &[], false).unwrap();
+        assert_eq!(ready.name, "Fixture");
+        assert_eq!(ready.destination, ShortcutDestination::Desktop);
+        assert!(ready.target.is_none());
+        assert!(ready.profile.is_none());
+        draft.join_target = true;
+        assert!(draft.request("Fixture", &[], false).is_none());
+        draft.server = "[::1]:20000".into();
+        let ready = draft.request("Fixture", &[], false).unwrap();
+        assert_eq!(ready.name, "Fixture - Server [::1]:20000");
+        assert_eq!(
+            ready.target,
+            Some(LaunchTarget::Server("[::1]:20000".into()))
+        );
+        draft.name = "Play With Friends".into();
+        assert_eq!(
+            draft.request("Fixture", &[], false).unwrap().name,
+            "Play With Friends"
+        );
+    }
+
+    #[test]
+    fn shortcut_joins_the_selected_save_and_overrides_an_offline_profile() {
+        let accounts = [
+            Account {
+                username: "Other".into(),
+                uuid: "01".into(),
+            },
+            Account {
+                username: "Preferred".into(),
+                uuid: "02".into(),
+            },
+        ];
+        let mut draft =
+            ShortcutDraft::new("custom".into(), vec![ShortcutDestination::Other], Some(1));
+        draft.worlds.push(WorldInfo {
+            folder_name: "my-save".into(),
+            path: PathBuf::new(),
+            level_name: "My World".into(),
+            game_mode: "Survival".into(),
+            last_played: None,
+            seed: 0,
+            hardcore: false,
+            cheats: false,
+            size_bytes: 0,
+        });
+        draft.join_target = true;
+        assert!(draft.request("Fixture", &accounts, true).is_none());
+        draft.join_kind = Some(JoinKind::World);
+        draft.override_account = true;
+        let ready = draft.request("Fixture", &accounts, true).unwrap();
+        assert_eq!(ready.name, "Fixture - My World");
+        assert_eq!(ready.icon, "custom");
+        assert_eq!(ready.target, Some(LaunchTarget::World("my-save".into())));
+        assert_eq!(ready.profile.as_deref(), Some("Preferred"));
+        assert!(draft.request("Fixture", &accounts, false).is_none());
+    }
+}

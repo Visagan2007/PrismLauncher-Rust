@@ -67,7 +67,7 @@ fn install_runtime(
         .redirect(Policy::custom(|attempt| {
             attempt.error("Unexpected managed Java download redirect")
         }))
-        .user_agent(concat!("prism-rust/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::build_config::user_agent())
         .build()
         .context("Connect to Mojang runtime downloads")?;
 

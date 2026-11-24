@@ -273,7 +273,7 @@ pub(crate) fn download_remote_with_url_filter(
                 attempt.error("Archive download redirect is unsafe or exceeded the redirect limit")
             }
         }))
-        .user_agent(concat!("PrismRust/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::build_config::user_agent())
         .build()
         .context("Set up archive download")?;
     let mut response = client

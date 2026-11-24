@@ -95,7 +95,7 @@ fn library(
     let path = format!("{directory}/{artifact}/{version}/{filename}");
     let download = LibraryDownload {
         file: Download {
-            url: format!("https://libraries.minecraft.net/{path}"),
+            url: format!("{}/{path}", crate::build_config::endpoints::minecraft_libraries_cdn().trim_end_matches('/')),
             size,
             sha1: sha1.to_owned(),
         },

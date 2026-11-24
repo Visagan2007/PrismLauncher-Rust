@@ -37,14 +37,15 @@ pub struct NewsService {
 
 impl Default for NewsService {
     fn default() -> Self {
-        Self::new(DEFAULT_NEWS_FEED)
+        let feed = crate::build_config::endpoints::news_feed();
+        Self::new(&feed)
     }
 }
 
 impl NewsService {
     pub fn new(feed_url: &str) -> Self {
         let client = reqwest::blocking::Client::builder()
-            .user_agent("PrismLauncher/11.1.1 (Rust)")
+            .user_agent(crate::build_config::user_agent())
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_default();
@@ -82,7 +83,7 @@ pub fn parse_feed(xml: &str) -> Vec<NewsItem> {
         let link = ATOM_LINK_RE
             .captures(block)
             .map(|c| c[1].to_string())
-            .unwrap_or_else(|| DEFAULT_NEWS_URL.into());
+            .unwrap_or_else(|| crate::build_config::endpoints::news_page());
         let date = ATOM_DATE_RE
             .captures(block)
             .and_then(|c| c.get(1).or_else(|| c.get(2)))
@@ -105,7 +106,7 @@ pub fn parse_feed(xml: &str) -> Vec<NewsItem> {
             let link = RSS_LINK_RE
                 .captures(block)
                 .map(|c| clean_xml(&c[1]))
-                .unwrap_or_else(|| DEFAULT_NEWS_URL.into());
+                .unwrap_or_else(|| crate::build_config::endpoints::news_page());
             let date = RSS_DATE_RE
                 .captures(block)
                 .map(|c| clean_xml(&c[1]))

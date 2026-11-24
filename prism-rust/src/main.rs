@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+pub mod build_config;
 pub mod forge;
 pub mod instances;
 pub mod java;

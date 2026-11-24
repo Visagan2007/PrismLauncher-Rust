@@ -54,13 +54,14 @@ pub fn upload_log(log_text: &str) -> Result<String> {
     let sanitized = anonymize_log(log_text);
 
     let client = reqwest::blocking::Client::builder()
-        .user_agent("PrismLauncher/11.1.1 (Rust)")
+        .user_agent(crate::build_config::user_agent())
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap_or_default();
 
+    let api_url = crate::build_config::endpoints::mclogs_api();
     let resp = client
-        .post(MCLOGS_API)
+        .post(&api_url)
         .form(&[("content", &sanitized)])
         .send()
         .context("Failed to send log to mclo.gs API")?;
