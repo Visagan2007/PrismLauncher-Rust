@@ -374,3 +374,19 @@ The disposable Windows fixture opened the Worlds context menu, then opened Pick 
 `cargo check` and `git diff --check` passed. The integrated test suite passed 281, with 20 opt-in tests skipped. The local Graphify update contains 3,010 nodes, 8,832 edges and 105 communities. REA read the Windows resource table of the pinned upstream executable at SHA-256 `ff468ebf7875a7b4dfff255d78d3a6d4b0eab2ac588195ea159d4d7778d0e300`. Its resource and icon-group observations are saved under evidence `ev_1eda32244182125757ac782df0bf7637b3f4a2c6f077d63ce44dd271ddacc301` in `grid-actions-slice19/reference-pe-resources.json`. The Qt grid controls and tile icons are traced to the supplied source.
 
 The offline release build in `rust-package-19-retained/` returned 0 for `--help` and `--version`. SHA-256 `ba0c316c72fffb9ef3a630b40e70abe0a75f30df854ba10709e017c3ca711ffd`.
+
+## Icon picker and shortcut checkpoint
+
+The shared picker lists the 58 built-in instance icon keys from the pinned Qt resource list, including 39 packaged bitmap files at their original resolutions. It supports local imports, search and categories, file removal, external folder refresh and file drops. Setup for Windows shortcuts now uses the same picker and carries the selected icon into a native `.lnk` file.
+
+The integrated Cargo run passed 310 tests with 22 opt-in cases skipped. The retained shortcut test also passed when run separately. REA examined `shortcut-backend-slice20/World in München.lnk` and confirmed the Unicode title, launcher arguments, working directory and icon path. The production writer's Win32 read-back test passed the argument vector through the launcher's CLI parser. The evidence record is `ev_a130d948e8acdf205449988e6b00c454710d126f42082a936efeb9770af6e25e`, retained in `shortcut-backend-slice20/shortcut-rea-evidence.json`. Fixture SHA-256 `2773c314e4ed4990edd02097d05b93f114274de008416300a8c76ed3af5ad074`. The shortcut targets the test executable and was inspected without execution.
+
+The local code-only Graphify build at `icon-shortcut-slice20/launch-graph/graphify-out/` contains 3,290 nodes, 9,587 edges and 113 communities. It extracted the shared picker call and the connection from shortcut icon export to the bitmap catalog. The Graphify app connection requires reauthentication.
+
+`rust-package-20-retained/` passed `--help` and `--version` at SHA-256 `bf3f196b6343e415271e8385eb887419c6c3622a3ba891079c6c1b76506cd5f5`. `icon-shortcut-slice20/rust-shortcut-dialog.jpg` records Create Instance Shortcut opened from the instance toolbar. Opening its picker revealed a clipped footer in the shorter window. The picker was adjusted to reserve space for the footer before laying out the grid.
+
+## Selective instance copy checkpoint
+
+`rust-package-21-retained/` combines the picker fix with the eight standard Copy Instance choices. It passed `--help` and `--version` at SHA-256 `c6f12a205bbd4da0ee978dc0f965607c8d31720e913729022c132a004c0ee6d0`. In the packaged Windows app, Copy game options was cleared on a disposable instance before confirming. The copy appeared in the grid, its `minecraft/options.txt` was absent, and the original file still contained `guiScale:3`. Captures are `icon-shortcut-slice20/rust-copy-dialog.jpg` and `icon-shortcut-slice20/rust-copy-completed.jpg`.
+
+The combined offline suite passed 312 tests with 22 opt-in cases skipped. It covers selection of all eight copy options across both supported game-directory layouts and the picker footer in a short window. `cargo check` and `git diff --check` passed. The refreshed local graph at `icon-shortcut-slice20/launch-graph/graphify-out/` contains 3,292 nodes, 9,606 edges and 107 communities. Link and reflink copy modes and paired visual comparison remain open.

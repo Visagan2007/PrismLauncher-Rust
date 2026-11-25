@@ -77,6 +77,50 @@ pub struct Instance {
     pub last_launch_time: i64,
 }
 
+pub(crate) struct InstanceCopyOptions<'a> {
+    pub group: &'a str,
+    pub icon: &'a str,
+    pub keep_playtime: bool,
+    pub copy_game_options: bool,
+    pub copy_saves: bool,
+    pub copy_resource_packs: bool,
+    pub copy_shader_packs: bool,
+    pub copy_servers: bool,
+    pub copy_mods: bool,
+    pub copy_screenshots: bool,
+}
+
+impl InstanceCopyOptions<'_> {
+    fn excluded_paths(&self) -> Result<Option<regex::Regex>> {
+        let mut excluded = Vec::new();
+        for (keep, paths) in [
+            (self.copy_saves, &["saves"][..]),
+            (self.copy_game_options, &["options.txt"][..]),
+            (self.copy_resource_packs, &["resourcepacks", "texturepacks"][..]),
+            (self.copy_shader_packs, &["shaderpacks"][..]),
+            (
+                self.copy_servers,
+                &["servers.dat", "servers.dat_old", "server-resource-packs"][..],
+            ),
+            (self.copy_mods, &["coremods", "mods", "config"][..]),
+            (self.copy_screenshots, &["screenshots"][..]),
+        ] {
+            if !keep {
+                excluded.extend_from_slice(paths);
+            }
+        }
+        if excluded.is_empty() {
+            return Ok(None);
+        }
+        // Prism searches the relative copy path for these case-insensitive patterns.
+        let pattern = format!("[.]?minecraft/(?:{})", excluded.join("|"));
+        let filter = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(true)
+            .build()?;
+        Ok(Some(filter))
+    }
+}
+
 impl Instance {
     pub fn statusbar_description(&self, show_playtime: bool, hours_only: bool) -> String {
         let mut desc = format!("Minecraft {}", self.version);
@@ -601,13 +645,52 @@ impl Store {
     }
 
     pub fn copy(&self, instance: &Instance, name: &str) -> Result<Instance> {
+        self.copy_instance(instance, name, None)
+    }
+
+    pub(crate) fn copy_with_options(
+        &self,
+        instance: &Instance,
+        name: &str,
+        options: InstanceCopyOptions<'_>,
+    ) -> Result<Instance> {
+        self.copy_instance(instance, name, Some(options))
+    }
+
+    fn copy_instance(
+        &self,
+        instance: &Instance,
+        name: &str,
+        options: Option<InstanceCopyOptions<'_>>,
+    ) -> Result<Instance> {
         validate_label("Instance name", name)?;
         let _lock = self.lock()?;
         let source = self.checked_instance(instance)?;
-        let group = self.read_groups()?.group_for(&instance.id);
+        let (group, excluded) = match &options {
+            Some(options) => (options.group.to_owned(), options.excluded_paths()?),
+            None => (self.read_groups()?.group_for(&instance.id), None),
+        };
         let staging = self.stage()?;
-        copy_directory(&source, staging.path())?;
-        write_config_value(staging.path(), "name", name)?;
+        copy_directory_filtered(&source, staging.path(), Path::new(""), excluded.as_ref())?;
+        if let Some(options) = options {
+            let mut config = read_config(staging.path())?;
+            let icon = if options.icon.is_empty() { "default" } else { options.icon };
+            validate_label("Icon", icon)?;
+            ensure!(is_instance_id(icon), "Invalid icon ID");
+            config.set("name", name);
+            config.set("iconKey", icon);
+            config.set("uuid", &uuid::Uuid::new_v4().simple().to_string());
+            if !options.keep_playtime {
+                config.remove("totalTimePlayed");
+                config.remove("lastTimePlayed");
+            }
+            write_atomic(
+                &staging.path().join(CONFIG),
+                (config.lines.join("\n") + "\n").as_bytes(),
+            )?;
+        } else {
+            write_config_value(staging.path(), "name", name)?;
+        }
         self.commit(staging.path(), name, &group)
     }
 
@@ -1383,10 +1466,28 @@ fn sorted_entries(directory: &Path) -> Result<Vec<fs::DirEntry>> {
 }
 
 fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
+    copy_directory_filtered(source, destination, Path::new(""), None)
+}
+
+fn copy_directory_filtered(
+    source: &Path,
+    destination: &Path,
+    relative: &Path,
+    excluded: Option<&regex::Regex>,
+) -> Result<()> {
     for child in sorted_entries(source)? {
-        let relative = child.file_name();
+        let name = child.file_name();
+        let relative = relative.join(&name);
+        if let Some(pattern) = excluded {
+            let path = relative.to_string_lossy();
+            #[cfg(windows)]
+            let path = path.replace('\\', "/");
+            if pattern.is_match(&path) {
+                continue;
+            }
+        }
         let source_path = child.path();
-        let destination_path = destination.join(relative);
+        let destination_path = destination.join(name);
         let metadata = child.metadata()?;
         ensure!(
             plain_copy_entry(&metadata),
@@ -1395,7 +1496,7 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
         );
         if metadata.is_dir() {
             fs::create_dir(&destination_path)?;
-            copy_directory(&source_path, &destination_path)?;
+            copy_directory_filtered(&source_path, &destination_path, &relative, excluded)?;
         } else {
             ensure!(
                 metadata.is_file(),
@@ -1713,6 +1814,81 @@ fn read_config(directory: &Path) -> Result<Ini> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_filters_both_game_roots_and_preserves_source_data() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::new(folder.path().to_owned())?;
+        let source = store.create("Source", "Original", "1.21.1", "grass")?;
+        let config = source.path.join(CONFIG);
+        fs::write(&config, concat!(
+            "[General]\nname=Source\niconKey=grass\nuuid=08ffeb57fd9f479cab95a41a5e5e6f49\n",
+            "totalTimePlayed=3720\nlastTimePlayed=150\nlastLaunchTime=1766286000000\n",
+            "[Other]\nlastTimePlayed=preserve-section\n",
+        ))?;
+        let targets = [
+            "saves/World/level.dat",
+            "options.txt",
+            "resourcepacks/pack.zip",
+            "texturepacks/legacy.zip",
+            "shaderpacks/shader.zip",
+            "servers.dat",
+            "servers.dat_old",
+            "server-resource-packs/cache",
+            "Mods/mod.jar",
+            "coremods/mod.jar",
+            "config/mod.toml",
+            "screenshots/picture.png",
+        ];
+        for game_directory in ["minecraft", ".minecraft"] {
+            for target in targets {
+                let path = source.path.join(game_directory).join(target);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(&path, b"original")?;
+            }
+        }
+        fs::write(source.game_dir().join("other.txt"), b"keep")?;
+        fs::create_dir(source.path.join("mods"))?;
+        fs::write(source.path.join("mods/readme"), b"out of game root")?;
+
+        let clone = store.copy_with_options(&source, "Cloned", InstanceCopyOptions {
+            group: "Selected group",
+            icon: "diamond",
+            keep_playtime: false,
+            copy_game_options: false,
+            copy_saves: false,
+            copy_resource_packs: false,
+            copy_shader_packs: false,
+            copy_servers: false,
+            copy_mods: false,
+            copy_screenshots: false,
+        })?;
+        assert_eq!(clone.name, "Cloned");
+        assert_eq!(clone.group, "Selected group");
+        assert_eq!(clone.icon, "diamond");
+        assert_eq!(clone.total_time_played, 0);
+        assert_eq!(clone.last_time_played, 0);
+        assert_eq!(clone.last_launch_time, 1766286000000);
+        let clone_uuid = read_config(&clone.path)?.get("uuid").context("Missing clone UUID")?;
+        assert!(uuid::Uuid::parse_str(&clone_uuid).is_ok());
+        assert_ne!(clone_uuid, "08ffeb57fd9f479cab95a41a5e5e6f49");
+        assert!(fs::read_to_string(clone.path.join(CONFIG))?.contains("[Other]\nlastTimePlayed=preserve-section"));
+        assert_eq!(fs::read(clone.game_dir().join("other.txt"))?, b"keep");
+        assert_eq!(fs::read(clone.path.join("mods/readme"))?, b"out of game root");
+        for game_directory in ["minecraft", ".minecraft"] {
+            for target in targets {
+                assert!(!clone.path.join(game_directory).join(target).exists());
+                assert_eq!(fs::read(source.path.join(game_directory).join(target))?, b"original");
+            }
+        }
+
+        let full = store.copy(&source, "Generic copy")?;
+        assert_eq!(full.group, "Original");
+        assert_eq!(full.total_time_played, 3720);
+        assert_eq!(read_config(&full.path)?.get("uuid"), read_config(&source.path)?.get("uuid"));
+        assert_eq!(fs::read(full.game_dir().join("Mods/mod.jar"))?, b"original");
+        Ok(())
+    }
 
     #[test]
     fn inspects_the_first_recognized_archive_marker_in_entry_order() -> Result<()> {

@@ -11,7 +11,10 @@ use crate::managed_java::InstallProgress;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::run_guarded;
-use super::{Context, Event, JavaSubTab, Launcher, Preferences, Ui, egui, thread};
+use super::{
+    Align, Align2, Context, Event, FontId, JavaSubTab, Launcher, Preferences, Sense, Ui,
+    egui, pos2, prism_radio, settings_table_frame, thread, vec2,
+};
 use std::path::{Path, PathBuf};
 
 pub(super) type DiscoveryResult = Result<Vec<JavaRuntime>, String>;
@@ -173,17 +176,27 @@ impl Launcher {
                 ui.ctx()
                     .open_url(egui::OpenUrl::new_tab("https://adoptium.net/"));
             }
-            if matches!(self.java_discovery, JavaDiscovery::Searching { .. }) {
-                if ui.button("Cancel").clicked() {
-                    self.java_discovery = JavaDiscovery::Cancelled;
+            let selected_managed = self.preferences.java.trim();
+            let managed_root = self.preferences.java_managed_directory(&self.store.root);
+            let can_remove = !selected_managed.is_empty()
+                && !installing
+                && Path::new(selected_managed).starts_with(&managed_root);
+            ui.add_enabled(can_remove, egui::Button::new("Remove"))
+                .on_disabled_hover_text("Select a managed Java installation to remove.");
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if matches!(self.java_discovery, JavaDiscovery::Searching { .. }) {
+                    if ui.button("Cancel").clicked() {
+                        self.java_discovery = JavaDiscovery::Cancelled;
+                    }
+                } else if ui
+                    .add_enabled(!installing, egui::Button::new("Refresh"))
+                    .clicked()
+                {
+                    self.start_java_discovery(ui.ctx());
                 }
-            } else if ui
-                .add_enabled(!installing, egui::Button::new("Refresh"))
-                .clicked()
-            {
-                self.start_java_discovery(ui.ctx());
-            }
+            });
         });
+        ui.add_space(4.0);
         #[cfg(all(windows, target_arch = "x86_64"))]
         self.managed_java_controls(ui);
 
@@ -198,7 +211,19 @@ impl Launcher {
             }
             JavaDiscovery::Finished(Ok(runtimes)) if !runtimes.is_empty() => runtimes,
             JavaDiscovery::Finished(Ok(_)) => {
-                ui.label("No usable Java installation found.");
+                let table_w = ui.available_width().max(240.0);
+                let table_h = ui.available_height().max(180.0);
+                settings_table_frame(
+                    ui,
+                    "java_installs_table_empty",
+                    table_w,
+                    table_h,
+                    &[("Version", 75.0), ("Vendor", 110.0), ("Architecture", 85.0), ("Path", 150.0)],
+                    Some("No managed Java versions are installed"),
+                    0,
+                    22.0,
+                    |_, _, _| {},
+                );
                 return;
             }
             JavaDiscovery::Finished(Err(error)) => {
@@ -210,30 +235,64 @@ impl Launcher {
                 return;
             }
         };
+        let table_w = ui.available_width().max(240.0);
+        let table_h = ui.available_height().max(180.0);
+        let col_ver = 72.0_f32;
+        let col_vendor = 104.0_f32;
+        let col_arch = 80.0_f32;
+        let col_path = (table_w - col_ver - col_vendor - col_arch - 6.0).max(80.0);
         let mut selected = None;
-        egui::Grid::new("java_installs_grid")
-            .num_columns(4)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                for header in ["Version", "Vendor", "Architecture", "Path"] {
-                    ui.strong(header);
+        let (highlight_bg, highlight_fg) = Launcher::prism_highlight_colors(ui.visuals());
+        let (base_bg, alt_bg) = Launcher::prism_base_colors(ui.visuals());
+        settings_table_frame(
+            ui,
+            "java_installs_grid",
+            table_w,
+            table_h,
+            &[("Version", col_ver), ("Vendor", col_vendor), ("Architecture", col_arch), ("Path", col_path)],
+            None,
+            runtimes.len(),
+            22.0,
+            |ui, idx, row_w| {
+                let runtime = &runtimes[idx];
+                let path = runtime.path.to_string_lossy();
+                let is_sel = self.preferences.java == path;
+                let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 22.0), Sense::click());
+                let bg = if is_sel {
+                    highlight_bg
+                } else if resp.hovered() {
+                    ui.visuals().widgets.hovered.bg_fill
+                } else if idx % 2 == 1 {
+                    alt_bg
+                } else {
+                    base_bg
+                };
+                ui.painter().rect_filled(rect, 0.0, bg);
+                let fg = if is_sel { highlight_fg } else { ui.visuals().text_color() };
+                let font = FontId::proportional(12.0);
+                let mut x = rect.left();
+                for (text, w) in [
+                    (runtime.version.as_str(), col_ver),
+                    (runtime.vendor.as_str(), col_vendor),
+                    (runtime.arch.as_str(), col_arch),
+                    (path.as_ref(), (rect.right() - (rect.left() + col_ver + col_vendor + col_arch)).max(40.0)),
+                ] {
+                    let clip = egui::Rect::from_min_max(pos2(x, rect.top()), pos2(x + w - 4.0, rect.bottom()));
+                    ui.painter().with_clip_rect(clip).text(
+                        pos2(x + 6.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        text,
+                        font.clone(),
+                        fg,
+                    );
+                    x += w;
                 }
-                ui.end_row();
-                for runtime in runtimes {
-                    let path = runtime.path.to_string_lossy();
-                    if ui
-                        .selectable_label(self.preferences.java == path, &runtime.version)
-                        .clicked()
-                    {
-                        selected = Some(path.clone().into_owned());
-                    }
-                    ui.label(&runtime.vendor);
-                    ui.label(&runtime.arch);
-                    ui.add(egui::Label::new(path.as_ref()).truncate())
-                        .on_hover_text(path);
-                    ui.end_row();
+                if resp.clicked() {
+                    selected = Some(path.clone().into_owned());
                 }
-            });
+                resp.on_hover_text(path);
+            },
+        );
         if let Some(path) = selected {
             self.preferences.java = path;
             self.java_test_request = None;
@@ -280,7 +339,7 @@ impl Launcher {
             ui.label("Mojang · Windows x64");
             ui.horizontal(|ui| {
                 for major in managed_java::SUPPORTED_MAJORS {
-                    ui.radio_value(&mut panel.major, major, format!("Java {major}"));
+                    prism_radio(ui, &mut panel.major, major, &format!("Java {major}"));
                 }
             });
             if let Some(message) = &panel.message {

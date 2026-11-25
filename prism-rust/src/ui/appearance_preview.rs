@@ -2,7 +2,12 @@ use eframe::egui::{Color32, Frame, RichText, Ui};
 
 const LAUNCHER: &str = concat!("Prism Launcher (Rust) version: ", env!("CARGO_PKG_VERSION"));
 
+#[cfg(test)]
 pub(super) fn console(ui: &mut Ui, width: f32) {
+    console_with_font(ui, width, "Courier New", 11.0);
+}
+
+pub(super) fn console_with_font(ui: &mut Ui, width: f32, font_family: &str, font_size: f32) {
     let visuals = ui.visuals();
     let (launcher, error, warning, debug) = if visuals.dark_mode {
         (
@@ -26,23 +31,25 @@ pub(super) fn console(ui: &mut Ui, width: f32) {
         ("[WARN] A not so spooky warning.", warning),
         ("[DEBUG] A secret debugging message...", debug),
     ];
+    let size = font_size.clamp(5.0, 24.0);
+    let _family = font_family;
 
     Frame::new()
         .fill(visuals.extreme_bg_color)
         .stroke(visuals.widgets.noninteractive.bg_stroke)
         .inner_margin(8)
-        .corner_radius(4)
+        .corner_radius(0)
         .show(ui, |ui| {
             ui.set_min_size(eframe::egui::vec2(width, 125.0));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 for (text, color) in lines {
-                    ui.label(RichText::new(text).monospace().size(11.0).color(color));
+                    ui.label(RichText::new(text).monospace().size(size).color(color));
                 }
                 ui.label(
                     RichText::new("[FATAL] A terrifying fatal error!")
                         .monospace()
-                        .size(11.0)
+                        .size(size)
                         .color(error)
                         .background_color(Color32::BLACK),
                 );

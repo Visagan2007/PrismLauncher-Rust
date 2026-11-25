@@ -1,19 +1,27 @@
 use std::{
-    path::PathBuf,
+    fs,
+    io::{Cursor, Write},
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
     thread,
 };
 
-use eframe::egui::{self, Align, Layout, Sense, Ui, WidgetInfo, WidgetType, vec2};
+use anyhow::{Context as _, Result, ensure};
+use eframe::egui::{self, Layout, Sense, Ui, WidgetInfo, WidgetType, vec2};
+use sha2::{Digest, Sha256};
 
 use crate::{
     auth::Account,
     instances::format_epoch_date,
     minecraft::LaunchTarget,
+    shortcut,
     worlds::{WorldInfo, list_worlds_in_saves},
 };
 
-use super::{IconPickerDraft, dialog_buttons, pressed_enter};
+use super::{
+    Artwork, IconLibrary, IconPickerDraft, custom_icons, dialog_buttons, instance_icons,
+    pressed_enter,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ShortcutDestination {
@@ -30,6 +38,14 @@ impl ShortcutDestination {
             Self::Other => "Other...",
         }
     }
+
+    pub(super) fn folder(self) -> Option<PathBuf> {
+        match self {
+            Self::Desktop => shortcut::destination_folder(shortcut::Destination::Desktop),
+            Self::Applications => shortcut::destination_folder(shortcut::Destination::Applications),
+            Self::Other => None,
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -39,6 +55,133 @@ pub(super) struct ShortcutRequest {
     pub(super) destination: ShortcutDestination,
     pub(super) target: Option<LaunchTarget>,
     pub(super) profile: Option<String>,
+}
+
+impl ShortcutRequest {
+    pub(super) fn output_path(&self) -> Result<Option<PathBuf>> {
+        let name = shortcut::file_name(&self.name);
+        if self.destination == ShortcutDestination::Other {
+            let mut picker = rfd::FileDialog::new()
+                .set_title("Create Shortcut")
+                .add_filter("Desktop Entries", &[shortcut::extension()])
+                .set_file_name(&name);
+            if let Some(desktop) = ShortcutDestination::Desktop.folder() {
+                picker = picker.set_directory(desktop);
+            }
+            return Ok(picker.save_file().map(|path| with_shortcut_extension(path)));
+        }
+
+        let folder = self
+            .destination
+            .folder()
+            .context("Shortcut folder is no longer available")?;
+        fs::create_dir_all(&folder)
+            .with_context(|| format!("Create shortcut folder {}", folder.display()))?;
+        Ok(Some(folder.join(name)))
+    }
+}
+
+fn with_shortcut_extension(path: PathBuf) -> PathBuf {
+    let extension = shortcut::extension();
+    if path
+        .extension()
+        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+    {
+        return path;
+    }
+    let mut path = path.into_os_string();
+    path.push(".");
+    path.push(extension);
+    PathBuf::from(path)
+}
+
+pub(super) fn save_icon(root: &Path, icons_folder: &Path, key: &str) -> Result<Option<PathBuf>> {
+    let (extension, format) = if cfg!(windows) {
+        ("ico", image::ImageFormat::Ico)
+    } else if cfg!(target_os = "linux") {
+        ("png", image::ImageFormat::Png)
+    } else {
+        return Ok(None);
+    };
+
+    let key = if key.is_empty() || key == "default" {
+        "grass"
+    } else {
+        key
+    };
+    let imported = IconLibrary::read(icons_folder.to_owned())
+        .ok()
+        .and_then(|library| library.path(key).map(Path::to_owned))
+        .or_else(|| {
+            let legacy = root.join("icons");
+            if legacy == icons_folder {
+                None
+            } else {
+                custom_icons::find_icon(&legacy, key)
+            }
+        });
+    let side = 64;
+    let raster = if let Some(image) = imported
+        .as_deref()
+        .and_then(|path| custom_icons::load_image(path).ok())
+    {
+        image::DynamicImage::ImageRgba8(image)
+            .thumbnail(side, side)
+            .into_rgba8()
+    } else if let Some((_, file_size, bytes)) = instance_icons::bitmap(key, side) {
+        let icon = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)?;
+        if file_size == side {
+            icon.to_rgba8()
+        } else {
+            icon.thumbnail(side, side).into_rgba8()
+        }
+    } else {
+        let builtin = Artwork::glyphs()
+            .iter()
+            .find(|(name, _)| *name == key)
+            .or_else(|| Artwork::glyphs().iter().find(|(name, _)| *name == "grass"))
+            .map(|(_, bytes)| *bytes)
+            .context("Bundled shortcut icon is missing")?;
+        let pixmap = Artwork::rasterize_svg(builtin, side).context("Render shortcut icon")?;
+        let rgba = pixmap
+            .pixels()
+            .iter()
+            .flat_map(|pixel| {
+                let color = pixel.demultiply();
+                [color.red(), color.green(), color.blue(), color.alpha()]
+            })
+            .collect();
+        image::RgbaImage::from_raw(side, side, rgba).context("Invalid shortcut icon dimensions")?
+    };
+
+    let mut canvas = image::RgbaImage::new(side, side);
+    let x = i64::from((side - raster.width()) / 2);
+    let y = i64::from((side - raster.height()) / 2);
+    image::imageops::replace(&mut canvas, &raster, x, y);
+    let mut encoded = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(canvas).write_to(&mut encoded, format)?;
+    let bytes = encoded.into_inner();
+
+    // Each shortcut retains its chosen icon even when another shortcut is made for the same instance.
+    let folder = root.join("shortcut-icons");
+    fs::create_dir_all(&folder)?;
+    let path = folder.join(format!("{:x}.{extension}", Sha256::digest(&bytes)));
+    let mut file = tempfile::NamedTempFile::new_in(&folder)?;
+    file.write_all(&bytes)?;
+    match file.persist_noclobber(&path) {
+        Ok(_) => {}
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(&path)?;
+            ensure!(
+                metadata.is_file()
+                    && metadata.len() == bytes.len() as u64
+                    && fs::read(&path)? == bytes,
+                "Shortcut icon cache file is invalid"
+            );
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some(path))
 }
 
 pub(super) enum ShortcutDialogAction {
@@ -381,6 +524,20 @@ fn world_label(world: &WorldInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn shortcut_icon_files_are_stable_across_multiple_link_creations() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let icons = root.path().join("icons");
+        let path = save_icon(root.path(), &icons, "grass")?.context("missing icon")?;
+        let original = fs::read(&path)?;
+        let other = save_icon(root.path(), &icons, "diamond")?.context("missing icon")?;
+        assert_ne!(path, other);
+        assert_eq!(original, fs::read(&path)?);
+        assert_eq!(Some(path), save_icon(root.path(), &icons, "default")?);
+        Ok(())
+    }
 
     #[test]
     fn shortcut_defaults_to_the_first_location_and_uses_a_fresh_suggestion() {

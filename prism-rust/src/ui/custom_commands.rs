@@ -1,4 +1,4 @@
-use super::{Instance, Launcher, Preferences, Result, Ui, egui, group_box};
+use super::{Instance, Launcher, Preferences, Result, Ui, egui, prism_checkbox, settings_group_box};
 use crate::minecraft::LaunchCommands;
 
 pub(super) struct InstanceCommandsDraft {
@@ -43,23 +43,47 @@ impl Preferences {
 impl Launcher {
     pub(super) fn global_custom_commands(&mut self, ui: &mut Ui) {
         let settings = &mut self.preferences;
-        group_box(ui, "Custom Commands", |ui| {
-            ui.checkbox(
-                &mut settings.custom_commands_enabled,
-                "Enable custom commands",
-            );
-            ui.add_enabled_ui(settings.custom_commands_enabled, |ui| {
-                command_fields(
-                    ui,
-                    [
-                        &mut settings.pre_load_cmd,
-                        &mut settings.pre_launch_cmd,
-                        &mut settings.wrapper_cmd,
-                        &mut settings.post_exit_cmd,
-                    ],
-                );
-            });
-        });
+        let changed = command_fields(
+            ui,
+            [
+                &mut settings.pre_load_cmd,
+                &mut settings.pre_launch_cmd,
+                &mut settings.wrapper_cmd,
+                &mut settings.post_exit_cmd,
+            ],
+        );
+        if changed {
+            settings.custom_commands_enabled = [
+                settings.pre_load_cmd.as_str(),
+                settings.pre_launch_cmd.as_str(),
+                settings.wrapper_cmd.as_str(),
+                settings.post_exit_cmd.as_str(),
+            ]
+            .iter()
+            .any(|v| !v.trim().is_empty());
+        }
+        ui.add_space(6.0);
+        ui.label(
+            "Pre-load command runs before the instance's metadata is loaded, pre-launch command \
+            runs before the instance launches and post-exit command runs after it exits.",
+        );
+        ui.add_space(4.0);
+        ui.label("All will be run in the launcher's working folder with extra environment variables:");
+        for (var, desc) in [
+            ("$INST_NAME", "Name of the instance"),
+            ("$INST_ID", "ID of the instance (its folder name)"),
+            ("$INST_DIR", "absolute path of the instance"),
+            ("$INST_MC_DIR", "absolute path of Minecraft"),
+            ("$INST_JAVA", "Java binary used for launch"),
+            (
+                "$INST_JAVA_ARGS",
+                "command-line parameters used for launch (warning: will not work correctly if arguments contain spaces)",
+            ),
+        ] {
+            ui.label(format!("  • {var} - {desc}"));
+        }
+        ui.add_space(4.0);
+        ui.label("Wrapper command allows launching using an extra wrapper program (like 'optirun' on Linux)");
     }
 
     pub(super) fn instance_custom_commands(&mut self, ui: &mut Ui, instance: &Instance) {
@@ -77,8 +101,8 @@ impl Launcher {
             }
         }
         let draft = self.instance_commands_draft.as_mut().unwrap();
-        let save = group_box(ui, "Custom Commands", |ui| {
-            ui.checkbox(&mut draft.use_override, "Override global custom commands");
+        let save = settings_group_box(ui, "Custom Commands", |ui| {
+            prism_checkbox(ui, &mut draft.use_override, "Override global custom commands");
             ui.add_enabled_ui(draft.use_override, |ui| {
                 command_fields(
                     ui,
@@ -127,19 +151,23 @@ impl Launcher {
     }
 }
 
-fn command_fields(ui: &mut Ui, values: [&mut String; 4]) {
+fn command_fields(ui: &mut Ui, values: [&mut String; 4]) -> bool {
+    let mut changed = false;
     for (label, value) in [
-        "Pre-load command",
-        "Pre-launch command",
-        "Wrapper command",
-        "Post-exit command",
+        "Pre-load Command",
+        "Pre-launch Command",
+        "Wrapper Command",
+        "Post-exit Command",
     ]
     .into_iter()
     .zip(values)
     {
         ui.label(label);
-        ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width()));
+        changed |= ui
+            .add(egui::TextEdit::singleline(value).desired_width(ui.available_width()))
+            .changed();
     }
+    changed
 }
 
 #[cfg(test)]

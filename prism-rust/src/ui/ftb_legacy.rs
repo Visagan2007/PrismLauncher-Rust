@@ -62,6 +62,13 @@ pub(super) struct LegacyFtbBrowser {
 }
 
 impl LegacyFtbBrowser {
+    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+        let selected = self.selected.as_ref()?;
+        let packs = active_packs(&self.catalog, &self.private_packs, self.active);
+        let pack = packs.iter().find(|pack| selected.matches(pack))?;
+        self.icons.get(&pack.logo).and_then(Request::ready)
+    }
+
     pub(super) fn apply_event(&mut self, event: LegacyFtbBrowserEvent) {
         match event {
             LegacyFtbBrowserEvent::Catalog(id, result) => self.catalog.receive(id, result),
@@ -119,27 +126,16 @@ impl LegacyFtbBrowser {
         tx: &mpsc::Sender<Event>,
         root: &Path,
         query: &mut String,
-        body_height: f32,
+        _body_height: f32,
     ) {
-        ui.add(
-            egui::TextEdit::singleline(query)
-                .hint_text("Search and filter...")
-                .desired_width(ui.available_width()),
+        super::browser_ui::search_input(
+            ui,
+            query,
+            ui.available_width(),
+            "Search and filter...",
         );
-        let mut refresh = matches!(self.catalog, Request::Idle);
-        match &self.catalog {
-            Request::Loading(_) if self.active != LegacyFtbKind::Private => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Loading FTB Legacy packs…");
-                });
-            }
-            Request::Failed(error) if self.active != LegacyFtbKind::Private => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                refresh = ui.button("Retry").clicked();
-            }
-            _ => {}
-        }
+        ui.add_space(4.0);
+        let refresh = matches!(self.catalog, Request::Idle);
         if refresh && !ui.is_sizing_pass() {
             self.catalog = spawn_request(ui.ctx(), tx, |id| {
                 Event::LegacyFtbBrowser(LegacyFtbBrowserEvent::Catalog(
@@ -153,10 +149,16 @@ impl LegacyFtbBrowser {
         }
         let before = self.active;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
             for tab in LegacyFtbKind::ALL {
-                ui.selectable_value(&mut self.active, tab, tab.label());
+                if super::browser_ui::legacy_tab_button(ui, self.active == tab, tab.label())
+                    .clicked()
+                {
+                    self.active = tab;
+                }
             }
         });
+        ui.add_space(1.0);
         if self.active != before {
             self.selected = None;
             self.release = 0;
@@ -176,13 +178,8 @@ impl LegacyFtbBrowser {
             self.release = 0;
         }
         let mut artwork = Vec::new();
-        let height = (body_height
-            - if self.active == LegacyFtbKind::Private {
-                122.0
-            } else {
-                99.0
-            })
-        .max(127.0);
+        let mut retry_catalog = false;
+        let panes = super::browser_ui::split_pane_layout(ui, false);
         let selected = &mut self.selected;
         let release = &mut self.release;
         let show_empty = if self.active == LegacyFtbKind::Private {
@@ -194,13 +191,28 @@ impl LegacyFtbBrowser {
         } else {
             matches!(self.catalog, Request::Ready(_))
         };
-        ui.columns(2, |panels| {
-            egui::ScrollArea::vertical()
-                .id_salt("legacy_ftb_catalog")
-                .min_scrolled_height(height)
-                .max_height(height)
-                .auto_shrink([false; 2])
-                .show(&mut panels[0], |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            super::browser_ui::single_pane_frame(
+                ui,
+                "legacy_ftb_catalog",
+                panes.list_w,
+                panes.pane_height,
+                egui::Margin::same(2),
+                |ui| {
+                    match &self.catalog {
+                        Request::Loading(_) if self.active != LegacyFtbKind::Private => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Loading FTB Legacy packs…");
+                            });
+                        }
+                        Request::Failed(error) if self.active != LegacyFtbKind::Private => {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
+                            retry_catalog = ui.button("Retry").clicked();
+                        }
+                        _ => {}
+                    }
                     if visible.is_empty() && show_empty {
                         ui.label("No modpacks found.");
                     }
@@ -230,51 +242,77 @@ impl LegacyFtbBrowser {
                             artwork.push((*pack).clone());
                         }
                     }
-                });
-            egui::ScrollArea::vertical()
-                .id_salt("legacy_ftb_description")
-                .min_scrolled_height(height)
-                .max_height(height)
-                .auto_shrink([false; 2])
-                .show(&mut panels[1], |ui| {
+                },
+            );
+            super::browser_ui::single_pane_frame(
+                ui,
+                "legacy_ftb_description",
+                panes.desc_w,
+                panes.pane_height,
+                egui::Margin::same(6),
+                |ui| {
                     if let Some(pack) = selected
                         .as_ref()
                         .and_then(|selected| packs.iter().find(|pack| selected.matches(pack)))
                     {
                         show_description(ui, pack);
                     }
-                });
+                },
+            );
         });
+        ui.add_space(4.0);
+        let bar = super::browser_ui::bottom_bar_layout(ui, true);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
             egui::ComboBox::from_id_salt("legacy_ftb_sort")
                 .selected_text(self.sort.label())
-                .width(150.0)
+                .width(bar.sort_w)
+                .truncate()
+                .icon(super::browser_ui::combo_chevron_icon)
                 .show_ui(ui, |ui| {
                     for sort in LegacyFtbSort::ALL {
                         ui.selectable_value(&mut self.sort, sort, sort.label());
                     }
                 });
-            ui.label("Version selected:");
-            if let Some(pack) = selected
-                .as_ref()
-                .and_then(|selected| packs.iter().find(|pack| selected.matches(pack)))
-            {
-                let version = pack
-                    .versions
-                    .get(*release)
-                    .map(String::as_str)
-                    .unwrap_or_default();
-                egui::ComboBox::from_id_salt("legacy_ftb_release")
-                    .selected_text(version)
-                    .width(ui.available_width())
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        for (index, version) in pack.versions.iter().enumerate() {
-                            ui.selectable_value(release, index, version);
-                        }
-                    });
-            }
+            super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
+                if let Some(pack) = selected
+                    .as_ref()
+                    .and_then(|selected| packs.iter().find(|pack| selected.matches(pack)))
+                {
+                    let version = pack
+                        .versions
+                        .get(*release)
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    egui::ComboBox::from_id_salt("legacy_ftb_release")
+                        .selected_text(version)
+                        .width(combo_w)
+                        .truncate()
+                        .icon(super::browser_ui::combo_chevron_icon)
+                        .show_ui(ui, |ui| {
+                            for (index, version) in pack.versions.iter().enumerate() {
+                                ui.selectable_value(release, index, version);
+                            }
+                        });
+                } else {
+                    super::browser_ui::disabled_version_combo(
+                        ui,
+                        "legacy_ftb_release_empty",
+                        "",
+                        combo_w,
+                    );
+                }
+            });
         });
+        if retry_catalog && !ui.is_sizing_pass() {
+            self.catalog = spawn_request(ui.ctx(), tx, |id| {
+                Event::LegacyFtbBrowser(LegacyFtbBrowserEvent::Catalog(
+                    id,
+                    ftb_legacy::fetch_lists(),
+                ))
+            });
+        }
         if !ui.is_sizing_pass() {
             for pack in artwork {
                 self.load_icon(ui.ctx(), tx, pack);

@@ -46,17 +46,20 @@ pub(crate) fn file_name(name: &str) -> String {
         .split('.')
         .next()
         .unwrap_or_default()
+        .trim_end_matches(' ')
         .to_ascii_uppercase();
-    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || device
-            .strip_prefix("COM")
-            .or_else(|| device.strip_prefix("LPT"))
-            .is_some_and(|number| {
-                matches!(
-                    number,
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                )
-            })
+    if matches!(
+        device.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || device
+        .strip_prefix("COM")
+        .or_else(|| device.strip_prefix("LPT"))
+        .is_some_and(|number| {
+            matches!(
+                number,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
     {
         stem.insert(0, '_');
     }
@@ -98,20 +101,6 @@ pub(crate) fn destination_folder(destination: Destination) -> Option<PathBuf> {
     }
 }
 
-pub(crate) fn create(path: &Path, root: &Path, id: &str) -> Result<()> {
-    create_with_options(
-        path,
-        root,
-        id,
-        ShortcutOptions {
-            name: id,
-            target: None,
-            profile: None,
-            icon: None,
-        },
-    )
-}
-
 pub(crate) fn create_with_options(
     path: &Path,
     root: &Path,
@@ -131,7 +120,13 @@ pub(crate) fn create_with_options(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     #[cfg(windows)]
-    let contents = windows_link::contents(parent, &executable, &root, &args, &options)?;
+    let contents = windows_link::contents(
+        &std::path::absolute(parent)?,
+        &executable,
+        &root,
+        &args,
+        &options,
+    )?;
     #[cfg(target_os = "macos")]
     let contents = shell_script(&executable, &args)?;
     #[cfg(target_os = "linux")]
@@ -328,6 +323,108 @@ mod windows_link {
         command.push(0);
         Ok(command)
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::{
+            Foundation::{HLOCAL, LocalFree},
+            System::Com::STGM_READ,
+            UI::Shell::CommandLineToArgvW,
+        };
+
+        fn decoded_args(command: &[u16]) -> Result<Vec<OsString>> {
+            let mut count = 0;
+            // Windows owns this allocation until LocalFree is called.
+            let decoded = unsafe { CommandLineToArgvW(PCWSTR(command.as_ptr()), &mut count) };
+            ensure!(!decoded.is_null(), "Read Windows argument vector");
+            let args = unsafe { std::slice::from_raw_parts(decoded, count as usize) }
+                .iter()
+                .map(|arg| unsafe { OsString::from_wide(arg.as_wide()) })
+                .collect();
+            unsafe { LocalFree(HLOCAL(decoded.cast())) };
+            Ok(args)
+        }
+
+        fn null_terminated_path(buffer: &[u16]) -> PathBuf {
+            let end = buffer
+                .iter()
+                .position(|&ch| ch == 0)
+                .unwrap_or(buffer.len());
+            PathBuf::from(OsString::from_wide(&buffer[..end]))
+        }
+
+        fn create_and_read_fixture(folder: &Path) -> Result<()> {
+            const TITLE: &str = "World in München";
+            const INSTANCE: &str = "Cozy World % &";
+            const PROFILE: &str = "Fixture Player";
+            let data = folder.join("Launcher Data 世界");
+            std::fs::create_dir(&data)?;
+            let icon = data.join("Fixture Icon.ico");
+            std::fs::write(&icon, include_bytes!("../../assets/app-icon.ico"))?;
+            let target = LaunchTarget::World("Saves & Memories".into());
+            let options = ShortcutOptions {
+                name: TITLE,
+                target: Some(&target),
+                profile: Some(PROFILE),
+                icon: Some(&icon),
+            };
+            let shortcut = folder.join(file_name(TITLE));
+            create_with_options(&shortcut, &data, INSTANCE, options)?;
+
+            let _apartment = Apartment::enter()?;
+            let shortcut = wide(shortcut.as_os_str())?;
+            let mut arguments = [0; 4096];
+            let mut working_directory = [0; 4096];
+            let mut icon_path = [0; 4096];
+            let mut icon_index = -1;
+            let mut description = [0; 260];
+            // Load serialized properties from disk without resolving or running the link.
+            unsafe {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                let file: IPersistFile = link.cast()?;
+                file.Load(PCWSTR(shortcut.as_ptr()), STGM_READ)?;
+                link.GetArguments(&mut arguments)?;
+                link.GetWorkingDirectory(&mut working_directory)?;
+                link.GetDescription(&mut description)?;
+                link.GetIconLocation(&mut icon_path, &mut icon_index)?;
+            }
+
+            let command = crate::commandline::parse(decoded_args(&arguments)?)?;
+            assert_eq!(command.data_dir, Some(data.canonicalize()?));
+            let launch = command.launch.context("Missing instance launch options")?;
+            assert_eq!(launch.instance_id, INSTANCE);
+            assert_eq!(launch.target, Some(target));
+            assert_eq!(launch.profile.as_deref(), Some(PROFILE));
+            assert_eq!(
+                null_terminated_path(&working_directory).canonicalize()?,
+                data.canonicalize()?
+            );
+            assert_eq!(
+                null_terminated_path(&icon_path).canonicalize()?,
+                icon.canonicalize()?
+            );
+            assert_eq!(null_terminated_path(&description).as_os_str(), TITLE);
+            assert_eq!(icon_index, 0);
+            Ok(())
+        }
+
+        #[test]
+        fn native_link_passes_exact_world_profile_and_icon_to_windows() -> Result<()> {
+            create_and_read_fixture(tempfile::tempdir()?.path())
+        }
+
+        #[test]
+        #[ignore = "retains control files in an explicitly named new fixture directory"]
+        fn retain_native_shortcut_fixture() -> Result<()> {
+            let folder = std::env::var_os("PRISM_SHORTCUT_FIXTURE_DIRECTORY")
+                .map(PathBuf::from)
+                .context("Set PRISM_SHORTCUT_FIXTURE_DIRECTORY to a new absolute directory")?;
+            ensure!(folder.is_absolute(), "Use an absolute fixture directory");
+            std::fs::create_dir(&folder).context("Create new shortcut fixture directory")?;
+            create_and_read_fixture(&folder)
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -417,7 +514,20 @@ mod tests {
     fn writes_native_windows_link_without_clobbering() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join(file_name("Cozy World"));
-        create(&path, folder.path(), "Cozy World")?;
+        let write = |name| {
+            create_with_options(
+                &path,
+                folder.path(),
+                name,
+                ShortcutOptions {
+                    name,
+                    target: None,
+                    profile: None,
+                    icon: None,
+                },
+            )
+        };
+        write("Cozy World")?;
         let bytes = std::fs::read(&path)?;
         assert_eq!(
             &bytes[..20],
@@ -425,7 +535,7 @@ mod tests {
                 76, 0, 0, 0, 1, 20, 2, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70
             ]
         );
-        assert!(create(&path, folder.path(), "Another World").is_err());
+        assert!(write("Another World").is_err());
         assert_eq!(std::fs::read(path)?, bytes);
         Ok(())
     }
@@ -465,6 +575,8 @@ mod tests {
             format!("My_World.{}", extension())
         );
         assert_eq!(file_name("CON.txt"), format!("_CON.txt.{}", extension()));
+        assert_eq!(file_name("nul .txt"), format!("_nul .txt.{}", extension()));
+        assert_eq!(file_name("CONOUT$"), format!("_CONOUT$.{}", extension()));
     }
 
     #[test]

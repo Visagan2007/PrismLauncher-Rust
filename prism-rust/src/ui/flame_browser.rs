@@ -72,6 +72,16 @@ impl FlameBrowser {
         Some((pack, version))
     }
 
+    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+        let selection = self.selection.as_ref()?;
+        let pack = selection
+            .details
+            .ready()
+            .unwrap_or(&self.packs[selection.index]);
+        let url = pack.logo.as_ref().and_then(|logo| logo.download_url())?;
+        self.icons.get(url).and_then(Request::ready)
+    }
+
     pub(super) fn receive(
         &mut self,
         event: FlameBrowserEvent,
@@ -133,42 +143,57 @@ impl FlameBrowser {
         ui: &mut Ui,
         tx: &mpsc::Sender<Event>,
         query: &mut String,
-        height: f32,
+        _height: f32,
     ) {
         let ctx = ui.ctx().clone();
+        super::browser_ui::centered_italic_note(
+            ui,
+            "Note: CurseForge allows creators to block access to third-party tools like Prism Launcher. As such, you may need to manually download some mods to be able to install a modpack.",
+        );
+        ui.add_space(4.0);
         let mut submit = false;
+        let filter_btn_w = 92.0_f32;
+        let row_w = ui.available_width();
         ui.horizontal(|ui| {
-            if ui.button("Filter options").clicked() {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui
+                .add_sized([filter_btn_w, 22.0], egui::Button::new("Filter options"))
+                .clicked()
+            {
                 self.filters_open = !self.filters_open;
             }
-            let search = ui.add(
-                egui::TextEdit::singleline(query)
-                    .hint_text("Search and filter...")
-                    .desired_width(ui.available_width()),
-            );
+            let search_w = (row_w - filter_btn_w - 6.0).max(80.0);
+            let search =
+                super::browser_ui::search_input(ui, query, search_w, "Search and filter...");
             submit = pressed_enter(ui, &search);
         });
+        ui.add_space(4.0);
         let previous_sort = self.sort;
         let previous_filters = self.filters.clone();
         let query_changed = self.query.as_deref() != Some(query);
-        let height = (height - 70.0).max(146.0);
+        let panes = super::browser_ui::split_pane_layout(ui, self.filters_open);
         let mut picked = None;
         let mut paged = false;
         let mut icons = Vec::new();
-        ui.columns(if self.filters_open { 3 } else { 2 }, |columns| {
-            let panels = if self.filters_open {
-                self.filter_panel(&mut columns[0], height);
-                &mut columns[1..]
-            } else {
-                columns
-            };
-            let (projects, details) = panels.split_at_mut(1);
-            egui::ScrollArea::vertical()
-                .id_salt("flame_projects")
-                .max_height(height)
-                .min_scrolled_height(height)
-                .auto_shrink([false; 2])
-                .show(&mut projects[0], |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if self.filters_open {
+                super::browser_ui::single_pane_frame(
+                    ui,
+                    "flame_filters",
+                    panes.filter_w,
+                    panes.pane_height,
+                    egui::Margin::same(6),
+                    |ui| self.filter_panel(ui, panes.pane_height),
+                );
+            }
+            super::browser_ui::single_pane_frame(
+                ui,
+                "flame_projects",
+                panes.list_w,
+                panes.pane_height,
+                egui::Margin::same(2),
+                |ui| {
                     if !query_changed {
                         self.project_rows(ui, &mut picked, &mut icons);
                     }
@@ -191,29 +216,39 @@ impl FlameBrowser {
                         }
                         _ => {}
                     }
-                });
-            egui::ScrollArea::vertical()
-                .id_salt("flame_details")
-                .max_height(height)
-                .min_scrolled_height(height)
-                .auto_shrink([false; 2])
-                .show(&mut details[0], |ui| {
+                },
+            );
+            super::browser_ui::single_pane_frame(
+                ui,
+                "flame_details",
+                panes.desc_w,
+                panes.pane_height,
+                egui::Margin::same(6),
+                |ui| {
                     if !query_changed {
                         self.show_details(ui);
                     }
-                });
+                },
+            );
         });
+        ui.add_space(4.0);
+        let bar = super::browser_ui::bottom_bar_layout(ui, true);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
             egui::ComboBox::from_id_salt("flame_sort")
                 .selected_text(self.sort.label())
-                .width(150.0)
+                .width(bar.sort_w)
+                .truncate()
+                .icon(super::browser_ui::combo_chevron_icon)
                 .show_ui(ui, |ui| {
                     for sort in FlameSort::ALL {
                         ui.selectable_value(&mut self.sort, sort, sort.label());
                     }
                 });
-            ui.label("Version selected:");
-            self.version_picker(ui, ctx.clone(), tx);
+            super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
+                self.version_picker(ui, ctx.clone(), tx, combo_w);
+            });
         });
         if ui.is_sizing_pass() {
             return;
@@ -403,19 +438,26 @@ impl FlameBrowser {
         }
     }
 
-    fn version_picker(&mut self, ui: &mut Ui, ctx: Context, tx: &mpsc::Sender<Event>) {
+    fn version_picker(&mut self, ui: &mut Ui, ctx: Context, tx: &mpsc::Sender<Event>, combo_w: f32) {
         let Some(selection) = &mut self.selection else {
+            super::browser_ui::disabled_version_combo(ui, "flame_versions_empty", "", combo_w);
             return;
         };
         match &selection.versions {
             Request::Ready(versions) if versions.is_empty() => {
-                ui.label("No version is available!");
+                super::browser_ui::disabled_version_combo(
+                    ui,
+                    "flame_versions_none",
+                    "No version is available!",
+                    combo_w,
+                );
             }
             Request::Ready(versions) => {
                 egui::ComboBox::from_id_salt("flame_versions")
                     .selected_text(versions[selection.version].display_name())
-                    .width(ui.available_width())
+                    .width(combo_w)
                     .truncate()
+                    .icon(super::browser_ui::combo_chevron_icon)
                     .show_ui(ui, |ui| {
                         for (index, version) in versions.iter().enumerate() {
                             ui.selectable_value(
@@ -427,7 +469,12 @@ impl FlameBrowser {
                     });
             }
             Request::Loading(_) => {
-                ui.spinner().on_hover_text("Loading versions…");
+                super::browser_ui::disabled_version_combo(
+                    ui,
+                    "flame_versions_loading",
+                    "Loading versions…",
+                    combo_w,
+                );
             }
             Request::Failed(error) => {
                 if ui.button("Retry versions").on_hover_text(error).clicked() {
@@ -439,68 +486,64 @@ impl FlameBrowser {
                     }
                 }
             }
-            Request::Idle => {}
+            Request::Idle => {
+                super::browser_ui::disabled_version_combo(ui, "flame_versions_idle", "", combo_w);
+            }
         }
     }
 
-    fn filter_panel(&mut self, ui: &mut Ui, height: f32) {
-        egui::ScrollArea::vertical()
-            .id_salt("flame_filters")
-            .max_height(height)
-            .min_scrolled_height(height)
-            .show(ui, |ui| {
-                ui.label("Minecraft version");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.minecraft_filter)
-                            .hint_text("Any version"),
-                    )
-                    .lost_focus()
-                {
-                    let version = self.minecraft_filter.trim();
-                    self.filters.minecraft_version =
-                        (!version.is_empty()).then(|| version.to_owned());
-                }
-                ui.separator();
-                ui.label("Mod loaders");
-                for (label, key) in [
-                    ("Fabric", "fabric"),
-                    ("Forge", "forge"),
-                    ("NeoForge", "neoforge"),
-                    ("Quilt", "quilt"),
-                ] {
-                    toggle_filter(ui, &mut self.filters.loaders, label, key);
-                }
-                ui.separator();
-                ui.label("Release type");
-                for (label, key) in [("Release", "release"), ("Beta", "beta"), ("Alpha", "alpha")] {
-                    toggle_filter(ui, &mut self.filters.release_types, label, key);
-                }
-                ui.separator();
-                ui.label("Categories");
-                match &self.categories {
-                    Request::Ready(categories) => {
-                        for category in categories {
-                            let mut enabled = self.filters.categories.contains(&category.id);
-                            if ui.checkbox(&mut enabled, &category.name).changed() {
-                                if enabled {
-                                    self.filters.categories.push(category.id);
-                                } else {
-                                    self.filters.categories.retain(|id| *id != category.id);
-                                }
-                            }
+    fn filter_panel(&mut self, ui: &mut Ui, _height: f32) {
+        ui.label("Minecraft version");
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut self.minecraft_filter)
+                    .hint_text("Any version"),
+            )
+            .lost_focus()
+        {
+            let version = self.minecraft_filter.trim();
+            self.filters.minecraft_version =
+                (!version.is_empty()).then(|| version.to_owned());
+        }
+        ui.separator();
+        ui.label("Mod loaders");
+        for (label, key) in [
+            ("Fabric", "fabric"),
+            ("Forge", "forge"),
+            ("NeoForge", "neoforge"),
+            ("Quilt", "quilt"),
+        ] {
+            toggle_filter(ui, &mut self.filters.loaders, label, key);
+        }
+        ui.separator();
+        ui.label("Release type");
+        for (label, key) in [("Release", "release"), ("Beta", "beta"), ("Alpha", "alpha")] {
+            toggle_filter(ui, &mut self.filters.release_types, label, key);
+        }
+        ui.separator();
+        ui.label("Categories");
+        match &self.categories {
+            Request::Ready(categories) => {
+                for category in categories {
+                    let mut enabled = self.filters.categories.contains(&category.id);
+                    if ui.checkbox(&mut enabled, &category.name).changed() {
+                        if enabled {
+                            self.filters.categories.push(category.id);
+                        } else {
+                            self.filters.categories.retain(|id| *id != category.id);
                         }
                     }
-                    Request::Failed(error) => {
-                        if ui.button("Retry categories").on_hover_text(error).clicked() {
-                            self.categories = Request::Idle;
-                        }
-                    }
-                    _ => {
-                        ui.spinner();
-                    }
                 }
-            });
+            }
+            Request::Failed(error) => {
+                if ui.button("Retry categories").on_hover_text(error).clicked() {
+                    self.categories = Request::Idle;
+                }
+            }
+            _ => {
+                ui.spinner();
+            }
+        }
     }
 }
 

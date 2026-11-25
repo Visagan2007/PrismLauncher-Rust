@@ -171,7 +171,7 @@ cargo build --manifest-path prism-rust/Cargo.toml --release
 **🛡️ Local Identities & Accounts**
 
 - **Local Player Profiles**: Lightweight, username-only setup with deterministic offline UUID generation.
-- **Account Persistence**: Stored in `accounts.json` with seamless migration from legacy stores.
+- **Account Persistence**: Stored locally in `accounts.json`.
 - **One-Click Demo Launch**: Instantly launch any instance in demo mode without creating a persistent profile.
 
 </td>

@@ -69,6 +69,11 @@ impl AtlBrowser {
         Some((pack, pack.versions.get(self.selected_release)?))
     }
 
+    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+        let selected = self.selected_pack?;
+        self.icons.get(&selected).and_then(Request::ready)
+    }
+
     pub(super) fn install_selection(&self) -> Option<(&AtlPack, &AtlRelease, &AtlContentSource)> {
         let (pack, release) = self.selection()?;
         Some((pack, release, self.source.as_ref().ok()?.as_ref()?))
@@ -79,34 +84,119 @@ impl AtlBrowser {
         ui: &mut Ui,
         tx: &mpsc::Sender<Event>,
         search: &mut String,
-        height: f32,
+        _height: f32,
     ) {
-        ui.vertical_centered(|ui| {
-            ui.label(
-                egui::RichText::new("Warning: This is still a work in progress. If you run into issues with the imported modpack, it may be a bug.")
-                    .italics()
-                    .weak(),
-            );
-        });
-        ui.add_space(4.0);
-        ui.add(
-            egui::TextEdit::singleline(search)
-                .hint_text("Search and filter...")
-                .desired_width(ui.available_width()),
+        super::browser_ui::centered_italic_note(
+            ui,
+            "Warning: This is still a work in progress. If you run into issues with the imported modpack, it may be a bug.",
         );
+        ui.add_space(4.0);
+        let search_w = ui.available_width();
+        super::browser_ui::search_input(ui, search, search_w, "Search and filter...");
+        ui.add_space(4.0);
 
         let mut refresh = matches!(self.catalog, Request::Idle);
         let mut visible = Vec::new();
+        let panes = super::browser_ui::split_pane_layout(ui, false);
+
         match &self.catalog {
             Request::Loading(_) | Request::Idle => {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    super::browser_ui::single_pane_frame(
+                        ui,
+                        "atl_catalog",
+                        panes.list_w,
+                        panes.pane_height,
+                        egui::Margin::same(2),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Loading ATLauncher packs…");
+                            });
+                        },
+                    );
+                    super::browser_ui::single_pane_frame(
+                        ui,
+                        "atl_description",
+                        panes.desc_w,
+                        panes.pane_height,
+                        egui::Margin::same(6),
+                        |_| {},
+                    );
+                });
+                ui.add_space(4.0);
+                let bar = super::browser_ui::bottom_bar_layout(ui, true);
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Loading ATLauncher packs…");
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
+                    egui::ComboBox::from_id_salt("atl_sort")
+                        .selected_text(self.sort.label())
+                        .width(bar.sort_w)
+                        .truncate()
+                        .icon(super::browser_ui::combo_chevron_icon)
+                        .show_ui(ui, |ui| {
+                            for sort in AtlSort::ALL {
+                                ui.selectable_value(&mut self.sort, sort, sort.label());
+                            }
+                        });
+                    super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
+                        super::browser_ui::disabled_version_combo(
+                            ui,
+                            "atl_releases_empty",
+                            "",
+                            combo_w,
+                        );
+                    });
                 });
             }
             Request::Failed(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                refresh = ui.button("Retry").clicked();
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    super::browser_ui::single_pane_frame(
+                        ui,
+                        "atl_catalog",
+                        panes.list_w,
+                        panes.pane_height,
+                        egui::Margin::same(2),
+                        |ui| {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
+                            refresh = ui.button("Retry").clicked();
+                        },
+                    );
+                    super::browser_ui::single_pane_frame(
+                        ui,
+                        "atl_description",
+                        panes.desc_w,
+                        panes.pane_height,
+                        egui::Margin::same(6),
+                        |_| {},
+                    );
+                });
+                ui.add_space(4.0);
+                let bar = super::browser_ui::bottom_bar_layout(ui, true);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
+                    egui::ComboBox::from_id_salt("atl_sort")
+                        .selected_text(self.sort.label())
+                        .width(bar.sort_w)
+                        .truncate()
+                        .icon(super::browser_ui::combo_chevron_icon)
+                        .show_ui(ui, |ui| {
+                            for sort in AtlSort::ALL {
+                                ui.selectable_value(&mut self.sort, sort, sort.label());
+                            }
+                        });
+                    super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
+                        super::browser_ui::disabled_version_combo(
+                            ui,
+                            "atl_releases_empty",
+                            "",
+                            combo_w,
+                        );
+                    });
+                });
             }
             Request::Ready(catalog) => {
                 let entries = atlauncher::catalog_view(catalog, search, self.sort);
@@ -117,14 +207,15 @@ impl AtlBrowser {
                     self.selected_pack = None;
                     self.selected_release = 0;
                 }
-                let list_height = (height - 128.0).max(142.0);
-                ui.columns(2, |panels| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("atl_catalog")
-                        .min_scrolled_height(list_height)
-                        .max_height(list_height)
-                        .auto_shrink([false; 2])
-                        .show(&mut panels[0], |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    super::browser_ui::single_pane_frame(
+                        ui,
+                        "atl_catalog",
+                        panes.list_w,
+                        panes.pane_height,
+                        egui::Margin::same(2),
+                        |ui| {
                             if entries.is_empty() {
                                 ui.label("No modpacks found.");
                             }
@@ -149,13 +240,15 @@ impl AtlBrowser {
                                     visible.push(pack.clone());
                                 }
                             }
-                        });
-                    egui::ScrollArea::vertical()
-                        .id_salt("atl_description")
-                        .min_scrolled_height(list_height)
-                        .max_height(list_height)
-                        .auto_shrink([false; 2])
-                        .show(&mut panels[1], |ui| {
+                        },
+                    );
+                    super::browser_ui::single_pane_frame(
+                        ui,
+                        "atl_description",
+                        panes.desc_w,
+                        panes.pane_height,
+                        egui::Margin::same(6),
+                        |ui| {
                             if let Some(pack) = catalog
                                 .iter()
                                 .find(|pack| self.selected_pack == Some(pack.id))
@@ -164,42 +257,58 @@ impl AtlBrowser {
                                 ui.separator();
                                 super::rich_text::render(ui, &pack.description);
                             }
-                        });
+                        },
+                    );
                 });
+                ui.add_space(4.0);
+                let bar = super::browser_ui::bottom_bar_layout(ui, true);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
                     egui::ComboBox::from_id_salt("atl_sort")
                         .selected_text(self.sort.label())
-                        .width(150.0)
+                        .width(bar.sort_w)
+                        .truncate()
+                        .icon(super::browser_ui::combo_chevron_icon)
                         .show_ui(ui, |ui| {
                             for sort in AtlSort::ALL {
                                 ui.selectable_value(&mut self.sort, sort, sort.label());
                             }
                         });
-                    ui.label("Version selected:");
-                    if let Some(pack) = catalog
-                        .iter()
-                        .find(|pack| Some(pack.id) == self.selected_pack)
-                    {
-                        let current = pack
-                            .versions
-                            .get(self.selected_release)
-                            .map(|release| release.version.as_str())
-                            .unwrap_or_default();
-                        egui::ComboBox::from_id_salt("atl_releases")
-                            .selected_text(current)
-                            .width(ui.available_width())
-                            .truncate()
-                            .show_ui(ui, |ui| {
-                                for (index, release) in pack.versions.iter().enumerate() {
-                                    ui.selectable_value(
-                                        &mut self.selected_release,
-                                        index,
-                                        &release.version,
-                                    )
-                                    .on_hover_text(format!("Minecraft {}", release.minecraft));
-                                }
-                            });
-                    }
+                    super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
+                        if let Some(pack) = catalog
+                            .iter()
+                            .find(|pack| Some(pack.id) == self.selected_pack)
+                        {
+                            let current = pack
+                                .versions
+                                .get(self.selected_release)
+                                .map(|release| release.version.as_str())
+                                .unwrap_or_default();
+                            egui::ComboBox::from_id_salt("atl_releases")
+                                .selected_text(current)
+                                .width(combo_w)
+                                .truncate()
+                                .icon(super::browser_ui::combo_chevron_icon)
+                                .show_ui(ui, |ui| {
+                                    for (index, release) in pack.versions.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut self.selected_release,
+                                            index,
+                                            &release.version,
+                                        )
+                                        .on_hover_text(format!("Minecraft {}", release.minecraft));
+                                    }
+                                });
+                        } else {
+                            super::browser_ui::disabled_version_combo(
+                                ui,
+                                "atl_releases_empty",
+                                "",
+                                combo_w,
+                            );
+                        }
+                    });
                 });
             }
         }

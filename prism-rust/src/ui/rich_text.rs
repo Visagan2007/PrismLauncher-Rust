@@ -435,20 +435,46 @@ fn render_spans_flow(ui: &mut Ui, spans: &[InlineSpan], centered: bool) {
         }
     }
 
-    let mut chunk = Vec::new();
-    for span in spans {
-        if let InlineSpan::Image { alt, url, link_url } = span {
-            if !chunk.is_empty() {
-                render_text_chunk(ui, &chunk, centered);
-                chunk.clear();
+    let mut idx = 0;
+    while idx < spans.len() {
+        if matches!(spans[idx], InlineSpan::Image { .. }) {
+            let mut end = idx + 1;
+            while end < spans.len() {
+                let is_img_or_space = matches!(spans[end], InlineSpan::Image { .. })
+                    || matches!(&spans[end], InlineSpan::Text(t) if t.trim().is_empty());
+                if !is_img_or_space {
+                    break;
+                }
+                end += 1;
             }
-            render_image(ui, url, alt, link_url.as_deref(), centered);
+            while end > idx + 1 && !matches!(spans[end - 1], InlineSpan::Image { .. }) {
+                end -= 1;
+            }
+            let image_slice = &spans[idx..end];
+            let paint_images = |ui: &mut Ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    for span in image_slice {
+                        if let InlineSpan::Image { alt, url, link_url } = span {
+                            render_image(ui, url, alt, link_url.as_deref(), false);
+                        }
+                    }
+                });
+            };
+            if centered {
+                ui.vertical_centered(paint_images);
+            } else {
+                paint_images(ui);
+            }
+            idx = end;
         } else {
-            chunk.push(span.clone());
+            let mut end = idx + 1;
+            while end < spans.len() && !matches!(spans[end], InlineSpan::Image { .. }) {
+                end += 1;
+            }
+            render_text_chunk(ui, &spans[idx..end], centered);
+            idx = end;
         }
-    }
-    if !chunk.is_empty() {
-        render_text_chunk(ui, &chunk, centered);
     }
 }
 

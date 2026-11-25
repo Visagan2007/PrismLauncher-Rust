@@ -33,6 +33,11 @@ impl FtbBrowser {
         Some((pack, pack.versions.get(release)?))
     }
 
+    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+        let (id, _) = self.selected?;
+        self.icons.get(&id).and_then(Request::ready)
+    }
+
     pub(super) fn close_page(&mut self) {
         if matches!(self.catalog, Request::Loading(_)) {
             self.cancel_catalog();
@@ -81,28 +86,17 @@ impl FtbBrowser {
         ui: &mut Ui,
         tx: &mpsc::Sender<Event>,
         search: &mut String,
-        height: f32,
+        _height: f32,
     ) {
         ui.add(
-            egui::TextEdit::singleline(search)
-                .hint_text("Search and filter...")
-                .desired_width(ui.available_width()),
+            egui::Label::new("Note: Many recent FTB modpacks are also available from CurseForge!")
+                .wrap(),
         );
-        let mut refresh = matches!(self.catalog, Request::Idle);
-        match &self.catalog {
-            Request::Loading(_) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(format!("Loading FTB packs… {}", self.packs.len()));
-                });
-            }
-            Request::Failed(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                refresh = ui.button("Retry").clicked();
-            }
-            _ => {}
-        }
+        ui.add_space(4.0);
+        super::browser_ui::search_input(ui, search, ui.available_width(), "Search and filter...");
+        ui.add_space(4.0);
 
+        let mut refresh = matches!(self.catalog, Request::Idle);
         let visible = ftb::catalog_view(&self.packs, search, self.sort);
         if self
             .selected
@@ -112,16 +106,31 @@ impl FtbBrowser {
         }
         let mut selected = self.selected;
         let mut artwork = Vec::new();
-        let list_height = (height - 100.0).max(130.0);
-        ui.columns(2, |panels| {
-            egui::ScrollArea::vertical()
-                .id_salt("ftb_catalog")
-                .min_scrolled_height(list_height)
-                .max_height(list_height)
-                .auto_shrink([false; 2])
-                .show(&mut panels[0], |ui| {
-                    if visible.is_empty() && matches!(self.catalog, Request::Ready(())) {
-                        ui.label("No modpacks found.");
+        let panes = super::browser_ui::split_pane_layout(ui, false);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            super::browser_ui::single_pane_frame(
+                ui,
+                "ftb_catalog",
+                panes.list_w,
+                panes.pane_height,
+                egui::Margin::same(2),
+                |ui| {
+                    match &self.catalog {
+                        Request::Loading(_) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(format!("Loading FTB packs… {}", self.packs.len()));
+                            });
+                        }
+                        Request::Failed(error) => {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
+                            refresh = ui.button("Retry").clicked();
+                        }
+                        Request::Ready(()) if visible.is_empty() => {
+                            ui.label("No modpacks found.");
+                        }
+                        _ => {}
                     }
                     for pack in visible {
                         let icon = self.icons.get(&pack.id).and_then(Request::ready);
@@ -145,13 +154,15 @@ impl FtbBrowser {
                             artwork.push(pack.clone());
                         }
                     }
-                });
-            egui::ScrollArea::vertical()
-                .id_salt("ftb_description")
-                .min_scrolled_height(list_height)
-                .max_height(list_height)
-                .auto_shrink([false; 2])
-                .show(&mut panels[1], |ui| {
+                },
+            );
+            super::browser_ui::single_pane_frame(
+                ui,
+                "ftb_description",
+                panes.desc_w,
+                panes.pane_height,
+                egui::Margin::same(6),
+                |ui| {
                     if let Some((id, _)) = selected
                         && let Some(pack) = self.packs.iter().find(|pack| pack.id == id)
                     {
@@ -159,38 +170,54 @@ impl FtbBrowser {
                         ui.separator();
                         super::rich_text::render(ui, &pack.description);
                     }
-                });
+                },
+            );
         });
         self.selected = selected;
 
+        ui.add_space(4.0);
+        let bar = super::browser_ui::bottom_bar_layout(ui, true);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
             egui::ComboBox::from_id_salt("ftb_sort")
                 .selected_text(self.sort.label())
-                .width(150.0)
+                .width(bar.sort_w)
+                .truncate()
+                .icon(super::browser_ui::combo_chevron_icon)
                 .show_ui(ui, |ui| {
                     for sort in FtbSort::ALL {
                         ui.selectable_value(&mut self.sort, sort, sort.label());
                     }
                 });
-            ui.label("Version selected:");
-            if let Some((id, ref mut release)) = self.selected
-                && let Some(pack) = self.packs.iter().find(|pack| pack.id == id)
-            {
-                let label = pack
-                    .versions
-                    .get(*release)
-                    .map(|release| release.name.as_str())
-                    .unwrap_or_default();
-                egui::ComboBox::from_id_salt("ftb_releases")
-                    .selected_text(label)
-                    .width(ui.available_width())
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        for (index, candidate) in pack.versions.iter().enumerate().rev() {
-                            ui.selectable_value(release, index, &candidate.name);
-                        }
-                    });
-            }
+            super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
+                if let Some((id, ref mut release)) = self.selected
+                    && let Some(pack) = self.packs.iter().find(|pack| pack.id == id)
+                {
+                    let label = pack
+                        .versions
+                        .get(*release)
+                        .map(|release| release.name.as_str())
+                        .unwrap_or_default();
+                    egui::ComboBox::from_id_salt("ftb_releases")
+                        .selected_text(label)
+                        .width(combo_w)
+                        .truncate()
+                        .icon(super::browser_ui::combo_chevron_icon)
+                        .show_ui(ui, |ui| {
+                            for (index, candidate) in pack.versions.iter().enumerate().rev() {
+                                ui.selectable_value(release, index, &candidate.name);
+                            }
+                        });
+                } else {
+                    super::browser_ui::disabled_version_combo(
+                        ui,
+                        "ftb_releases_empty",
+                        "",
+                        combo_w,
+                    );
+                }
+            });
         });
         if ui.is_sizing_pass() {
             return;

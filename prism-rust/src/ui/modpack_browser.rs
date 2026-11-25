@@ -79,6 +79,58 @@ impl ModpackBrowser {
         Some((selection.details.ready().unwrap_or(project), version))
     }
 
+    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+        let selection = self.selection.as_ref()?;
+        let project = self
+            .packs
+            .iter()
+            .find(|pack| pack.id == selection.project_id)?;
+        let url = project.icon_url.as_deref()?;
+        self.icons.get(url).and_then(Request::ready)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_test_state(
+        &mut self,
+        query: &str,
+        packs: Vec<PackProject>,
+        selected_version_name: Option<&str>,
+    ) {
+        let selected_id = packs.first().map(|p| p.id.clone());
+        let versions = selected_version_name
+            .and_then(|name| {
+                serde_json::from_value::<Vec<PackVersion>>(serde_json::json!([{
+                    "id": "v1",
+                    "project_id": selected_id.as_deref().unwrap_or("fo"),
+                    "name": name,
+                    "version_number": "1.8.4",
+                    "version_type": "release",
+                    "date_published": "2026-01-01T00:00:00Z",
+                    "game_versions": ["1.21.1"],
+                    "loaders": ["fabric"],
+                    "files": [{
+                        "url": "https://example.invalid/pack.mrpack",
+                        "filename": "pack.mrpack",
+                        "primary": true,
+                        "size": 100,
+                        "hashes": { "sha1": "0000000000000000000000000000000000000000" }
+                    }]
+                }]))
+                .ok()
+            })
+            .map_or(Request::Idle, Request::Ready);
+        self.query = Some(query.to_owned());
+        self.search = Request::Ready(());
+        self.packs = packs;
+        self.next_offset = Some(20);
+        self.selection = selected_id.map(|project_id| Selection {
+            project_id,
+            details: Request::Idle,
+            versions,
+            version_index: 0,
+        });
+    }
+
     pub(super) fn receive(&mut self, event: BrowserEvent, ctx: &Context, tx: &mpsc::Sender<Event>) {
         match event {
             BrowserEvent::Search(id, result) if matches!(self.search, Request::Loading(expected) if expected == id) =>
@@ -132,46 +184,53 @@ impl ModpackBrowser {
         ui: &mut Ui,
         tx: &mpsc::Sender<Event>,
         query: &mut String,
-        height: f32,
+        _height: f32,
     ) {
         let ctx = ui.ctx().clone();
         let old_sort = self.sort;
         let old_filters = self.filters.clone();
         let mut submit_query = false;
+        let filter_btn_w = 92.0_f32;
+        let row_w = ui.available_width();
         ui.horizontal(|ui| {
-            if ui.button("Filter options").clicked() {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui
+                .add_sized([filter_btn_w, 22.0], egui::Button::new("Filter options"))
+                .clicked()
+            {
                 self.filters_open = !self.filters_open;
             }
-            let search = ui.add(
-                egui::TextEdit::singleline(query)
-                    .hint_text("Search and filter...")
-                    .desired_width(ui.available_width()),
-            );
+            let search_w = (row_w - filter_btn_w - 6.0).max(80.0);
+            let search =
+                super::browser_ui::search_input(ui, query, search_w, "Search and filter...");
             submit_query = pressed_enter(ui, &search);
         });
+        ui.add_space(4.0);
 
-        let height = (height - 70.0).max(146.0);
+        let panes = super::browser_ui::split_pane_layout(ui, self.filters_open);
         let mut picked = None;
         let mut fetch_next = false;
         let mut visible_icons = Vec::new();
         let query_changed = self.query.as_deref() != Some(query);
-        ui.columns(if self.filters_open { 3 } else { 2 }, |columns| {
-            let panels = if self.filters_open {
-                self.filter_panel(&mut columns[0], height);
-                &mut columns[1..]
-            } else {
-                columns
-            };
-            let (projects, details) = panels.split_at_mut(1);
-            let projects = &mut projects[0];
-            let details = &mut details[0];
-
-            egui::ScrollArea::vertical()
-                .id_salt("modrinth_pack_search")
-                .min_scrolled_height(height)
-                .max_height(height)
-                .auto_shrink([false; 2])
-                .show(projects, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if self.filters_open {
+                super::browser_ui::single_pane_frame(
+                    ui,
+                    "modrinth_pack_filters",
+                    panes.filter_w,
+                    panes.pane_height,
+                    egui::Margin::same(6),
+                    |ui| self.filter_panel(ui, panes.pane_height),
+                );
+            }
+            super::browser_ui::single_pane_frame(
+                ui,
+                "modrinth_pack_search",
+                panes.list_w,
+                panes.pane_height,
+                egui::Margin::same(2),
+                |ui| {
                     if !query_changed {
                         self.project_rows(ui, &mut picked, &mut visible_icons);
                     }
@@ -194,31 +253,40 @@ impl ModpackBrowser {
                         }
                         _ => {}
                     }
-                });
-
-            egui::ScrollArea::vertical()
-                .id_salt("modrinth_pack_description")
-                .min_scrolled_height(height)
-                .max_height(height)
-                .auto_shrink([false; 2])
-                .show(details, |ui| {
+                },
+            );
+            super::browser_ui::single_pane_frame(
+                ui,
+                "modrinth_pack_description",
+                panes.desc_w,
+                panes.pane_height,
+                egui::Margin::same(6),
+                |ui| {
                     if !query_changed {
                         self.project_description(ui);
                     }
-                });
+                },
+            );
         });
 
+        ui.add_space(4.0);
+        let bar = super::browser_ui::bottom_bar_layout(ui, true);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
             egui::ComboBox::from_id_salt("modrinth_pack_sort")
                 .selected_text(self.sort.label())
-                .width(150.0)
+                .width(bar.sort_w)
+                .truncate()
+                .icon(super::browser_ui::combo_chevron_icon)
                 .show_ui(ui, |ui| {
                     for sort in PackSort::ALL {
                         ui.selectable_value(&mut self.sort, sort, sort.label());
                     }
                 });
-            ui.label("Version selected:");
-            self.version_picker(ui);
+            super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
+                self.version_picker(ui, combo_w);
+            });
         });
 
         if ui.is_sizing_pass() {
@@ -381,10 +449,17 @@ impl ModpackBrowser {
             ).strong());
         }
         if !pack.donation_urls.is_empty() {
-            ui.label("Donate information");
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label("Donate information:");
+                let mut first = true;
                 for donation in &pack.donation_urls {
                     if donation.url.starts_with("https://") || donation.url.starts_with("http://") {
+                        if !first {
+                            ui.label("·");
+                        }
+                        first = false;
                         ui.hyperlink_to(&donation.platform, &donation.url);
                     }
                 }
@@ -404,13 +479,17 @@ impl ModpackBrowser {
         })
         .collect();
         if !links.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("External links:");
-                for (label, url) in links {
-                    ui.hyperlink_to(label, url);
-                }
-            });
+            ui.add_space(4.0);
+            ui.label("External links:");
+            for (label, url) in links {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(format!("- {label}:"));
+                    ui.hyperlink_to(url, url);
+                });
+            }
         }
+        ui.add_space(3.0);
         ui.separator();
         if let Some(body) = &pack.body {
             if !body.trim().is_empty() {
@@ -426,8 +505,9 @@ impl ModpackBrowser {
         }
     }
 
-    fn version_picker(&mut self, ui: &mut Ui) {
+    fn version_picker(&mut self, ui: &mut Ui, combo_w: f32) {
         let Some(selection) = &mut self.selection else {
+            super::browser_ui::disabled_version_combo(ui, "modrinth_pack_versions_empty", "", combo_w);
             return;
         };
         let label = match &selection.versions {
@@ -440,13 +520,17 @@ impl ModpackBrowser {
                 ui.label("Unable to load versions").on_hover_text(error);
                 return;
             }
-            Request::Idle => return,
+            Request::Idle => {
+                super::browser_ui::disabled_version_combo(ui, "modrinth_pack_versions_idle", "", combo_w);
+                return;
+            }
         };
         if let Request::Ready(versions) = &selection.versions {
             egui::ComboBox::from_id_salt("modrinth_pack_versions")
                 .selected_text(label)
-                .width(ui.available_width())
+                .width(combo_w)
                 .truncate()
+                .icon(super::browser_ui::combo_chevron_icon)
                 .show_ui(ui, |ui| {
                     for (index, version) in versions.iter().enumerate() {
                         ui.selectable_value(
@@ -457,17 +541,12 @@ impl ModpackBrowser {
                     }
                 });
         } else {
-            ui.label(label);
+            super::browser_ui::disabled_version_combo(ui, "modrinth_pack_versions_loading", &label, combo_w);
         }
     }
 
-    fn filter_panel(&mut self, ui: &mut Ui, height: f32) {
-        egui::ScrollArea::vertical()
-            .id_salt("modrinth_pack_filters")
-            .min_scrolled_height(height)
-            .max_height(height)
-            .show(ui, |ui| {
-                ui.label("Minecraft version");
+    fn filter_panel(&mut self, ui: &mut Ui, _height: f32) {
+        ui.label("Minecraft version");
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.minecraft_filter)
                         .hint_text("Any version")
@@ -515,11 +594,10 @@ impl ModpackBrowser {
                             self.categories = Request::Idle;
                         }
                     }
-                    _ => {
-                        ui.spinner();
-                    }
-                }
-            });
+            _ => {
+                ui.spinner();
+            }
+        }
     }
 }
 

@@ -164,7 +164,7 @@ pub(super) fn find_icon(root: &Path, key: &str) -> Option<PathBuf> {
     // Most custom icons live at the root. Check PNG first for existing projects,
     // then inspect the remaining formats and nested files using catalogue order.
     let png = root.join(format!("{key}.png"));
-    if fs::symlink_metadata(&png).is_ok_and(|info| info.is_file() && plain_entry(&info)) {
+    if fs::symlink_metadata(&png).is_ok_and(|info| info.is_file() && catalogue_entry(&png, &info)) {
         return Some(png);
     }
     IconLibrary::read(root.to_owned())
@@ -191,15 +191,35 @@ fn sorted_entries(directory: &Path) -> io::Result<Vec<(PathBuf, Metadata)>> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        if plain_entry(&metadata) {
+        if catalogue_entry(&path, &metadata) {
             entries.push((path, metadata));
         }
     }
-    let is_not_png = |path: &Path| path.extension() != Some(OsStr::new("png"));
+    let is_not_png = |path: &Path| {
+        !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+    };
     entries.sort_unstable_by(|(left, _), (right, _)| {
         (is_not_png(left), left).cmp(&(is_not_png(right), right))
     });
     Ok(entries)
+}
+
+fn catalogue_entry(path: &Path, metadata: &Metadata) -> bool {
+    // Prism's directory listing excludes hidden files and folders.
+    #[cfg(windows)]
+    let hidden = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        let _ = path;
+        metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+    };
+    #[cfg(not(windows))]
+    let hidden = path
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
+    !hidden && plain_entry(metadata)
 }
 
 fn plain_entry(metadata: &Metadata) -> bool {
@@ -398,6 +418,7 @@ mod tests {
         for (key, extension, format) in [
             ("picture", "PNG", ImageFormat::Png),
             ("photo", "jpeg", ImageFormat::Jpeg),
+            ("snapshot", "jpg", ImageFormat::Jpeg),
             ("loop", "gif", ImageFormat::Gif),
             ("multi", "ico", ImageFormat::Ico),
             ("web", "webp", ImageFormat::WebP),
@@ -434,6 +455,19 @@ mod tests {
         fs::write(folder.path().join("Duplicate.svg"), RECT_SVG)?;
         fs::write(deep.join("Not indexed.svg"), RECT_SVG)?;
         fs::write(folder.path().join("ignored.txt"), RECT_SVG)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let mut hidden = File::options()
+                .write(true)
+                .create_new(true)
+                .attributes(0x2)
+                .open(folder.path().join("Hidden.svg"))?;
+            hidden.write_all(RECT_SVG.as_bytes())?;
+        }
+        #[cfg(not(windows))]
+        fs::write(folder.path().join(".hidden.svg"), RECT_SVG)?;
 
         let library = IconLibrary::read(folder.path().to_owned())?;
         assert_eq!(library.root(), folder.path());

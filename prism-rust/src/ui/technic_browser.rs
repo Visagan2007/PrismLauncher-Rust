@@ -97,19 +97,38 @@ impl TechnicBrowser {
         Some((details, selected.install_version(details)?))
     }
 
+    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+        let selected = self.selected.as_ref()?;
+        let url = selected
+            .details
+            .ready()
+            .and_then(|details| details.logo.as_ref())
+            .or_else(|| {
+                self.search
+                    .ready()?
+                    .iter()
+                    .find(|pack| pack.slug == selected.slug)?
+                    .logo
+                    .as_ref()
+            })?;
+        self.icons.get(url).and_then(Request::ready)
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         tx: &mpsc::Sender<Event>,
         query: &mut String,
         client_id: &str,
-        height: f32,
+        _height: f32,
     ) {
-        let search_field = ui.add(
-            egui::TextEdit::singleline(query)
-                .hint_text("Search and filter...")
-                .desired_width(ui.available_width()),
+        let search_field = super::browser_ui::search_input(
+            ui,
+            query,
+            ui.available_width(),
+            "Search and filter...",
         );
+        ui.add_space(4.0);
         let submit = pressed_enter(ui, &search_field);
         if !ui.is_sizing_pass() && self.query.as_deref() != Some(query.as_str()) {
             let now = Instant::now();
@@ -127,14 +146,16 @@ impl TechnicBrowser {
         let mut retry_search = false;
         let mut retry_details = false;
         let mut artwork = Vec::new();
-        let list_height = (height - 78.0).max(130.0);
-        ui.columns(2, |panels| {
-            egui::ScrollArea::vertical()
-                .id_salt("technic_results")
-                .min_scrolled_height(list_height)
-                .max_height(list_height)
-                .auto_shrink([false; 2])
-                .show(&mut panels[0], |ui| match &self.search {
+        let panes = super::browser_ui::split_pane_layout(ui, false);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            super::browser_ui::single_pane_frame(
+                ui,
+                "technic_results",
+                panes.list_w,
+                panes.pane_height,
+                egui::Margin::same(2),
+                |ui| match &self.search {
                     Request::Idle | Request::Loading(_) => {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -151,27 +172,46 @@ impl TechnicBrowser {
                     Request::Ready(packs) => {
                         self.show_packs(ui, packs, &mut picked, &mut artwork);
                     }
-                });
-            egui::ScrollArea::vertical()
-                .id_salt("technic_details")
-                .min_scrolled_height(list_height)
-                .max_height(list_height)
-                .auto_shrink([false; 2])
-                .show(&mut panels[1], |ui| {
+                },
+            );
+            super::browser_ui::single_pane_frame(
+                ui,
+                "technic_details",
+                panes.desc_w,
+                panes.pane_height,
+                egui::Margin::same(6),
+                |ui| {
                     if let Some(selected) = &self.selected {
                         retry_details = show_details(ui, &selected.details);
                     }
-                });
+                },
+            );
         });
 
-        let retry_versions = ui
-            .horizontal(|ui| {
-                ui.label("Version selected:");
-                self.selected
-                    .as_mut()
-                    .is_some_and(|selected| show_versions(ui, selected))
-            })
-            .inner;
+        ui.add_space(4.0);
+        let bar = super::browser_ui::bottom_bar_layout(ui, false);
+        let mut retry_versions = false;
+        ui.horizontal(|ui| {
+            ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
+            super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
+                if let Some(selected) = &mut self.selected {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(combo_w, super::browser_ui::BOTTOM_BAR_HEIGHT),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            retry_versions = show_versions(ui, selected);
+                        },
+                    );
+                } else {
+                    super::browser_ui::disabled_version_combo(
+                        ui,
+                        "technic_versions_empty",
+                        "",
+                        combo_w,
+                    );
+                }
+            });
+        });
 
         if ui.is_sizing_pass() {
             return;
@@ -371,6 +411,7 @@ fn show_versions(ui: &mut Ui, selected: &mut Selection) -> bool {
                 .selected_text(selected.build.as_deref().unwrap_or_default())
                 .width(ui.available_width())
                 .truncate()
+                .icon(super::browser_ui::combo_chevron_icon)
                 .show_ui(ui, |ui| {
                     for build in &versions.builds {
                         if ui

@@ -112,6 +112,8 @@ impl IconPicker {
         max_height: f32,
         mut paint_icon: impl FnMut(&mut Ui, &str, f32),
     ) -> Option<IconPickerAction> {
+        let top = ui.cursor().top();
+        let height = max_height.min(ui.available_height());
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("icon-picker-category")
                 .selected_text(self.category.label())
@@ -161,9 +163,12 @@ impl IconPicker {
         }
         let mut action = None;
         let mut grid_has_focus = false;
+        let header = ui.cursor().top() - top;
+        let footer = ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y;
+        let grid_height = (height - header - footer).max(CELL_HEIGHT);
         let scroll = egui::ScrollArea::vertical()
             .id_salt(grid_id)
-            .max_height(max_height.max(CELL_HEIGHT))
+            .max_height(grid_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(GRID_SPACING, GRID_SPACING);
@@ -373,6 +378,27 @@ fn draw_cell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_icon_picker_keeps_file_actions_and_confirmation_visible() {
+        let ctx = egui::Context::default();
+        let mut picker = IconPicker::new("icon 25".to_owned());
+        let entries: Vec<_> = (0..40).map(|i| entry(&format!("icon {i}"), true)).collect();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(450.0, 360.0));
+        let output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                picker.show(ui, &entries, 360.0, |_, _, _| {});
+            });
+        });
+        for label in ["Add Icon", "Remove Icon", "Open Folder", "OK", "Cancel"] {
+            assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    screen.intersect(shape.clip_rect).contains_rect(text.visual_bounding_rect())
+                }
+                _ => false,
+            }), "Missing or clipped {label}");
+        }
+    }
 
     fn entry(label: &str, builtin: bool) -> IconEntry {
         IconEntry {
