@@ -36,13 +36,12 @@ const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const MIN_DOWNLOAD_TIMEOUT_SECS: u64 = 300;
 /// Slowest transfer rate a download is allowed to have before timing out.
 const MIN_DOWNLOAD_BYTES_PER_SEC: u64 = 32 * 1024;
-const FILE_ORIGINS: &[&str] = &[
+const FORGECDN_ORIGINS: &[&str] = &[
     "edge.forgecdn.net",
     "media.forgecdn.net",
     "mediafilez.forgecdn.net",
     "mediafiles.forgecdn.net",
 ];
-const ARTWORK_ORIGINS: &[&str] = &["media.forgecdn.net", "edge.forgecdn.net"];
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FlameModLoader {
@@ -93,17 +92,18 @@ fn default_overrides() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct FlameSearchItem {
     pub id: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub slug: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub summary: String,
     #[serde(default, deserialize_with = "lenient_u64")]
     pub download_count: u64,
     pub logo: Option<FlameLogo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub authors: Vec<FlameAuthor>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub links: FlameLinks,
     pub description: Option<String>,
     pub class_id: Option<u32>,
@@ -113,10 +113,18 @@ pub struct FlameSearchItem {
 
 pub type CurseForgeModpack = FlameSearchItem;
 
+fn null_as_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// CurseForge counts are doubles server-side, so large values may arrive as
-/// `1.5E7`; a plain `u64` would reject the whole page for that.
+/// `1.5E7` (or `null`); a plain `u64` would reject the whole page for that.
 fn lenient_u64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    let number = serde_json::Number::deserialize(deserializer)?;
+    let Some(number) = Option::<serde_json::Number>::deserialize(deserializer)? else {
+        return Ok(0);
+    };
     Ok(number.as_u64().unwrap_or_else(|| {
         number
             .as_f64()
@@ -305,15 +313,15 @@ struct FlameFileMetadata {
     file_length: u64,
     download_url: Option<String>,
     is_available: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     hashes: Vec<FlameHash>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     game_versions: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     release_type: u8,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     display_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     file_date: String,
 }
 
@@ -551,10 +559,11 @@ impl CurseForgeClient {
         filters: &FlameFilters,
         offset: usize,
     ) -> Result<FlameSearchPage> {
+        let query = query.trim();
         if offset == 0
             && let Some(project_id) = query
                 .strip_prefix('#')
-                .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
+                .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
                 .and_then(|id| id.parse::<u32>().ok())
             && let Some(project) = self.direct_pack(project_id)?
         {
@@ -899,7 +908,7 @@ pub fn download_file(
         })?;
     let url = Url::parse(path).context("CurseForge returned an invalid file URL")?;
     ensure!(
-        is_https_origin(&url, FILE_ORIGINS),
+        is_https_origin(&url, FORGECDN_ORIGINS),
         "CurseForge file URL is outside the download origin"
     );
     let response = cdn_client(Cdn::Files)?
@@ -1032,7 +1041,7 @@ fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<()> {
 pub fn pack_icon(url: &str) -> Result<image::RgbaImage> {
     let url = Url::parse(url).context("CurseForge returned an invalid pack icon URL")?;
     ensure!(
-        is_https_origin(&url, ARTWORK_ORIGINS),
+        is_https_origin(&url, FORGECDN_ORIGINS),
         "CurseForge pack icon URL is outside the download origin"
     );
     let response = cdn_client(Cdn::Artwork)?
@@ -1103,10 +1112,8 @@ enum Cdn {
 
 impl Cdn {
     fn origins(self) -> &'static [&'static str] {
-        match self {
-            Self::Files => FILE_ORIGINS,
-            Self::Artwork => ARTWORK_ORIGINS,
-        }
+        let _ = self;
+        FORGECDN_ORIGINS
     }
 }
 
@@ -1576,11 +1583,11 @@ mod tests {
         );
         assert!(is_https_origin(
             &Url::parse("https://edge.forgecdn.net/files/archive.zip")?,
-            FILE_ORIGINS
+            FORGECDN_ORIGINS
         ));
         assert!(!is_https_origin(
             &Url::parse("https://user:pass@edge.forgecdn.net/files/archive.zip")?,
-            FILE_ORIGINS
+            FORGECDN_ORIGINS
         ));
         Ok(())
     }
@@ -1766,12 +1773,40 @@ mod tests {
     }
 
     #[test]
-    fn missing_credential_when_unconfigured() {
+    fn from_config_uses_default_fallback_and_respects_runtime_override() -> Result<()> {
         let _guard = crate::build_config::tests::EnvVarGuard::remove("PRISM_CURSEFORGE_API_KEY");
-        let client = CurseForgeClient::from_config();
-        assert!(matches!(
-            client.err().and_then(|e| e.downcast::<FlameApiError>().ok()),
-            Some(FlameApiError::MissingCredential)
-        ));
+        let default_client = CurseForgeClient::from_config()?;
+        let expected_default = crate::build_config::curseforge_api_key().unwrap();
+        assert_eq!(default_client.api_key.to_str()?, expected_default);
+
+        unsafe { std::env::set_var("PRISM_CURSEFORGE_API_KEY", "  custom-runtime-key  ") };
+        let runtime_client = CurseForgeClient::from_config()?;
+        assert_eq!(runtime_client.api_key.to_str()?, "custom-runtime-key");
+
+        let empty = CurseForgeClient::new("   ").err().unwrap();
+        assert_eq!(
+            empty.downcast_ref::<FlameApiError>(),
+            Some(&FlameApiError::MissingCredential)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn search_and_file_deserialization_tolerates_explicit_nulls() {
+        let item: FlameSearchItem = serde_json::from_str(
+            r#"{"id":1,"name":"Pack","slug":null,"summary":null,"downloadCount":null,"authors":null,"links":null,"logo":null}"#,
+        )
+        .unwrap();
+        assert_eq!(item.name, "Pack");
+        assert_eq!(item.download_count, 0);
+        assert!(item.authors.is_empty());
+
+        let file: FlameFileMetadata = serde_json::from_str(
+            r#"{"id":10,"modId":1,"fileName":"pack.zip","fileLength":128,"hashes":null,"gameVersions":null,"releaseType":null,"displayName":null,"fileDate":null}"#,
+        )
+        .unwrap();
+        assert_eq!(file.release_type, 0);
+        assert!(file.hashes.is_empty());
+        assert!(file.game_versions.is_empty());
     }
 }

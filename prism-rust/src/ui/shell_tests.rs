@@ -1557,6 +1557,214 @@ fn new_instance_all_tabs_render_headers_pinned_footer_and_framed_panes() -> Resu
 }
 
 #[test]
+fn curseforge_opens_working_by_default_and_renders_cleanly() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.open_new_instance(&ctx, String::new());
+    let Some(Dialog::New(mut form)) = launcher.dialog.take() else {
+        anyhow::bail!("Expected Dialog::New to open");
+    };
+    assert!(
+        form.flame.is_ok(),
+        "New Instance -> CurseForge must initialize cleanly without manual API key setup: {:?}",
+        form.flame.as_ref().err()
+    );
+    form.tab = NewInstanceTab::CurseForge;
+    let client = launcher.curseforge_client()?;
+    let mut browser = FlameBrowser::new(client);
+    browser.seed_categories_for_test(
+        (1..=12)
+            .map(|id| crate::curseforge::FlameCategory {
+                id,
+                name: format!("Category {id}"),
+            })
+            .collect(),
+    );
+    browser.seed_test_state(
+        "",
+        serde_json::from_value(serde_json::json!([
+            {
+                "id": 925200,
+                "name": "All the Mods 10",
+                "slug": "all-the-mods-10",
+                "summary": "ATM10 modpack",
+                "downloadCount": 1000,
+                "authors": [{"name": "ATMTeam"}, {"name": "Contributors"}],
+                "description": "<p>Official ATM10 pack.</p>",
+                "classId": crate::curseforge::MODPACK_CLASS_ID,
+                "allowModDistribution": true
+            },
+            {
+                "id": 1738031,
+                "name": "Souls of Lunareth",
+                "slug": "souls-of-lunareth",
+                "summary": "Adventure pack",
+                "downloadCount": 500,
+                "classId": crate::curseforge::MODPACK_CLASS_ID,
+                "allowModDistribution": false
+            }
+        ]))?,
+        Some("All the Mods 10 - 8.6.0 for 1.21.1"),
+    );
+    form.flame = Ok(browser);
+
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(780.0, 620.0));
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                launcher.new_instance(ui, &mut form, 540.0);
+            });
+        },
+    );
+
+    let find_all_in = |shapes: &[egui::epaint::ClippedShape], needle: &str, exact: bool| -> Vec<egui::Rect> {
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if (exact && t.galley.job.text == needle)
+                        || (!exact && t.galley.job.text.contains(needle)) =>
+                {
+                    let r = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    s.clip_rect.contains(r.center()).then_some(r)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(find_all_in(&output.shapes, "All the Mods 10", true).len(), 2);
+    assert_eq!(find_all_in(&output.shapes, "Souls of Lunareth", true).len(), 1);
+    assert_eq!(find_all_in(&output.shapes, "Load more", true).len(), 1);
+    assert_eq!(find_all_in(&output.shapes, "Open Services Settings", true).len(), 0);
+    let sort_text = find_all_in(&output.shapes, "Sort by Featured", true)[0];
+    let ver_label = find_all_in(&output.shapes, "Version selected:", true)[0];
+    assert!(
+        sort_text.right() + 18.0 <= ver_label.left(),
+        "CurseForge sort combo overlapped 'Version selected:' ({sort_text:?} vs {ver_label:?})"
+    );
+
+    let click_at = |ctx: &Context,
+                    launcher: &mut Launcher,
+                    form: &mut NewForm,
+                    pos: Pos2|
+     -> egui::FullOutput {
+        let mut last = egui::FullOutput::default();
+        for pressed in [true, false] {
+            last = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        launcher.new_instance(ui, form, 540.0);
+                    });
+                },
+            );
+        }
+        last
+    };
+
+    // Open Filter options, scroll categories into view, check 11 categories
+    // (11th must stay disabled at CurseForge's 10-category cap), scroll back up,
+    // enter a Minecraft version without blurring, then collapse Filter options.
+    let filter_btn = find_all_in(&output.shapes, "Filter options", true)[0].center();
+    let mut filter_out = click_at(&ctx, &mut launcher, &mut form, filter_btn);
+    let filter_anchor = find_all_in(&filter_out.shapes, "Minecraft version", true)[0].center();
+    for idx in 1..=11 {
+        let label = format!("Category {idx}");
+        let mut attempts = 0;
+        while find_all_in(&filter_out.shapes, &label, true).is_empty() && attempts < 10 {
+            attempts += 1;
+            filter_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(filter_anchor),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -60.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        launcher.new_instance(ui, &mut form, 540.0);
+                    });
+                },
+            );
+        }
+        let cat_pos = find_all_in(&filter_out.shapes, &label, true)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("Missing {label} in CurseForge filter pane"))
+            .center();
+        filter_out = click_at(&ctx, &mut launcher, &mut form, cat_pos);
+    }
+    let mut up_attempts = 0;
+    while find_all_in(&filter_out.shapes, "Any version", true).is_empty() && up_attempts < 10 {
+        up_attempts += 1;
+        filter_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(filter_anchor),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, 120.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    launcher.new_instance(ui, &mut form, 540.0);
+                });
+            },
+        );
+    }
+    let mc_pos = find_all_in(&filter_out.shapes, "Any version", true)[0].center();
+    let _ = click_at(&ctx, &mut launcher, &mut form, mc_pos);
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Text("1.20.1".into())],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                launcher.new_instance(ui, &mut form, 540.0);
+            });
+        },
+    );
+    // Collapse Filter options while Minecraft version field still has focus.
+    let _ = click_at(&ctx, &mut launcher, &mut form, filter_btn);
+    let filters = form.flame.as_ref().expect("active browser").active_filters();
+    assert_eq!(filters.categories.len(), 10);
+    assert_eq!(filters.minecraft_version.as_deref(), Some("1.20.1"));
+    Ok(())
+}
+
+#[test]
 fn instance_tile_badge_follows_child_state_and_uses_the_top_right_corner() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;

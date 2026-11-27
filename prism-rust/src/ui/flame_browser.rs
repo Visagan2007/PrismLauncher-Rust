@@ -60,6 +60,60 @@ impl FlameBrowser {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_test_state(
+        &mut self,
+        query: &str,
+        packs: Vec<FlameSearchItem>,
+        selected_version_name: Option<&str>,
+    ) {
+        let versions = selected_version_name
+            .map(|name| {
+                let first_id = packs.first().map_or(1, |pack| pack.id);
+                vec![FlameVersion {
+                    id: 1,
+                    name: name.to_owned(),
+                    date_published: "2026-01-01T00:00:00Z".into(),
+                    game_versions: vec!["1.21.1".into()],
+                    loaders: vec!["neoforge".into()],
+                    release_type: 1,
+                    archive: crate::curseforge::FlameResolvedFile {
+                        project_id: first_id,
+                        project_class_id: Some(crate::curseforge::MODPACK_CLASS_ID),
+                        file_id: 1,
+                        file_name: "pack.zip".into(),
+                        target_folder: "mods".into(),
+                        size: 100,
+                        sha1: None,
+                        md5: None,
+                        download_url: Some("https://edge.forgecdn.net/files/1/pack.zip".into()),
+                        browser_download_url: None,
+                    },
+                }]
+            })
+            .map_or(Request::Idle, Request::Ready);
+        self.query = Some(query.to_owned());
+        self.search = Request::Ready(());
+        self.packs = packs;
+        self.next_offset = Some(25);
+        self.selection = (!self.packs.is_empty()).then_some(Selection {
+            index: 0,
+            details: Request::Idle,
+            versions,
+            version: 0,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_categories_for_test(&mut self, categories: Vec<FlameCategory>) {
+        self.categories = Request::Ready(categories);
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_filters(&self) -> &FlameFilters {
+        &self.filters
+    }
+
     pub(super) fn selected_pack(&self) -> Option<(&FlameSearchItem, &FlameVersion)> {
         let selection = self.selection.as_ref()?;
         let pack = selection
@@ -155,6 +209,9 @@ impl FlameBrowser {
         );
         ui.add_space(4.0);
         let mut submit = false;
+        let previous_sort = self.sort;
+        let previous_filters = self.filters.clone();
+        let query_changed = self.query.as_deref() != Some(query);
         let filter_btn_w = 92.0_f32;
         let row_w = ui.available_width();
         ui.horizontal(|ui| {
@@ -164,6 +221,9 @@ impl FlameBrowser {
                 .clicked()
             {
                 self.filters_open = !self.filters_open;
+                if !self.filters_open {
+                    self.sync_minecraft_filter();
+                }
             }
             let search_w = (row_w - filter_btn_w - 6.0).max(80.0);
             let search =
@@ -171,9 +231,6 @@ impl FlameBrowser {
             submit = pressed_enter(ui, &search);
         });
         ui.add_space(4.0);
-        let previous_sort = self.sort;
-        let previous_filters = self.filters.clone();
-        let query_changed = self.query.as_deref() != Some(query);
         let panes = super::browser_ui::split_pane_layout(ui, self.filters_open);
         let mut picked = None;
         let mut paged = false;
@@ -283,7 +340,6 @@ impl FlameBrowser {
             let immediate = self.query.is_none() || settings_changed;
             self.query = Some(query.clone());
             self.packs.clear();
-            self.icons.clear();
             self.selection = None;
             self.search = Request::Idle;
             self.next_offset = None;
@@ -308,7 +364,6 @@ impl FlameBrowser {
     fn start_search(&mut self, ctx: &Context, tx: &mpsc::Sender<Event>, offset: usize) {
         if offset == 0 {
             self.packs.clear();
-            self.icons.clear();
             self.selection = None;
             self.next_offset = None;
         }
@@ -382,7 +437,7 @@ impl FlameBrowser {
                 egui::vec2(48.0, 48.0),
                 selected,
             );
-            let row = item.show(ui);
+            let row = ui.push_id(pack.id, |ui| item.show(ui)).inner;
             if row.clicked() && !selected {
                 *picked = Some(index);
             }
@@ -423,12 +478,18 @@ impl FlameBrowser {
         }
         if !pack.authors.is_empty() {
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label("by");
-                for author in &pack.authors {
-                    if let Some(url) = safe_link(author.url.as_deref()) {
-                        ui.hyperlink_to(&author.name, url);
+                for (index, author) in pack.authors.iter().enumerate() {
+                    let display = if index + 1 < pack.authors.len() {
+                        format!("{},", author.name)
                     } else {
-                        ui.label(&author.name);
+                        author.name.clone()
+                    };
+                    if let Some(url) = safe_link(author.url.as_deref()) {
+                        ui.hyperlink_to(display, url);
+                    } else {
+                        ui.label(display);
                     }
                 }
             });
@@ -521,18 +582,20 @@ impl FlameBrowser {
         }
     }
 
+    fn sync_minecraft_filter(&mut self) {
+        let version = self.minecraft_filter.trim();
+        self.filters.minecraft_version = (!version.is_empty()).then(|| version.to_owned());
+    }
+
     fn filter_panel(&mut self, ui: &mut Ui, _height: f32) {
         ui.label("Minecraft version");
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut self.minecraft_filter)
-                    .hint_text("Any version"),
-            )
-            .lost_focus()
-        {
-            let version = self.minecraft_filter.trim();
-            self.filters.minecraft_version =
-                (!version.is_empty()).then(|| version.to_owned());
+        let mc_edit = ui.add(
+            egui::TextEdit::singleline(&mut self.minecraft_filter)
+                .hint_text("Any version")
+                .desired_width(ui.available_width()),
+        );
+        if mc_edit.lost_focus() || pressed_enter(ui, &mc_edit) {
+            self.sync_minecraft_filter();
         }
         ui.separator();
         ui.label("Mod loaders");
@@ -553,9 +616,20 @@ impl FlameBrowser {
         ui.label("Categories");
         match &self.categories {
             Request::Ready(categories) => {
+                let at_limit = self.filters.categories.len() >= 10;
                 for category in categories {
                     let mut enabled = self.filters.categories.contains(&category.id);
-                    if ui.checkbox(&mut enabled, &category.name).changed() {
+                    let resp = ui.add_enabled(
+                        enabled || !at_limit,
+                        egui::Checkbox::new(&mut enabled, &category.name),
+                    );
+                    if !enabled && at_limit {
+                        resp.on_disabled_hover_text(
+                            "CurseForge supports up to 10 categories per search",
+                        );
+                        continue;
+                    }
+                    if resp.changed() {
                         if enabled {
                             self.filters.categories.push(category.id);
                         } else {

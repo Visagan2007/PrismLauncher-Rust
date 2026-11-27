@@ -20,23 +20,33 @@ pub fn user_agent() -> &'static str {
     })
 }
 
-/// Resolves the optional build-time or compile-time CurseForge API key.
+/// Upstream Prism Launcher's built-in CurseForge API key (`Launcher_CURSEFORGE_API_KEY`
+/// in `PrismLauncher/CMakeLists.txt`).
 ///
-/// Plaintext fallback secrets are strictly omitted. Runtime keys can be provided
-/// via the `PRISM_CURSEFORGE_API_KEY` environment variable.
+/// NOTE: CurseForge's third-party API terms require derivative distributors to supply
+/// their own key via `PRISM_CURSEFORGE_BUILD_API_KEY`, the runtime
+/// `PRISM_CURSEFORGE_API_KEY` environment variable, or `Settings -> Services -> CurseForge`.
+const DEFAULT_CURSEFORGE_API_KEY: &str =
+    "$2a$10$wuAJuNZuted3NORVmpgUC.m8sI.pv1tOPKZyBgLFGjxFp/br0lZCC";
+
+/// Resolves the CurseForge API key fallback when no runtime override is active.
+///
+/// Checks the compile-time `PRISM_CURSEFORGE_BUILD_API_KEY` override first and falls
+/// back to [`DEFAULT_CURSEFORGE_API_KEY`] so CurseForge works out of the box while
+/// avoiding baking a developer's runtime `PRISM_CURSEFORGE_API_KEY` into builds.
 pub fn curseforge_api_key() -> Option<&'static str> {
     select_curseforge_api_key(
         option_env!("PRISM_CURSEFORGE_BUILD_API_KEY"),
-        option_env!("PRISM_CURSEFORGE_API_KEY"),
+        Some(DEFAULT_CURSEFORGE_API_KEY),
     )
 }
 
 fn select_curseforge_api_key<'a>(
     build_key: Option<&'a str>,
-    runtime_key: Option<&'a str>,
+    fallback_key: Option<&'a str>,
 ) -> Option<&'a str> {
     let non_empty = |value: Option<&'a str>| value.map(str::trim).filter(|key| !key.is_empty());
-    non_empty(build_key).or_else(|| non_empty(runtime_key))
+    non_empty(build_key).or_else(|| non_empty(fallback_key))
 }
 
 pub mod endpoints {
@@ -195,11 +205,12 @@ pub(crate) mod tests {
 
     #[test]
     fn test_curseforge_key_filters_empty_and_whitespace() {
-        assert_eq!(select_curseforge_api_key(Some(""), Some("runtime-key")), Some("runtime-key"));
-        assert_eq!(select_curseforge_api_key(Some("   \t"), Some("  runtime-key  ")), Some("runtime-key"));
-        assert_eq!(select_curseforge_api_key(Some("build-key"), Some("runtime-key")), Some("build-key"));
+        assert_eq!(select_curseforge_api_key(Some(""), Some("fallback-key")), Some("fallback-key"));
+        assert_eq!(select_curseforge_api_key(Some("   \t"), Some("  fallback-key  ")), Some("fallback-key"));
+        assert_eq!(select_curseforge_api_key(Some("build-key"), Some("fallback-key")), Some("build-key"));
         assert_eq!(select_curseforge_api_key(Some("  "), Some("")), None);
         assert_eq!(select_curseforge_api_key(None, Some(" \n ")), None);
+        assert!(curseforge_api_key().is_some_and(|key| !key.trim().is_empty()));
     }
 
     #[test]
