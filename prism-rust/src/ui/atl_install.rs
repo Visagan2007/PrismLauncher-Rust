@@ -408,7 +408,7 @@ impl AtlReview {
                 Event::AtlReview(AtlReviewEvent::ManualFiles(id, Ok(matched)))
             });
         }
-        let missing = self.manual_mods.len() - self.install.manual_files.len();
+        let missing = self.manual_mods.len().saturating_sub(self.install.manual_files.len());
         if missing == 0 {
             return (true, false);
         }

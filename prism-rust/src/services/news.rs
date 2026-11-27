@@ -1,16 +1,22 @@
 use anyhow::{Context, Result};
 use regex::Regex;
+use reqwest::Url;
 use std::sync::LazyLock;
 
 pub const DEFAULT_NEWS_FEED: &str = "https://prismlauncher.org/feed/feed.xml";
 pub const DEFAULT_NEWS_URL: &str = "https://prismlauncher.org/news/";
+const NEWS_FEED_LIMIT: u64 = 4 * 1024 * 1024;
 
 static ENTRY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<entry\b[^>]*>(.*?)</entry>").unwrap());
 static ATOM_TITLE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<title\b[^>]*>(.*?)</title>").unwrap());
-static ATOM_LINK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"<link\b[^>]*\bhref=["']([^"']+)["']"#).unwrap());
+static ATOM_LINK_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<link\b([^>]*)>").unwrap());
+static ATTR_HREF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+static ATTR_REL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\brel\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
 static ATOM_DATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<updated>(.*?)</updated>|<published>(.*?)</published>").unwrap());
 
@@ -32,7 +38,6 @@ pub struct NewsItem {
 
 pub struct NewsService {
     feed_url: String,
-    client: reqwest::blocking::Client,
 }
 
 impl Default for NewsService {
@@ -44,26 +49,22 @@ impl Default for NewsService {
 
 impl NewsService {
     pub fn new(feed_url: &str) -> Self {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent(crate::build_config::user_agent())
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap_or_default();
         Self {
             feed_url: feed_url.to_string(),
-            client,
         }
     }
 
     /// Fetches the news feed and parses news items
     pub fn fetch_news(&self) -> Result<Vec<NewsItem>> {
-        let text = self
-            .client
+        let resp = crate::system::http::api_client()?
             .get(&self.feed_url)
             .send()
             .context("Failed to fetch news feed")?
-            .text()
+            .error_for_status()
+            .context("News feed server returned an error")?;
+        let bytes = crate::system::http::read_limited_bytes(resp, NEWS_FEED_LIMIT, None)
             .context("Failed to read news feed response body")?;
+        let text = String::from_utf8_lossy(&bytes);
 
         Ok(parse_feed(&text))
     }
@@ -80,10 +81,8 @@ pub fn parse_feed(xml: &str) -> Vec<NewsItem> {
             .captures(block)
             .map(|c| clean_xml(&c[1]))
             .unwrap_or_default();
-        let link = ATOM_LINK_RE
-            .captures(block)
-            .map(|c| c[1].to_string())
-            .unwrap_or_else(|| crate::build_config::endpoints::news_page());
+        let link = extract_atom_link(block)
+            .unwrap_or_else(crate::build_config::endpoints::news_page);
         let date = ATOM_DATE_RE
             .captures(block)
             .and_then(|c| c.get(1).or_else(|| c.get(2)))
@@ -106,7 +105,8 @@ pub fn parse_feed(xml: &str) -> Vec<NewsItem> {
             let link = RSS_LINK_RE
                 .captures(block)
                 .map(|c| clean_xml(&c[1]))
-                .unwrap_or_else(|| crate::build_config::endpoints::news_page());
+                .filter(|url| is_http_or_https(url))
+                .unwrap_or_else(crate::build_config::endpoints::news_page);
             let date = RSS_DATE_RE
                 .captures(block)
                 .map(|c| clean_xml(&c[1]))
@@ -121,16 +121,103 @@ pub fn parse_feed(xml: &str) -> Vec<NewsItem> {
     items
 }
 
+fn extract_atom_link(block: &str) -> Option<String> {
+    let mut no_rel = None;
+    let mut fallback = None;
+    for tag in ATOM_LINK_TAG_RE.captures_iter(block) {
+        let attrs = &tag[1];
+        let Some(href_cap) = ATTR_HREF_RE.captures(attrs) else {
+            continue;
+        };
+        let raw_href = href_cap.get(1).or_else(|| href_cap.get(2))?.as_str();
+        let href = clean_xml(raw_href);
+        if !is_http_or_https(&href) {
+            continue;
+        }
+        let rel = ATTR_REL_RE
+            .captures(attrs)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)))
+            .map(|m| clean_xml(m.as_str()));
+        match rel.as_deref().map(str::trim) {
+            Some(rel) if rel.eq_ignore_ascii_case("alternate") => return Some(href),
+            None | Some("") if no_rel.is_none() => no_rel = Some(href),
+            Some(_) if fallback.is_none() => fallback = Some(href),
+            _ => {}
+        }
+    }
+    no_rel.or(fallback)
+}
+
+fn is_http_or_https(link: &str) -> bool {
+    Url::parse(link)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
 fn clean_xml(raw: &str) -> String {
-    let unescaped = raw
-        .replace("<![CDATA[", "")
-        .replace("]]>", "")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'");
-    unescaped.trim().to_string()
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(after_cdata) = rest.strip_prefix("<![CDATA[") {
+            if let Some(end) = after_cdata.find("]]>") {
+                out.push_str(&after_cdata[..end]);
+                rest = &after_cdata[end + 3..];
+            } else {
+                rest = after_cdata;
+            }
+            continue;
+        }
+        if let Some(after_end) = rest.strip_prefix("]]>") {
+            rest = after_end;
+            continue;
+        }
+        if rest.starts_with('&') {
+            if let Some((decoded, consumed)) = decode_entity(rest) {
+                out.push(decoded);
+                rest = &rest[consumed..];
+            } else {
+                out.push('&');
+                rest = &rest[1..];
+            }
+            continue;
+        }
+        let next = rest.find(['&', '<', ']']).filter(|&idx| idx > 0);
+        match next {
+            Some(idx) => {
+                out.push_str(&rest[..idx]);
+                rest = &rest[idx..];
+            }
+            None => {
+                let ch = rest.chars().next().unwrap();
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+fn decode_entity(input: &str) -> Option<(char, usize)> {
+    let after_amp = input.strip_prefix('&')?;
+    let search_len = after_amp.len().min(16);
+    let semi = after_amp[..search_len].find(';')?;
+    let entity = &after_amp[..semi];
+    let ch = match entity {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+            let code = u32::from_str_radix(&entity[2..], 16).ok()?;
+            (code != 0).then(|| char::from_u32(code)).flatten()?
+        }
+        _ if entity.starts_with('#') => {
+            let code = entity[1..].parse::<u32>().ok()?;
+            (code != 0).then(|| char::from_u32(code)).flatten()?
+        }
+        _ => return None,
+    };
+    Some((ch, semi + 2))
 }
 
 #[cfg(test)]
@@ -172,5 +259,78 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "Test Release");
         assert_eq!(items[0].link, "https://prismlauncher.org/news/test");
+    }
+
+    #[test]
+    fn clean_xml_single_pass_prevents_double_unescaping_and_decodes_numeric_entities() {
+        assert_eq!(
+            clean_xml("  &amp;lt;script&amp;gt; &#39;hi&#39; &#x27;hex&#x27; &#x2019; &unknown;  "),
+            "&lt;script&gt; 'hi' 'hex' \u{2019} &unknown;"
+        );
+        assert_eq!(clean_xml("<![CDATA[Literal & <tag>]]>"), "Literal & <tag>");
+    }
+
+    #[test]
+    fn parses_atom_feed_prefers_alternate_link_cleans_entities_and_validates_http() {
+        let xml = r#"<feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <title>Alternate Preferred</title>
+            <link rel="enclosure" href="https://example.com/file.zip"/>
+            <link rel="self" href="https://example.com/api/1"/>
+            <link rel="alternate" type="text/html" href="https://prismlauncher.org/news/post/?a=1&amp;b=2"/>
+            <updated>2026-11-10T00:00:00Z</updated>
+          </entry>
+          <entry>
+            <title>Missing Rel Beats Self</title>
+            <link rel="self" href="https://example.com/api/2"/>
+            <link href="https://prismlauncher.org/news/plain/"/>
+            <updated>2026-11-11T00:00:00Z</updated>
+          </entry>
+          <entry>
+            <title>Unsafe Link Rejected</title>
+            <link rel="alternate" href="javascript:alert(1)"/>
+            <updated>2026-11-12T00:00:00Z</updated>
+          </entry>
+        </feed>"#;
+
+        let items = parse_feed(xml);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].link, "https://prismlauncher.org/news/post/?a=1&b=2");
+        assert_eq!(items[1].link, "https://prismlauncher.org/news/plain/");
+        assert_eq!(items[2].link, crate::build_config::endpoints::news_page());
+
+        let rss = r#"<rss><channel><item><title>Bad RSS</title><link>ftp://example.com/x</link></item></channel></rss>"#;
+        let rss_items = parse_feed(rss);
+        assert_eq!(rss_items[0].link, crate::build_config::endpoints::news_page());
+    }
+
+    #[test]
+    fn fetch_news_returns_error_on_http_4xx() -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/feed.xml", listener.local_addr()?);
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+            )
+            .unwrap();
+        });
+
+        let err = NewsService::new(&url).fetch_news().unwrap_err();
+        worker.join().unwrap();
+        assert!(format!("{err:#}").contains("404"), "unexpected error: {err:#}");
+        Ok(())
     }
 }

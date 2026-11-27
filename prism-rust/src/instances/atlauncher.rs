@@ -11,7 +11,10 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use zip::ZipArchive;
@@ -316,7 +319,11 @@ fn resolve_loader(
     let Some(uid) = loader_uid(loader)? else {
         return Ok(None);
     };
-    let version = if loader.latest || loader.recommended {
+    let version = if loader.choose {
+        chosen
+            .context("Choose the ATLauncher mod loader version")?
+            .to_owned()
+    } else if loader.latest || loader.recommended {
         atlauncher_loader_choices(manifest, cancelled)?
             .into_iter()
             .next()
@@ -326,10 +333,6 @@ fn resolve_loader(
                     loader.kind, manifest.minecraft
                 )
             })?
-    } else if loader.choose {
-        chosen
-            .context("Choose the ATLauncher mod loader version")?
-            .to_owned()
     } else {
         loader.version.clone()
     };
@@ -456,6 +459,42 @@ fn path_key(path: &Path) -> PathBuf {
     }
 }
 
+type AtlAssetClientSlot = Option<(u64, AtlContentSource, Client)>;
+static ATL_ASSET_CLIENT: Mutex<AtlAssetClientSlot> = Mutex::new(None);
+
+fn atl_asset_client(source: &AtlContentSource) -> Result<Client> {
+    let generation = crate::system::http::config_generation();
+    let mut guard = ATL_ASSET_CLIENT
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some((cached_gen, cached_source, cached_client)) = guard.as_ref()
+        && *cached_gen == generation
+        && cached_source == source
+    {
+        return Ok(cached_client.clone());
+    }
+    let scope = source.clone();
+    let built = crate::system::http::client_builder(
+        crate::system::http::configured_timeout().max(Duration::from_secs(300)),
+    )?
+    .redirect(Policy::custom(move |attempt| {
+        let downgrade = attempt.previous().last().is_some_and(|prior| {
+            prior.scheme() == "https" && attempt.url().scheme() != "https"
+        });
+        if attempt.previous().len() >= 5
+            || downgrade
+            || !scope.allows_download_url(attempt.url())
+        {
+            attempt.error("ATLauncher asset redirect left the authorized source")
+        } else {
+            attempt.follow()
+        }
+    }))
+    .build()?;
+    *guard = Some((generation, source.clone(), built.clone()));
+    Ok(built)
+}
+
 pub(crate) fn fetch_atlauncher_asset(
     url: Url,
     source: &AtlContentSource,
@@ -466,25 +505,7 @@ pub(crate) fn fetch_atlauncher_asset(
         source.allows_download_url(&url),
         "This ATLauncher asset is outside the authorized content source"
     );
-    let source = source.clone();
-    let client = Client::builder()
-        .user_agent(crate::build_config::user_agent())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
-        .redirect(Policy::custom(move |attempt| {
-            let downgrade = attempt.previous().last().is_some_and(|prior| {
-                prior.scheme() == "https" && attempt.url().scheme() != "https"
-            });
-            if attempt.previous().len() >= 5
-                || downgrade
-                || !source.allows_download_url(attempt.url())
-            {
-                attempt.error("ATLauncher asset redirect left the authorized source")
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()?;
+    let client = atl_asset_client(source)?;
     client
         .get(url)
         .send()
@@ -580,19 +601,30 @@ fn extract_archive(
     entries: ArchiveEntries<'_>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<()> {
-    let mut archive = ZipArchive::new(file).context("Open ATLauncher ZIP archive")?;
+    const MAX_ENTRIES: usize = 25_000;
+    const MAX_EXPANDED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    let mut archive = ZipArchive::new(std::io::BufReader::new(file))
+        .context("Open ATLauncher ZIP archive")?;
+    ensure!(
+        archive.len() <= MAX_ENTRIES,
+        "ATLauncher ZIP archive exceeds maximum entry limit"
+    );
     let mut unique = BTreeSet::new();
     let mut available = false;
+    let mut expanded_bytes = 0_u64;
     for index in 0..archive.len() {
         check_cancelled(cancelled)?;
-        let entry = archive.by_index(index)?;
-        let path = safe_zip_path(&entry)?;
+        let raw_entry = archive.by_index_raw(index)?;
+        let path = safe_zip_path(&raw_entry)?;
+        let is_dir = raw_entry.is_dir();
+        let expected = raw_entry.size();
+        drop(raw_entry);
         let relative = match entries {
             ArchiveEntries::Tree(prefix) => match path.strip_prefix(prefix) {
                 Ok(relative) => relative,
                 Err(_) => continue,
             },
-            ArchiveEntries::File(expected) if path == expected && !entry.is_dir() => &path,
+            ArchiveEntries::File(expected_file) if path == expected_file && !is_dir => &path,
             ArchiveEntries::File(_) => continue,
         };
         available = true;
@@ -605,15 +637,19 @@ fn extract_archive(
             relative.display()
         );
         let output = destination.join(relative);
-        if entry.is_dir() {
+        if is_dir {
             fs::create_dir_all(output)?;
         } else {
+            expanded_bytes = expanded_bytes
+                .checked_add(expected)
+                .filter(|&total| total <= MAX_EXPANDED_BYTES)
+                .context("ATLauncher ZIP archive exceeds expanded size limit")?;
             fs::create_dir_all(
                 output
                     .parent()
                     .context("ATLauncher ZIP destination has no parent")?,
             )?;
-            let expected = entry.size();
+            let entry = archive.by_index(index)?;
             copy_asset(
                 entry,
                 File::create(output)?,
@@ -649,17 +685,24 @@ fn copy_asset(
             (None, Some((Sha1::new(), hash)))
         }
     };
+    const MAX_ATL_FILE_BYTES: u64 = 1024 * 1024 * 1024;
     let mut buffer = [0; 32 * 1024];
     let mut size = 0_u64;
     loop {
         check_cancelled(cancelled)?;
-        let read = input.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
+        let read = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => bail!("Could not read ATLauncher file ({:?})", error.kind()),
+        };
         size = size
             .checked_add(read as u64)
             .context("ATLauncher file size overflow")?;
+        ensure!(
+            size <= MAX_ATL_FILE_BYTES,
+            "ATLauncher file exceeds the maximum size limit"
+        );
         ensure!(
             expected.is_none_or(|limit| size <= limit),
             "ATLauncher file exceeds its declared size"

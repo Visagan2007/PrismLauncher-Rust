@@ -17,7 +17,8 @@ use crate::curseforge::{
 use crate::meta::MetaClient;
 
 use super::{
-    CONFIG, Instance, Store, initialize_instance, read_config, safe_zip_path, validate_label,
+    CONFIG, Instance, Store, initialize_instance, is_loader_version, read_config, safe_zip_path,
+    validate_label,
 };
 
 const MANIFEST_NAME: &str = "manifest.json";
@@ -34,21 +35,17 @@ struct ManifestFields {
     minecraft: FlameMinecraft,
     name: Option<String>,
     version: Option<String>,
-    author: Option<String>,
     #[serde(default)]
     files: Vec<ManifestFile>,
     overrides: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FlameMinecraft {
     pub version: String,
     #[serde(default)]
     pub mod_loaders: Vec<FlameModLoader>,
-    #[serde(default)]
-    pub libraries: String,
     #[serde(default)]
     pub recommended_ram: i32,
 }
@@ -82,13 +79,11 @@ struct ManifestFile {
     required: Option<bool>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct FlamePackManifest {
     pub minecraft: FlameMinecraft,
     pub name: String,
     pub version: String,
-    pub author: String,
     pub files: BTreeMap<u32, FlameFileRef>,
     pub overrides: Option<PathBuf>,
 }
@@ -134,7 +129,6 @@ impl FlamePackManifest {
             minecraft,
             name: fields.name.unwrap_or_else(|| "Unnamed".into()),
             version: fields.version.unwrap_or_default(),
-            author: fields.author.unwrap_or_else(|| "Anonymous".into()),
             files,
             overrides,
         })
@@ -275,7 +269,10 @@ fn resolve_loader(
         return Ok(None);
     };
     if version != "recommended" {
-        validate_label("CurseForge loader version", version)?;
+        ensure!(
+            is_loader_version(version),
+            "Invalid CurseForge loader version {version}"
+        );
         return Ok(Some((uid, version.to_owned())));
     }
     let index = MetaClient::default().fetch_index(uid)?;
@@ -492,6 +489,11 @@ fn install_file(
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
     let destination = game_dir.join(destination);
+    ensure!(
+        matches!(fs::symlink_metadata(&destination), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+        "CurseForge download conflicts with an existing staged file at {}",
+        destination.display()
+    );
     fs::create_dir_all(
         destination
             .parent()
@@ -653,21 +655,7 @@ fn portable_world_component(name: &str) -> bool {
     {
         return false;
     }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    !matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) && !["COM", "LPT"].into_iter().any(|prefix| {
-        stem.strip_prefix(prefix).is_some_and(|suffix| {
-            suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit()
-                || matches!(suffix, "¹" | "²" | "³")
-        })
-    })
+    !crate::platform::is_windows_reserved_name(name)
 }
 
 fn valid_pack_metadata(archive: &mut ZipArchive<&mut File>) -> bool {
@@ -742,22 +730,35 @@ impl PreparedFlamePack {
         let mut overrides = BTreeMap::new();
         let mut overrides_present = false;
         if let Some(prefix) = &manifest.overrides {
+            const MAX_OVERRIDE_ENTRIES: usize = 50_000;
+            const MAX_OVERRIDE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+            ensure!(
+                archive.len() <= MAX_OVERRIDE_ENTRIES,
+                "CurseForge archive exceeds maximum entry limit"
+            );
             let mut unique = BTreeMap::new();
+            let mut expanded_bytes = 0_u64;
             for archive_index in 0..archive.len() {
-                let entry = archive.by_index(archive_index)?;
-                safe_zip_path(&entry)?;
-                let path = relative_path(entry.name())?;
-                let Ok(path) = path.strip_prefix(prefix) else {
+                let entry = archive.by_index_raw(archive_index)?;
+                let safe_path = safe_zip_path(&entry)?;
+                let Ok(path) = safe_path.strip_prefix(prefix) else {
                     continue;
                 };
+                let is_dir = entry.is_dir();
+                if !is_dir {
+                    expanded_bytes = expanded_bytes
+                        .checked_add(entry.size())
+                        .filter(|&total| total <= MAX_OVERRIDE_BYTES)
+                        .context("CurseForge overrides exceed expanded size limit")?;
+                }
                 overrides_present = true;
                 if path.as_os_str().is_empty() {
-                    ensure!(entry.is_dir(), "CurseForge overrides must be a directory");
+                    ensure!(is_dir, "CurseForge overrides must be a directory");
                     continue;
                 }
                 let key = normalized_key(path);
                 ensure!(
-                    unique.insert(key, entry.is_dir()).is_none(),
+                    unique.insert(key, is_dir).is_none(),
                     "Duplicate CurseForge override {}",
                     path.display()
                 );
@@ -765,7 +766,7 @@ impl PreparedFlamePack {
                     path.to_owned(),
                     OverrideEntry {
                         archive_index,
-                        directory: entry.is_dir(),
+                        directory: is_dir,
                     },
                 );
             }
@@ -789,7 +790,7 @@ impl PreparedFlamePack {
         })
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn missing_overrides(&self) -> Option<&Path> {
         self.manifest
             .overrides
@@ -801,7 +802,13 @@ impl PreparedFlamePack {
         self.overrides
             .iter()
             .filter(|(path, entry)| {
-                !entry.directory && path.starts_with("mods") && path.components().count() > 1
+                !entry.directory
+                    && path.components().count() > 1
+                    && path
+                        .components()
+                        .next()
+                        .and_then(|c| c.as_os_str().to_str())
+                        .is_some_and(|first| first.eq_ignore_ascii_case("mods"))
             })
             .map(|(path, _)| path.to_string_lossy().replace('\\', "/"))
             .collect()
@@ -922,9 +929,7 @@ mod tests {
         )?)?;
         assert_eq!(pack.manifest.name, "Unnamed");
         assert_eq!(pack.manifest.version, "");
-        assert_eq!(pack.manifest.author, "Anonymous");
         assert_eq!(pack.manifest.minecraft.version, "1.20.1");
-        assert_eq!(pack.manifest.minecraft.libraries, "legacy");
         assert_eq!(pack.manifest.minecraft.recommended_ram, 4096);
         assert_eq!(
             pack.manifest.minecraft.loader(),

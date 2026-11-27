@@ -163,7 +163,7 @@ fn read_profile(root: &Path, fallback: Option<&str>) -> Result<Profile> {
         .or(fml)
         .context("Technic version.json has no inheritsFrom")?;
     let mut loader = None;
-    for library in version.libraries {
+    'libraries: for library in version.libraries {
         let coordinate = library.name;
         if coordinate.starts_with("net.neoforged.fancymodloader:") {
             let version = version.arguments.game.windows(2).find_map(|pair| {
@@ -175,20 +175,21 @@ fn read_profile(root: &Path, fallback: Option<&str>) -> Result<Profile> {
                 .flatten()
             });
             loader = version.map(|version| ("net.neoforged", version.to_owned()));
-            break;
+            break 'libraries;
         }
         if let Some(version) = coordinate
             .strip_prefix("net.minecraftforge:forge:")
             .or_else(|| coordinate.strip_prefix("net.minecraftforge:fmlloader:"))
             && let Some((game, forge)) = version.split_once('-')
         {
+            let forge = forge.split(':').next().unwrap_or(forge);
             let forge = if game == "1.7.10" {
                 forge.split('-').next().unwrap_or(forge)
             } else {
                 forge
             };
             loader = Some(("net.minecraftforge", forge.to_owned()));
-            break;
+            break 'libraries;
         }
         for (prefix, uid) in [
             ("net.minecraftforge:minecraftforge:", "net.minecraftforge"),
@@ -200,7 +201,7 @@ fn read_profile(root: &Path, fallback: Option<&str>) -> Result<Profile> {
                     uid,
                     version.split(':').next().unwrap_or_default().to_owned(),
                 ));
-                break;
+                break 'libraries;
             }
         }
     }
@@ -280,18 +281,39 @@ fn verify_archive(archive: &mut TechnicArchive, cancelled: Option<&AtomicBool>) 
 }
 
 fn extract_archive(file: File, game: &Path, cancelled: Option<&AtomicBool>) -> Result<()> {
-    let mut archive = ZipArchive::new(file).context("Read Technic ZIP archive")?;
+    const MAX_ENTRIES: usize = 25_000;
+    const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_EXPANDED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+    let mut archive = ZipArchive::new(std::io::BufReader::new(file))
+        .context("Read Technic ZIP archive")?;
+    ensure!(
+        archive.len() <= MAX_ENTRIES,
+        "Technic ZIP archive exceeds maximum entry limit"
+    );
     let mut files = HashSet::new();
     let mut buffer = [0; 64 * 1024];
+    let mut expanded_bytes = 0_u64;
     for index in 0..archive.len() {
         check_cancelled(cancelled)?;
-        let mut item = archive.by_index(index)?;
+        let item = archive.by_index_raw(index)?;
         let path = safe_zip_path(&item)?;
+        let expected = item.size();
+        let is_dir = item.is_dir();
+        drop(item);
         let output = game.join(&path);
-        if item.is_dir() {
+        if is_dir {
             fs::create_dir_all(output)?;
             continue;
         }
+        ensure!(
+            expected <= MAX_ENTRY_BYTES,
+            "Technic ZIP entry exceeds maximum file size"
+        );
+        expanded_bytes = expanded_bytes
+            .checked_add(expected)
+            .filter(|&total| total <= MAX_EXPANDED_BYTES)
+            .context("Technic ZIP archive exceeds expanded size limit")?;
         let name = path.to_string_lossy().into_owned();
         let key = if cfg!(windows) {
             name.to_lowercase()
@@ -300,20 +322,26 @@ fn extract_archive(file: File, game: &Path, cancelled: Option<&AtomicBool>) -> R
         };
         ensure!(files.insert(key), "Duplicate file in Technic ZIP");
         fs::create_dir_all(output.parent().context("Invalid Technic ZIP path")?)?;
+        let item = archive.by_index(index)?;
+        let mut bounded = item.take(expected.saturating_add(1));
         // Later Solder archives can replace files from an earlier archive in the same stage.
         let mut file = File::options()
             .create(true)
             .truncate(true)
             .write(true)
             .open(output)?;
+        let mut written = 0_u64;
         loop {
             check_cancelled(cancelled)?;
-            let count = item.read(&mut buffer)?;
+            let count = bounded.read(&mut buffer)?;
             if count == 0 {
                 break;
             }
+            written += count as u64;
+            ensure!(written <= expected, "Technic ZIP entry exceeds its declared size");
             file.write_all(&buffer[..count])?;
         }
+        ensure!(written == expected, "Technic ZIP entry truncated");
     }
     Ok(())
 }

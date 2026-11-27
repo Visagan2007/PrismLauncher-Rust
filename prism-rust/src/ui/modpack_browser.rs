@@ -1,18 +1,17 @@
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use super::browser_ui::{IconCache, insert_icon_request};
 use super::{Context, Event, RichText, Ui, egui, mpsc, pressed_enter, thread};
 use crate::modrinth::{self, PackFilters, PackProject, PackSearchPage, PackSort, PackVersion};
 
 pub(super) const SEARCH_DELAY: Duration = Duration::from_millis(350);
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
-#[allow(clippy::large_enum_variant)]
 pub(super) enum BrowserEvent {
     Search(u64, anyhow::Result<PackSearchPage>),
     Versions(u64, anyhow::Result<Vec<PackVersion>>),
-    Details(u64, anyhow::Result<PackProject>),
+    Details(u64, anyhow::Result<Box<PackProject>>),
     Categories(u64, anyhow::Result<Vec<String>>),
     Icon(String, u64, anyhow::Result<image::RgbaImage>),
 }
@@ -60,7 +59,7 @@ pub(super) struct ModpackBrowser {
     filters: PackFilters,
     minecraft_filter: String,
     categories: Request<Vec<String>>,
-    icons: HashMap<String, Request<egui::TextureHandle>>,
+    icons: IconCache<String, Request<egui::TextureHandle>>,
     packs: Vec<PackProject>,
     next_offset: Option<usize>,
     search_offset: usize,
@@ -86,7 +85,7 @@ impl ModpackBrowser {
             .iter()
             .find(|pack| pack.id == selection.project_id)?;
         let url = project.icon_url.as_deref()?;
-        self.icons.get(url).and_then(Request::ready)
+        self.icons.peek(url).and_then(Request::ready)
     }
 
     #[cfg(test)]
@@ -158,23 +157,26 @@ impl ModpackBrowser {
             }
             BrowserEvent::Details(id, result) => {
                 if let Some(selection) = &mut self.selection {
-                    selection.details.receive(id, result);
+                    selection.details.receive(id, result.map(|project| *project));
                 }
             }
             BrowserEvent::Categories(id, result) => self.categories.receive(id, result),
             BrowserEvent::Icon(url, id, result) => {
-                if let Some(request @ Request::Loading(_)) = self.icons.get_mut(&url)
-                    && matches!(request, Request::Loading(expected) if *expected == id) {
-                        request.receive(
-                            id,
-                            result.map(|rgba| {
-                                let size = [rgba.width() as usize, rgba.height() as usize];
-                                let pixels =
-                                    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                                ctx.load_texture(url, pixels, egui::TextureOptions::LINEAR)
-                            }),
-                        );
-                    }
+                let matches_pending = matches!(
+                    self.icons.peek(&url),
+                    Some(Request::Loading(expected)) if *expected == id
+                );
+                if matches_pending && let Some(request) = self.icons.get_mut(&url) {
+                    request.receive(
+                        id,
+                        result.map(|rgba| {
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let pixels =
+                                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                            ctx.load_texture(url, pixels, egui::TextureOptions::LINEAR)
+                        }),
+                    );
+                }
             }
         }
     }
@@ -302,7 +304,8 @@ impl ModpackBrowser {
             .into_iter()
             .take(4_usize.saturating_sub(in_flight))
         {
-            self.icons.entry(url.clone()).or_insert_with(|| {
+            let key = url.clone();
+            insert_icon_request(&mut self.icons, key, || {
                 spawn(&ctx, tx, move |id| {
                     let icon = modrinth::pack_icon(&url)
                         .map(|image| image::imageops::thumbnail(&image, 96, 96));
@@ -320,6 +323,7 @@ impl ModpackBrowser {
         if query_changed || old_sort != self.sort || old_filters != self.filters {
             self.query = Some(query.clone());
             self.packs.clear();
+            self.icons.clear();
             self.selection = None;
             self.search = Request::Idle;
             self.next_offset = None;
@@ -351,6 +355,7 @@ impl ModpackBrowser {
     fn start_search(&mut self, ctx: &Context, tx: &mpsc::Sender<Event>, offset: usize) {
         if offset == 0 {
             self.packs.clear();
+            self.icons.clear();
             self.selection = None;
             self.next_offset = None;
         }
@@ -367,7 +372,7 @@ impl ModpackBrowser {
     fn select(&mut self, ctx: &Context, tx: &mpsc::Sender<Event>, project_id: String) {
         let details_id = project_id.clone();
         let details = spawn(ctx, tx, move |id| {
-            BrowserEvent::Details(id, modrinth::pack_details(&details_id))
+            BrowserEvent::Details(id, modrinth::pack_details(&details_id).map(Box::new))
         });
         let versions_id = project_id.clone();
         let filters = self.filters.clone();
@@ -383,7 +388,7 @@ impl ModpackBrowser {
     }
 
     fn project_rows(
-        &self,
+        &mut self,
         ui: &mut Ui,
         picked: &mut Option<String>,
         visible_icons: &mut Vec<String>,

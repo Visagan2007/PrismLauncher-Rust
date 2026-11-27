@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-
+use super::browser_ui::{IconCache, insert_icon_request};
 use super::managed_pack::plain_html;
 use super::modpack_browser::{Request, spawn_request};
 use super::{Context, Event, Result, Ui, egui, mpsc};
@@ -13,7 +12,7 @@ pub(super) enum AtlBrowserEvent {
 pub(super) struct AtlBrowser {
     catalog: Request<Vec<AtlPack>>,
     source: Result<Option<AtlContentSource>, String>,
-    icons: HashMap<u32, Request<egui::TextureHandle>>,
+    icons: IconCache<u32, Request<egui::TextureHandle>>,
     sort: AtlSort,
     selected_pack: Option<u32>,
     selected_release: usize,
@@ -26,7 +25,7 @@ impl Default for AtlBrowser {
             source: AtlContentSource::from_config_or_default()
                 .map(Some)
                 .map_err(|error| format!("{error:#}")),
-            icons: HashMap::new(),
+            icons: IconCache::default(),
             sort: AtlSort::default(),
             selected_pack: None,
             selected_release: 0,
@@ -39,7 +38,11 @@ impl AtlBrowser {
         match event {
             AtlBrowserEvent::Catalog(id, result) => self.catalog.receive(id, result),
             AtlBrowserEvent::Icon(pack, id, result) => {
-                if let Some(request) = self.icons.get_mut(&pack) {
+                let matches_pending = matches!(
+                    self.icons.peek(&pack),
+                    Some(Request::Loading(expected)) if *expected == id
+                );
+                if matches_pending && let Some(request) = self.icons.get_mut(&pack) {
                     request.receive(
                         id,
                         result.map(|rgba| {
@@ -71,7 +74,7 @@ impl AtlBrowser {
 
     pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
         let selected = self.selected_pack?;
-        self.icons.get(&selected).and_then(Request::ready)
+        self.icons.peek(&selected).and_then(Request::ready)
     }
 
     pub(super) fn install_selection(&self) -> Option<(&AtlPack, &AtlRelease, &AtlContentSource)> {
@@ -316,6 +319,7 @@ impl AtlBrowser {
         if !ui.is_sizing_pass() {
             if refresh {
                 self.selected_pack = None;
+                self.icons.clear();
                 self.catalog = spawn_request(ui.ctx(), tx, |id| {
                     Event::AtlBrowser(AtlBrowserEvent::Catalog(id, atlauncher::fetch_catalog()))
                 });
@@ -326,7 +330,8 @@ impl AtlBrowser {
                     .filter(|request| matches!(request, Request::Loading(_)))
                     .count();
                 for pack in visible.into_iter().take(3_usize.saturating_sub(out)) {
-                    self.icons.entry(pack.id).or_insert_with(|| {
+                    let pack_id = pack.id;
+                    insert_icon_request(&mut self.icons, pack_id, || {
                         spawn_request(ui.ctx(), tx, move |id| {
                             let result = atlauncher::pack_icon(&pack);
                             Event::AtlBrowser(AtlBrowserEvent::Icon(pack.id, id, result))

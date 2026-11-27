@@ -179,61 +179,64 @@ impl WorldBrowser {
         }
 
         let mut action = None;
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (index, world) in self.worlds.iter().enumerate() {
-                let row = ui.push_id(&world.path, |ui| {
-                    ui.allocate_exact_size(vec2(width, 40.0), Sense::click())
-                });
-                let (rect, response) = row.inner;
-                let enter_pressed =
-                    response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if response.clicked() || response.secondary_clicked() || enter_pressed {
-                    self.selected_world = Some(world.path.clone());
-                }
-
-                let selected = self.selected_world.as_ref() == Some(&world.path);
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::SelectableLabel,
-                        true,
-                        selected,
-                        &world.level_name,
-                    )
-                });
-                paint_world(
-                    ui,
-                    rect,
-                    world,
-                    selected,
-                    response.hovered(),
-                    index % 2 == 1,
-                );
-
-                if (response.double_clicked() || enter_pressed)
-                    && let Some(target) = join_target(&world.path, supports_join)
-                {
-                    action = Some(WorldAction::Join(target));
-                }
-                response
-                    .on_hover_text(world.path.display().to_string())
-                    .context_menu(|ui| {
-                        let target = join_target(&world.path, supports_join);
-                        if supports_join
-                            && ui
-                                .add_enabled(target.is_some(), egui::Button::new("Join"))
-                                .clicked()
-                        {
-                            action = target.map(WorldAction::Join);
-                            ui.close_menu();
-                        }
-                        if ui.button("Open World Folder").clicked() {
-                            action = Some(WorldAction::OpenFolder(world.path.clone()));
-                            ui.close_menu();
-                        }
+        egui::ScrollArea::vertical()
+            .id_salt("world_browser_table")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (index, world) in self.worlds.iter().enumerate() {
+                    let row = ui.push_id(&world.path, |ui| {
+                        ui.allocate_exact_size(vec2(width, 40.0), Sense::click())
                     });
-            }
-        });
+                    let (rect, response) = row.inner;
+                    let enter_pressed =
+                        response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if response.clicked() || response.secondary_clicked() || enter_pressed {
+                        self.selected_world = Some(world.path.clone());
+                    }
+
+                    let selected = self.selected_world.as_ref() == Some(&world.path);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            selected,
+                            &world.level_name,
+                        )
+                    });
+                    paint_world(
+                        ui,
+                        rect,
+                        world,
+                        selected,
+                        response.hovered(),
+                        index % 2 == 1,
+                    );
+
+                    if (response.double_clicked() || enter_pressed)
+                        && let Some(target) = join_target(&world.path, supports_join)
+                    {
+                        action = Some(WorldAction::Join(target));
+                    }
+                    response
+                        .on_hover_text(world.path.display().to_string())
+                        .context_menu(|ui| {
+                            let target = join_target(&world.path, supports_join);
+                            if supports_join
+                                && ui
+                                    .add_enabled(target.is_some(), egui::Button::new("Join"))
+                                    .clicked()
+                            {
+                                action = target.map(WorldAction::Join);
+                                ui.close_menu();
+                            }
+                            if ui.button("Open World Folder").clicked() {
+                                action = Some(WorldAction::OpenFolder(world.path.clone()));
+                                ui.close_menu();
+                            }
+                        });
+                }
+            });
         action
     }
 }

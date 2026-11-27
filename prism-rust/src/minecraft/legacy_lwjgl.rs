@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use std::collections::BTreeMap;
 
-use super::{Download, Extract, Library, LibraryDownload, LibraryDownloads, Platform};
+use super::models::{Download, Extract, Library, LibraryDownload, LibraryDownloads, Platform};
 
 // Minecraft 1.5.2's Prism component suggests this release. These records are
 // the Mojang-hosted subset of the official org.lwjgl component with SHA-256
@@ -133,7 +133,7 @@ fn library(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::minecraft::{
+    use crate::minecraft::assets_libs::{
         download_client, install_libraries, select_libraries, trusted_download,
     };
     use reqwest::Url;

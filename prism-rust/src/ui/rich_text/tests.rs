@@ -1,0 +1,370 @@
+use super::parser::{decode_html_entities, extract_clean_url, parse};
+use super::*;
+
+
+    #[test]
+    fn parses_cobblemon_html_description() {
+        let snippet = r#"<p><center><a title="https://cobblemon.com" href="https://cobblemon.com"><img src="https://gitlab.com/cable-mc/cobblemon-assets/-/raw/master/graphics/aerodactyl_banner.png" alt=""/></a></center></p>
+<p><center><span><strong><font size="5">The Official Modpack of the Cobblemon Mod </font></strong><em>for Fabric</em></span></center></p>
+<center><iframe width="560" height="315" src="https://www.youtube.com/embed/nKokFJ1Nn2E?si=2FaoRtpvdoCCdMJU" title="YouTube video player" frameborder="0"></iframe></center>"#;
+
+        let blocks = parse(snippet);
+        assert!(!blocks.is_empty());
+        assert!(blocks.iter().any(|b| matches!(b, Block::Image { .. })));
+        assert!(blocks.iter().any(|b| matches!(b, Block::Video { .. })));
+    }
+
+    #[test]
+    fn parses_linked_image_with_spaces() {
+        let snippet = "[ ![COBBLEVERSE SERVER Apex Hosting Minecraft]( https://cdn.modrinth.com/image.webp ) ] ( https://apexhost.gg/LUMYVERSE )";
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 1);
+        if let Block::Image { url, alt, link_url, .. } = &blocks[0] {
+            assert_eq!(url, "https://cdn.modrinth.com/image.webp");
+            assert_eq!(alt, "COBBLEVERSE SERVER Apex Hosting Minecraft");
+            assert_eq!(link_url.as_deref(), Some("https://apexhost.gg/LUMYVERSE"));
+        } else {
+            panic!("Expected Block::Image, got {:?}", blocks[0]);
+        }
+    }
+
+    #[test]
+    fn parses_multiline_curseforge_image_tag() {
+        let snippet = r#"<img
+src="https://media.forgecdn.net/attachments/description/
+1769568/description_9898df01-55ce-402d-8497-
+caa360ebaffa.png" alt="">
+All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
+
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 2);
+        if let Block::Image { url, .. } = &blocks[0] {
+            assert_eq!(url, "https://media.forgecdn.net/attachments/description/1769568/description_9898df01-55ce-402d-8497-caa360ebaffa.png");
+        } else {
+            panic!("Expected Block::Image");
+        }
+    }
+
+    #[test]
+    fn parses_zombie_invade_markdown_with_details() {
+        let snippet = "丧尸围城 100 天\n## 简体中文 (Simplified Chinese)\n### 提示 ( v2.3 )\n- 项目 1\n- 项目 2\n<details>\n<summary>更新日志</summary>\n#### v2.0~2.2\n- 修复 Bug\n</details>";
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 5);
+        assert!(matches!(&blocks[1], Block::Heading { level: 2, .. }));
+        assert!(matches!(&blocks[2], Block::Heading { level: 3, .. }));
+        assert!(matches!(&blocks[3], Block::List { ordered: false, .. }));
+        if let Block::Collapsible { summary, content } = &blocks[4] {
+            assert_eq!(summary, "更新日志");
+            assert_eq!(content.len(), 2);
+        } else {
+            panic!("Expected collapsible block");
+        }
+    }
+
+    #[test]
+    fn parses_battlearmory_table_and_blockquote() {
+        let snippet = "# 军备竞赛\n> 全新的军备竞赛模式\n\n| 模式 | 描述 |\n| :--- | :--- |\n| 单人 | 本地单人对抗 |\n| 多人 | 联机模式 |";
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(&blocks[0], Block::Heading { level: 1, .. }));
+        assert!(matches!(&blocks[1], Block::Quote { .. }));
+        assert!(matches!(&blocks[2], Block::Table { headers, rows } if headers.len() == 2 && rows.len() == 2));
+    }
+
+    #[test]
+    fn decodes_html_entities() {
+        assert_eq!(decode_html_entities("&amp;&lt;&gt;&quot;&#39;&nbsp;&copy;&eacute;"), "&<>\"' ©é");
+        assert_eq!(decode_html_entities("Pok&eacute;mon"), "Pokémon");
+    }
+
+    #[test]
+    fn test_parse_cobblemon_divider() {
+        let snippet = r#"<p><center><span><em><img src="https://gitlab.com/cable-mc/cobblemon-assets/-/raw/master/graphics/cobblemon_divider.png?ref_type=heads" /></em></span></center></p>"#;
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 1);
+        assert!(matches!(&blocks[0], Block::Image { .. }), "Expected Block::Image, got {:?}", blocks[0]);
+    }
+
+    #[test]
+    fn parses_cobbleverse_apex_linked_image() {
+        let snippet = "[![COBBLEVERSE SERVER Apex Hosting Minecraft](https://cdn.modrinth.com/data/cached_images/666aaeb3086b1bbef81003dd533ef497c91cc24b_0.webp)](https://apexhost.gg/LUMYVERSE)";
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 1);
+        if let Block::Image { url, alt, link_url, .. } = &blocks[0] {
+            assert_eq!(url, "https://cdn.modrinth.com/data/cached_images/666aaeb3086b1bbef81003dd533ef497c91cc24b_0.webp");
+            assert_eq!(alt, "COBBLEVERSE SERVER Apex Hosting Minecraft");
+            assert_eq!(link_url.as_deref(), Some("https://apexhost.gg/LUMYVERSE"));
+        } else {
+            panic!("Expected Block::Image, got {:?}", blocks[0]);
+        }
+    }
+
+    #[test]
+    fn parses_create_astral_curseforge_html() {
+        let snippet = r#"<p style="text-align:center"><a href="/linkout?remoteUrl=https%253a%252f%252fdiscord.com%252finvite%252fStW3Q5K8dJ" target="_blank" rel="nofollow">
+<img src="https://media.forgecdn.net/attachments/description/123/discord.png" alt="" />
+</a></p>
+<p style="text-align:center">Version 2.1 is OUT after a year and a half. We hope you enjoy the QoL and features we've been cooking :)</p>
+<p style="text-align:center"><a href="/linkout?remoteUrl=https%253a%252f%252fopen.spotify.com%252falbum%252f5z6NRIdWGJ6tpRC36mrxx3%253fsi%253dFTlZfvR4RYOH4SWWqvD6WA" rel="nofollow">Link to the Official OST!</a></p>
+<p style="text-align:center"><em>Waking up on a planet underneath a shattered moon, you begin discovering the technology of a civilisation long past.</em></p>
+<p style="text-align:center"><em>The cogwheels must turn. The planet is not your boundary: you must expand to the stars above. Automate, industrialize, revolutionize the solar system.</em></p>
+<p style="text-align:center"><img src="https://media.forgecdn.net/attachments/description/123/astral_summary.png" alt="Create: Astral Summary" /></p>
+<p style="text-align:center">Are you disappointed that many modpacks get to the end of progression before you can access the moon? Are their planets barren and uninspired most of the time? We're fixing that.</p>"#;
+
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 7);
+
+        // 1. Linked Discord badge
+        if let Block::Image { url, link_url, centered, .. } = &blocks[0] {
+            assert_eq!(url, "https://media.forgecdn.net/attachments/description/123/discord.png");
+            assert_eq!(link_url.as_deref(), Some("https://discord.com/invite/StW3Q5K8dJ"));
+            assert!(centered);
+        } else {
+            panic!("Expected linked Discord image, got {:?}", blocks[0]);
+        }
+
+        // 2. Centered announcement text
+        if let Block::Paragraph { spans, centered } = &blocks[1] {
+            assert!(centered);
+            assert_eq!(spans.len(), 1);
+            if let InlineSpan::Text(t) = &spans[0] {
+                assert!(t.contains("Version 2.1 is OUT"));
+                assert!(!t.contains("<p"));
+                assert!(!t.contains("</p>"));
+            } else {
+                panic!("Expected Text span, got {:?}", spans[0]);
+            }
+        } else {
+            panic!("Expected centered paragraph, got {:?}", blocks[1]);
+        }
+
+        // 3. Centered Spotify link
+        if let Block::Paragraph { spans, centered } = &blocks[2] {
+            assert!(centered);
+            assert_eq!(spans.len(), 1);
+            if let InlineSpan::Link { text, url } = &spans[0] {
+                assert_eq!(text, "Link to the Official OST!");
+                assert_eq!(url, "https://open.spotify.com/album/5z6NRIdWGJ6tpRC36mrxx3?si=FTlZfvR4RYOH4SWWqvD6WA");
+            } else {
+                panic!("Expected Link span, got {:?}", spans[0]);
+            }
+        } else {
+            panic!("Expected centered paragraph with link, got {:?}", blocks[2]);
+        }
+
+        // 4. Centered Italic 1
+        if let Block::Paragraph { spans, centered } = &blocks[3] {
+            assert!(centered);
+            if let InlineSpan::Italic(t) = &spans[0] {
+                assert!(t.contains("Waking up on a planet"));
+            } else {
+                panic!("Expected Italic span, got {:?}", spans[0]);
+            }
+        } else {
+            panic!("Expected centered paragraph, got {:?}", blocks[3]);
+        }
+
+        // 5. Centered Italic 2
+        if let Block::Paragraph { spans, centered } = &blocks[4] {
+            assert!(centered);
+            if let InlineSpan::Italic(t) = &spans[0] {
+                assert!(t.contains("The cogwheels must turn"));
+            } else {
+                panic!("Expected Italic span, got {:?}", spans[0]);
+            }
+        } else {
+            panic!("Expected centered paragraph, got {:?}", blocks[4]);
+        }
+
+        // 6. Centered Summary Banner
+        if let Block::Image { url, alt, centered, link_url } = &blocks[5] {
+            assert_eq!(url, "https://media.forgecdn.net/attachments/description/123/astral_summary.png");
+            assert_eq!(alt, "Create: Astral Summary");
+            assert!(centered);
+            assert!(link_url.is_none());
+        } else {
+            panic!("Expected centered banner image, got {:?}", blocks[5]);
+        }
+
+        // 7. Centered question paragraph
+        if let Block::Paragraph { spans, centered } = &blocks[6] {
+            assert!(centered);
+            if let InlineSpan::Text(t) = &spans[0] {
+                assert!(t.contains("Are you disappointed"));
+                assert!(!t.contains("<p"));
+                assert!(!t.contains("</p>"));
+            } else {
+                panic!("Expected Text span, got {:?}", spans[0]);
+            }
+        } else {
+            panic!("Expected centered paragraph, got {:?}", blocks[6]);
+        }
+    }
+
+    #[test]
+    fn decodes_curseforge_linkout_url() {
+        let url1 = "/linkout?remoteUrl=https%253a%252f%252fdiscord.com%252finvite%252fStW3Q5K8dJ";
+        assert_eq!(
+            extract_clean_url(url1.to_owned()),
+            Some("https://discord.com/invite/StW3Q5K8dJ".to_owned())
+        );
+
+        let url2 = "https://curseforge.com/linkout?remoteUrl=https%3A%2F%2Fgithub.com%2Ffoo%2Fbar&other=1";
+        assert_eq!(
+            extract_clean_url(url2.to_owned()),
+            Some("https://github.com/foo/bar".to_owned())
+        );
+    }
+
+    #[test]
+    fn parses_user_spotify_link_snippet() {
+        let snippet = r#"<a href="/linkout?remoteUrl=https%253a%252f%252fopen.spotify.com%252falbum%252f5z6NRIdWGJ6tpRC36mrxx3%253fsi%253dFTIZfVr4RYOH4SWWqvD6WA" rel="nofollow">Link to the Official OST!</a>"#;
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 1);
+        if let Block::Paragraph { spans, .. } = &blocks[0] {
+            assert_eq!(spans.len(), 1);
+            if let InlineSpan::Link { text, url } = &spans[0] {
+                assert_eq!(text, "Link to the Official OST!");
+                assert_eq!(url, "https://open.spotify.com/album/5z6NRIdWGJ6tpRC36mrxx3?si=FTIZfVr4RYOH4SWWqvD6WA");
+            } else {
+                panic!("Expected Link span, got {:?}", spans[0]);
+            }
+        } else {
+            panic!("Expected paragraph, got {:?}", blocks[0]);
+        }
+    }
+
+    #[test]
+    fn parses_user_spotify_link_with_centered_p_and_spaces() {
+        let snippet = r#"<p style="text-align:center"> <a href="/linkout?remoteUrl=https%253a%252f%252fopen.spotify.com%252falbum%252f5z6NRIdWGJ6tpRC36mrxx3%253fsi%253dFTIZfVr4RYOH4SWWqvD6WA" rel="nofollow">Link to the Official OST!</a> </p>"#;
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 1);
+        if let Block::Paragraph { spans, centered } = &blocks[0] {
+            assert!(centered);
+            let link = spans.iter().find(|s| matches!(s, InlineSpan::Link { .. }));
+            assert!(link.is_some(), "Expected Link span in {:?}", spans);
+            if let Some(InlineSpan::Link { text, url }) = link {
+                assert_eq!(text, "Link to the Official OST!");
+                assert_eq!(url, "https://open.spotify.com/album/5z6NRIdWGJ6tpRC36mrxx3?si=FTIZfVr4RYOH4SWWqvD6WA");
+            }
+        } else {
+            panic!("Expected centered paragraph, got {:?}", blocks[0]);
+        }
+    }
+
+    #[test]
+    fn parses_create_astral_real_line_6_spotify() {
+        let snippet = r#"<p style="text-align:center"><span style="font-size:14px;color:#000"><strong><span style="font-size:18px"><a href="/linkout?remoteUrl=https%253a%252f%252fopen.spotify.com%252falbum%252f5z6NRIdWGJ6tpRC36mrxx3%253fsi%253dFTIZfVr4RYOH4SWWqvD6WA" rel="nofollow"><span style="color:#36f">Link to the Official OST!</span></a></span></strong></span></p>"#;
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 1);
+        if let Block::Paragraph { spans, centered } = &blocks[0] {
+            assert!(centered);
+            assert_eq!(spans.len(), 1);
+            if let InlineSpan::Link { text, url } = &spans[0] {
+                assert_eq!(text, "Link to the Official OST!");
+                assert_eq!(url, "https://open.spotify.com/album/5z6NRIdWGJ6tpRC36mrxx3?si=FTIZfVr4RYOH4SWWqvD6WA");
+            } else {
+                panic!("Expected Link span, got {:?}", spans[0]);
+            }
+        } else {
+            panic!("Expected paragraph, got {:?}", blocks[0]);
+        }
+    }
+
+    #[test]
+    fn parses_entire_create_astral_curseforge_html() {
+        let path = std::path::Path::new("create_astral_desc.html");
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let blocks = parse(&content);
+            assert!(!blocks.is_empty());
+            let has_spotify_link = blocks.iter().any(|b| {
+                if let Block::Paragraph { spans, .. } = b {
+                    spans.iter().any(|s| match s {
+                        InlineSpan::Link { text, .. } => text.contains("Official OST"),
+                        _ => false,
+                    })
+                } else {
+                    false
+                }
+            });
+            assert!(has_spotify_link, "Expected Spotify link in parsed blocks of Create: Astral");
+        }
+    }
+
+    #[test]
+    fn parses_multiline_a_tag_with_newline_after_tag_name() {
+        let snippet = "<a\nhref=\"/linkout?remoteUrl=https%253a%252f%252fopen.spotify.com%252falbum%252f5z6NRIdWGJ6tpRC36mrxx3%253fsi%253dFTIZfVr4RYOH4SWWqvD6WA\" rel=\"nofollow\">\nLink to the Official OST!</a>";
+        let blocks = parse(snippet);
+        assert_eq!(blocks.len(), 1);
+        if let Block::Paragraph { spans, .. } = &blocks[0] {
+            let link = spans.iter().find(|s| matches!(s, InlineSpan::Link { .. }));
+            assert!(link.is_some(), "Expected Link span, got {:?}", spans);
+            if let Some(InlineSpan::Link { text, url }) = link {
+                assert!(text.contains("Link to the Official OST!"));
+                assert_eq!(url, "https://open.spotify.com/album/5z6NRIdWGJ6tpRC36mrxx3?si=FTIZfVr4RYOH4SWWqvD6WA");
+            }
+        } else {
+            panic!("Expected paragraph, got {:?}", blocks[0]);
+        }
+    }
+
+    #[test]
+    fn lru_image_cache_bounds_at_capacity_and_evicts_lru() {
+        assert_eq!(MAX_RICH_TEXT_IMAGES, 128);
+        let mut cache = LruImageCache::default();
+
+        for i in 0..MAX_RICH_TEXT_IMAGES {
+            cache.insert(format!("https://example.invalid/{i}.png"), ImageStatus::Failed);
+        }
+        assert_eq!(cache.len(), MAX_RICH_TEXT_IMAGES);
+
+        // Touch index 0 so indices 1..=32 become the 32 oldest untouched entries.
+        assert!(matches!(
+            cache.get("https://example.invalid/0.png"),
+            Some(ImageStatus::Failed)
+        ));
+
+        for i in MAX_RICH_TEXT_IMAGES..160 {
+            cache.insert(format!("https://example.invalid/{i}.png"), ImageStatus::Failed);
+            assert!(cache.len() <= MAX_RICH_TEXT_IMAGES);
+        }
+
+        assert_eq!(cache.len(), MAX_RICH_TEXT_IMAGES);
+        assert!(cache.get("https://example.invalid/0.png").is_some());
+        for evicted in 1..=32 {
+            assert!(
+                cache.get(&format!("https://example.invalid/{evicted}.png")).is_none(),
+                "url {evicted} should have been evicted"
+            );
+        }
+        for kept in 33..160 {
+            assert!(
+                cache.get(&format!("https://example.invalid/{kept}.png")).is_some(),
+                "url {kept} should remain cached"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_slot_guard_enforces_max_workers_and_releases_on_drop() {
+        assert_eq!(MAX_IMAGE_WORKERS, 6);
+        let mut guards = Vec::new();
+        for _ in 0..MAX_IMAGE_WORKERS {
+            let guard = try_acquire_worker_slot().expect("slot should be available");
+            guards.push(guard);
+        }
+        assert!(
+            try_acquire_worker_slot().is_none(),
+            "7th worker acquisition must fail while 6 are active"
+        );
+
+        drop(guards.pop());
+        let replacement = try_acquire_worker_slot();
+        assert!(
+            replacement.is_some(),
+            "dropping one guard must free a worker slot"
+        );
+        assert!(try_acquire_worker_slot().is_none());
+        drop(replacement);
+        drop(guards);
+    }

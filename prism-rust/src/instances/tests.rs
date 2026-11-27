@@ -1,0 +1,927 @@
+use super::*;
+use std::collections::BTreeMap;
+use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+#[test]
+fn clone_filters_both_game_roots_and_preserves_source_data() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let store = Store::new(folder.path().to_owned())?;
+    let source = store.create("Source", "Original", "1.21.1", "grass")?;
+    let config = source.path.join(CONFIG);
+    fs::write(
+        &config,
+        concat!(
+            "[General]\nname=Source\niconKey=grass\nuuid=08ffeb57fd9f479cab95a41a5e5e6f49\n",
+            "totalTimePlayed=3720\nlastTimePlayed=150\nlastLaunchTime=1766286000000\n",
+            "[Other]\nlastTimePlayed=preserve-section\n",
+        ),
+    )?;
+    let targets = [
+        "saves/World/level.dat",
+        "options.txt",
+        "resourcepacks/pack.zip",
+        "texturepacks/legacy.zip",
+        "shaderpacks/shader.zip",
+        "servers.dat",
+        "servers.dat_old",
+        "server-resource-packs/cache",
+        "Mods/mod.jar",
+        "coremods/mod.jar",
+        "config/mod.toml",
+        "screenshots/picture.png",
+    ];
+    for game_directory in ["minecraft", ".minecraft"] {
+        for target in targets {
+            let path = source.path.join(game_directory).join(target);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, b"original")?;
+        }
+    }
+    fs::write(source.game_dir().join("other.txt"), b"keep")?;
+    fs::create_dir(source.path.join("mods"))?;
+    fs::write(source.path.join("mods/readme"), b"out of game root")?;
+
+    let clone = store.copy_with_options(
+        &source,
+        "Cloned",
+        InstanceCopyOptions {
+            group: "Selected group",
+            icon: "diamond",
+            keep_playtime: false,
+            copy_game_options: false,
+            copy_saves: false,
+            copy_resource_packs: false,
+            copy_shader_packs: false,
+            copy_servers: false,
+            copy_mods: false,
+            copy_screenshots: false,
+        },
+    )?;
+    assert_eq!(clone.name, "Cloned");
+    assert_eq!(clone.group, "Selected group");
+    assert_eq!(clone.icon, "diamond");
+    assert_eq!(clone.total_time_played, 0);
+    assert_eq!(clone.last_time_played, 0);
+    assert_eq!(clone.last_launch_time, 1766286000000);
+    let clone_uuid = read_config(&clone.path)?.get("uuid").context("Missing clone UUID")?;
+    assert!(uuid::Uuid::parse_str(&clone_uuid).is_ok());
+    assert_ne!(clone_uuid, "08ffeb57fd9f479cab95a41a5e5e6f49");
+    assert!(
+        fs::read_to_string(clone.path.join(CONFIG))?.contains("[Other]\nlastTimePlayed=preserve-section")
+    );
+    assert_eq!(fs::read(clone.game_dir().join("other.txt"))?, b"keep");
+    assert_eq!(fs::read(clone.path.join("mods/readme"))?, b"out of game root");
+    for game_directory in ["minecraft", ".minecraft"] {
+        for target in targets {
+            assert!(!clone.path.join(game_directory).join(target).exists());
+            assert_eq!(fs::read(source.path.join(game_directory).join(target))?, b"original");
+        }
+    }
+
+    let full = store.copy(&source, "Generic copy")?;
+    assert_eq!(full.group, "Original");
+    assert_eq!(full.total_time_played, 3720);
+    assert_eq!(
+        read_config(&full.path)?.get("uuid"),
+        read_config(&source.path)?.get("uuid")
+    );
+    assert_eq!(fs::read(full.game_dir().join("Mods/mod.jar"))?, b"original");
+    Ok(())
+}
+
+#[test]
+fn inspects_the_first_recognized_archive_marker_in_entry_order() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("mixed.zip");
+    for (names, expected) in [
+        (["config/nested/manifest.json", "instance/instance.cfg", "manifest.json"], ArchiveKind::Prism),
+        (["manifest.json", "instance/instance.cfg", "modrinth.index.json"], ArchiveKind::Flame),
+        (["bin/version.json", "modrinth.index.json", "manifest.json"], ArchiveKind::Technic),
+        (["cover.png", "modrinth.index.json", "manifest.json"], ArchiveKind::Modrinth),
+        (["cover.png", "nested/modrinth.index.json", "nested/manifest.json"], ArchiveKind::Unknown),
+    ] {
+        let mut zip = ZipWriter::new(File::create(&path)?);
+        for name in names {
+            zip.start_file(name, SimpleFileOptions::default())?;
+        }
+        zip.finish()?;
+        assert_eq!(Store::inspect_archive(&path)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn discovers_and_preserves_original_qsettings_metadata() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("prismlauncher.cfg"),
+        "[General]\nInstanceDir=custom\n",
+    )?;
+    let store = Store::new(root.to_owned())?;
+    let path = store.instances_dir().join("existing");
+    fs::create_dir_all(path.join(".minecraft"))?;
+    let config = "[General]\nConfigVersion=1.3\nname=\"Keep, This\"\niconKey=custom\nCustomSetting=@ByteArray(AB)\n[Other]\nname=not-the-instance\n";
+    fs::write(path.join(CONFIG), config)?;
+    fs::write(
+        path.join(PACK),
+        r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","cachedVersion":"1.20.1"}]}"#,
+    )?;
+    fs::write(
+        store.instances_dir().join(GROUPS),
+        r#"{"formatVersion":"1","groups":{"Existing":{"instances":["existing"],"unknown":42}},"ungrouped":{"hidden":true}}"#,
+    )?;
+
+    let instance = store.list()?.remove(0);
+    assert_eq!(instance.name, "Keep, This");
+    assert_eq!(instance.game_dir(), path.join(".minecraft"));
+    assert_eq!(instance.version, "1.20.1");
+    assert_eq!(instance.group, "Existing");
+
+    store.rename(&instance, "A; \"Quoted\" Name")?;
+    store.set_group(&instance, "New Group")?;
+    let updated = store.list()?.remove(0);
+    assert_eq!(updated.name, "A; \"Quoted\" Name");
+    assert_eq!(updated.group, "New Group");
+    let config = fs::read_to_string(path.join(CONFIG))?;
+    assert!(config.contains("CustomSetting=@ByteArray(AB)"));
+    assert!(config.contains("[Other]\nname=not-the-instance"));
+    let metadata: Value = serde_json::from_slice(&fs::read(root.join(GROUPS))?)?;
+    assert_eq!(metadata["groups"]["Existing"]["unknown"], 42);
+    assert_eq!(metadata["ungrouped"]["hidden"], true);
+    Ok(())
+}
+
+#[test]
+fn renaming_and_deleting_groups_preserve_member_instances() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let first = store.create("First", "Worlds", "1.21.1", "default")?;
+    let second = store.create("Second", "Other", "1.21.1", "default")?;
+    store.set_group_icon("Worlds", "grass")?;
+    store.set_group_collapsed("Worlds", true)?;
+
+    assert!(store.rename_group("Worlds", " other ").is_err());
+    assert!(store.rename_group("Worlds", "  ").is_err());
+    store.rename_group("Worlds", "WORLDS")?;
+    store.rename_group("WORLDS", " Old   worlds ")?;
+    let listing = store.list_with_group_visibility()?;
+    assert_eq!(
+        listing
+            .instances
+            .iter()
+            .find(|instance| instance.id == first.id)
+            .unwrap()
+            .group,
+        "Old worlds"
+    );
+    assert!(listing.collapsed_groups.contains("Old worlds"));
+    assert_eq!(
+        listing.group_icons.get("Old worlds").map(String::as_str),
+        Some("grass")
+    );
+
+    assert!(store.delete_group("").is_err());
+    store.delete_group("Old worlds")?;
+    let listing = store.list_with_group_visibility()?;
+    assert!(
+        listing
+            .instances
+            .iter()
+            .any(|instance| instance.id == first.id && instance.group.is_empty())
+    );
+    assert!(
+        listing
+            .instances
+            .iter()
+            .any(|instance| instance.id == second.id && instance.group == "Other")
+    );
+    assert!(listing.collapsed_groups.is_empty());
+    assert!(listing.group_icons.is_empty());
+    assert!(first.path.is_dir());
+    Ok(())
+}
+
+#[test]
+fn group_visibility_survives_restart_and_preserves_prism_metadata() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    fs::write(
+        root.path().join(GROUPS),
+        r#"{
+            "formatVersion":"1",
+            "groups":{"Worlds":{"instances":["World"],"hidden":true,"icon":"grass"}},
+            "ungrouped":{"hidden":true,"retained":42}
+        }"#,
+    )?;
+    let store = Store::new(root.path().to_owned())?;
+    let listing = store.list_with_group_visibility()?;
+    assert_eq!(
+        listing.group_icons.get("Worlds").map(String::as_str),
+        Some("grass")
+    );
+    assert!(listing.collapsed_groups.contains("Worlds"));
+    assert!(listing.collapsed_groups.contains(""));
+    store.set_group_collapsed("Worlds", false)?;
+    store.set_group_collapsed("", false)?;
+    let metadata: Value = serde_json::from_slice(&fs::read(root.path().join(GROUPS))?)?;
+    assert_eq!(metadata["groups"]["Worlds"]["icon"], "grass");
+    assert_eq!(metadata["ungrouped"]["retained"], 42);
+    let reopened = Store::new(root.path().to_owned())?;
+    assert!(reopened.list_with_group_visibility()?.collapsed_groups.is_empty());
+    Ok(())
+}
+
+#[test]
+fn group_icons_round_trip_without_changing_other_group_data() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("A World", "Worlds", "1.21.1", "grass")?;
+    store.set_group_collapsed("Worlds", true)?;
+    store.set_group_icon("Worlds", "creeper")?;
+    assert!(store.set_group_icon("Worlds", "../invalid").is_err());
+    assert!(store.set_group_icon("", "grass").is_err());
+    assert!(store.set_group_icon("missing", "grass").is_err());
+
+    let reopened = Store::new(root.path().to_owned())?;
+    let listing = reopened.list_with_group_visibility()?;
+    assert_eq!(listing.instances[0].id, instance.id);
+    assert_eq!(listing.instances[0].group, "Worlds");
+    assert!(listing.collapsed_groups.contains("Worlds"));
+    assert_eq!(
+        listing.group_icons.get("Worlds").map(String::as_str),
+        Some("creeper")
+    );
+    reopened.set_group_icon("Worlds", "")?;
+    assert!(store.list_with_group_visibility()?.group_icons.is_empty());
+    Ok(())
+}
+
+#[test]
+fn custom_creation_copies_only_template_contents_to_the_game_directory() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let template = directory.path().join("instance-template");
+    fs::create_dir_all(template.join("config"))?;
+    fs::create_dir(template.join("empty"))?;
+    fs::write(template.join("config/fixture.toml"), "fixture")?;
+    fs::write(template.join(CONFIG), "not a launcher config")?;
+
+    let instance = store.create_with_loader(
+        "With template",
+        "Fixtures",
+        "1.21.1",
+        "grass",
+        None,
+        Some(&template),
+    )?;
+    assert_eq!(
+        fs::read_to_string(instance.game_dir().join("config/fixture.toml"))?,
+        "fixture"
+    );
+    assert!(instance.game_dir().join("empty").is_dir());
+    assert_eq!(
+        fs::read_to_string(instance.game_dir().join(CONFIG))?,
+        "not a launcher config"
+    );
+    assert_eq!(
+        read_config(&instance.path)?.get("name").as_deref(),
+        Some("With template")
+    );
+
+    let plain = store.create("Without template", "", "1.21.1", "grass")?;
+    assert_eq!(fs::read_dir(plain.game_dir())?.count(), 0);
+    for source in [directory.path(), &template.join("missing")] {
+        assert!(
+            store
+                .create_with_loader("Unsafe", "", "1.21.1", "grass", None, Some(source))
+                .is_err()
+        );
+        assert_eq!(store.list()?.len(), 2);
+    }
+    assert!(!fs::read_dir(store.instances_dir())?.any(|entry| {
+        entry.is_ok_and(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".prism-rust-stage-")
+        })
+    }));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_creation_rejects_template_links_without_publish() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().join("launcher"))?;
+    let template = directory.path().join("template");
+    fs::create_dir(&template)?;
+    fs::write(template.join("file.txt"), "fixture")?;
+    std::os::unix::fs::symlink(directory.path(), template.join("link"))?;
+    assert!(
+        store
+            .create_with_loader("Linked", "", "1.21.1", "grass", None, Some(&template))
+            .is_err()
+    );
+    assert!(store.list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn instance_lifecycle_and_zip_round_trip() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let first = store.create("First", "Group", "1.21.1", "grass")?;
+    fs::write(first.game_dir().join("options.txt"), "music:0.5")?;
+
+    let duplicate = store.copy(&first, "First")?;
+    assert_eq!(duplicate.id, "First(1)");
+    assert_eq!(duplicate.group, "Group");
+    store.delete(&duplicate)?;
+    assert!(!duplicate.path.exists());
+    let restored = store.restore_last_deleted()?;
+    assert_eq!(restored.id, duplicate.id);
+    assert_eq!(restored.group, "Group");
+
+    let archive = directory.path().join("export.zip");
+    store.export_zip(&first, &archive)?;
+    assert!(store.export_zip(&first, &archive).is_err());
+    let imported = store.import_zip(&archive, Some("Round-trip"), "")?;
+    assert_eq!(imported.version, "1.21.1");
+    assert_eq!(imported.icon, "grass");
+    assert_eq!(
+        fs::read_to_string(imported.game_dir().join("options.txt"))?,
+        "music:0.5"
+    );
+    Ok(())
+}
+
+#[test]
+fn statusbar_hides_playtime_or_uses_the_selected_duration_format() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let mut instance = store.create("A separate name", "", "1.21.1", "default")?;
+    instance.total_time_played = 90_061;
+    assert_eq!(instance.statusbar_description(false, false), "Minecraft 1.21.1");
+    assert_eq!(
+        instance.statusbar_description(true, false),
+        "Minecraft 1.21.1, total played for 1d 1h 1min"
+    );
+    assert_eq!(
+        instance.statusbar_description(true, true),
+        "Minecraft 1.21.1, total played for 25h 1min"
+    );
+    Ok(())
+}
+
+#[test]
+fn custom_creation_publishes_the_chosen_loader_with_the_instance() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    for (name, game, uid, version) in [
+        ("Fabric", "1.21.1", "net.fabricmc.fabric-loader", "0.16.10"),
+        ("Quilt", "1.21.1", "org.quiltmc.quilt-loader", "0.28.0"),
+        ("Forge", "1.20.1", "net.minecraftforge", "47.2.6"),
+        ("NeoForge", "1.21.1", "net.neoforged", "21.1.169"),
+        ("LiteLoader", "1.12.2", "com.mumfrey.liteloader", "1.12.2-SNAPSHOT"),
+    ] {
+        let instance = store.create_with_loader(name, "", game, "default", Some((uid, version)), None)?;
+        let pack: Value = serde_json::from_slice(&fs::read(instance.path.join(PACK))?)?;
+        assert_eq!(
+            pack["components"],
+            json!([
+                {"uid": "net.minecraft", "version": game, "important": true},
+                {"uid": uid, "version": version},
+            ])
+        );
+    }
+
+    for loader in [("not.a.loader", "1"), ("net.minecraftforge", "")] {
+        assert!(
+            store
+                .create_with_loader("Invalid", "", "1.21.1", "default", Some(loader), None)
+                .is_err()
+        );
+    }
+    assert_eq!(store.list()?.len(), 5);
+    Ok(())
+}
+
+#[test]
+fn updates_loader_without_overwriting_other_components() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let instance = store.create("Loader selection", "", "1.21.1", "default")?;
+    let path = instance.path.join(PACK);
+    let minecraft = json!({"uid": "net.minecraft", "version": "1.21.1", "important": true});
+    let other = json!({"uid": "org.lwjgl3", "custom": {"value": 2}});
+    let fabric = json!({
+        "uid": "net.fabricmc.fabric-loader", "version": "0.16.13", "cachedVersion": "0.16.13",
+        "disabled": true, "unknown": {"value": 3},
+    });
+    let mut pack = json!({"formatVersion": 1, "components": [minecraft, other, fabric], "unknown": 4});
+    fs::write(&path, serde_json::to_vec(&pack)?)?;
+
+    store.set_loader(&instance, Some(("net.fabricmc.fabric-loader", "0.16.14")))?;
+    pack = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(pack["unknown"], 4);
+    assert_eq!(pack["components"][0], minecraft);
+    assert_eq!(pack["components"][1], other);
+    assert_eq!(
+        pack["components"][2],
+        json!({
+            "uid": "net.fabricmc.fabric-loader", "version": "0.16.14", "unknown": {"value": 3},
+        })
+    );
+
+    store.set_loader(
+        &instance,
+        Some(("org.quiltmc.quilt-loader", "0.28.1-beta.7")),
+    )?;
+    pack = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(
+        pack["components"],
+        json!([minecraft, other, {
+            "uid": "org.quiltmc.quilt-loader", "version": "0.28.1-beta.7",
+        }])
+    );
+
+    let forge = json!({"uid": "net.minecraftforge", "version": "52.0.0"});
+    pack["components"]
+        .as_array_mut()
+        .unwrap()
+        .push(forge.clone());
+    let before = serde_json::to_vec(&pack)?;
+    fs::write(&path, &before)?;
+    assert!(
+        store
+            .set_loader(&instance, Some(("net.fabricmc.fabric-loader", "0.16.14")))
+            .is_err()
+    );
+    assert_eq!(fs::read(&path)?, before);
+
+    store.set_loader(&instance, None)?;
+    pack = serde_json::from_slice(&fs::read(path)?)?;
+    assert_eq!(pack["components"], json!([minecraft, other, forge]));
+    Ok(())
+}
+
+#[test]
+fn stores_notes_and_reads_prism_launch_overrides() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let instance = store.create("Overrides", "", "1.21.1", "default")?;
+    let path = instance.path.join(CONFIG);
+    let mut config = fs::read_to_string(&path)?;
+    config.push_str("OverrideJavaLocation=true\nJavaPath=/opt/Java Builds/bin/java\nOverrideJavaArgs=false\nJvmArgs=-Dunused=yes\nOverrideMemory=true\nMinMemoryAlloc=768\nMaxMemAlloc=3072\nJoinServerOnLaunch=true\nJoinServerOnLaunchAddress=localhost:4444\nJoinWorldOnLaunch=Example World\n");
+    fs::write(&path, config)?;
+
+    let notes = "@Important: an annotated path\\to\\mods\nsecond line, with a semicolon;";
+    assert!(store.notes(&instance)?.is_empty());
+    store.set_notes(&instance, notes)?;
+    assert_eq!(store.notes(&instance)?, notes);
+    let overrides = instance.launch_overrides()?;
+    assert_eq!(overrides.java.as_deref(), Some("/opt/Java Builds/bin/java"));
+    assert_eq!(overrides.jvm_args, None);
+    assert_eq!(overrides.min_mb, Some(768));
+    assert_eq!(overrides.max_mb, Some(3072));
+    assert_eq!(
+        overrides.target,
+        Some(LaunchTarget::Server("localhost:4444".into()))
+    );
+    assert_eq!(overrides.window, None);
+    let window = GameWindow {
+        width: 1024,
+        height: 720,
+        maximized: false,
+    };
+    store.set_game_window_override(&instance, Some(window))?;
+    assert_eq!(instance.launch_overrides()?.window, Some(window));
+    store.set_game_window_override(&instance, None)?;
+    assert_eq!(instance.launch_overrides()?.window, None);
+    Ok(())
+}
+
+#[test]
+fn saves_instance_java_groups_independently_and_retains_disabled_values() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let instance = store.create("Java settings", "", "1.21.1", "default")?;
+    let config = instance.path.join(CONFIG);
+    let global = store.root.join("prismlauncher.cfg");
+    fs::write(
+        &global,
+        b"[General]\nJavaPath=global\nJvmArgs=global arguments\n",
+    )?;
+    let mut seed = fs::read_to_string(&config)?;
+    seed.push_str(concat!(
+        "JavaPath=old executable\nJvmArgs=-ea\n",
+        "MinMemoryAlloc=768\nMaxMemAlloc=3072\n",
+        "IgnoreJavaCompatibility=true\nPermGen=128\n",
+        "[Other]\nJavaPath=other executable\nMinMemoryAlloc=11\n",
+    ));
+    fs::write(&config, &seed)?;
+
+    let mut settings = instance.java_settings()?;
+    assert_eq!(settings.java_path.as_deref(), Some("old executable"));
+    assert_eq!(settings.jvm_args.as_deref(), Some("-ea"));
+    assert_eq!(settings.min_mb, Some(768));
+    assert_eq!(settings.max_mb, Some(3072));
+    let inherited = settings.launch_overrides();
+    assert!(inherited.java.is_none());
+    assert!(inherited.jvm_args.is_none());
+    assert!(inherited.min_mb.is_none() && inherited.max_mb.is_none());
+    store.set_instance_java_settings(&instance, &settings)?;
+    assert_eq!(fs::read_to_string(&config)?, seed);
+
+    settings.override_location = true;
+    settings.java_path = Some(r"C:\Prism Java\bin\javaw.exe".into());
+    store.set_instance_java_settings(&instance, &settings)?;
+    let overrides = instance.launch_overrides()?;
+    assert_eq!(overrides.java, settings.java_path);
+    assert!(overrides.jvm_args.is_none());
+    assert!(overrides.min_mb.is_none() && overrides.max_mb.is_none());
+
+    settings.override_location = false;
+    settings.java_path = None;
+    settings.override_args = true;
+    settings.jvm_args = Some(r#"-Dfixture.dir="C:\Spaced Path""#.into());
+    settings.override_memory = true;
+    settings.min_mb = Some(1200);
+    settings.max_mb = Some(3200);
+    store.set_instance_java_settings(&instance, &settings)?;
+    let reopened = instance.java_settings()?;
+    assert_eq!(
+        reopened.java_path.as_deref(),
+        Some(r"C:\Prism Java\bin\javaw.exe")
+    );
+    let overrides = instance.launch_overrides()?;
+    assert!(overrides.java.is_none());
+    assert_eq!(overrides.jvm_args, settings.jvm_args);
+    assert_eq!(
+        (overrides.min_mb, overrides.max_mb),
+        (Some(1200), Some(3200))
+    );
+    let cfg = read_config(&instance.path)?;
+    assert_eq!(cfg.get("MinMemoryAlloc").as_deref(), Some("1200"));
+    assert!(cfg.get("MinMemAlloc").is_none());
+    assert_eq!(cfg.get("MaxMemAlloc").as_deref(), Some("3200"));
+
+    settings.override_memory = false;
+    settings.min_mb = None;
+    settings.max_mb = None;
+    store.set_instance_java_settings(&instance, &settings)?;
+    assert!(instance.launch_overrides()?.min_mb.is_none());
+    let disabled = instance.java_settings()?;
+    assert_eq!((disabled.min_mb, disabled.max_mb), (Some(1200), Some(3200)));
+
+    settings.override_memory = true;
+    settings.jvm_args = Some(String::new());
+    store.set_instance_java_settings(&instance, &settings)?;
+    let overrides = instance.launch_overrides()?;
+    assert_eq!(overrides.jvm_args.as_deref(), Some(""));
+    assert!(overrides.min_mb.is_none() && overrides.max_mb.is_none());
+    let saved = fs::read_to_string(&config)?;
+    assert!(saved.contains("IgnoreJavaCompatibility=true\nPermGen=128\n"));
+    assert!(saved.ends_with("[Other]\nJavaPath=other executable\nMinMemoryAlloc=11\n"));
+    assert_eq!(
+        fs::read(&global)?,
+        b"[General]\nJavaPath=global\nJvmArgs=global arguments\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn repairs_invalid_active_java_memory_and_keeps_a_failed_edit_atomic() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let instance = store.create("Java settings", "", "1.21.1", "default")?;
+    let config = instance.path.join(CONFIG);
+    let mut seed = fs::read_to_string(&config)?;
+    seed.push_str("OverrideMemory=true\nMinMemAlloc=malformed\nMaxMemAlloc=3072\n");
+    fs::write(&config, &seed)?;
+    assert!(
+        instance
+            .launch_overrides()
+            .unwrap_err()
+            .to_string()
+            .contains("MinMemAlloc")
+    );
+
+    let mut settings = instance.java_settings()?;
+    assert!(settings.min_mb.is_none());
+    settings.min_mb = Some(1024);
+    settings.override_args = true;
+    settings.jvm_args = Some("invalid\0argument".into());
+    assert!(store.set_instance_java_settings(&instance, &settings).is_err());
+    assert_eq!(fs::read_to_string(&config)?, seed);
+
+    settings.override_args = false;
+    store.set_instance_java_settings(&instance, &settings)?;
+    let overrides = instance.launch_overrides()?;
+    assert_eq!(overrides.min_mb, Some(1024));
+    assert_eq!(overrides.max_mb, Some(3072));
+    assert!(overrides.jvm_args.is_none());
+    Ok(())
+}
+
+#[test]
+fn java_compatibility_setting_follows_the_location_override() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let instance = store.create("Java compatibility", "", "1.21.1", "default")?;
+    let mut settings = instance.java_settings()?;
+    assert_eq!(settings.ignore_compatibility, None);
+
+    settings.override_location = true;
+    for ignore in [Some(true), Some(false)] {
+        settings.ignore_compatibility = ignore;
+        store.set_instance_java_settings(&instance, &settings)?;
+        let reopened = instance.java_settings()?;
+        assert_eq!(reopened.ignore_compatibility, ignore);
+        assert_eq!(reopened.launch_overrides().ignore_java_compatibility, ignore);
+        assert_eq!(instance.launch_overrides()?.ignore_java_compatibility, ignore);
+    }
+
+    settings.override_location = false;
+    settings.ignore_compatibility = None;
+    store.set_instance_java_settings(&instance, &settings)?;
+    assert_eq!(instance.java_settings()?.ignore_compatibility, Some(false));
+    assert_eq!(instance.launch_overrides()?.ignore_java_compatibility, None);
+
+    settings.override_location = true;
+    store.set_instance_java_settings(&instance, &settings)?;
+    assert_eq!(instance.java_settings()?.ignore_compatibility, None);
+    assert_eq!(instance.launch_overrides()?.ignore_java_compatibility, None);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlinked_instances_and_copy_entries() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().join("data"))?;
+    let instance = store.create("Instance", "", "1.21.1", "default")?;
+    let external = directory.path().join("external");
+    fs::create_dir(&external)?;
+    fs::write(external.join(CONFIG), "name=External")?;
+    std::os::unix::fs::symlink(&external, store.instances_dir().join("Link"))?;
+    std::os::unix::fs::symlink(&external, instance.game_dir().join("link"))?;
+
+    assert_eq!(store.list()?.len(), 1);
+    assert!(store.copy(&instance, "Copy").is_err());
+    assert!(
+        store
+            .export_zip(&instance, &directory.path().join("blocked.zip"))
+            .is_err()
+    );
+    assert!(!directory.path().join("blocked.zip").exists());
+    assert_eq!(fs::read_to_string(external.join(CONFIG))?, "name=External");
+    assert_eq!(store.list()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn reopens_instance_after_interrupted_pack_publication() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let store = Store::new(temporary.path().into())?;
+    let instance = store.create("Interrupted pack", "Managed", "1.21.1", "grass")?;
+    let backup = store.stage()?.keep();
+    fs::write(backup.join("target-id"), &instance.id)?;
+    fs::rename(&instance.path, backup.join("previous-instance"))?;
+
+    let reopened = Store::new(temporary.path().into())?;
+    let recovered = reopened.list()?;
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].id, instance.id);
+    assert_eq!(recovered[0].group, "Managed");
+    assert!(!backup.exists());
+    Ok(())
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+#[test]
+fn formats_known_epoch_dates() {
+    for (millis, expected) in [
+        (0, "01-01-1970 12:00 AM"),
+        (951_782_400_000, "29-02-2000 12:00 AM"),
+        (1_078_012_800_000, "29-02-2004 12:00 AM"),
+        (1_700_000_000_000, "14-11-2023 10:13 PM"),
+        (1_709_164_800_000, "29-02-2024 12:00 AM"),
+        (1_785_000_000_000, "25-07-2026 05:20 PM"),
+        (4_102_444_800_000, "01-01-2100 12:00 AM"),
+        (-86_400_000, "31-12-1969 12:00 AM"),
+        (-1_000, "31-12-1969 11:59 PM"),
+    ] {
+        assert_eq!(format_epoch_date(millis), expected, "millis = {millis}");
+    }
+}
+
+#[test]
+fn epoch_dates_match_a_naive_calendar_walk() {
+    // Forward from 1970-01-01 to well past 2100 ...
+    let (mut y, mut m, mut d) = (1970_i64, 1_u32, 1_u32);
+    for day in 0..47_500_i64 {
+        assert_eq!(
+            format_epoch_date(day * 86_400_000),
+            format!("{d:02}-{m:02}-{y} 12:00 AM"),
+            "day {day}"
+        );
+        d += 1;
+        if d > days_in_month(y, m) {
+            d = 1;
+            m += 1;
+            if m > 12 {
+                m = 1;
+                y += 1;
+            }
+        }
+    }
+    // ... and backward from 1969-12-31.
+    let (mut y, mut m, mut d) = (1969_i64, 12_u32, 31_u32);
+    for day in 1..=25_000_i64 {
+        assert_eq!(
+            format_epoch_date(-day * 86_400_000),
+            format!("{d:02}-{m:02}-{y} 12:00 AM"),
+            "day -{day}"
+        );
+        if d == 1 {
+            if m == 1 {
+                m = 12;
+                y -= 1;
+            } else {
+                m -= 1;
+            }
+            d = days_in_month(y, m);
+        } else {
+            d -= 1;
+        }
+    }
+}
+
+#[test]
+fn prettifies_durations() {
+    assert_eq!(prettify_duration(-5, false), "0min 0s");
+    assert_eq!(prettify_duration(59, true), "0min 59s");
+    assert_eq!(prettify_duration(3_725, false), "1h 2min");
+    assert_eq!(prettify_duration(90_061, false), "1d 1h 1min");
+    assert_eq!(prettify_duration(90_061, true), "25h 1min");
+}
+
+#[test]
+fn restore_skips_damaged_trash_slots() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let instance = store.create("Keep me", "", "1.21.1", "default")?;
+    store.delete(&instance)?;
+    let damaged = store.instances_dir().join(TRASH).join("deleted-damaged");
+    fs::create_dir_all(damaged.join("instance"))?;
+    fs::write(damaged.join("deletion.json"), "{not json")?;
+    assert_eq!(store.restore_last_deleted()?.id, instance.id);
+    Ok(())
+}
+
+#[test]
+fn list_skips_a_broken_instance_instead_of_failing() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    store.create("Good", "", "1.21.1", "default")?;
+    let broken = store.create("Broken", "", "1.21.1", "default")?;
+    fs::write(broken.path.join(PACK), "{broken")?;
+    let listed = store.list()?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "Good");
+    Ok(())
+}
+
+#[test]
+fn list_assigns_each_instance_to_its_group() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    store.create("A", "One", "1.21.1", "default")?;
+    store.create("B", "Two", "1.21.1", "default")?;
+    store.create("C", "", "1.21.1", "default")?;
+    store.create("D", "One", "1.21.1", "default")?;
+    let groups: BTreeMap<_, _> = store
+        .list()?
+        .into_iter()
+        .map(|instance| (instance.name, instance.group))
+        .collect();
+    assert_eq!(groups["A"], "One");
+    assert_eq!(groups["B"], "Two");
+    assert_eq!(groups["C"], "");
+    assert_eq!(groups["D"], "One");
+    Ok(())
+}
+
+#[test]
+fn refuses_to_load_oversized_text_files() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let instance = store.create("Huge", "", "1.21.1", "default")?;
+    let config = File::options()
+        .write(true)
+        .open(instance.path.join(CONFIG))?;
+    config.set_len(MAX_TEXT_FILE + 1)?; // sparse: nothing is really allocated
+    assert!(store.notes(&instance).is_err());
+    assert!(store.list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn config_edits_stay_inside_general_when_the_file_has_a_bom() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let instance = store.create("Bom", "", "1.21.1", "default")?;
+    fs::write(
+        instance.path.join(CONFIG),
+        "\u{feff}[General]\niconKey=default\n[Other]\nx=1\n",
+    )?;
+    store.rename(&instance, "Renamed")?;
+    let config = fs::read_to_string(instance.path.join(CONFIG))?;
+    assert!(config.starts_with("[General]\nname=Renamed\n"), "{config:?}");
+    assert_eq!(store.list()?[0].name, "Renamed");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_writes_keep_file_permissions() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let instance = store.create("Modes", "", "1.21.1", "default")?;
+    let config = instance.path.join(CONFIG);
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o640))?;
+    store.set_notes(&instance, "hello")?;
+    assert_eq!(fs::metadata(&config)?.permissions().mode() & 0o777, 0o640);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn filtered_export_ignores_unrelated_symlinks() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().join("data"))?;
+    let instance = store.create("Instance", "", "1.21.1", "default")?;
+    std::os::unix::fs::symlink(directory.path(), instance.game_dir().join("link"))?;
+    fs::write(instance.game_dir().join("keep.txt"), "x")?;
+    let included = [CONFIG, PACK, "minecraft/keep.txt"].map(PathBuf::from);
+    let archive = directory.path().join("filtered.zip");
+    store.export_zip_filtered(&instance, &archive, Some(&included))?;
+    let mut zip = ZipArchive::new(File::open(&archive)?)?;
+    assert!(zip.by_name("minecraft/keep.txt").is_ok());
+    assert!(zip.by_name("minecraft/link").is_err());
+    Ok(())
+}
+
+#[test]
+fn export_stores_precompressed_files_and_still_round_trips() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let instance = store.create("Mods", "", "1.21.1", "default")?;
+    let mods = instance.game_dir().join("mods");
+    fs::create_dir(&mods)?;
+    fs::write(mods.join("a.JAR"), vec![7_u8; 4096])?;
+    fs::write(instance.game_dir().join("options.txt"), "x".repeat(4096))?;
+    let archive = directory.path().join("mods.zip");
+    store.export_zip(&instance, &archive)?;
+    let mut zip = ZipArchive::new(File::open(&archive)?)?;
+    assert_eq!(
+        zip.by_name("minecraft/mods/a.JAR")?.compression(),
+        CompressionMethod::Stored
+    );
+    assert_eq!(
+        zip.by_name("minecraft/options.txt")?.compression(),
+        CompressionMethod::Deflated
+    );
+    let imported = store.import_zip(&archive, Some("Mods copy"), "")?;
+    assert_eq!(
+        fs::read(imported.game_dir().join("mods/a.JAR"))?,
+        vec![7_u8; 4096]
+    );
+    Ok(())
+}
+
+#[test]
+fn recovers_interrupted_update_when_the_marker_ends_with_a_newline() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let store = Store::new(temporary.path().into())?;
+    let instance = store.create("Newline marker", "", "1.21.1", "grass")?;
+    let backup = store.stage()?.keep();
+    fs::write(backup.join("target-id"), format!("{}\n", instance.id))?;
+    fs::rename(&instance.path, backup.join("previous-instance"))?;
+
+    let recovered = Store::new(temporary.path().into())?.list()?;
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].id, instance.id);
+    Ok(())
+}

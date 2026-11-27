@@ -11,7 +11,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use zip::ZipArchive;
@@ -137,7 +137,7 @@ impl FlameLogo {
         self.thumbnail_url
             .as_deref()
             .filter(|url| !url.is_empty())
-            .or(self.url.as_deref())
+            .or_else(|| self.url.as_deref().filter(|url| !url.is_empty()))
     }
 }
 
@@ -483,6 +483,9 @@ impl fmt::Display for FlameApiError {
 
 impl std::error::Error for FlameApiError {}
 
+static CURSEFORGE_API_CLIENT: crate::system::http::DynamicClientCache =
+    crate::system::http::DynamicClientCache::new();
+
 #[derive(Clone)]
 pub struct CurseForgeClient {
     client: Client,
@@ -503,19 +506,33 @@ impl CurseForgeClient {
 
     pub fn new(api_key: &str) -> Result<Self> {
         let api_base = crate::build_config::endpoints::curseforge_api();
-        Self::with_builder(
-            api_key,
-            &api_base,
-            client_builder().https_only(true),
-        )
+        let key = Self::parse_key(api_key)?;
+        let client = CURSEFORGE_API_CLIENT.get_or_init(|| {
+            client_builder()?
+                .https_only(true)
+                .redirect(redirect::Policy::none())
+                .build()
+                .context("Set up the CurseForge client")
+        })?;
+        Ok(Self {
+            client: (*client).clone(),
+            api_key: key,
+            api_base,
+        })
     }
 
-    fn with_builder(api_key: &str, api_base: &str, builder: ClientBuilder) -> Result<Self> {
+    fn parse_key(api_key: &str) -> Result<header::HeaderValue> {
         let key = api_key.trim();
         ensure!(!key.is_empty(), FlameApiError::MissingCredential);
         let mut api_key =
             header::HeaderValue::from_str(key).map_err(|_| FlameApiError::InvalidCredential)?;
         api_key.set_sensitive(true);
+        Ok(api_key)
+    }
+
+    #[cfg(test)]
+    fn with_builder(api_key: &str, api_base: &str, builder: ClientBuilder) -> Result<Self> {
+        let api_key = Self::parse_key(api_key)?;
         let client = builder
             .redirect(redirect::Policy::none())
             .build()
@@ -569,7 +586,14 @@ impl CurseForgeClient {
                 ("sortField", (sort as u8).to_string()),
                 ("sortOrder", sort.order().to_owned()),
             ]);
-        let loaders: Vec<_> = [("neoforge", 6), ("forge", 1), ("fabric", 4), ("quilt", 5)]
+        let loaders: Vec<_> = [
+            ("neoforge", 6),
+            ("forge", 1),
+            ("cauldron", 2),
+            ("liteloader", 3),
+            ("fabric", 4),
+            ("quilt", 5),
+        ]
             .into_iter()
             .filter_map(|(known, id)| {
                 filters
@@ -667,6 +691,10 @@ impl CurseForgeClient {
         filters: &FlameFilters,
     ) -> Result<Vec<FlameVersion>> {
         let project = self.project(project_id)?;
+        ensure!(
+            project.class_id == Some(MODPACK_CLASS_ID),
+            "CurseForge project {project_id} is not a modpack"
+        );
         let mut offset = 0;
         let mut versions = Vec::new();
         loop {
@@ -679,6 +707,12 @@ impl CurseForgeClient {
                 self.request(request, "Load CurseForge modpack versions")?;
             let count = result.data.len();
             for file in result.data {
+                ensure!(
+                    file.mod_id == project.id,
+                    "CurseForge returned project {} for a file belonging to project {}",
+                    project.id,
+                    file.mod_id
+                );
                 if let Ok(version) = file.version(&project)
                     && filters.matches_version(&version)
                 {
@@ -825,18 +859,9 @@ impl CurseForgeClient {
             .map_err(reqwest::Error::without_url)
             .with_context(|| action.to_owned())?;
         check_response(&response).with_context(|| action.to_owned())?;
-        ensure!(
-            response
-                .content_length()
-                .is_none_or(|size| size <= MAX_API_BODY_BYTES),
-            "CurseForge response for {action} exceeds the size limit"
-        );
-        // Not `Response::json()`: that buffers an unbounded body. The io error is
-        // reduced to its kind so the request URL never ends up in the message.
-        let body = read_limited(response, MAX_API_BODY_BYTES)
-            .map_err(|error| anyhow::anyhow!("connection error ({:?})", error.kind()))
-            .with_context(|| format!("Read response for {action}"))?
-            .with_context(|| format!("CurseForge response for {action} exceeds the size limit"))?;
+        let body =
+            crate::system::http::read_limited_bytes(response, MAX_API_BODY_BYTES, None)
+                .with_context(|| format!("Read response for {action}"))?;
         serde_json::from_slice(&body).with_context(|| format!("Parse response for {action}"))
     }
 }
@@ -851,10 +876,7 @@ fn check_response(response: &Response) -> Result<()> {
         StatusCode::FORBIDDEN => FlameApiError::Forbidden,
         StatusCode::NOT_FOUND => FlameApiError::NotFound,
         StatusCode::TOO_MANY_REQUESTS => FlameApiError::RateLimited {
-            retry_after_seconds: response
-                .headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok()?.parse().ok()),
+            retry_after_seconds: super::parse_retry_after(response.headers()),
         },
         status => FlameApiError::UnexpectedStatus(status),
     };
@@ -952,15 +974,17 @@ fn copy_verified(
 ) -> Result<()> {
     let mut sha1 = metadata.sha1.as_ref().map(|_| Sha1::new());
     let mut md5 = metadata.md5.as_ref().map(|_| Md5::new());
-    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+    let mut buffer = [0_u8; COPY_BUFFER_BYTES];
     let mut size = 0_u64;
     loop {
         check_cancelled(cancelled)?;
         progress(size);
-        let read = source.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
+        let read = match source.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
         size = size
             .checked_add(read as u64)
             .context("CurseForge file size overflow")?;
@@ -1089,22 +1113,20 @@ impl Cdn {
 /// One shared client per CDN. A blocking `reqwest` client owns a worker thread,
 /// a TLS config and a connection pool, so building one per download or per icon
 /// churns threads and sockets and never reuses connections.
-fn cdn_client(cdn: Cdn) -> Result<&'static Client> {
-    static FILES: OnceLock<Client> = OnceLock::new();
-    static ARTWORK: OnceLock<Client> = OnceLock::new();
+fn cdn_client(cdn: Cdn) -> Result<Arc<Client>> {
+    static FILES: crate::system::http::DynamicClientCache =
+        crate::system::http::DynamicClientCache::new();
+    static ARTWORK: crate::system::http::DynamicClientCache =
+        crate::system::http::DynamicClientCache::new();
     let cell = match cdn {
         Cdn::Files => &FILES,
         Cdn::Artwork => &ARTWORK,
     };
-    if let Some(client) = cell.get() {
-        return Ok(client);
-    }
-    let client = build_cdn_client(cdn.origins())?;
-    Ok(cell.get_or_init(|| client))
+    cell.get_or_init(|| build_cdn_client(cdn.origins()))
 }
 
 fn build_cdn_client(origins: &'static [&'static str]) -> Result<Client> {
-    client_builder()
+    client_builder()?
         .https_only(true)
         .redirect(redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 5 || !is_https_origin(attempt.url(), origins) {
@@ -1119,11 +1141,10 @@ fn build_cdn_client(origins: &'static [&'static str]) -> Result<Client> {
         .context("Set up the CurseForge CDN client")
 }
 
-fn client_builder() -> ClientBuilder {
-    Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .user_agent(crate::build_config::user_agent())
+fn client_builder() -> Result<ClientBuilder> {
+    crate::system::http::client_builder(
+        crate::system::http::configured_timeout().max(Duration::from_secs(30)),
+    )
 }
 
 /// Parses manifest.json from a CurseForge modpack zip archive
@@ -1220,7 +1241,7 @@ mod tests {
         let client = CurseForgeClient::with_builder(
             "fixture-credential",
             &origin,
-            client_builder().no_proxy().timeout(Duration::from_secs(5)),
+            crate::system::http::direct_test_client_builder(Duration::from_secs(5)),
         )
         .unwrap();
         (client, worker)
@@ -1705,13 +1726,13 @@ mod tests {
 
     #[test]
     fn cdn_clients_are_built_once_and_reused() -> Result<()> {
-        assert!(std::ptr::eq(
-            cdn_client(Cdn::Files)?,
-            cdn_client(Cdn::Files)?
+        assert!(Arc::ptr_eq(
+            &cdn_client(Cdn::Files)?,
+            &cdn_client(Cdn::Files)?
         ));
-        assert!(!std::ptr::eq(
-            cdn_client(Cdn::Files)?,
-            cdn_client(Cdn::Artwork)?
+        assert!(!Arc::ptr_eq(
+            &cdn_client(Cdn::Files)?,
+            &cdn_client(Cdn::Artwork)?
         ));
         Ok(())
     }
@@ -1746,7 +1767,7 @@ mod tests {
 
     #[test]
     fn missing_credential_when_unconfigured() {
-        unsafe { std::env::remove_var("PRISM_CURSEFORGE_API_KEY") };
+        let _guard = crate::build_config::tests::EnvVarGuard::remove("PRISM_CURSEFORGE_API_KEY");
         let client = CurseForgeClient::from_config();
         assert!(matches!(
             client.err().and_then(|e| e.downcast::<FlameApiError>().ok()),

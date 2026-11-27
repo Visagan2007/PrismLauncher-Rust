@@ -11,9 +11,10 @@ use sha1::{Digest, Sha1};
 
 use crate::instances::Instance;
 use crate::java_detector::JavaRuntime;
-use crate::minecraft::{
-    LaunchSettings, LaunchTarget, launch, launch_with_java_discovery, select_launch_java,
+use crate::minecraft::launch::{
+    LaunchRequest, launch, launch_with_java_discovery, select_launch_java,
 };
+use crate::minecraft::{LaunchSettings, LaunchTarget};
 
 fn seed_cache(root: &Path, client: &[u8]) -> Result<()> {
     let versions = root.join("versions/1.5.2");
@@ -191,6 +192,12 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
             settings.java_search_root = Some(managed_root.clone());
         }
         let (finished, monitor) = mpsc::channel();
+        struct FinishGuard<'a>(&'a mpsc::Sender<()>);
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
         let result = thread::scope(|scope| {
             let watch = &cancelled;
             scope.spawn(move || {
@@ -199,13 +206,16 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
                     watch.store(true, Ordering::Relaxed);
                 }
             });
-            let result = if install_for_launch {
+            let _finish_guard = FinishGuard(&finished);
+            if install_for_launch {
                 let began_installation = AtomicBool::new(false);
                 let result = launch_with_java_discovery(
-                    root,
-                    &instance,
-                    &settings,
-                    &session,
+                    LaunchRequest {
+                        root,
+                        instance: &instance,
+                        settings: &settings,
+                        session: &session,
+                    },
                     &cancelled,
                     |line| {
                         if line == "Reading managed Java 8 metadata…" {
@@ -228,9 +238,7 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
                 result
             } else {
                 launch(root, &instance, &settings, &session, &cancelled, |_| {})
-            };
-            let _ = finished.send(());
-            result
+            }
         });
         let log = fs::read_to_string(instance.path.join("prism-rust-launch.log"))?;
         result.with_context(|| {

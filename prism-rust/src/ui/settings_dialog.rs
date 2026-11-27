@@ -1,0 +1,1922 @@
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingPage {
+    General,
+    Language,
+    Appearance,
+    Minecraft,
+    Java,
+    Accounts,
+    Services,
+    Tools,
+    Proxy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum MinecraftSubTab {
+    #[default]
+    General,
+    Tweaks,
+    CustomCommands,
+    EnvironmentVariables,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum JavaSubTab {
+    #[default]
+    General,
+    Installations,
+}
+
+impl Launcher {
+    pub(super) fn settings(&mut self, ui: &mut Ui, page: &mut SettingPage, body_height: f32) -> bool {
+        if self.settings_initial_pastebin.is_none() {
+            self.settings_initial_pastebin = Some(self.preferences.pastebin_service.clone());
+        }
+        let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
+        let (base_bg, _) = Self::prism_base_colors(ui.visuals());
+        let frame_border = ui.visuals().widgets.noninteractive.bg_stroke;
+        let container_height = body_height.max(364.0);
+        let footer_block_h = 36.0;
+        let mut footer_action = (false, false, false);
+
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), container_height),
+            Layout::left_to_right(Align::Min),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                const PAGE_LIST_WIDTH: f32 = 118.0;
+                const PAGE_ROW_HEIGHT: f32 = 32.0;
+                egui::Frame::new()
+                    .fill(base_bg)
+                    .stroke(frame_border)
+                    .corner_radius(0.0)
+                    .inner_margin(Margin::same(1))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            let inner_w = PAGE_LIST_WIDTH - 4.0;
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.set_min_height((container_height - 4.0).max(360.0));
+                            for (section, label, icon) in [
+                                (SettingPage::General, "General", "settings"),
+                                (SettingPage::Language, "Language", "language"),
+                                (SettingPage::Appearance, "Appearance", "appearance"),
+                                (SettingPage::Minecraft, "Minecraft", "minecraft"),
+                                (SettingPage::Java, "Java", "java"),
+                                (SettingPage::Accounts, "Accounts", "accounts"),
+                                (SettingPage::Services, "Services", "worlds"),
+                                (SettingPage::Tools, "Tools", "externaltools"),
+                                (SettingPage::Proxy, "Proxy", "proxy"),
+                            ] {
+                                let is_selected = *page == section;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    vec2(inner_w, PAGE_ROW_HEIGHT),
+                                    Sense::click(),
+                                );
+                                let painter = ui.painter().with_clip_rect(rect);
+                                if is_selected {
+                                    painter.rect_filled(rect, 0.0, highlight_bg);
+                                } else if resp.hovered() {
+                                    painter.rect_filled(rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
+                                }
+                                let icon_rect = egui::Rect::from_min_size(
+                                    pos2(rect.left() + 4.0, rect.center().y - 12.0),
+                                    vec2(24.0, 24.0),
+                                );
+                                if let Some(texture) = self.artwork.glyphs.get(icon) {
+                                    painter.image(
+                                        texture.id(),
+                                        icon_rect,
+                                        egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                }
+                                let text_color = if is_selected {
+                                    highlight_fg
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                painter.text(
+                                    pos2(rect.left() + 32.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    label,
+                                    FontId::proportional(12.5),
+                                    text_color,
+                                );
+                                if resp.clicked() {
+                                    *page = section;
+                                }
+                            }
+                        });
+                    });
+
+                let right_width = (ui.available_width() - 6.0).max(240.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.set_width(right_width);
+                    ui.set_max_width(right_width);
+                    let right_top = ui.cursor().top();
+                    let page_title = match page {
+                        SettingPage::General => "General",
+                        SettingPage::Language => "Language",
+                        SettingPage::Appearance => "Appearance",
+                        SettingPage::Minecraft => "Minecraft",
+                        SettingPage::Java => "Java",
+                        SettingPage::Accounts => "Accounts",
+                        SettingPage::Services => "Services",
+                        SettingPage::Tools => "Tools",
+                        SettingPage::Proxy => "Proxy",
+                    };
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(page_title).size(15.0).strong());
+                    ui.add_space(6.0);
+
+                    let header_used = (ui.cursor().top() - right_top).max(28.0);
+                    let page_height = (container_height - header_used - footer_block_h).max(160.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(right_width, page_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_min_height(page_height);
+                            ui.set_max_height(page_height);
+                            ui.set_width(right_width);
+                            ui.set_max_width(right_width);
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            match page {
+                                SettingPage::General => {
+                                    settings_scroll_frame(ui, "settings_general_scroll", right_width, page_height, |ui| {
+                                        self.general_settings(ui);
+                                    });
+                                }
+                                SettingPage::Services => {
+                                    settings_scroll_frame(ui, "settings_services_scroll", right_width, page_height, |ui| {
+                                        self.services_settings(ui);
+                                    });
+                                }
+                                SettingPage::Tools => {
+                                    settings_scroll_frame(ui, "settings_tools_scroll", right_width, page_height, |ui| {
+                                        self.tools_settings(ui);
+                                    });
+                                }
+                                SettingPage::Language => self.language_settings(ui, right_width, page_height),
+                                SettingPage::Appearance => self.appearance_settings(ui),
+                                SettingPage::Minecraft => self.minecraft_settings(ui, right_width, page_height),
+                                SettingPage::Java => self.java_settings(ui, right_width, page_height),
+                                SettingPage::Accounts => self.account_settings(ui, right_width, page_height),
+                                SettingPage::Proxy => self.proxy_settings(ui),
+                            }
+                        },
+                    );
+
+                    ui.add_space(6.0);
+                    footer_action = ui.allocate_ui_with_layout(
+                        vec2(right_width, 24.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().button_padding = vec2(8.0, 4.0);
+                            let btn_size = vec2(78.0, 24.0);
+                            let help = ui.add(egui::Button::new("Help").min_size(btn_size)).clicked();
+                            let cancel = ui.add(egui::Button::new("Cancel").min_size(btn_size)).clicked();
+                            let ok = ui.add(egui::Button::new("OK").min_size(btn_size)).clicked();
+                            (help, cancel, ok)
+                        },
+                    ).inner;
+                    ui.add_space(6.0);
+                });
+            },
+        );
+
+        let (help, cancel, ok) = footer_action;
+        if help {
+            let slug = match page {
+                SettingPage::General | SettingPage::Appearance => "Launcher-settings",
+                SettingPage::Language => "Language-settings",
+                SettingPage::Minecraft => "Minecraft-settings",
+                SettingPage::Java => "Java-settings",
+                SettingPage::Accounts => "getting-started/adding-an-account",
+                SettingPage::Services => "APIs",
+                SettingPage::Tools => "Tools",
+                SettingPage::Proxy => "Proxy-settings",
+            };
+            ui.ctx()
+                .open_url(egui::OpenUrl::new_tab(format!("https://prismlauncher.org/wiki/help-pages/{slug}")));
+        }
+        if cancel {
+            self.restore_settings_backup(ui.ctx());
+            return false;
+        }
+        if ok {
+            match self.preferences.write(&self.store.root) {
+                Ok(()) => {
+                    self.java_discovery = JavaDiscovery::default();
+                    let sorting_changed = self.settings_backup.take().is_some_and(|backup| {
+                        backup.instance_sorting != self.preferences.instance_sorting
+                    });
+                    self.clear_settings_ui_state();
+                    self.apply_icons_folder();
+                    self.apply_http_config();
+                    if sorting_changed {
+                        self.reload();
+                    }
+                    return false;
+                }
+                Err(error) => self.show_error(error.context("Saving launcher settings")),
+            }
+        }
+        true
+    }
+
+    pub(super) fn general_settings(&mut self, ui: &mut Ui) {
+        settings_group_box(ui, "User Interface", |ui| {
+            ui.label("Instance Sorting");
+            for (val, label) in [
+                ("By name", "By name"),
+                ("By last launched", "By last launched"),
+                ("By total time played", "By total time played"),
+            ] {
+                let mut current = self.preferences.instance_sorting.as_str();
+                if prism_radio(ui, &mut current, val, label).changed() {
+                    self.preferences.instance_sorting = val.into();
+                }
+            }
+            ui.add_space(4.0);
+            ui.label("Instance Renaming");
+            for (val, label) in [
+                ("Ask what to do", "Ask what to do"),
+                ("Always rename the folder", "Always rename the folder"),
+                ("Never rename the folder", "Never rename the folder"),
+            ] {
+                let mut current = self.preferences.instance_renaming.as_str();
+                if prism_radio(ui, &mut current, val, label).changed() {
+                    self.preferences.instance_renaming = val.into();
+                }
+            }
+            ui.add_space(4.0);
+            prism_checkbox(ui, &mut self.preferences.show_menu_bar, "Replace toolbar with menubar")
+                .on_hover_text("The menubar is more friendly for keyboard-driven interaction.");
+            prism_checkbox(
+                ui,
+                &mut self.preferences.edit_instance_on_double_click,
+                "Open Edit window on instance double-click",
+            )
+            .on_hover_text("Opens the edit instance window on double-clicking an instance instead of running the instance.");
+            prism_checkbox(
+                ui,
+                &mut self.preferences.detach_dialogs,
+                "Open dialogs in separate windows",
+            );
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "Updater", |ui| {
+            prism_checkbox(
+                ui,
+                &mut self.preferences.check_updates,
+                "Check for updates automatically",
+            );
+            ui.add_space(2.0);
+            ui.add_enabled_ui(self.preferences.check_updates, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("How Often?");
+                    let mut hours = self.preferences.effective_update_interval_hours();
+                    if settings_spinbox(
+                        ui,
+                        &mut hours,
+                        SpinboxSpec {
+                            range: 0..=168,
+                            width: 136.0,
+                            prefix: "Every ",
+                            suffix: " hours",
+                            zero_label: Some("On Launch"),
+                            ..Default::default()
+                        },
+                    ) {
+                        self.preferences.set_update_interval_hours(hours);
+                    }
+                })
+                .response
+                .on_hover_text("Set to 0 to only check on launch");
+            });
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "Folders", |ui| {
+            let inner_w = ui.available_width();
+            let label_w = 136.0_f32;
+            let btn_w = 75.0_f32;
+            let field_w = (inner_w - label_w - btn_w - 16.0).max(120.0);
+            let mut folder_row = |label: &str, tooltip: Option<&str>, path: &mut String| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let lbl = ui.add_sized([label_w, 22.0], egui::Label::new(label));
+                    if let Some(tip) = tooltip {
+                        lbl.on_hover_text(tip);
+                    }
+                    ui.add_sized([field_w, 22.0], egui::TextEdit::singleline(path));
+                    if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
+                        && let Some(picked) = rfd::FileDialog::new().pick_folder()
+                    {
+                        *path = picked.to_string_lossy().into_owned();
+                    }
+                });
+            };
+            folder_row("Instances:", None, &mut self.preferences.instances_folder);
+            folder_row(
+                "Instance Template:",
+                Some("Folder that may get copied to new instances on creation, can be toggled per instance. Useful for options.txt."),
+                &mut self.preferences.template_folder,
+            );
+            folder_row("Instance Icons:", None, &mut self.preferences.icons_folder);
+            folder_row("Mods (Quick Access):", None, &mut self.preferences.mods_folder);
+            folder_row(
+                "Auto Downloaded Java:",
+                Some("Folder where Prism Launcher stores automatically downloaded Java versions. Do NOT set this to your system Java installation."),
+                &mut self.preferences.auto_java_folder,
+            );
+            folder_row("Skins:", None, &mut self.preferences.skins_folder);
+            folder_row("Downloads:", None, &mut self.preferences.downloads_folder);
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "Additional Instance Folders", |ui| {
+            let (base_bg, alt_bg) = Self::prism_base_colors(ui.visuals());
+            let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
+            let border = ui.visuals().widgets.noninteractive.bg_stroke;
+            let list_w = ui.available_width().max(120.0);
+            egui::Frame::new()
+                .fill(base_bg)
+                .stroke(border)
+                .corner_radius(0.0)
+                .inner_margin(Margin::same(1))
+                .show(ui, |ui| {
+                    ui.set_width((list_w - 4.0).max(80.0));
+                    ui.set_height(92.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("additional_inst_dirs_list")
+                        .auto_shrink([false, false])
+                        .max_height(90.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            if self.preferences.additional_instance_dirs.is_empty() {
+                                ui.allocate_ui_with_layout(
+                                    vec2(ui.available_width(), 88.0),
+                                    Layout::centered_and_justified(egui::Direction::TopDown),
+                                    |ui| {
+                                        ui.label(RichText::new("No additional instance folders.").weak());
+                                    },
+                                );
+                            } else {
+                                for (idx, dir) in self.preferences.additional_instance_dirs.iter().enumerate() {
+                                    let is_sel = self.selected_additional_inst_dir == Some(idx);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 22.0),
+                                        Sense::click(),
+                                    );
+                                    let bg = if is_sel {
+                                        highlight_bg
+                                    } else if resp.hovered() {
+                                        ui.visuals().widgets.hovered.bg_fill
+                                    } else if idx % 2 == 1 {
+                                        alt_bg
+                                    } else {
+                                        base_bg
+                                    };
+                                    ui.painter().rect_filled(rect, 0.0, bg);
+                                    let fg = if is_sel { highlight_fg } else { ui.visuals().text_color() };
+                                    ui.painter().with_clip_rect(rect).text(
+                                        pos2(rect.left() + 6.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        dir,
+                                        FontId::proportional(12.0),
+                                        fg,
+                                    );
+                                    if resp.clicked() {
+                                        self.selected_additional_inst_dir = Some(idx);
+                                    }
+                                }
+                            }
+                        });
+                });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_remove = self
+                        .selected_additional_inst_dir
+                        .is_some_and(|i| i < self.preferences.additional_instance_dirs.len());
+                    if ui
+                        .add_enabled(can_remove, egui::Button::new("Remove").min_size(vec2(75.0, 22.0)))
+                        .clicked()
+                        && let Some(idx) = self.selected_additional_inst_dir.take()
+                        && idx < self.preferences.additional_instance_dirs.len()
+                    {
+                        self.preferences.additional_instance_dirs.remove(idx);
+                    }
+                    if ui.add(egui::Button::new("Add").min_size(vec2(75.0, 22.0))).clicked()
+                        && let Some(picked) = rfd::FileDialog::new().pick_folder()
+                    {
+                        let cooked = picked.to_string_lossy().into_owned();
+                        if !cooked.is_empty()
+                            && !self
+                                .preferences
+                                .additional_instance_dirs
+                                .iter()
+                                .any(|d| d.eq_ignore_ascii_case(&cooked))
+                        {
+                            self.preferences.additional_instance_dirs.push(cooked);
+                            self.selected_additional_inst_dir =
+                                Some(self.preferences.additional_instance_dirs.len() - 1);
+                        }
+                    }
+                });
+            });
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "Mods and Modpacks", |ui| {
+            prism_checkbox(
+                ui,
+                &mut self.preferences.downloads_dir_watch_recursive,
+                "Check subfolders for blocked mods",
+            )
+            .on_hover_text("When enabled, in addition to the downloads folder, its sub folders will also be searched when looking for resources (e.g. when looking for blocked mods on CurseForge).");
+            prism_checkbox(
+                ui,
+                &mut self.preferences.downloads_dir_move,
+                "Move blocked mods instead of copying them",
+            )
+            .on_hover_text("When enabled, it will move blocked resources instead of copying them.");
+            let mut keep_meta = !self.preferences.mod_metadata_disabled;
+            if prism_checkbox(ui, &mut keep_meta, "Keep track of mod metadata")
+                .on_hover_text("Store version information provided by mod providers (like Modrinth or CurseForge) for mods.")
+                .changed()
+            {
+                self.preferences.mod_metadata_disabled = !keep_meta;
+            }
+            if self.preferences.mod_metadata_disabled {
+                let warn = if ui.visuals().dark_mode {
+                    Color32::from_rgb(245, 194, 17)
+                } else {
+                    Color32::from_rgb(166, 108, 0)
+                };
+                ui.colored_label(
+                    warn,
+                    "Warning: Disabling mod metadata may also disable some QoL features, such as mod updating!",
+                );
+            }
+            let mut auto_deps = !self.preferences.mod_dependencies_disabled;
+            if prism_checkbox(ui, &mut auto_deps, "Install dependencies automatically")
+                .on_hover_text("Automatically detect, install, and update mod dependencies.")
+                .changed()
+            {
+                self.preferences.mod_dependencies_disabled = !auto_deps;
+            }
+            prism_checkbox(
+                ui,
+                &mut self.preferences.show_mod_incompat,
+                "Detect and show mod incompatibilities (experimental)",
+            )
+            .on_hover_text("Currently this just shows mods which are not marked as compatible with the current Minecraft version.");
+            let mut prompt_update = !self.preferences.skip_modpack_update_prompt;
+            if prism_checkbox(
+                ui,
+                &mut prompt_update,
+                "Suggest to update an existing instance during modpack installation",
+            )
+            .on_hover_text("When creating a new modpack instance, suggest updating an existing instance instead.")
+            .changed()
+            {
+                self.preferences.skip_modpack_update_prompt = !prompt_update;
+            }
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label("Mod Update Channel:");
+                egui::ComboBox::from_id_salt("mod_update_channel")
+                    .selected_text(&self.preferences.mod_update_channel)
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        for opt in &[
+                            "All (Release, Beta, Alpha)",
+                            "Release only",
+                            "Release and Beta",
+                        ] {
+                            ui.selectable_value(&mut self.preferences.mod_update_channel, (*opt).into(), *opt);
+                        }
+                    });
+            });
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "Instance Creation", |ui| {
+            prism_checkbox(
+                ui,
+                &mut self.preferences.download_game_files,
+                "Download game files during instance creation",
+            )
+            .on_hover_text("Downloads required game files while creating the instance. Disable this to skip the initial download and fetch files when the instance is launched instead.");
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "Console", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Log History Limit:");
+                settings_spinbox(
+                    ui,
+                    &mut self.preferences.console_max_lines,
+                    SpinboxSpec {
+                        range: 0..=1_000_000,
+                        step: 1000,
+                        width: 136.0,
+                        suffix: " lines",
+                        ..Default::default()
+                    },
+                );
+            });
+            prism_checkbox(
+                ui,
+                &mut self.preferences.console_overflow_stop,
+                "Stop logging when log overflows",
+            );
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "Tasks", |ui| {
+            let label_w = 180.0_f32;
+            let spin_w = 96.0_f32;
+            let mut task_row = |label: &str, val: &mut u32, range: std::ops::RangeInclusive<u32>, suffix: &str, tip: Option<&str>| {
+                ui.horizontal(|ui| {
+                    let lbl = ui.add_sized([label_w, 22.0], egui::Label::new(label));
+                    if let Some(tip) = tip {
+                        lbl.on_hover_text(tip);
+                    }
+                    settings_spinbox(
+                        ui,
+                        val,
+                        SpinboxSpec {
+                            range,
+                            width: spin_w,
+                            suffix,
+                            ..Default::default()
+                        },
+                    );
+                });
+            };
+            task_row("Concurrent Task Limit:", &mut self.preferences.concurrent_tasks, 1..=50, "", None);
+            task_row("Concurrent Download Limit:", &mut self.preferences.concurrent_downloads, 1..=50, "", None);
+            task_row("Network Retry Limit:", &mut self.preferences.network_retry_limit, 0..=10, "", None);
+            task_row(
+                "HTTP Timeout:",
+                &mut self.preferences.request_timeout_secs,
+                1..=600,
+                "s",
+                Some("Seconds to wait until the requests are terminated"),
+            );
+        });
+    }
+
+    pub(super) fn language_settings(&mut self, ui: &mut Ui, width: f32, height: f32) {
+        let table_h = (height - 54.0).max(140.0);
+        let col_comp = 108.0_f32;
+        let col_lang = (width - col_comp - 8.0).max(120.0);
+        let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
+        let (base_bg, alt_bg) = Self::prism_base_colors(ui.visuals());
+
+        settings_table_frame(
+            ui,
+            TableFrameSpec {
+                id_salt: "language_table",
+                width,
+                height: table_h,
+                headers: &[("Language", col_lang), ("Completeness", col_comp)],
+                empty_hint: None,
+                row_count: LANGUAGES.len(),
+            },
+            |ui, idx, row_w| {
+                let (name, pct) = LANGUAGES[idx];
+                let is_selected = self.preferences.language == name;
+                let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 22.0), Sense::click());
+                let bg = if is_selected {
+                    highlight_bg
+                } else if resp.hovered() {
+                    ui.visuals().widgets.hovered.bg_fill
+                } else if idx % 2 == 1 {
+                    alt_bg
+                } else {
+                    base_bg
+                };
+                ui.painter().rect_filled(rect, 0.0, bg);
+                let fg = if is_selected { highlight_fg } else { ui.visuals().text_color() };
+                ui.painter().text(
+                    pos2(rect.left() + 6.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    name,
+                    FontId::proportional(12.0),
+                    fg,
+                );
+                ui.painter().text(
+                    pos2(rect.left() + col_lang + 6.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    pct,
+                    FontId::proportional(12.0),
+                    fg,
+                );
+                if resp.clicked() {
+                    self.preferences.language = name.into();
+                }
+            },
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label("Don't see your language or the quality is poor?");
+            let _ = ui.hyperlink_to("Help us with translations!", "https://crowdin.com/project/prismlauncher");
+        });
+        ui.add_space(4.0);
+        prism_checkbox(
+            ui,
+            &mut self.preferences.use_system_locale,
+            "Use system regional standards",
+        );
+    }
+
+    pub(super) fn appearance_settings(&mut self, ui: &mut Ui) {
+        settings_group_box(ui, "", |ui| {
+            let inner_w = ui.available_width();
+            let label_w = 52.0_f32;
+            let btn_w = 92.0_f32;
+            let combo_w = (inner_w - label_w - btn_w - 16.0).max(140.0);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_sized([label_w, 22.0], egui::Label::new("Theme:"));
+                egui::ComboBox::from_id_salt("app_theme")
+                    .selected_text(&self.preferences.theme_name)
+                    .width(combo_w)
+                    .show_ui(ui, |ui| {
+                        for opt in &["Windows 11", "Dark", "Light", "System"] {
+                            if ui
+                                .selectable_value(&mut self.preferences.theme_name, (*opt).into(), *opt)
+                                .clicked()
+                            {
+                                self.preferences.theme = match *opt {
+                                    "Light" => Theme::Light,
+                                    "Dark" | "Windows 11" => Theme::Dark,
+                                    _ => Theme::System,
+                                };
+                                self.apply_theme(ui.ctx());
+                            }
+                        }
+                    });
+                if ui.add_sized([btn_w, 22.0], egui::Button::new("Open Folder")).clicked() {
+                    self.open_subfolder("themes");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_sized([label_w, 22.0], egui::Label::new("Icons:"));
+                let mut icons_changed = false;
+                egui::ComboBox::from_id_salt("app_icons")
+                    .selected_text(&self.preferences.icon_theme)
+                    .width(combo_w)
+                    .show_ui(ui, |ui| {
+                        for opt in &[
+                            "Simple (Colored)",
+                            "Breeze Dark",
+                            "Breeze Light",
+                            "Flat",
+                            "Flat White",
+                            "pe_blue",
+                            "pe_colored",
+                            "pe_dark",
+                            "pe_light",
+                        ] {
+                            icons_changed |= ui
+                                .selectable_value(&mut self.preferences.icon_theme, (*opt).into(), *opt)
+                                .changed();
+                        }
+                    });
+                if icons_changed {
+                    self.artwork.set_icon_theme(ui.ctx(), &self.preferences.icon_theme);
+                }
+                if ui.add_sized([btn_w, 22.0], egui::Button::new("Open Folder")).clicked() {
+                    self.open_subfolder("iconthemes");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(label_w + 6.0);
+                if ui.add_sized([btn_w, 22.0], egui::Button::new("Reload All")).clicked() {
+                    self.artwork.clear_custom_cache();
+                    self.apply_theme(ui.ctx());
+                    self.flash = "Reloaded themes and icons.".into();
+                }
+            });
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Console Font:");
+                egui::ComboBox::from_id_salt("console_font")
+                    .selected_text(&self.preferences.console_font)
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        for font in &["Courier New", "Consolas", "Cascadia Code", "Lucida Console"] {
+                            ui.selectable_value(&mut self.preferences.console_font, (*font).into(), *font);
+                        }
+                    });
+                settings_spinbox(
+                    ui,
+                    &mut self.preferences.console_font_size,
+                    SpinboxSpec {
+                        range: 5..=16,
+                        width: 58.0,
+                        ..Default::default()
+                    },
+                );
+            });
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "Preview", |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for icon in &[
+                    "new",
+                    "centralmods",
+                    "viewfolder",
+                    "launch",
+                    "copy",
+                    "export",
+                    "delete",
+                    "about",
+                    "settings",
+                    "cat",
+                ] {
+                    self.artwork.glyph(ui, icon, 18.0);
+                }
+            });
+            ui.add_space(6.0);
+            let console_width = (ui.available_width() - 4.0).max(240.0);
+            appearance_preview::console_with_font(
+                ui,
+                console_width,
+                &self.preferences.console_font,
+                self.preferences.console_font_size as f32,
+            );
+        });
+    }
+
+    pub(super) fn minecraft_settings(&mut self, ui: &mut Ui, width: f32, height: f32) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        settings_tab_bar(
+            ui,
+            &mut self.minecraft_subtab,
+            &[
+                (MinecraftSubTab::General, "General"),
+                (MinecraftSubTab::Tweaks, "Tweaks"),
+                (MinecraftSubTab::CustomCommands, "Custom Commands"),
+                (MinecraftSubTab::EnvironmentVariables, "Environment Variables"),
+            ],
+            width,
+        );
+        let pane_h = (height - 25.0).max(120.0);
+        settings_tab_pane(ui, width, pane_h, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            let inner_h = ui.available_height().max(100.0);
+            let inner_w = ui.available_width().max(100.0);
+            match self.minecraft_subtab {
+                MinecraftSubTab::General => {
+                    settings_scroll_frame(ui, "mc_general_scroll", inner_w, inner_h, |ui| {
+                        settings_group_box(ui, "Game Window", |ui| {
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.start_maximized,
+                                "Start Minecraft maximized",
+                            );
+                            if self.preferences.start_maximized {
+                                let warn = if ui.visuals().dark_mode {
+                                    Color32::from_rgb(245, 194, 17)
+                                } else {
+                                    Color32::from_rgb(166, 108, 0)
+                                };
+                                ui.colored_label(
+                                    warn,
+                                    "Warning: The maximized option may not be fully supported on all Minecraft versions.",
+                                );
+                            }
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Window Size:");
+                                settings_spinbox(
+                                    ui,
+                                    &mut self.preferences.window_width,
+                                    SpinboxSpec {
+                                        range: 1..=65_536,
+                                        width: 76.0,
+                                        ..Default::default()
+                                    },
+                                );
+                                ui.label("×");
+                                settings_spinbox(
+                                    ui,
+                                    &mut self.preferences.window_height,
+                                    SpinboxSpec {
+                                        range: 1..=65_536,
+                                        width: 76.0,
+                                        ..Default::default()
+                                    },
+                                );
+                                ui.label("pixels");
+                            });
+                            ui.add_space(4.0);
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.hide_launcher_on_launch,
+                                "When the game window opens, hide the launcher",
+                            );
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.quit_launcher_on_close,
+                                "When the game window closes, quit the launcher",
+                            );
+                        });
+                        ui.add_space(8.0);
+                        settings_group_box(ui, "Console Window", |ui| {
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.show_console_on_launch,
+                                "When the game is launched, show the console window",
+                            );
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.show_console_on_crash,
+                                "When the game crashes, show the console window",
+                            );
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.hide_console_on_quit,
+                                "When the game quits, hide the console window",
+                            );
+                        });
+                        ui.add_space(8.0);
+                        settings_group_box(ui, "Game Time", |ui| {
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.show_time_spent,
+                                "Show time spent playing instances",
+                            );
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.record_time_spent,
+                                "Record time spent playing instances",
+                            );
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.show_total_time,
+                                "Show the total time played across instances",
+                            );
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.durations_in_hours,
+                                "Always show durations in hours",
+                            );
+                        });
+                    });
+                }
+                MinecraftSubTab::Tweaks => {
+                    settings_scroll_frame(ui, "mc_tweaks_scroll", inner_w, inner_h, |ui| {
+                        settings_group_box(ui, "Legacy Tweaks", |ui| {
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.online_fixes,
+                                "Enable online fixes (experimental)",
+                            )
+                            .on_hover_text("Emulates usages of old online services which are no longer operating. Current fixes include: skin and online mode support.");
+                        });
+                        ui.add_space(8.0);
+                        settings_group_box(ui, "Native Libraries", |ui| {
+                            let label_w = 134.0_f32;
+                            let btn_w = 74.0_f32;
+                            let field_w = (ui.available_width() - label_w - btn_w - 14.0).max(100.0);
+                            let native_row = |ui: &mut Ui,
+                                              check_label: &str,
+                                              enabled: &mut bool,
+                                              path_label: &str,
+                                              path: &mut String,
+                                              hint: &str| {
+                                prism_checkbox(ui, enabled, check_label);
+                                ui.add_enabled_ui(*enabled, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([label_w, 22.0], egui::Label::new(path_label));
+                                        ui.add_sized(
+                                            [field_w, 22.0],
+                                            egui::TextEdit::singleline(path).hint_text(hint),
+                                        );
+                                        if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
+                                            && let Some(picked) = rfd::FileDialog::new().pick_file()
+                                        {
+                                            *path = picked.to_string_lossy().into_owned();
+                                        }
+                                    });
+                                });
+                            };
+                            native_row(
+                                ui,
+                                "Use system installation of GLFW",
+                                &mut self.preferences.use_native_glfw,
+                                "GLFW library path:",
+                                &mut self.preferences.glfw_path,
+                                "Path to GLFW library file",
+                            );
+                            ui.add_space(4.0);
+                            native_row(
+                                ui,
+                                "Use system installation of OpenAL",
+                                &mut self.preferences.use_native_openal,
+                                "OpenAL library path:",
+                                &mut self.preferences.openal_path,
+                                "Path to OpenAL library file",
+                            );
+                            ui.add_space(4.0);
+                            native_row(
+                                ui,
+                                "Use system installation of SDL",
+                                &mut self.preferences.use_native_sdl,
+                                "SDL library path:",
+                                &mut self.preferences.sdl_path,
+                                "Path to SDL library file",
+                            );
+                        });
+                        ui.add_space(8.0);
+                        settings_group_box(ui, "Performance", |ui| {
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.use_discrete_gpu,
+                                "Use discrete GPU",
+                            )
+                            .on_hover_text("Use the discrete GPU instead of the primary GPU.");
+                            prism_checkbox(ui, &mut self.preferences.use_zink, "Use Zink")
+                                .on_hover_text("Use Zink, a Mesa OpenGL driver that implements OpenGL on top of Vulkan. Performance may vary depending on the situation.");
+                        });
+                    });
+                }
+                MinecraftSubTab::CustomCommands => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("mc_commands_scroll")
+                        .max_height(inner_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.global_custom_commands(ui));
+                }
+                MinecraftSubTab::EnvironmentVariables => {
+                    ui.horizontal(|ui| {
+                        let btn_size = vec2(74.0, 22.0);
+                        if ui.add(egui::Button::new("Add").min_size(btn_size)).clicked() {
+                            self.preferences.env_vars.push(("ENV_VAR".into(), "value".into()));
+                            self.selected_env_var_idx = Some(self.preferences.env_vars.len() - 1);
+                        }
+                        let can_remove = self
+                            .selected_env_var_idx
+                            .is_some_and(|i| i < self.preferences.env_vars.len());
+                        if ui
+                            .add_enabled(can_remove, egui::Button::new("Remove").min_size(btn_size))
+                            .clicked()
+                            && let Some(idx) = self.selected_env_var_idx.take()
+                            && idx < self.preferences.env_vars.len()
+                        {
+                            self.preferences.env_vars.remove(idx);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.preferences.env_vars.is_empty(),
+                                    egui::Button::new("Clear").min_size(btn_size),
+                                )
+                                .clicked()
+                            {
+                                self.preferences.env_vars.clear();
+                                self.selected_env_var_idx = None;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let table_h = (inner_h - 28.0).max(100.0);
+                    let col_name = 175.0_f32;
+                    let col_val = (inner_w - col_name - 8.0).max(120.0);
+                    let (highlight_bg, _) = Self::prism_highlight_colors(ui.visuals());
+                    let (base_bg, alt_bg) = Self::prism_base_colors(ui.visuals());
+                    let env_len = self.preferences.env_vars.len();
+                    settings_table_frame(
+                        ui,
+                        TableFrameSpec {
+                            id_salt: "env_vars_table",
+                            width: inner_w,
+                            height: table_h,
+                            headers: &[("Name", col_name), ("Value", col_val)],
+                            empty_hint: Some("No environment variables configured."),
+                            row_count: env_len,
+                        },
+                        |ui, idx, row_w| {
+                            let is_sel = self.selected_env_var_idx == Some(idx);
+                            let bg = if is_sel {
+                                highlight_bg.gamma_multiply(0.25)
+                            } else if idx % 2 == 1 {
+                                alt_bg
+                            } else {
+                                base_bg
+                            };
+                            let (k, v) = &mut self.preferences.env_vars[idx];
+                            egui::Frame::new().fill(bg).inner_margin(Margin::symmetric(2, 1)).show(ui, |ui| {
+                                ui.set_width((row_w - 6.0).max(80.0));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let r1 = ui.add_sized([col_name - 8.0, 20.0], egui::TextEdit::singleline(k));
+                                    let r2 = ui.add_sized([col_val - 12.0, 20.0], egui::TextEdit::singleline(v));
+                                    if r1.gained_focus() || r2.gained_focus() || r1.clicked() || r2.clicked() {
+                                        self.selected_env_var_idx = Some(idx);
+                                    }
+                                });
+                            });
+                        },
+                    );
+                }
+            }
+        });
+    }
+
+    pub(super) fn java_settings(&mut self, ui: &mut Ui, width: f32, height: f32) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        settings_tab_bar(
+            ui,
+            &mut self.java_subtab,
+            &[
+                (JavaSubTab::General, "General"),
+                (JavaSubTab::Installations, "Installations"),
+            ],
+            width,
+        );
+        let pane_h = (height - 25.0).max(120.0);
+        settings_tab_pane(ui, width, pane_h, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            let inner_h = ui.available_height().max(100.0);
+            let inner_w = ui.available_width().max(100.0);
+            match self.java_subtab {
+                JavaSubTab::General => {
+                    settings_scroll_frame(ui, "java_general_scroll", inner_w, inner_h, |ui| {
+                        settings_group_box(ui, "Java Installation", |ui| {
+                            ui.label("Java Executable");
+                            if ui
+                                .add(egui::TextEdit::singleline(&mut self.preferences.java).desired_width(ui.available_width()))
+                                .changed()
+                            {
+                                self.java_test_request = None;
+                                self.java_test_status = None;
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new("Detect").min_size(vec2(75.0, 22.0))).clicked() {
+                                    self.start_java_discovery(ui.ctx());
+                                    self.java_subtab = JavaSubTab::Installations;
+                                }
+                                if ui.add(egui::Button::new("Browse").min_size(vec2(75.0, 22.0))).clicked()
+                                    && let Some(picked) = rfd::FileDialog::new().pick_file()
+                                {
+                                    self.preferences.java = picked.to_string_lossy().into_owned();
+                                    self.java_test_request = None;
+                                    self.java_test_status = None;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.skip_java_checks,
+                                "Skip Java compatibility checks",
+                            );
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.skip_java_wizard,
+                                "Skip Java setup prompt on startup",
+                            );
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.autodetect_java,
+                                "Auto-detect Java version",
+                            );
+                            ui.add_enabled_ui(self.preferences.autodetect_java, |ui| {
+                                if !self.preferences.autodetect_java {
+                                    self.preferences.autodownload_java = false;
+                                }
+                                prism_checkbox(
+                                    ui,
+                                    &mut self.preferences.autodownload_java,
+                                    "Auto-download Mojang Java",
+                                )
+                                .on_hover_text("Automatically downloads and selects the Java build recommended by Mojang.");
+                            });
+                            ui.add_space(4.0);
+                            ui.add_enabled_ui(self.preferences.autodetect_java, |ui| {
+                                settings_group_box(ui, "Pinned Java Installations", |ui| {
+                                    let label_w = 58.0_f32;
+                                    let btn_w = 66.0_f32;
+                                    let field_w = (ui.available_width() - label_w - btn_w * 2.0 - 18.0).max(80.0);
+                                    for major in [8_u32, 17, 21, 25] {
+                                        let key = major.to_string();
+                                        let mut path = self
+                                            .preferences
+                                            .pinned_java_paths
+                                            .get(&key)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.add_sized([label_w, 22.0], egui::Label::new(format!("Java {major}:")));
+                                            if ui.add_sized([field_w, 22.0], egui::TextEdit::singleline(&mut path)).changed() {
+                                                if path.trim().is_empty() {
+                                                    self.preferences.pinned_java_paths.remove(&key);
+                                                } else {
+                                                    self.preferences.pinned_java_paths.insert(key.clone(), path.clone());
+                                                }
+                                            }
+                                            if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
+                                                && let Some(picked) = rfd::FileDialog::new().pick_file()
+                                            {
+                                                self.preferences.pinned_java_paths.insert(
+                                                    key.clone(),
+                                                    picked.to_string_lossy().into_owned(),
+                                                );
+                                            }
+                                            if ui.add_sized([btn_w, 22.0], egui::Button::new("Detect")).clicked() {
+                                                self.start_java_discovery(ui.ctx());
+                                                self.java_subtab = JavaSubTab::Installations;
+                                            }
+                                        });
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        self.java_test_request.is_none(),
+                                        egui::Button::new("Test Settings").min_size(vec2(105.0, 22.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    let id = self.start_java_test(ui.ctx(), self.preferences.launch_settings());
+                                    self.java_test_request = Some(id);
+                                    self.java_test_status = None;
+                                }
+                            });
+                            if self.java_test_request.is_some() {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Testing Java…");
+                                });
+                            } else if let Some(status) = &self.java_test_status {
+                                ui.add_space(2.0);
+                                let color = if self.java_test_ok {
+                                    if ui.visuals().dark_mode {
+                                        Color32::from_rgb(120, 210, 120)
+                                    } else {
+                                        Color32::from_rgb(24, 128, 56)
+                                    }
+                                } else {
+                                    ui.visuals().error_fg_color
+                                };
+                                ui.colored_label(color, status);
+                            }
+                        });
+                        ui.add_space(8.0);
+                        settings_group_box(ui, "Memory", |ui| {
+                            let settings = self.preferences.launch_settings();
+                            let mut max = self.preferences.max_mb.unwrap_or(settings.max_mb).clamp(8, 1_048_576);
+                            let mut min = self.preferences.min_mb.unwrap_or(settings.min_mb).clamp(8, 1_048_576);
+                            let mut permgen = self.preferences.permgen_mb.unwrap_or(128).clamp(4, 1_048_576);
+                            let label_w = 175.0_f32;
+                            ui.horizontal(|ui| {
+                                ui.add_sized([label_w, 22.0], egui::Label::new("Minimum Memory Usage:"));
+                                if settings_spinbox(
+                                    ui,
+                                    &mut min,
+                                    SpinboxSpec {
+                                        range: 8..=1_048_576,
+                                        step: 128,
+                                        width: 118.0,
+                                        suffix: " MiB",
+                                        ..Default::default()
+                                    },
+                                ) {
+                                    self.preferences.min_mb = Some(min);
+                                    self.java_test_request = None;
+                                    self.java_test_status = None;
+                                }
+                                ui.label("(-Xms)");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([label_w, 22.0], egui::Label::new("Maximum Memory Usage:"));
+                                if settings_spinbox(
+                                    ui,
+                                    &mut max,
+                                    SpinboxSpec {
+                                        range: 8..=1_048_576,
+                                        step: 128,
+                                        width: 118.0,
+                                        suffix: " MiB",
+                                        ..Default::default()
+                                    },
+                                ) {
+                                    self.preferences.max_mb = Some(max);
+                                    self.java_test_request = None;
+                                    self.java_test_status = None;
+                                }
+                                ui.label("(-Xmx)");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([label_w, 22.0], egui::Label::new("PermGen Size:"));
+                                if settings_spinbox(
+                                    ui,
+                                    &mut permgen,
+                                    SpinboxSpec {
+                                        range: 4..=1_048_576,
+                                        step: 8,
+                                        width: 118.0,
+                                        suffix: " MiB",
+                                        ..Default::default()
+                                    },
+                                ) {
+                                    self.preferences.permgen_mb = Some(permgen);
+                                }
+                                ui.label("(-XX:PermSize)");
+                            });
+                            ui.add_space(4.0);
+                            prism_checkbox(
+                                ui,
+                                &mut self.preferences.warn_low_memory,
+                                "Warn when there is not enough free memory",
+                            );
+                            if max < min {
+                                let warn = if ui.visuals().dark_mode {
+                                    Color32::from_rgb(245, 194, 17)
+                                } else {
+                                    Color32::from_rgb(166, 108, 0)
+                                };
+                                ui.colored_label(
+                                    warn,
+                                    "Your maximum memory allocation is below the minimum memory allocation.",
+                                );
+                            }
+                        });
+                        ui.add_space(8.0);
+                        settings_group_box(ui, "Java Arguments", |ui| {
+                            if ui
+                                .add(
+                                    egui::TextEdit::multiline(&mut self.preferences.jvm_args)
+                                        .desired_rows(3)
+                                        .desired_width(ui.available_width()),
+                                )
+                                .changed()
+                            {
+                                self.java_test_request = None;
+                                self.java_test_status = None;
+                            }
+                        });
+                    });
+                }
+                JavaSubTab::Installations => self.java_installations(ui),
+            }
+        });
+    }
+
+    pub(super) fn account_settings(&mut self, ui: &mut Ui, width: f32, height: f32) {
+        let btn_col_w = 102.0_f32;
+        let table_w = (width - btn_col_w - 6.0).max(180.0);
+        let offline_panel_h = if self.show_offline_account_input { 84.0 } else { 0.0 };
+        let table_h = (height - offline_panel_h).max(120.0);
+        let col_type = 54.0_f32;
+        let col_status = 60.0_f32;
+        let col_user = (table_w - col_type - col_status - 8.0).max(90.0);
+        let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
+        let (base_bg, alt_bg) = Self::prism_base_colors(ui.visuals());
+        let dark = ui.visuals().dark_mode;
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.vertical(|ui| {
+                ui.set_width(table_w);
+                ui.set_max_width(table_w);
+                let active_uuid = self.preferences.active_account.clone();
+                let acct_len = self.accounts.len();
+                let mut toggle_default_uuid: Option<String> = None;
+                let mut set_default_uuid: Option<String> = None;
+                settings_table_frame(
+                    ui,
+                    TableFrameSpec {
+                        id_salt: "accounts_table",
+                        width: table_w,
+                        height: table_h,
+                        headers: &[
+                            ("Username", col_user),
+                            ("Type", col_type),
+                            ("Status", col_status),
+                        ],
+                        empty_hint: Some("Welcome!\nIf you're new here, select \"Add Offline\" to add an offline account."),
+                        row_count: acct_len,
+                    },
+                    |ui, idx, row_w| {
+                        let account = &self.accounts[idx];
+                        let is_sel = self.selected_account_idx == Some(idx);
+                        let is_default = active_uuid == account.uuid;
+                        let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 24.0), Sense::click());
+                        let bg = if is_sel {
+                            highlight_bg
+                        } else if resp.hovered() {
+                            ui.visuals().widgets.hovered.bg_fill
+                        } else if idx % 2 == 1 {
+                            alt_bg
+                        } else {
+                            base_bg
+                        };
+                        ui.painter().rect_filled(rect, 0.0, bg);
+
+                        let check_rect = egui::Rect::from_min_size(
+                            pos2(rect.min.x + 6.0, rect.center().y - 6.5),
+                            vec2(13.0, 13.0),
+                        );
+                        let check_resp = ui.interact(
+                            check_rect.expand(2.0),
+                            ui.make_persistent_id(("acct_default_check", idx)),
+                            Sense::click(),
+                        );
+                        let p = ui.painter();
+                        if is_default {
+                            p.rect_filled(check_rect, 2.0, highlight_bg);
+                            p.rect_stroke(
+                                check_rect,
+                                2.0,
+                                Stroke::new(1.0_f32, highlight_bg),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.line_segment(
+                                [check_rect.left_top() + vec2(3.0, 6.8), check_rect.left_top() + vec2(5.6, 9.6)],
+                                Stroke::new(1.8_f32, Color32::BLACK),
+                            );
+                            p.line_segment(
+                                [check_rect.left_top() + vec2(5.6, 9.6), check_rect.left_top() + vec2(10.2, 3.6)],
+                                Stroke::new(1.8_f32, Color32::BLACK),
+                            );
+                        } else {
+                            let outline = if check_resp.hovered() {
+                                highlight_bg
+                            } else if dark {
+                                Color32::from_rgb(132, 132, 132)
+                            } else {
+                                Color32::from_rgb(120, 120, 120)
+                            };
+                            p.rect_filled(check_rect, 2.0, base_bg);
+                            p.rect_stroke(
+                                check_rect,
+                                2.0,
+                                Stroke::new(1.0_f32, outline),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+
+                        let fg = if is_sel { highlight_fg } else { ui.visuals().text_color() };
+                        if let Some(texture) = self.artwork.glyphs.get("accounts") {
+                            let icon_rect = egui::Rect::from_center_size(
+                                pos2(rect.min.x + 32.0, rect.center().y),
+                                vec2(16.0, 16.0),
+                            );
+                            ui.painter().image(
+                                texture.id(),
+                                icon_rect,
+                                egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        let name_clip = egui::Rect::from_min_max(
+                            pos2(rect.min.x + 44.0, rect.top()),
+                            pos2((rect.min.x + col_user - 4.0).max(rect.min.x + 44.0), rect.bottom()),
+                        );
+                        let font = FontId::proportional(12.0);
+                        ui.painter().with_clip_rect(name_clip).text(
+                            pos2(rect.min.x + 44.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &account.username,
+                            font.clone(),
+                            fg,
+                        );
+                        ui.painter().with_clip_rect(rect).text(
+                            pos2(rect.min.x + col_user + 6.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            "Offline",
+                            font.clone(),
+                            fg,
+                        );
+                        ui.painter().with_clip_rect(rect).text(
+                            pos2(rect.min.x + col_user + col_type + 6.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            "Ready",
+                            font,
+                            fg,
+                        );
+                        if check_resp.clicked() {
+                            toggle_default_uuid = Some(if is_default { String::new() } else { account.uuid.clone() });
+                            self.selected_account_idx = Some(idx);
+                        } else if resp.clicked() {
+                            self.selected_account_idx = Some(idx);
+                        }
+                        if resp.double_clicked() {
+                            set_default_uuid = Some(account.uuid.clone());
+                        }
+                    },
+                );
+                if let Some(uuid) = toggle_default_uuid.or(set_default_uuid) {
+                    self.set_active_account(uuid);
+                }
+                if self.show_offline_account_input {
+                    ui.add_space(6.0);
+                    settings_group_box(ui, "Add Offline Account", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Username:");
+                            let field_w = (ui.available_width() - 190.0).max(110.0);
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut self.offline_name_input).desired_width(field_w),
+                            );
+                            let enter = pressed_enter(ui, &edit);
+                            if (ui.add(egui::Button::new("Add").min_size(vec2(56.0, 22.0))).clicked() || enter)
+                                && !self.offline_name_input.trim().is_empty()
+                            {
+                                match auth::add_offline(&self.store.root, &self.offline_name_input) {
+                                    Ok(acc) => {
+                                        self.load_accounts();
+                                        if self.accounts.len() == 1
+                                            && self.accounts[0].uuid == acc.uuid
+                                            && self.preferences.active_account.is_empty()
+                                        {
+                                            self.set_active_account(acc.uuid);
+                                        }
+                                        self.offline_name_input.clear();
+                                        self.show_offline_account_input = false;
+                                        self.flash = "Offline account added.".into();
+                                    }
+                                    Err(err) => self.show_error(err),
+                                }
+                            }
+                            if ui.add(egui::Button::new("Cancel").min_size(vec2(58.0, 22.0))).clicked() {
+                                self.show_offline_account_input = false;
+                            }
+                        });
+                    });
+                }
+            });
+
+            ui.vertical(|ui| {
+                ui.set_width(btn_col_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let has_selection = self
+                    .selected_account_idx
+                    .is_some_and(|i| i < self.accounts.len());
+                let can_move_up = self.selected_account_idx.is_some_and(|i| i > 0);
+                let can_move_down = self
+                    .selected_account_idx
+                    .is_some_and(|i| i + 1 < self.accounts.len());
+                let has_default = !self.preferences.active_account.is_empty();
+
+                let widebar_btn = |ui: &mut Ui, enabled: bool, label: &str| -> bool {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(btn_col_w, 24.0), Sense::click());
+                    if enabled && resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, 3.0, ui.visuals().widgets.hovered.bg_fill);
+                    }
+                    let fg = if enabled {
+                        ui.visuals().text_color()
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(12.5),
+                        fg,
+                    );
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
+                    });
+                    enabled && resp.clicked()
+                };
+
+                if widebar_btn(ui, true, "Add Offline") {
+                    self.show_offline_account_input = true;
+                }
+                if widebar_btn(ui, has_selection, "Refresh") {
+                    self.load_accounts();
+                }
+                if widebar_btn(ui, has_selection, "Remove")
+                    && let Some(idx) = self.selected_account_idx
+                    && let Some(acc) = self.accounts.get(idx)
+                {
+                    let uuid = acc.uuid.clone();
+                    match auth::remove(&self.store.root, &uuid) {
+                        Ok(()) => {
+                            self.preferences.account_order.retain(|id| *id != uuid);
+                            if self.preferences.active_account == uuid {
+                                self.set_active_account(String::new());
+                            } else {
+                                self.save_account_preferences();
+                            }
+                            self.load_accounts();
+                            self.selected_account_idx = None;
+                        }
+                        Err(err) => self.show_error(err),
+                    }
+                }
+                if widebar_btn(ui, has_selection, "Set Default")
+                    && let Some(idx) = self.selected_account_idx
+                    && let Some(acc) = self.accounts.get(idx)
+                {
+                    self.set_active_account(acc.uuid.clone());
+                }
+                if widebar_btn(ui, has_default, "No Default") {
+                    self.set_active_account(String::new());
+                }
+                if widebar_btn(ui, can_move_up, "Move Up") {
+                    self.move_selected_account(-1);
+                }
+                if widebar_btn(ui, can_move_down, "Move Down") {
+                    self.move_selected_account(1);
+                }
+                ui.add_space(2.0);
+                ui.separator();
+                ui.add_space(2.0);
+                if widebar_btn(ui, true, "Manage Skins") {
+                    let folder = self.preferences.skins_folder.clone();
+                    self.open_configured_folder(&folder, "skins");
+                }
+            });
+        });
+    }
+
+    pub(super) fn services_settings(&mut self, ui: &mut Ui) {
+        settings_group_box(ui, "Pastebin Service", |ui| {
+            ui.label("Paste Service Type");
+            let paste_changed_from_initial = self
+                .settings_initial_pastebin
+                .as_deref()
+                .is_some_and(|orig| orig != self.preferences.pastebin_service);
+            let default_base = match self.preferences.pastebin_service.as_str() {
+                "0x0.st" | "nullpointer" => "https://0x0.st",
+                "hastebin" => "https://hst.sh",
+                "paste.gg" => "https://paste.gg",
+                _ => "https://api.mclo.gs",
+            };
+            egui::ComboBox::from_id_salt("paste_type")
+                .selected_text(&self.preferences.pastebin_service)
+                .width(160.0)
+                .show_ui(ui, |ui| {
+                    for opt in &["mclo.gs", "0x0.st", "paste.gg", "hastebin"] {
+                        ui.selectable_value(&mut self.preferences.pastebin_service, (*opt).into(), *opt);
+                    }
+                    if !["mclo.gs", "0x0.st", "paste.gg", "hastebin"]
+                        .contains(&self.preferences.pastebin_service.as_str())
+                    {
+                        let existing = self.preferences.pastebin_service.clone();
+                        ui.selectable_value(&mut self.preferences.pastebin_service, existing.clone(), existing);
+                    }
+                });
+            ui.add_space(4.0);
+            ui.label("Base URL");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preferences.pastebin_base_url)
+                    .hint_text(default_base)
+                    .desired_width(ui.available_width()),
+            );
+            if paste_changed_from_initial && !self.preferences.pastebin_base_url.trim().is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Note: you probably want to change or clear the Base URL after changing the paste service type.")
+                        .size(11.5)
+                        .color(ui.visuals().weak_text_color()),
+                );
+            }
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "Metadata Server", |ui| {
+            ui.label("You can set this to a third-party metadata server to use patched libraries or other hacks.");
+            ui.add_space(2.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preferences.metadata_server_url)
+                    .hint_text("https://meta.prismlauncher.org/v1/")
+                    .desired_width(ui.available_width()),
+            );
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "Assets Server", |ui| {
+            ui.label("You can set this to another server if you have problems with downloading assets.");
+            ui.add_space(2.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preferences.assets_server_url)
+                    .hint_text("https://resources.download.minecraft.net/")
+                    .desired_width(ui.available_width()),
+            );
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "Legacy FML Libraries Server", |ui| {
+            ui.label("You can set this to another server if you have problems with downloading legacy FML libraries (Minecraft 1.5.2 and earlier).");
+            ui.add_space(2.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preferences.legacy_fml_libs_url)
+                    .hint_text("https://files.prismlauncher.org/fmllibs/")
+                    .desired_width(ui.available_width()),
+            );
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "User Agent", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preferences.user_agent)
+                    .hint_text("Use Default")
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(2.0);
+            ui.label("Enter a custom User Agent here. The special string $LAUNCHER_VER will be replaced with the version of the launcher.");
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "API Keys", |ui| {
+            ui.label("Modrinth");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preferences.modrinth_token)
+                    .password(true)
+                    .hint_text("Use None")
+                    .desired_width(ui.available_width()),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    RichText::new("Note: you only need to set this to access private data. Read the")
+                        .color(ui.visuals().weak_text_color()),
+                );
+                let _ = ui.hyperlink_to("documentation", "https://docs.modrinth.com/api/#authentication");
+                ui.label(RichText::new("for more information.").color(ui.visuals().weak_text_color()));
+            });
+            ui.add_space(6.0);
+
+            ui.label("CurseForge");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preferences.flame_key_override)
+                    .password(true)
+                    .hint_text("Use Default")
+                    .desired_width(ui.available_width()),
+            );
+            ui.label(
+                RichText::new("Note: you probably don't need to set this if CurseForge already works.")
+                    .color(ui.visuals().weak_text_color()),
+            );
+            prism_checkbox(
+                ui,
+                &mut self.preferences.fallback_mr_blocked_mods,
+                "Enable fallback to Modrinth for blocked mods",
+            );
+            ui.add_space(6.0);
+
+            ui.label("Technic");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preferences.technic_client_id)
+                    .hint_text("Use Default")
+                    .desired_width(ui.available_width()),
+            );
+            ui.label(
+                RichText::new("Note: you only need to set this to access private data.")
+                    .color(ui.visuals().weak_text_color()),
+            );
+        });
+    }
+
+    pub(super) fn curseforge_client(&self) -> Result<CurseForgeClient> {
+        let key = self.preferences.flame_key_override.trim();
+        if key.is_empty() {
+            CurseForgeClient::from_config()
+        } else {
+            CurseForgeClient::new(key)
+        }
+    }
+
+    pub(super) fn tools_settings(&mut self, ui: &mut Ui) {
+        settings_group_box(ui, "Editors", |ui| {
+            ui.label("Text Editor");
+            let inner_w = ui.available_width();
+            let btn_w = 75.0_f32;
+            let field_w = (inner_w - btn_w - 8.0).max(120.0);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [field_w, 22.0],
+                    egui::TextEdit::singleline(&mut self.preferences.text_editor_path),
+                );
+                if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
+                    && let Some(picked) = rfd::FileDialog::new().pick_file()
+                {
+                    self.preferences.text_editor_path = picked.to_string_lossy().into_owned();
+                }
+            });
+            ui.label(
+                RichText::new("Used to edit component JSON files.")
+                    .color(ui.visuals().weak_text_color()),
+            );
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "Profilers", |ui| {
+            ui.label("Profilers are accessible through the Launch dropdown menu.");
+            ui.add_space(4.0);
+            let label_w = 68.0_f32;
+            let btn_w = 75.0_f32;
+            let field_w = (ui.available_width() - label_w - btn_w - 14.0).max(110.0);
+
+            ui.horizontal(|ui| {
+                ui.add_sized([label_w, 22.0], egui::Label::new("JProfiler"));
+                ui.add_sized(
+                    [field_w, 22.0],
+                    egui::TextEdit::singleline(&mut self.preferences.jprofiler_path),
+                );
+                if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
+                    && let Some(picked) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.preferences.jprofiler_path = picked.to_string_lossy().into_owned();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(label_w + 6.0);
+                if ui.add_sized([btn_w, 22.0], egui::Button::new("Check")).clicked() {
+                    self.flash = check_tool_path("JProfiler", &self.preferences.jprofiler_path);
+                }
+                ui.add_space(6.0);
+                let _ = ui.hyperlink_to(
+                    "JProfiler Website",
+                    "https://www.ej-technologies.com/products/jprofiler/overview.html",
+                );
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.add_sized([label_w, 22.0], egui::Label::new("VisualVM"));
+                ui.add_sized(
+                    [field_w, 22.0],
+                    egui::TextEdit::singleline(&mut self.preferences.visualvm_path),
+                );
+                if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
+                    && let Some(picked) = rfd::FileDialog::new().pick_file()
+                {
+                    self.preferences.visualvm_path = picked.to_string_lossy().into_owned();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(label_w + 6.0);
+                if ui.add_sized([btn_w, 22.0], egui::Button::new("Check")).clicked() {
+                    self.flash = check_tool_path("VisualVM", &self.preferences.visualvm_path);
+                }
+                ui.add_space(6.0);
+                let _ = ui.hyperlink_to("VisualVM Website", "https://visualvm.github.io/");
+            });
+        });
+        ui.add_space(8.0);
+        settings_group_box(ui, "World Tools", |ui| {
+            ui.label(
+                "Custom tools launchable on worlds from the instance Worlds menu. \
+                Command supports the ${WORLD_PATH} placeholder.",
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new("Add").min_size(vec2(75.0, 22.0))).clicked() {
+                    self.preferences.world_tools.push((String::new(), String::new()));
+                    self.selected_world_tool_idx = Some(self.preferences.world_tools.len() - 1);
+                }
+                let can_remove = self
+                    .selected_world_tool_idx
+                    .is_some_and(|i| i < self.preferences.world_tools.len());
+                if ui
+                    .add_enabled(can_remove, egui::Button::new("Remove").min_size(vec2(75.0, 22.0)))
+                    .clicked()
+                    && let Some(idx) = self.selected_world_tool_idx.take()
+                    && idx < self.preferences.world_tools.len()
+                {
+                    self.preferences.world_tools.remove(idx);
+                }
+            });
+            ui.add_space(4.0);
+            let table_w = ui.available_width().max(160.0);
+            let col_browse = 36.0_f32;
+            let col_name = 136.0_f32;
+            let col_cmd = (table_w - col_name - col_browse - 8.0).max(100.0);
+            let (highlight_bg, _) = Self::prism_highlight_colors(ui.visuals());
+            let (base_bg, alt_bg) = Self::prism_base_colors(ui.visuals());
+            let tool_len = self.preferences.world_tools.len();
+            settings_table_frame(
+                ui,
+                TableFrameSpec {
+                    id_salt: "world_tools_table",
+                    width: table_w,
+                    height: 128.0,
+                    headers: &[("Name", col_name), ("Command", col_cmd), ("", col_browse)],
+                    empty_hint: Some("No world tools configured."),
+                    row_count: tool_len,
+                },
+                |ui, idx, row_w| {
+                    let is_sel = self.selected_world_tool_idx == Some(idx);
+                    let bg = if is_sel {
+                        highlight_bg.gamma_multiply(0.25)
+                    } else if idx % 2 == 1 {
+                        alt_bg
+                    } else {
+                        base_bg
+                    };
+                    let (name, cmd) = &mut self.preferences.world_tools[idx];
+                    egui::Frame::new().fill(bg).inner_margin(Margin::symmetric(2, 1)).show(ui, |ui| {
+                        ui.set_width((row_w - 6.0).max(80.0));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let r1 = ui.add_sized([col_name - 6.0, 20.0], egui::TextEdit::singleline(name));
+                            let r2 = ui.add_sized([col_cmd - 10.0, 20.0], egui::TextEdit::singleline(cmd));
+                            if r1.gained_focus() || r2.gained_focus() || r1.clicked() || r2.clicked() {
+                                self.selected_world_tool_idx = Some(idx);
+                            }
+                            if ui.add_sized([30.0, 20.0], egui::Button::new("...")).clicked()
+                                && let Some(picked) = rfd::FileDialog::new().pick_file()
+                            {
+                                *cmd = format!("{} ${{WORLD_PATH}}", picked.to_string_lossy());
+                                if name.trim().is_empty()
+                                    && let Some(stem) = picked.file_stem()
+                                {
+                                    *name = stem.to_string_lossy().into_owned();
+                                }
+                            }
+                        });
+                    });
+                },
+            );
+        });
+    }
+
+    pub(super) fn proxy_settings(&mut self, ui: &mut Ui) {
+        ui.label("This only applies to the launcher. Minecraft does not accept proxy settings.");
+        ui.add_space(4.0);
+        settings_group_box(ui, "Type", |ui| {
+            for (val, label, tip) in [
+                (
+                    "Use system settings",
+                    "Use system settings",
+                    Some("Uses your system's default proxy settings."),
+                ),
+                ("None", "None", None),
+                ("SOCKS5", "SOCKS5", None),
+                ("HTTP", "HTTP", None),
+            ] {
+                let mut current = self.preferences.proxy_type.as_str();
+                let resp = prism_radio(ui, &mut current, val, label);
+                if let Some(tip) = tip {
+                    resp.on_hover_text(tip);
+                }
+                if current != self.preferences.proxy_type {
+                    self.preferences.proxy_type = val.into();
+                }
+            }
+        });
+        ui.add_space(8.0);
+        let enable_editing = matches!(self.preferences.proxy_type.as_str(), "SOCKS5" | "HTTP");
+        ui.add_enabled_ui(enable_editing, |ui| {
+            settings_group_box(ui, "Address and Port", |ui| {
+                let inner_w = ui.available_width();
+                let port_w = 82.0_f32;
+                let addr_w = (inner_w - port_w - 8.0).max(160.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [addr_w, 22.0],
+                        egui::TextEdit::singleline(&mut self.preferences.proxy_addr).hint_text("127.0.0.1"),
+                    );
+                    let mut port = u32::from(self.preferences.proxy_port);
+                    if settings_spinbox(
+                        ui,
+                        &mut port,
+                        SpinboxSpec {
+                            range: 0..=65_535,
+                            width: port_w,
+                            ..Default::default()
+                        },
+                    ) {
+                        self.preferences.proxy_port = port as u16;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            settings_group_box(ui, "Authentication", |ui| {
+                let label_w = 82.0_f32;
+                let field_w = (ui.available_width() - label_w - 8.0).max(140.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized([label_w, 22.0], egui::Label::new("Username:"));
+                    ui.add_sized([field_w, 22.0], egui::TextEdit::singleline(&mut self.preferences.proxy_user));
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([label_w, 22.0], egui::Label::new("Password:"));
+                    ui.add_sized(
+                        [field_w, 22.0],
+                        egui::TextEdit::singleline(&mut self.preferences.proxy_pass).password(true),
+                    );
+                });
+                ui.add_space(2.0);
+                ui.label("Note: Proxy username and password are stored in plain text inside the launcher's configuration file!");
+            });
+        });
+    }
+
+}

@@ -41,7 +41,8 @@ pub(crate) fn valid_demo_name(name: &str, allow_invalid: bool) -> bool {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')))
 }
 
-pub(crate) fn demo_session(name: &str) -> Session {
+/// Builds an offline Minecraft session from a player name using the standard offline UUID.
+pub(crate) fn offline_session(name: &str) -> Session {
     let mut digest: [u8; 16] = Md5::digest(format!("OfflinePlayer:{name}")).into();
     digest[6] = (digest[6] & 0x0f) | 0x30;
     digest[8] = (digest[8] & 0x3f) | 0x80;
@@ -49,6 +50,10 @@ pub(crate) fn demo_session(name: &str) -> Session {
         username: name.to_owned(),
         uuid: Uuid::from_bytes(digest).simple().to_string(),
     }
+}
+
+pub(crate) fn demo_session(name: &str) -> Session {
+    offline_session(name)
 }
 
 pub fn remove(root: &Path, uuid: &str) -> Result<()> {

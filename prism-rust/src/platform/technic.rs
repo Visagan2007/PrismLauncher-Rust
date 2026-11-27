@@ -2,8 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::{Client, Response};
 use reqwest::{StatusCode, Url, header, redirect};
 use serde::{Deserialize, de::DeserializeOwned};
-use std::io::Read;
-use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn platform_api() -> String {
@@ -64,15 +63,21 @@ pub(crate) struct SolderMod {
 }
 
 pub(crate) struct TechnicClient {
-    client: Client,
+    client: Arc<Client>,
     platform: Url,
     client_id: Option<String>,
 }
 
+static TECHNIC_CLIENT: crate::system::http::DynamicClientCache =
+    crate::system::http::DynamicClientCache::new();
+
 impl TechnicClient {
     pub(crate) fn new() -> Result<Self> {
         let platform = Url::parse(&platform_api())?;
-        let client = Client::builder()
+        let client = TECHNIC_CLIENT.get_or_init(|| {
+            crate::system::http::client_builder(
+                crate::system::http::configured_timeout().max(Duration::from_secs(30)),
+            )?
             .redirect(redirect::Policy::custom(|request| {
                 let target = request.url();
                 let previous = request.previous();
@@ -94,11 +99,9 @@ impl TechnicClient {
                 }
             }))
             .referer(false)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .user_agent(crate::build_config::user_agent())
             .build()
-            .context("Set up the Technic client")?;
+            .context("Set up the Technic client")
+        })?;
         Ok(Self {
             client,
             platform,
@@ -175,21 +178,14 @@ impl TechnicClient {
 
 fn read_response(response: Response, limit: u64, action: &str) -> Result<Vec<u8>> {
     let status = response.status();
+    if status == StatusCode::TOO_MANY_REQUESTS
+        && let Some(seconds) = super::parse_retry_after(response.headers())
+    {
+        bail!("{action}: HTTP 429 (retry after {seconds}s)");
+    }
     ensure!(status.is_success(), "{action}: HTTP {}", status.as_u16());
-    ensure!(
-        response.content_length().is_none_or(|size| size <= limit),
-        "{action}: response exceeds the size limit"
-    );
-    let mut bytes = Vec::new();
-    response
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| action.to_owned())?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "{action}: response exceeds the size limit"
-    );
-    Ok(bytes)
+    crate::system::http::read_limited_bytes(response, limit, None)
+        .with_context(|| action.to_owned())
 }
 
 #[derive(Deserialize)]
@@ -233,7 +229,7 @@ impl PlatformPack {
 
     fn into_details(self, requested: &str) -> Result<TechnicPackDetails> {
         ensure!(
-            self.slug == requested,
+            self.slug.eq_ignore_ascii_case(requested),
             "Technic returned a different pack than requested"
         );
         let source = if let Some(archive) = nonempty(self.url.as_deref()) {
@@ -242,6 +238,10 @@ impl PlatformPack {
             let mut url = parse_web_url(solder, "Technic Solder API")?;
             ensure!(url.query().is_none(), "Invalid Technic Solder API base");
             if url.host_str() == Some("solder.technicpack.net") && url.scheme() == "http" {
+                if url.port() == Some(80) {
+                    url.set_port(None)
+                        .map_err(|_| anyhow::anyhow!("Invalid Technic Solder API base"))?;
+                }
                 url.set_scheme("https")
                     .map_err(|_| anyhow::anyhow!("Invalid Technic Solder API base"))?;
             }
@@ -407,47 +407,14 @@ pub(crate) fn public_transport(url: &Url) -> bool {
 }
 
 fn public_host(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        return public_ipv4(ip);
-    }
-    if let Some(address) = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-    {
-        let Ok(ip) = address.parse::<std::net::Ipv6Addr>() else {
-            return false;
-        };
-        return ip.to_ipv4_mapped().map_or_else(
-            || {
-                !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_unicast_link_local()
-                    && !ip.is_unique_local()
-                    && !ip.is_multicast()
-            },
-            public_ipv4,
-        );
-    }
-    let host = host.trim_end_matches('.');
-    host.contains('.') && !host.ends_with(".localhost") && !host.ends_with(".local")
-}
-
-fn public_ipv4(ip: Ipv4Addr) -> bool {
-    !ip.is_loopback()
-        && !ip.is_private()
-        && !ip.is_link_local()
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && !ip.is_broadcast()
+    super::is_public_host(url)
 }
 
 #[derive(Deserialize)]
 struct SolderVersionsResponse {
     recommended: Option<String>,
     latest: Option<String>,
+    #[serde(default)]
     builds: Vec<String>,
 }
 
@@ -470,6 +437,7 @@ impl TryFrom<SolderVersionsResponse> for TechnicVersions {
 #[derive(Deserialize)]
 struct SolderBuildResponse {
     minecraft: Option<String>,
+    #[serde(default)]
     mods: Vec<SolderModResponse>,
 }
 
@@ -522,8 +490,9 @@ fn parse_md5(value: &str) -> Result<[u8; 16]> {
         "Invalid MD5 in Technic Solder manifest"
     );
     let mut bytes = [0; 16];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)?;
+    for (dst, pair) in bytes.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
+        let hex = std::str::from_utf8(pair).context("Invalid MD5 hex")?;
+        *dst = u8::from_str_radix(hex, 16)?;
     }
     Ok(bytes)
 }

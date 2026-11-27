@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use super::{LaunchSettings, ResolvedLaunchTarget, Session};
+use super::models::{LaunchSettings, ResolvedLaunchTarget, Session};
 
 #[cfg(test)]
 mod test_runtime;

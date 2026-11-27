@@ -14,24 +14,28 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tempfile::NamedTempFile;
 
-use crate::meta::{MetaIndex, MetaRequirement, PRISM_META_BASE};
+use crate::meta::{MetaIndex, MetaRequirement};
+use crate::system::http::DynamicClientCache;
 
-// The separate FML preparation stage is available to an update-only caller.
-// Direct launches continue to require a supported Java bootstrap.
-#[allow(dead_code)]
 mod fml;
 mod legacy;
 
-#[allow(unused_imports)]
 pub(crate) use fml::prepare_legacy_fml;
 
 const METADATA_LIMIT: u64 = 32 * 1024 * 1024;
 const WRAPPER_CLASS: &str = "io.github.zekerzhayard.forgewrapper.installer.Main";
+
+static METADATA_CLIENT: DynamicClientCache = DynamicClientCache::new();
+static WRAPPER_DOWNLOAD_CLIENT: DynamicClientCache = DynamicClientCache::new();
+static LEGACY_DOWNLOAD_CLIENT: DynamicClientCache = DynamicClientCache::new();
 
 #[derive(Clone, Copy)]
 pub(crate) enum ForgeLoader {
@@ -47,9 +51,10 @@ impl ForgeLoader {
         }
     }
 
-    fn version_flag(self) -> &'static str {
+    fn version_flag(self, loader_version: &str) -> &'static str {
         match self {
             Self::Forge => "--fml.forgeVersion",
+            Self::NeoForge if loader_version.starts_with("47.1.") => "--fml.forgeVersion",
             Self::NeoForge => "--fml.neoForgeVersion",
         }
     }
@@ -58,6 +63,9 @@ impl ForgeLoader {
         match self {
             Self::Forge => {
                 format!("net.minecraftforge:forge:{minecraft}-{loader_version}:installer")
+            }
+            Self::NeoForge if loader_version.starts_with("47.1.") => {
+                format!("net.neoforged:forge:1.20.1-{loader_version}:installer")
             }
             Self::NeoForge => format!("net.neoforged:neoforge:{loader_version}:installer"),
         }
@@ -164,32 +172,37 @@ pub(crate) fn prepare_forge(
     check_cancelled(cancelled)?;
     validate_segment(loader_version)?;
     validate_segment(minecraft_version)?;
-    let base = Url::parse(PRISM_META_BASE)?.join(&format!("{}/", loader.uid()))?;
-    let metadata_client = http_client(metadata_url_allowed, Duration::from_secs(20))?;
+    let base = meta_base_url()?.join(&format!("{}/", loader.uid()))?;
+    let metadata_client = metadata_client()?;
     let index_url = base.join("index.json")?;
     let component_url = base.join(&format!("{loader_version}.json"))?;
-    let cache = metadata_cache_path(library_root, loader, loader_version).ok();
+    let cache = metadata_cache_path(library_root, loader, loader_version)?;
     let (plan, metadata) = load_plan(
         loader,
         loader_version,
         minecraft_version,
-        cache.as_deref(),
+        Some(&cache),
         cancelled,
         |is_index| {
             let url = if is_index { &index_url } else { &component_url };
             read_metadata(&metadata_client, url.clone(), cancelled)
         },
     )?;
-    let allowed = match plan.launch {
-        ForgeLaunch::Wrapper(_) => artifact_url_allowed,
-        ForgeLaunch::LaunchWrapper => legacy::artifact_url_allowed,
+    let downloads = match plan.launch {
+        ForgeLaunch::Wrapper(_) => {
+            cached_http_client(&WRAPPER_DOWNLOAD_CLIENT, artifact_url_allowed, Duration::from_secs(300))?
+        }
+        ForgeLaunch::LaunchWrapper => cached_http_client(
+            &LEGACY_DOWNLOAD_CLIENT,
+            legacy::artifact_url_allowed,
+            Duration::from_secs(300),
+        )?,
     };
-    let downloads = http_client(allowed, Duration::from_secs(300))?;
     let prepared = plan.materialize(library_root, client_jar, cancelled, |artifact| {
-        request(&downloads, artifact.url.clone())
+        request_artifact(&downloads, artifact)
     })?;
-    if let (Some(path), Some(metadata)) = (cache, metadata)
-        && let Err(error) = metadata.save(&path)
+    if let Some(metadata) = metadata
+        && let Err(error) = metadata.save(&cache)
     {
         eprintln!("Could not cache verified Forge metadata for offline use: {error:#}");
     }
@@ -257,6 +270,10 @@ fn load_verified_plan<P>(
 fn metadata_cache_path(root: &Path, loader: ForgeLoader, version: &str) -> Result<PathBuf> {
     fs::create_dir_all(root)?;
     let root = root.canonicalize()?;
+    ensure!(
+        local_directory(&fs::symlink_metadata(&root)?),
+        "Invalid Forge cache root directory"
+    );
     let relative = Path::new(".prism-rust")
         .join("forge-metadata")
         .join(loader.uid())
@@ -268,15 +285,21 @@ impl ForgeMetadata {
     fn read(path: &Path) -> Result<Self> {
         let metadata = fs::symlink_metadata(path)?;
         ensure!(
-            metadata.is_file() && (4..=4 + 2 * METADATA_LIMIT).contains(&metadata.len()),
+            local_regular_file(&metadata) && (4..=4 + 2 * METADATA_LIMIT).contains(&metadata.len()),
             "Invalid Forge metadata cache file"
         );
-        let mut file = File::open(path)?;
+        let mut file = open_regular_file(path)?;
+        let opened_meta = file.metadata()?;
+        ensure!(
+            local_regular_file(&opened_meta)
+                && (4..=4 + 2 * METADATA_LIMIT).contains(&opened_meta.len()),
+            "Invalid Forge metadata cache file"
+        );
         let mut length = [0; 4];
         file.read_exact(&mut length)?;
         let index_length = u32::from_le_bytes(length) as u64;
         ensure!(
-            index_length <= METADATA_LIMIT && index_length <= metadata.len() - 4,
+            index_length <= METADATA_LIMIT && index_length <= opened_meta.len() - 4,
             "Invalid Forge metadata index cache length"
         );
         let mut index = vec![0; index_length as usize];
@@ -391,7 +414,7 @@ impl ForgePlan {
             .collect();
         ensure!(
             unique_arg_value(&game_arguments, "--fml.mcVersion") == Some(minecraft)
-                && unique_arg_value(&game_arguments, loader.version_flag()) == Some(version),
+                && unique_arg_value(&game_arguments, loader.version_flag(version)) == Some(version),
             "ForgeWrapper arguments do not match the selected component versions"
         );
 
@@ -485,11 +508,15 @@ impl ForgePlan {
             .canonicalize()
             .context("Open verified Minecraft client JAR")?;
         ensure!(
-            client_jar.is_file(),
+            local_regular_file(&fs::symlink_metadata(&client_jar)?),
             "Minecraft client JAR is not a regular file"
         );
         fs::create_dir_all(libraries)?;
         let libraries = libraries.canonicalize()?;
+        ensure!(
+            local_directory(&fs::symlink_metadata(&libraries)?),
+            "Invalid Forge libraries cache directory"
+        );
         for artifact in &self.artifacts {
             ensure_cached_artifact(&libraries, artifact, cancelled, &mut fetch)?;
         }
@@ -638,10 +665,47 @@ fn trusted_https(url: &Url) -> bool {
         && url.fragment().is_none()
 }
 
+fn meta_base_url() -> Result<Url> {
+    let raw = crate::build_config::endpoints::meta_base();
+    let normalized = format!("{}/", raw.trim_end_matches('/'));
+    let url = Url::parse(&normalized).context("Invalid Prism metadata base URL")?;
+    ensure!(
+        meta_base_allowed(&url),
+        "Prism metadata base URL must use HTTPS"
+    );
+    Ok(url)
+}
+
+fn meta_base_allowed(url: &Url) -> bool {
+    let valid_base = url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    if !valid_base {
+        return false;
+    }
+    if trusted_https(url) {
+        return true;
+    }
+    #[cfg(test)]
+    if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+        return true;
+    }
+    false
+}
+
 fn metadata_url_allowed(url: &Url) -> bool {
-    trusted_https(url)
-        && url.host_str() == Some("meta.prismlauncher.org")
-        && url.path().starts_with("/v1/")
+    let Ok(base) = meta_base_url() else {
+        return false;
+    };
+    url.scheme() == base.scheme()
+        && url.host_str() == base.host_str()
+        && url.port_or_known_default() == base.port_or_known_default()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.path().starts_with(base.path())
 }
 
 fn artifact_url_allowed(url: &Url) -> bool {
@@ -661,28 +725,48 @@ fn artifact_url_allowed(url: &Url) -> bool {
     }
 }
 
-fn http_client(allowed: fn(&Url) -> bool, timeout: Duration) -> Result<Client> {
-    Ok(Client::builder()
-        .user_agent(crate::build_config::user_agent())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(timeout)
-        .redirect(Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 5 || !allowed(attempt.url()) {
-                attempt.error("Forge download redirect left a trusted repository")
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()?)
+fn cached_http_client(
+    cache: &DynamicClientCache,
+    allowed: fn(&Url) -> bool,
+    timeout: Duration,
+) -> Result<Arc<Client>> {
+    cache.get_or_init(|| http_client(allowed, timeout))
 }
 
-fn request(client: &Client, url: Url) -> Result<Response> {
-    client
-        .get(url)
+fn metadata_client() -> Result<Arc<Client>> {
+    cached_http_client(&METADATA_CLIENT, metadata_url_allowed, Duration::from_secs(20))
+}
+
+fn http_client(allowed: fn(&Url) -> bool, timeout: Duration) -> Result<Client> {
+    Ok(crate::system::http::client_builder(
+        timeout.max(crate::system::http::configured_timeout()),
+    )?
+    .redirect(Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 || !allowed(attempt.url()) {
+            attempt.error("Forge download redirect left a trusted repository")
+        } else {
+            attempt.follow()
+        }
+    }))
+    .build()?)
+}
+
+fn request_artifact(client: &Client, artifact: &Artifact) -> Result<Response> {
+    let response = client
+        .get(artifact.url.clone())
         .send()
         .and_then(Response::error_for_status)
         .map_err(reqwest::Error::without_url)
-        .context("Request trusted Forge metadata or artifact")
+        .context("Request trusted Forge metadata or artifact")?;
+    if let Some(len) = response.content_length() {
+        ensure!(
+            len == artifact.size,
+            "Forge artifact {} declared size {len} does not match expected {}",
+            artifact.path.display(),
+            artifact.size
+        );
+    }
+    Ok(response)
 }
 
 fn read_metadata(
@@ -718,27 +802,80 @@ fn read_metadata(
             response.status()
         )));
     }
+    if let Some(len) = response.content_length()
+        && len > METADATA_LIMIT
+    {
+        return Err(MetadataError::Rejected(anyhow::anyhow!(
+            "Prism loader metadata is too large"
+        )));
+    }
     let mut response = response.take(METADATA_LIMIT + 1);
     let mut bytes = Vec::new();
     let mut block = [0; 32 * 1024];
     loop {
         check_cancelled(cancelled).map_err(MetadataError::Rejected)?;
-        let size = response.read(&mut block).map_err(|error| {
-            MetadataError::Transport(
-                anyhow::Error::new(error).context("Read Prism loader metadata"),
-            )
-        })?;
-        if size == 0 {
-            break;
+        let size = match response.read(&mut block) {
+            Ok(0) => break,
+            Ok(size) => size,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(MetadataError::Transport(
+                    anyhow::Error::new(error).context("Read Prism loader metadata"),
+                ));
+            }
+        };
+        if bytes.len().saturating_add(size) as u64 > METADATA_LIMIT {
+            return Err(MetadataError::Rejected(anyhow::anyhow!(
+                "Prism loader metadata is too large"
+            )));
         }
         bytes.extend_from_slice(&block[..size]);
     }
-    if bytes.len() as u64 > METADATA_LIMIT {
-        return Err(MetadataError::Rejected(anyhow::anyhow!(
-            "Prism loader metadata is too large"
-        )));
-    }
     Ok(bytes)
+}
+
+fn local_directory(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+    #[cfg(not(windows))]
+    {
+        !metadata.is_symlink() && metadata.is_dir()
+    }
+}
+
+fn local_regular_file(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+    #[cfg(not(windows))]
+    {
+        !metadata.is_symlink() && metadata.is_file()
+    }
+}
+
+fn open_regular_file(path: &Path) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    if !local_regular_file(&file.metadata()?) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a regular local file",
+        ));
+    }
+    Ok(file)
 }
 
 fn checked_destination(root: &Path, relative: &Path) -> Result<PathBuf> {
@@ -754,7 +891,7 @@ fn checked_destination(root: &Path, relative: &Path) -> Result<PathBuf> {
             Err(error) => return Err(error.into()),
         }
         ensure!(
-            fs::symlink_metadata(&folder)?.is_dir(),
+            local_directory(&fs::symlink_metadata(&folder)?),
             "Invalid directory in Forge artifact cache"
         );
     }
@@ -768,13 +905,18 @@ fn artifact_matches(artifact: &Artifact, path: &Path, cancelled: &AtomicBool) ->
         Err(error) => return Err(error.into()),
     };
     ensure!(
-        metadata.is_file(),
+        local_regular_file(&metadata),
         "Expected a regular Forge artifact cache file"
     );
     if metadata.len() != artifact.size {
         return Ok(false);
     }
-    digest_stream(File::open(path)?, io::sink(), artifact, cancelled)
+    let file = open_regular_file(path)?;
+    ensure!(
+        file.metadata()?.len() == artifact.size,
+        "Forge artifact cache file changed while opening"
+    );
+    digest_stream(file, io::sink(), artifact, cancelled)
 }
 
 fn ensure_cached_artifact<R: Read>(
@@ -820,10 +962,12 @@ fn digest_stream(
     let mut buffer = [0; 64 * 1024];
     loop {
         check_cancelled(cancelled)?;
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
+        let count = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
         size = size
             .checked_add(count as u64)
             .context("Forge artifact size overflow")?;
@@ -879,7 +1023,7 @@ mod tests {
             (ForgeLoader::Forge, "14.23.5.2855", "1.12.2"),
             (ForgeLoader::Forge, "14.23.5.2860", "1.12.2"),
         ] {
-            let base = Url::parse(PRISM_META_BASE)?.join(&format!("{}/", loader.uid()))?;
+            let base = meta_base_url()?.join(&format!("{}/", loader.uid()))?;
             let index = base.join("index.json")?;
             let component = base.join(&format!("{version}.json"))?;
             let (plan, _) = load_plan(loader, version, minecraft, None, &cancelled, |is_index| {
@@ -1088,6 +1232,7 @@ mod tests {
     fn prepares_modern_forge_and_neoforge_with_verified_support_files() -> Result<()> {
         for (loader, version, minecraft) in [
             (ForgeLoader::Forge, "47.2.6", "1.20.1"),
+            (ForgeLoader::NeoForge, "47.1.106", "1.20.1"),
             (ForgeLoader::NeoForge, "21.1.180", "1.21.1"),
         ] {
             let directory = tempfile::tempdir()?;
@@ -1114,7 +1259,7 @@ mod tests {
             assert_eq!(prepared.main_class, WRAPPER_CLASS);
             assert!(!prepared.append_game_arguments);
             assert_eq!(
-                unique_arg_value(&prepared.game_arguments, loader.version_flag()),
+                unique_arg_value(&prepared.game_arguments, loader.version_flag(version)),
                 Some(version)
             );
             assert_eq!(
@@ -1258,7 +1403,7 @@ mod tests {
         Ok(json!({
             "formatVersion": 1, "uid": loader.uid(), "version": version, "mainClass": WRAPPER_CLASS,
             "requires": [{"uid":"net.minecraft","equals":minecraft}],
-            "minecraftArguments": format!("--gameDir ${{game_directory}} --fml.mcVersion {minecraft} {} {version} --launchTarget forgeclient", loader.version_flag()),
+            "minecraftArguments": format!("--gameDir ${{game_directory}} --fml.mcVersion {minecraft} {} {version} --launchTarget forgeclient", loader.version_flag(version)),
             "libraries": [artifact(WRAPPER, "https://files.prismlauncher.org/maven/")?, runtime],
             "mavenFiles": [artifact(&installer, repository)?, runtime, artifact(SUPPORT, repository)?],
         }))
@@ -1284,5 +1429,184 @@ mod tests {
             {"version":version,"sha256":format!("{:x}", Sha256::digest(&bytes)),"requires":[{"uid":"net.minecraft","equals":minecraft}]}
         ]});
         Ok((serde_json::to_vec(&index)?, bytes))
+    }
+
+    #[test]
+    fn prepares_neoforge_1201_legacy_naming_and_modern_neoforge() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let libraries = directory.path().join("libraries");
+        let client = directory.path().join("client.jar");
+        fs::write(&client, b"synthetic Mojang client")?;
+
+        let version = "47.1.106";
+        let minecraft = "1.20.1";
+        let repository = "https://maven.neoforged.net/releases/";
+        let runtime = artifact(RUNTIME, "https://libraries.minecraft.net/")?;
+        let installer_coord = "net.neoforged:forge:1.20.1-47.1.106:installer";
+        let profile = json!({
+            "formatVersion": 1,
+            "uid": "net.neoforged",
+            "version": version,
+            "mainClass": WRAPPER_CLASS,
+            "requires": [{"uid": "net.minecraft", "equals": minecraft}],
+            "minecraftArguments": "--gameDir ${game_directory} --fml.mcVersion 1.20.1 --fml.forgeVersion 47.1.106 --launchTarget forgeclient",
+            "libraries": [artifact(WRAPPER, "https://files.prismlauncher.org/maven/")?, runtime],
+            "mavenFiles": [artifact(installer_coord, repository)?, runtime, artifact(SUPPORT, repository)?],
+        });
+        let (index, bytes) = profiles(ForgeLoader::NeoForge, version, minecraft, &profile)?;
+        let prepared = ForgePlan::parse(ForgeLoader::NeoForge, version, minecraft, &index, &bytes)?
+            .materialize(&libraries, &client, &AtomicBool::new(false), |_| {
+                Ok(Cursor::new(CONTENT))
+            })?;
+        assert_eq!(
+            unique_arg_value(&prepared.game_arguments, "--fml.forgeVersion"),
+            Some("47.1.106")
+        );
+        let expected_installer = libraries
+            .canonicalize()?
+            .join(coordinate_path(installer_coord)?);
+        assert!(prepared.jvm_args.contains(&property("forgewrapper.installer", &expected_installer)));
+        Ok(())
+    }
+
+    #[test]
+    fn digest_stream_retries_on_interrupted_reads() -> Result<()> {
+        struct InterruptedOnceReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            interrupted: bool,
+        }
+        impl Read for InterruptedOnceReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "signal"));
+                }
+                let n = (self.data.len() - self.pos).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let artifact = Artifact {
+            path: PathBuf::from("test.jar"),
+            url: Url::parse("https://libraries.minecraft.net/test.jar")?,
+            sha1: format!("{:x}", Sha1::digest(CONTENT)),
+            sha256: None,
+            size: CONTENT.len() as u64,
+        };
+        let mut out = Vec::new();
+        let ok = digest_stream(
+            InterruptedOnceReader {
+                data: CONTENT,
+                pos: 0,
+                interrupted: false,
+            },
+            &mut out,
+            &artifact,
+            &AtomicBool::new(false),
+        )?;
+        assert!(ok);
+        assert_eq!(out, CONTENT);
+        Ok(())
+    }
+
+    #[test]
+    fn read_metadata_checks_content_length_and_routes_meta_base() -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let base = format!("http://{addr}/v1/");
+        let _env = crate::build_config::tests::EnvVarGuard::set("PRISM_META_URL", &base);
+        let url = Url::parse(&format!("{base}net.minecraftforge/index.json"))?;
+        assert!(
+            metadata_url_allowed(&url),
+            "PRISM_META_URL override must be permitted by metadata_url_allowed"
+        );
+
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 40000000\r\nConnection: close\r\n\r\n"
+            );
+            req_line
+        });
+
+        let client = crate::system::http::direct_test_client(Duration::from_secs(5));
+        let err = match read_metadata(&client, url, &AtomicBool::new(false)) {
+            Ok(_) => anyhow::bail!("expected Content-Length rejection"),
+            Err(MetadataError::Transport(err) | MetadataError::Rejected(err)) => err,
+        };
+        let req_line = worker.join().unwrap();
+        assert!(req_line.contains("/v1/net.minecraftforge/index.json"));
+        assert!(
+            format!("{err:#}").contains("too large"),
+            "expected Content-Length pre-check rejection, got: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn rejects_directory_junctions_and_symlinks_in_cache() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("libs");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&outside)?;
+        let link = root.join(".prism-rust");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link)?;
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .output()?;
+            assert!(status.status.success(), "mklink /J failed: {:?}", status);
+        }
+
+        assert!(
+            metadata_cache_path(&root, ForgeLoader::Forge, "47.2.6").is_err(),
+            "metadata_cache_path must reject symlink/junction directory"
+        );
+
+        // prepare_forge must propagate the cache directory failure instead of discarding it.
+        let client_jar = dir.path().join("client.jar");
+        fs::write(&client_jar, b"client")?;
+        let _env = crate::build_config::tests::EnvVarGuard::set(
+            "PRISM_META_URL",
+            "http://127.0.0.1:1/v1/",
+        );
+        let err = prepare_forge(
+            ForgeLoader::Forge,
+            "47.2.6",
+            "1.20.1",
+            &root,
+            &client_jar,
+            &AtomicBool::new(false),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{err:#}").contains("Invalid directory"),
+            "prepare_forge must surface cache path error, got: {err:#}"
+        );
+        Ok(())
     }
 }

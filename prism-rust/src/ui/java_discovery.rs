@@ -12,8 +12,8 @@ use crate::managed_java::InstallProgress;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::run_guarded;
 use super::{
-    Align, Align2, Context, Event, FontId, JavaSubTab, Launcher, Preferences, Sense, Ui,
-    egui, pos2, prism_radio, settings_table_frame, thread, vec2,
+    Align, Align2, Context, Event, FontId, JavaSubTab, Launcher, Preferences, Sense,
+    TableFrameSpec, Ui, egui, pos2, prism_radio, settings_table_frame, thread, vec2,
 };
 use std::path::{Path, PathBuf};
 
@@ -176,13 +176,26 @@ impl Launcher {
                 ui.ctx()
                     .open_url(egui::OpenUrl::new_tab("https://adoptium.net/"));
             }
-            let selected_managed = self.preferences.java.trim();
+            let selected_managed = self.preferences.java.trim().to_owned();
             let managed_root = self.preferences.java_managed_directory(&self.store.root);
             let can_remove = !selected_managed.is_empty()
                 && !installing
-                && Path::new(selected_managed).starts_with(&managed_root);
-            ui.add_enabled(can_remove, egui::Button::new("Remove"))
-                .on_disabled_hover_text("Select a managed Java installation to remove.");
+                && managed_runtime_dir(Path::new(&selected_managed), &managed_root).is_some();
+            if ui
+                .add_enabled(can_remove, egui::Button::new("Remove"))
+                .on_disabled_hover_text("Select a managed Java installation to remove.")
+                .clicked()
+            {
+                match remove_managed_runtime(Path::new(&selected_managed), &managed_root) {
+                    Ok(()) => {
+                        self.preferences.java.clear();
+                        self.java_test_request = None;
+                        self.java_test_status = None;
+                        self.start_java_discovery(ui.ctx());
+                    }
+                    Err(error) => self.show_error(error),
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if matches!(self.java_discovery, JavaDiscovery::Searching { .. }) {
                     if ui.button("Cancel").clicked() {
@@ -215,13 +228,14 @@ impl Launcher {
                 let table_h = ui.available_height().max(180.0);
                 settings_table_frame(
                     ui,
-                    "java_installs_table_empty",
-                    table_w,
-                    table_h,
-                    &[("Version", 75.0), ("Vendor", 110.0), ("Architecture", 85.0), ("Path", 150.0)],
-                    Some("No managed Java versions are installed"),
-                    0,
-                    22.0,
+                    TableFrameSpec {
+                        id_salt: "java_installs_table_empty",
+                        width: table_w,
+                        height: table_h,
+                        headers: &[("Version", 75.0), ("Vendor", 110.0), ("Architecture", 85.0), ("Path", 150.0)],
+                        empty_hint: Some("No managed Java versions are installed"),
+                        row_count: 0,
+                    },
                     |_, _, _| {},
                 );
                 return;
@@ -246,13 +260,14 @@ impl Launcher {
         let (base_bg, alt_bg) = Launcher::prism_base_colors(ui.visuals());
         settings_table_frame(
             ui,
-            "java_installs_grid",
-            table_w,
-            table_h,
-            &[("Version", col_ver), ("Vendor", col_vendor), ("Architecture", col_arch), ("Path", col_path)],
-            None,
-            runtimes.len(),
-            22.0,
+            TableFrameSpec {
+                id_salt: "java_installs_grid",
+                width: table_w,
+                height: table_h,
+                headers: &[("Version", col_ver), ("Vendor", col_vendor), ("Architecture", col_arch), ("Path", col_path)],
+                empty_hint: None,
+                row_count: runtimes.len(),
+            },
             |ui, idx, row_w| {
                 let runtime = &runtimes[idx];
                 let path = runtime.path.to_string_lossy();
@@ -402,6 +417,32 @@ impl Launcher {
     }
 }
 
+fn managed_runtime_dir(selected: &Path, managed_root: &Path) -> Option<PathBuf> {
+    let relative = selected.strip_prefix(managed_root).ok()?;
+    let mut components = relative.components();
+    let Some(std::path::Component::Normal(dir_name)) = components.next() else {
+        return None;
+    };
+    Some(managed_root.join(dir_name))
+}
+
+fn remove_managed_runtime(selected: &Path, managed_root: &Path) -> anyhow::Result<()> {
+    let runtime_dir = managed_runtime_dir(selected, managed_root)
+        .ok_or_else(|| anyhow::anyhow!("Selected Java runtime is outside the managed Java directory"))?;
+    let root_meta = std::fs::symlink_metadata(managed_root)?;
+    anyhow::ensure!(
+        !root_meta.file_type().is_symlink() && root_meta.is_dir(),
+        "Managed Java root is not a real directory"
+    );
+    let runtime_meta = std::fs::symlink_metadata(&runtime_dir)?;
+    anyhow::ensure!(
+        !runtime_meta.file_type().is_symlink() && runtime_meta.is_dir(),
+        "Selected managed Java runtime is not a real directory"
+    );
+    std::fs::remove_dir_all(&runtime_dir)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,5 +526,24 @@ mod tests {
         ));
         assert_eq!(install.message, Some(Ok("Installed Java 21.0.7.".into())));
         assert!(install.job.is_none());
+    }
+
+    #[test]
+    fn managed_runtime_removal_stays_inside_managed_root() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let managed_root = temp.path().join("java");
+        let runtime_bin = managed_root.join("java-runtime-delta").join("bin");
+        std::fs::create_dir_all(&runtime_bin)?;
+        let exe = runtime_bin.join("java.exe");
+        std::fs::write(&exe, b"")?;
+
+        let outside = temp.path().join("outside").join("java.exe");
+        assert!(remove_managed_runtime(&outside, &managed_root).is_err());
+        assert!(remove_managed_runtime(&managed_root, &managed_root).is_err());
+
+        remove_managed_runtime(&exe, &managed_root)?;
+        assert!(!managed_root.join("java-runtime-delta").exists());
+        assert!(managed_root.is_dir());
+        Ok(())
     }
 }

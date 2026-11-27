@@ -9,9 +9,8 @@ use sha1::{Digest, Sha1};
 use sha2::Sha512;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tempfile::NamedTempFile;
@@ -23,8 +22,9 @@ const MAX_REQUIRED_PROJECTS: usize = 64;
 const PACK_SEARCH_LIMIT: usize = 25;
 // The reference model advances by 20 even though its API requests 25 hits.
 const PACK_SEARCH_STEP: usize = 20;
-const PACK_ICON_MAX_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(test)]
 const PACK_ICON_MAX_DIMENSION: u32 = 1024;
+const PACK_ICON_MAX_BYTES: u64 = 2 * 1024 * 1024;
 // Upper bound for any JSON body read into memory (search pages, version lists).
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
 // Slowest transfer rate a download must sustain before its timeout expires.
@@ -360,7 +360,7 @@ pub fn search_packs(
     filters: &PackFilters,
     offset: usize,
 ) -> Result<PackSearchPage> {
-    search_packs_at(client()?, &api_base(), query, sort, filters, offset)
+    search_packs_at(&client()?, &api_base(), query, sort, filters, offset)
 }
 
 fn search_packs_at(
@@ -423,7 +423,7 @@ fn decode_pack_search<T: DeserializeOwned>(response: Response, action: &str) -> 
 pub fn pack_details(project_id: &str) -> Result<PackProject> {
     validate_identifier(project_id)?;
     decode_json(
-        request_pack_details(client()?, &api_base(), project_id)?,
+        request_pack_details(&client()?, &api_base(), project_id)?,
         "Modrinth modpack details",
     )
 }
@@ -432,12 +432,13 @@ fn request_pack_details(client: &Client, api: &str, project_id: &str) -> Result<
     client
         .get(format!("{api}/project/{project_id}"))
         .send()
+        .map_err(reqwest::Error::without_url)
         .context("Load Modrinth modpack details")
 }
 
 pub fn pack_versions(project_id: &str, filters: &PackFilters) -> Result<Vec<PackVersion>> {
     validate_identifier(project_id)?;
-    pack_versions_at(client()?, &api_base(), project_id, filters)
+    pack_versions_at(&client()?, &api_base(), project_id, filters)
 }
 
 pub fn managed_pack_versions(project_id: &str) -> Result<Vec<PackVersion>> {
@@ -455,12 +456,14 @@ fn pack_versions_at(
     project_id: &str,
     filters: &PackFilters,
 ) -> Result<Vec<PackVersion>> {
-    let results: Vec<serde_json::Value> = get_json(
-        client
-            .get(format!("{api}/project/{project_id}/version"))
-            .query(&[("include_changelog", "false")]),
-        "Modrinth modpack versions",
-    )?;
+    let response = client
+        .get(format!("{api}/project/{project_id}/version"))
+        .query(&[("include_changelog", "false")])
+        .send()
+        .map_err(reqwest::Error::without_url)
+        .context("Modrinth modpack versions")?;
+    let results: Vec<serde_json::Value> =
+        decode_pack_search(response, "Modrinth modpack versions")?;
     Ok(parse_pack_versions(results, project_id, filters))
 }
 
@@ -542,23 +545,15 @@ fn decode_pack_icon(source: impl Read) -> Result<image::RgbaImage> {
         bytes.len() as u64 <= PACK_ICON_MAX_BYTES,
         "Modrinth pack icon exceeds the download size limit"
     );
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    ensure!(
-        matches!(
-            reader.format(),
-            Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
-        ),
-        "Unsupported Modrinth pack icon format"
-    );
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(PACK_ICON_MAX_DIMENSION);
-    limits.max_image_height = Some(PACK_ICON_MAX_DIMENSION);
-    limits.max_alloc = Some(16 * 1024 * 1024);
-    reader.limits(limits);
-    Ok(reader
-        .decode()
-        .context("Decode Modrinth pack icon")?
-        .into_rgba8())
+    super::decode_icon(
+        &bytes,
+        &[
+            image::ImageFormat::Png,
+            image::ImageFormat::Jpeg,
+            image::ImageFormat::WebP,
+        ],
+        "Modrinth pack icon",
+    )
 }
 
 pub fn download_pack_archive(
@@ -639,7 +634,7 @@ fn is_pack_cdn(url: &Url) -> bool {
         && url.password().is_none()
 }
 
-fn pack_cdn_client() -> Result<&'static Client> {
+fn pack_cdn_client() -> Result<Client> {
     shared_client(&CDN_CLIENT, "Set up the Modrinth CDN client", |builder| {
         builder.redirect(redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 || !is_pack_cdn(attempt.url()) {
@@ -696,7 +691,7 @@ pub fn install(instance: &Instance, project_id: &str, loader: &str) -> Result<St
     let loader = mod_loader(loader)?;
     let client = client()?;
     let mut plan = InstallPlan {
-        client,
+        client: &client,
         minecraft: &instance.version,
         loader,
         selected: HashMap::new(),
@@ -726,7 +721,7 @@ pub fn install(instance: &Instance, project_id: &str, loader: &str) -> Result<St
         if verify_existing(&target, file)? {
             continue;
         }
-        let temporary = download(client, &mods, url, file)?;
+        let temporary = download(&client, &mods, url, file)?;
         staged.push((temporary, target, file));
     }
 
@@ -962,23 +957,7 @@ fn validate_identifier(id: &str) -> Result<()> {
 
 fn admitted_download(file: &VersionFile, project_id: &str) -> Result<Url> {
     let filename = &file.filename;
-    let stem = filename
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || stem
-            .strip_prefix("COM")
-            .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|suffix| {
-            let mut chars = suffix.chars();
-            matches!(
-                (chars.next(), chars.next()),
-                (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
-            )
-        });
+    let device = super::is_windows_reserved_name(filename);
     ensure!(
         filename.len() > 4
             && !filename.starts_with('.')
@@ -1151,8 +1130,10 @@ fn verify_download(
     Ok(())
 }
 
-static API_CLIENT: OnceLock<Client> = OnceLock::new();
-static CDN_CLIENT: OnceLock<Client> = OnceLock::new();
+static API_CLIENT: crate::system::http::DynamicClientCache =
+    crate::system::http::DynamicClientCache::new();
+static CDN_CLIENT: crate::system::http::DynamicClientCache =
+    crate::system::http::DynamicClientCache::new();
 
 /// The process-wide Modrinth API client.
 ///
@@ -1160,31 +1141,26 @@ static CDN_CLIENT: OnceLock<Client> = OnceLock::new();
 /// configuration. Building one per call spawned a thread and repeated the TLS
 /// handshake for every request (once per pack icon, for example), so each client
 /// is built once and shared.
-fn client() -> Result<&'static Client> {
+fn client() -> Result<Client> {
     shared_client(&API_CLIENT, "Set up the Modrinth client", |builder| {
         builder.redirect(redirect::Policy::none())
     })
 }
 
 fn shared_client(
-    cell: &'static OnceLock<Client>,
+    cache: &'static crate::system::http::DynamicClientCache,
     context: &'static str,
     configure: impl FnOnce(ClientBuilder) -> ClientBuilder,
-) -> Result<&'static Client> {
-    if let Some(client) = cell.get() {
-        return Ok(client);
-    }
-    let client = configure(client_builder()).build().context(context)?;
-    // If another thread finished first, its client is kept and this one is dropped.
-    Ok(cell.get_or_init(|| client))
+) -> Result<Client> {
+    let client = cache.get_or_init(|| configure(client_builder()?).build().context(context))?;
+    Ok((*client).clone())
 }
 
-fn client_builder() -> ClientBuilder {
-    Client::builder()
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .user_agent(crate::build_config::user_agent())
+fn client_builder() -> Result<ClientBuilder> {
+    Ok(crate::system::http::client_builder(
+        crate::system::http::configured_timeout().max(Duration::from_secs(30)),
+    )?
+    .https_only(true))
 }
 
 /// `base` plus enough time to move `size` bytes at `MIN_DOWNLOAD_BYTES_PER_SECOND`.
@@ -1205,29 +1181,15 @@ fn get_json<T: DeserializeOwned>(request: RequestBuilder, action: &str) -> Resul
 fn decode_json<T: DeserializeOwned>(response: Response, action: &str) -> Result<T> {
     let status = response.status();
     ensure!(status.is_success(), "{action} failed ({status})");
-    let declared = response.content_length();
-    ensure!(
-        declared.is_none_or(|size| size <= MAX_JSON_BYTES),
-        "{action} response exceeds the size limit"
-    );
-    // Never buffer more than the cap, whatever the server sends or claims.
-    let capacity = declared.map_or(0, |size| size.min(MAX_JSON_BYTES));
-    let mut body = Vec::with_capacity(capacity as usize);
-    response
-        .take(MAX_JSON_BYTES + 1)
-        .read_to_end(&mut body)
+    let body = crate::system::http::read_limited_bytes(response, MAX_JSON_BYTES, None)
         .with_context(|| format!("Read response for {action}"))?;
-    ensure!(
-        body.len() as u64 <= MAX_JSON_BYTES,
-        "{action} response exceeds the size limit"
-    );
     serde_json::from_slice(&body).with_context(|| format!("Read response for {action}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Cursor};
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
 
@@ -1254,11 +1216,7 @@ mod tests {
                 Url::parse(&format!("http://localhost{path}")).unwrap()
             }).collect()
         });
-        let client = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
+        let client = crate::system::http::direct_test_client(Duration::from_secs(5));
         (client, api, requests)
     }
 

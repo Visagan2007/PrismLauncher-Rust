@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -96,29 +96,31 @@ impl FtbAppPack {
 
     pub(crate) fn artwork(&self) -> Result<Option<RgbaImage>> {
         let jpg = self.path.join("folder.jpg");
-        let (bytes, format) = if is_file(&jpg) {
-            (read_bounded(&jpg, MAX_LOGO)?, ImageFormat::Jpeg)
+        let (bytes, offset, format) = if is_file(&jpg) {
+            (read_bounded(&jpg, MAX_LOGO)?, 0_usize, ImageFormat::Jpeg)
         } else {
             let path = self.path.join(".ftbapp/logo");
             if !is_file(&path) {
                 return Ok(None);
             }
             let bytes = read_bounded(&path, MAX_LOGO)?;
-            let Some((&kind, image)) = bytes.split_first() else {
+            let Some(&kind) = bytes.first() else {
                 return Ok(None);
             };
             let format = match kind {
                 0 => ImageFormat::Png,
                 1 => ImageFormat::Jpeg,
+                2 => ImageFormat::Gif,
                 3 => ImageFormat::WebP,
                 _ => return Ok(None),
             };
-            (image.to_owned(), format)
+            (bytes, 1_usize, format)
         };
-        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+        let mut reader = ImageReader::with_format(Cursor::new(&bytes[offset..]), format);
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(1024);
         limits.max_image_height = Some(1024);
+        limits.max_alloc = Some(16 * 1024 * 1024);
         reader.limits(limits);
         Ok(Some(reader.decode()?.into_rgba8()))
     }
@@ -194,7 +196,11 @@ fn scan_roots(preferred: Option<PathBuf>, detected: Option<PathBuf>) -> Result<F
         if !candidate.is_dir() {
             continue;
         }
-        for path in sorted_entries(&candidate)? {
+        let Ok(entries) = sorted_entries(&candidate) else {
+            unreadable += 1;
+            continue;
+        };
+        for path in entries {
             let Ok(path) = path.path().canonicalize() else {
                 continue;
             };
@@ -270,15 +276,36 @@ impl Store {
         let Some(artwork) = pack.artwork()? else {
             return Ok(None);
         };
-        let key = format!("ftb_{}", pack.id);
+        let key = if pack.id > 0 {
+            format!("ftb_{}", pack.id)
+        } else {
+            let safe_uuid: String = pack
+                .uuid
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(16)
+                .collect();
+            if safe_uuid.is_empty() {
+                format!("ftb_v{}", pack.version_id.max(0))
+            } else {
+                format!("ftb_{safe_uuid}")
+            }
+        };
         let icons = self.root.join("icons");
         fs::create_dir_all(&icons)?;
         ensure!(is_directory(&icons), "Invalid icon cache directory");
         let destination = icons.join(format!("{key}.png"));
-        if !destination.exists() {
-            let mut temp = tempfile::NamedTempFile::new_in(icons)?;
-            DynamicImage::ImageRgba8(artwork).write_to(temp.as_file_mut(), ImageFormat::Png)?;
-            temp.persist_noclobber(destination)?;
+        if matches!(fs::symlink_metadata(&destination), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+            let temp = tempfile::NamedTempFile::new_in(&icons)?;
+            let mut writer = io::BufWriter::new(temp.as_file());
+            DynamicImage::ImageRgba8(artwork).write_to(&mut writer, ImageFormat::Png)?;
+            writer.flush()?;
+            drop(writer);
+            match temp.persist_noclobber(&destination) {
+                Ok(_) => {}
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.error.into()),
+            }
         }
         Ok(Some(key))
     }

@@ -159,10 +159,16 @@ impl FlameManual {
                 .collect::<Vec<_>>()
         });
         if !dropped.is_empty() && !ui.is_sizing_pass() {
-            self.supplied.extend(dropped);
+            for path in dropped {
+                if path.is_dir() {
+                    self.roots.entry(path).or_insert(false);
+                } else {
+                    self.supplied.insert(path);
+                }
+            }
             self.next_scan = Instant::now();
         }
-        let missing = self.files.len() - self.found.len();
+        let missing = self.files.len().saturating_sub(self.found.len());
         if missing == 0 {
             return (true, false);
         }

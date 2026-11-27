@@ -1,0 +1,1537 @@
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NewInstanceTab {
+    Custom,
+    Import,
+    AtLauncher,
+    CurseForge,
+    Ftb,
+    FtbLegacy,
+    FtbAppImport,
+    Modrinth,
+    Technic,
+}
+
+impl NewInstanceTab {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Custom => "Custom",
+            Self::Import => "Import",
+            Self::AtLauncher => "ATLauncher",
+            Self::CurseForge => "CurseForge",
+            Self::Ftb => "FTB",
+            Self::FtbLegacy => "FTB Legacy",
+            Self::FtbAppImport => "FTB App Import",
+            Self::Modrinth => "Modrinth",
+            Self::Technic => "Technic",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModLoaderChoice {
+    None,
+    NeoForge,
+    Forge,
+    Fabric,
+    Quilt,
+    LiteLoader,
+}
+
+impl ModLoaderChoice {
+    pub(super) const INSTALLABLE: [Self; 5] = [Self::NeoForge, Self::Forge, Self::Fabric, Self::Quilt, Self::LiteLoader];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::NeoForge => "NeoForge",
+            Self::Forge => "Forge",
+            Self::Fabric => "Fabric",
+            Self::Quilt => "Quilt",
+            Self::LiteLoader => "LiteLoader",
+        }
+    }
+
+    pub(super) fn uid(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Fabric => Some("net.fabricmc.fabric-loader"),
+            Self::Quilt => Some("org.quiltmc.quilt-loader"),
+            Self::Forge => Some("net.minecraftforge"),
+            Self::NeoForge => Some("net.neoforged"),
+            Self::LiteLoader => Some("com.mumfrey.liteloader"),
+        }
+    }
+}
+
+pub(super) struct NewForm {
+    pub(super) tab: NewInstanceTab,
+    pub(super) name: String,
+    pub(super) group: String,
+    pub(super) icon: String,
+    pub(super) icon_customized: bool,
+    pub(super) name_customized: bool,
+    pub(super) focus_name: bool,
+    pub(super) name_selected_once: bool,
+    pub(super) last_suggested_name: String,
+    pub(super) icon_picker: Option<IconPickerDraft>,
+
+    // Custom tab:
+    pub(super) use_instance_template: bool,
+    pub(super) version: String,
+    pub(super) search: String,
+    pub(super) filter_releases: bool,
+    pub(super) filter_snapshots: bool,
+    pub(super) filter_betas: bool,
+    pub(super) filter_alphas: bool,
+    pub(super) filter_experiments: bool,
+
+    pub(super) mod_loader: ModLoaderChoice,
+    pub(super) loader_version: String,
+    pub(super) available_loaders: Vec<minecraft::LoaderVersionInfo>,
+    pub(super) loader_search: String,
+    pub(super) loaders_loading: bool,
+    pub(super) loader_request_id: u64,
+    pub(super) selected_inst_dir: String,
+
+    // Import tab:
+    pub(super) archive: Option<ArchiveInput>,
+    pub(super) import_location: String,
+    pub(super) import_error: Option<String>,
+
+    // Platform search:
+    pub(super) platform_search: String,
+    pub(super) modrinth: ModpackBrowser,
+    pub(super) atl: AtlBrowser,
+    pub(super) flame: Result<FlameBrowser, String>,
+    pub(super) ftb_app: FtbAppBrowser,
+    pub(super) ftb: FtbBrowser,
+    pub(super) ftb_legacy: LegacyFtbBrowser,
+    pub(super) technic: TechnicBrowser,
+}
+
+impl Default for NewForm {
+    fn default() -> Self {
+        Self {
+            tab: NewInstanceTab::Custom,
+            name: String::new(),
+            group: String::new(),
+            icon: "grass".into(),
+            icon_customized: false,
+            name_customized: false,
+            focus_name: true,
+            name_selected_once: false,
+            last_suggested_name: String::new(),
+            icon_picker: None,
+            use_instance_template: true,
+            version: String::new(),
+            search: String::new(),
+            filter_releases: true,
+            filter_snapshots: false,
+            filter_betas: false,
+            filter_alphas: false,
+            filter_experiments: false,
+            mod_loader: ModLoaderChoice::None,
+            loader_version: String::new(),
+            available_loaders: Vec::new(),
+            loader_search: String::new(),
+            loaders_loading: false,
+            loader_request_id: 0,
+            selected_inst_dir: String::new(),
+            archive: None,
+            import_location: String::new(),
+            import_error: None,
+            platform_search: String::new(),
+            modrinth: ModpackBrowser::default(),
+            atl: AtlBrowser::default(),
+            flame: Err(FlameApiError::MissingCredential.to_string()),
+            ftb_app: FtbAppBrowser::default(),
+            ftb: FtbBrowser::default(),
+            ftb_legacy: LegacyFtbBrowser::default(),
+            technic: TechnicBrowser::default(),
+        }
+    }
+}
+
+impl NewForm {
+    pub(super) fn name_input(&mut self, ui: &mut Ui, width: f32) -> Response {
+        if !self.name_customized && self.last_suggested_name != self.name {
+            self.last_suggested_name.clone_from(&self.name);
+            self.name_selected_once = false;
+        }
+        let (base_bg, _) = Launcher::prism_base_colors(ui.visuals());
+        let border = ui.visuals().widgets.inactive.bg_stroke;
+        let inner_w = (width - 14.0).max(80.0);
+        let mut output: Option<egui::text_edit::TextEditOutput> = None;
+        egui::Frame::new()
+            .fill(base_bg)
+            .stroke(border)
+            .corner_radius(2.0)
+            .inner_margin(Margin {
+                left: 6,
+                right: 6,
+                top: 2,
+                bottom: 2,
+            })
+            .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 17.0;
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.set_height(17.0);
+                output = Some(
+                    egui::TextEdit::singleline(&mut self.name)
+                        .frame(false)
+                        .margin(Margin::ZERO)
+                        .desired_width(inner_w)
+                        .char_limit(128)
+                        .show(ui),
+                );
+            });
+        let mut output = output.expect("name field renders edit");
+        if output.response.changed() {
+            self.name_customized = true;
+        }
+        if !ui.is_sizing_pass() {
+            let initial_focus = self.focus_name;
+            if initial_focus {
+                output.response.request_focus();
+                self.focus_name = false;
+            }
+            if !self.name_selected_once && (initial_focus || output.response.gained_focus()) {
+                self.name_selected_once = true;
+                if !output.response.changed() {
+                    use egui::{text::CCursor, text_selection::CCursorRange};
+                    output.state.cursor.set_char_range(Some(CCursorRange::two(
+                        CCursor::new(0),
+                        CCursor::new(self.name.chars().count()),
+                    )));
+                    output.state.store(ui.ctx(), output.response.id);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        output.response
+    }
+
+    pub(super) fn update_custom_name(&mut self) -> bool {
+        if self.name_customized {
+            return false;
+        }
+        let version = self.version.trim();
+        let suggested = if !version.is_empty()
+            && self.mod_loader.uid().is_some()
+            && !self.loader_version.is_empty()
+        {
+            format!("{version} {}", self.mod_loader.name())
+        } else {
+            version.to_owned()
+        };
+        if self.name == suggested {
+            return false;
+        }
+        self.name = suggested;
+        true
+    }
+
+    pub(super) fn set_archive_input(&mut self, input: ArchiveInput) {
+        match &input {
+            ArchiveInput::Modrinth(project) => {
+                self.tab = NewInstanceTab::Modrinth;
+                self.platform_search = format!("#{project}");
+                self.archive = None;
+                if !self.name_customized {
+                    self.name.clear();
+                }
+            }
+            source => {
+                self.tab = NewInstanceTab::Import;
+                self.import_error = None;
+                self.import_location = match source {
+                    ArchiveInput::Local(path) => path.to_string_lossy().into_owned(),
+                    ArchiveInput::Remote(url) => url.to_string(),
+                    ArchiveInput::CurseForge { project_id, file_id } => {
+                        format!("curseforge://install?addonId={project_id}&fileId={file_id}")
+                    }
+                    ArchiveInput::Modrinth(_) => unreachable!(),
+                };
+                if !self.name_customized {
+                    self.name = source.suggested_name();
+                }
+                if let ArchiveInput::Local(path) = source
+                    && !path.is_file()
+                {
+                    self.import_error = Some("The selected archive does not exist.".into());
+                    self.archive = None;
+                } else {
+                    self.archive = Some(input);
+                }
+            }
+        }
+    }
+
+    pub(super) fn suggested_icon_texture(&self) -> Option<&TextureHandle> {
+        if self.icon_customized {
+            return None;
+        }
+        match self.tab {
+            NewInstanceTab::Modrinth => self.modrinth.selected_icon(),
+            NewInstanceTab::AtLauncher => self.atl.selected_icon(),
+            NewInstanceTab::CurseForge => {
+                self.flame.as_ref().ok().and_then(FlameBrowser::selected_icon)
+            }
+            NewInstanceTab::Ftb => self.ftb.selected_icon(),
+            NewInstanceTab::FtbLegacy => self.ftb_legacy.selected_icon(),
+            NewInstanceTab::Technic => self.technic.selected_icon(),
+            NewInstanceTab::Custom | NewInstanceTab::Import | NewInstanceTab::FtbAppImport => None,
+        }
+    }
+}
+
+impl Launcher {
+    pub(super) fn open_new_instance(&mut self, ctx: &Context, group: String) {
+        let version = self.versions.iter()
+            .find(|version| version.kind == "release")
+            .map(|version| version.id.clone())
+            .unwrap_or_default();
+        let selected_inst_dir = if !self.preferences.last_used_inst_dir.is_empty()
+            && self
+                .preferences
+                .additional_instance_dirs
+                .iter()
+                .any(|dir| dir == &self.preferences.last_used_inst_dir)
+        {
+            self.preferences.last_used_inst_dir.clone()
+        } else {
+            String::new()
+        };
+        self.dialog = Some(Dialog::New(Box::new(NewForm {
+            group,
+            name: version.clone(),
+            version,
+            selected_inst_dir,
+            flame: self.curseforge_client().map(FlameBrowser::new)
+                .map_err(|error| format!("{error:#}")),
+            ..Default::default()
+        })));
+        if self.versions.is_empty() {
+            self.load_versions(ctx);
+        }
+    }
+
+
+    pub(super) fn new_instance(&mut self, ui: &mut Ui, form: &mut NewForm, body_height: f32) -> bool {
+        let mut enter = false;
+        let mut configure_curseforge = false;
+        if let Some(draft) = &mut form.icon_picker {
+            if let Some(accepted) = self.show_icon_picker(ui, draft, body_height) {
+                if accepted {
+                    form.icon = draft.picker.selected().to_owned();
+                    form.icon_customized = true;
+                }
+                form.icon_picker = None;
+            }
+            return true;
+        }
+
+        let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
+        let (base_bg, _) = Self::prism_base_colors(ui.visuals());
+        let dark = ui.visuals().dark_mode;
+        let frame_border = Stroke::new(
+            1.0_f32,
+            if dark {
+                Color32::from_rgb(76, 76, 76)
+            } else {
+                Color32::from_rgb(197, 197, 197)
+            },
+        );
+        let control_border = Stroke::new(
+            1.0_f32,
+            if dark {
+                Color32::from_rgb(92, 92, 92)
+            } else {
+                Color32::from_rgb(165, 165, 165)
+            },
+        );
+        {
+            let style = ui.style_mut();
+            style
+                .text_styles
+                .insert(egui::TextStyle::Body, FontId::proportional(12.5));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Button, FontId::proportional(12.5));
+            let visuals = &mut style.visuals;
+            visuals.selection.bg_fill = highlight_bg;
+            visuals.widgets.noninteractive.bg_stroke = frame_border;
+            visuals.widgets.inactive.bg_fill = if dark {
+                Color32::from_rgb(56, 56, 56)
+            } else {
+                Color32::from_rgb(245, 245, 245)
+            };
+            visuals.widgets.inactive.bg_stroke = control_border;
+            visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
+            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, highlight_bg);
+            visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
+            visuals.widgets.active.corner_radius = CornerRadius::same(2);
+        }
+        let dialog_top = ui.cursor().top();
+        let show_location = !self.preferences.additional_instance_dirs.is_empty();
+
+        // Top Section: 80x80 icon button + Name + Group (+ Location when additional dirs configured)
+        ui.horizontal(|ui| {
+            let (rect, icon_resp) = ui.allocate_exact_size(vec2(86.0, 86.0), Sense::click());
+            let bg = if icon_resp.hovered() {
+                ui.visuals().widgets.hovered.bg_fill
+            } else {
+                ui.visuals().widgets.inactive.bg_fill
+            };
+            ui.painter().rect_filled(rect, 3.0, bg);
+            ui.painter().rect_stroke(
+                rect,
+                3.0,
+                control_border,
+                egui::StrokeKind::Inside,
+            );
+            let mut icon_child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
+            );
+            if let Some(tex) = form.suggested_icon_texture() {
+                let size = tex.size_vec2();
+                let scale = (72.0 / size.x.max(size.y).max(1.0)).min(72.0);
+                let draw_size = size * scale;
+                let draw_rect = egui::Rect::from_center_size(icon_child.max_rect().center(), draw_size);
+                icon_child.painter().image(
+                    tex.id(),
+                    draw_rect,
+                    egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                self.artwork
+                    .instance_icon(&mut icon_child, &self.store.root, &form.icon, 76.0);
+            }
+            if icon_resp.clicked() {
+                form.icon_picker = self.open_icon_picker(&form.icon);
+            }
+            icon_resp.on_hover_text("Click to choose icon");
+
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                // Center 2 rows (52px) or 3 rows (81px) vertically beside the 86x86 icon
+                let top_pad = if show_location { 2.0 } else { 15.0 };
+                ui.add_space(top_pad);
+                let label_w = if show_location { 54.0 } else { 42.0 };
+                let field_width = (ui.available_width() - label_w - 6.0).max(90.0);
+                // Name row
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_sized([label_w, 23.0], egui::Label::new("Name:"));
+                    let name_edit = form.name_input(ui, field_width);
+                    enter |= pressed_enter(ui, &name_edit);
+                });
+                // Group row
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_sized([label_w, 23.0], egui::Label::new("Group:"));
+                    let edit = new_instance_group_field(ui, &mut form.group, &self.instances, field_width);
+                    enter |= pressed_enter(ui, &edit);
+                });
+                // Location row (NewInstanceDialog.cpp: hidden unless AdditionalInstanceDirs is non-empty)
+                if show_location {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().interact_size.y = 23.0;
+                        ui.add_sized([label_w, 23.0], egui::Label::new("Location:"));
+                        let directory = self.store.instances_dir();
+                        let location = directory.strip_prefix(&self.store.root).unwrap_or(directory);
+                        let default_label = format!("Default ({})", location.display());
+                        let selected_label = if form.selected_inst_dir.is_empty() {
+                            default_label.clone()
+                        } else {
+                            form.selected_inst_dir.clone()
+                        };
+                        egui::ComboBox::from_id_salt("new_instance_location")
+                            .icon(crate::ui::browser_ui::combo_chevron_icon)
+                            .width(field_width)
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut form.selected_inst_dir,
+                                    String::new(),
+                                    &default_label,
+                                );
+                                for dir in &self.preferences.additional_instance_dirs {
+                                    ui.selectable_value(&mut form.selected_inst_dir, dir.clone(), dir);
+                                }
+                            })
+                            .response
+                            .on_hover_text(if form.selected_inst_dir.is_empty() {
+                                directory.display().to_string()
+                            } else {
+                                form.selected_inst_dir.clone()
+                            });
+                    });
+                }
+            });
+        });
+
+        ui.add_space(5.0);
+        ui.separator();
+        ui.add_space(5.0);
+
+        // PageContainer Grid: Framed left sidebar spanning down alongside content + footer
+        let header_used = (ui.cursor().top() - dialog_top).max(90.0);
+        let container_height = (body_height - header_used).max(364.0);
+        let footer_height = 29.0;
+        let tab_body_height = (container_height - footer_height).max(200.0);
+
+        let mut footer_action = (false, false, false);
+        let mut selected_template: Option<PathBuf> = None;
+
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), container_height),
+            Layout::left_to_right(Align::Min),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                const PAGE_LIST_WIDTH: f32 = 134.0;
+                const PAGE_ROW_HEIGHT: f32 = 40.0;
+                egui::Frame::new()
+                    .fill(base_bg)
+                    .stroke(frame_border)
+                    .corner_radius(0.0)
+                    .inner_margin(Margin::same(1))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            let inner_w = PAGE_LIST_WIDTH - 4.0;
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.set_min_height((container_height - 4.0).max(360.0));
+                            for (tab, name, icon_key) in [
+                                (NewInstanceTab::Custom, "Custom", "minecraft"),
+                                (NewInstanceTab::Import, "Import", "viewfolder"),
+                                (NewInstanceTab::AtLauncher, "ATLauncher", "atlauncher"),
+                                (NewInstanceTab::CurseForge, "CurseForge", "flame"),
+                                (NewInstanceTab::Ftb, "FTB", "ftb_logo"),
+                                (NewInstanceTab::FtbLegacy, "FTB Legacy", "ftb_logo"),
+                                (NewInstanceTab::FtbAppImport, "FTB App Import", "ftb_logo"),
+                                (NewInstanceTab::Modrinth, "Modrinth", "modrinth"),
+                                (NewInstanceTab::Technic, "Technic", "technic"),
+                            ] {
+                                let is_selected = form.tab == tab;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    vec2(inner_w, PAGE_ROW_HEIGHT),
+                                    Sense::click(),
+                                );
+                                let painter = ui.painter().with_clip_rect(rect);
+                                if is_selected {
+                                    painter.rect_filled(rect, 0.0, highlight_bg);
+                                } else if resp.hovered() {
+                                    painter.rect_filled(rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
+                                }
+                                let icon_rect = egui::Rect::from_min_size(
+                                    pos2(rect.left() + 6.0, rect.center().y - 12.0),
+                                    vec2(24.0, 24.0),
+                                );
+                                if let Some(tex) = self.artwork.glyphs.get(icon_key) {
+                                    painter.image(
+                                        tex.id(),
+                                        icon_rect,
+                                        egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                }
+                                let text_color = if is_selected {
+                                    highlight_fg
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                painter.text(
+                                    pos2(rect.left() + 36.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    name,
+                                    FontId::proportional(12.5),
+                                    text_color,
+                                );
+                                if resp.clicked() {
+                                    if form.tab == NewInstanceTab::Ftb && tab != NewInstanceTab::Ftb {
+                                        form.ftb.close_page();
+                                    }
+                                    form.tab = tab;
+                                    if !form.name_customized {
+                                        form.name = match tab {
+                                            NewInstanceTab::Custom => form.version.clone(),
+                                            NewInstanceTab::Import => form.archive.as_ref()
+                                                .map(ArchiveInput::suggested_name)
+                                                .unwrap_or_default(),
+                                            _ => String::new(),
+                                        };
+                                    }
+                                }
+                            }
+                        });
+                    });
+
+                // Right Column: Active Page Content + Right-Aligned Footer
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let right_width = ui.available_width().max(100.0);
+                    ui.set_width(right_width);
+                    ui.set_max_width(right_width);
+
+                    ui.allocate_ui_with_layout(
+                        vec2(right_width, tab_body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(right_width);
+                            ui.set_max_width(right_width);
+                            ui.set_min_height(tab_body_height);
+                            ui.set_max_height(tab_body_height);
+                            let header_top = ui.cursor().top();
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(form.tab.title()).size(15.0).strong());
+                            ui.add_space(4.0);
+                            let body_height = (tab_body_height - (ui.cursor().top() - header_top)).max(160.0);
+                            match form.tab {
+                                NewInstanceTab::Custom => {
+                                    enter |= self.render_custom_tab(ui, form, body_height);
+                                }
+                                NewInstanceTab::Import => {
+                                    ui.add_space(4.0);
+                                    enter |= self.render_import_tab(ui, form);
+                                }
+                                NewInstanceTab::Modrinth => {
+                                    form.modrinth.show(ui, &self.tx, &mut form.platform_search, body_height);
+                                    if !form.name_customized {
+                                        form.name = form.modrinth.selection()
+                                            .map(|(project, _)| project.title.clone())
+                                            .unwrap_or_default();
+                                    }
+                                }
+                                NewInstanceTab::AtLauncher => {
+                                    form.atl.show(ui, &self.tx, &mut form.platform_search, body_height);
+                                    if !form.name_customized {
+                                        form.name = form.atl.selection()
+                                            .map(|(pack, _)| pack.name.clone()).unwrap_or_default();
+                                    }
+                                }
+                                NewInstanceTab::CurseForge => match &mut form.flame {
+                                    Ok(browser) => {
+                                        browser.show(ui, &self.tx, &mut form.platform_search, body_height);
+                                        if !form.name_customized {
+                                            form.name = browser.selected_pack()
+                                                .map(|(project, _)| project.name.clone())
+                                                .unwrap_or_default();
+                                        }
+                                    }
+                                    Err(error) => {
+                                        ui.add_space(6.0);
+                                        ui.label(error.as_str());
+                                        ui.add_space(6.0);
+                                        configure_curseforge = ui.button("Open Services Settings").clicked();
+                                    }
+                                },
+                                NewInstanceTab::FtbAppImport => {
+                                    let folder_icon = self.artwork.glyphs.get("viewfolder");
+                                    if form.ftb_app.show(ui, &self.tx, &mut form.platform_search,
+                                        &mut self.preferences.ftb_app_instances_path, folder_icon, body_height)
+                                    {
+                                        self.save_preferences();
+                                    }
+                                    if !form.name_customized {
+                                        form.name = form.ftb_app.selection()
+                                            .map(|pack| pack.name.clone()).unwrap_or_default();
+                                    }
+                                }
+                                NewInstanceTab::Ftb => {
+                                    form.ftb.show(ui, &self.tx, &mut form.platform_search, body_height);
+                                    if !form.name_customized {
+                                        form.name = form.ftb.selection()
+                                            .map(|(pack, _)| pack.name.clone()).unwrap_or_default();
+                                    }
+                                }
+                                NewInstanceTab::FtbLegacy => {
+                                    form.ftb_legacy.show(ui, &self.tx, &self.store.root, &mut form.platform_search, body_height);
+                                    if !form.name_customized {
+                                        form.name = form.ftb_legacy.install_selection()
+                                            .map(|(pack, _)| pack.name.clone()).unwrap_or_default();
+                                    }
+                                }
+                                NewInstanceTab::Technic => {
+                                    form.technic.show(ui, &self.tx, &mut form.platform_search,
+                                        &self.preferences.technic_client_id, body_height);
+                                    if !form.name_customized {
+                                        form.name = form.technic.install_selection()
+                                            .map(|(pack, _)| pack.name.clone()).unwrap_or_default();
+                                    }
+                                }
+                            }
+                        },
+                    );
+
+                    if configure_curseforge {
+                        return;
+                    }
+
+                    let ready = self.modpack_install.is_none() && match form.tab {
+                        NewInstanceTab::Custom => {
+                            !form.name.trim().is_empty()
+                                && !form.version.trim().is_empty()
+                                && (form.mod_loader == ModLoaderChoice::None
+                                    || (!form.loaders_loading
+                                        && (!form.loader_version.trim().is_empty()
+                                            || form.available_loaders.is_empty())))
+                        }
+                        NewInstanceTab::Import => form.archive.is_some(),
+                        NewInstanceTab::Modrinth => form.modrinth.selection().is_some(),
+                        NewInstanceTab::AtLauncher => form.atl.install_selection().is_some(),
+                        NewInstanceTab::CurseForge => form.flame.as_ref().ok().and_then(FlameBrowser::selected_pack).is_some(),
+                        NewInstanceTab::FtbAppImport => form.ftb_app.selection().is_some(),
+                        NewInstanceTab::Ftb => form.ftb.selection().is_some(),
+                        NewInstanceTab::FtbLegacy => form.ftb_legacy.install_selection().is_some(),
+                        NewInstanceTab::Technic => form.technic.install_selection().is_some(),
+                    };
+
+                    ui.add_space(5.0);
+                    footer_action = ui.allocate_ui_with_layout(
+                        vec2(right_width, 24.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            if form.tab == NewInstanceTab::Custom {
+                                let directory = self.instance_template_directory().filter(|path| path.is_dir());
+                                let mut selected = directory.is_some() && form.use_instance_template;
+                                let resp = ui.add_enabled_ui(directory.is_some(), |ui| {
+                                    let r = prism_checkbox(ui, &mut selected, "Use instance template");
+                                    if r.changed() {
+                                        form.use_instance_template = selected;
+                                    }
+                                    r
+                                }).inner;
+                                resp.on_disabled_hover_text("Template directory does not exist.");
+                                selected_template = directory;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.spacing_mut().button_padding = vec2(8.0, 4.0);
+                                let btn_size = vec2(78.0, 24.0);
+                                let help = ui.add(egui::Button::new("Help").min_size(btn_size)).clicked();
+                                let cancel = ui.add(egui::Button::new("Cancel").min_size(btn_size)).clicked();
+                                let ok = ui
+                                    .add_enabled(ready, egui::Button::new("OK").min_size(btn_size))
+                                    .clicked();
+                                (help, cancel, ok && ready)
+                            })
+                            .inner
+                        },
+                    ).inner;
+                });
+            },
+        );
+
+        if configure_curseforge && !ui.is_sizing_pass() {
+            self.settings_backup = Some(self.preferences.clone());
+            self.dialog = Some(Dialog::Settings(SettingPage::Services));
+            return false;
+        }
+
+        let ready = self.modpack_install.is_none() && match form.tab {
+            NewInstanceTab::Custom => {
+                !form.name.trim().is_empty()
+                    && !form.version.trim().is_empty()
+                    && (form.mod_loader == ModLoaderChoice::None
+                        || (!form.loaders_loading
+                            && (!form.loader_version.trim().is_empty()
+                                || form.available_loaders.is_empty())))
+            }
+            NewInstanceTab::Import => form.archive.is_some(),
+            NewInstanceTab::Modrinth => form.modrinth.selection().is_some(),
+            NewInstanceTab::AtLauncher => form.atl.install_selection().is_some(),
+            NewInstanceTab::CurseForge => form.flame.as_ref().ok().and_then(FlameBrowser::selected_pack).is_some(),
+            NewInstanceTab::FtbAppImport => form.ftb_app.selection().is_some(),
+            NewInstanceTab::Ftb => form.ftb.selection().is_some(),
+            NewInstanceTab::FtbLegacy => form.ftb_legacy.install_selection().is_some(),
+            NewInstanceTab::Technic => form.technic.install_selection().is_some(),
+        };
+        let template = selected_template;
+        let (help, cancel, ok) = footer_action;
+
+        if help {
+            let url = match form.tab {
+                NewInstanceTab::Modrinth => "https://prismlauncher.org/wiki/help-pages/Modrinth-platform",
+                NewInstanceTab::AtLauncher => "https://prismlauncher.org/wiki/help-pages/ATL-platform",
+                NewInstanceTab::CurseForge => "https://prismlauncher.org/wiki/help-pages/Flame-platform",
+                NewInstanceTab::FtbAppImport => "https://prismlauncher.org/wiki/help-pages/FTB-import",
+                NewInstanceTab::Ftb => "https://prismlauncher.org/wiki/help-pages/FTB-platform",
+                NewInstanceTab::FtbLegacy => "https://prismlauncher.org/wiki/help-pages/FTB-legacy",
+                NewInstanceTab::Technic => "https://prismlauncher.org/wiki/help-pages/Technic-platform",
+                _ => WIKI,
+            };
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+        if cancel {
+            return false;
+        }
+        if !(ok || ready && enter) {
+            return true;
+        }
+        let mut prefs_dirty = false;
+        if self.preferences.last_new_instance_group != form.group {
+            self.preferences.last_new_instance_group.clone_from(&form.group);
+            prefs_dirty = true;
+        }
+        if self.preferences.last_used_inst_dir != form.selected_inst_dir {
+            self.preferences.last_used_inst_dir.clone_from(&form.selected_inst_dir);
+            prefs_dirty = true;
+        }
+        if prefs_dirty {
+            self.save_preferences();
+        }
+
+        if form.tab == NewInstanceTab::Import {
+            let Some(input) = form.archive.take() else {
+                return true;
+            };
+            let name = form.name.trim().to_owned();
+            let group = form.group.clone();
+            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+            match input {
+                ArchiveInput::Local(path) => self.start_local_import(ui.ctx(), path, name, group, icon),
+                ArchiveInput::Remote(url) => self.confirm_remote_import(url, name, group, icon),
+                ArchiveInput::CurseForge { project_id, file_id } => {
+                    let name = if form.name_customized { name } else { String::new() };
+                    self.import_curseforge_link(ui.ctx(), project_id, file_id, name, group, icon);
+                }
+                ArchiveInput::Modrinth(_) => {
+                    form.set_archive_input(input);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if form.tab == NewInstanceTab::Modrinth {
+            let Some((project, version)) = form.modrinth.selection() else { return true };
+            let name = if form.name.trim().is_empty() {
+                project.title.clone()
+            } else {
+                form.name.trim().to_owned()
+            };
+            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+            self.start_modrinth_install(
+                ui.ctx(), name, form.group.clone(), icon, project, version,
+            );
+            return false;
+        }
+        if form.tab == NewInstanceTab::CurseForge {
+            let Some((project, version)) = form.flame.as_ref().ok().and_then(FlameBrowser::selected_pack) else {
+                return true;
+            };
+            let name = if form.name.trim().is_empty() {
+                project.name.clone()
+            } else {
+                form.name.trim().to_owned()
+            };
+            self.start_curseforge_install(
+                ui.ctx(), name, form.group.clone(),
+                if form.icon_customized { form.icon.clone() } else { Default::default() },
+                project, version,
+            );
+            return false;
+        }
+        if form.tab == NewInstanceTab::AtLauncher {
+            let Some((pack, release, source)) = form.atl.install_selection() else { return true };
+            let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
+            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+            self.start_atlauncher_install(
+                ui.ctx(),
+                modpack_install::AtLauncherInstallRequest {
+                    name,
+                    group: form.group.clone(),
+                    icon,
+                    pack: pack.clone(),
+                    release: release.clone(),
+                    source: source.clone(),
+                },
+            );
+            return false;
+        }
+        if form.tab == NewInstanceTab::FtbAppImport {
+            let Some(pack) = form.ftb_app.selection() else { return true };
+            let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
+            let icon = form.icon_customized.then(|| form.icon.clone());
+            self.start_ftb_app_import(ui.ctx(), pack.clone(), name, form.group.clone(), icon);
+            return false;
+        }
+        if form.tab == NewInstanceTab::Ftb {
+            let Some((pack, release)) = form.ftb.selection() else { return true };
+            let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
+            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+            self.start_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), release.clone());
+            return false;
+        }
+        if form.tab == NewInstanceTab::FtbLegacy {
+            let Some((pack, version)) = form.ftb_legacy.install_selection() else { return true };
+            let name = if form.name.trim().is_empty() {
+                pack.name.clone()
+            } else {
+                form.name.trim().to_owned()
+            };
+            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+            self.start_legacy_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), version.to_owned());
+            return false;
+        }
+        if form.tab == NewInstanceTab::Technic {
+            let Some((pack, version)) = form.technic.install_selection() else { return true };
+            let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
+            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+            self.start_technic_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), version.to_owned());
+            return false;
+        }
+
+        let loader = form
+            .mod_loader
+            .uid()
+            .filter(|_| !form.loader_version.trim().is_empty())
+            .map(|uid| (uid, form.loader_version.trim()));
+        let template = template.as_deref().filter(|_| form.use_instance_template);
+        let result = if form.selected_inst_dir.trim().is_empty() {
+            self.store.create_with_loader(
+                form.name.trim(), &form.group, form.version.trim(), &form.icon, loader, template,
+            )
+        } else {
+            let custom_dir = PathBuf::from(form.selected_inst_dir.trim());
+            Store::with_instances_dir(self.store.root.clone(), custom_dir).and_then(|target_store| {
+                target_store.create_with_loader(
+                    form.name.trim(), &form.group, form.version.trim(), &form.icon, loader, template,
+                )
+            })
+        };
+        match result {
+            Ok(instance) => {
+                self.reload();
+                self.select(instance.id);
+                self.flash = format!("Added {}.", instance.name);
+                false
+            }
+            Err(error) => {
+                self.show_error(error);
+                true
+            }
+        }
+    }
+
+    pub(super) fn render_custom_tab(&mut self, ui: &mut Ui, form: &mut NewForm, body_height: f32) -> bool {
+        let top = ui.cursor().top();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let frame_avail = (body_height - (ui.cursor().top() - top)).max(0.0);
+        let border = ui.visuals().widgets.noninteractive.bg_stroke;
+        egui::Frame::new()
+            .fill(ui.visuals().panel_fill)
+            .stroke(border)
+            .corner_radius(0.0)
+            .inner_margin(Margin::same(7))
+            .show(ui, |ui| {
+                let content_height = (frame_avail - 16.0).max(0.0);
+                ui.set_min_height(content_height);
+                let section_height = ((content_height - 16.0) * 0.5).clamp(158.0, 280.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("new_instance_custom_scroll")
+                    .auto_shrink([false, false])
+                    .min_scrolled_height(content_height)
+                    .max_height(content_height.min(ui.available_height()))
+                    .show(ui, |ui| self.render_custom_selection(ui, form, section_height))
+                    .inner
+            })
+            .inner
+    }
+
+    pub(super) fn render_custom_selection(&mut self, ui: &mut Ui, form: &mut NewForm, section_height: f32) -> bool {
+        if form.loader_request_id == 0
+            && !self.versions.is_empty()
+            && !form.version.trim().is_empty()
+            && form.mod_loader.uid().is_some()
+            && !ui.is_sizing_pass()
+        {
+            self.load_loaders(ui.ctx(), form);
+        }
+        let mut enter = false;
+        let star_tex_id = self.artwork.glyphs.get("star").map(|t| t.id());
+        const PANEL_WIDTH: f32 = 108.0;
+        let content_width = (ui.available_width() - 2.0).max(290.0);
+        let right_pitch_gap = ((section_height - 156.0) / 8.0).clamp(2.0, 5.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        // Top Section: Minecraft VersionSelectWidget + Filter QGroupBox + Refresh
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let table_width = (content_width - PANEL_WIDTH - 6.0).max(170.0);
+            let visible: Vec<usize> = self.filter_versions(form);
+            let latest_release_id = self
+                .versions
+                .iter()
+                .find(|v| v.kind == "release")
+                .map(|v| v.id.as_str());
+            let prev_version = form.version.clone();
+
+            let outcome = Self::render_version_select_widget(
+                ui,
+                VersionSelectSpec {
+                    id_salt: "custom_versions_table",
+                    width: table_width,
+                    section_height,
+                    loading: self.versions_loading,
+                    error: self.version_error.as_deref(),
+                    empty_message: "No versions are currently available.",
+                    star_tex_id,
+                    allow_manual_entry: self.version_error.is_some() && self.versions.is_empty(),
+                },
+                &mut form.version,
+                &mut form.search,
+                visible.len(),
+                |idx| {
+                    let v = &self.versions[visible[idx]];
+                    VersionTableCell {
+                        version: &v.id,
+                        release_time: &v.release_time,
+                        kind: &v.kind,
+                        recommended: latest_release_id == Some(v.id.as_str()),
+                    }
+                },
+            );
+            enter |= outcome.manual_enter;
+            if outcome.retry_clicked {
+                self.load_versions(ui.ctx());
+            }
+            if outcome.search_changed {
+                let updated = self.filter_versions(form);
+                if let Some(&first_idx) = updated.first() {
+                    form.version = self.versions[first_idx].id.clone();
+                }
+            }
+            if form.version != prev_version && form.mod_loader.uid().is_some() {
+                self.load_loaders(ui.ctx(), form);
+            }
+
+            // Filter QGroupBox + Refresh Column
+            ui.vertical(|ui| {
+                ui.set_width(PANEL_WIDTH);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let col_top = ui.cursor().top();
+                prism_group_box(ui, "Filter", PANEL_WIDTH, right_pitch_gap, |ui| {
+                    prism_checkbox(ui, &mut form.filter_releases, "Releases");
+                    prism_checkbox(ui, &mut form.filter_snapshots, "Snapshots");
+                    prism_checkbox(ui, &mut form.filter_betas, "Betas");
+                    prism_checkbox(ui, &mut form.filter_alphas, "Alphas");
+                    prism_checkbox(ui, &mut form.filter_experiments, "Experiments");
+                });
+                let spacer = (col_top + section_height - ui.cursor().top() - 23.0).max(5.0);
+                ui.add_space(spacer);
+                if ui
+                    .add_sized([PANEL_WIDTH, 23.0], egui::Button::new("Refresh"))
+                    .clicked()
+                {
+                    self.load_versions(ui.ctx());
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        // Bottom Section: Mod Loader VersionSelectWidget + Mod Loader QGroupBox + Refresh
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let table_width = (content_width - PANEL_WIDTH - 6.0).max(170.0);
+            let visible_loaders: Vec<usize> = if form.mod_loader == ModLoaderChoice::None
+                || form.version.trim().is_empty()
+            {
+                Vec::new()
+            } else {
+                filter_loader_versions(&form.available_loaders, &form.loader_search)
+            };
+            let empty_msg = if form.version.trim().is_empty() {
+                "No Minecraft version is selected.".to_owned()
+            } else if form.mod_loader == ModLoaderChoice::None {
+                "No mod loader is selected.".to_owned()
+            } else {
+                format!(
+                    "No versions are currently available for Minecraft {}",
+                    form.version.trim()
+                )
+            };
+
+            let loader_outcome = Self::render_version_select_widget(
+                ui,
+                VersionSelectSpec {
+                    id_salt: "custom_loader_versions_table",
+                    width: table_width,
+                    section_height,
+                    loading: form.loaders_loading,
+                    error: None,
+                    empty_message: &empty_msg,
+                    star_tex_id,
+                    allow_manual_entry: false,
+                },
+                &mut form.loader_version,
+                &mut form.loader_search,
+                visible_loaders.len(),
+                |idx| {
+                    let info = &form.available_loaders[visible_loaders[idx]];
+                    VersionTableCell {
+                        version: &info.version,
+                        release_time: &info.release_time,
+                        kind: &info.kind,
+                        recommended: info.recommended,
+                    }
+                },
+            );
+            if loader_outcome.search_changed {
+                let updated = filter_loader_versions(&form.available_loaders, &form.loader_search);
+                form.loader_version = updated
+                    .first()
+                    .map(|&idx| form.available_loaders[idx].version.clone())
+                    .unwrap_or_default();
+            }
+
+            // Mod Loader QGroupBox + Refresh Column
+            ui.vertical(|ui| {
+                ui.set_width(PANEL_WIDTH);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let col_top = ui.cursor().top();
+                prism_group_box(ui, "Mod Loader", PANEL_WIDTH, right_pitch_gap, |ui| {
+                    for loader in std::iter::once(ModLoaderChoice::None).chain(ModLoaderChoice::INSTALLABLE) {
+                        let prev = form.mod_loader;
+                        if prism_radio(ui, &mut form.mod_loader, loader, loader.name()).changed()
+                            && form.mod_loader != prev
+                        {
+                            self.load_loaders(ui.ctx(), form);
+                        }
+                    }
+                });
+                let spacer = (col_top + section_height - ui.cursor().top() - 23.0).max(5.0);
+                ui.add_space(spacer);
+                let can_refresh =
+                    form.mod_loader.uid().is_some() && !form.version.trim().is_empty();
+                let mut refresh_clicked = false;
+                ui.add_enabled_ui(can_refresh, |ui| {
+                    refresh_clicked = ui
+                        .add_sized([PANEL_WIDTH, 23.0], egui::Button::new("Refresh"))
+                        .clicked();
+                });
+                if refresh_clicked {
+                    self.load_loaders(ui.ctx(), form);
+                }
+            });
+        });
+
+        if form.update_custom_name() {
+            ui.ctx().request_repaint();
+        }
+        enter
+    }
+
+    pub(super) fn render_version_select_widget<'a>(
+        ui: &mut Ui,
+        spec: VersionSelectSpec<'_>,
+        selected_version: &mut String,
+        search: &mut String,
+        row_count: usize,
+        row_at: impl Fn(usize) -> VersionTableCell<'a>,
+    ) -> VersionSelectOutcome {
+        let VersionSelectSpec {
+            id_salt,
+            width,
+            section_height,
+            loading,
+            error,
+            empty_message,
+            star_tex_id,
+            allow_manual_entry,
+        } = spec;
+        const HEADER_H: f32 = 21.0;
+        const ROW_H: f32 = 19.0;
+        const SEARCH_H: f32 = 23.0;
+        const ICON_SLOT_W: f32 = 20.0;
+
+        let mut outcome = VersionSelectOutcome::default();
+        let search_id = Id::new(format!("{id_salt}_search"));
+        let scroll_reset_id = Id::new((id_salt, "scroll_reset"));
+        let mut reset_scroll = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<bool>(scroll_reset_id).unwrap_or(false));
+        if reset_scroll {
+            ui.ctx().data_mut(|d| d.insert_temp(scroll_reset_id, false));
+        }
+
+        let mut key_selected: Option<String> = None;
+        if row_count > 0 && ui.ctx().memory(|m| m.has_focus(search_id)) {
+            let mut arrow_delta: isize = 0;
+            ui.ctx().input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    arrow_delta = 1;
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    arrow_delta = -1;
+                }
+            });
+            if arrow_delta != 0 {
+                let current_idx = (0..row_count).find(|&idx| row_at(idx).version == *selected_version);
+                let next_idx = match current_idx {
+                    Some(idx) => (idx as isize + arrow_delta).clamp(0, row_count as isize - 1) as usize,
+                    None => 0,
+                };
+                let next_ver = row_at(next_idx).version.to_owned();
+                if *selected_version != next_ver {
+                    *selected_version = next_ver.clone();
+                    key_selected = Some(next_ver);
+                }
+            }
+        }
+
+        let (base_bg, alt_bg) = Self::prism_base_colors(ui.visuals());
+        let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
+        let border = ui.visuals().widgets.noninteractive.bg_stroke;
+        let header_bg = if ui.visuals().dark_mode {
+            Color32::from_rgb(58, 58, 58)
+        } else {
+            Color32::from_rgb(240, 240, 240)
+        };
+        let table_height = (section_height - SEARCH_H - 7.0).max(106.0);
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.set_width(width);
+            egui::Frame::new()
+                .fill(base_bg)
+                .stroke(border)
+                .corner_radius(0.0)
+                .inner_margin(Margin::ZERO)
+                .show(ui, |ui| {
+                    let inner_w = (width - 2.0).max(120.0);
+                    let released_w = 78.0_f32.min(inner_w * 0.24);
+                    let type_w = 58.0_f32.min(inner_w * 0.18);
+                    let version_w = (inner_w - released_w - type_w).max(60.0);
+
+                    ui.set_width(inner_w);
+                    ui.set_min_height((table_height - 2.0).max(80.0));
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    // Header Strip (Version | Released | Type)
+                    let (header_rect, _) =
+                        ui.allocate_exact_size(vec2(inner_w, HEADER_H), Sense::hover());
+                    let col0_x = header_rect.left();
+                    let col1_x = col0_x + version_w;
+                    let col2_x = col1_x + released_w;
+                    {
+                        let hp = ui.painter().with_clip_rect(header_rect);
+                        hp.rect_filled(header_rect, 0.0, header_bg);
+                        hp.hline(header_rect.x_range(), header_rect.bottom(), border);
+                        let div_y = (header_rect.top() + 3.0)..=(header_rect.bottom() - 3.0);
+                        hp.vline(col1_x, div_y.clone(), border);
+                        hp.vline(col2_x, div_y, border);
+                        let header_fg = ui.visuals().text_color();
+                        let font = FontId::proportional(12.5);
+                        for (x, max_x, title) in [
+                            (col0_x, col1_x - 4.0, "Version"),
+                            (col1_x, col2_x - 4.0, "Released"),
+                            (col2_x, header_rect.right() - 4.0, "Type"),
+                        ] {
+                            let clip = egui::Rect::from_min_max(
+                                pos2(x, header_rect.top()),
+                                pos2(max_x.max(x + 1.0), header_rect.bottom()),
+                            );
+                            ui.painter().with_clip_rect(clip).text(
+                                pos2(x + 6.0, header_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                title,
+                                font.clone(),
+                                header_fg,
+                            );
+                        }
+                    }
+
+                    let body_h = (table_height - HEADER_H - 2.0).max(60.0);
+                    let mut clicked: Option<String> = None;
+
+                    if row_count == 0 {
+                        let (body_rect, _) =
+                            ui.allocate_exact_size(vec2(inner_w, body_h), Sense::hover());
+                        if let Some(err) = error {
+                            let mut err_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(body_rect.shrink(8.0))
+                                    .layout(Layout::top_down(Align::Center)),
+                            );
+                            err_ui.colored_label(ui.visuals().error_fg_color, err);
+                            err_ui.add_space(4.0);
+                            if err_ui.button("Retry loading Minecraft versions").clicked() {
+                                outcome.retry_clicked = true;
+                            }
+                            if allow_manual_entry {
+                                err_ui.add_space(4.0);
+                                err_ui.horizontal(|ui| {
+                                    ui.label("Version:");
+                                    let edit = ui.add(
+                                        egui::TextEdit::singleline(selected_version)
+                                            .hint_text("e.g. 1.21.4"),
+                                    );
+                                    outcome.manual_enter |= pressed_enter(ui, &edit);
+                                });
+                            }
+                        } else if !loading {
+                            paint_info_label(ui, body_rect, base_bg, empty_message, 16.5);
+                        }
+                    } else {
+                        let mut scroll = egui::ScrollArea::vertical()
+                            .id_salt(id_salt)
+                            .max_height(body_h)
+                            .min_scrolled_height(body_h)
+                            .auto_shrink([false, false]);
+                        if reset_scroll {
+                            scroll = scroll.vertical_scroll_offset(0.0);
+                            reset_scroll = false;
+                        }
+                        let _ = reset_scroll;
+                        scroll.show_rows(ui, ROW_H, row_count, |ui, range| {
+                            ui.set_width(inner_w);
+                            for idx in range {
+                                let cell = row_at(idx);
+                                let is_selected = *selected_version == cell.version;
+                                let (row_rect, resp) =
+                                    ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+                                if key_selected.as_deref() == Some(cell.version) {
+                                    resp.scroll_to_me(Some(Align::Center));
+                                }
+                                let painter = ui.painter().with_clip_rect(row_rect);
+                                let row_bg = if is_selected {
+                                    highlight_bg
+                                } else if resp.hovered() {
+                                    ui.visuals().widgets.hovered.bg_fill
+                                } else if idx % 2 == 1 {
+                                    alt_bg
+                                } else {
+                                    base_bg
+                                };
+                                painter.rect_filled(row_rect, 0.0, row_bg);
+
+                                let fg = if is_selected {
+                                    highlight_fg
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                let row_font = FontId::proportional(12.5);
+
+                                // Reserved 16x16 icon column so non-starred rows align cleanly
+                                if cell.recommended
+                                    && let Some(tex_id) = star_tex_id
+                                {
+                                    let star_rect = egui::Rect::from_min_size(
+                                        pos2(col0_x + 6.0, row_rect.center().y - 7.0),
+                                        vec2(14.0, 14.0),
+                                    );
+                                    painter.image(
+                                        tex_id,
+                                        star_rect,
+                                        egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                }
+
+                                let c0_clip = egui::Rect::from_min_max(
+                                    pos2(col0_x, row_rect.top()),
+                                    pos2((col1_x - 4.0).max(col0_x + 1.0), row_rect.bottom()),
+                                );
+                                ui.painter().with_clip_rect(c0_clip).text(
+                                    pos2(col0_x + 6.0 + ICON_SLOT_W, row_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    cell.version,
+                                    row_font.clone(),
+                                    fg,
+                                );
+
+                                let date_str = format_date(cell.release_time);
+                                let c1_clip = egui::Rect::from_min_max(
+                                    pos2(col1_x, row_rect.top()),
+                                    pos2((col2_x - 4.0).max(col1_x + 1.0), row_rect.bottom()),
+                                );
+                                ui.painter().with_clip_rect(c1_clip).text(
+                                    pos2(col1_x + 6.0, row_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    date_str,
+                                    row_font.clone(),
+                                    fg,
+                                );
+
+                                let c2_clip = egui::Rect::from_min_max(
+                                    pos2(col2_x, row_rect.top()),
+                                    pos2((row_rect.right() - 4.0).max(col2_x + 1.0), row_rect.bottom()),
+                                );
+                                ui.painter().with_clip_rect(c2_clip).text(
+                                    pos2(col2_x + 6.0, row_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    cell.kind,
+                                    row_font,
+                                    fg,
+                                );
+
+                                let resp = if cell.recommended {
+                                    resp.on_hover_text("Recommended")
+                                } else if !cell.version.is_empty() {
+                                    resp.on_hover_text(cell.version)
+                                } else {
+                                    resp
+                                };
+                                if resp.clicked() {
+                                    clicked = Some(cell.version.to_owned());
+                                }
+                            }
+                        });
+                    }
+
+                    if let Some(new_ver) = clicked {
+                        *selected_version = new_ver;
+                    }
+                });
+
+            // Inline full-width Search with "Search" placeholder and embedded clear button
+            let search_border = ui.visuals().widgets.inactive.bg_stroke;
+            egui::Frame::new()
+                .fill(base_bg)
+                .stroke(search_border)
+                .corner_radius(2.0)
+                .inner_margin(Margin {
+                    left: 6,
+                    right: 4,
+                    top: 2,
+                    bottom: 2,
+                })
+                .show(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 17.0;
+                    ui.set_width((width - 12.0).max(80.0));
+                    ui.set_height(17.0);
+                    ui.horizontal(|ui| {
+                        let clear_w = if search.is_empty() { 0.0 } else { 18.0 };
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(search)
+                                .id(search_id)
+                                .frame(false)
+                                .margin(Margin::ZERO)
+                                .hint_text("Search")
+                                .desired_width((width - clear_w - 16.0).max(40.0)),
+                        );
+                        if edit.changed() {
+                            outcome.search_changed = true;
+                            ui.ctx().data_mut(|d| d.insert_temp(scroll_reset_id, true));
+                        }
+                        if !search.is_empty() && ui.small_button("×").clicked() {
+                            search.clear();
+                            outcome.search_changed = true;
+                            ui.ctx().data_mut(|d| d.insert_temp(scroll_reset_id, true));
+                        }
+                    });
+                });
+
+            if loading {
+                ui.add_space(3.0);
+                let (bar_rect, _) = ui.allocate_exact_size(vec2(width, 4.0), Sense::hover());
+                let bp = ui.painter().with_clip_rect(bar_rect);
+                bp.rect_filled(bar_rect, 2.0, base_bg);
+                let t = ui.input(|i| i.time) as f32;
+                let span = (bar_rect.width() * 0.28).max(24.0);
+                let travel = (bar_rect.width() - span).max(1.0);
+                let phase = ((t * 1.4).sin() * 0.5 + 0.5) * travel;
+                let pill = egui::Rect::from_min_size(
+                    pos2(bar_rect.left() + phase, bar_rect.top()),
+                    vec2(span, bar_rect.height()),
+                );
+                bp.rect_filled(pill, 2.0, highlight_bg);
+                ui.ctx().request_repaint();
+            }
+        });
+
+        outcome
+    }
+
+    /// Returns the indices (into `self.versions`) of the versions that pass the filters.
+    pub(super) fn filter_versions(&self, form: &NewForm) -> Vec<usize> {
+        let search = form.search.trim().to_ascii_lowercase();
+        self.versions
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                if !search.is_empty() && !contains_ignore_ascii_case(&v.id, &search) {
+                    return false;
+                }
+                match v.kind.as_str() {
+                    "release" => form.filter_releases,
+                    "snapshot" => form.filter_snapshots,
+                    "old_beta" => form.filter_betas,
+                    "old_alpha" => form.filter_alphas,
+                    "experiment" => form.filter_experiments,
+                    _ => form.filter_snapshots,
+                }
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub(super) fn render_import_tab(&mut self, ui: &mut Ui, form: &mut NewForm) -> bool {
+        ui.label("Local file or link to a direct download:");
+        ui.add_space(6.0);
+        ui.label("Import an exported instance or a Modrinth, CurseForge, or Technic modpack.");
+        ui.add_space(8.0);
+        let mut enter = false;
+        let changed = ui.horizontal(|ui| {
+            let location = ui.add(
+                egui::TextEdit::singleline(&mut form.import_location)
+                    .hint_text("Archive path or URL")
+                    .desired_width((ui.available_width() - 90.0).max(100.0)),
+            );
+            enter = pressed_enter(ui, &location);
+            if ui.button("Browse...").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Instance archives", &["zip", "mrpack"])
+                    .pick_file()
+            {
+                form.import_location = path.to_string_lossy().into_owned();
+                form.archive = Some(ArchiveInput::Local(path));
+                form.import_error = None;
+                true
+            } else if location.changed() {
+                form.import_error = None;
+                form.archive = if form.import_location.trim().is_empty() {
+                    None
+                } else {
+                    match ArchiveInput::parse(form.import_location.trim().into()) {
+                        Ok(ArchiveInput::Local(path)) if !path.is_file() => {
+                            form.import_error = Some("The selected archive does not exist.".into());
+                            None
+                        }
+                        Ok(input) => Some(input),
+                        Err(error) => {
+                            form.import_error = Some(format!("{error:#}"));
+                            None
+                        }
+                    }
+                };
+                true
+            } else {
+                false
+            }
+        }).inner;
+        if changed && !form.name_customized {
+            form.name = form.archive.as_ref().map(ArchiveInput::suggested_name)
+                .unwrap_or_default();
+        }
+        if let Some(error) = &form.import_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        enter
+    }
+
+}

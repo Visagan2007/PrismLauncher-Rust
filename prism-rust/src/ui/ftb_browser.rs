@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-
+use super::browser_ui::{IconCache, insert_icon_request};
 use super::modpack_browser::{Request, spawn_request};
 use super::{Arc, AtomicBool, Context, Event, Ordering, Result, Ui, egui, mpsc};
 use crate::ftb::{self, FtbPack, FtbRelease, FtbSort};
@@ -17,7 +16,7 @@ pub(super) struct FtbBrowser {
     cancelled: Option<Arc<AtomicBool>>,
     sort: FtbSort,
     selected: Option<(u32, usize)>,
-    icons: HashMap<u32, Request<egui::TextureHandle>>,
+    icons: IconCache<u32, Request<egui::TextureHandle>>,
 }
 
 impl Drop for FtbBrowser {
@@ -35,7 +34,7 @@ impl FtbBrowser {
 
     pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
         let (id, _) = self.selected?;
-        self.icons.get(&id).and_then(Request::ready)
+        self.icons.peek(&id).and_then(Request::ready)
     }
 
     pub(super) fn close_page(&mut self) {
@@ -61,7 +60,11 @@ impl FtbBrowser {
             FtbBrowserEvent::Pack(..) => {}
             FtbBrowserEvent::Catalog(id, result) => self.catalog.receive(id, result),
             FtbBrowserEvent::Icon(pack, id, result) => {
-                if let Some(request) = self.icons.get_mut(&pack) {
+                let matches_pending = matches!(
+                    self.icons.peek(&pack),
+                    Some(Request::Loading(expected)) if *expected == id
+                );
+                if matches_pending && let Some(request) = self.icons.get_mut(&pack) {
                     request.receive(
                         id,
                         result.map(|rgba| {
@@ -231,7 +234,8 @@ impl FtbBrowser {
                 .filter(|request| matches!(request, Request::Loading(_)))
                 .count();
             for pack in artwork.into_iter().take(3_usize.saturating_sub(active)) {
-                self.icons.entry(pack.id).or_insert_with(|| {
+                let pack_id = pack.id;
+                insert_icon_request(&mut self.icons, pack_id, || {
                     spawn_request(ui.ctx(), tx, move |id| {
                         Event::FtbBrowser(FtbBrowserEvent::Icon(pack.id, id, ftb::pack_icon(&pack)))
                     })

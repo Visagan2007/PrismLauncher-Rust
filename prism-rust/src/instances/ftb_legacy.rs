@@ -121,16 +121,30 @@ fn inspect_archive(
     archive: &mut ZipArchive<File>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<PackContents> {
+    const MAX_ENTRIES: usize = 25_000;
+    const MAX_EXPANDED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    ensure!(
+        archive.len() <= MAX_ENTRIES,
+        "FTB Legacy archive exceeds maximum entry limit"
+    );
     let mut contents = PackContents {
         minecraft: Vec::new(),
         jar_mods: Vec::new(),
         has_jar_mods_directory: false,
     };
     let mut paths = BTreeSet::new();
+    let mut expanded_bytes = 0_u64;
     for index in 0..archive.len() {
         check_cancelled(cancelled)?;
-        let item = archive.by_index(index)?;
+        let item = archive.by_index_raw(index)?;
         let path = safe_zip_path(&item)?;
+        let is_dir = item.is_dir();
+        if !is_dir {
+            expanded_bytes = expanded_bytes
+                .checked_add(item.size())
+                .filter(|&total| total <= MAX_EXPANDED_BYTES)
+                .context("FTB Legacy archive exceeds expanded size limit")?;
+        }
         let normalized = if cfg!(windows) {
             PathBuf::from(path.to_string_lossy().to_lowercase())
         } else {
@@ -144,7 +158,7 @@ fn inspect_archive(
         if let Ok(path) = path.strip_prefix("minecraft") {
             if path.as_os_str().is_empty() {
                 ensure!(
-                    item.is_dir(),
+                    is_dir,
                     "The FTB Legacy minecraft archive root must be a directory"
                 );
                 continue;
@@ -152,17 +166,17 @@ fn inspect_archive(
             contents.minecraft.push(ArchiveEntry {
                 index,
                 path: path.to_owned(),
-                directory: item.is_dir(),
+                directory: is_dir,
             });
         } else if let Ok(path) = path.strip_prefix("instMods") {
             if path.as_os_str().is_empty() {
                 ensure!(
-                    item.is_dir(),
+                    is_dir,
                     "The FTB Legacy instMods archive root must be a directory"
                 );
             }
             contents.has_jar_mods_directory = true;
-            if !item.is_dir() && path.components().count() == 1 {
+            if !is_dir && path.components().count() == 1 {
                 contents.jar_mods.push(ArchiveEntry {
                     index,
                     path: path.to_owned(),
@@ -481,7 +495,6 @@ mod tests {
             author: String::new(),
             minecraft: "1.7.10".into(),
             logo: String::new(),
-            current_version: "1.1".into(),
             directory: "LegacyFixture".into(),
             archive: "LegacyFixture.zip".into(),
             mods: Vec::new(),
@@ -489,7 +502,6 @@ mod tests {
             kind: LegacyFtbKind::Public,
             private_code: None,
             broken: false,
-            bugged: false,
         }
     }
 

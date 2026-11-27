@@ -1,3 +1,7 @@
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::hash::Hash;
+
 use eframe::egui::{
     self, AboveOrBelow, Color32, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui,
     pos2, vec2,
@@ -5,6 +9,188 @@ use eframe::egui::{
 
 pub(super) const BOTTOM_BAR_HEIGHT: f32 = 24.0;
 pub(super) const BOTTOM_BAR_TOTAL: f32 = 28.0; // 4px spacing + 24px bar height
+pub(super) const MAX_BROWSER_ICONS: usize = 96;
+
+/// Bounded LRU cache for browser icon requests and decoded GPU texture handles.
+pub(super) struct IconCache<K, V> {
+    capacity: usize,
+    stamp: u64,
+    entries: HashMap<K, (u64, V)>,
+}
+
+impl<K, V> Default for IconCache<K, V> {
+    fn default() -> Self {
+        Self::new(MAX_BROWSER_ICONS)
+    }
+}
+
+impl<K, V> IconCache<K, V> {
+    /// Creates an `IconCache` bounded to at most `capacity` entries.
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            stamp: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values().map(|(_, value)| value)
+    }
+
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.entries.values_mut().map(|(_, value)| value)
+    }
+}
+
+impl<K: Eq + Hash, V> IconCache<K, V> {
+    pub(super) fn contains_key<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.entries.contains_key(key)
+    }
+
+    /// Reads an entry without updating its LRU recency stamp.
+    pub(super) fn peek<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        self.entries.get(key).map(|(_, value)| value)
+    }
+
+    /// Reads an entry and refreshes its LRU recency stamp.
+    pub(super) fn get<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        let next = self.stamp.wrapping_add(1);
+        let entry = self.entries.get_mut(key)?;
+        self.stamp = next;
+        entry.0 = next;
+        Some(&entry.1)
+    }
+
+    /// Mutably borrows an entry and refreshes its LRU recency stamp.
+    pub(super) fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        let next = self.stamp.wrapping_add(1);
+        let entry = self.entries.get_mut(key)?;
+        self.stamp = next;
+        entry.0 = next;
+        Some(&mut entry.1)
+    }
+
+    pub(super) fn remove<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        self.entries.remove(key).map(|(_, value)| value)
+    }
+}
+
+impl<K: Eq + Hash + Clone, V> IconCache<K, V> {
+    /// Evicts the least-recently-used non-loading entry first, falling back to
+    /// the oldest entry overall if every cached item is currently loading.
+    pub(super) fn evict_oldest(&mut self, is_loading: impl Fn(&V) -> bool) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let victim = self
+            .entries
+            .iter()
+            .filter(|(_, (_, value))| !is_loading(value))
+            .min_by_key(|(_, (stamp, _))| *stamp)
+            .or_else(|| self.entries.iter().min_by_key(|(_, (stamp, _))| *stamp))
+            .map(|(key, _)| key.clone());
+        if let Some(key) = victim {
+            self.entries.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Inserts or replaces an entry while enforcing the configured capacity bound.
+    pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if self.capacity == 0 {
+            return None;
+        }
+        if let Some((stamp, existing)) = self.entries.get_mut(&key) {
+            let next = self.stamp.wrapping_add(1);
+            self.stamp = next;
+            *stamp = next;
+            return Some(std::mem::replace(existing, value));
+        }
+        while self.len() >= self.capacity {
+            if !self.evict_oldest(|_| false) {
+                break;
+            }
+        }
+        let next = self.stamp.wrapping_add(1);
+        self.stamp = next;
+        self.entries.insert(key, (next, value));
+        None
+    }
+
+    /// Returns a mutable reference to an existing entry (refreshing LRU) or inserts `make()`.
+    pub(super) fn insert_or_get(&mut self, key: K, make: impl FnOnce() -> V) -> Option<&mut V> {
+        if self.capacity == 0 {
+            return None;
+        }
+        if self.entries.contains_key(&key) {
+            return self.get_mut(&key);
+        }
+        while self.len() >= self.capacity {
+            if !self.evict_oldest(|_| false) {
+                break;
+            }
+        }
+        let next = self.stamp.wrapping_add(1);
+        self.stamp = next;
+        let entry = self.entries.entry(key).or_insert((next, make()));
+        Some(&mut entry.1)
+    }
+}
+
+/// Inserts a new icon request into `cache`, evicting completed/idle LRU icons before
+/// falling back to in-flight requests so total cached icons never exceed `cache.capacity()`.
+pub(super) fn insert_icon_request<K, T>(
+    cache: &mut IconCache<K, super::modpack_browser::Request<T>>,
+    key: K,
+    make: impl FnOnce() -> super::modpack_browser::Request<T>,
+) where
+    K: Eq + Hash + Clone,
+{
+    if !cache.contains_key(&key) {
+        while cache.len() >= cache.capacity() && cache.capacity() > 0 {
+            if !cache.evict_oldest(|request| {
+                matches!(request, super::modpack_browser::Request::Loading(_))
+            }) {
+                break;
+            }
+        }
+    }
+    cache.insert_or_get(key, make);
+}
 
 /// Paints a crisp downward open chevron matching Qt / Windows 11 ComboBoxes.
 pub(super) fn combo_chevron_icon(
@@ -29,7 +215,7 @@ pub(super) fn combo_chevron_icon(
 pub(super) fn search_input(ui: &mut Ui, search: &mut String, width: f32, hint: &str) -> Response {
     let (base_bg, _) = super::Launcher::prism_base_colors(ui.visuals());
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
-    let inner_w = (width - 14.0).max(40.0);
+    let inner_w = (width - 14.0).clamp(1.0, width.max(1.0));
     let mut response = None;
     egui::Frame::new()
         .fill(base_bg)
@@ -86,8 +272,8 @@ pub(super) fn single_pane_frame<R>(
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
     let total_pad_x = (inner_margin.left as f32) + (inner_margin.right as f32) + 2.0;
     let total_pad_y = (inner_margin.top as f32) + (inner_margin.bottom as f32) + 2.0;
-    let inner_w = (width - total_pad_x).max(20.0);
-    let inner_h = (height - total_pad_y).max(20.0);
+    let inner_w = (width - total_pad_x).clamp(1.0, width.max(1.0));
+    let inner_h = (height - total_pad_y).clamp(1.0, height.max(1.0));
     egui::Frame::new()
         .fill(base_bg)
         .stroke(border)
@@ -263,4 +449,51 @@ pub(super) fn legacy_tab_button(ui: &mut Ui, selected: bool, label: &str) -> Res
         painter.galley(text_pos, galley, text_color);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_cache_bounds_at_capacity_and_evicts_oldest_untouched() {
+        let mut cache: IconCache<usize, String> = IconCache::default();
+        assert_eq!(MAX_BROWSER_ICONS, 96);
+
+        for i in 0..MAX_BROWSER_ICONS {
+            cache.insert(i, format!("icon-{i}"));
+        }
+        assert_eq!(cache.len(), MAX_BROWSER_ICONS);
+
+        // Touch key 0 so key 1 becomes the oldest untouched entry.
+        assert_eq!(cache.get(&0).map(String::as_str), Some("icon-0"));
+
+        for i in MAX_BROWSER_ICONS..150 {
+            cache.insert(i, format!("icon-{i}"));
+            assert!(cache.len() <= MAX_BROWSER_ICONS);
+        }
+
+        assert_eq!(cache.len(), MAX_BROWSER_ICONS);
+        assert!(cache.contains_key(&0), "recently touched entry must stay cached");
+        // 150 - 96 = 54 evictions: keys 1..=54 were untouched and oldest, so all 54 are evicted.
+        for evicted in 1..=54 {
+            assert!(!cache.contains_key(&evicted), "key {evicted} should be evicted");
+        }
+        for kept in 55..150 {
+            assert!(cache.contains_key(&kept), "key {kept} should remain");
+        }
+
+        // Verify loading-aware eviction prefers non-loading entries, falling back to oldest overall.
+        let mut small: IconCache<usize, bool> = IconCache::new(3);
+        small.insert(1, true); // oldest, loading
+        small.insert(2, false); // next oldest, non-loading
+        small.insert(3, true); // newest, loading
+        assert!(small.evict_oldest(|loading| *loading));
+        assert!(!small.contains_key(&2), "non-loading entry should be evicted first");
+        assert!(small.contains_key(&1));
+        assert!(small.contains_key(&3));
+        assert!(small.evict_oldest(|loading| *loading));
+        assert!(!small.contains_key(&1), "fallback evicts oldest loading entry");
+        assert!(small.contains_key(&3));
+    }
 }

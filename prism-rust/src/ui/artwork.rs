@@ -1,0 +1,372 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum SvgTone {
+    Normal,
+    Grayscale,
+    Disabled,
+}
+
+pub(super) struct Artwork {
+    pub(super) glyphs: HashMap<&'static str, TextureHandle>,
+    pub(super) base_glyphs: HashMap<&'static str, TextureHandle>,
+    pub(super) disabled_glyphs: HashMap<&'static str, TextureHandle>,
+    pub(super) base_disabled_glyphs: HashMap<&'static str, TextureHandle>,
+    pub(super) raster_icons: HashMap<(&'static str, u32), TextureHandle>,
+    pub(super) icon_theme: IconTheme,
+    pub(super) custom: HashMap<String, TextureHandle>,
+    pub(super) failed_custom: HashSet<String>,
+    pub(super) icons_folder: Option<PathBuf>,
+    pub(super) icon_library: Option<IconLibrary>,
+}
+
+impl Artwork {
+    pub(super) fn glyphs() -> &'static [(&'static str, &'static [u8])] {
+        &[
+            ("new", include_bytes!("../../assets/icons/new.svg")),
+            (
+                "viewfolder",
+                include_bytes!("../../assets/icons/viewfolder.svg"),
+            ),
+            ("settings", include_bytes!("../../assets/icons/settings.svg")),
+            ("help", include_bytes!("../../assets/icons/help.svg")),
+            ("accounts", include_bytes!("../../assets/icons/accounts.svg")),
+            ("news", include_bytes!("../../assets/icons/news.svg")),
+            ("launch", include_bytes!("../../assets/icons/launch.svg")),
+            ("about", include_bytes!("../../assets/icons/about.svg")),
+            (
+                "instance-settings",
+                include_bytes!("../../assets/icons/instance-settings.svg"),
+            ),
+            ("tag", include_bytes!("../../assets/icons/tag.svg")),
+            ("export", include_bytes!("../../assets/icons/export.svg")),
+            ("copy", include_bytes!("../../assets/icons/copy.svg")),
+            ("delete", include_bytes!("../../assets/icons/delete.svg")),
+            ("log", include_bytes!("../../assets/icons/log.svg")),
+            ("notes", include_bytes!("../../assets/icons/notes.svg")),
+            (
+                "screenshots",
+                include_bytes!("../../assets/icons/screenshots.svg"),
+            ),
+            (
+                "resourcepacks",
+                include_bytes!("../../assets/icons/resourcepacks.svg"),
+            ),
+            (
+                "shaderpacks",
+                include_bytes!("../../assets/icons/shaderpacks.svg"),
+            ),
+            (
+                "loadermods",
+                include_bytes!("../../assets/icons/loadermods.svg"),
+            ),
+            ("worlds", include_bytes!("../../assets/icons/worlds.svg")),
+            ("java", include_bytes!("../../assets/icons/java.svg")),
+            (
+                "appearance",
+                include_bytes!("../../assets/icons/appearance.svg"),
+            ),
+            ("refresh", include_bytes!("../../assets/icons/refresh.svg")),
+            ("shortcut", include_bytes!("../../assets/icons/shortcut.svg")),
+            ("checkupdate", include_bytes!("../../assets/icons/checkupdate.svg")),
+            ("rename", include_bytes!("../../assets/icons/rename.svg")),
+            ("centralmods", include_bytes!("../../assets/icons/centralmods.svg")),
+            ("minecraft", include_bytes!("../../assets/icons/minecraft.svg")),
+            ("default", include_bytes!("../../assets/icons/prismlauncher.svg")),
+            ("prismlauncher", include_bytes!("../../assets/icons/prismlauncher.svg")),
+            ("grass", include_bytes!("../../assets/icons/grass.svg")),
+            ("dirt", include_bytes!("../../assets/icons/dirt.svg")),
+            ("stone", include_bytes!("../../assets/icons/stone.svg")),
+            ("planks", include_bytes!("../../assets/icons/planks.svg")),
+            ("brick", include_bytes!("../../assets/icons/brick.svg")),
+            ("diamond", include_bytes!("../../assets/icons/diamond.svg")),
+            ("gold", include_bytes!("../../assets/icons/gold.svg")),
+            ("iron", include_bytes!("../../assets/icons/iron.svg")),
+            ("creeper", include_bytes!("../../assets/icons/creeper.svg")),
+            ("squarecreeper", include_bytes!("../../assets/icons/squarecreeper.svg")),
+            ("tnt", include_bytes!("../../assets/icons/tnt.svg")),
+            ("steve", include_bytes!("../../assets/icons/steve.svg")),
+            ("herobrine", include_bytes!("../../assets/icons/herobrine.svg")),
+            ("enderpearl", include_bytes!("../../assets/icons/enderpearl.svg")),
+            ("enderman", include_bytes!("../../assets/icons/enderman.svg")),
+            ("chicken", include_bytes!("../../assets/icons/chicken.svg")),
+            ("bee", include_bytes!("../../assets/icons/bee.svg")),
+            ("bee_legacy", include_bytes!("../../assets/icons/bee_legacy.svg")),
+            ("fox", include_bytes!("../../assets/icons/fox.svg")),
+            ("fox_legacy", include_bytes!("../../assets/icons/fox_legacy.svg")),
+            ("skeleton", include_bytes!("../../assets/icons/skeleton.svg")),
+            ("meat", include_bytes!("../../assets/icons/meat.svg")),
+            ("gear", include_bytes!("../../assets/icons/gear.svg")),
+            ("netherstar", include_bytes!("../../assets/icons/netherstar.svg")),
+            ("magitech", include_bytes!("../../assets/icons/magitech.svg")),
+            ("fabricmc", include_bytes!("../../assets/icons/fabricmc.svg")),
+            ("quiltmc", include_bytes!("../../assets/icons/quiltmc.svg")),
+            ("neoforged", include_bytes!("../../assets/icons/neoforged.svg")),
+            ("modrinth", include_bytes!("../../assets/icons/modrinth.svg")),
+            ("flame", include_bytes!("../../assets/icons/flame.svg")),
+            ("ftb_logo", include_bytes!("../../assets/icons/ftb_logo.svg")),
+            ("atlauncher", include_bytes!("../../assets/icons/atlauncher.svg")),
+            ("technic", include_bytes!("../../assets/icons/technic.svg")),
+            ("star", include_bytes!("../../assets/icons/star.svg")),
+            ("cat", include_bytes!("../../assets/icons/cat.svg")),
+            ("language", include_bytes!("../../assets/icons/language.svg")),
+            ("externaltools", include_bytes!("../../assets/icons/externaltools.svg")),
+            ("proxy", include_bytes!("../../assets/icons/proxy.svg")),
+            ("status-bad", include_bytes!("../../assets/icons/status-bad.svg")),
+            ("status-good", include_bytes!("../../assets/icons/status-good.svg")),
+            ("status-yellow", include_bytes!("../../assets/icons/status-yellow.svg")),
+            ("bug", include_bytes!("../../assets/icons/bug.svg")),
+            ("server", include_bytes!("../../assets/icons/server.svg")),
+            ("datapacks", include_bytes!("../../assets/icons/datapacks.svg")),
+            ("discord", include_bytes!("../../assets/icons/discord.svg")),
+            ("reddit-alien", include_bytes!("../../assets/icons/reddit-alien.svg")),
+            ("matrix", include_bytes!("../../assets/icons/matrix.svg")),
+        ]
+    }
+
+    pub(super) fn new(ctx: &Context) -> Self {
+        let mut glyphs: HashMap<&'static str, TextureHandle> = Self::glyphs()
+            .iter()
+            .filter_map(|&(name, bytes)| {
+                Self::load_svg_toned(ctx, name, bytes, SvgTone::Normal).map(|icon| (name, icon))
+            })
+            .collect();
+        let disabled_glyphs: HashMap<&'static str, TextureHandle> = Self::glyphs()
+            .iter()
+            .filter_map(|&(name, bytes)| {
+                let disabled_name = format!("{name}-disabled");
+                Self::load_svg_toned(ctx, &disabled_name, bytes, SvgTone::Disabled)
+                    .map(|icon| (name, icon))
+            })
+            .collect();
+        if let Some(disabled) = Self::load_svg_toned(
+            ctx,
+            "grass-disabled",
+            include_bytes!("../../assets/icons/grass.svg"),
+            SvgTone::Grayscale,
+        ) {
+            glyphs.insert("grass-disabled", disabled);
+        }
+        const PIXEL_GLYPHS: &[(&str, &[u8])] = &[
+            ("cat", include_bytes!("../../assets/icons/cat.png")),
+            ("noaccount", include_bytes!("../../assets/icon-themes/noaccount.png")),
+            (
+                "status-running",
+                include_bytes!("../../assets/icon-themes/status-running.png"),
+            ),
+        ];
+        for &(name, bytes) in PIXEL_GLYPHS {
+            if let Ok(img) = image::load_from_memory(bytes) {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                glyphs.insert(name, ctx.load_texture(name, image, egui::TextureOptions::NEAREST));
+            }
+        }
+        Self {
+            base_glyphs: glyphs.clone(),
+            base_disabled_glyphs: disabled_glyphs.clone(),
+            disabled_glyphs,
+            raster_icons: HashMap::new(),
+            glyphs,
+            icon_theme: IconTheme::default(),
+            custom: HashMap::new(),
+            failed_custom: HashSet::new(),
+            icons_folder: None,
+            icon_library: None,
+        }
+    }
+
+    pub(super) fn load_svg_toned(ctx: &Context, name: &str, bytes: &[u8], tone: SvgTone) -> Option<TextureHandle> {
+        let mut pixmap = Self::rasterize_svg(bytes, 96)?;
+        match tone {
+            SvgTone::Normal => {}
+            SvgTone::Grayscale => {
+                for rgba in pixmap.data_mut().as_chunks_mut::<4>().0 {
+                    let luminance =
+                        (11 * u16::from(rgba[0]) + 16 * u16::from(rgba[1]) + 5 * u16::from(rgba[2])) / 32;
+                    rgba[..3].fill(luminance as u8);
+                }
+            }
+            SvgTone::Disabled => {
+                // Match Qt QCommonStyle::generatedIconPixmap(QIcon::Disabled) grayscale curve
+                // so dark-theme disabled icons stay pure neutral gray instead of tinted red/color.
+                for rgba in pixmap.data_mut().as_chunks_mut::<4>().0 {
+                    let luminance =
+                        (11 * u16::from(rgba[0]) + 16 * u16::from(rgba[1]) + 5 * u16::from(rgba[2])) / 32;
+                    let alpha = u16::from(rgba[3]);
+                    let disabled_gray = ((luminance * 173 + 45 * alpha) / 255).min(alpha) as u8;
+                    rgba[..3].fill(disabled_gray);
+                }
+            }
+        }
+        let image = egui::ColorImage::from_rgba_premultiplied([96, 96], pixmap.data());
+        Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
+    }
+
+    pub(super) fn rasterize_svg(bytes: &[u8], side: u32) -> Option<resvg::tiny_skia::Pixmap> {
+        let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
+        let size = tree.size();
+        if size.width() <= 0.0 || size.height() <= 0.0 {
+            return None;
+        }
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(side, side)?;
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(side as f32 / size.width(), side as f32 / size.height()),
+            &mut pixmap.as_mut(),
+        );
+        Some(pixmap)
+    }
+
+    pub(super) fn set_icon_theme(&mut self, ctx: &Context, setting: &str) {
+        let theme = IconTheme::from_setting(setting);
+        if theme == self.icon_theme {
+            return;
+        }
+        self.glyphs.clone_from(&self.base_glyphs);
+        self.disabled_glyphs.clone_from(&self.base_disabled_glyphs);
+        for (name, bytes) in theme.glyphs() {
+            if let Some(texture) = Self::load_svg_toned(ctx, name, bytes, SvgTone::Normal) {
+                self.glyphs.insert(name, texture);
+            }
+            let disabled_name = format!("{name}-disabled");
+            if let Some(texture) = Self::load_svg_toned(ctx, &disabled_name, bytes, SvgTone::Disabled) {
+                self.disabled_glyphs.insert(name, texture);
+            }
+        }
+        self.icon_theme = theme;
+        ctx.request_repaint();
+    }
+
+    pub(super) fn glyph_for(&self, key: &str, enabled: bool) -> Option<&TextureHandle> {
+        if !enabled
+            && let Some(disabled) = self.disabled_glyphs.get(key)
+        {
+            return Some(disabled);
+        }
+        self.glyphs.get(key)
+    }
+
+    pub(super) fn clear_custom_cache(&mut self) {
+        self.custom.clear();
+        self.failed_custom.clear();
+        self.icon_library = None;
+    }
+
+    pub(super) fn glyph(&self, ui: &mut Ui, name: &str, size: f32) {
+        if let Some(icon) = self.glyphs.get(name) {
+            ui.image((icon.id(), vec2(size, size)));
+        }
+    }
+
+    pub(super) fn instance_icon(&mut self, ui: &mut Ui, root: &Path, key: &str, size: f32) {
+        let key = if key == "default" || key.is_empty() {
+            "grass"
+        } else {
+            key
+        };
+        if !self.custom.contains_key(key) && !self.failed_custom.contains(key) {
+            if self.custom.len() >= MAX_CUSTOM_ICONS
+                && let Some(evicted) = self.custom.keys().next().cloned()
+            {
+                self.custom.remove(&evicted);
+            }
+            if self.failed_custom.len() >= MAX_CUSTOM_ICONS * 4 {
+                self.failed_custom.clear();
+            }
+
+            let legacy_folder = root.join("icons");
+            let folder = self.icons_folder.as_deref().unwrap_or(&legacy_folder);
+            if self.icon_library.is_none() {
+                self.icon_library = IconLibrary::read(folder.to_owned()).ok();
+            }
+            let path = self.icon_library.as_ref().and_then(|library| library.path(key)).map(Path::to_owned)
+                .or_else(|| {
+                    if folder == legacy_folder { None } else { custom_icons::find_icon(&legacy_folder, key) }
+                });
+            if let Some(rgba) = path.and_then(|path| custom_icons::load_image(&path).ok()) {
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [rgba.width() as usize, rgba.height() as usize],
+                    rgba.as_raw(),
+                );
+                self.custom.insert(
+                    key.to_owned(),
+                    ui.ctx().load_texture(key, color, egui::TextureOptions::LINEAR),
+                );
+            } else {
+                self.failed_custom.insert(key.to_owned());
+            }
+        }
+        if let Some(icon) = self.custom.get(key) {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+            let source = icon.size_vec2();
+            let image_rect = egui::Rect::from_center_size(rect.center(), source * (size / source.x.max(source.y)));
+            ui.painter().image(
+                icon.id(), image_rect,
+                egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE,
+            );
+            return;
+        }
+        if self.paint_instance_bitmap(ui, key, size) {
+            return;
+        }
+        if let Some(icon) = self.base_glyphs.get(key)
+            .or_else(|| self.custom.get("grass"))
+            .or_else(|| self.base_glyphs.get("grass"))
+        {
+            ui.image((icon.id(), vec2(size, size)));
+        } else {
+            let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+            draw_prism(ui, rect);
+        }
+    }
+
+    pub(super) fn paint_instance_bitmap(&mut self, ui: &mut Ui, key: &str, size: f32) -> bool {
+        let dimension = (size * ui.ctx().pixels_per_point()).ceil() as u32;
+        let Some((key, variant, bytes)) = instance_icons::bitmap(key, dimension) else { return false };
+        let cache_key = (key, variant);
+        let texture = match self.raster_icons.entry(cache_key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let Ok(image) = image::load_from_memory(bytes) else {
+                    return false;
+                };
+                let rgba = image.to_rgba8();
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [rgba.width() as usize, rgba.height() as usize],
+                    rgba.as_raw(),
+                );
+                let texture = ui.ctx().load_texture(key, color, egui::TextureOptions::LINEAR);
+                entry.insert(texture)
+            }
+        };
+        ui.image((texture.id(), Vec2::splat(size)));
+        true
+    }
+}
+
+pub(super) fn draw_prism(ui: &Ui, rect: egui::Rect) {
+    let point = |x, y| rect.min + vec2(rect.width() * x, rect.height() * y);
+    for (points, color) in [
+        (
+            [(0.50, 0.06), (0.93, 0.30), (0.50, 0.55), (0.07, 0.30)],
+            Color32::from_rgb(114, 197, 232),
+        ),
+        (
+            [(0.07, 0.30), (0.50, 0.55), (0.50, 0.95), (0.07, 0.70)],
+            Color32::from_rgb(76, 121, 192),
+        ),
+        (
+            [(0.50, 0.55), (0.93, 0.30), (0.93, 0.70), (0.50, 0.95)],
+            Color32::from_rgb(124, 101, 186),
+        ),
+    ] {
+        ui.painter().add(egui::Shape::convex_polygon(
+            points.into_iter().map(|(x, y)| point(x, y)).collect(),
+            color,
+            Stroke::NONE,
+        ));
+    }
+}
+

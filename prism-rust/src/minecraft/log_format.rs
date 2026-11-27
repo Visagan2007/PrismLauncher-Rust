@@ -23,16 +23,24 @@ pub(crate) enum LogLevel {
 
 impl LogLevel {
     fn from_name(value: &str) -> Self {
-        match value.to_ascii_uppercase().as_str() {
-            "LAUNCHER" => Self::Launcher,
-            "TRACE" => Self::Trace,
-            "DEBUG" => Self::Debug,
-            "INFO" => Self::Info,
-            "MESSAGE" => Self::Message,
-            "WARN" | "WARNING" => Self::Warning,
-            "ERROR" | "CRITICAL" => Self::Error,
-            "FATAL" => Self::Fatal,
-            _ => Self::Unknown,
+        if value.eq_ignore_ascii_case("LAUNCHER") {
+            Self::Launcher
+        } else if value.eq_ignore_ascii_case("TRACE") {
+            Self::Trace
+        } else if value.eq_ignore_ascii_case("DEBUG") {
+            Self::Debug
+        } else if value.eq_ignore_ascii_case("INFO") {
+            Self::Info
+        } else if value.eq_ignore_ascii_case("MESSAGE") {
+            Self::Message
+        } else if value.eq_ignore_ascii_case("WARN") || value.eq_ignore_ascii_case("WARNING") {
+            Self::Warning
+        } else if value.eq_ignore_ascii_case("ERROR") || value.eq_ignore_ascii_case("CRITICAL") {
+            Self::Error
+        } else if value.eq_ignore_ascii_case("FATAL") {
+            Self::Fatal
+        } else {
+            Self::Unknown
         }
     }
 
@@ -502,5 +510,24 @@ mod tests {
             LogLevel::guess("message", LogLevel::Error),
             LogLevel::Unknown
         );
+    }
+
+    #[test]
+    fn parses_log_level_names_case_insensitively() {
+        for (name, expected) in [
+            ("launcher", LogLevel::Launcher),
+            ("TrAcE", LogLevel::Trace),
+            ("debug", LogLevel::Debug),
+            ("Info", LogLevel::Info),
+            ("MeSsAgE", LogLevel::Message),
+            ("warn", LogLevel::Warning),
+            ("WaRnInG", LogLevel::Warning),
+            ("error", LogLevel::Error),
+            ("CrItIcAl", LogLevel::Error),
+            ("fatal", LogLevel::Fatal),
+            ("custom", LogLevel::Unknown),
+        ] {
+            assert_eq!(LogLevel::from_name(name), expected, "{name}");
+        }
     }
 }

@@ -214,10 +214,15 @@ fn verify_candidates(
             runtimes.push(runtime);
         }
     }
-    runtimes.sort_by(|left, right| {
-        JavaVersion::parse(&right.version).compare(&JavaVersion::parse(&left.version))
-    });
-    runtimes
+    let mut keyed: Vec<_> = runtimes
+        .into_iter()
+        .map(|runtime| {
+            let parsed = JavaVersion::parse(&runtime.version);
+            (parsed, runtime)
+        })
+        .collect();
+    keyed.sort_by(|(left, _), (right, _)| right.compare(left));
+    keyed.into_iter().map(|(_, runtime)| runtime).collect()
 }
 
 pub fn query_java_runtime(java_exe: &Path) -> Result<JavaRuntime> {

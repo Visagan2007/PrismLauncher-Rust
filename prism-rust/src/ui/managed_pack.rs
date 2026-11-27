@@ -84,8 +84,12 @@ impl ManagedPackEditor {
                     )
                 })
                 .inner;
-            if result.changed() {
+            if (result.lost_focus()
+                || (result.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))))
+                && self.url != self.pack.local_url
+            {
                 store.set_managed_pack_url(instance, &self.url)?;
+                self.pack.local_url.clone_from(&self.url);
             }
             return Ok(());
         }
@@ -344,6 +348,7 @@ impl ManagedPackEditor {
                     .add_filter("Modrinth pack", &["mrpack", "zip"])
                     .pick_file()
             {
+                self.override_url = None;
                 picked = Some(ModrinthUpdateSource::File(path));
             }
         });
@@ -385,15 +390,25 @@ impl Launcher {
         let Some(mut editor) = self.managed_pack.take() else {
             return;
         };
-        let result = editor.show(ui, instance, &self.store, &self.tx, || {
-            self.curseforge_client()
-        });
         let playing =
             self.launcher_cancel.is_some() && self.log_instance.as_deref() == Some(&instance.id);
-        if result.is_ok()
-            && self.modpack_install.is_none()
-            && let Some(update) = editor.update_controls(ui, instance, !playing)
-        {
+        let install_idle = self.modpack_install.is_none();
+        let (result, update) = egui::ScrollArea::vertical()
+            .id_salt("managed_pack_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let result = editor.show(ui, instance, &self.store, &self.tx, || {
+                    self.curseforge_client()
+                });
+                let update = if result.is_ok() && install_idle {
+                    editor.update_controls(ui, instance, !playing)
+                } else {
+                    None
+                };
+                (result, update)
+            })
+            .inner;
+        if let Some(update) = update {
             self.start_modrinth_update(ui.ctx(), update);
         }
         self.managed_pack = Some(editor);

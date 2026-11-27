@@ -1,7 +1,7 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use flate2::read::GzDecoder;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -44,18 +44,30 @@ impl WorldInfo {
 }
 
 fn chrono_or_fallback(secs: i64) -> Option<String> {
-    // If secs is positive, format simple date
-    let days = secs / 86400;
-    let rem = secs % 86400;
-    let hours = rem / 3600;
-    let mins = (rem % 3600) / 60;
-    let approx_year = 1970 + days / 365;
-    let day_of_year = days % 365;
-    let approx_month = 1 + day_of_year / 30;
-    let approx_day = 1 + day_of_year % 30;
-    Some(format!(
-        "{approx_year:04}-{approx_month:02}-{approx_day:02} {hours:02}:{mins:02}"
-    ))
+    if secs < 0 {
+        return None;
+    }
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hours = rem / 3_600;
+    let mins = (rem % 3_600) / 60;
+    let (year, month, day) = civil_from_days(days);
+    Some(format!("{year:04}-{month:02}-{day:02} {hours:02}:{mins:02}"))
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's proleptic Gregorian calendar algorithm from 1970-01-01.
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    (year, month as u32, day as u32)
 }
 
 /// Discovers all worlds inside an instance's saves directory
@@ -206,6 +218,9 @@ pub fn directory_size(path: &Path) -> u64 {
             let Ok(metadata) = entry.metadata() else {
                 continue;
             };
+            if !is_plain_entry(&metadata) {
+                continue;
+            }
             if metadata.is_file() {
                 total = total.saturating_add(metadata.len());
             } else if metadata.is_dir() {
@@ -216,26 +231,82 @@ pub fn directory_size(path: &Path) -> u64 {
     total
 }
 
+fn is_plain_entry(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    !metadata.is_symlink()
+}
+
+fn open_regular_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !is_plain_entry(&meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Expected a regular local file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Backs up a world directory to a zip archive in the instance's backups folder
 pub fn backup_world(world_path: &Path, instance_dir: &Path) -> Result<PathBuf> {
+    let root_meta = fs::symlink_metadata(world_path)?;
+    ensure!(
+        is_plain_entry(&root_meta) && root_meta.is_dir(),
+        "World path is not a regular directory: {}",
+        world_path.display()
+    );
     let backups_dir = instance_dir.join("backups");
     fs::create_dir_all(&backups_dir)?;
 
-    let world_name = world_path.file_name().unwrap_or_default().to_string_lossy();
+    let world_name = world_path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "world".into());
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let zip_filename = format!("{world_name}-{timestamp}.zip");
-    let out_path = backups_dir.join(zip_filename);
 
-    let file = File::create(&out_path)?;
-    let mut zip = ZipWriter::new(file);
+    let temp = tempfile::NamedTempFile::new_in(&backups_dir)?;
+    let mut zip = ZipWriter::new(temp);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
     add_dir_to_zip(&mut zip, world_path, world_path, options)?;
-    zip.finish()?;
+    let mut temp = zip.finish()?;
+    temp.as_file().sync_all()?;
 
-    Ok(out_path)
+    for suffix in 0..1000_u32 {
+        let zip_filename = if suffix == 0 {
+            format!("{world_name}-{timestamp}.zip")
+        } else {
+            format!("{world_name}-{timestamp}-{suffix}.zip")
+        };
+        let out_path = backups_dir.join(zip_filename);
+        match temp.persist_noclobber(&out_path) {
+            Ok(_) => return Ok(out_path),
+            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => temp = err.file,
+            Err(err) => return Err(err.error.into()),
+        }
+    }
+    bail!(
+        "Could not allocate a unique backup filename in {}",
+        backups_dir.display()
+    );
 }
 
 fn add_dir_to_zip<W: Write + std::io::Seek>(
@@ -247,14 +318,18 @@ fn add_dir_to_zip<W: Write + std::io::Seek>(
     for entry in fs::read_dir(current_dir)? {
         let entry = entry?;
         let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if !is_plain_entry(&metadata) {
+            continue;
+        }
         let rel_path = path.strip_prefix(base_dir)?;
         let name = rel_path.to_string_lossy().replace('\\', "/");
 
-        if path.is_file() {
+        if metadata.is_file() {
             zip.start_file(name, options)?;
-            let mut f = File::open(&path)?;
-            std::io::copy(&mut f, zip)?;
-        } else if path.is_dir() {
+            let mut file = open_regular_file(&path)?;
+            std::io::copy(&mut file, zip)?;
+        } else if metadata.is_dir() {
             zip.add_directory(format!("{name}/"), options)?;
             add_dir_to_zip(zip, base_dir, &path, options)?;
         }
@@ -262,28 +337,81 @@ fn add_dir_to_zip<W: Write + std::io::Seek>(
     Ok(())
 }
 
-/// Duplicates a world directory to `<folder_name>_Copy`
+/// Duplicates a world directory to `<folder_name>_Copy` (or `<folder_name>_Copy_<n>` on collision)
 pub fn duplicate_world(world_path: &Path) -> Result<PathBuf> {
+    let root_meta = fs::symlink_metadata(world_path)?;
+    ensure!(
+        is_plain_entry(&root_meta) && root_meta.is_dir(),
+        "World path is not a regular directory: {}",
+        world_path.display()
+    );
     let parent = world_path
         .parent()
         .context("World path has no parent directory")?;
-    let folder_name = world_path.file_name().unwrap_or_default().to_string_lossy();
-    let new_folder = format!("{folder_name}_Copy");
-    let dest = parent.join(new_folder);
+    let folder_name = world_path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.trim().is_empty())
+        .context("World path has no folder name")?;
 
-    copy_dir_all(world_path, &dest)?;
-    Ok(dest)
+    let staging = tempfile::Builder::new()
+        .prefix(".duplicate-world-")
+        .tempdir_in(parent)?;
+    copy_dir_contents(world_path, staging.path())?;
+
+    for index in 1..=1000_u32 {
+        let new_folder = if index == 1 {
+            format!("{folder_name}_Copy")
+        } else {
+            format!("{folder_name}_Copy_{index}")
+        };
+        let dest = parent.join(new_folder);
+        match fs::symlink_metadata(&dest) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Ok(_) => continue,
+            Err(err) => return Err(err.into()),
+        }
+        match fs::rename(staging.path(), &dest) {
+            Ok(()) => {
+                let _ = staging.keep();
+                return Ok(dest);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!(
+        "Could not allocate a unique destination folder for {}",
+        world_path.display()
+    );
 }
 
-fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
+fn copy_dir_contents(src: &Path, dst: &Path) -> Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
-        let ty = entry.file_type()?;
-        if ty.is_dir() {
-            copy_dir_all(&entry.path(), &dst.join(entry.file_name()))?;
-        } else {
-            fs::copy(entry.path(), dst.join(entry.file_name()))?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if !is_plain_entry(&metadata) {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if metadata.is_dir() {
+            fs::create_dir(&target)?;
+            copy_dir_contents(&path, &target)?;
+        } else if metadata.is_file() {
+            let mut input = open_regular_file(&path)?;
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)?;
+            std::io::copy(&mut input, &mut output)?;
         }
     }
     Ok(())
@@ -555,6 +683,100 @@ mod tests {
             assert!(parse_world(&world).is_err());
             assert_eq!(list_worlds_in_saves(world.parent().unwrap())?.len(), 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn chrono_or_fallback_handles_calendar_months_leap_days_and_dec_31() {
+        assert_eq!(chrono_or_fallback(0).as_deref(), Some("1970-01-01 00:00"));
+        assert_eq!(
+            chrono_or_fallback(1_709_251_140).as_deref(),
+            Some("2024-02-29 23:59")
+        );
+        assert_eq!(
+            chrono_or_fallback(1_735_689_540).as_deref(),
+            Some("2024-12-31 23:59")
+        );
+        assert_eq!(
+            chrono_or_fallback(1_767_225_540).as_deref(),
+            Some("2025-12-31 23:59")
+        );
+        assert_eq!(chrono_or_fallback(-1), None);
+    }
+
+    #[cfg(any(unix, windows))]
+    fn create_dir_link(target: &Path, link: &Path) -> Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)?;
+        }
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()?;
+            ensure!(out.status.success(), "mklink /J failed: {:?}", out);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backup_world_is_collision_safe_and_skips_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let instance_dir = dir.path().join("instance");
+        let world_dir = instance_dir.join("saves").join("TestWorld");
+        let region_dir = world_dir.join("region");
+        fs::create_dir_all(&region_dir)?;
+        fs::write(world_dir.join("level.dat"), b"world-data")?;
+        fs::write(region_dir.join("r.0.0.mca"), b"region-data")?;
+
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("secret.txt"), b"outside-secret")?;
+        create_dir_link(&outside, &world_dir.join("linked_outside"))?;
+
+        let first = backup_world(&world_dir, &instance_dir)?;
+        let second = backup_world(&world_dir, &instance_dir)?;
+        assert_ne!(first, second, "back-to-back backups must not overwrite");
+        assert!(first.is_file() && second.is_file());
+
+        let archive = zip::ZipArchive::new(File::open(&first)?)?;
+        let names: Vec<_> = archive.file_names().collect();
+        assert!(names.contains(&"level.dat"), "{names:?}");
+        assert!(names.contains(&"region/r.0.0.mca"), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name.contains("linked_outside") || name.contains("secret.txt")),
+            "symlinks/junctions must not be archived: {names:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_world_avoids_overwriting_existing_copy_and_skips_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let saves = dir.path().join("saves");
+        let world = saves.join("MyWorld");
+        fs::create_dir_all(&world)?;
+        fs::write(world.join("level.dat"), b"v1")?;
+
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("secret.txt"), b"outside-secret")?;
+        create_dir_link(&outside, &world.join("linked_outside"))?;
+
+        let copy1 = duplicate_world(&world)?;
+        assert_eq!(copy1, saves.join("MyWorld_Copy"));
+        assert!(!copy1.join("linked_outside").exists(), "link must not be copied");
+        fs::write(copy1.join("marker.txt"), b"keep-me")?;
+
+        fs::write(world.join("level.dat"), b"v2")?;
+        let copy2 = duplicate_world(&world)?;
+        assert_ne!(copy2, copy1, "duplicate_world must not overwrite existing _Copy");
+        assert!(copy1.join("marker.txt").is_file());
+        assert_eq!(fs::read(copy1.join("level.dat"))?, b"v1");
+        assert_eq!(fs::read(copy2.join("level.dat"))?, b"v2");
         Ok(())
     }
 }

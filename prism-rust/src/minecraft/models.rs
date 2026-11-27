@@ -1,0 +1,404 @@
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::forge::ForgeLoader;
+
+use super::assets_libs::segment;
+use super::custom_commands::LaunchCommands;
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Version {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub(super) url: String,
+    #[serde(default)]
+    pub(super) sha1: String,
+    #[serde(default, rename = "releaseTime")]
+    pub release_time: String,
+}
+
+pub struct LaunchSettings {
+    pub java: String,
+    pub min_mb: u32,
+    pub max_mb: u32,
+    pub jvm_args: String,
+    pub(crate) ignore_java_compatibility: bool,
+    pub(crate) java_search_root: Option<PathBuf>,
+    pub(crate) autodownload_java: bool,
+    pub(crate) target: Option<LaunchTarget>,
+    pub(crate) commands: LaunchCommands,
+    pub(crate) environment: BTreeMap<String, String>,
+    pub(crate) demo: bool,
+    pub(crate) window_size: Option<(u32, u32)>,
+    pub(crate) window_maximized: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LaunchTarget {
+    Server(String),
+    World(String),
+}
+
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+pub(super) enum ResolvedLaunchTarget<'a> {
+    Server { address: Cow<'a, str>, port: u16 },
+    World(&'a str),
+}
+
+pub struct Session {
+    pub username: String,
+    pub uuid: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct VersionManifest {
+    pub(super) versions: Vec<Version>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct VersionDetails {
+    pub(super) id: String,
+    #[serde(rename = "type")]
+    pub(super) kind: String,
+    pub(super) main_class: String,
+    pub(super) java_version: Option<JavaVersion>,
+    pub(super) asset_index: AssetIndexDownload,
+    pub(super) downloads: GameDownloads,
+    #[serde(default)]
+    pub(super) libraries: Vec<Library>,
+    pub(super) arguments: Option<Arguments>,
+    pub(super) minecraft_arguments: Option<String>,
+    pub(super) logging: Option<Logging>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct JavaVersion {
+    pub(super) major_version: u32,
+    pub(super) component: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct AssetIndexDownload {
+    pub(super) id: String,
+    #[serde(flatten)]
+    pub(super) file: Download,
+}
+
+#[derive(Deserialize)]
+pub(super) struct GameDownloads {
+    pub(super) client: Download,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Download {
+    pub(super) sha1: String,
+    pub(super) size: u64,
+    pub(super) url: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Library {
+    pub(super) name: String,
+    pub(super) downloads: LibraryDownloads,
+    pub(super) rules: Option<Vec<Rule>>,
+    #[serde(default)]
+    pub(super) natives: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(super) extract: Extract,
+}
+
+#[derive(Deserialize)]
+pub(super) struct LibraryDownloads {
+    pub(super) artifact: Option<LibraryDownload>,
+    #[serde(default)]
+    pub(super) classifiers: BTreeMap<String, LibraryDownload>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct LibraryDownload {
+    pub(super) path: String,
+    #[serde(flatten)]
+    pub(super) file: Download,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct Extract {
+    #[serde(default)]
+    pub(super) exclude: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct Arguments {
+    #[serde(default)]
+    pub(super) jvm: Vec<Argument>,
+    #[serde(default)]
+    pub(super) game: Vec<Argument>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Argument {
+    Simple(String),
+    Conditional {
+        rules: Vec<Rule>,
+        value: ArgumentValue,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum ArgumentValue {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize)]
+pub(super) struct Rule {
+    pub(super) action: RuleAction,
+    pub(super) os: Option<OsRule>,
+    #[serde(default)]
+    pub(super) features: BTreeMap<String, bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RuleAction {
+    Allow,
+    Disallow,
+}
+
+#[derive(Deserialize)]
+pub(super) struct OsRule {
+    pub(super) name: Option<String>,
+    pub(super) arch: Option<String>,
+    pub(super) version: Option<String>,
+}
+
+pub(super) struct Platform {
+    pub(super) name: &'static str,
+    pub(super) arch: String,
+    pub(super) version: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Logging {
+    pub(super) client: LogConfiguration,
+}
+
+#[derive(Deserialize)]
+pub(super) struct LogConfiguration {
+    pub(super) argument: String,
+    pub(super) file: LogFile,
+}
+
+#[derive(Deserialize)]
+pub(super) struct LogFile {
+    pub(super) id: String,
+    #[serde(flatten)]
+    pub(super) download: Download,
+}
+
+#[derive(Deserialize)]
+pub(super) struct AssetIndex {
+    pub(super) objects: BTreeMap<String, AssetObject>,
+    #[serde(default, rename = "virtual")]
+    pub(super) virtual_assets: bool,
+    #[serde(default)]
+    pub(super) map_to_resources: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct AssetObject {
+    pub(super) hash: String,
+    pub(super) size: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Components {
+    pub(super) components: Vec<Component>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Component {
+    pub(super) uid: String,
+    pub(super) version: Option<String>,
+    #[serde(default, rename = "dependencyOnly")]
+    pub(super) dependency_only: bool,
+}
+
+pub(super) struct LaunchComponents {
+    pub(super) loader: Option<(Loader, String)>,
+    pub(super) lwjgl2_version: Option<String>,
+    pub(super) jar_mods: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Loader {
+    Fabric,
+    Quilt,
+    Forge,
+    NeoForge,
+}
+
+impl Loader {
+    pub(super) fn from_uid(uid: &str) -> Option<Self> {
+        match uid {
+            "net.fabricmc.fabric-loader" => Some(Self::Fabric),
+            "org.quiltmc.quilt-loader" => Some(Self::Quilt),
+            "net.minecraftforge" => Some(Self::Forge),
+            "net.neoforged" => Some(Self::NeoForge),
+            _ => None,
+        }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Fabric => "Fabric",
+            Self::Quilt => "Quilt",
+            Self::Forge => "Forge",
+            Self::NeoForge => "NeoForge",
+        }
+    }
+
+    pub(super) fn uid(self) -> &'static str {
+        match self {
+            Self::Fabric => "net.fabricmc.fabric-loader",
+            Self::Quilt => "org.quiltmc.quilt-loader",
+            Self::Forge => "net.minecraftforge",
+            Self::NeoForge => "net.neoforged",
+        }
+    }
+
+    pub(super) fn metadata_url(self) -> Option<String> {
+        match self {
+            Self::Fabric => Some(crate::build_config::endpoints::fabric_meta()),
+            Self::Quilt => Some(crate::build_config::endpoints::quilt_meta()),
+            Self::Forge | Self::NeoForge => None,
+        }
+    }
+
+    pub(super) fn forge_loader(self) -> Option<ForgeLoader> {
+        match self {
+            Self::Forge => Some(ForgeLoader::Forge),
+            Self::NeoForge => Some(ForgeLoader::NeoForge),
+            Self::Fabric | Self::Quilt => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct LoaderVersionEntry {
+    pub(super) loader: LoaderVersion,
+}
+
+#[derive(Deserialize)]
+pub(super) struct LoaderVersion {
+    pub(super) version: String,
+    pub(super) stable: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LoaderProfile {
+    pub(super) inherits_from: String,
+    pub(super) main_class: String,
+    pub(super) libraries: Vec<MavenLibrary>,
+    #[serde(default)]
+    pub(super) arguments: Arguments,
+}
+
+#[derive(Deserialize)]
+pub(super) struct MavenLibrary {
+    pub(super) name: String,
+    pub(super) url: String,
+    pub(super) sha1: Option<String>,
+    pub(super) size: Option<u64>,
+    pub(super) rules: Option<Vec<Rule>>,
+}
+
+pub(super) struct MavenCoordinate<'a> {
+    pub(super) group: &'a str,
+    pub(super) artifact: &'a str,
+    pub(super) version: &'a str,
+    pub(super) classifier: Option<&'a str>,
+}
+
+impl<'a> MavenCoordinate<'a> {
+    pub(super) fn parse(name: &'a str) -> Result<Self> {
+        let (coordinates, packaging) = name.split_once('@').unwrap_or((name, "jar"));
+        ensure!(packaging == "jar", "Unsupported Maven packaging in {name}");
+        let mut parts = coordinates.split(':');
+        let group = parts.next().unwrap_or_default();
+        let artifact = parts.next().unwrap_or_default();
+        let version = parts.next().unwrap_or_default();
+        let classifier = parts.next();
+        ensure!(parts.next().is_none(), "Invalid Maven coordinate {name}");
+        for part in group
+            .split('.')
+            .chain([artifact, version])
+            .chain(classifier)
+        {
+            segment(part)?;
+            ensure!(
+                part.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b".-_+".contains(&c)),
+                "Invalid Maven coordinate {name}"
+            );
+        }
+        Ok(Self {
+            group,
+            artifact,
+            version,
+            classifier,
+        })
+    }
+
+    pub(super) fn file_name(&self) -> String {
+        let mut name = format!("{}-{}", self.artifact, self.version);
+        if let Some(classifier) = self.classifier {
+            name.push('-');
+            name.push_str(classifier);
+        }
+        name.push_str(".jar");
+        name
+    }
+
+    pub(super) fn directory_parts(&self) -> impl Iterator<Item = &'a str> {
+        self.group.split('.').chain([self.artifact, self.version])
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoaderVersionInfo {
+    pub version: String,
+    pub release_time: String,
+    pub kind: String,
+    pub recommended: bool,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct ForgePromotions {
+    #[serde(default)]
+    pub(super) promos: HashMap<String, String>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct LiteLoaderManifest {
+    #[serde(default)]
+    pub(super) versions: HashMap<String, LiteLoaderVersionData>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct LiteLoaderVersionData {
+    #[serde(default)]
+    pub(super) snapshots: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub(super) artefacts: Option<HashMap<String, serde_json::Value>>,
+}

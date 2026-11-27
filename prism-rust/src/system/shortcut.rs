@@ -50,7 +50,7 @@ pub(crate) fn file_name(name: &str) -> String {
         .to_ascii_uppercase();
     if matches!(
         device.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
     ) || device
         .strip_prefix("COM")
         .or_else(|| device.strip_prefix("LPT"))
@@ -119,37 +119,42 @@ pub(crate) fn create_with_options(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    #[cfg(windows)]
-    let contents = windows_link::contents(
-        &std::path::absolute(parent)?,
-        &executable,
-        &root,
-        &args,
-        &options,
-    )?;
-    #[cfg(target_os = "macos")]
-    let contents = shell_script(&executable, &args)?;
-    #[cfg(target_os = "linux")]
-    let contents = desktop_file(&executable, &args, &options)?.into_bytes();
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    let contents: Vec<u8> = return Err(anyhow::anyhow!(
-        "Instance shortcut creation is available on macOS, Linux, and Windows"
-    ));
-
-    let mut file = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("Open shortcut folder {}", parent.display()))?;
-    file.write_all(&contents)
-        .context("Write instance shortcut")?;
-    #[cfg(unix)]
     {
-        use std::fs::Permissions;
-        use std::os::unix::fs::PermissionsExt;
-        file.as_file()
-            .set_permissions(Permissions::from_mode(0o700))?;
+        let _ = (&executable, &root, &args, parent);
+        bail!("Instance shortcut creation is available on macOS, Linux, and Windows");
     }
-    file.persist_noclobber(path)
-        .with_context(|| format!("Save shortcut {}", path.display()))?;
-    Ok(())
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        #[cfg(windows)]
+        let contents = windows_link::contents(
+            &std::path::absolute(parent)?,
+            &executable,
+            &root,
+            &args,
+            &options,
+        )?;
+        #[cfg(target_os = "macos")]
+        let contents = shell_script(&executable, &args)?;
+        #[cfg(target_os = "linux")]
+        let contents = desktop_file(&executable, &args, &options)?.into_bytes();
+
+        let mut file = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("Open shortcut folder {}", parent.display()))?;
+        file.write_all(&contents)
+            .context("Write instance shortcut")?;
+        #[cfg(unix)]
+        {
+            use std::fs::Permissions;
+            use std::os::unix::fs::PermissionsExt;
+            file.as_file()
+                .set_permissions(Permissions::from_mode(0o700))?;
+        }
+        file.persist_noclobber(path)
+            .with_context(|| format!("Save shortcut {}", path.display()))?;
+        Ok(())
+    }
 }
 
 fn launch_arguments<'a>(
@@ -577,6 +582,11 @@ mod tests {
         assert_eq!(file_name("CON.txt"), format!("_CON.txt.{}", extension()));
         assert_eq!(file_name("nul .txt"), format!("_nul .txt.{}", extension()));
         assert_eq!(file_name("CONOUT$"), format!("_CONOUT$.{}", extension()));
+        assert_eq!(file_name("CLOCK$"), format!("_CLOCK$.{}", extension()));
+        assert_eq!(
+            file_name("clock$.txt"),
+            format!("_clock$.txt.{}", extension())
+        );
     }
 
     #[test]

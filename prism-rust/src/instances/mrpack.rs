@@ -242,34 +242,48 @@ impl Store {
         );
 
         let mut output = NamedTempFile::new_in(parent)?;
-        let mut archive = ZipWriter::new(output.as_file_mut());
-        let compression =
-            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        // The archive sniffer chooses the first recognized marker by entry order.
-        archive.start_file(INDEX_NAME, compression)?;
-        archive.write_all(&index)?;
-        let packaged = total - overrides.len();
-        for (count, (name, relative)) in overrides.into_iter().enumerate() {
-            check_cancelled(options.cancelled)?;
-            let file = open_export_file(&game, &relative)?;
-            let snapshot = file.metadata()?;
-            archive.start_file(
-                format!("overrides/{name}"),
-                compression.large_file(snapshot.len() >= u32::MAX.into()),
-            )?;
-            let copied = io::copy(
-                &mut CancellableRead {
-                    input: &file,
-                    cancelled: options.cancelled,
-                },
-                &mut archive,
-            )?;
-            verify_export_snapshot(&file, &snapshot, copied, &name)?;
-            if let Some(progress) = options.on_progress {
-                progress(packaged + count + 1, total);
+        {
+            let mut archive = ZipWriter::new(io::BufWriter::new(output.as_file_mut()));
+            let compression =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let stored =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            // The archive sniffer chooses the first recognized marker by entry order.
+            archive.start_file(INDEX_NAME, compression)?;
+            archive.write_all(&index)?;
+            let packaged = total - overrides.len();
+            for (count, (name, relative)) in overrides.into_iter().enumerate() {
+                check_cancelled(options.cancelled)?;
+                let file = open_export_file(&game, &relative)?;
+                let snapshot = file.metadata()?;
+                let precompressed = relative
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "jar" | "zip" | "png" | "jpg" | "jpeg" | "webp" | "ogg" | "xz" | "gz"
+                        )
+                    });
+                let base_options = if precompressed { stored } else { compression };
+                archive.start_file(
+                    format!("overrides/{name}"),
+                    base_options.large_file(snapshot.len() >= u32::MAX.into()),
+                )?;
+                let copied = io::copy(
+                    &mut CancellableRead {
+                        input: &file,
+                        cancelled: options.cancelled,
+                    },
+                    &mut archive,
+                )?;
+                verify_export_snapshot(&file, &snapshot, copied, &name)?;
+                if let Some(progress) = options.on_progress {
+                    progress(packaged + count + 1, total);
+                }
             }
+            archive.finish()?.flush()?;
         }
-        archive.finish()?;
         output.as_file().sync_all()?;
         check_cancelled(options.cancelled)?;
         output.persist_noclobber(destination)?;
@@ -285,7 +299,7 @@ impl Store {
         Self::prepare_mrpack_archive(archive)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn prepare_mrpack_if_present(source: &Path) -> Result<Option<PreparedMrpack>> {
         let archive = ZipArchive::new(File::open(source)?).context("Open instance archive")?;
         if archive.index_for_name(INDEX_NAME).is_none() {
@@ -321,15 +335,27 @@ impl Store {
             .map(|item| item.path.clone())
             .collect::<BTreeSet<_>>();
         for entry in 0..archive.len() {
-            let item = archive.by_index(entry)?;
-            let Some((layer, path)) = item.name().split_once('/') else {
+            let item = archive.by_index_raw(entry)?;
+            let is_dir = item.is_dir();
+            let path = safe_zip_path(&item)?;
+            drop(item);
+            let mut comps = path.components();
+            let Some(layer) = comps.next().and_then(|c| c.as_os_str().to_str()) else {
                 continue;
             };
-            if matches!(layer, "overrides" | "client-overrides")
-                && path.starts_with("mods/")
-                && !item.is_dir()
+            if !matches!(layer, "overrides" | "client-overrides") {
+                continue;
+            }
+            let relative: PathBuf = comps.collect();
+            if !is_dir
+                && relative.components().count() > 1
+                && relative
+                    .components()
+                    .next()
+                    .and_then(|c| c.as_os_str().to_str())
+                    .is_some_and(|first| first.eq_ignore_ascii_case("mods"))
             {
-                untrusted_files.insert(path.to_owned());
+                untrusted_files.insert(relative.to_string_lossy().replace('\\', "/"));
             }
         }
         Ok(PreparedMrpack {
@@ -417,13 +443,23 @@ impl Store {
 }
 
 fn export_dependencies(source: &Path) -> Result<BTreeMap<String, String>> {
-    let profile: Value = serde_json::from_reader(File::open(source.join(PACK))?)
-        .context("Read instance pack profile")?;
+    let mut raw = Vec::new();
+    File::open(source.join(PACK))?
+        .take(INDEX_LIMIT + 1)
+        .read_to_end(&mut raw)?;
+    ensure!(
+        raw.len() as u64 <= INDEX_LIMIT,
+        "Instance pack profile exceeds 16 MiB"
+    );
+    let profile: Value = serde_json::from_slice(&raw).context("Read instance pack profile")?;
     let components = profile["components"]
         .as_array()
         .context("The instance has no component list")?;
     let mut dependencies = BTreeMap::new();
     for component in components {
+        if component["disabled"].as_bool() == Some(true) {
+            continue;
+        }
         let dependency = match component["uid"].as_str() {
             Some("net.minecraft") => "minecraft",
             Some("net.fabricmc.fabric-loader") => "fabric-loader",
@@ -727,7 +763,10 @@ fn pack_dependencies(
     Ok((version, loader))
 }
 
-fn prepare_downloads(entries: Vec<IndexEntry>) -> Result<Vec<Download>> {
+fn prepare_downloads_with_link_check(
+    entries: Vec<IndexEntry>,
+    require_urls: bool,
+) -> Result<Vec<Download>> {
     let mut downloads = Vec::new();
     for entry in entries {
         let side = match entry.env {
@@ -760,7 +799,10 @@ fn prepare_downloads(entries: Vec<IndexEntry>) -> Result<Vec<Download>> {
             .filter_map(|candidate| Url::parse(&candidate).ok())
             .filter(is_download_url)
             .collect::<Vec<_>>();
-        ensure!(!urls.is_empty(), "Missing a valid download link for {path}");
+        ensure!(
+            !require_urls || !urls.is_empty(),
+            "Missing a valid download link for {path}"
+        );
         downloads.push(Download {
             path,
             optional: side == Side::Optional,
@@ -771,6 +813,10 @@ fn prepare_downloads(entries: Vec<IndexEntry>) -> Result<Vec<Download>> {
     }
     downloads.sort_by_key(|item| item.optional);
     Ok(downloads)
+}
+
+fn prepare_downloads(entries: Vec<IndexEntry>) -> Result<Vec<Download>> {
+    prepare_downloads_with_link_check(entries, true)
 }
 
 fn download_paths(downloads: &[Download], enabled_optional: &[String]) -> Result<Vec<PathBuf>> {
@@ -830,41 +876,56 @@ fn apply_overrides(
     layer: &str,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Option<String>> {
+    const MAX_ENTRIES: usize = 50_000;
+    const MAX_EXPANDED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    ensure!(
+        archive.len() <= MAX_ENTRIES,
+        "Modrinth archive exceeds maximum entry limit"
+    );
     let mut paths = BTreeSet::new();
     let mut inventory = String::new();
     let mut present = false;
+    let mut expanded_bytes = 0_u64;
     for index in 0..archive.len() {
         check_cancelled(cancelled)?;
-        let mut entry = archive.by_index(index)?;
-        if entry.name().split('/').next() != Some(layer) {
+        let raw_entry = archive.by_index_raw(index)?;
+        let raw_name = raw_entry.name().replace('\\', "/");
+        if raw_name.split('/').next() != Some(layer) {
             continue;
         }
         present = true;
-        let path = safe_zip_path(&entry)?;
+        let path = safe_zip_path(&raw_entry)?;
+        let is_dir = raw_entry.is_dir();
+        let size = raw_entry.size();
+        drop(raw_entry);
         let relative = path.strip_prefix(layer)?;
         if relative.as_os_str().is_empty() {
-            ensure!(entry.is_dir(), "Expected an override directory for {layer}");
+            ensure!(is_dir, "Expected an override directory for {layer}");
             continue;
         }
+        let filename = relative.to_string_lossy().replace('\\', "/");
+        validate_index_path(&filename)?;
         ensure!(
             paths.insert(path_key(relative)),
             "Duplicate {layer} entry {}",
             relative.display()
         );
         let destination = game_dir.join(relative);
-        if entry.is_dir() {
+        if is_dir {
             fs::create_dir_all(destination)?;
             continue;
         }
+        expanded_bytes = expanded_bytes
+            .checked_add(size)
+            .filter(|&total| total <= MAX_EXPANDED_BYTES)
+            .context("Modrinth overrides exceed expanded size limit")?;
 
-        let filename = entry.name()[layer.len() + 1..].to_owned();
-        validate_index_path(&filename)?;
         let parent = destination
             .parent()
             .context("Override file has no parent directory")?;
         fs::create_dir_all(parent)?;
+        let mut entry = archive.by_index(index)?;
         let mut output = NamedTempFile::new_in(parent)?;
-        let size = entry.size();
         let written = io::copy(
             &mut CancellableRead {
                 input: &mut entry,
@@ -896,22 +957,26 @@ fn is_download_url(url: &Url) -> bool {
 }
 
 fn download_client(allow_untrusted: bool) -> Result<Client> {
-    Ok(Client::builder()
-        .user_agent(crate::build_config::user_agent())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
-        .redirect(Policy::custom(move |attempt| {
-            let url = attempt.url();
-            if attempt.previous().len() >= 5
-                || !is_download_url(url)
-                || (!allow_untrusted && !is_modrinth_cdn(url))
-            {
-                attempt.error("Modrinth file redirect left the approved origins or exceeded the redirect limit")
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()?)
+    Ok(crate::system::http::client_builder(
+        crate::system::http::configured_timeout().max(Duration::from_secs(300)),
+    )?
+    .redirect(Policy::custom(move |attempt| {
+        let url = attempt.url();
+        let downgrade = attempt
+            .previous()
+            .last()
+            .is_some_and(|prior| prior.scheme() == "https" && url.scheme() != "https");
+        if attempt.previous().len() >= 5
+            || downgrade
+            || !is_download_url(url)
+            || (!allow_untrusted && !is_modrinth_cdn(url))
+        {
+            attempt.error("Modrinth file redirect left the approved origins or exceeded the redirect limit")
+        } else {
+            attempt.follow()
+        }
+    }))
+    .build()?)
 }
 
 fn download(
@@ -967,15 +1032,24 @@ fn copy_verified(
     size: Option<u64>,
     sha512: &str,
 ) -> Result<()> {
+    const MAX_MRPACK_FILE_BYTES: u64 = 1024 * 1024 * 1024;
     let mut digest = Sha512::new();
-    let mut total = 0;
+    let mut total = 0_u64;
     let mut buffer = [0; 32 * 1024];
     loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        total += count as u64;
+        let count = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => bail!("Could not read Modrinth file response ({:?})", error.kind()),
+        };
+        total = total
+            .checked_add(count as u64)
+            .context("Modrinth download size overflow")?;
+        ensure!(
+            total <= MAX_MRPACK_FILE_BYTES,
+            "Modrinth download exceeds the maximum size limit"
+        );
         if let Some(size) = size {
             ensure!(
                 total <= size,

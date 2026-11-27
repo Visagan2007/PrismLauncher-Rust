@@ -1,0 +1,2197 @@
+use super::*;
+use eframe::App;
+use egui::containers::panel::PanelState;
+
+
+#[test]
+fn custom_icon_drop_updates_the_picker_and_applies_to_the_instance() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("orchid.png");
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([127, 48, 155, 255])).save(&source)?;
+    let store = Store::new(root.path().join("profile"))?;
+    let instance = store.create("Fixture", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.select(instance.id.clone());
+    launcher.act(&ctx, Action::Icon);
+    let mut dialog = launcher.dialog.take().context("Missing icon picker")?;
+    assert!(dialog.is_picking_icon());
+
+    let _ = ctx.run(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(675.0, 555.0))),
+        events: vec![egui::Event::PointerMoved(pos2(180.0, 120.0))],
+        dropped_files: vec![egui::DroppedFile { path: Some(source), ..Default::default() }],
+        ..Default::default()
+    }, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            assert!(launcher.render_dialog_contents(ui, &mut dialog, 450.0));
+        });
+    });
+
+    let Dialog::InstanceIcon(_, draft) = dialog else { anyhow::bail!("Unexpected dialog") };
+    assert!(draft.library.path("orchid").is_some());
+    assert_eq!(draft.picker.selected(), "orchid");
+    assert!(launcher.apply_text(Action::Icon, &instance, draft.picker.selected()));
+    assert_eq!(launcher.store.list()?[0].icon, "orchid");
+    assert!(launcher.queued_imports.is_empty());
+    Ok(())
+}
+
+#[test]
+fn group_icon_chooser_and_header_follow_persisted_selection() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    store.create("A world", "Worlds", "1.21.1", "grass")?;
+    store.set_group_icon("Worlds", "creeper")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.choose_group_icon("Worlds");
+    assert!(matches!(&launcher.dialog, Some(Dialog::GroupIcon(_, draft))
+        if draft.picker.selected() == "creeper" && draft.entries.iter().any(|entry| entry.key == "creeper")));
+    launcher.dialog = None;
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+    let render = |launcher: &mut Launcher| {
+        ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_grid(ui));
+        })
+    };
+    let icon = launcher.artwork.base_glyphs["creeper"].id();
+    let has_icon = |output: egui::FullOutput| {
+        output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == icon)))
+    };
+    assert!(has_icon(render(&mut launcher)));
+    launcher.remove_group_icon("Worlds");
+    assert!(!has_icon(render(&mut launcher)));
+    assert!(launcher.store.list_with_group_visibility()?.group_icons.is_empty());
+    Ok(())
+}
+
+#[test]
+fn custom_template_uses_the_saved_folder_and_is_checked_by_default() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let default = launcher.store.root.join("instance-template");
+    assert_eq!(launcher.instance_template_directory(), Some(default.clone()));
+    assert!(!default.exists());
+    assert!(NewForm::default().use_instance_template);
+    launcher.preferences.template_folder = "fixtures/world template".to_owned();
+    launcher.preferences.write(&launcher.store.root)?;
+    launcher.preferences = Preferences::read(&launcher.store.root)?;
+    assert_eq!(
+        launcher.instance_template_directory(),
+        Some(launcher.store.root.join("fixtures/world template"))
+    );
+    launcher.preferences.template_folder.clear();
+    assert_eq!(launcher.instance_template_directory(), None);
+    Ok(())
+}
+
+#[test]
+fn custom_template_checkbox_controls_what_creation_copies() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let template = store.root.join("instance-template");
+    fs::create_dir(&template)?;
+    fs::write(template.join("options.txt"), "music:0.5")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 650.0));
+    let mut render = |form: &mut NewForm, events| {
+        ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, form, 555.0));
+        })
+    };
+    let find = |output: &egui::FullOutput, label: &str| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        }).with_context(|| format!("Missing {label}"))
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+    };
+    for (name, copy) in [("Omit template", false), ("Use template", true)] {
+        let mut form = NewForm {
+            version: "1.21.1".into(),
+            name: name.into(),
+            name_customized: true,
+            ..Default::default()
+        };
+        let _ = render(&mut form, vec![]);
+        let output = render(&mut form, vec![]);
+        if !copy {
+            let checkbox = find(&output, "Use instance template")?;
+            let _ = render(&mut form, vec![egui::Event::PointerMoved(checkbox), click(checkbox, true)]);
+            let _ = render(&mut form, vec![click(checkbox, false)]);
+            assert!(!form.use_instance_template);
+        }
+        let ok = find(&output, "OK")?;
+        let _ = render(&mut form, vec![egui::Event::PointerMoved(ok), click(ok, true)]);
+        let _ = render(&mut form, vec![click(ok, false)]);
+    }
+    let instances = launcher.store.list()?;
+    assert_eq!(instances.len(), 2);
+    for instance in instances {
+        assert_eq!(instance.game_dir().join("options.txt").is_file(), instance.name == "Use template");
+    }
+    Ok(())
+}
+
+#[test]
+fn grid_context_actions_follow_the_clicked_region() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    store.create("Fixture instance", "Worlds", "1.21.1", "default")?;
+    store.set_group_icon("Worlds", "grass")?;
+    for (pos, expected, excluded) in [
+        (pos2(80.0, 18.0), "Rename group", "Rename"),
+        (pos2(250.0, 70.0), "Delete group icon", "Rename"),
+        (pos2(40.0, 65.0), "Rename", "Rename group"),
+        (pos2(250.0, 400.0), "Create instance", "Rename group"),
+    ] {
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().to_owned())?);
+        let mut render = |events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(640.0, 500.0))),
+            events,
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().frame(Frame::new()).show(ctx, |ui| launcher.instance_grid(ui));
+        });
+        let right_button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render(Vec::new());
+        let _ = render(vec![egui::Event::PointerMoved(pos), right_button(true)]);
+        let _ = render(vec![right_button(false)]);
+        let menu = render(Vec::new());
+        let has_label = |label: &str| menu.shapes.iter().any(|item| {
+            matches!(&item.shape, egui::Shape::Text(text) if text.galley.job.text == label)
+        });
+        assert!(has_label(expected), "Missing {expected} at {pos:?}");
+        assert!(!has_label(excluded), "Unexpected {excluded} at {pos:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn group_rename_selects_the_previous_name_and_validates_the_submitted_name() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    store.create("Fixture", "Worlds", "1.21.1", "default")?;
+    store.create("Second", "Other", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+
+    for (replacement, warning) in [
+        (None, Some("Cannot set empty name.")),
+        (Some(" oTHER "), Some("Group already exists. :/")),
+        (Some(" World   Saves  "), None),
+    ] {
+        launcher.dialog = Some(Dialog::RenameGroup {
+            group: "Worlds".into(),
+            name: "Worlds".into(),
+            focus: true,
+        });
+        group_dialog_frame(&ctx, &mut launcher, vec![]);
+        let output = group_dialog_frame(&ctx, &mut launcher, vec![]);
+        let ok = group_dialog_label(&output, "OK")?;
+        let cancel = group_dialog_label(&output, "Cancel")?;
+        assert_eq!(ok.x > cancel.x, cfg!(target_os = "macos"));
+        let edit = replacement.map_or_else(
+            || group_dialog_key(egui::Key::Backspace, true),
+            |name| egui::Event::Text(name.to_owned()),
+        );
+        group_dialog_frame(&ctx, &mut launcher, vec![edit]);
+        group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+        if let Some(expected) = warning {
+            assert!(matches!(&launcher.dialog, Some(Dialog::RenameGroupWarning { message, .. }) if message == expected));
+            let output = group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+            let output = if group_dialog_label(&output, expected).is_ok() {
+                output
+            } else {
+                group_dialog_frame(&ctx, &mut launcher, vec![])
+            };
+            group_dialog_label(&output, expected)?;
+            group_dialog_label(&output, "Cannot rename group")?;
+            group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+            assert!(launcher.dialog.is_none());
+            group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+            assert_eq!(launcher.store.list()?.iter().find(|instance| instance.name == "Fixture").unwrap().group, "Worlds");
+        }
+    }
+    assert!(launcher.dialog.is_none());
+    assert_eq!(launcher.store.list()?.iter().find(|instance| instance.name == "Fixture").unwrap().group, "World Saves");
+    Ok(())
+}
+
+#[test]
+fn group_delete_confirm_or_dismiss_updates_membership_only_when_accepted() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Fixture", "Worlds", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    for action in ["No", "Escape", "Enter"] {
+        launcher.dialog = Some(Dialog::DeleteGroup { group: instance.group.clone(), focus: true });
+        group_dialog_frame(&ctx, &mut launcher, vec![]);
+        let output = group_dialog_frame(&ctx, &mut launcher, vec![]);
+        group_dialog_label(&output, "Are you sure you want to delete the group 'Worlds'?")?;
+        let yes = group_dialog_label(&output, "Yes")?;
+        let no = group_dialog_label(&output, "No")?;
+        assert_eq!(yes.x > no.x, cfg!(target_os = "macos"));
+        if action == "No" {
+            let click = |pressed| egui::Event::PointerButton {
+                pos: no,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(no), click(true)]);
+            group_dialog_frame(&ctx, &mut launcher, vec![click(false)]);
+        } else {
+            let key = if action == "Escape" { egui::Key::Escape } else { egui::Key::Enter };
+            group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(key, true)]);
+            group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(key, false)]);
+        }
+        assert!(launcher.dialog.is_none());
+        let saved = launcher.store.list()?;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].group, if action == "Enter" { "" } else { "Worlds" });
+        assert!(saved[0].path.is_dir());
+    }
+    Ok(())
+}
+
+fn group_dialog_frame(ctx: &Context, launcher: &mut Launcher, events: Vec<egui::Event>) -> egui::FullOutput {
+    ctx.run(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+        events,
+        ..Default::default()
+    }, |ctx| {
+        launcher.show_dialog(ctx);
+    })
+}
+
+fn group_dialog_label(output: &egui::FullOutput, label: &str) -> Result<Pos2> {
+    output.shapes.iter().find_map(|item| match &item.shape {
+        egui::Shape::Text(text) if text.galley.job.text == label => {
+            Some(text.pos + text.galley.size() / 2.0)
+        }
+        _ => None,
+    }).with_context(|| format!("Missing {label}"))
+}
+
+fn group_dialog_key(key: egui::Key, pressed: bool) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[test]
+fn ungrouped_instances_show_a_header_and_name_only_selection() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Parity Fixture", "", "1.21.1", "default")?;
+    let long_name = "This Minecraft instance has a longer name";
+    store.create(long_name, "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.select(instance.id);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(640.0, 500.0));
+    let mut render = |events| ctx.run(
+        egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+        |ctx| {
+            egui::CentralPanel::default().frame(Frame::new()).show(ctx, |ui| launcher.instance_grid(ui));
+        },
+    );
+    let first = render(vec![]);
+    let header = first.shapes.iter().find_map(|item| match &item.shape {
+        egui::Shape::Text(text) if text.galley.job.text == "Ungrouped" => Some(text.pos),
+        _ => None,
+    }).context("Missing Ungrouped header")?;
+    assert!(first.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(rect)
+        if rect.fill == Color32::from_rgb(152, 219, 92) && rect.rect.size() == vec2(100.0, 22.0))));
+    assert!(first.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(text)
+        if text.galley.job.text == long_name && text.galley.rows.len() > 1 && !text.galley.elided)));
+
+    let pos = header + vec2(12.0, 4.0);
+    let left_button = |pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    let _ = render(vec![egui::Event::PointerMoved(pos), left_button(true)]);
+    let _ = render(vec![left_button(false)]);
+    let collapsed = render(vec![]);
+    assert!(!collapsed.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(text)
+        if text.galley.job.text == "Parity Fixture")));
+    let saved_visibility =
+        Store::new(root.path().to_owned())?.list_with_group_visibility()?.collapsed_groups;
+    assert!(saved_visibility.contains(""));
+    Ok(())
+}
+
+#[test]
+fn new_instance_name_selects_once_until_the_suggestion_changes() {
+    let ctx = Context::default();
+    let mut form = NewForm { name: "München 世界".into(), ..Default::default() };
+    let render = |form: &mut NewForm, focus: Option<(Id, bool)>, events| {
+        let mut id = None;
+        let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            if let Some((id, focused)) = focus {
+                ctx.memory_mut(|memory| {
+                    if focused { memory.request_focus(id); } else { memory.surrender_focus(id); }
+                });
+            }
+            egui::CentralPanel::default().show(ctx, |ui| {
+                id = Some(form.name_input(ui, 300.0).id);
+            });
+        });
+        id.unwrap()
+    };
+    let id = render(&mut form, None, vec![]);
+    let selection = || egui::TextEdit::load_state(&ctx, id).unwrap()
+        .cursor.char_range().unwrap().sorted().map(|cursor| cursor.index);
+    assert_eq!(selection(), [0, form.name.chars().count()]);
+
+    render(&mut form, None, vec![egui::Event::Key {
+        key: egui::Key::ArrowLeft, physical_key: None, pressed: true,
+        repeat: false, modifiers: egui::Modifiers::NONE,
+    }]);
+    let caret = selection();
+    assert_eq!(caret[0], caret[1]);
+    render(&mut form, Some((id, false)), vec![]);
+    render(&mut form, Some((id, true)), vec![]);
+    assert_eq!(selection(), caret);
+
+    render(&mut form, Some((id, false)), vec![]);
+    form.name = "1.21.1 Fabric".into();
+    render(&mut form, Some((id, true)), vec![]);
+    assert_eq!(selection(), [0, form.name.chars().count()]);
+    render(&mut form, None, vec![egui::Event::Text("Personal".into())]);
+    assert_eq!(form.name, "Personal");
+    assert!(form.name_customized);
+}
+
+#[test]
+fn refresh_shortcut_reloads_instances_and_keeps_selection() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let first = store.create("First", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.select(first.id.clone());
+    let second = launcher.store.create("Second", "", "1.21.1", "default")?;
+    assert_eq!(launcher.instances.len(), 1);
+
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::F5,
+                physical_key: Some(egui::Key::F5),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| launcher.shortcuts(ctx),
+    );
+    assert_eq!(launcher.selected.as_deref(), Some(first.id.as_str()));
+    assert!(launcher.instances.iter().any(|instance| instance.id == second.id));
+    Ok(())
+}
+
+#[test]
+fn new_instance_group_accepts_and_persists_a_new_group() -> Result<()> {
+    let ctx = Context::default();
+    let mut form = NewForm::default();
+    for (focus, events) in [
+        (true, vec![]),
+        (false, vec![egui::Event::Text("New worlds".into())]),
+    ] {
+        let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let edit = new_instance_group_field(ui, &mut form.group, &[], 220.0);
+                    if focus {
+                        edit.request_focus();
+                    }
+                });
+            });
+        });
+    }
+    assert_eq!(form.group, "New worlds");
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().into())?;
+    store.create("New instance", &form.group, "1.21.1", "default")?;
+    let reloaded = store.list()?;
+    assert_eq!(reloaded[0].group, "New worlds");
+    Ok(())
+}
+
+#[test]
+fn custom_instance_suggestion_tracks_a_selected_loader_and_preserves_edits() {
+    let mut form = NewForm {
+        version: "1.21.1".to_owned(),
+        mod_loader: ModLoaderChoice::Fabric,
+        ..Default::default()
+    };
+    assert!(form.update_custom_name());
+    assert_eq!(form.name, "1.21.1");
+
+    form.loader_version = "0.16.10".to_owned();
+    assert!(form.update_custom_name());
+    assert_eq!(form.name, "1.21.1 Fabric");
+    assert!(!form.update_custom_name());
+
+    form.mod_loader = ModLoaderChoice::None;
+    form.loader_version.clear();
+    assert!(form.update_custom_name());
+    assert_eq!(form.name, "1.21.1");
+
+    form.name = "My worlds".to_owned();
+    form.name_customized = true;
+    form.version = "1.20.1".to_owned();
+    form.mod_loader = ModLoaderChoice::Forge;
+    form.loader_version = "47.2.6".to_owned();
+    assert!(!form.update_custom_name());
+    assert_eq!(form.name, "My worlds");
+}
+
+#[test]
+fn custom_instance_page_scrolls_to_the_bottom_loader_controls() -> Result<()> {
+    fn visible_label(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => {
+                let center = text.pos + text.galley.rect.center().to_vec2();
+                clipped.clip_rect.contains(center).then_some(center)
+            }
+            _ => None,
+        })
+    }
+
+    let root = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().into())?);
+    launcher.versions = serde_json::from_value(serde_json::json!([{
+        "id": "1.21.1", "type": "release", "url": "https://example.invalid/version.json",
+        "releaseTime": "2024-08-08T00:00:00Z"
+    }]))?;
+    let mut form = NewForm { version: "1.21.1".into(), ..Default::default() };
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(700.0, 460.0));
+    let pointer = pos2(660.0, 150.0);
+    let mut render = |time, events| {
+        ctx.run(egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                launcher.render_custom_tab(ui, &mut form, 245.0);
+                ui.label("Dialog footer");
+            });
+        })
+    };
+    let first = render(0.0, vec![egui::Event::PointerMoved(pointer)]);
+    assert!(visible_label(&first, "LiteLoader").is_none());
+    let footer = visible_label(&first, "Dialog footer").context("Missing footer")?;
+    let _ = render(0.1, vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -800.0),
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let after = render(0.6, Vec::new());
+    let bottom = visible_label(&after, "LiteLoader").context("Bottom loader control stayed clipped")?;
+    assert!(bottom.y < footer.y);
+    assert_eq!(visible_label(&after, "Dialog footer"), Some(footer));
+    Ok(())
+}
+
+#[test]
+fn new_instance_shell_renders_location_combobox_full_height_sidebar_and_recommended_loader() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let alt_dir = root.path().join("alt-instances");
+    fs::create_dir_all(&alt_dir)?;
+    let alt_dir_str = alt_dir.display().to_string();
+
+    let store = Store::new(root.path().join("profile"))?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.additional_instance_dirs = vec![alt_dir_str.clone()];
+    launcher.preferences.last_used_inst_dir = alt_dir_str.clone();
+    launcher.versions = serde_json::from_value(serde_json::json!([{
+        "id": "1.21.1", "type": "release", "url": "https://example.invalid/version.json",
+        "releaseTime": "2024-08-08T00:00:00Z"
+    }]))?;
+
+    launcher.open_new_instance(&ctx, String::new());
+    let Some(Dialog::New(mut form)) = launcher.dialog.take() else {
+        anyhow::bail!("Expected New dialog");
+    };
+    assert_eq!(form.selected_inst_dir, alt_dir_str);
+
+    // Event::LoaderVersions must select the recommended version rather than blindly taking index 0
+    form.mod_loader = ModLoaderChoice::Forge;
+    form.loaders_loading = true;
+    form.loader_request_id = 77;
+    launcher.dialog = Some(Dialog::New(form));
+    launcher.tx.send(Event::LoaderVersions(
+        77,
+        Ok(vec![
+            minecraft::LoaderVersionInfo {
+                version: "47.2.9".into(),
+                release_time: "2024-08-10T00:00:00Z".into(),
+                kind: "release".into(),
+                recommended: false,
+            },
+            minecraft::LoaderVersionInfo {
+                version: "47.2.6".into(),
+                release_time: "2024-08-01T00:00:00Z".into(),
+                kind: "release".into(),
+                recommended: true,
+            },
+        ]),
+    ))?;
+    launcher.events(&ctx);
+    let Some(Dialog::New(mut form)) = launcher.dialog.take() else {
+        anyhow::bail!("Expected New dialog after event");
+    };
+    assert_eq!(form.loader_version, "47.2.6");
+
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(730.0, 710.0));
+    let output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 630.0));
+    });
+
+    // Sidebar spans full height beside the footer buttons ("Technic" left of "OK") and has no blue bar
+    let find_text_rect = |label: &str| {
+        output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == label => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+    };
+    let ok_rect = find_text_rect("OK").context("Missing OK button")?;
+    let custom_tab_rect = find_text_rect("Custom").context("Missing Custom sidebar tab")?;
+    let import_tab_rect = find_text_rect("Import").context("Missing Import sidebar tab")?;
+    let technic_tab_rect = find_text_rect("Technic").context("Missing Technic sidebar tab")?;
+    assert!(import_tab_rect.top() > custom_tab_rect.bottom(), "Sidebar items must stack vertically");
+    assert!(technic_tab_rect.top() > import_tab_rect.bottom(), "Sidebar items must stack vertically");
+    assert!(technic_tab_rect.right() < 160.0, "Sidebar must stay constrained inside left column");
+
+    let location_text = find_text_rect(&alt_dir_str).context("Missing Location ComboBox value")?;
+    assert!(location_text.width() > 0.0);
+
+    let has_blue_bar = output.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Rect(r) => r.fill == Color32::from_rgb(0, 120, 212),
+        _ => false,
+    });
+    assert!(!has_blue_bar, "Unexpected Windows blue accent inside New Instance dialog");
+
+    let has_prism_green = output.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Rect(r) => r.fill == Color32::from_rgb(150, 219, 89),
+        _ => false,
+    });
+    assert!(has_prism_green, "Expected upstream #96DB59 green selection highlight");
+    assert!(ok_rect.bottom() > 500.0);
+
+    // Verify Name, Group, and Location right edges align within 2px and Location hides when additional_instance_dirs is empty
+    fn push_rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT || r.stroke != Stroke::NONE => {
+                out.push(r.rect);
+            }
+            egui::Shape::Vec(items) => {
+                for item in items {
+                    push_rects(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut all_rects = Vec::new();
+    for s in &output.shapes {
+        push_rects(&s.shape, &mut all_rects);
+    }
+    let mut header_input_rects: Vec<egui::Rect> = all_rects
+        .iter()
+        .copied()
+        .filter(|r| {
+            (r.height() - 23.0).abs() <= 2.0 && r.width() > 300.0 && r.top() < 110.0
+        })
+        .collect();
+    header_input_rects.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    header_input_rects.dedup_by(|a, b| (a.top() - b.top()).abs() < 2.0);
+    assert_eq!(
+        header_input_rects.len(),
+        3,
+        "Expected Name, Group, and Location 23px header rects, got {:?}; wide header rects: {:?}",
+        header_input_rects,
+        all_rects.iter().copied().filter(|r| r.width() > 300.0 && r.top() < 120.0).collect::<Vec<_>>()
+    );
+    let name_right = header_input_rects[0].right();
+    for rect in &header_input_rects[1..] {
+        assert!(
+            (rect.right() - name_right).abs() <= 2.0,
+            "Header input right edges misaligned: expected {name_right}, got {}",
+            rect.right()
+        );
+    }
+
+    launcher.preferences.additional_instance_dirs.clear();
+    let no_loc_output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 630.0));
+    });
+    let has_location_label = no_loc_output.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Text(t) => t.galley.job.text == "Location:",
+        _ => false,
+    });
+    assert!(!has_location_label, "Location row must stay hidden unless additional_instance_dirs is non-empty");
+    Ok(())
+}
+
+#[test]
+fn custom_page_renders_dual_version_select_widgets_with_aligned_rows_and_full_visibility() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().join("profile"))?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.versions = serde_json::from_value(serde_json::json!([
+        {
+            "id": "26.3", "type": "release", "url": "https://example.invalid/26.3.json",
+            "releaseTime": "2026-09-15T12:00:00Z"
+        },
+        {
+            "id": "26.2", "type": "release", "url": "https://example.invalid/26.2.json",
+            "releaseTime": "2026-06-16T12:00:00Z"
+        }
+    ]))?;
+
+    let mut form = NewForm {
+        version: "26.3".into(),
+        mod_loader: ModLoaderChoice::Forge,
+        loader_version: "66.1.8".into(),
+        loader_request_id: 1,
+        available_loaders: vec![
+            minecraft::LoaderVersionInfo {
+                version: "66.1.8".into(),
+                release_time: "2026-09-16T10:00:00Z".into(),
+                kind: "release".into(),
+                recommended: true,
+            },
+            minecraft::LoaderVersionInfo {
+                version: "66.1.9".into(),
+                release_time: "2026-09-18T10:00:00Z".into(),
+                kind: "release".into(),
+                recommended: false,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(730.0, 710.0));
+    let output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 630.0));
+    });
+
+    let find_all = |label: &str| -> Vec<(Pos2, egui::Rect)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => {
+                    let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    s.clip_rect.contains(rect.center()).then_some((t.pos, rect))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Both top and bottom tables render "Version", "Released", "Type" headers and NO "<Loader> Versions for ..." label
+    assert_eq!(find_all("Version").len(), 2, "Expected 2 Version column headers");
+    assert_eq!(find_all("Released").len(), 2, "Expected 2 Released column headers");
+    assert_eq!(find_all("Type").len(), 2, "Expected 2 Type column headers");
+    assert!(find_all("Forge Versions for 26.3").is_empty(), "Must remove old non-upstream header");
+    assert!(find_all("Search").len() == 2 && output.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Text(t) => t.galley.job.text == "Search",
+        _ => false,
+    }));
+
+    // Starred recommended row ("26.3") and non-starred row ("26.2") must align horizontally at exact same X
+    let mc_top = find_all("26.3");
+    let mc_second = find_all("26.2");
+    assert!(!mc_top.is_empty() && !mc_second.is_empty());
+    assert!((mc_top[0].0.x - mc_second[0].0.x).abs() < 0.5, "Non-starred MC row X must match starred row X");
+
+    let loader_rec = find_all("66.1.8");
+    let loader_second = find_all("66.1.9");
+    assert!(!loader_rec.is_empty() && !loader_second.is_empty());
+    assert!((loader_rec[0].0.x - loader_second[0].0.x).abs() < 0.5, "Non-starred loader row X must match starred row X");
+
+    // All Filter + Mod Loader controls + both Refresh buttons + full cell text are visible unclipped at 730x710
+    assert_eq!(find_all("Releases").len(), 1);
+    assert_eq!(find_all("Snapshots").len(), 1);
+    assert_eq!(find_all("Experiments").len(), 1);
+    assert_eq!(find_all("LiteLoader").len(), 1);
+    assert_eq!(find_all("Mod Loader").len(), 1);
+    assert_eq!(find_all("Refresh").len(), 2);
+    assert!(!find_all("08-08-2024").is_empty() || !find_all("15-09-2026").is_empty());
+    assert!(!find_all("release").is_empty());
+
+    // Strict 1:1 pixel geometry assertions for footer buttons, sidebar, and Search vs table right edge
+    for btn_label in ["OK", "Cancel", "Help"] {
+        let text_pos = find_all(btn_label).into_iter().next().expect("footer button text").1;
+        let btn_rect = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.contains(text_pos.center()) && r.rect.width() < 120.0 && r.rect.height() < 40.0 => Some(r.rect),
+                _ => None,
+            })
+            .next()
+            .expect("footer button rect");
+        assert!(
+            (btn_rect.width() - 78.0).abs() <= 2.0 && (btn_rect.height() - 24.0).abs() <= 2.0,
+            "Footer button {btn_label} expected ~78x24, got {:?}",
+            btn_rect.size()
+        );
+    }
+    let sidebar_ftb = find_all("FTB App Import");
+    assert_eq!(sidebar_ftb.len(), 1, "FTB App Import must fit unclipped inside 134px sidebar");
+    assert!(sidebar_ftb[0].1.right() <= 146.0, "Sidebar label overflowed 134px column");
+    fn collect_rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT || r.stroke != Stroke::NONE => {
+                out.push(r.rect);
+            }
+            egui::Shape::Vec(items) => {
+                for item in items {
+                    collect_rects(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut painted_rects = Vec::new();
+    for s in &output.shapes {
+        collect_rects(&s.shape, &mut painted_rects);
+    }
+    let top_search = find_all("Search")[0].1;
+    let search_frame = painted_rects
+        .iter()
+        .copied()
+        .find(|r| r.contains(top_search.center()) && (r.height() - 23.0).abs() <= 2.0)
+        .unwrap_or_else(|| {
+            let near: Vec<_> = painted_rects.iter().copied().filter(|r| r.contains(top_search.center())).collect();
+            panic!("Missing 23px top Search frame rect; containing rects: {near:?}");
+        });
+    let top_table_header = find_all("Version")[0].1;
+    let table_frame = painted_rects
+        .iter()
+        .copied()
+        .filter(|r| r.contains(top_table_header.center()) && r.height() > 100.0 && r.left() > 100.0)
+        .min_by(|a, b| a.width().total_cmp(&b.width()))
+        .expect("top table frame rect");
+    assert!(
+        (search_frame.right() - table_frame.right()).abs() <= 1.0,
+        "Search box right ({}) must align flush with Version table right ({})",
+        search_frame.right(),
+        table_frame.right()
+    );
+
+    // Even on compact 555px body heights (e.g. 125%-150% DPI displays), all 6 loader radios + Refresh stay visible
+    let compact = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(730.0, 580.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 540.0));
+        },
+    );
+    let compact_liteloader = compact.shapes.iter().filter(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.job.text == "LiteLoader" => {
+            s.clip_rect.contains(t.pos + t.galley.size() * 0.5)
+        }
+        _ => false,
+    }).count();
+    let compact_refreshes = compact.shapes.iter().filter(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.job.text == "Refresh" => {
+            s.clip_rect.contains(t.pos + t.galley.size() * 0.5)
+        }
+        _ => false,
+    }).count();
+    let compact_searches = compact.shapes.iter().filter(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.job.text == "Search" => {
+            s.clip_rect.contains(t.pos + t.galley.size() * 0.5)
+        }
+        _ => false,
+    }).count();
+    assert_eq!(compact_liteloader, 1, "LiteLoader must remain visible even at compact 580px window height");
+    assert_eq!(compact_refreshes, 2, "Both Refresh buttons must remain visible even at compact 580px window height");
+    assert_eq!(compact_searches, 2, "Both Search boxes must remain visible even at compact 580px window height");
+
+    // At Prism Launcher's 730x626 window height, sidebar bottom and OK button align flush with zero dead void below Custom frame
+    let exact_screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(730.0, 626.0));
+    let exact_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(exact_screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(Margin::same(11)))
+                .show(ctx, |ui| {
+                    let avail_h = ui.available_height();
+                    launcher.new_instance(ui, &mut form, avail_h)
+                });
+        },
+    );
+    let mut exact_rects = Vec::new();
+    for s in &exact_out.shapes {
+        collect_rects(&s.shape, &mut exact_rects);
+    }
+    let exact_find = |label: &str| -> Vec<egui::Rect> {
+        exact_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => {
+                    let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    s.clip_rect.contains(rect.center()).then_some(rect)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(exact_find("Refresh").len(), 2, "Both Refresh buttons must be unclipped at 730x626");
+    assert_eq!(exact_find("Search").len(), 2, "Both Search bars must be unclipped at 730x626");
+    assert_eq!(exact_find("LiteLoader").len(), 1, "LiteLoader must be unclipped at 730x626");
+    let custom_tab_y = exact_find("Custom")[0].center().y;
+    let technic_tab_y = exact_find("Technic")[0].center().y;
+    assert!(
+        (technic_tab_y - custom_tab_y - 320.0).abs() <= 4.0,
+        "Sidebar items must use 40px row pitch (expected ~320px span across 8 steps, got {})",
+        technic_tab_y - custom_tab_y
+    );
+    let sidebar_rect = exact_rects
+        .iter()
+        .copied()
+        .find(|r| (r.width() - 134.0).abs() <= 2.0 && r.height() > 360.0)
+        .expect("sidebar frame rect at 730x626");
+    let ok_text = exact_find("OK")[0];
+    let ok_btn = exact_rects
+        .iter()
+        .copied()
+        .find(|r| r.contains(ok_text.center()) && (r.height() - 24.0).abs() <= 2.0)
+        .expect("OK button rect at 730x626");
+    assert!(
+        (sidebar_rect.bottom() - ok_btn.bottom()).abs() <= 3.0,
+        "Sidebar bottom ({}) must align flush with OK button bottom ({})",
+        sidebar_rect.bottom(),
+        ok_btn.bottom()
+    );
+    let custom_frame = exact_rects
+        .iter()
+        .copied()
+        .find(|r| r.left() > 140.0 && r.width() > 500.0 && r.height() > 300.0)
+        .expect("Custom ScrollArea frame rect at 730x626");
+    assert!(
+        (ok_btn.top() - custom_frame.bottom()).abs() <= 9.0,
+        "Custom frame bottom ({}) should sit right above OK ({}) without dead void",
+        custom_frame.bottom(),
+        ok_btn.top()
+    );
+    let template_label = exact_find("Use instance template")
+        .into_iter()
+        .next()
+        .expect("Use instance template checkbox on footer row");
+    assert!(
+        (template_label.center().y - ok_btn.center().y).abs() <= 3.0 && template_label.right() < ok_btn.left(),
+        "Use instance template ({template_label:?}) must sit on the left of the footer row left of OK ({ok_btn:?})"
+    );
+
+    // Selecting None renders rounded paintInfoLabel plaque with "No mod loader is selected."
+    form.mod_loader = ModLoaderChoice::None;
+    form.available_loaders.clear();
+    form.loader_version.clear();
+    let none_output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 630.0));
+    });
+    assert!(none_output.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Text(t) => t.galley.job.text == "No mod loader is selected.",
+        _ => false,
+    }));
+    assert!(none_output.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Rect(r) => r.corner_radius == egui::CornerRadius::same(5),
+        _ => false,
+    }));
+    Ok(())
+}
+
+#[test]
+fn toolbar_folders_dropdown_matches_compact_upstream_menu_metrics() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
+
+    let closed = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+        egui::TopBottomPanel::top("tb").show(ctx, |ui| launcher.toolbars(ui));
+    });
+    let folders_pos = closed
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Folders" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .context("Missing Folders toolbar button")?;
+
+    let click = |pressed| egui::Event::PointerButton {
+        pos: folders_pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(folders_pos), click(true)],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::TopBottomPanel::top("tb").show(ctx, |ui| launcher.toolbars(ui));
+        },
+    );
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![click(false)],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::TopBottomPanel::top("tb").show(ctx, |ui| launcher.toolbars(ui));
+        },
+    );
+    let open = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::TopBottomPanel::top("tb").show(ctx, |ui| launcher.toolbars(ui));
+        },
+    );
+
+    let text_center_y = |label: &str| -> Result<f32> {
+        open.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => {
+                    Some(t.pos.y + t.galley.size().y * 0.5)
+                }
+                _ => None,
+            })
+            .with_context(|| format!("Missing menu item {label}"))
+    };
+
+    let y_root = text_center_y("Launcher Root")?;
+    let y_logs = text_center_y("Launcher Logs")?;
+    let y_inst = text_center_y("Instances")?;
+    assert!((y_logs - y_root - 24.0).abs() <= 0.5, "Row pitch expected 24px, got {}", y_logs - y_root);
+    assert!((y_inst - y_logs - 27.0).abs() <= 0.5, "Separator pitch expected 27px, got {}", y_inst - y_logs);
+
+    fn collect_popup_rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT || r.stroke != Stroke::NONE => out.push(r.rect),
+            egui::Shape::Vec(items) => items.iter().for_each(|s| collect_popup_rects(s, out)),
+            _ => {}
+        }
+    }
+    let mut rects = Vec::new();
+    for s in &open.shapes {
+        collect_popup_rects(&s.shape, &mut rects);
+    }
+    let popup_rect = rects
+        .into_iter()
+        .find(|r| r.height() > 200.0 && r.width() > 90.0 && r.width() < 200.0)
+        .context("Missing Folders dropdown popup rect")?;
+    assert!(popup_rect.width() <= 145.0, "Folders dropdown too wide: {}", popup_rect.width());
+    assert!(popup_rect.height() <= 262.0, "Folders dropdown too tall: {}", popup_rect.height());
+    Ok(())
+}
+
+#[test]
+fn custom_page_search_filters_and_routes_arrow_keys_with_empty_loader_fallback() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().join("profile"))?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.versions = serde_json::from_value(serde_json::json!([
+        {
+            "id": "26.3", "type": "release", "url": "https://example.invalid/26.3.json",
+            "releaseTime": "2026-09-15T12:00:00Z"
+        },
+        {
+            "id": "26.2", "type": "release", "url": "https://example.invalid/26.2.json",
+            "releaseTime": "2026-06-16T12:00:00Z"
+        }
+    ]))?;
+
+    let mut form = NewForm {
+        version: "26.3".into(),
+        mod_loader: ModLoaderChoice::LiteLoader,
+        loaders_loading: false,
+        loader_request_id: 2,
+        ..Default::default()
+    };
+
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(730.0, 710.0));
+    let first_out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 630.0));
+    });
+
+    // Empty loader list after loading finishes keeps <mc> name & allows Vanilla creation
+    assert!(first_out.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Text(t) => t.galley.job.text.contains("No versions are currently available for Minecraft 26.3"),
+        _ => false,
+    }));
+    assert_eq!(form.name, "26.3");
+
+    // Pressing Down Arrow while top Search box has focus moves selection from 26.3 -> 26.2
+    let top_search_id = Id::new("custom_versions_table_search");
+    ctx.memory_mut(|m| m.request_focus(top_search_id));
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: Some(egui::Key::ArrowDown),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 630.0));
+        },
+    );
+    assert_eq!(form.version, "26.2");
+
+    // Loader fetch started when switching 26.3 -> 26.2; complete it with 0 builds
+    let req_id = form.loader_request_id;
+    launcher.dialog = Some(Dialog::New(Box::new(form)));
+    launcher.tx.send(Event::LoaderVersions(req_id, Ok(Vec::new())))?;
+    launcher.events(&ctx);
+    let Some(Dialog::New(mut form)) = launcher.dialog.take() else {
+        anyhow::bail!("Expected New dialog after loader event");
+    };
+
+    // Search filtering updates the filtered visible list cleanly
+    form.search = "26.2".into();
+    let filtered_indices = launcher.filter_versions(&form);
+    assert_eq!(filtered_indices, vec![1]);
+    form.search.clear();
+
+    // Clicking OK creates a Vanilla instance when loader has 0 compatible builds
+    let ready_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 630.0));
+        },
+    );
+    let ok_pos = ready_out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "OK" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .context("Missing OK button")?;
+    let click = |pressed| egui::Event::PointerButton {
+        pos: ok_pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(ok_pos), click(true)],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 630.0));
+        },
+    );
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![click(false)],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 630.0));
+        },
+    );
+    let created = launcher.store.list()?;
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].version, "26.2");
+    Ok(())
+}
+
+#[test]
+fn empty_instance_grid_centers_and_wraps_the_welcome_plaque() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().into())?);
+
+    for width in [640.0, 260.0] {
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(width, 400.0));
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_grid(ui));
+        });
+        let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text.starts_with("Welcome!") => Some(text),
+            _ => None,
+        }).context("Missing welcome text")?;
+        let plaque = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.corner_radius == egui::CornerRadius::same(5) => Some(rect),
+            _ => None,
+        }).context("Missing welcome plaque")?;
+
+        assert_eq!(text.galley.job.text, "Welcome!\nClick \"Add Instance\" to get started.");
+        #[cfg(windows)]
+        if fs::File::open(windows_fonts_dir().join("tahomabd.ttf")).is_ok() {
+            assert_eq!(text.galley.job.sections[0].format.font_id.family,
+                egui::FontFamily::Name(Arc::from(WINDOWS_WELCOME_BOLD)));
+            let passes = output.shapes.iter().filter(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text.starts_with("Welcome!"))).count();
+            assert_eq!(passes, 1);
+        }
+        assert!((plaque.rect.center() - screen.center()).length() < 1.0);
+        assert!((plaque.rect.size() - text.galley.size() - vec2(20.0, 20.0)).length() < 1.0);
+        assert!(screen.contains_rect(plaque.rect));
+        if width < 300.0 {
+            assert!(text.galley.rows.len() > 2);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn curseforge_tab_and_key_guidance_are_visible_without_a_client() -> Result<()> {
+    fn find_text(shape: &egui::Shape, text: &str, exact: bool) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(shape) => {
+                let label = &shape.galley.job.text;
+                let matches = if exact { label == text } else { label.contains(text) };
+                matches.then(|| shape.pos + shape.galley.size() * 0.5)
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find_text(shape, text, exact)),
+            _ => None,
+        }
+    }
+
+    let temporary = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(temporary.path().into())?);
+    launcher.dialog = Some(Dialog::New(Box::new(NewForm {
+        tab: NewInstanceTab::CurseForge,
+        name: "Draft modpack".to_owned(),
+        name_customized: true,
+        ..Default::default()
+    })));
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+    let mut positions = [None; 3];
+    for _ in 0..2 {
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        }, |ctx| {
+            launcher.show_dialog(ctx);
+        });
+        for (position, (text, exact)) in positions.iter_mut().zip([
+            ("CurseForge", true),
+            ("requires a configured API key", false),
+            ("Open Services Settings", true),
+        ]) {
+            if let Some(found) = output.shapes.iter().find_map(|shape| find_text(&shape.shape, text, exact)) {
+                *position = Some(found);
+            }
+        }
+    }
+    assert!(positions.iter().all(Option::is_some));
+    let button = positions[2].unwrap();
+    for pressed in [true, false] {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(button),
+                egui::Event::PointerButton {
+                    pos: button,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }, |ctx| {
+            launcher.show_dialog(ctx);
+        });
+    }
+    assert!(matches!(launcher.dialog, Some(Dialog::Settings(SettingPage::Services))));
+    assert!(launcher.request_close_dialog(&ctx));
+    assert!(matches!(&launcher.dialog, Some(Dialog::New(form))
+        if form.tab == NewInstanceTab::CurseForge && form.name == "Draft modpack"));
+    Ok(())
+}
+
+#[test]
+fn saved_curseforge_key_is_loaded_on_launcher_startup() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let key = "fixture-cf-key";
+    for alias in ["FlameKeyOverride", "CFKeyOverride"] {
+        fs::write(
+            temporary.path().join("prism-rust.json"),
+            serde_json::to_vec(&BTreeMap::from([(alias, key)]))?,
+        )?;
+        let preferences = Preferences::read(temporary.path())?;
+        assert_eq!(preferences.flame_key_override, key);
+        preferences.write(temporary.path())?;
+    }
+
+    let launcher = Launcher::new_with_context(
+        &Context::default(),
+        Store::new(temporary.path().into())?,
+    );
+    assert_eq!(launcher.preferences.flame_key_override, key);
+    assert!(launcher.curseforge_client().is_ok());
+    Ok(())
+}
+
+#[test]
+fn new_instance_all_tabs_render_headers_pinned_footer_and_framed_panes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_path_buf())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(780.0, 620.0));
+
+    let find_all_in = |shapes: &[egui::epaint::ClippedShape], needle: &str, exact: bool| -> Vec<egui::Rect> {
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if (exact && t.galley.job.text == needle)
+                        || (!exact && t.galley.job.text.contains(needle)) =>
+                {
+                    let r = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    s.clip_rect.contains(r.center()).then_some(r)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let tabs = [
+        NewInstanceTab::Custom,
+        NewInstanceTab::Import,
+        NewInstanceTab::AtLauncher,
+        NewInstanceTab::CurseForge,
+        NewInstanceTab::Ftb,
+        NewInstanceTab::FtbLegacy,
+        NewInstanceTab::FtbAppImport,
+        NewInstanceTab::Modrinth,
+        NewInstanceTab::Technic,
+    ];
+    let mut baseline_ok_top: Option<f32> = None;
+
+    for tab in tabs {
+        let mut form = NewForm {
+            tab,
+            ..Default::default()
+        };
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    launcher.new_instance(ui, &mut form, 540.0);
+                });
+            },
+        );
+
+        let ok_rects = find_all_in(&output.shapes, "OK", true);
+        assert_eq!(ok_rects.len(), 1, "Expected 1 OK button on {:?}", tab.title());
+        let ok_rect = ok_rects[0];
+        if let Some(expected_y) = baseline_ok_top {
+            assert!(
+                (ok_rect.top() - expected_y).abs() <= 1.5,
+                "Tab {:?} footer OK shifted vertically ({} vs {})",
+                tab.title(),
+                ok_rect.top(),
+                expected_y
+            );
+        } else {
+            baseline_ok_top = Some(ok_rect.top());
+        }
+
+        let headers = find_all_in(&output.shapes, tab.title(), true);
+        assert!(
+            headers.iter().any(|r| r.left() > 140.0 && r.top() < 155.0),
+            "Missing PageContainer header '{}' in right column (found: {headers:?})",
+            tab.title()
+        );
+
+        match tab {
+            NewInstanceTab::Import => {
+                assert!(
+                    !find_all_in(&output.shapes, "Local file or link to a direct download:", false).is_empty(),
+                    "Import tab missing upstream label"
+                );
+                assert!(
+                    find_all_in(&output.shapes, "Import from Zip or Modpack", true).is_empty(),
+                    "Import tab kept stale non-upstream heading"
+                );
+            }
+            NewInstanceTab::Ftb => {
+                assert!(
+                    !find_all_in(&output.shapes, "Many recent FTB modpacks", false).is_empty(),
+                    "FTB tab missing upstream CurseForge note"
+                );
+            }
+            NewInstanceTab::FtbAppImport => {
+                assert!(
+                    !find_all_in(&output.shapes, "Sort by Game Version", true).is_empty(),
+                    "FTB App Import missing Sort by Game Version combo"
+                );
+                assert!(
+                    find_all_in(&output.shapes, "Refresh", true).is_empty(),
+                    "FTB App Import should not have a Refresh button"
+                );
+            }
+            _ => {}
+        }
+
+        if matches!(
+            tab,
+            NewInstanceTab::AtLauncher
+                | NewInstanceTab::Ftb
+                | NewInstanceTab::FtbLegacy
+                | NewInstanceTab::Modrinth
+                | NewInstanceTab::Technic
+        ) {
+            let ver_labels = find_all_in(&output.shapes, "Version selected:", true);
+            assert_eq!(
+                ver_labels.len(),
+                1,
+                "Expected visible 'Version selected:' label even unselected on {}",
+                tab.title()
+            );
+            assert!(
+                ver_labels[0].bottom() < ok_rect.top(),
+                "Tab {} 'Version selected:' overlapped footer OK ({} vs {})",
+                tab.title(),
+                ver_labels[0].bottom(),
+                ok_rect.top()
+            );
+        }
+    }
+
+    // Verify Modrinth seeded with 2 packs stacks list items & description vertically,
+    // keeps left-pane items strictly inside the left pane, and aligns Search flush with right edge.
+    let mut form = NewForm {
+        tab: NewInstanceTab::Modrinth,
+        ..Default::default()
+    };
+    form.modrinth.seed_test_state(
+        "",
+        vec![
+            modrinth::PackProject {
+                id: "fo".into(),
+                title: "Fabulously Optimized".into(),
+                description: "Performance pack".into(),
+                slug: Some("fabulously-optimized".into()),
+                icon_url: None,
+                author: Some("robotkoer".into()),
+                body: Some("A simple Minecraft modpack.".into()),
+                status: None,
+                issues_url: None,
+                source_url: None,
+                wiki_url: None,
+                discord_url: None,
+                donation_urls: Vec::new(),
+            },
+            modrinth::PackProject {
+                id: "spartan".into(),
+                title: "Spartan Pack".into(),
+                description: "Second pack".into(),
+                slug: Some("spartan-pack".into()),
+                icon_url: None,
+                author: Some("tester".into()),
+                body: None,
+                status: None,
+                issues_url: None,
+                source_url: None,
+                wiki_url: None,
+                discord_url: None,
+                donation_urls: Vec::new(),
+            },
+        ],
+        Some("Cobblemon Official Modpack [Fabric] 1.8.4 for 1.21.1 — [Release]"),
+    );
+    let mr_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                launcher.new_instance(ui, &mut form, 540.0);
+            });
+        },
+    );
+    let fo_texts = find_all_in(&mr_out.shapes, "Fabulously Optimized", true);
+    let spartan_texts = find_all_in(&mr_out.shapes, "Spartan Pack", true);
+    let author_texts = find_all_in(&mr_out.shapes, "by robotkoer", true);
+    let load_more_texts = find_all_in(&mr_out.shapes, "Load more", true);
+    assert_eq!(fo_texts.len(), 2, "Expected Fabulously Optimized in list AND description");
+    assert_eq!(spartan_texts.len(), 1, "Expected Spartan Pack in list");
+    assert_eq!(author_texts.len(), 1, "Expected 'by robotkoer' in description");
+    assert_eq!(load_more_texts.len(), 1, "Expected 'Load more' button below packs");
+
+    let (fo_list, fo_desc) = if fo_texts[0].left() < fo_texts[1].left() {
+        (fo_texts[0], fo_texts[1])
+    } else {
+        (fo_texts[1], fo_texts[0])
+    };
+    assert!(
+        (fo_list.left() - spartan_texts[0].left()).abs() <= 1.0
+            && fo_list.bottom() < spartan_texts[0].top(),
+        "Pack rows must stack strictly vertically (fo: {fo_list:?}, spartan: {:?})",
+        spartan_texts[0]
+    );
+    assert!(
+        spartan_texts[0].bottom() < load_more_texts[0].top()
+            && load_more_texts[0].right() < fo_desc.left(),
+        "'Load more' must sit below packs in left pane ({:?} vs desc {:?})",
+        load_more_texts[0],
+        fo_desc
+    );
+    assert!(
+        fo_desc.bottom() <= author_texts[0].top()
+            && (fo_desc.left() - author_texts[0].left()).abs() <= 2.0,
+        "Description title and author must stack vertically (title: {fo_desc:?}, author: {:?})",
+        author_texts[0]
+    );
+    let search_hint = find_all_in(&mr_out.shapes, "Search and filter...", true)[0];
+    let mut mr_rects = Vec::new();
+    fn collect_mr_rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT || r.stroke != Stroke::NONE => {
+                out.push(r.rect);
+            }
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_mr_rects(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in &mr_out.shapes {
+        collect_mr_rects(&s.shape, &mut mr_rects);
+    }
+    let search_box = mr_rects
+        .iter()
+        .copied()
+        .find(|r| r.contains(search_hint.center()) && (r.height() - 23.0).abs() <= 2.0)
+        .expect("Modrinth search frame rect");
+    let desc_box = mr_rects
+        .iter()
+        .copied()
+        .filter(|r| r.contains(fo_desc.center()) && r.height() > 150.0 && r.width() < 450.0)
+        .min_by(|a, b| a.width().total_cmp(&b.width()))
+        .expect("Modrinth description frame rect");
+    assert!(
+        (search_box.right() - desc_box.right()).abs() <= 2.0,
+        "Search bar right ({}) must align flush with description box right ({})",
+        search_box.right(),
+        desc_box.right()
+    );
+    let sort_text = find_all_in(&mr_out.shapes, "Sort by Relevance", true)[0];
+    let ver_label = find_all_in(&mr_out.shapes, "Version selected:", true)[0];
+    assert!(
+        sort_text.left() >= search_box.left() - 98.0,
+        "Sort combo was pushed/clipped off the left edge: {sort_text:?}"
+    );
+    assert!(
+        sort_text.right() + 18.0 <= ver_label.left(),
+        "Long version string pushed 'Version selected:' ({ver_label:?}) into 'Sort by Relevance' ({sort_text:?})"
+    );
+    Ok(())
+}
+
+#[test]
+fn instance_tile_badge_follows_child_state_and_uses_the_top_right_corner() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Badge fixture", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let running = launcher.artwork.glyphs["status-running"].id();
+    let crashed = launcher.artwork.glyphs["status-bad"].id();
+    let id = Id::new(("instance_tile", &instance.id));
+
+    for (state, expected) in [
+        (None, None),
+        (Some(GameProcessState::Started), Some(running)),
+        (
+            Some(GameProcessState::Exited { success: false }),
+            Some(crashed),
+        ),
+        (Some(GameProcessState::Exited { success: true }), None),
+    ] {
+        if let Some(state) = state {
+            launcher.tx.send(Event::GameProcess(instance.id.clone(), state))?;
+        }
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            launcher.events(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0));
+        });
+        let tile = ctx.read_response(id).expect("Tile response").rect;
+        let badges: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Mesh(mesh) if [running, crashed].contains(&mesh.texture_id) => {
+                Some((mesh.texture_id, mesh.calc_bounds()))
+            }
+            _ => None,
+        }).collect();
+        let bounds =
+            egui::Rect::from_min_size(tile.right_top() - vec2(24.0, 0.0), Vec2::splat(24.0));
+        assert_eq!(badges, expected.map(|key| (key, bounds)).as_slice());
+    }
+
+    let cancelled = Arc::new(AtomicBool::new(true));
+    launcher.launcher_cancel = Some(cancelled);
+    launcher.tx.send(Event::GameProcess(instance.id.clone(), GameProcessState::Started))?;
+    launcher.tx.send(Event::Exited(instance.id, Err(anyhow::anyhow!("Cancellation fixture"))))?;
+    launcher.events(&ctx);
+    assert!(launcher.instance_badges.is_empty());
+    Ok(())
+}
+
+#[test]
+fn footer_leaves_the_instance_grid_room_at_default_and_minimum_sizes() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(temporary.path().into())?);
+    launcher.preferences.show_news_toolbar = false;
+    let mut frame = eframe::Frame::_new_kittest();
+
+    for size in [vec2(800.0, 600.0), vec2(620.0, 430.0)] {
+        for hide_status in [false, true] {
+            launcher.preferences.hide_status = hide_status;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                launcher.update(ctx, &mut frame);
+                let footer = PanelState::load(ctx, Id::new("status"));
+                let actions = PanelState::load(ctx, Id::new("instance_toolbar"))
+                    .unwrap()
+                    .rect;
+                let grid = ctx.available_rect();
+
+                if !hide_status {
+                    let footer_rect = footer.unwrap().rect;
+                    assert!(footer_rect.height() <= FOOTER_ROW_HEIGHT + 10.0);
+                    assert!((footer_rect.bottom() - screen.bottom()).abs() <= 1.0);
+                    assert!(actions.bottom() <= footer_rect.top() + 1.0);
+                } else {
+                    assert!(actions.bottom() <= screen.bottom() + 1.0);
+                }
+                assert!(grid.height() >= screen.height() - 115.0);
+                assert!((actions.width() - INSTANCE_TOOLBAR_WIDTH).abs() <= 1.0);
+                assert!(grid.width() >= screen.width() - INSTANCE_TOOLBAR_WIDTH - 1.0);
+            });
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn instance_toolbar_matches_windows11_and_compact_layout() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let store = Store::new(temporary.path().into())?;
+    let instance = store.create("26.3 Fabric", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.select(instance.id.clone());
+    launcher.preferences.lock_toolbars = true;
+    launcher.preferences.hide_status = true;
+    launcher.preferences.theme = Theme::Dark;
+    launcher.preferences.theme_name = "Windows 11".into();
+    launcher.apply_theme(&ctx);
+    assert_eq!(ctx.style().visuals.panel_fill, Color32::from_gray(30));
+    assert_eq!(ctx.style().visuals.extreme_bg_color, Color32::from_gray(25));
+
+    assert!(launcher.artwork.disabled_glyphs.contains_key("status-bad"));
+    let disabled_kill = launcher.artwork.disabled_glyphs["status-bad"].id();
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+        ..Default::default()
+    };
+    let output = ctx.run(input, |ctx| {
+        launcher.update(ctx, &mut frame);
+    });
+    let toolbar = PanelState::load(&ctx, Id::new("instance_toolbar"))
+        .unwrap()
+        .rect;
+    assert!((toolbar.width() - 120.0).abs() <= 1.0);
+
+    let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+    let mut disabled_kill_drawn = false;
+    for clipped in &output.shapes {
+        match &clipped.shape {
+            egui::Shape::Text(text) => {
+                texts.push((text.galley.text().to_string(), clipped.shape.visual_bounding_rect()));
+            }
+            egui::Shape::Mesh(mesh) if mesh.texture_id == disabled_kill => {
+                disabled_kill_drawn = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(disabled_kill_drawn, "Disabled Kill button should draw grayscale status-bad glyph");
+    let launch_rect = texts.iter().find(|(t, _)| t == "Launch").map(|(_, r)| *r).unwrap();
+    let kill_rect = texts.iter().find(|(t, _)| t == "Kill").map(|(_, r)| *r).unwrap();
+    let edit_rect = texts.iter().find(|(t, _)| t == "Edit").map(|(_, r)| *r).unwrap();
+    let shortcut_rect = texts
+        .iter()
+        .find(|(t, _)| t == "Create Shortcut")
+        .map(|(_, r)| *r)
+        .unwrap();
+    assert!(((kill_rect.center().y - launch_rect.center().y) - ACTION_ROW_HEIGHT).abs() <= 1.0);
+    assert!(
+        (launch_rect.left() - (toolbar.left() + 25.0)).abs() <= 2.0,
+        "Launch label x={} expected near toolbar.left()+25={}",
+        launch_rect.left(),
+        toolbar.left() + 25.0
+    );
+    assert!(shortcut_rect.right() <= toolbar.right());
+    assert!(edit_rect.center().y - kill_rect.center().y <= 30.0);
+
+    launcher.preferences.theme_name = "Dark".into();
+    launcher.apply_theme(&ctx);
+    assert_eq!(ctx.style().visuals.panel_fill, Color32::from_gray(49));
+    assert_eq!(ctx.style().visuals.extreme_bg_color, Color32::from_gray(34));
+
+    // Hovering the sidebar icon slot paints the same rounded highlight as the name box.
+    let icon_center = pos2(toolbar.center().x, toolbar.top() + 46.0);
+    let hovered_output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            events: vec![egui::Event::PointerMoved(icon_center)],
+            ..Default::default()
+        },
+        |ctx| launcher.update(ctx, &mut frame),
+    );
+    let has_icon_highlight = hovered_output.shapes.iter().any(|clipped| {
+        matches!(
+            &clipped.shape,
+            egui::Shape::Rect(rect)
+                if rect.fill == Color32::from_gray(40)
+                    && (rect.rect.height() - INSTANCE_ICON_SLOT_HEIGHT).abs() <= 1.0
+                    && (rect.rect.width() - (toolbar.width() - 8.0)).abs() <= 2.0
+        )
+    });
+    assert!(has_icon_highlight, "Sidebar icon hover should paint rounded highlight box");
+    Ok(())
+}
+
+#[test]
+fn inline_instance_rename_edits_in_grid_without_opening_modal() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let store = Store::new(temporary.path().into())?;
+    let instance = store.create("26.3 Fabric", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.select(instance.id.clone());
+    launcher.preferences.lock_toolbars = true;
+    launcher.preferences.hide_status = true;
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| launcher.update(ctx, &mut frame),
+    );
+    let toolbar = PanelState::load(&ctx, Id::new("instance_toolbar"))
+        .unwrap()
+        .rect;
+    let sidebar_name = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == "26.3 Fabric" => {
+                let rect = clipped.shape.visual_bounding_rect();
+                (rect.left() >= toolbar.left()).then_some(rect.center())
+            }
+            _ => None,
+        })
+        .next()
+        .expect("Sidebar instance name label");
+
+    for pressed in [true, false] {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(sidebar_name),
+                    egui::Event::PointerButton {
+                        pos: sidebar_name,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| launcher.update(ctx, &mut frame),
+        );
+    }
+    assert!(launcher.dialog.is_none(), "Renaming must stay inline without a separate modal");
+    assert!(launcher.inline_rename.is_some());
+
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| launcher.update(ctx, &mut frame),
+    );
+    assert!(ctx.wants_keyboard_input());
+
+    // Escape cancels inline editing without changing the instance name.
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| launcher.update(ctx, &mut frame),
+    );
+    assert!(launcher.inline_rename.is_none());
+    assert_eq!(launcher.instances[0].name, "26.3 Fabric");
+
+    // Trigger rename again via F2, type a new name, and press Enter.
+    for _ in 0..2 {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: if launcher.inline_rename.is_none() {
+                    vec![egui::Event::Key {
+                        key: egui::Key::F2,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            },
+            |ctx| launcher.update(ctx, &mut frame),
+        );
+    }
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.inline_rename.is_some());
+
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::Text("Dawn 1.21.11".into()),
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ctx| launcher.update(ctx, &mut frame),
+    );
+    assert!(launcher.inline_rename.is_none());
+    assert!(launcher.dialog.is_none());
+    assert_eq!(launcher.instances[0].name, "Dawn 1.21.11");
+    Ok(())
+}
+
+#[test]
+fn detach_dialogs_preference_persists_and_can_be_toggled() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let mut preferences = Preferences::read(temporary.path())?;
+    assert!(!preferences.detach_dialogs);
+    preferences.detach_dialogs = true;
+    preferences.write(temporary.path())?;
+
+    let reloaded = Preferences::read(temporary.path())?;
+    assert!(reloaded.detach_dialogs);
+    Ok(())
+}
+
+#[test]
+fn settings_ignore_retired_cat_preferences() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = root.path().join("prism-rust.json");
+    fs::write(
+        &config,
+        r#"{"EnableCat":true,"TheCat":true,"cat_pack":"Prism Cat","cat_opacity":0.5,"cat_scaling":"Center","language":"French"}"#,
+    )?;
+    let preferences = Preferences::read(root.path())?;
+    assert_eq!(preferences.language, "French");
+    preferences.write(root.path())?;
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&config)?)?;
+    for key in ["EnableCat", "TheCat", "enable_cat", "the_cat", "cat_pack", "cat_opacity", "cat_scaling"] {
+        assert!(saved.get(key).is_none(), "{key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn replacing_unreadable_preferences_preserves_the_original_bytes() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let unreadable = b"{\"theme\": \"Dar";
+    fs::write(root.join("prism-rust.json"), unreadable)?;
+
+    let preferences = Preferences::default();
+    preferences.write(root)?;
+    preferences.write(root)?;
+    assert!(Preferences::read(root).is_ok());
+
+    let backups: Vec<_> = fs::read_dir(root)?
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("prism-rust-invalid-"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(fs::read(backups[0].path())?, unreadable.to_vec());
+    Ok(())
+}
+
+#[test]
+fn toolbar_context_menu_toggles_and_news_loading() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(temporary.path().into())?);
+    let mut frame = eframe::Frame::_new_kittest();
+
+    // Default toolbar state
+    assert!(launcher.preferences.show_news_toolbar);
+    assert!(!launcher.preferences.hide_instance_toolbar);
+    assert!(!launcher.preferences.hide_status);
+    assert!(!launcher.preferences.lock_toolbars);
+
+    launcher.news_checked = true;
+    launcher.latest_news = Some(crate::news::NewsItem {
+        title: "Test News Headline".into(),
+        link: "https://example.com/news".into(),
+        date: "2026-11-20".into(),
+    });
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+    let input = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let _ = ctx.run(input.clone(), |ctx| {
+        launcher.update(ctx, &mut frame);
+        assert!(PanelState::load(ctx, Id::new("news_toolbar")).is_some());
+        assert!(PanelState::load(ctx, Id::new("status")).is_some());
+        assert!(PanelState::load(ctx, Id::new("instance_toolbar")).is_some());
+    });
+
+    // Hide status and instance toolbar with a fresh frame context
+    launcher.preferences.hide_status = true;
+    launcher.preferences.hide_instance_toolbar = true;
+    let ctx2 = Context::default();
+    let _ = ctx2.run(input, |ctx| {
+        launcher.update(ctx, &mut frame);
+        assert!(PanelState::load(ctx, Id::new("news_toolbar")).is_some());
+        assert!(PanelState::load(ctx, Id::new("status")).is_none());
+        assert!(PanelState::load(ctx, Id::new("instance_toolbar")).is_none());
+    });
+
+    Ok(())
+}
+
+#[test]
+fn settings_dialog_matches_upstream_page_container_and_general_layout() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().join("profile"))?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let mut page = SettingPage::General;
+
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(640.0, 680.0));
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::central_panel(&ctx.style())
+                        .fill(ctx.style().visuals.panel_fill)
+                        .inner_margin(Margin::ZERO),
+                )
+                .show(ctx, |ui| {
+                    let avail_h = ui.available_height();
+                    assert!(launcher.settings(ui, &mut page, avail_h));
+                });
+        },
+    );
+
+    let find_text = |needle: &str| -> Option<egui::Rect> {
+        output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == needle => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+    };
+
+    // Left sidebar items stacked vertically and right-hand General controls visible without blue highlight
+    let general_r = find_text("General").context("Missing General label")?;
+    let proxy_r = find_text("Proxy").context("Missing Proxy label")?;
+    assert!(proxy_r.top() > general_r.bottom());
+    assert!(proxy_r.right() < 125.0);
+
+    let ok_r = find_text("OK").context("Missing OK footer button")?;
+    let help_r = find_text("Help").context("Missing Help footer button")?;
+    assert!(ok_r.bottom() > 645.0 && ok_r.bottom() <= 680.0);
+    assert!(help_r.left() > ok_r.right());
+
+    assert!(find_text("By total time played").is_some(), "Missing playtime sort radio");
+    assert!(find_text("Open Edit window on instance double-click").is_some());
+    assert!(find_text("Every 24 hours").is_some(), "Missing Qt SpinBox updater interval");
+    assert!(find_text("Additional Instance Folders").is_some());
+
+    let has_blue_highlight = output.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Rect(r) => r.fill == Color32::from_rgb(0, 120, 212),
+        _ => false,
+    });
+    assert!(!has_blue_highlight, "Unexpected Windows #0078D4 accent inside Settings");
+
+    let has_prism_green = output.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Rect(r) => r.fill == Color32::from_rgb(150, 219, 89),
+        _ => false,
+    });
+    assert!(has_prism_green, "Expected upstream #96DB59 green selection highlight");
+
+    // Ensure Folder textboxes expand cleanly and never shrink-wrap into "instan"
+    assert!(
+        find_text("instan").is_none(),
+        "Folders textbox must not truncate 'instances'"
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().join("profile"))?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(640.0, 680.0));
+
+    let collect_page = |ctx: &Context, launcher: &mut Launcher, mut page: SettingPage| -> (Vec<(String, egui::Rect)>, bool) {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(&ctx.style())
+                            .fill(ctx.style().visuals.panel_fill)
+                            .inner_margin(Margin::ZERO),
+                    )
+                    .show(ctx, |ui| {
+                        let h = ui.available_height();
+                        launcher.settings(ui, &mut page, h);
+                    });
+            },
+        );
+        let mut texts = Vec::new();
+        let mut has_blue = false;
+        for shape in &output.shapes {
+            match &shape.shape {
+                egui::Shape::Text(t) => texts.push((
+                    t.galley.job.text.clone(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::Shape::Rect(r) if r.fill == Color32::from_rgb(0, 120, 212) => {
+                    has_blue = true;
+                }
+                _ => {}
+            }
+        }
+        (texts, has_blue)
+    };
+
+    let (lang_texts, lang_blue) = collect_page(&ctx, &mut launcher, SettingPage::Language);
+    assert!(!lang_blue);
+    assert!(lang_texts.iter().any(|(t, _)| t == "Completeness"));
+    assert!(lang_texts.iter().any(|(t, _)| t == "Use system regional standards"));
+
+    let (app_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Appearance);
+    assert!(app_texts.iter().any(|(t, _)| t == "Reload All"));
+    assert!(app_texts.iter().any(|(t, _)| t == "Console Font:"));
+    assert!(app_texts.iter().any(|(t, _)| t == "Preview"));
+
+    launcher.minecraft_subtab = MinecraftSubTab::Tweaks;
+    let (mc_tweaks_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Minecraft);
+    assert!(mc_tweaks_texts.iter().any(|(t, _)| t == "Native Libraries"));
+    assert!(mc_tweaks_texts.iter().any(|(t, _)| t == "Performance"));
+
+    launcher.minecraft_subtab = MinecraftSubTab::CustomCommands;
+    let (mc_cmd_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Minecraft);
+    assert!(mc_cmd_texts.iter().any(|(t, _)| t == "Pre-load Command"));
+    assert!(mc_cmd_texts.iter().any(|(t, _)| t.contains("$INST_NAME")));
+
+    launcher.minecraft_subtab = MinecraftSubTab::EnvironmentVariables;
+    let (mc_env_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Minecraft);
+    assert!(mc_env_texts.iter().any(|(t, _)| t == "Clear"));
+
+    launcher.java_subtab = JavaSubTab::General;
+    let (java_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Java);
+    assert!(java_texts.iter().any(|(t, _)| t == "Pinned Java Installations"));
+    assert!(java_texts.iter().any(|(t, _)| t == "Java 25:"));
+
+    let (acct_texts, acct_blue) = collect_page(&ctx, &mut launcher, SettingPage::Accounts);
+    assert!(!acct_blue);
+    assert!(!acct_texts.iter().any(|(t, _)| t.contains("Microsoft")));
+    assert!(acct_texts.iter().any(|(t, _)| t == "Add Offline"));
+    assert!(acct_texts.iter().any(|(t, _)| t == "Manage Skins"));
+    let acct_ok_bottom = acct_texts
+        .iter()
+        .find(|(t, _)| t == "OK")
+        .context("Accounts OK")?
+        .1
+        .bottom();
+    assert!(
+        acct_ok_bottom > 645.0 && acct_ok_bottom <= 680.0,
+        "Accounts OK footer must align at bottom: {acct_ok_bottom}"
+    );
+
+    let (svc_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Services);
+    assert!(svc_texts.iter().any(|(t, _)| t == "API Keys"));
+    assert!(!svc_texts.iter().any(|(t, _)| t.contains("Microsoft")));
+    assert!(svc_texts.iter().any(|(t, _)| t == "Enable fallback to Modrinth for blocked mods"));
+
+    let (tools_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Tools);
+    assert!(tools_texts.iter().any(|(t, _)| t == "World Tools"));
+    assert!(!tools_texts.iter().any(|(t, _)| t == "MCEdit"));
+
+    let (proxy_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Proxy);
+    assert!(proxy_texts.iter().any(|(t, _)| t.contains("plain text")));
+    let proxy_ok_bottom = proxy_texts
+        .iter()
+        .find(|(t, _)| t == "OK")
+        .context("Proxy OK")?
+        .1
+        .bottom();
+    assert!(
+        (proxy_ok_bottom - acct_ok_bottom).abs() <= 2.0,
+        "Proxy footer ({proxy_ok_bottom}) must align with Accounts footer ({acct_ok_bottom})"
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_new_preferences_round_trip_and_playtime_sort_works() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let store = Store::new(temporary.path().to_owned())?;
+    let mut a = store.create("Alpha", "", "1.21.1", "grass")?;
+    let mut b = store.create("Beta", "", "1.21.1", "grass")?;
+    a.total_time_played = 120;
+    b.total_time_played = 3600;
+    fs::write(a.path.join("instance.cfg"), "totalTimePlayed=120\n")?;
+    fs::write(b.path.join("instance.cfg"), "totalTimePlayed=3600\n")?;
+
+    let mut prefs = Preferences {
+        instance_sorting: "By total time played".into(),
+        edit_instance_on_double_click: true,
+        additional_instance_dirs: vec!["D:/ExtraInstances".into()],
+        pinned_java_paths: [("21".into(), "C:/Java21/bin/javaw.exe".into())].into(),
+        world_tools: vec![("NBTExplorer".into(), "nbt.exe ${WORLD_PATH}".into())],
+        mod_metadata_disabled: true,
+        fallback_mr_blocked_mods: false,
+        console_max_lines: 50_000,
+        concurrent_tasks: 4,
+        ..Default::default()
+    };
+    prefs.set_update_interval_hours(0);
+    prefs.write(temporary.path())?;
+
+    let reloaded_prefs = Preferences::read(temporary.path())?;
+    assert_eq!(reloaded_prefs.effective_update_interval_hours(), 0);
+    assert_eq!(reloaded_prefs.update_interval, "On Launch");
+    assert!(reloaded_prefs.edit_instance_on_double_click);
+    assert_eq!(reloaded_prefs.pinned_java_paths.get("21").map(String::as_str), Some("C:/Java21/bin/javaw.exe"));
+    assert_eq!(reloaded_prefs.world_tools.len(), 1);
+    assert!(reloaded_prefs.mod_metadata_disabled);
+    assert!(!reloaded_prefs.fallback_mr_blocked_mods);
+    assert_eq!(reloaded_prefs.console_max_lines, 50_000);
+    assert_eq!(reloaded_prefs.concurrent_tasks, 4);
+
+    let launcher = Launcher::new_with_context(&Context::default(), store);
+    assert_eq!(launcher.instances[0].name, "Beta");
+    assert_eq!(launcher.instances[1].name, "Alpha");
+    let _ = (&a, &b);
+    Ok(())
+}

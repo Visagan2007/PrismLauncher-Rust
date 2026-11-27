@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File},
+    fs::{self},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
@@ -12,12 +12,16 @@ use serde::Deserialize;
 use tempfile::NamedTempFile;
 
 use super::{
-    Artifact, ForgeLoader, Library, artifact_matches, check_cancelled, checked_destination,
-    coordinate_path, digest_stream, ensure_cached_artifact, http_client, load_verified_plan,
-    metadata_cache_path, metadata_url_allowed, read_metadata, release_digest, request,
-    trusted_https, valid_digest, validate_segment, verify_minecraft, verify_profile_digest,
+    Artifact, ForgeLoader, Library, artifact_matches, cached_http_client, check_cancelled,
+    checked_destination, coordinate_path, digest_stream, ensure_cached_artifact, load_verified_plan,
+    local_directory, meta_base_url, metadata_cache_path, metadata_client, open_regular_file,
+    read_metadata, release_digest, request_artifact, trusted_https, valid_digest, validate_segment,
+    verify_minecraft, verify_profile_digest,
 };
-use crate::meta::{MetaRequirement, PRISM_META_BASE};
+use crate::meta::MetaRequirement;
+use crate::system::http::DynamicClientCache;
+
+static FML_DOWNLOAD_CLIENT: DynamicClientCache = DynamicClientCache::new();
 
 const FML_BASE: &str = "https://files.prismlauncher.org/fmllibs/";
 const FORGE_HOST: &str = "maven.minecraftforge.net";
@@ -138,6 +142,7 @@ fn pinned_libraries(minecraft: &str) -> Result<Vec<PinnedLibrary>> {
 #[derive(Debug)]
 pub(crate) struct PreparedLegacyFml {
     pub(crate) jar_mod: PathBuf,
+    #[cfg(any(test, debug_assertions))]
     pub(crate) lib_dir: PathBuf,
 }
 
@@ -177,16 +182,16 @@ pub(crate) fn prepare_legacy_fml(
     validate_segment(forge_version)?;
     let pinned = pinned_libraries(minecraft)?;
     let loader = ForgeLoader::Forge;
-    let base = Url::parse(PRISM_META_BASE)?.join(&format!("{}/", loader.uid()))?;
+    let base = meta_base_url()?.join(&format!("{}/", loader.uid()))?;
     let index_url = base.join("index.json")?;
     let component_url = base.join(&format!("{forge_version}.json"))?;
-    let metadata_client = http_client(metadata_url_allowed, Duration::from_secs(20))?;
-    let cache_path = metadata_cache_path(cache_root, loader, forge_version).ok();
+    let metadata_client = metadata_client()?;
+    let cache_path = metadata_cache_path(cache_root, loader, forge_version)?;
     let (plan, metadata) = load_verified_plan(
         loader,
         forge_version,
         minecraft,
-        cache_path.as_deref(),
+        Some(&cache_path),
         cancelled,
         |is_index| {
             let url = if is_index { &index_url } else { &component_url };
@@ -194,12 +199,16 @@ pub(crate) fn prepare_legacy_fml(
         },
         |index, bytes| Plan::parse(forge_version, minecraft, index, bytes, &pinned),
     )?;
-    let downloads = http_client(artifact_url_allowed, Duration::from_secs(120))?;
+    let downloads = cached_http_client(
+        &FML_DOWNLOAD_CLIENT,
+        artifact_url_allowed,
+        Duration::from_secs(120),
+    )?;
     let prepared = plan.materialize(cache_root, game_dir, cancelled, |artifact| {
-        request(&downloads, artifact.url.clone())
+        request_artifact(&downloads, artifact)
     })?;
-    if let (Some(path), Some(metadata)) = (cache_path, metadata)
-        && let Err(error) = metadata.save(&path)
+    if let Some(metadata) = metadata
+        && let Err(error) = metadata.save(&cache_path)
     {
         eprintln!("Could not cache verified legacy Forge metadata for offline use: {error:#}");
     }
@@ -342,7 +351,7 @@ impl Plan {
             );
             let mut output = NamedTempFile::new_in(&lib_dir)?;
             ensure!(
-                digest_stream(File::open(cache_path)?, &mut output, artifact, cancelled)?,
+                digest_stream(open_regular_file(&cache_path)?, &mut output, artifact, cancelled)?,
                 "Cached FML library changed before copying: {}",
                 destination.display()
             );
@@ -358,20 +367,11 @@ impl Plan {
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(PreparedLegacyFml { jar_mod, lib_dir })
-    }
-}
-
-fn local_directory(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.is_dir()
+        Ok(PreparedLegacyFml {
+            jar_mod,
+            #[cfg(any(test, debug_assertions))]
+            lib_dir,
+        })
     }
 }
 

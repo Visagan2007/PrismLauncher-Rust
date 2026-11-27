@@ -68,7 +68,7 @@ impl ShortcutRequest {
             if let Some(desktop) = ShortcutDestination::Desktop.folder() {
                 picker = picker.set_directory(desktop);
             }
-            return Ok(picker.save_file().map(|path| with_shortcut_extension(path)));
+            return Ok(picker.save_file().map(with_shortcut_extension));
         }
 
         let folder = self
@@ -155,8 +155,8 @@ pub(super) fn save_icon(root: &Path, icons_folder: &Path, key: &str) -> Result<O
     };
 
     let mut canvas = image::RgbaImage::new(side, side);
-    let x = i64::from((side - raster.width()) / 2);
-    let y = i64::from((side - raster.height()) / 2);
+    let x = i64::from(side.saturating_sub(raster.width()) / 2);
+    let y = i64::from(side.saturating_sub(raster.height()) / 2);
     image::imageops::replace(&mut canvas, &raster, x, y);
     let mut encoded = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(canvas).write_to(&mut encoded, format)?;

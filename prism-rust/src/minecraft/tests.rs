@@ -1,0 +1,1097 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::thread;
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+
+use anyhow::{Result, bail, ensure};
+use sha1::{Digest, Sha1};
+use tempfile::{NamedTempFile, TempDir};
+use zip::ZipArchive;
+
+use crate::instances::Instance;
+
+use super::assets_libs::{
+    allowed, checksum_sidecar, copy_hash, download_client, has_size, install_asset_object,
+    install_libraries, read_json_file, relative, select_libraries,
+};
+use super::custom_commands::LaunchCommands;
+use super::launch::{
+    GameProcessState, append_target_arguments, expand_values, java_compatibility_warning, launch,
+    read_game_output, resolve_launch_target, run_game, server_address,
+};
+use super::loaders::{
+    direct_loader_infos_from_entries, enrich_loader_versions_with_meta, fetch_manifest,
+    filter_forge_versions, launch_manifest, liteloader_infos_from_manifest, loader_versions,
+    neoforge_version_matches, parse_maven_metadata_versions, read_loader_profile,
+    sort_loader_version_entries, version_details,
+};
+use super::models::{
+    Arguments, AssetObject, Components, LaunchSettings, LaunchTarget, LiteLoaderManifest, Loader,
+    LoaderVersion, LoaderVersionEntry, LoaderVersionInfo, MavenCoordinate, Platform,
+    ResolvedLaunchTarget, Rule, Session,
+};
+use super::{DEFAULT_MINECRAFT_PORT, MANIFEST_FRESHNESS, MAX_LOG_LINE};
+
+#[test]
+#[ignore = "compiles and runs a disposable Java command recorder"]
+fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = crate::instances::Store::new(root.path().join("profile"))?;
+    let game_version = "parity-fixture";
+    let instance = store.create("Launch Fixture", "", game_version, "grass")?;
+    let version_dir = store.root.join("versions").join(game_version);
+    let indexes = store.root.join("assets/indexes");
+    fs::create_dir_all(&version_dir)?;
+    fs::create_dir_all(&indexes)?;
+
+    let asset_index = br#"{"objects":{}}"#;
+    let client = b"Disposable client fixture";
+    fs::write(indexes.join("fixture-assets.json"), asset_index)?;
+    let client_path = version_dir.join(format!("{game_version}.jar"));
+    fs::write(&client_path, client)?;
+    let artifact = |content: &[u8], name: &str| {
+        serde_json::json!({
+            "url":format!("https://piston-data.mojang.com/{name}"),
+            "sha1":format!("{:x}", Sha1::digest(content)),
+            "size":content.len()
+        })
+    };
+    let coordinates = [
+        "org.prismfixture:first:1",
+        "org.prismfixture:shared:1",
+        "org.prismfixture:last:1",
+        "org.prismfixture:shared:2",
+        "org.prismfixture:tail:1",
+    ];
+    let mut vanilla = Vec::new();
+    let mut overlay = Vec::new();
+    let mut fixture_paths = Vec::new();
+    for (index, coordinate) in coordinates.iter().enumerate() {
+        let maven = MavenCoordinate::parse(coordinate)?;
+        let filename = maven.file_name();
+        let relative = maven
+            .directory_parts()
+            .chain([filename.as_str()])
+            .collect::<Vec<_>>()
+            .join("/");
+        let path = store.root.join("libraries").join(&relative);
+        if index != 1 {
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, coordinate)?;
+        }
+        fixture_paths.push(path);
+        let mut download = artifact(coordinate.as_bytes(), &filename);
+        if index < 3 {
+            download["path"] = relative.into();
+            vanilla.push(serde_json::json!({
+                "name": coordinate, "downloads": { "artifact": download }
+            }));
+        } else {
+            download["name"] = (*coordinate).into();
+            download["url"] = "https://maven.fabricmc.net/".into();
+            overlay.push(download);
+        }
+    }
+    let fabric_version = "0.16.10";
+    let profile = store
+        .root
+        .join("loader-profiles")
+        .join(Loader::Fabric.uid())
+        .join(game_version)
+        .join(format!("{fabric_version}.json"));
+    fs::create_dir_all(profile.parent().unwrap())?;
+    fs::write(
+        profile,
+        serde_json::to_vec(&serde_json::json!({
+            "inheritsFrom":game_version, "mainClass":"fixture.Minecraft", "libraries":overlay
+        }))?,
+    )?;
+    store.set_loader(&instance, Some((Loader::Fabric.uid(), fabric_version)))?;
+    let mut index_download = artifact(asset_index, "fixture-index.json");
+    index_download["id"] = "fixture-assets".into();
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "id": game_version,
+        "type":"release",
+        "mainClass":"fixture.Minecraft",
+        "javaVersion":{"majorVersion":21},
+        "assetIndex":index_download,
+        "downloads":{"client":artifact(client, "fixture-client.jar")},
+        "libraries":vanilla,
+        "arguments":{
+            "jvm":["-cp", "${classpath}"],
+            "game":[
+                "--username", "${auth_player_name}", "--accessToken", "${auth_access_token}",
+                {"rules":[{"action":"allow","features":{"is_quick_play_singleplayer":true}}], "value":["--quickPlaySingleplayer","${quickPlaySingleplayer}"]},
+                {"rules":[{"action":"allow","features":{"is_quick_play_multiplayer":true}}], "value":["--quickPlayMultiplayer","${quickPlayMultiplayer}"]}
+            ]
+        }
+    }))?;
+    fs::write(version_dir.join(format!("{game_version}.json")), &metadata)?;
+    fs::write(
+        store.root.join("versions/version_manifest_v2.json"),
+        serde_json::to_vec(&serde_json::json!({"versions":[{
+            "id":game_version, "type":"release",
+            "url":"https://piston-meta.mojang.com/fixture-version.json",
+            "sha1":format!("{:x}", Sha1::digest(metadata))
+        }]}))?,
+    )?;
+
+    let source = root.path().join("recorder.rs");
+    fs::write(
+        &source,
+        r#"
+use std::io::Write;
+fn phase(name: &str) -> std::io::Result<()> {
+    writeln!(std::fs::OpenOptions::new().create(true).append(true).open("fixture.phases")?, "{name}")
+}
+
+fn main() -> std::io::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "-XshowSettings:properties") {
+        eprintln!("java.version = 21.0.1\njava.vendor = Prism fixture\nos.arch = x86_64");
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "--phase") {
+        let label = &args[1];
+        if label == "wrapper" {
+            phase(label)?;
+            if std::path::Path::new(&args[3]).canonicalize()? != std::env::current_exe()?.canonicalize()? {
+                return Err(std::io::Error::other("wrapper must forward to fixture"));
+            }
+            if args[2] != "fixture value with spaces" || std::env::var("INST_NAME").as_deref() != Ok("Launch Fixture") {
+                return Err(std::io::Error::other("wrapper argument or environment mismatch"));
+            }
+            let status = std::process::Command::new(&args[3]).args(&args[4..]).status()?;
+            phase("wrapper-exit")?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        if args[2] != "fixture value with spaces" || std::env::var("INST_NAME").as_deref() != Ok("Launch Fixture") {
+            return Err(std::io::Error::other("hook argument or environment mismatch"));
+        }
+        phase(label)?;
+        if label == "pre-fail" {
+            std::process::exit(19);
+        }
+        return Ok(());
+    }
+    phase("java")?;
+    if std::env::var_os("PRISM_FIXTURE_GAME_FAILURE").is_some() {
+        std::process::exit(17);
+    }
+    let mut output = std::fs::File::create("fixture.argv")?;
+    for arg in args {
+        output.write_all(arg.as_bytes())?;
+        output.write_all(&[0])?;
+    }
+    println!("<log4j:Event logger=\"fixture\" timestamp=\"3661000\" level=\"WARN\" thread=\"main\">");
+    eprintln!("plain stderr");
+    println!("<log4j:Message><![CDATA[decoded & intact]]></log4j:Message>");
+    println!("</log4j:Event>");
+    Ok(())
+}
+"#,
+    )?;
+    let java = root
+        .path()
+        .join(format!("java-recorder{}", std::env::consts::EXE_SUFFIX));
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let status = Command::new(compiler)
+        .arg(&source)
+        .arg("-o")
+        .arg(&java)
+        .status()?;
+    ensure!(
+        status.success(),
+        "Could not compile the local Java recorder"
+    );
+    let mut settings = LaunchSettings {
+        java: java.to_string_lossy().into_owned(),
+        min_mb: 512,
+        max_mb: 2048,
+        jvm_args: "-Dfixture=yes".into(),
+        ignore_java_compatibility: false,
+        java_search_root: None,
+        autodownload_java: false,
+        target: None,
+        commands: LaunchCommands {
+            pre_load: format!(
+                "\"{}\" --phase pre-load ${{PRISM_FIXTURE_ARG}}",
+                java.display()
+            ),
+            pre_launch: format!(
+                "\"{}\" --phase pre-launch ${{PRISM_FIXTURE_ARG}}",
+                java.display()
+            ),
+            wrapper: format!(
+                "\"{}\" --phase wrapper ${{PRISM_FIXTURE_ARG}}",
+                java.display()
+            ),
+            post_exit: format!(
+                "\"{}\" --phase post-exit ${{PRISM_FIXTURE_ARG}}",
+                java.display()
+            ),
+        },
+        environment: BTreeMap::from([(
+            "PRISM_FIXTURE_ARG".into(),
+            "fixture value with spaces".into(),
+        )]),
+        demo: false,
+        window_size: Some((864, 486)),
+        window_maximized: false,
+    };
+    let session = Session {
+        username: "Fixture".into(),
+        uuid: "123456781234423482341234567890ab".into(),
+    };
+    let expected = [0, 3, 2, 4]
+        .into_iter()
+        .map(|index| fixture_paths[index].canonicalize())
+        .chain([client_path.canonicalize()])
+        .collect::<io::Result<Vec<_>>>()?;
+    let classpath = std::env::join_paths(expected)?;
+    let phases = instance.game_dir().join("fixture.phases");
+    let run = |settings: &LaunchSettings| {
+        launch(
+            &store.root,
+            &instance,
+            settings,
+            &session,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+    };
+    for (target, flag, value) in [
+        (
+            LaunchTarget::World("A world with spaces".into()),
+            "--quickPlaySingleplayer",
+            "A world with spaces",
+        ),
+        (
+            LaunchTarget::Server("example.invalid:25566".into()),
+            "--quickPlayMultiplayer",
+            "example.invalid:25566",
+        ),
+    ] {
+        fs::write(&phases, [])?;
+        settings.target = Some(target);
+        settings.demo = flag == "--quickPlaySingleplayer";
+        run(&settings)?;
+        assert_eq!(
+            fs::read_to_string(&phases)?,
+            "pre-load\npre-launch\nwrapper\njava\nwrapper-exit\npost-exit\n"
+        );
+        let invocation = fs::read(instance.game_dir().join("fixture.argv"))?;
+        let actual: Vec<_> = std::str::from_utf8(&invocation)?
+            .split_terminator('\0')
+            .collect();
+        let mut expected = vec![
+            "-Dfixture=yes",
+            "-Xms512m",
+            "-Xmx2048m",
+            "-cp",
+            classpath.to_str().unwrap(),
+            "fixture.Minecraft",
+            "--username",
+            "Fixture",
+            "--accessToken",
+            "0",
+        ];
+        if settings.demo {
+            expected.push("--demo");
+        }
+        expected.extend(["--width", "864", "--height", "486", flag, value]);
+        assert_eq!(actual, expected);
+        let log = fs::read_to_string(instance.path.join("prism-rust-launch.log"))?;
+        assert!(log.lines().any(|line| line == "plain stderr"));
+        assert!(
+            log.lines()
+                .any(|line| line == "[01:01:01] [main/WARN] [fixture]: decoded & intact")
+        );
+    }
+    fs::write(&phases, [])?;
+    settings
+        .environment
+        .insert("PRISM_FIXTURE_GAME_FAILURE".into(), "1".into());
+    assert!(
+        run(&settings)
+            .unwrap_err()
+            .to_string()
+            .contains("Minecraft exited")
+    );
+    assert_eq!(
+        fs::read_to_string(&phases)?,
+        "pre-load\npre-launch\nwrapper\njava\nwrapper-exit\n"
+    );
+
+    fs::write(&phases, [])?;
+    settings.commands.pre_launch = format!(
+        "\"{}\" --phase pre-fail ${{PRISM_FIXTURE_ARG}}",
+        java.display()
+    );
+    assert!(
+        run(&settings)
+            .unwrap_err()
+            .to_string()
+            .contains("Pre-Launch command failed")
+    );
+    assert_eq!(fs::read_to_string(&phases)?, "pre-load\npre-fail\n");
+    Ok(())
+}
+
+#[test]
+fn launch_manifest_reuses_fresh_and_offline_version_lists() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let document = br#"{"versions":[{"id":"fixture","type":"release","url":"https://piston-meta.mojang.com/fixture.json","sha1":"0123456789012345678901234567890123456789"}]}"#;
+    let manifest = launch_manifest(root.path(), "fixture", || {
+        Ok(serde_json::from_slice(document)?)
+    })?;
+    assert_eq!(manifest.versions[0].id, "fixture");
+    let fresh = launch_manifest(root.path(), "fixture", || panic!("Use the fresh cache"))?;
+    assert_eq!(fresh.versions[0].sha1, manifest.versions[0].sha1);
+
+    let path = root.path().join("versions/version_manifest_v2.json");
+    let file = File::options().write(true).open(path)?;
+    file.set_times(fs::FileTimes::new().set_modified(
+        std::time::SystemTime::now() - MANIFEST_FRESHNESS - Duration::from_secs(10),
+    ))?;
+    let offline = launch_manifest(root.path(), "fixture", || bail!("Offline"))?;
+    assert_eq!(offline.versions[0].sha1, manifest.versions[0].sha1);
+    assert!(launch_manifest(root.path(), "missing", || bail!("Offline")).is_err());
+    Ok(())
+}
+
+#[test]
+fn quick_play_uses_version_features_and_preserves_target_arguments() -> Result<()> {
+    let arguments: Arguments = serde_json::from_value(serde_json::json!({
+        "game": [
+            {"rules":[{"action":"allow","features":{"is_quick_play_singleplayer":true}}],
+             "value":["--quickPlaySingleplayer","${quickPlaySingleplayer}"]},
+            {"rules":[{"action":"allow","features":{"is_quick_play_multiplayer":true}}],
+             "value":["--quickPlayMultiplayer","${quickPlayMultiplayer}"]}
+        ]
+    }))?;
+    let platform = Platform {
+        name: "windows",
+        arch: "x86_64".into(),
+        version: "11".into(),
+    };
+    let mut args = Vec::new();
+    append_target_arguments(
+        &mut args,
+        None,
+        &platform,
+        &ResolvedLaunchTarget::World("One World"),
+    )?;
+    assert!(args.is_empty());
+    append_target_arguments(
+        &mut args,
+        Some(&arguments),
+        &platform,
+        &ResolvedLaunchTarget::World("One World"),
+    )?;
+    assert_eq!(args, ["--quickPlaySingleplayer", "One World"]);
+
+    args.clear();
+    append_target_arguments(
+        &mut args,
+        None,
+        &platform,
+        &ResolvedLaunchTarget::Server {
+            address: "localhost".into(),
+            port: 25566,
+        },
+    )?;
+    assert_eq!(args, ["--server", "localhost", "--port", "25566"]);
+
+    args.clear();
+    append_target_arguments(
+        &mut args,
+        Some(&arguments),
+        &platform,
+        &ResolvedLaunchTarget::Server {
+            address: "::1".into(),
+            port: 25566,
+        },
+    )?;
+    assert_eq!(args, ["--quickPlayMultiplayer", "[::1]:25566"]);
+
+    assert_eq!(server_address("server.test"), ("server.test", 25565));
+    assert_eq!(
+        server_address("server.test:invalid"),
+        ("server.test", 25565)
+    );
+    assert_eq!(server_address("2001:db8::1"), ("2001:db8::1", 25565));
+    Ok(())
+}
+
+#[test]
+fn resolves_default_port_server_targets_and_preserves_fallback() -> Result<()> {
+    let cancelled = AtomicBool::new(false);
+    for input in [
+        "play.fixture.invalid",
+        "play.fixture.invalid:25565",
+        "play.fixture.invalid:bad",
+    ] {
+        let target = LaunchTarget::Server(input.into());
+        let resolved = resolve_launch_target(&target, &cancelled, &|_| {}, |query, _| {
+            assert_eq!(query, "_minecraft._tcp.play.fixture.invalid");
+            Ok(Some(("edge.fixture.invalid".into(), 24444)))
+        })?;
+        assert_eq!(
+            resolved,
+            ResolvedLaunchTarget::Server {
+                address: "edge.fixture.invalid".into(),
+                port: 24444,
+            }
+        );
+    }
+    let target = LaunchTarget::Server("play.fixture.invalid".into());
+    for outcome in [Ok(None), Err(anyhow::anyhow!("fixture resolver failure"))] {
+        let resolved = resolve_launch_target(&target, &cancelled, &|_| {}, |_, _| outcome)?;
+        assert_eq!(
+            resolved,
+            ResolvedLaunchTarget::Server {
+                address: "play.fixture.invalid".into(),
+                port: DEFAULT_MINECRAFT_PORT,
+            }
+        );
+    }
+    assert!(
+        resolve_launch_target(
+            &target,
+            &cancelled,
+            &|_| {},
+            |_, cancel| {
+                cancel.store(true, Ordering::Relaxed);
+                Ok(Some(("edge.fixture.invalid".into(), 24444)))
+            }
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn world_ip_and_nondefault_port_targets_skip_dns() -> Result<()> {
+    let cancelled = AtomicBool::new(false);
+    for target in [
+        LaunchTarget::World("One World".into()),
+        LaunchTarget::Server("play.fixture.invalid:25566".into()),
+        LaunchTarget::Server("[::1]:25565".into()),
+    ] {
+        resolve_launch_target(&target, &cancelled, &|_| {}, |_, _| {
+            panic!("unexpected DNS lookup")
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn java_major_mismatch_requires_an_explicit_override() -> Result<()> {
+    assert!(java_compatibility_warning(8, 21, false).is_err());
+    assert_eq!(java_compatibility_warning(21, 21, false)?, None);
+    let warning = java_compatibility_warning(8, 21, true)?.unwrap();
+    assert!(warning.contains("expects Java 21"));
+    assert!(warning.contains("Continuing with Java 8"));
+    Ok(())
+}
+
+#[test]
+fn launch_accepts_offline_identity_without_online_credentials() {
+    let instance = Instance {
+        id: "test".into(),
+        name: "Test".into(),
+        group: String::new(),
+        version: "1.20.1".into(),
+        icon: String::new(),
+        path: PathBuf::new(),
+        total_time_played: 0,
+        last_time_played: 0,
+        last_launch_time: 0,
+    };
+    let settings = LaunchSettings {
+        java: String::new(),
+        min_mb: 512,
+        max_mb: 2048,
+        jvm_args: String::new(),
+        ignore_java_compatibility: false,
+        java_search_root: None,
+        autodownload_java: false,
+        target: None,
+        commands: LaunchCommands::default(),
+        environment: BTreeMap::new(),
+        demo: false,
+        window_size: None,
+        window_maximized: false,
+    };
+    let mut session = Session {
+        username: "OfflinePlayer".into(),
+        uuid: "123456781234423482341234567890ab".into(),
+    };
+    // Cancellation stops the launch before filesystem, Java, or network access.
+    let cancelled = AtomicBool::new(true);
+    let error = |session: &Session| {
+        launch(
+            Path::new("."),
+            &instance,
+            &settings,
+            session,
+            &cancelled,
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    assert_eq!(error(&session), "Launch was canceled");
+    session.username = " ".into();
+    assert_eq!(error(&session), "Add an offline account before launching");
+    session.username = "OfflinePlayer".into();
+    session.uuid.clear();
+    assert_eq!(error(&session), "Add an offline account before launching");
+}
+
+#[test]
+fn rules_use_last_applicable_action_and_skip_unset_features() {
+    let rules: Vec<Rule> = serde_json::from_str(
+        r#"[
+            {"action":"allow"},
+            {"action":"disallow","os":{"name":"osx","version":"^27\\."}},
+            {"action":"allow","features":{"is_demo_user":true}}
+        ]"#,
+    )
+    .unwrap();
+    let platform = Platform {
+        name: "osx",
+        arch: "aarch64".into(),
+        version: "27.2".into(),
+    };
+    assert!(!allowed(Some(&rules), &platform).unwrap());
+    assert!(allowed(None, &platform).unwrap());
+}
+
+#[test]
+fn keeps_substituted_paths_and_values_in_one_argument() {
+    let values = BTreeMap::from([("path", "path with spaces/${literal}")]);
+    assert_eq!(
+        expand_values("-Dasset=${path}", &values).unwrap(),
+        "-Dasset=path with spaces/${literal}"
+    );
+    assert!(expand_values("${unknown}", &values).is_err());
+}
+
+#[test]
+fn rejects_download_paths_outside_the_cache() {
+    assert!(relative("org/lwjgl/example.jar").is_ok());
+    for invalid in ["/tmp/file", "org/../file", "C:/file", "a\\..\\file"] {
+        assert!(relative(invalid).is_err());
+    }
+}
+
+#[test]
+fn integrity_copy_rejects_oversize_content_and_cancellation() {
+    let cancelled = AtomicBool::new(false);
+    let (length, hash) = copy_hash(&mut &b"abc"[..], &mut io::sink(), 3, &cancelled).unwrap();
+    assert_eq!(length, 3);
+    assert_eq!(hash, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert!(copy_hash(&mut &b"abc"[..], &mut io::sink(), 2, &cancelled).is_err());
+    cancelled.store(true, Ordering::Relaxed);
+    assert!(copy_hash(&mut &b"abc"[..], &mut io::sink(), 3, &cancelled).is_err());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn relays_both_child_streams_without_redacting_offline_tokens() {
+    #[cfg(unix)]
+    let mut command = Command::new("/bin/sh");
+    #[cfg(unix)]
+    command
+        .args([
+            "-c",
+            "printf 'Minecraft 1.20.1 uses 2048 MB\n'; printf 'stderr\n' >&2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    let mut command = Command::new("cmd");
+    #[cfg(windows)]
+    command
+        .args([
+            "/D",
+            "/C",
+            "echo Minecraft 1.20.1 uses 2048 MB&echo stderr>&2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let temporary = NamedTempFile::new().unwrap();
+    let log = temporary.reopen().unwrap();
+    let received = std::cell::RefCell::new(Vec::new());
+    let states = std::cell::RefCell::new(Vec::new());
+    run_game(
+        command,
+        log,
+        &AtomicBool::new(false),
+        &|line| received.borrow_mut().push(line),
+        &|state| states.borrow_mut().push(state),
+    )
+    .unwrap();
+    assert_eq!(
+        states.into_inner(),
+        [
+            GameProcessState::Started,
+            GameProcessState::Exited { success: true },
+        ],
+    );
+    let mut lines = received.into_inner();
+    lines.sort_unstable();
+    assert_eq!(lines, ["Minecraft 1.20.1 uses 2048 MB", "stderr"]);
+    let persisted = fs::read_to_string(temporary.path()).unwrap();
+    assert!(persisted.contains("Minecraft 1.20.1 uses 2048 MB"));
+    assert!(!persisted.contains("[redacted]"));
+}
+
+#[test]
+#[ignore = "requires access to Mojang's public CDN"]
+fn decodes_official_release_and_legacy_version_metadata() {
+    let client = download_client().unwrap();
+    let manifest = fetch_manifest(&client).unwrap();
+    let release = manifest
+        .versions
+        .iter()
+        .find(|entry| entry.kind == "release")
+        .unwrap();
+    let cache = TempDir::new().unwrap();
+    let cancelled = AtomicBool::new(false);
+    for id in [release.id.as_str(), "1.20.1", "1.12.2", "b1.7.3"] {
+        let details = version_details(&client, cache.path(), id, &cancelled).unwrap();
+        assert_eq!(details.id, id);
+        assert!(!details.libraries.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires access to Fabric and Quilt's metadata and Maven APIs"]
+fn installs_verified_libraries_from_fabric_and_quilt_profiles() {
+    let client = download_client().unwrap();
+    let platform = Platform {
+        name: "osx",
+        arch: "aarch64".into(),
+        version: "27.2".into(),
+    };
+    let cancelled = AtomicBool::new(false);
+    let game = "1.21.1";
+    for (loader, uid) in [
+        (Loader::Fabric, "net.fabricmc.fabric-loader"),
+        (Loader::Quilt, "org.quiltmc.quilt-loader"),
+    ] {
+        let available = loader_versions(uid, game).unwrap();
+        let cache = TempDir::new().unwrap();
+        let profile = read_loader_profile(
+            &client,
+            cache.path(),
+            loader,
+            game,
+            &available[0],
+            &cancelled,
+        )
+        .unwrap();
+        let libraries = select_libraries(&[], Some(&profile), None, &platform).unwrap();
+        let paths = install_libraries(
+            &client,
+            libraries,
+            &platform,
+            cache.path(),
+            cache.path(),
+            &cancelled,
+        )
+        .unwrap();
+        assert!(!paths.is_empty());
+        for path in paths {
+            assert!(ZipArchive::new(File::open(path).unwrap()).is_ok());
+        }
+    }
+}
+
+#[test]
+fn server_port_out_of_range_falls_back_instead_of_wrapping() {
+    // 70000 as u16 would silently become 4464.
+    assert_eq!(server_address("server.test:70000"), ("server.test", 25565));
+    assert_eq!(server_address("server.test:0"), ("server.test", 25565));
+    assert_eq!(server_address("server.test:65535"), ("server.test", 65535));
+    assert_eq!(server_address("[::1]:70000"), ("::1", 25565));
+}
+
+fn relayed(input: &[u8]) -> Vec<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel(1024);
+    read_game_output(input, |line| tx.send(line).is_ok());
+    rx.try_iter().collect()
+}
+
+#[test]
+fn output_relay_splits_lines_and_bounds_their_length() {
+    assert_eq!(
+        relayed(b"one\r\ntwo\n\nthree"),
+        [&b"one"[..], b"two", b"", b"three"]
+    );
+    assert!(relayed(b"").is_empty());
+
+    // No newline at all: memory stays bounded and no byte is lost.
+    let long = vec![b'x'; MAX_LOG_LINE * 2 + 5];
+    let lines = relayed(&long);
+    assert_eq!(
+        lines.iter().map(Vec::len).collect::<Vec<_>>(),
+        [MAX_LOG_LINE, MAX_LOG_LINE, 5]
+    );
+
+    // A line of exactly the cap is one line, not one line plus an empty one.
+    let mut exact = vec![b'y'; MAX_LOG_LINE];
+    exact.extend_from_slice(b"\nnext\n");
+    let lines = relayed(&exact);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].len(), MAX_LOG_LINE);
+    assert_eq!(lines[1], b"next");
+}
+
+#[test]
+fn output_relay_stops_when_the_receiver_is_gone() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    drop(rx);
+    // Must return rather than block or spin.
+    read_game_output(&b"a\nb\nc\n"[..], |line| tx.send(line).is_ok());
+}
+
+#[test]
+fn json_files_are_read_through_a_size_cap() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("data.json");
+    fs::write(&path, br#"{"components":[]}"#)?;
+    assert!(
+        read_json_file::<Components>(&path, 1024)?
+            .components
+            .is_empty()
+    );
+    assert!(read_json_file::<Components>(&path, 4).is_err());
+    assert!(read_json_file::<Components>(&dir.path().join("missing.json"), 1024).is_err());
+    Ok(())
+}
+
+#[test]
+fn manifest_with_a_future_timestamp_still_serves_as_the_offline_fallback() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let document = br#"{"versions":[{"id":"fixture","type":"release","url":"https://piston-meta.mojang.com/fixture.json","sha1":"0123456789012345678901234567890123456789"}]}"#;
+    launch_manifest(root.path(), "fixture", || {
+        Ok(serde_json::from_slice(document)?)
+    })?;
+    let path = root.path().join("versions/version_manifest_v2.json");
+    File::options().write(true).open(path)?.set_times(
+        fs::FileTimes::new()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600)),
+    )?;
+    let offline = launch_manifest(root.path(), "fixture", || bail!("Offline"))?;
+    assert_eq!(offline.versions[0].id, "fixture");
+    Ok(())
+}
+
+#[test]
+fn cached_assets_are_trusted_by_size_without_touching_the_network() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let content = b"asset";
+    let hash = format!("{:x}", Sha1::digest(content));
+    let path = dir.path().join(&hash[..2]).join(&hash);
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, content)?;
+    let object = AssetObject {
+        hash,
+        size: content.len() as u64,
+    };
+    // A cache hit never issues a request, so no network is needed.
+    install_asset_object(
+        &download_client()?,
+        dir.path(),
+        &object,
+        &AtomicBool::new(false),
+    )?;
+    assert!(has_size(&path, 5));
+    assert!(!has_size(&path, 6));
+    assert!(!has_size(dir.path(), 0));
+    Ok(())
+}
+
+#[test]
+fn checksum_sidecar_sits_next_to_the_jar() {
+    assert_eq!(
+        checksum_sidecar(Path::new("libs/a/b/c-1.0.jar")),
+        Path::new("libs/a/b/c-1.0.jar.sha1")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn game_that_leaves_a_pipe_holder_behind_does_not_hang_the_launcher() {
+    // `sleep` is a stray descendant that inherits both pipes and outlives
+    // the shell, so the output streams stay open after the game exited.
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "sleep 8 & echo done"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let log = NamedTempFile::new().unwrap().reopen().unwrap();
+    let started = Instant::now();
+    run_game(command, log, &AtomicBool::new(false), &|_| {}, &|_| {}).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "run_game waited for the stray process: {:?}",
+        started.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_stops_and_reaps_the_game() {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "echo started; sleep 30"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let log = NamedTempFile::new().unwrap().reopen().unwrap();
+    let cancelled = AtomicBool::new(false);
+    let started = Instant::now();
+    let error = thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            cancelled.store(true, Ordering::Relaxed);
+        });
+        run_game(command, log, &cancelled, &|_| {}, &|_| {}).unwrap_err()
+    });
+    assert_eq!(error.to_string(), "Launch was canceled");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn failing_game_reports_its_exit_status_and_flushes_the_log() {
+    #[cfg(unix)]
+    let mut command = Command::new("/bin/sh");
+    #[cfg(unix)]
+    command.args(["-c", "echo crash-report; exit 3"]);
+    #[cfg(windows)]
+    let mut command = Command::new("cmd");
+    #[cfg(windows)]
+    command.args(["/D", "/C", "echo crash-report&exit /B 3"]);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let temporary = NamedTempFile::new().unwrap();
+    let log = temporary.reopen().unwrap();
+    let states = std::cell::RefCell::new(Vec::new());
+    let error = run_game(
+        command,
+        log,
+        &AtomicBool::new(false),
+        &|_| {},
+        &|state| states.borrow_mut().push(state),
+    )
+    .unwrap_err();
+    assert_eq!(
+        states.into_inner(),
+        [
+            GameProcessState::Started,
+            GameProcessState::Exited { success: false },
+        ],
+    );
+    assert!(error.to_string().contains("exited with"), "{error}");
+    assert_eq!(
+        fs::read_to_string(temporary.path()).unwrap(),
+        "crash-report\n"
+    );
+}
+
+#[test]
+fn test_fabric_loader_sorting() {
+    let mut entries = vec![
+        LoaderVersionEntry {
+            loader: LoaderVersion {
+                version: "0.10.6+build.214".into(),
+                stable: Some(true),
+            },
+        },
+        LoaderVersionEntry {
+            loader: LoaderVersion {
+                version: "0.16.10".into(),
+                stable: Some(true),
+            },
+        },
+        LoaderVersionEntry {
+            loader: LoaderVersion {
+                version: "0.20.1".into(),
+                stable: Some(true),
+            },
+        },
+        LoaderVersionEntry {
+            loader: LoaderVersion {
+                version: "0.21.0-beta.1".into(),
+                stable: Some(false),
+            },
+        },
+    ];
+
+    sort_loader_version_entries(&mut entries);
+
+    let versions: Vec<_> = entries.into_iter().map(|e| e.loader.version).collect();
+    // Stable versions first, newest semver first:
+    // 0.20.1 > 0.16.10 > 0.10.6+build.214, followed by unstable beta
+    assert_eq!(
+        versions,
+        vec!["0.20.1", "0.16.10", "0.10.6+build.214", "0.21.0-beta.1"]
+    );
+}
+
+#[test]
+fn test_neoforge_and_forge_parsers() {
+    let sample_xml = r#"
+        <metadata>
+          <versioning>
+            <versions>
+              <version>26.3.0.115</version>
+              <version>26.3.0.117</version>
+              <version>26.3.0.116</version>
+              <version>21.1.180</version>
+              <version>47.1.2</version>
+            </versions>
+          </versioning>
+        </metadata>
+    "#;
+    let parsed = parse_maven_metadata_versions(sample_xml);
+    assert_eq!(
+        parsed,
+        vec!["26.3.0.115", "26.3.0.117", "26.3.0.116", "21.1.180", "47.1.2"]
+    );
+
+    assert!(neoforge_version_matches("26.3.0.117", "26.3"));
+    assert!(!neoforge_version_matches("21.1.180", "26.3"));
+    assert!(neoforge_version_matches("21.1.180", "1.21.1"));
+    assert!(neoforge_version_matches("47.1.2", "1.20.1"));
+
+    // Forge filtering and recommended prioritization
+    let forge_xml_versions = vec![
+        "26.3-66.1.5".to_string(),
+        "26.3-66.1.9".to_string(),
+        "26.3-66.1.8".to_string(),
+        "1.20.1-47.4.29".to_string(),
+    ];
+    let filtered = filter_forge_versions(&forge_xml_versions, "26.3", Some("66.1.8"));
+    // 66.1.8 recommended first, followed by semver descending (66.1.9, 66.1.5)
+    assert_eq!(filtered, vec!["66.1.8", "66.1.9", "66.1.5"]);
+}
+
+#[test]
+fn test_liteloader_manifest_parsing() {
+    let json = r#"{
+        "versions": {
+            "1.12.2": {
+                "snapshots": {
+                    "com.mumfrey:liteloader": {
+                        "hash1": { "version": "1.12.2-SNAPSHOT" },
+                        "latest": { "version": "1.12.2-SNAPSHOT" }
+                    }
+                }
+            }
+        }
+    }"#;
+    let manifest: LiteLoaderManifest = serde_json::from_str(json).unwrap();
+    assert!(manifest.versions.contains_key("1.12.2"));
+    assert!(!manifest.versions.contains_key("26.3"));
+}
+
+#[test]
+fn loader_version_details_extracts_metadata_and_enriches_from_meta() {
+    // Fabric / Quilt direct entries: stable -> release & recommended on newest stable
+    let fabric_entries = vec![
+        LoaderVersionEntry {
+            loader: LoaderVersion {
+                version: "0.21.0-beta.1".into(),
+                stable: Some(false),
+            },
+        },
+        LoaderVersionEntry {
+            loader: LoaderVersion {
+                version: "0.16.10".into(),
+                stable: Some(true),
+            },
+        },
+        LoaderVersionEntry {
+            loader: LoaderVersion {
+                version: "0.20.1".into(),
+                stable: Some(true),
+            },
+        },
+    ];
+    let fabric_info = direct_loader_infos_from_entries(fabric_entries);
+    assert_eq!(fabric_info.len(), 3);
+    assert_eq!(fabric_info[0].version, "0.20.1");
+    assert_eq!(fabric_info[0].kind, "release");
+    assert!(fabric_info[0].recommended);
+    assert_eq!(fabric_info[1].version, "0.16.10");
+    assert!(!fabric_info[1].recommended);
+    assert_eq!(fabric_info[2].version, "0.21.0-beta.1");
+    assert_eq!(fabric_info[2].kind, "beta");
+
+    // LiteLoader manifest extracts timestamp -> ISO date & stream -> kind
+    let ll_json = r#"{
+        "versions": {
+            "1.12.2": {
+                "snapshots": {
+                    "com.mumfrey:liteloader": {
+                        "hash1": {
+                            "version": "1.12.2-SNAPSHOT",
+                            "timestamp": "1511880271",
+                            "stream": "SNAPSHOT"
+                        }
+                    }
+                }
+            }
+        }
+    }"#;
+    let ll_manifest: LiteLoaderManifest = serde_json::from_str(ll_json).unwrap();
+    let ll_infos = liteloader_infos_from_manifest(&ll_manifest, "1.12.2");
+    assert_eq!(ll_infos.len(), 1);
+    assert_eq!(ll_infos[0].version, "1.12.2-SNAPSHOT");
+    assert_eq!(ll_infos[0].kind, "snapshot");
+    assert!(ll_infos[0].release_time.starts_with("2017-11-28"));
+
+    // Meta enrichment populates release_time, kind, and promoted recommended without dropping direct builds
+    let direct = vec![
+        LoaderVersionInfo {
+            version: "26.3.0.117".into(),
+            release_time: String::new(),
+            kind: String::new(),
+            recommended: false,
+        },
+        LoaderVersionInfo {
+            version: "26.3.0.116".into(),
+            release_time: String::new(),
+            kind: String::new(),
+            recommended: false,
+        },
+    ];
+    let meta = vec![crate::meta::MetaVersionEntry {
+        version: "26.3.0.116".into(),
+        recommended: true,
+        release_time: Some("2026-09-16T08:00:00+00:00".into()),
+        kind: "release".into(),
+        requires: Vec::new(),
+        sha256: None,
+    }];
+    let merged = enrich_loader_versions_with_meta(direct, &meta);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].version, "26.3.0.116");
+    assert!(merged[0].recommended);
+    assert_eq!(merged[0].release_time, "2026-09-16T08:00:00+00:00");
+    assert_eq!(merged[0].kind, "release");
+    assert_eq!(merged[1].version, "26.3.0.117");
+}

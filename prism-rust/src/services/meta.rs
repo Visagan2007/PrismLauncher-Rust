@@ -1,6 +1,7 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+const META_RESPONSE_LIMIT: u64 = 32 * 1024 * 1024;
 pub const PRISM_META_BASE: &str = "https://meta.prismlauncher.org/v1/";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -69,7 +70,6 @@ pub struct MetaComponent {
 
 pub struct MetaClient {
     base_url: String,
-    client: reqwest::blocking::Client,
 }
 
 impl Default for MetaClient {
@@ -81,29 +81,25 @@ impl Default for MetaClient {
 
 impl MetaClient {
     pub fn new(base_url: &str) -> Self {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent(crate::build_config::user_agent())
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            client,
         }
     }
 
     /// Fetches the loader index (e.g. net.minecraftforge, net.neoforged, net.fabricmc.fabric-loader)
     pub fn fetch_index(&self, uid: &str) -> Result<MetaIndex> {
+        validate_segment(uid, "meta uid")?;
         let url = format!("{}/{}/index.json", self.base_url, uid);
-        let resp = self
-            .client
+        let resp = crate::system::http::api_client()?
             .get(&url)
             .send()
             .with_context(|| format!("Failed to request meta index from {url}"))?;
         if !resp.status().is_success() {
             bail!("Meta server returned status {} for {url}", resp.status());
         }
-        resp.json::<MetaIndex>()
+        let bytes = crate::system::http::read_limited_bytes(resp, META_RESPONSE_LIMIT, None)
+            .with_context(|| format!("Failed to read meta index response from {url}"))?;
+        serde_json::from_slice::<MetaIndex>(&bytes)
             .with_context(|| format!("Failed to parse meta index JSON from {url}"))
     }
 
@@ -128,18 +124,34 @@ impl MetaClient {
 
     /// Fetches component specification JSON
     pub fn fetch_component(&self, uid: &str, version: &str) -> Result<MetaComponent> {
+        validate_segment(uid, "meta uid")?;
+        validate_segment(version, "meta version")?;
         let url = format!("{}/{}/{}.json", self.base_url, uid, version);
-        let resp = self
-            .client
+        let resp = crate::system::http::api_client()?
             .get(&url)
             .send()
             .with_context(|| format!("Failed to fetch component from {url}"))?;
         if !resp.status().is_success() {
             bail!("Meta server returned status {} for {url}", resp.status());
         }
-        resp.json::<MetaComponent>()
+        let bytes = crate::system::http::read_limited_bytes(resp, META_RESPONSE_LIMIT, None)
+            .with_context(|| format!("Failed to read component response from {url}"))?;
+        serde_json::from_slice::<MetaComponent>(&bytes)
             .with_context(|| format!("Failed to parse component JSON from {url}"))
     }
+}
+
+fn validate_segment(segment: &str, label: &str) -> Result<()> {
+    ensure!(
+        !matches!(segment, "" | "." | "..")
+            && !segment.contains("..")
+            && !segment.ends_with('.')
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.+".contains(&byte)),
+        "Invalid {label} path segment"
+    );
+    Ok(())
 }
 
 fn compatible_entries(mut index: MetaIndex, uid: &str, minecraft: &str) -> Vec<MetaVersionEntry> {
@@ -162,8 +174,7 @@ fn compatible_entries(mut index: MetaIndex, uid: &str, minecraft: &str) -> Vec<M
         }
     });
     if let Some(recommended) = index.versions.iter().position(|entry| entry.recommended) {
-        let entry = index.versions.remove(recommended);
-        index.versions.insert(0, entry);
+        index.versions[..=recommended].rotate_right(1);
     }
     let mut seen = std::collections::HashSet::new();
     index
@@ -272,5 +283,72 @@ mod tests {
             entries[0].release_time.as_deref(),
             Some("2026-06-12T12:34:56+00:00")
         );
+    }
+
+    #[test]
+    fn rejects_invalid_uid_and_version_segments() {
+        let client = MetaClient::new("http://127.0.0.1:1");
+        for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "a?x=1", "a#frag"] {
+            let err = client.fetch_index(bad).unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid meta"),
+                "unexpected uid error for {bad:?}: {err}"
+            );
+            let err = client.fetch_component("net.minecraft", bad).unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid meta"),
+                "unexpected version error for {bad:?}: {err}"
+            );
+            let err = client.fetch_component(bad, "1.20.1").unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid meta"),
+                "unexpected component uid error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_client_uses_meta_base_env_and_enforces_size_limit() -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}/v1/", listener.local_addr()?);
+        let worker = std::thread::spawn(move || {
+            let body = r#"{"formatVersion":1,"name":"Minecraft","uid":"net.minecraft"}"#;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let responses = [
+                (header.as_str(), body),
+                (
+                    "HTTP/1.1 200 OK\r\nContent-Length: 34603008\r\nConnection: close\r\n\r\n",
+                    "",
+                ),
+            ];
+            for (head, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = write!(stream, "{head}{body}");
+            }
+        });
+
+        let _env = crate::build_config::tests::EnvVarGuard::set("PRISM_META_URL", &base);
+        let client = MetaClient::default();
+        let index = client.fetch_index("net.minecraft")?;
+        assert_eq!(index.uid, "net.minecraft");
+
+        let oversized = client.fetch_component("net.minecraft", "1.21.1").unwrap_err();
+        assert!(format!("{oversized:#}").contains("limit"));
+        worker.join().unwrap();
+        Ok(())
     }
 }

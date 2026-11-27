@@ -1,5 +1,4 @@
 use std::{
-    io::Read,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -229,14 +228,13 @@ fn verify_manifest(release: &RuntimeRelease, bytes: &[u8]) -> Result<()> {
 }
 
 fn metadata_client() -> Result<Client> {
-    Client::builder()
-        .https_only(true)
-        .redirect(Policy::none())
-        .user_agent(crate::build_config::user_agent())
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(20))
-        .build()
-        .context("Initialize managed Java metadata downloads")
+    crate::system::http::client_builder(
+        crate::system::http::configured_timeout().max(Duration::from_secs(20)),
+    )?
+    .https_only(true)
+    .redirect(Policy::none())
+    .build()
+    .context("Initialize managed Java metadata downloads")
 }
 
 fn read_metadata(
@@ -256,31 +254,8 @@ fn read_metadata(
         "Managed Java metadata server returned HTTP {}",
         response.status()
     );
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|length| length <= limit),
-        "Managed Java metadata exceeds its size limit"
-    );
-    let mut bytes = Vec::new();
-    let mut response = response.take(limit + 1);
-    let mut buffer = [0; 8192];
-    loop {
-        check_cancelled(cancelled)?;
-        let count = response
-            .read(&mut buffer)
-            .context("Read managed Java metadata")?;
-        if count == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&buffer[..count]);
-    }
-    check_cancelled(cancelled)?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "Managed Java metadata exceeds its size limit"
-    );
-    Ok(bytes)
+    crate::system::http::read_limited_bytes(response, limit, Some(cancelled))
+        .context("Read managed Java metadata")
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {

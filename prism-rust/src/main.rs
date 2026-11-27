@@ -119,12 +119,12 @@ fn apply_startup(
 ) {
     launcher.queue_imports(imports);
     if let Some(launch) = command.launch {
-        // Upstream keeps the player name for already-offline identities.
         launcher.launch_on_startup(
             ctx,
             launch.instance_id,
             launch.target,
             launch.profile.as_deref(),
+            launch.offline_name,
         );
         if !command.show_window {
             return;
@@ -174,4 +174,41 @@ fn app_icon() -> Result<egui::IconData> {
         width: SIZE,
         height: SIZE,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn startup_offline_flag_propagates_without_saved_accounts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_owned())?;
+        let inst = store.create("Test Instance", "", "1.21.1", "grass")?;
+        std::fs::write(
+            dir.path().join("prism-rust.json"),
+            r#"{"pre_load_cmd":"missing-test-hook"}"#,
+        )?;
+
+        let command = commandline::parse(
+            ["--launch", &inst.id, "--offline", "Player"].map(OsString::from),
+        )?;
+        let ctx = egui::Context::default();
+        let mut launcher = ui::Launcher::new_with_context(&ctx, store);
+        apply_startup(&mut launcher, &ctx, command, Vec::new());
+
+        let started = launcher.test_launch_started();
+        let blocked = launcher.test_has_dialog_or_error();
+        launcher.test_cancel_and_wait_launch();
+        assert!(started, "expected --offline Player to start launch");
+        assert!(!blocked, "expected no missing-account dialog or error");
+
+        let no_offline = commandline::parse(["--launch", &inst.id].map(OsString::from))?;
+        let mut launcher2 = ui::Launcher::new_with_context(&ctx, Store::new(dir.path().to_owned())?);
+        apply_startup(&mut launcher2, &ctx, no_offline, Vec::new());
+        assert!(!launcher2.test_launch_started());
+        assert!(launcher2.test_has_dialog_or_error());
+        Ok(())
+    }
 }

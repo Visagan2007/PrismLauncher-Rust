@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use reqwest::{blocking::Client, redirect::Policy};
+use reqwest::redirect::Policy;
 
 use crate::java_detector::{JavaRuntime, launch_java_properties};
 use crate::minecraft::verified_download;
@@ -61,15 +61,15 @@ fn install_runtime(
     let release = catalog::discover(major, component, cancelled)?;
     let body = catalog::read_manifest(&release, cancelled)?;
     let plan = manifest::parse_windows_manifest(&body)?;
-    let client = Client::builder()
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(15))
-        .redirect(Policy::custom(|attempt| {
-            attempt.error("Unexpected managed Java download redirect")
-        }))
-        .user_agent(crate::build_config::user_agent())
-        .build()
-        .context("Connect to Mojang runtime downloads")?;
+    let client = crate::system::http::client_builder(
+        crate::system::http::configured_timeout().max(Duration::from_secs(300)),
+    )?
+    .https_only(true)
+    .redirect(Policy::custom(|attempt| {
+        attempt.error("Unexpected managed Java download redirect")
+    }))
+    .build()
+    .context("Connect to Mojang runtime downloads")?;
 
     install_plan(
         &managed_root.join(&release.name),

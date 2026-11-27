@@ -8,7 +8,7 @@ use sha1::{Digest, Sha1};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -44,18 +44,17 @@ pub(crate) struct FtbDownloads {
 
 impl FtbDownloads {
     pub(crate) fn new() -> Result<Self> {
-        let client = Client::builder()
-            .user_agent(crate::build_config::user_agent())
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(300))
-            .redirect(Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 || !valid_download_url(attempt.url()) {
-                    attempt.error("FTB download redirected outside HTTPS")
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .build()?;
+        let client = crate::system::http::client_builder(
+            crate::system::http::configured_timeout().max(Duration::from_secs(300)),
+        )?
+        .redirect(Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || !valid_download_url(attempt.url()) {
+                attempt.error("FTB download redirected outside HTTPS")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()?;
         Ok(Self { client })
     }
 
@@ -408,18 +407,25 @@ fn copy_file(
     metadata: &FtbFile,
     cancelled: Option<&AtomicBool>,
 ) -> Result<()> {
+    const MAX_FTB_FILE_BYTES: u64 = 1024 * 1024 * 1024;
     let mut checksum = (!metadata.sha1.is_empty()).then(Sha1::new);
     let mut size = 0_u64;
     let mut buffer = [0; 64 * 1024];
     loop {
         check_cancelled(cancelled)?;
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
+        let count = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => anyhow::bail!("Could not read FTB pack file ({:?})", error.kind()),
+        };
         size = size
             .checked_add(count as u64)
             .context("FTB file size overflow")?;
+        ensure!(
+            size <= MAX_FTB_FILE_BYTES,
+            "FTB file exceeds the maximum download size limit"
+        );
         ensure!(
             metadata.size.is_none_or(|expected| size <= expected),
             "FTB file exceeds its declared size"
@@ -462,13 +468,12 @@ mod tests {
         let root = tempfile::tempdir()?;
         let store = Store::new(root.path().join("launcher"))?;
         let (pack, mut manifest) = fixture()?;
-        let mut direct = file(
+        let direct = file(
             "./config",
             "empty.txt",
             Some("https://fixture.invalid/empty"),
             b"",
         );
-        direct.optional = true;
         let mut manual = file("./mods", "blocked.jar", None, b"provided");
         manual.curseforge = Some(crate::ftb::FtbCurseForge {
             project_id: 10,
@@ -631,18 +636,12 @@ mod tests {
 
     fn file(path: &str, name: &str, url: Option<&str>, bytes: &[u8]) -> FtbFile {
         FtbFile {
-            id: 1,
-            kind: "mod".into(),
             path: path.into(),
             name: name.into(),
-            version: "1".into(),
             url: url.map(str::to_owned),
             sha1: format!("{:x}", Sha1::digest(bytes)),
             size: Some(bytes.len() as u64),
-            client_only: false,
             server_only: false,
-            optional: false,
-            updated: 0,
             curseforge: None,
         }
     }

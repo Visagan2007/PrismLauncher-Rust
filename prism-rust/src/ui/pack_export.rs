@@ -75,6 +75,14 @@ impl ExportTreeNode {
         }
     }
 
+    pub fn has_included_files(&self) -> bool {
+        if self.is_dir {
+            self.children.iter().any(Self::has_included_files)
+        } else {
+            self.checked
+        }
+    }
+
     pub fn collect_included_files(&self, list: &mut Vec<PathBuf>) {
         if self.is_dir {
             for child in &self.children {
@@ -206,13 +214,7 @@ fn scan_export_tree(
         }
     }
 
-    nodes.sort_by(|a, b| {
-        match (a.is_dir, b.is_dir) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        }
-    });
+    nodes.sort_by_cached_key(|node| (!node.is_dir, node.name.to_lowercase()));
 
     nodes
 }
@@ -520,13 +522,10 @@ impl Launcher {
                 }
             });
 
-        let mut included = Vec::new();
-        if let Some(tree) = &form.tree {
-            for node in tree {
-                node.collect_included_files(&mut included);
-            }
-        }
-        let ready = !included.is_empty();
+        let ready = form
+            .tree
+            .as_deref()
+            .is_some_and(|tree| tree.iter().any(ExportTreeNode::has_included_files));
 
         let (ok, cancel) = dialog_buttons(ui, |ui| {
             let cancel = ui.button("Cancel").clicked();
@@ -541,13 +540,18 @@ impl Launcher {
             return true;
         }
 
+        let mut included = Vec::new();
         // Save unchecked paths to .packignore
         if let Some(tree) = &form.tree {
             let mut blocked = Vec::new();
             for node in tree {
+                node.collect_included_files(&mut included);
                 node.collect_blocked_paths(&mut blocked);
             }
-            let _ = fs::write(form.instance.path.join(".packignore"), blocked.join("\n"));
+            if let Err(error) = fs::write(form.instance.path.join(".packignore"), blocked.join("\n")) {
+                self.show_error(error.into());
+                return true;
+            }
         }
 
         let Some(mut destination) = rfd::FileDialog::new()
@@ -695,20 +699,24 @@ impl Launcher {
             progress: progress.clone(),
         });
         thread::spawn(move || {
-            let result = Store::new(root).and_then(|store| {
-                store.export_mrpack(
-                    &instance,
-                    &destination,
-                    MrpackExportOptions {
-                        name: name.trim(),
-                        version: version.trim(),
-                        summary: summary.trim(),
-                        optional_files: optional,
-                        included_files: &included,
-                        cancelled: Some(&cancelled),
-                        on_progress: Some(&|done, total| progress.set(done as u64, total as u64)),
-                    },
-                )
+            let result = super::run_guarded(|| {
+                Store::new(root).and_then(|store| {
+                    store.export_mrpack(
+                        &instance,
+                        &destination,
+                        MrpackExportOptions {
+                            name: name.trim(),
+                            version: version.trim(),
+                            summary: summary.trim(),
+                            optional_files: optional,
+                            included_files: &included,
+                            cancelled: Some(&cancelled),
+                            on_progress: Some(&|done, total| {
+                                progress.set(done as u64, total as u64);
+                            }),
+                        },
+                    )
+                })
             });
             let _ = tx.send(Event::PackExported(result));
             ctx.request_repaint();
@@ -777,13 +785,12 @@ impl Launcher {
             ui.checkbox(&mut form.optional_files, "Mark disabled files as optional");
         });
 
-        let mut included = Vec::new();
-        if let Some(tree) = &form.tree {
-            for node in tree {
-                node.collect_included_files(&mut included);
-            }
-        }
-        let ready = !form.name.trim().is_empty() && !form.version.trim().is_empty() && !included.is_empty();
+        let ready = !form.name.trim().is_empty()
+            && !form.version.trim().is_empty()
+            && form
+                .tree
+                .as_deref()
+                .is_some_and(|tree| tree.iter().any(ExportTreeNode::has_included_files));
 
         let (ok, cancel) = dialog_buttons(ui, |ui| {
             let cancel = ui.button("Cancel").clicked();
@@ -798,12 +805,17 @@ impl Launcher {
             return true;
         }
 
+        let mut included = Vec::new();
         if let Some(tree) = &form.tree {
             let mut blocked = Vec::new();
             for node in tree {
+                node.collect_included_files(&mut included);
                 node.collect_blocked_paths(&mut blocked);
             }
-            let _ = fs::write(form.instance.path.join(".packignore"), blocked.join("\n"));
+            if let Err(error) = fs::write(form.instance.path.join(".packignore"), blocked.join("\n")) {
+                self.show_error(error.into());
+                return true;
+            }
         }
 
         let name = if form.name.trim().is_empty() {

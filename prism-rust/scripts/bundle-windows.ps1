@@ -68,6 +68,14 @@ try {
     New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 
     Copy-Item $exePath -Destination (Join-Path $bundleDir "prism-rust.exe")
+    foreach ($noticeFile in @("LICENSE", "UPSTREAM-NOTICES.md")) {
+        $noticePath = Join-Path $projectDir $noticeFile
+        if (-not (Test-Path $noticePath)) {
+            Write-Error "Required legal notice not found at $noticePath" -ErrorAction Continue
+            exit 1
+        }
+        Copy-Item $noticePath -Destination (Join-Path $bundleDir $noticeFile)
+    }
     $assetsDir = Join-Path $projectDir "assets"
     if (Test-Path $assetsDir) {
         Copy-Item -Recurse $assetsDir -Destination (Join-Path $bundleDir "assets")

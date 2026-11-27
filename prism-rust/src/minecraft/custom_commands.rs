@@ -13,7 +13,9 @@ use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::{ChildGuard, OUTPUT_DRAIN_GRACE, check_cancelled, read_game_output};
+use super::OUTPUT_DRAIN_GRACE;
+use super::assets_libs::check_cancelled;
+use super::launch::{ChildGuard, read_game_output};
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
@@ -105,7 +107,7 @@ impl CommandContext<'_> {
         cancelled: &AtomicBool,
         mut on_line: impl FnMut(String),
     ) -> Result<()> {
-        if command.is_empty() {
+        if command.trim().is_empty() {
             return Ok(());
         }
         let phase = phase.label();
@@ -360,6 +362,9 @@ pub(super) fn clean_environment(
 }
 
 fn strip_variable_entries(target: &str, remove: &str) -> String {
+    if remove.is_empty() {
+        return target.to_owned();
+    }
     let separator = if cfg!(windows) { ";" } else { ":" };
     let mut entries: Vec<_> = target.split(separator).collect();
     for unwanted in remove.split(separator) {
@@ -641,6 +646,25 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn whitespace_only_command_is_noop_and_empty_remove_preserves_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = Path::new("nonexistent-java");
+        let env = BTreeMap::new();
+        let context = command_context(dir.path(), exe, &[], &env);
+        context.run(
+            CommandPhase::PreLoad,
+            "  \t \n ",
+            &AtomicBool::new(false),
+            |_| panic!("whitespace command should not log or execute"),
+        )?;
+
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let val = format!("one{sep}{sep}two");
+        assert_eq!(strip_variable_entries(&val, ""), val);
         Ok(())
     }
 }

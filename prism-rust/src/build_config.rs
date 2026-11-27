@@ -25,8 +25,18 @@ pub fn user_agent() -> &'static str {
 /// Plaintext fallback secrets are strictly omitted. Runtime keys can be provided
 /// via the `PRISM_CURSEFORGE_API_KEY` environment variable.
 pub fn curseforge_api_key() -> Option<&'static str> {
-    option_env!("PRISM_CURSEFORGE_BUILD_API_KEY")
-        .or(option_env!("PRISM_CURSEFORGE_API_KEY"))
+    select_curseforge_api_key(
+        option_env!("PRISM_CURSEFORGE_BUILD_API_KEY"),
+        option_env!("PRISM_CURSEFORGE_API_KEY"),
+    )
+}
+
+fn select_curseforge_api_key<'a>(
+    build_key: Option<&'a str>,
+    runtime_key: Option<&'a str>,
+) -> Option<&'a str> {
+    let non_empty = |value: Option<&'a str>| value.map(str::trim).filter(|key| !key.is_empty());
+    non_empty(build_key).or_else(|| non_empty(runtime_key))
 }
 
 pub mod endpoints {
@@ -127,8 +137,53 @@ pub mod endpoints {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Serializes tests that read or mutate process-wide environment variables.
+    pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Restores an environment variable on drop while holding [`TEST_ENV_LOCK`].
+    pub(crate) struct EnvVarGuard {
+        _lock: MutexGuard<'static, ()>,
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        pub(crate) fn set(key: &'static str, value: &str) -> Self {
+            let lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = std::env::var_os(key);
+            unsafe { std::env::set_var(key, value) };
+            Self {
+                _lock: lock,
+                key,
+                previous,
+            }
+        }
+
+        pub(crate) fn remove(key: &'static str) -> Self {
+            let lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = std::env::var_os(key);
+            unsafe { std::env::remove_var(key) };
+            Self {
+                _lock: lock,
+                key,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(prev) => unsafe { std::env::set_var(self.key, prev) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
 
     #[test]
     fn test_user_agent_format() {
@@ -139,8 +194,17 @@ mod tests {
     }
 
     #[test]
+    fn test_curseforge_key_filters_empty_and_whitespace() {
+        assert_eq!(select_curseforge_api_key(Some(""), Some("runtime-key")), Some("runtime-key"));
+        assert_eq!(select_curseforge_api_key(Some("   \t"), Some("  runtime-key  ")), Some("runtime-key"));
+        assert_eq!(select_curseforge_api_key(Some("build-key"), Some("runtime-key")), Some("build-key"));
+        assert_eq!(select_curseforge_api_key(Some("  "), Some("")), None);
+        assert_eq!(select_curseforge_api_key(None, Some(" \n ")), None);
+    }
+
+    #[test]
     fn test_endpoints_and_env_override() {
-        unsafe { std::env::remove_var("PRISM_META_URL") };
+        let _guard = EnvVarGuard::remove("PRISM_META_URL");
         assert_eq!(endpoints::modrinth_api(), "https://api.modrinth.com/v2");
         assert_eq!(endpoints::meta_base(), "https://meta.prismlauncher.org/v1/");
         assert_eq!(endpoints::mclogs_api(), "https://api.mclo.gs/1/log");

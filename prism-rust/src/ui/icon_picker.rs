@@ -93,14 +93,30 @@ impl IconPicker {
     }
 
     fn visible_entries<'a>(&self, entries: &'a [IconEntry]) -> Vec<&'a IconEntry> {
-        let search = self.search.to_lowercase();
+        let search = self.search.trim();
+        let lower_search = (!search.is_ascii()).then(|| search.to_lowercase());
         entries
             .iter()
             .filter(|entry| {
-                let lower_label = entry.label.to_lowercase();
-                lower_label.contains(&search)
-                    && (self.category == Category::All
-                        || self.category == Category::of(entry, &lower_label))
+                let matches_search = if search.is_empty() {
+                    true
+                } else if let Some(needle) = &lower_search {
+                    entry.label.to_lowercase().contains(needle)
+                } else if entry.label.is_ascii() {
+                    let needle = search.as_bytes();
+                    entry
+                        .label
+                        .as_bytes()
+                        .windows(needle.len())
+                        .any(|window| window.eq_ignore_ascii_case(needle))
+                } else {
+                    entry.label.to_lowercase().contains(&search.to_ascii_lowercase())
+                };
+                if !matches_search {
+                    return false;
+                }
+                self.category == Category::All
+                    || self.category == Category::of(entry, &entry.label.to_ascii_lowercase())
             })
             .collect()
     }
@@ -183,7 +199,7 @@ impl IconPicker {
                             let id = grid_id.with(&entry.key);
                             let response = ui.interact(rect, id, Sense::click());
                             let selected = self.selected == entry.key;
-                            if selected && self.scroll_to_selection {
+                            if selected && self.scroll_to_selection && !ui.is_sizing_pass() {
                                 ui.scroll_to_rect(rect, None);
                                 self.scroll_to_selection = false;
                             }

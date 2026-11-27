@@ -1,10 +1,8 @@
 use anyhow::{Context, Result, ensure};
-use reqwest::{StatusCode, Url, blocking::Client, header, redirect};
+use reqwest::{StatusCode, Url, blocking::Client, redirect};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
-use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
 
@@ -14,29 +12,26 @@ fn api_endpoint() -> String {
 const MAX_METADATA_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ART_BYTES: u64 = 4 * 1024 * 1024;
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbPack {
     pub id: u32,
     pub name: String,
-    pub synopsis: String,
-    pub description: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub featured: bool,
-    pub installs: u64,
-    pub plays: u64,
-    pub updated: i64,
     #[serde(default)]
-    pub refreshed: i64,
+    pub synopsis: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub installs: u64,
+    #[serde(default)]
+    pub plays: u64,
+    #[serde(default)]
     pub versions: Vec<FtbRelease>,
+    #[serde(default)]
     pub art: Vec<FtbArt>,
-    pub authors: Vec<FtbAuthor>,
-    pub tags: Vec<FtbTag>,
 }
 
 impl FtbPack {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn icon_key(&self) -> String {
         let name: String = self
             .name
@@ -47,107 +42,49 @@ impl FtbPack {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbRelease {
     pub id: u32,
     pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub updated: i64,
-    pub specs: FtbSpecs,
-    #[serde(default)]
-    pub targets: Vec<FtbTarget>,
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Deserialize)]
-pub(crate) struct FtbSpecs {
-    pub id: i64,
-    pub minimum: u64,
-    pub recommended: u64,
-}
-
-#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbArt {
-    pub id: i64,
     pub url: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub kind: String,
-    pub width: u32,
-    pub height: u32,
-    pub compressed: bool,
-    pub updated: i64,
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct FtbAuthor {
-    pub id: i64,
-    pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub website: Option<String>,
-    pub updated: i64,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct FtbTag {
-    pub id: i64,
-    pub name: String,
-}
-
-#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbManifest {
     pub id: u32,
     pub parent: u32,
     pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub installs: u64,
-    pub plays: u64,
-    pub updated: i64,
     #[serde(default)]
-    pub refreshed: i64,
-    pub specs: FtbSpecs,
     pub targets: Vec<FtbTarget>,
+    #[serde(default)]
     pub files: Vec<FtbFile>,
-    pub changelog: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbTarget {
-    pub id: i64,
     #[serde(rename = "type")]
     pub kind: String,
     pub name: String,
     pub version: String,
-    pub updated: i64,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct FtbFile {
-    pub id: u32,
-    #[serde(rename = "type")]
-    pub kind: String,
     pub path: String,
     pub name: String,
-    pub version: String,
     #[serde(default, deserialize_with = "nonempty_url")]
     pub url: Option<String>,
+    #[serde(default)]
     pub sha1: String,
     pub size: Option<u64>,
-    #[serde(rename = "clientonly")]
-    pub client_only: bool,
-    #[serde(rename = "serveronly")]
+    #[serde(rename = "serveronly", default)]
     pub server_only: bool,
-    pub optional: bool,
-    pub updated: i64,
     pub curseforge: Option<FtbCurseForge>,
 }
 
@@ -209,47 +146,17 @@ pub(crate) fn catalog_view<'a>(
     visible.sort_by(|left, right| match sort {
         FtbSort::Plays => right.plays.cmp(&left.plays),
         FtbSort::Installs => right.installs.cmp(&left.installs),
-        FtbSort::Name => natural_compare(&left.name, &right.name),
+        FtbSort::Name => super::natural_compare(&left.name, &right.name),
     });
     visible
 }
 
-fn natural_compare(mut left: &str, mut right: &str) -> Ordering {
-    let original = (left, right);
-    loop {
-        left = left.trim_start();
-        right = right.trim_start();
-        let (a, b) = match (left.chars().next(), right.chars().next()) {
-            (Some(a), Some(b)) => (a, b),
-            (a, b) => return a.cmp(&b).then_with(|| original.0.cmp(original.1)),
-        };
-        if a.is_ascii_digit() && b.is_ascii_digit() {
-            let left_digits = left.bytes().take_while(u8::is_ascii_digit).count();
-            let right_digits = right.bytes().take_while(u8::is_ascii_digit).count();
-            let an = left[..left_digits].trim_start_matches('0');
-            let bn = right[..right_digits].trim_start_matches('0');
-            let order = an.len().cmp(&bn.len()).then_with(|| an.cmp(bn));
-            if order != Ordering::Equal {
-                return order;
-            }
-            left = &left[left_digits..];
-            right = &right[right_digits..];
-        } else {
-            if a != b {
-                return a.cmp(&b);
-            }
-            left = &left[a.len_utf8()..];
-            right = &right[b.len_utf8()..];
-        }
-    }
-}
-
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn fetch_catalog_ids() -> Result<Vec<u32>> {
     catalog_ids_from(&client()?, &Url::parse(&api_endpoint())?)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn fetch_pack(pack_id: u32) -> Result<FtbPack> {
     pack_from(&client()?, &Url::parse(&api_endpoint())?, pack_id)
 }
@@ -338,7 +245,7 @@ fn manifest_from(client: &Client, api: &Url, pack_id: u32, version_id: u32) -> R
 
 pub(crate) fn pack_icon(pack: &FtbPack) -> Result<image::RgbaImage> {
     pack_icon_from(pack, |url| {
-        read_bytes(&client()?, url, "Load FTB pack artwork", MAX_ART_BYTES)
+        read_bytes(&client()?, url, "Load FTB pack artwork", MAX_ART_BYTES, None)
     })
 }
 
@@ -358,23 +265,15 @@ fn pack_icon_from(
     );
     // The upstream icon cache uses the catalog URL. Pack installation files have separate hashes.
     let bytes = fetch(url)?;
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    ensure!(
-        matches!(
-            reader.format(),
-            Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
-        ),
-        "Unsupported FTB pack artwork format"
-    );
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(1024);
-    limits.max_image_height = Some(1024);
-    limits.max_alloc = Some(16 * 1024 * 1024);
-    reader.limits(limits);
-    Ok(reader
-        .decode()
-        .context("Decode FTB pack artwork")?
-        .into_rgba8())
+    super::decode_icon(
+        &bytes,
+        &[
+            image::ImageFormat::Png,
+            image::ImageFormat::Jpeg,
+            image::ImageFormat::WebP,
+        ],
+        "FTB pack artwork",
+    )
 }
 
 fn is_art_url(url: &Url) -> bool {
@@ -394,20 +293,25 @@ fn is_art_url(url: &Url) -> bool {
         && url.password().is_none()
 }
 
+static FTB_CLIENT: crate::system::http::DynamicClientCache =
+    crate::system::http::DynamicClientCache::new();
+
 fn client() -> Result<Client> {
-    Client::builder()
+    let client = FTB_CLIENT.get_or_init(|| {
+        crate::system::http::client_builder(
+            crate::system::http::configured_timeout().max(Duration::from_secs(30)),
+        )?
         .https_only(true)
         .redirect(redirect::Policy::none())
         .referer(false)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .user_agent(crate::build_config::user_agent())
         .build()
         .context("Set up the FTB client")
+    })?;
+    Ok((*client).clone())
 }
 
 fn get_json<T: DeserializeOwned>(client: &Client, url: Url, action: &str) -> Result<T> {
-    let bytes = read_bytes(client, url, action, MAX_METADATA_BYTES)?;
+    let bytes = read_bytes(client, url, action, MAX_METADATA_BYTES, None)?;
     serde_json::from_slice(&bytes).with_context(|| format!("Read response for {action}"))
 }
 
@@ -429,7 +333,13 @@ impl fmt::Display for FtbRateLimit {
 
 impl std::error::Error for FtbRateLimit {}
 
-fn read_bytes(client: &Client, url: Url, action: &str, limit: u64) -> Result<Vec<u8>> {
+fn read_bytes(
+    client: &Client,
+    url: Url,
+    action: &str,
+    limit: u64,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<u8>> {
     let response = client
         .get(url)
         .send()
@@ -437,10 +347,7 @@ fn read_bytes(client: &Client, url: Url, action: &str, limit: u64) -> Result<Vec
         .with_context(|| action.to_owned())?;
     let status = response.status();
     if status == StatusCode::TOO_MANY_REQUESTS {
-        let retry_after = response
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+        let retry_after = super::parse_retry_after(response.headers());
         return Err(FtbRateLimit {
             action: action.to_owned(),
             retry_after,
@@ -448,27 +355,15 @@ fn read_bytes(client: &Client, url: Url, action: &str, limit: u64) -> Result<Vec
         .into());
     }
     ensure!(status.is_success(), "{action} failed (HTTP {status})");
-    ensure!(
-        response.content_length().is_none_or(|size| size <= limit),
-        "FTB response exceeds the size limit"
-    );
-    let mut bytes = Vec::new();
-    response
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("Could not read the FTB response"))?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "FTB response exceeds the size limit"
-    );
-    Ok(bytes)
+    crate::system::http::read_limited_bytes(response, limit, cancelled)
+        .context("Could not read the FTB response")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Cursor, Write};
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
 
@@ -497,11 +392,7 @@ mod tests {
             first
         }).collect()
         });
-        let client = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
+        let client = crate::system::http::direct_test_client(Duration::from_secs(5));
         (client, base, worker)
     }
 
@@ -628,9 +519,7 @@ mod tests {
         let manifest = manifest_from(&client, &base, 1, 10)?;
         assert_eq!(manifest.targets[1].version, "21.1.265");
         assert_eq!(manifest.files[0].size, Some(0));
-        assert_eq!(manifest.files[0].id, 2658847263);
         assert!(manifest.files[1].url.is_none());
-        assert!(manifest.files[1].client_only && manifest.files[1].optional);
         assert_eq!(manifest.files[1].curseforge.unwrap().file_id, 200);
         assert!(
             manifest_from(&client, &base, 1, 11)

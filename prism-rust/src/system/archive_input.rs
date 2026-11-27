@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{StatusCode, Url, blocking::Client, redirect};
+use reqwest::{StatusCode, Url, redirect};
 use std::ffi::OsString;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -262,20 +262,19 @@ pub(crate) fn download_remote_with_url_filter(
     };
     check_cancelled()?;
     ensure!(allow_url(url), "Invalid HTTP or HTTPS archive URL");
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
-        .referer(false)
-        .redirect(redirect::Policy::custom(move |attempt| {
-            if may_follow_redirect(attempt.previous(), attempt.url()) && allow_url(attempt.url()) {
-                attempt.follow()
-            } else {
-                attempt.error("Archive download redirect is unsafe or exceeded the redirect limit")
-            }
-        }))
-        .user_agent(crate::build_config::user_agent())
-        .build()
-        .context("Set up archive download")?;
+    let client = crate::system::http::client_builder(
+        crate::system::http::configured_timeout().max(Duration::from_secs(300)),
+    )?
+    .referer(false)
+    .redirect(redirect::Policy::custom(move |attempt| {
+        if may_follow_redirect(attempt.previous(), attempt.url()) && allow_url(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("Archive download redirect is unsafe or exceeded the redirect limit")
+        }
+    }))
+    .build()
+    .context("Set up archive download")?;
     let mut response = client
         .get(url.clone())
         .send()
@@ -286,7 +285,12 @@ pub(crate) fn download_remote_with_url_filter(
         status.is_success() && status != StatusCode::PARTIAL_CONTENT,
         "Archive server returned HTTP {status}"
     );
+    const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
     let expected_size = response.content_length();
+    ensure!(
+        expected_size.is_none_or(|expected| expected <= MAX_ARCHIVE_BYTES),
+        "Archive download exceeds the {MAX_ARCHIVE_BYTES}-byte size limit"
+    );
     let mut archive = tempfile::Builder::new()
         .prefix("prism-rust-archive-")
         .suffix(".zip")
@@ -307,6 +311,10 @@ pub(crate) fn download_remote_with_url_filter(
         size = size
             .checked_add(read as u64)
             .context("Archive download size overflow")?;
+        ensure!(
+            size <= MAX_ARCHIVE_BYTES,
+            "Archive download exceeds the {MAX_ARCHIVE_BYTES}-byte size limit"
+        );
         ensure!(
             expected_size.is_none_or(|expected| size <= expected),
             "Archive download exceeds its declared size"
@@ -553,6 +561,21 @@ mod tests {
         cancel.store(true, Ordering::Relaxed);
         let cancelled = download_remote(&source, &cancel, |_, _| {}).unwrap_err();
         assert!(cancelled.to_string().contains("cancelled"));
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_max_download_limit_even_without_content_length() -> Result<()> {
+        let (base, requests) = http_fixture(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 268435457\r\nConnection: close\r\n\r\n",
+        ]);
+        let source = base.join("/oversized.zip")?;
+        let err = download_remote(&source, &AtomicBool::new(false), |_, _| {}).unwrap_err();
+        assert!(
+            err.to_string().contains("limit"),
+            "expected size limit error, got: {err}"
+        );
+        assert_eq!(requests.join().unwrap().len(), 1);
         Ok(())
     }
 }

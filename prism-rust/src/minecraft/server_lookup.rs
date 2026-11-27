@@ -9,7 +9,7 @@ use hickory_resolver::{
     proto::rr::{Name, RData, Record, rdata::SRV},
 };
 
-use super::check_cancelled;
+use super::assets_libs::check_cancelled;
 
 const DEADLINE: Duration = Duration::from_secs(3);
 const CANCEL_POLL: Duration = Duration::from_millis(25);

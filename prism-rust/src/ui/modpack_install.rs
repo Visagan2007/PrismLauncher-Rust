@@ -28,6 +28,15 @@ use crate::technic::{
     SolderMod, TechnicClient, TechnicPackDetails, TechnicSource, public_transport,
 };
 
+pub(super) struct AtLauncherInstallRequest {
+    pub name: String,
+    pub group: String,
+    pub icon: String,
+    pub pack: AtlPack,
+    pub release: AtlRelease,
+    pub source: AtlContentSource,
+}
+
 #[derive(Clone)]
 struct InstallTarget {
     name: String,
@@ -194,7 +203,7 @@ impl Launcher {
         });
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
-            let result = (|| {
+            let result = super::run_guarded(|| {
                 let archive =
                     ftb_legacy::download_archive(&pack, &version, &cancelled, |done, total| {
                         progress.set(done, total);
@@ -212,7 +221,7 @@ impl Launcher {
                         on_progress: Some(&|done, total| progress.set(done as u64, total as u64)),
                     },
                 )
-            })();
+            });
             let _ = tx.send(Event::ModpackInstalled(result));
             ctx.request_repaint();
         });
@@ -244,7 +253,7 @@ impl Launcher {
         });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            let result = (|| {
+            let result = super::run_guarded(|| {
                 let mut minecraft = pack.minecraft_version;
                 let archives = match pack.source {
                     TechnicSource::Standalone(url) => vec![SolderMod {
@@ -268,7 +277,7 @@ impl Launcher {
                     minecraft,
                     archives,
                 }))
-            })();
+            });
             let _ = tx.send(Event::ModpackPrepared(result));
             ctx.request_repaint();
         });
@@ -281,7 +290,7 @@ impl Launcher {
         self.modpack_install = Some(job);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
-            let result = (|| {
+            let result = super::run_guarded(|| {
                 let archives = install.archives.into_iter().map(|archive| {
                     let file = archive_input::download_remote_with_url_filter(
                         &archive.url,
@@ -307,7 +316,7 @@ impl Launcher {
                         on_progress: Some(&|done, total| progress.set(done as u64, total as u64)),
                     },
                 )
-            })();
+            });
             let _ = tx.send(Event::ModpackInstalled(result));
             ctx.request_repaint();
         });
@@ -339,7 +348,7 @@ impl Launcher {
         let client = self.curseforge_client();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            let result = (|| {
+            let result = super::run_guarded(|| {
                 let manifest = ftb::fetch_manifest(pack.id, release.id)?;
                 anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
                 let references = ftb_curseforge_references(&manifest)?;
@@ -356,7 +365,7 @@ impl Launcher {
                     manifest,
                     resolved,
                 })))
-            })();
+            });
             let _ = tx.send(Event::ModpackPrepared(result));
             ctx.request_repaint();
         });
@@ -376,7 +385,7 @@ impl Launcher {
         self.modpack_install = Some(job);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
-            let result = (|| {
+            let result = super::run_guarded(|| {
                 let skipped = install
                     .resolved
                     .iter()
@@ -403,29 +412,23 @@ impl Launcher {
                     },
                     |asset| downloader.fetch(asset, Some(&cancelled)),
                 )
-            })();
+            });
             let _ = tx.send(Event::ModpackInstalled(result));
             ctx.request_repaint();
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_atlauncher_install(
         &mut self,
         ctx: &Context,
-        name: String,
-        group: String,
-        icon: String,
-        pack: AtlPack,
-        release: AtlRelease,
-        source: AtlContentSource,
+        request: AtLauncherInstallRequest,
     ) {
         let cancelled = Arc::new(AtomicBool::new(false));
         self.modpack_install = Some(PackInstall {
             target: InstallTarget {
-                name,
-                group,
-                icon,
+                name: request.name,
+                group: request.group,
+                icon: request.icon,
                 origin: None,
                 trusted_source: true,
                 update: None,
@@ -435,14 +438,20 @@ impl Launcher {
             stage: InstallStage::Downloading,
         });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let AtLauncherInstallRequest {
+            pack,
+            release,
+            source,
+            ..
+        } = request;
         thread::spawn(move || {
-            let result = (|| {
+            let result = super::run_guarded(|| {
                 let manifest = atlauncher::fetch_manifest(&pack, &release)?;
                 let loaders = atlauncher_loader_choices(&manifest, Some(&cancelled))?;
                 Ok(PreparedArchive::AtLauncher(Box::new(AtlReview::new(
                     pack, release, manifest, source, loaders,
                 ))))
-            })();
+            });
             let _ = tx.send(Event::ModpackPrepared(result));
             ctx.request_repaint();
         });
@@ -464,7 +473,7 @@ impl Launcher {
         self.modpack_install = Some(job);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
-            let result = (|| {
+            let result = super::run_guarded(|| {
                 let skipped =
                     atlauncher_selected_mods(&install.manifest, &install.enabled_optional)?
                         .into_iter()
@@ -501,7 +510,7 @@ impl Launcher {
                         fetch_atlauncher_asset(url, &install.source, Some(&cancelled))
                     },
                 )
-            })();
+            });
             let _ = tx.send(Event::ModpackInstalled(result));
             ctx.request_repaint();
         });
@@ -530,9 +539,11 @@ impl Launcher {
         });
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
-            let result = Store::new(root)
-                .and_then(|store| store.import_ftb_app(&pack, &name, &group, icon.as_deref()))
-                .map(PreparedArchive::Imported);
+            let result = super::run_guarded(|| {
+                Store::new(root)
+                    .and_then(|store| store.import_ftb_app(&pack, &name, &group, icon.as_deref()))
+                    .map(PreparedArchive::Imported)
+            });
             let _ = tx.send(Event::ModpackPrepared(result));
             ctx.request_repaint();
         });
@@ -562,7 +573,7 @@ impl Launcher {
         });
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
-            let result = prepare_archive(&archive, root, &target, None);
+            let result = super::run_guarded(|| prepare_archive(&archive, root, &target, None));
             let _ = tx.send(Event::ModpackPrepared(result));
             ctx.request_repaint();
         });
@@ -600,12 +611,14 @@ impl Launcher {
         let archive = version.archive.clone();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            let result = modrinth::download_pack_archive(&archive, &cancelled, |done, total| {
-                progress.set(done, total);
-            })
-            .with_context(|| format!("Download Modrinth archive {}", archive.filename))
-            .and_then(Store::prepare_mrpack_file)
-            .map(PreparedArchive::Modrinth);
+            let result = super::run_guarded(|| {
+                modrinth::download_pack_archive(&archive, &cancelled, |done, total| {
+                    progress.set(done, total);
+                })
+                .with_context(|| format!("Download Modrinth archive {}", archive.filename))
+                .and_then(Store::prepare_mrpack_file)
+                .map(PreparedArchive::Modrinth)
+            });
             let _ = tx.send(Event::ModpackPrepared(result));
             ctx.request_repaint();
         });
@@ -642,11 +655,13 @@ impl Launcher {
         let archive = version.archive.clone();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            let result = curseforge::download_file(&archive, &cancelled, |done, total| {
-                progress.set(done, total);
-            })
-            .and_then(Store::prepare_flame_pack_file)
-            .map(PreparedArchive::CurseForge);
+            let result = super::run_guarded(|| {
+                curseforge::download_file(&archive, &cancelled, |done, total| {
+                    progress.set(done, total);
+                })
+                .and_then(Store::prepare_flame_pack_file)
+                .map(PreparedArchive::CurseForge)
+            });
             let _ = tx.send(Event::ModpackPrepared(result));
             ctx.request_repaint();
         });
@@ -735,54 +750,56 @@ impl Launcher {
         self.modpack_install = Some(job);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
-            let result = Store::new(root).and_then(|store| {
-                let managed = match &target.origin {
-                    Some(ManagedOrigin::Modrinth {
-                        project_id,
-                        version_id,
-                        version_name,
-                    }) => Some(MrpackOrigin {
-                        project_id,
-                        version_id,
-                        version_name,
-                    }),
-                    _ => None,
-                };
-                let on_progress = |done, total| progress.set(done as u64, total as u64);
-                let allow_untrusted = approved || target.trusted_source;
-                if let Some(update) = &target.update {
-                    return store.update_mrpack(
-                        &update.instance,
+            let result = super::run_guarded(|| {
+                Store::new(root).and_then(|store| {
+                    let managed = match &target.origin {
+                        Some(ManagedOrigin::Modrinth {
+                            project_id,
+                            version_id,
+                            version_name,
+                        }) => Some(MrpackOrigin {
+                            project_id,
+                            version_id,
+                            version_name,
+                        }),
+                        _ => None,
+                    };
+                    let on_progress = |done, total| progress.set(done as u64, total as u64);
+                    let allow_untrusted = approved || target.trusted_source;
+                    if let Some(update) = &target.update {
+                        return store.update_mrpack(
+                            &update.instance,
+                            pack,
+                            MrpackUpdateOptions {
+                                name: None,
+                                managed,
+                                enabled_optional: &enabled_optional,
+                                allow_untrusted,
+                                keep_saves: update.keep_saves,
+                                allow_missing_index: update.allow_missing_index,
+                                cancelled: Some(&cancelled),
+                                on_progress: Some(&on_progress),
+                            },
+                        );
+                    }
+                    store.install_mrpack(
                         pack,
-                        MrpackUpdateOptions {
-                            name: None,
+                        MrpackInstallOptions {
+                            name: Some(&target.name),
+                            group: &target.group,
+                            icon: if target.icon.is_empty() && target.origin.is_none() {
+                                "grass"
+                            } else {
+                                &target.icon
+                            },
                             managed,
                             enabled_optional: &enabled_optional,
                             allow_untrusted,
-                            keep_saves: update.keep_saves,
-                            allow_missing_index: update.allow_missing_index,
                             cancelled: Some(&cancelled),
                             on_progress: Some(&on_progress),
                         },
-                    );
-                }
-                store.install_mrpack(
-                    pack,
-                    MrpackInstallOptions {
-                        name: Some(&target.name),
-                        group: &target.group,
-                        icon: if target.icon.is_empty() && target.origin.is_none() {
-                            "grass"
-                        } else {
-                            &target.icon
-                        },
-                        managed,
-                        enabled_optional: &enabled_optional,
-                        allow_untrusted,
-                        cancelled: Some(&cancelled),
-                        on_progress: Some(&on_progress),
-                    },
-                )
+                    )
+                })
             });
             let _ = tx.send(Event::ModpackInstalled(result));
             ctx.request_repaint();
@@ -804,12 +821,12 @@ impl Launcher {
         let client = self.curseforge_client();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            let result = (|| {
+            let result = super::run_guarded(|| {
                 let files = pack.manifest.files.values().cloned().collect::<Vec<_>>();
                 let resolved = client?.resolve_pack_files(&files)?;
                 anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
                 Ok((pack, resolved))
-            })();
+            });
             let _ = tx.send(Event::FlameResolved(result));
             ctx.request_repaint();
         });
@@ -866,8 +883,8 @@ impl Launcher {
     }
 
     fn manual_acquisition(&self, files: &[FlameResolvedFile]) -> FlameManual {
-        let mods = self.store.root.join(&self.preferences.mods_folder);
-        let downloads = self.store.root.join(&self.preferences.downloads_folder);
+        let mods = self.configured_folder(&self.preferences.mods_folder, "mods");
+        let downloads = self.configured_folder(&self.preferences.downloads_folder, "downloads");
         FlameManual::new(files, mods, downloads)
     }
 
@@ -901,28 +918,32 @@ impl Launcher {
         self.modpack_install = Some(job);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
-            let enabled_optional = review.enabled_optional.into_iter().collect::<Vec<_>>();
-            let result = Store::new(root).and_then(|store| {
-                store.install_flame_pack(
-                    review.pack,
-                    &review.files,
-                    FlameInstallOptions {
-                        name: Some(&target.name),
-                        group: &target.group,
-                        icon: &target.icon,
-                        managed: match target.origin {
-                            Some(ManagedOrigin::CurseForge(origin)) => Some(origin),
-                            _ => None,
+            let result = super::run_guarded(|| {
+                let enabled_optional = review.enabled_optional.into_iter().collect::<Vec<_>>();
+                Store::new(root).and_then(|store| {
+                    store.install_flame_pack(
+                        review.pack,
+                        &review.files,
+                        FlameInstallOptions {
+                            name: Some(&target.name),
+                            group: &target.group,
+                            icon: &target.icon,
+                            managed: match target.origin {
+                                Some(ManagedOrigin::CurseForge(origin)) => Some(origin),
+                                _ => None,
+                            },
+                            enabled_optional: &enabled_optional,
+                            manual_files: &manual,
+                            skipped_blocked: &skipped,
+                            allow_untrusted: true,
+                            cancelled: Some(&cancelled),
+                            on_progress: Some(&|done, total| {
+                                progress.set(done as u64, total as u64);
+                            }),
                         },
-                        enabled_optional: &enabled_optional,
-                        manual_files: &manual,
-                        skipped_blocked: &skipped,
-                        allow_untrusted: true,
-                        cancelled: Some(&cancelled),
-                        on_progress: Some(&|done, total| progress.set(done as u64, total as u64)),
-                    },
-                    |file| curseforge::download_file(file, &cancelled, |_, _| {}),
-                )
+                        |file| curseforge::download_file(file, &cancelled, |_, _| {}),
+                    )
+                })
             });
             let _ = tx.send(Event::ModpackInstalled(result));
             ctx.request_repaint();
@@ -994,8 +1015,8 @@ impl Launcher {
                     ui,
                     &self.tx,
                     &job.cancelled,
-                    &self.store.root.join(&self.preferences.downloads_folder),
-                    &self.store.root.join(&self.preferences.mods_folder),
+                    &self.configured_folder(&self.preferences.downloads_folder, "downloads"),
+                    &self.configured_folder(&self.preferences.mods_folder, "mods"),
                 ),
                 InstallStage::InspectingLocal => {
                     ui.label("Importing instance…");
@@ -1107,12 +1128,14 @@ impl Launcher {
         self.modpack_install = Some(job);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
-            let result = archive_input::download_remote(&url, &cancelled, |done, total| {
-                progress.set(done, total)
-            })
-            .and_then(|file| {
-                anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
-                prepare_archive(file.path(), root, &target, Some(&cancelled))
+            let result = super::run_guarded(|| {
+                archive_input::download_remote(&url, &cancelled, |done, total| {
+                    progress.set(done, total)
+                })
+                .and_then(|file| {
+                    anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
+                    prepare_archive(file.path(), root, &target, Some(&cancelled))
+                })
             });
             let _ = tx.send(Event::ModpackPrepared(result));
             ctx.request_repaint();
@@ -1149,7 +1172,7 @@ impl Launcher {
         });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            let result = (|| {
+            let result = super::run_guarded(|| {
                 let archive = client?.pack_archive(project_id, file_id)?;
                 anyhow::ensure!(
                     archive.download_url.is_some(),
@@ -1159,7 +1182,7 @@ impl Launcher {
                     progress.set(done, total);
                 })?;
                 Store::prepare_flame_pack_file(file).map(PreparedArchive::CurseForge)
-            })();
+            });
             let _ = tx.send(Event::ModpackPrepared(result));
             ctx.request_repaint();
         });
@@ -1203,18 +1226,20 @@ impl Launcher {
         });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            let report = |done, total| progress.set(done, total);
-            let result = match source {
-                ModrinthUpdateSource::File(path) => Store::prepare_mrpack(&path),
-                ModrinthUpdateSource::Url(url) => {
-                    archive_input::download_remote(&url, &cancelled, report)
-                        .and_then(|file| Store::prepare_mrpack_file(file.into_file()))
+            let result = super::run_guarded(|| {
+                let report = |done, total| progress.set(done, total);
+                match source {
+                    ModrinthUpdateSource::File(path) => Store::prepare_mrpack(&path),
+                    ModrinthUpdateSource::Url(url) => {
+                        archive_input::download_remote(&url, &cancelled, report)
+                            .and_then(|file| Store::prepare_mrpack_file(file.into_file()))
+                    }
+                    ModrinthUpdateSource::Release { archive, .. } => {
+                        modrinth::download_pack_archive(&archive, &cancelled, report)
+                            .and_then(Store::prepare_mrpack_file)
+                    }
                 }
-                ModrinthUpdateSource::Release { archive, .. } => {
-                    modrinth::download_pack_archive(&archive, &cancelled, report)
-                        .and_then(Store::prepare_mrpack_file)
-                }
-            };
+            });
             let _ = tx.send(Event::ModpackPrepared(
                 result.map(PreparedArchive::Modrinth),
             ));

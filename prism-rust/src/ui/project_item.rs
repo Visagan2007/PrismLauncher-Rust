@@ -81,14 +81,15 @@ impl<'a> ProjectItem<'a> {
             let available_w = (text_max_x - text_x).max(10.0);
 
             let title_font = FontId::proportional(13.5);
+            let selected_fg = visuals.selection.stroke.color;
             let title_color = if self.selected {
-                Color32::WHITE
+                selected_fg
             } else {
                 visuals.strong_text_color()
             };
 
-            let title_single: String = self.title.lines().next().unwrap_or("").trim().to_owned();
-            let elided_title = elide_text(painter, &title_single, &title_font, available_w);
+            let title_single = self.title.lines().next().unwrap_or("").trim();
+            let elided_title = elide_text(painter, title_single, &title_font, available_w);
             painter.text(
                 pos2(text_x, rect.min.y + 10.0),
                 Align2::LEFT_TOP,
@@ -99,13 +100,18 @@ impl<'a> ProjectItem<'a> {
 
             let desc_font = FontId::proportional(11.5);
             let desc_color = if self.selected {
-                Color32::from_rgb(220, 220, 220)
+                Color32::from_rgba_unmultiplied(
+                    selected_fg.r(),
+                    selected_fg.g(),
+                    selected_fg.b(),
+                    220,
+                )
             } else {
                 visuals.weak_text_color()
             };
 
-            let desc_single: String = self.description.lines().next().unwrap_or("").trim().to_owned();
-            let elided_desc = elide_text(painter, &desc_single, &desc_font, available_w);
+            let desc_single = self.description.lines().next().unwrap_or("").trim();
+            let elided_desc = elide_text(painter, desc_single, &desc_font, available_w);
             painter.text(
                 pos2(text_x, rect.min.y + 31.0),
                 Align2::LEFT_TOP,
@@ -146,18 +152,23 @@ fn elide_text(
         return ellipsis.to_owned();
     }
 
-    let mut best = String::new();
-    for (i, _) in text.char_indices() {
-        let sub = &text[..i];
+    let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let mut lo = 0_usize;
+    let mut hi = boundaries.len();
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        let sub = &text[..boundaries[mid]];
         let w = painter
             .layout_no_wrap(sub.to_owned(), font_id.clone(), Color32::WHITE)
             .rect
             .width();
-        if w > target_w {
-            break;
+        if w <= target_w {
+            lo = mid;
+        } else {
+            hi = mid;
         }
-        best = sub.to_owned();
     }
+    let mut best = text[..boundaries[lo]].to_owned();
     best.push('…');
     best
 }

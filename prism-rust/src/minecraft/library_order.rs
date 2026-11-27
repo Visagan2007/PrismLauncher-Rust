@@ -168,12 +168,45 @@ fn is_digit(unit: u16) -> bool {
     index != 0 && unit - ZEROES[index - 1] < 10
 }
 
+enum Utf16Buffer {
+    Stack([u16; 64], usize),
+    Heap(Vec<u16>),
+}
+
+impl Utf16Buffer {
+    fn from_str(text: &str) -> Self {
+        let mut stack = [0_u16; 64];
+        let mut count = 0;
+        let mut iter = text.encode_utf16();
+        while let Some(unit) = iter.next() {
+            if count < stack.len() {
+                stack[count] = unit;
+                count += 1;
+            } else {
+                let mut heap = Vec::with_capacity(stack.len() + 16);
+                heap.extend_from_slice(&stack);
+                heap.push(unit);
+                heap.extend(iter);
+                return Self::Heap(heap);
+            }
+        }
+        Self::Stack(stack, count)
+    }
+
+    fn as_slice(&self) -> &[u16] {
+        match self {
+            Self::Stack(buf, len) => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
 /// Compare using the same FlexVer variant as Prism's Version class.
 pub(super) fn compare_versions(left: &str, right: &str) -> Ordering {
-    let left: Vec<_> = left.encode_utf16().collect();
-    let right: Vec<_> = right.encode_utf16().collect();
-    let mut left = VersionSections(&left);
-    let mut right = VersionSections(&right);
+    let left_buf = Utf16Buffer::from_str(left);
+    let right_buf = Utf16Buffer::from_str(right);
+    let mut left = VersionSections(left_buf.as_slice());
+    let mut right = VersionSections(right_buf.as_slice());
     loop {
         let ordering = match (left.next(), right.next()) {
             (Some(left), Some(right)) => {

@@ -1,0 +1,210 @@
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+};
+use tempfile::NamedTempFile;
+
+pub(crate) const CONFIG: &str = "instance.cfg";
+/// Largest text/JSON file we are willing to load into memory.
+pub(super) const MAX_TEXT_FILE: u64 = 32 * 1024 * 1024;
+
+pub(super) struct Ini {
+    pub(super) lines: Vec<String>,
+}
+
+impl Ini {
+    pub(super) fn new(source: &str) -> Self {
+        Self {
+            lines: source
+                .trim_start_matches('\u{feff}')
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    fn index(&self, key: &str) -> Option<usize> {
+        let mut general = true;
+        let mut found = None;
+        for (index, line) in self.lines.iter().enumerate() {
+            let line = line.trim_start_matches('\u{feff}').trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                general = line == "[General]";
+            } else if general
+                && line
+                    .split_once('=')
+                    .is_some_and(|(candidate, _)| candidate.trim() == key)
+            {
+                found = Some(index);
+            }
+        }
+        found
+    }
+
+    pub(super) fn get(&self, key: &str) -> Option<String> {
+        let index = self.index(key)?;
+        let (_, value) = self.lines[index].split_once('=')?;
+        Some(unquote_ini(value.trim()))
+    }
+
+    pub(super) fn boolean(&self, key: &str) -> Option<bool> {
+        match self.get(key)?.to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(super) fn enabled(&self, key: &str) -> bool {
+        self.boolean(key).unwrap_or_default()
+    }
+
+    pub(super) fn memory(&self, key: &str, alias: &str) -> Result<Option<u32>> {
+        self.get(key)
+            .or_else(|| self.get(alias))
+            .map(|value| {
+                value
+                    .parse()
+                    .with_context(|| format!("Invalid memory setting {key}"))
+            })
+            .transpose()
+    }
+
+    pub(super) fn set(&mut self, key: &str, value: &str) {
+        let line = format!("{key}={}", quote_ini(value));
+        if let Some(index) = self.index(key) {
+            self.lines[index] = line;
+        } else if let Some(index) = self
+            .lines
+            .iter()
+            .position(|text| text.trim() == "[General]")
+        {
+            self.lines.insert(index + 1, line);
+        } else {
+            self.lines.insert(0, line);
+        }
+    }
+
+    pub(super) fn remove(&mut self, key: &str) {
+        let mut general = true;
+        self.lines.retain(|line| {
+            let line = line.trim_start_matches('\u{feff}').trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                general = line == "[General]";
+                true
+            } else {
+                !general
+                    || !line
+                        .split_once('=')
+                        .is_some_and(|(candidate, _)| candidate.trim() == key)
+            }
+        });
+    }
+}
+
+fn unquote_ini(value: &str) -> String {
+    let value = value
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+        .unwrap_or(value);
+    let value = value.strip_prefix("@@").map_or(value, |_| &value[1..]);
+    let mut unescaped = String::new();
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            unescaped.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => unescaped.push('\n'),
+            Some('r') => unescaped.push('\r'),
+            Some('t') => unescaped.push('\t'),
+            Some(escaped) => unescaped.push(escaped),
+            None => unescaped.push('\\'),
+        }
+    }
+    unescaped
+}
+
+pub(super) fn quote_ini(value: &str) -> String {
+    let mut escaped = String::new();
+    if value.starts_with('@') {
+        escaped.push('@');
+    }
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other => escaped.push(other),
+        }
+    }
+    if value.trim() != value || value.contains(['"', ',', ';', '=']) {
+        format!("\"{escaped}\"")
+    } else {
+        escaped
+    }
+}
+
+pub(super) fn write_config_value(directory: &Path, key: &str, value: &str) -> Result<()> {
+    let path = directory.join(CONFIG);
+    let mut ini = read_config(directory)?;
+    ini.set(key, value);
+    write_atomic(&path, (ini.lines.join("\n") + "\n").as_bytes())
+}
+
+pub(super) fn read_config(directory: &Path) -> Result<Ini> {
+    let config = read_optional(&directory.join(CONFIG))?
+        .with_context(|| format!("Missing {CONFIG} in {}", directory.display()))?;
+    Ok(Ini::new(&config))
+}
+
+pub(super) fn read_optional(path: &Path) -> Result<Option<String>> {
+    let length = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file(),
+                "Expected a regular file at {}",
+                path.display()
+            );
+            ensure!(
+                meta.len() <= MAX_TEXT_FILE,
+                "{} is too large to read ({} bytes)",
+                path.display(),
+                meta.len()
+            );
+            meta.len()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    // Bound the read itself as well, in case the file grows after the check.
+    let mut text = String::with_capacity(length as usize);
+    File::open(path)
+        .and_then(|file| file.take(MAX_TEXT_FILE + 1).read_to_string(&mut text))
+        .with_context(|| format!("Read {}", path.display()))?;
+    ensure!(
+        text.len() as u64 <= MAX_TEXT_FILE,
+        "{} is too large to read",
+        path.display()
+    );
+    Ok(Some(text))
+}
+
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut temp = NamedTempFile::new_in(path.parent().context("No parent directory")?)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    // `NamedTempFile` is created private (0600); keep the mode of the file we replace.
+    #[cfg(unix)]
+    if let Ok(existing) = fs::metadata(path) {
+        let _ = temp.as_file().set_permissions(existing.permissions());
+    }
+    temp.persist(path)
+        .with_context(|| format!("Write {}", path.display()))?;
+    Ok(())
+}

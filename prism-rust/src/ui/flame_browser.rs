@@ -1,6 +1,6 @@
-use std::collections::HashMap;
 use std::time::Instant;
 
+use super::browser_ui::{IconCache, insert_icon_request};
 use super::modpack_browser::{Request, SEARCH_DELAY, spawn_request, toggle_filter};
 use super::{Arc, Context, Event, Result, Ui, egui, mpsc, pressed_enter};
 use crate::curseforge::{
@@ -8,11 +8,10 @@ use crate::curseforge::{
     FlameSort, FlameVersion,
 };
 
-#[allow(clippy::large_enum_variant)]
 pub(super) enum FlameBrowserEvent {
     Search(u64, Result<FlameSearchPage>),
     Versions(u64, Result<Vec<FlameVersion>>),
-    Details(u64, Result<FlameSearchItem>),
+    Details(u64, Result<Box<FlameSearchItem>>),
     Categories(u64, Result<Vec<FlameCategory>>),
     Icon(String, u64, Result<image::RgbaImage>),
 }
@@ -38,7 +37,7 @@ pub(super) struct FlameBrowser {
     offset: usize,
     next_offset: Option<usize>,
     selection: Option<Selection>,
-    icons: HashMap<String, Request<egui::TextureHandle>>,
+    icons: IconCache<String, Request<egui::TextureHandle>>,
 }
 
 impl FlameBrowser {
@@ -57,7 +56,7 @@ impl FlameBrowser {
             offset: 0,
             next_offset: None,
             selection: None,
-            icons: HashMap::new(),
+            icons: IconCache::default(),
         }
     }
 
@@ -79,7 +78,7 @@ impl FlameBrowser {
             .ready()
             .unwrap_or(&self.packs[selection.index]);
         let url = pack.logo.as_ref().and_then(|logo| logo.download_url())?;
-        self.icons.get(url).and_then(Request::ready)
+        self.icons.peek(url).and_then(Request::ready)
     }
 
     pub(super) fn receive(
@@ -118,12 +117,16 @@ impl FlameBrowser {
             }
             FlameBrowserEvent::Details(id, result) => {
                 if let Some(selection) = &mut self.selection {
-                    selection.details.receive(id, result);
+                    selection.details.receive(id, result.map(|item| *item));
                 }
             }
             FlameBrowserEvent::Categories(id, result) => self.categories.receive(id, result),
             FlameBrowserEvent::Icon(url, id, result) => {
-                if let Some(request) = self.icons.get_mut(&url) {
+                let matches_pending = matches!(
+                    self.icons.peek(&url),
+                    Some(Request::Loading(expected)) if *expected == id
+                );
+                if matches_pending && let Some(request) = self.icons.get_mut(&url) {
                     request.receive(
                         id,
                         result.map(|rgba| {
@@ -260,7 +263,8 @@ impl FlameBrowser {
             .filter(|state| matches!(state, Request::Loading(_)))
             .count();
         for url in icons.into_iter().take(4_usize.saturating_sub(active_icons)) {
-            self.icons.entry(url.clone()).or_insert_with(|| {
+            let key = url.clone();
+            insert_icon_request(&mut self.icons, key, || {
                 spawn_request(&ctx, tx, move |id| {
                     let icon = curseforge::pack_icon(&url)
                         .map(|rgba| image::imageops::thumbnail(&rgba, 96, 96));
@@ -279,6 +283,7 @@ impl FlameBrowser {
             let immediate = self.query.is_none() || settings_changed;
             self.query = Some(query.clone());
             self.packs.clear();
+            self.icons.clear();
             self.selection = None;
             self.search = Request::Idle;
             self.next_offset = None;
@@ -303,6 +308,7 @@ impl FlameBrowser {
     fn start_search(&mut self, ctx: &Context, tx: &mpsc::Sender<Event>, offset: usize) {
         if offset == 0 {
             self.packs.clear();
+            self.icons.clear();
             self.selection = None;
             self.next_offset = None;
         }
@@ -324,7 +330,10 @@ impl FlameBrowser {
         let project = self.packs[index].id;
         let client = self.client.clone();
         let details = spawn_request(ctx, tx, move |id| {
-            Event::FlameBrowser(FlameBrowserEvent::Details(id, client.pack_details(project)))
+            Event::FlameBrowser(FlameBrowserEvent::Details(
+                id,
+                client.pack_details(project).map(Box::new),
+            ))
         });
         let versions = self.request_versions(ctx, tx, project);
         self.selection = Some(Selection {
@@ -352,7 +361,7 @@ impl FlameBrowser {
     }
 
     fn project_rows(
-        &self,
+        &mut self,
         ui: &mut Ui,
         picked: &mut Option<usize>,
         visible_icons: &mut Vec<String>,
@@ -364,7 +373,7 @@ impl FlameBrowser {
                 .is_some_and(|selection| selection.index == index);
             let url = pack.logo.as_ref().and_then(|logo| logo.download_url());
             let icon = url
-                .and_then(|url| self.icons.get(url))
+                .and_then(|url| self.icons.peek(url))
                 .and_then(Request::ready);
             let item = super::ProjectItem::new(
                 &pack.name,
@@ -378,9 +387,13 @@ impl FlameBrowser {
                 *picked = Some(index);
             }
             if ui.is_rect_visible(row.rect)
-                && let Some(url) = url.filter(|url| !self.icons.contains_key(*url))
+                && let Some(url) = url
             {
-                visible_icons.push(url.to_owned());
+                if !self.icons.contains_key(url) {
+                    visible_icons.push(url.to_owned());
+                } else {
+                    let _ = self.icons.get(url);
+                }
             }
         }
     }
@@ -389,10 +402,20 @@ impl FlameBrowser {
         let Some(selection) = &self.selection else {
             return;
         };
-        let pack = selection
+        if let Request::Failed(error) = &selection.details {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Failed to load full pack details: {error}"),
+            );
+            ui.separator();
+        }
+        let Some(pack) = selection
             .details
             .ready()
-            .unwrap_or(&self.packs[selection.index]);
+            .or_else(|| self.packs.get(selection.index))
+        else {
+            return;
+        };
         if let Some(url) = safe_link(pack.links.website_url.as_deref()) {
             ui.hyperlink_to(&pack.name, url);
         } else {
@@ -453,8 +476,12 @@ impl FlameBrowser {
                 );
             }
             Request::Ready(versions) => {
+                let selected_label = versions
+                    .get(selection.version)
+                    .map(FlameVersion::display_name)
+                    .unwrap_or_default();
                 egui::ComboBox::from_id_salt("flame_versions")
-                    .selected_text(versions[selection.version].display_name())
+                    .selected_text(selected_label)
                     .width(combo_w)
                     .truncate()
                     .icon(super::browser_ui::combo_chevron_icon)
@@ -477,9 +504,11 @@ impl FlameBrowser {
                 );
             }
             Request::Failed(error) => {
-                if ui.button("Retry versions").on_hover_text(error).clicked() {
-                    let index = selection.index;
-                    let request = self.request_versions(&ctx, tx, self.packs[index].id);
+                if ui.button("Retry versions").on_hover_text(error).clicked()
+                    && let Some(pack) = self.packs.get(selection.index)
+                {
+                    let project = pack.id;
+                    let request = self.request_versions(&ctx, tx, project);
                     if let Some(selection) = &mut self.selection {
                         selection.versions = request;
                         selection.version = 0;

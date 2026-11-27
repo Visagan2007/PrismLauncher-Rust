@@ -132,8 +132,8 @@ impl Store {
                 fs::remove_file(file)?;
             }
         }
-        for path in snapshot_directory(&overlay_game, options.cancelled)?.into_keys() {
-            if protected_save(&path, &options) || !overlay_game.join(&path).is_file() {
+        for path in collect_relative_files(&overlay_game, options.cancelled)? {
+            if protected_save(&path, &options) {
                 continue;
             }
             let target = game.join(&path);
@@ -268,7 +268,7 @@ fn old_files(
 ) -> Result<(BTreeSet<PathBuf>, BTreeMap<String, PathBuf>)> {
     let mut obsolete = BTreeSet::new();
     let mut reusable = BTreeMap::new();
-    for item in prepare_downloads(index.files)? {
+    for item in prepare_downloads_with_link_check(index.files, false)? {
         let other_path = item
             .path
             .strip_suffix(".disabled")
@@ -336,6 +336,38 @@ fn content_digest(
         digest.update(&buffer[..count]);
     }
     Ok(digest.finalize())
+}
+
+fn collect_relative_files(
+    root: &Path,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut directories = vec![PathBuf::new()];
+    while let Some(directory) = directories.pop() {
+        check_cancelled(cancelled)?;
+        let dir_path = root.join(&directory);
+        let Ok(entries) = fs::read_dir(&dir_path) else {
+            if !dir_path.exists() {
+                continue;
+            }
+            return Err(anyhow::anyhow!(
+                "Could not read instance directory {}",
+                dir_path.display()
+            ));
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = directory.join(entry.file_name());
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                directories.push(path);
+            } else if file_type.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
 }
 
 fn snapshot_directory(

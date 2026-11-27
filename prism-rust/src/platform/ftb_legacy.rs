@@ -2,14 +2,16 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
     StatusCode, Url,
     blocking::{Client, Response},
-    header, redirect,
+    redirect,
 };
-use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering as AtomicOrdering},
+};
 use std::time::Duration;
 
 fn cdn_base() -> String {
@@ -39,7 +41,6 @@ impl LegacyFtbKind {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct LegacyFtbPack {
     pub name: String,
@@ -47,7 +48,6 @@ pub(crate) struct LegacyFtbPack {
     pub author: String,
     pub minecraft: String,
     pub logo: String,
-    pub current_version: String,
     pub directory: String,
     pub archive: String,
     pub mods: Vec<String>,
@@ -55,11 +55,10 @@ pub(crate) struct LegacyFtbPack {
     pub kind: LegacyFtbKind,
     pub private_code: Option<String>,
     pub broken: bool,
-    pub bugged: bool,
 }
 
 impl LegacyFtbPack {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn icon_key(&self) -> String {
         if !valid_segment(&self.logo) {
             return "ftb_logo".into();
@@ -123,53 +122,10 @@ pub(crate) fn catalog_view<'a>(
         })
         .collect();
     result.sort_by(|a, b| match sort {
-        LegacyFtbSort::GameVersion => compare_game_versions(&b.minecraft, &a.minecraft),
-        LegacyFtbSort::Name => natural_compare(&a.name, &b.name),
+        LegacyFtbSort::GameVersion => super::compare_game_versions(&b.minecraft, &a.minecraft),
+        LegacyFtbSort::Name => super::natural_compare(&a.name, &b.name),
     });
     result
-}
-
-fn compare_game_versions(a: &str, b: &str) -> Ordering {
-    let a = a.split('+').next().unwrap_or_default();
-    let b = b.split('+').next().unwrap_or_default();
-    let (version_a, suffix_a) = a.split_once(['-', ' ']).unwrap_or((a, ""));
-    let (version_b, suffix_b) = b.split_once(['-', ' ']).unwrap_or((b, ""));
-    natural_compare(version_a, version_b)
-        .then_with(|| suffix_a.is_empty().cmp(&suffix_b.is_empty()))
-        .then_with(|| natural_compare(suffix_a, suffix_b))
-}
-
-fn natural_compare(mut a: &str, mut b: &str) -> Ordering {
-    let original = (a, b);
-    loop {
-        a = a.trim_start();
-        b = b.trim_start();
-        let (left, right) = match (a.chars().next(), b.chars().next()) {
-            (Some(left), Some(right)) => (left, right),
-            (left, right) => return left.cmp(&right).then_with(|| original.0.cmp(original.1)),
-        };
-        if left.is_ascii_digit() && right.is_ascii_digit() {
-            let size_a = a.bytes().take_while(u8::is_ascii_digit).count();
-            let size_b = b.bytes().take_while(u8::is_ascii_digit).count();
-            let number_a = a[..size_a].trim_start_matches('0');
-            let number_b = b[..size_b].trim_start_matches('0');
-            let order = number_a
-                .len()
-                .cmp(&number_b.len())
-                .then_with(|| number_a.cmp(number_b));
-            if order != Ordering::Equal {
-                return order;
-            }
-            a = &a[size_a..];
-            b = &b[size_b..];
-        } else {
-            if left != right {
-                return left.cmp(&right);
-            }
-            a = &a[left.len_utf8()..];
-            b = &b[right.len_utf8()..];
-        }
-    }
 }
 
 pub(crate) fn fetch_lists() -> Result<LegacyFtbLists> {
@@ -241,17 +197,13 @@ fn parse_list(
         .map(|node| {
             let field = |name| node.attribute(name).unwrap_or_default();
             let current_version = field("version").to_owned();
-            let mut versions = Vec::new();
-            let mut bugged = false;
-            for version in field("oldVersions").split(';') {
-                if version.is_empty() {
-                    bugged = true;
-                } else {
-                    versions.push(version.to_owned());
-                }
-            }
+            let mut versions: Vec<String> = field("oldVersions")
+                .split(';')
+                .filter(|version| !version.is_empty())
+                .map(str::to_owned)
+                .collect();
             if !current_version.is_empty() && !versions.contains(&current_version) {
-                versions.push(current_version.clone());
+                versions.push(current_version);
             }
             LegacyFtbPack {
                 name: field("name").to_owned(),
@@ -261,9 +213,7 @@ fn parse_list(
                 logo: field("logo").to_owned(),
                 directory: field("dir").to_owned(),
                 archive: field("url").to_owned(),
-                current_version,
                 broken: versions.is_empty(),
-                bugged,
                 versions,
                 mods: field("mods")
                     .split(';')
@@ -334,7 +284,7 @@ fn path_from(base: &Url, segments: &[&str]) -> Result<Url> {
     Ok(url)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn archive_url(pack: &LegacyFtbPack, version: &str) -> Result<Url> {
     archive_from(&Url::parse(&cdn_base())?, pack, version)
 }
@@ -397,22 +347,31 @@ fn download_from(
         "Download FTB Legacy archive",
         Duration::from_secs(300),
     )?;
+    const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
     let expected_size = response.content_length();
+    ensure!(
+        expected_size.is_none_or(|expected| expected <= MAX_ARCHIVE_BYTES),
+        "FTB Legacy archive exceeds the {MAX_ARCHIVE_BYTES}-byte size limit"
+    );
     let mut file = tempfile::tempfile().context("Stage FTB Legacy archive")?;
     let mut buffer = [0; 64 * 1024];
     let mut size = 0_u64;
     loop {
         check_cancelled()?;
         on_progress(size, expected_size.unwrap_or(0));
-        let count = response
-            .read(&mut buffer)
-            .map_err(|_| anyhow::anyhow!("Could not read the FTB Legacy archive response"))?;
-        if count == 0 {
-            break;
-        }
+        let count = match response.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => anyhow::bail!("Could not read the FTB Legacy archive response"),
+        };
         size = size
             .checked_add(count as u64)
             .context("FTB Legacy archive size overflow")?;
+        ensure!(
+            size <= MAX_ARCHIVE_BYTES,
+            "FTB Legacy archive exceeds the {MAX_ARCHIVE_BYTES}-byte size limit"
+        );
         ensure!(
             expected_size.is_none_or(|expected| size <= expected),
             "FTB Legacy archive exceeds its declared size"
@@ -437,43 +396,49 @@ pub(crate) fn pack_icon(pack: &LegacyFtbPack) -> Result<image::RgbaImage> {
         "Load FTB Legacy artwork",
         MAX_ART_BYTES,
     )?;
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    ensure!(
-        matches!(
-            reader.format(),
-            Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
-        ),
-        "Unsupported FTB Legacy artwork format"
-    );
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(1024);
-    limits.max_image_height = Some(1024);
-    limits.max_alloc = Some(16 * 1024 * 1024);
-    reader.limits(limits);
-    Ok(reader
-        .decode()
-        .context("Decode FTB Legacy artwork")?
-        .into_rgba8())
+    super::decode_icon(
+        &bytes,
+        &[
+            image::ImageFormat::Png,
+            image::ImageFormat::Jpeg,
+            image::ImageFormat::WebP,
+        ],
+        "FTB Legacy artwork",
+    )
 }
 
+type LegacyClientSlot = Option<(u64, Url, Client)>;
+static LEGACY_CLIENT: Mutex<LegacyClientSlot> = Mutex::new(None);
+
 fn client(base: &Url) -> Result<Client> {
-    let base = base.clone();
-    Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .referer(false)
-        .redirect(redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() < 5 && allows_redirect(&base, attempt.url()) {
-                attempt.follow()
-            } else {
-                attempt.error(
-                    "FTB Legacy redirect left its download source or exceeded the redirect limit",
-                )
-            }
-        }))
-        .user_agent(crate::build_config::user_agent())
-        .build()
-        .context("Set up the FTB Legacy client")
+    let generation = crate::system::http::config_generation();
+    let mut guard = LEGACY_CLIENT
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some((cached_gen, cached_base, cached)) = guard.as_ref()
+        && *cached_gen == generation
+        && cached_base == base
+    {
+        return Ok(cached.clone());
+    }
+    let scope = base.clone();
+    let built = crate::system::http::client_builder(
+        crate::system::http::configured_timeout().max(Duration::from_secs(30)),
+    )?
+    .referer(false)
+    .redirect(redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() < 5 && allows_redirect(&scope, attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error(
+                "FTB Legacy redirect left its download source or exceeded the redirect limit",
+            )
+        }
+    }))
+    .build()
+    .context("Set up the FTB Legacy client")?;
+    *guard = Some((generation, base.clone(), built.clone()));
+    Ok(built)
 }
 
 fn allows_redirect(base: &Url, url: &Url) -> bool {
@@ -492,10 +457,7 @@ fn send(client: &Client, url: Url, action: &str, timeout: Duration) -> Result<Re
         .with_context(|| action.to_owned())?;
     let status = response.status();
     if status == StatusCode::TOO_MANY_REQUESTS
-        && let Some(seconds) = response
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        && let Some(seconds) = super::parse_retry_after(response.headers())
     {
         bail!("{action} was rate limited. Retry after {seconds} seconds.");
     }
@@ -508,22 +470,8 @@ fn send(client: &Client, url: Url, action: &str, timeout: Duration) -> Result<Re
 
 fn get_bytes(client: &Client, url: Url, action: &str, limit: u64) -> Result<Vec<u8>> {
     let response = send(client, url, action, Duration::from_secs(30))?;
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|length| length <= limit),
-        "FTB Legacy response exceeds the size limit"
-    );
-    let mut bytes = Vec::new();
-    response
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("Could not read the FTB Legacy response"))?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "FTB Legacy response exceeds the size limit"
-    );
-    Ok(bytes)
+    crate::system::http::read_limited_bytes(response, limit, None)
+        .context("Could not read the FTB Legacy response")
 }
 
 #[cfg(test)]
@@ -579,9 +527,7 @@ mod tests {
         assert_eq!(packs[0].description, "Config & content");
         assert_eq!(packs[0].mods, ["Mod A", "Mod B"]);
         assert_eq!(packs[0].author, "Fixture");
-        assert_eq!(packs[0].current_version, "2.0");
         assert_eq!(packs[0].icon_key(), "ftb_pack");
-        assert!(packs[0].bugged && packs[1].bugged);
         assert_eq!(packs[1].versions, ["1.2.3"]);
         assert!(packs[2].broken);
         packs.extend(parse_list(

@@ -135,76 +135,82 @@ pub(crate) fn merge_local_jar_mods(
     check_merge_cancelled(cancelled)?;
     let mut temporary =
         tempfile::NamedTempFile::new_in(output.parent().context("Invalid client jar path")?)?;
-    let mut out = ZipWriter::new(temporary.as_file_mut());
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let mut used = HashSet::new();
-    let mut buffer = [0; 64 * 1024];
-    let mut input_bytes = 0;
-    let mut entries = 0;
-    let mut expanded_bytes = 0;
-    // Prism's MMCZip visits the last component first. The first archive to
-    // contribute a given name owns it. Only the base jar loses META-INF paths.
-    for (path, base) in paths
-        .iter()
-        .rev()
-        .map(|path| (path.as_path(), false))
-        .chain([(client, true)])
     {
-        check_merge_cancelled(cancelled)?;
-        let source = fs::symlink_metadata(path)
-            .with_context(|| format!("Inspect Minecraft jar archive {}", path.display()))?;
-        ensure!(
-            source.is_file(),
-            "Minecraft jar archive must be a regular file"
-        );
-        let file = File::open(path)
-            .with_context(|| format!("Open Minecraft jar archive {}", path.display()))?;
-        let metadata = file.metadata()?;
-        ensure!(
-            metadata.is_file(),
-            "Minecraft jar archive must be a regular file"
-        );
-        ensure!(
-            metadata.len() <= MAX_ARCHIVE_BYTES && metadata.len() <= MAX_INPUT_BYTES - input_bytes,
-            "Minecraft jar archives exceed their input size limit"
-        );
-        input_bytes += metadata.len();
-        let mut archive = ZipArchive::new(BufReader::new(file))
-            .with_context(|| format!("Read Minecraft jar archive {}", path.display()))?;
-        ensure!(
-            archive.len() <= MAX_ENTRIES - entries,
-            "Minecraft jar archives contain too many entries"
-        );
-        entries += archive.len();
-        for index in 0..archive.len() {
+        let mut out = ZipWriter::new(std::io::BufWriter::new(temporary.as_file_mut()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let mut used = HashSet::new();
+        let mut buffer = [0; 64 * 1024];
+        let mut input_bytes = 0;
+        let mut entries = 0;
+        let mut expanded_bytes = 0;
+        // Prism's MMCZip visits the last component first. The first archive to
+        // contribute a given name owns it. Only the base jar loses META-INF paths.
+        for (path, base) in paths
+            .iter()
+            .rev()
+            .map(|path| (path.as_path(), false))
+            .chain([(client, true)])
+        {
             check_merge_cancelled(cancelled)?;
-            let entry = archive.by_index_raw(index)?;
+            let source = fs::symlink_metadata(path)
+                .with_context(|| format!("Inspect Minecraft jar archive {}", path.display()))?;
             ensure!(
-                entry.name().len() <= MAX_ENTRY_NAME_BYTES,
-                "Minecraft jar entry name is too long"
+                source.is_file(),
+                "Minecraft jar archive must be a regular file"
             );
-            safe_zip_path(&entry)?;
-            let name = entry.name().to_owned();
-            if (base && name.contains("META-INF")) || !used.insert(name.clone()) {
-                continue;
-            }
-            if entry.is_dir() {
-                out.add_directory(name, options)?;
-            } else {
-                let size = entry.size();
+            let file = File::open(path)
+                .with_context(|| format!("Open Minecraft jar archive {}", path.display()))?;
+            let metadata = file.metadata()?;
+            ensure!(
+                metadata.is_file(),
+                "Minecraft jar archive must be a regular file"
+            );
+            ensure!(
+                metadata.len() <= MAX_ARCHIVE_BYTES
+                    && metadata.len() <= MAX_INPUT_BYTES - input_bytes,
+                "Minecraft jar archives exceed their input size limit"
+            );
+            input_bytes += metadata.len();
+            let mut archive = ZipArchive::new(BufReader::new(file))
+                .with_context(|| format!("Read Minecraft jar archive {}", path.display()))?;
+            ensure!(
+                archive.len() <= MAX_ENTRIES - entries,
+                "Minecraft jar archives contain too many entries"
+            );
+            entries += archive.len();
+            for index in 0..archive.len() {
+                check_merge_cancelled(cancelled)?;
+                let entry = archive.by_index_raw(index)?;
                 ensure!(
-                    size <= MAX_ENTRY_BYTES && size <= MAX_EXPANDED_BYTES - expanded_bytes,
-                    "Minecraft jar entry {name} exceeds the expanded size limit"
+                    entry.name().len() <= MAX_ENTRY_NAME_BYTES,
+                    "Minecraft jar entry name is too long"
                 );
-                expanded_bytes += size;
-                drop(entry);
-                let entry = archive.by_index(index)?;
-                out.start_file(name, options)?;
-                copy_jar_entry(entry, &mut out, size, &mut buffer, cancelled)?;
+                safe_zip_path(&entry)?;
+                let raw = entry.name();
+                if (base && raw.contains("META-INF")) || used.contains(raw) {
+                    continue;
+                }
+                let name = raw.to_owned();
+                used.insert(name.clone());
+                if entry.is_dir() {
+                    out.add_directory(name, options)?;
+                } else {
+                    let size = entry.size();
+                    ensure!(
+                        size <= MAX_ENTRY_BYTES && size <= MAX_EXPANDED_BYTES - expanded_bytes,
+                        "Minecraft jar entry {name} exceeds the expanded size limit"
+                    );
+                    expanded_bytes += size;
+                    drop(entry);
+                    let entry = archive.by_index(index)?;
+                    out.start_file(name, options)?;
+                    copy_jar_entry(entry, &mut out, size, &mut buffer, cancelled)?;
+                }
             }
         }
+        let mut writer = out.finish()?;
+        writer.flush()?;
     }
-    out.finish()?;
     check_merge_cancelled(cancelled)?;
     temporary.persist_noclobber(output)?;
     Ok(())

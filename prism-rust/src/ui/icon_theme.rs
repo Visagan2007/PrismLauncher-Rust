@@ -29,12 +29,18 @@ impl IconTheme {
 type ThemeGlyph = (&'static str, &'static [u8], &'static [u8]);
 
 macro_rules! theme_glyphs {
-    ($($key:literal),+ $(,)?) => {
-        &[$((
+    (@entry $key:literal) => {
+        theme_glyphs!(@entry $key => $key)
+    };
+    (@entry $key:literal => $file:literal) => {
+        (
             $key,
-            include_bytes!(concat!("../../assets/icon-themes/flat/", $key, ".svg")),
-            include_bytes!(concat!("../../assets/icon-themes/flat_white/", $key, ".svg")),
-        )),+]
+            include_bytes!(concat!("../../assets/icon-themes/flat/", $file, ".svg")),
+            include_bytes!(concat!("../../assets/icon-themes/flat_white/", $file, ".svg")),
+        )
+    };
+    ($($key:literal $(=> $file:literal)?),+ $(,)?) => {
+        &[$(theme_glyphs!(@entry $key $(=> $file)?)),+]
     };
 }
 
@@ -52,7 +58,7 @@ const GLYPHS: &[ThemeGlyph] = theme_glyphs![
     "externaltools",
     "export",
     "help",
-    "instance-settings",
+    "instance-settings" => "settings",
     "java",
     "language",
     "launch",
@@ -85,6 +91,25 @@ const GLYPHS: &[ThemeGlyph] = theme_glyphs![
 mod tests {
     use super::*;
     use crate::ui::{Artwork, Context, Launcher, Preferences, Store};
+    use std::collections::HashMap;
+
+    #[test]
+    fn instance_settings_aliases_settings_across_themes() {
+        for theme in [IconTheme::Flat, IconTheme::FlatWhite] {
+            let glyphs: HashMap<&'static str, &'static [u8]> = theme.glyphs().collect();
+            let settings = glyphs
+                .get("settings")
+                .copied()
+                .expect("theme should define settings");
+            let instance_settings = glyphs
+                .get("instance-settings")
+                .copied()
+                .expect("theme should define instance-settings");
+            assert!(!settings.is_empty());
+            assert_eq!(instance_settings, settings);
+        }
+        assert!(IconTheme::Colored.glyphs().next().is_none());
+    }
 
     #[test]
     fn flat_themes_render_their_glyphs_and_preserve_other_artwork() {
@@ -101,6 +126,7 @@ mod tests {
         .map(|key| (key, artwork.glyphs[key].id()));
         let base_new = artwork.glyphs["new"].id();
         let base_cat = artwork.glyphs["cat"].id();
+        let base_instance_settings = artwork.glyphs["instance-settings"].id();
         let mut previous_new = base_new;
 
         for (name, theme) in [
@@ -127,6 +153,10 @@ mod tests {
         artwork.set_icon_theme(&ctx, "Simple (Colored)");
         assert_eq!(artwork.glyphs["new"].id(), base_new);
         assert_eq!(artwork.glyphs["cat"].id(), base_cat);
+        assert_eq!(
+            artwork.glyphs["instance-settings"].id(),
+            base_instance_settings
+        );
     }
 
     #[test]

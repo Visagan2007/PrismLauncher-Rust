@@ -1,10 +1,11 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     path::Path,
 };
 
 use crate::ftb_legacy::{self, LegacyFtbKind, LegacyFtbLists, LegacyFtbPack, LegacyFtbSort};
 
+use super::browser_ui::{IconCache, insert_icon_request};
 use super::managed_pack::plain_html;
 use super::modpack_browser::{Request, spawn_request};
 use super::{Event, Result, Ui, egui, mpsc};
@@ -12,7 +13,7 @@ use super::{Event, Result, Ui, egui, mpsc};
 pub(super) enum LegacyFtbBrowserEvent {
     Catalog(u64, Result<LegacyFtbLists>),
     Private(u64, Result<Vec<LegacyFtbPack>>),
-    Icon(u64, Result<egui::TextureHandle>),
+    Icon(u64, Result<(String, image::RgbaImage)>),
 }
 
 struct SelectedPack {
@@ -48,7 +49,7 @@ enum PrivateDialog {
 #[derive(Default)]
 pub(super) struct LegacyFtbBrowser {
     catalog: Request<LegacyFtbLists>,
-    icons: HashMap<String, Request<egui::TextureHandle>>,
+    icons: IconCache<String, Request<egui::TextureHandle>>,
     active: LegacyFtbKind,
     sort: LegacyFtbSort,
     selected: Option<SelectedPack>,
@@ -66,17 +67,31 @@ impl LegacyFtbBrowser {
         let selected = self.selected.as_ref()?;
         let packs = active_packs(&self.catalog, &self.private_packs, self.active);
         let pack = packs.iter().find(|pack| selected.matches(pack))?;
-        self.icons.get(&pack.logo).and_then(Request::ready)
+        self.icons.peek(&pack.logo).and_then(Request::ready)
     }
 
-    pub(super) fn apply_event(&mut self, event: LegacyFtbBrowserEvent) {
+    pub(super) fn apply_event(&mut self, event: LegacyFtbBrowserEvent, ctx: &egui::Context) {
         match event {
             LegacyFtbBrowserEvent::Catalog(id, result) => self.catalog.receive(id, result),
             LegacyFtbBrowserEvent::Icon(id, result) => {
                 if let Some(request) = self.icons.values_mut().find(
                     |request| matches!(request, Request::Loading(expected) if *expected == id),
                 ) {
-                    request.receive(id, result);
+                    request.receive(
+                        id,
+                        result.map(|(logo, image)| {
+                            let dimensions = [image.width() as usize, image.height() as usize];
+                            let pixels = egui::ColorImage::from_rgba_unmultiplied(
+                                dimensions,
+                                image.as_raw(),
+                            );
+                            ctx.load_texture(
+                                format!("ftb-legacy-{logo}"),
+                                pixels,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        }),
+                    );
                 }
             }
             LegacyFtbBrowserEvent::Private(id, result) => {
@@ -144,7 +159,11 @@ impl LegacyFtbBrowser {
                 ))
             });
         }
-        if !self.saved_codes_loaded && self.saved_codes_error.is_none() && !ui.is_sizing_pass() {
+        if self.active == LegacyFtbKind::Private
+            && !self.saved_codes_loaded
+            && self.saved_codes_error.is_none()
+            && !ui.is_sizing_pass()
+        {
             self.load_saved_codes(ui.ctx(), tx, root);
         }
         let before = self.active;
@@ -217,7 +236,7 @@ impl LegacyFtbBrowser {
                         ui.label("No modpacks found.");
                     }
                     for pack in &visible {
-                        let icon = self.icons.get(&pack.logo).and_then(Request::ready);
+                        let icon = self.icons.peek(&pack.logo).and_then(Request::ready);
                         let active = selected
                             .as_ref()
                             .is_some_and(|selected| selected.matches(pack));
@@ -235,11 +254,12 @@ impl LegacyFtbBrowser {
                             *selected = Some(SelectedPack::new(pack));
                             *release = 0;
                         }
-                        if ui.is_rect_visible(row.rect)
-                            && !pack.logo.is_empty()
-                            && !self.icons.contains_key(&pack.logo)
-                        {
-                            artwork.push((*pack).clone());
+                        if ui.is_rect_visible(row.rect) && !pack.logo.is_empty() {
+                            if !self.icons.contains_key(&pack.logo) {
+                                artwork.push((*pack).clone());
+                            } else {
+                                let _ = self.icons.get(&pack.logo);
+                            }
                         }
                     }
                 },
@@ -280,21 +300,30 @@ impl LegacyFtbBrowser {
                     .as_ref()
                     .and_then(|selected| packs.iter().find(|pack| selected.matches(pack)))
                 {
-                    let version = pack
-                        .versions
-                        .get(*release)
-                        .map(String::as_str)
-                        .unwrap_or_default();
-                    egui::ComboBox::from_id_salt("legacy_ftb_release")
-                        .selected_text(version)
-                        .width(combo_w)
-                        .truncate()
-                        .icon(super::browser_ui::combo_chevron_icon)
-                        .show_ui(ui, |ui| {
-                            for (index, version) in pack.versions.iter().enumerate() {
-                                ui.selectable_value(release, index, version);
-                            }
-                        });
+                    if pack.versions.is_empty() {
+                        super::browser_ui::disabled_version_combo(
+                            ui,
+                            "legacy_ftb_release_broken",
+                            "No version is available!",
+                            combo_w,
+                        );
+                    } else {
+                        let version = pack
+                            .versions
+                            .get(*release)
+                            .map(String::as_str)
+                            .unwrap_or_default();
+                        egui::ComboBox::from_id_salt("legacy_ftb_release")
+                            .selected_text(version)
+                            .width(combo_w)
+                            .truncate()
+                            .icon(super::browser_ui::combo_chevron_icon)
+                            .show_ui(ui, |ui| {
+                                for (index, version) in pack.versions.iter().enumerate() {
+                                    ui.selectable_value(release, index, version);
+                                }
+                            });
+                    }
                 } else {
                     super::browser_ui::disabled_version_combo(
                         ui,
@@ -306,6 +335,7 @@ impl LegacyFtbBrowser {
             });
         });
         if retry_catalog && !ui.is_sizing_pass() {
+            self.icons.clear();
             self.catalog = spawn_request(ui.ctx(), tx, |id| {
                 Event::LegacyFtbBrowser(LegacyFtbBrowserEvent::Catalog(
                     id,
@@ -314,7 +344,12 @@ impl LegacyFtbBrowser {
             });
         }
         if !ui.is_sizing_pass() {
-            for pack in artwork {
+            let active = self
+                .icons
+                .values()
+                .filter(|request| matches!(request, Request::Loading(_)))
+                .count();
+            for pack in artwork.into_iter().take(4_usize.saturating_sub(active)) {
                 self.load_icon(ui.ctx(), tx, pack);
             }
         }
@@ -322,19 +357,12 @@ impl LegacyFtbBrowser {
     }
 
     fn load_icon(&mut self, ctx: &egui::Context, tx: &mpsc::Sender<Event>, pack: LegacyFtbPack) {
-        let texture_context = ctx.clone();
-        self.icons.entry(pack.logo.clone()).or_insert_with(|| {
+        let key = pack.logo.clone();
+        insert_icon_request(&mut self.icons, key, || {
             spawn_request(ctx, tx, move |id| {
                 let result = ftb_legacy::pack_icon(&pack).map(|image| {
-                    let image = image::imageops::thumbnail(&image, 84, 84);
-                    let dimensions = [image.width() as usize, image.height() as usize];
-                    let pixels =
-                        egui::ColorImage::from_rgba_unmultiplied(dimensions, image.as_raw());
-                    texture_context.load_texture(
-                        "FTB Legacy pack artwork",
-                        pixels,
-                        egui::TextureOptions::LINEAR,
-                    )
+                    let thumb = image::imageops::thumbnail(&image, 84, 84);
+                    (pack.logo, thumb)
                 });
                 Event::LegacyFtbBrowser(LegacyFtbBrowserEvent::Icon(id, result))
             })
@@ -372,7 +400,9 @@ impl LegacyFtbBrowser {
                 self.load_saved_codes(ui.ctx(), tx, root);
             }
         }
-        if let Some(error) = &self.private_action_error {
+        if self.private_dialog.is_none()
+            && let Some(error) = &self.private_action_error
+        {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         let removable = self
@@ -393,6 +423,7 @@ impl LegacyFtbBrowser {
                 .add_enabled(self.saved_codes_loaded, egui::Button::new("Add Pack"))
                 .clicked()
             {
+                self.private_action_error = None;
                 self.private_dialog = Some(PrivateDialog::Add(String::new()));
             }
             if ui
@@ -400,6 +431,7 @@ impl LegacyFtbBrowser {
                 .clicked()
                 && let Some((code, pack_name)) = removable
             {
+                self.private_action_error = None;
                 self.private_dialog = Some(PrivateDialog::Remove {
                     code,
                     pack_name: Some(pack_name),
@@ -431,6 +463,7 @@ impl LegacyFtbBrowser {
                         self.fetch_private(ui.ctx(), tx, code.clone());
                     }
                     if ui.button("Remove code").clicked() {
+                        self.private_action_error = None;
                         self.private_dialog = Some(PrivateDialog::Remove {
                             code,
                             pack_name: None,
@@ -599,6 +632,7 @@ mod tests {
 
     #[test]
     fn late_private_responses_do_not_replace_the_active_request() {
+        let ctx = egui::Context::default();
         let mut browser = LegacyFtbBrowser {
             active: LegacyFtbKind::Private,
             ..LegacyFtbBrowser::default()
@@ -607,9 +641,9 @@ mod tests {
             .private_requests
             .insert("fixture-code".into(), Request::Loading(42));
         let pack = fixture_pack("fixture-code");
-        browser.apply_event(LegacyFtbBrowserEvent::Private(41, Ok(vec![pack.clone()])));
+        browser.apply_event(LegacyFtbBrowserEvent::Private(41, Ok(vec![pack.clone()])), &ctx);
         assert!(browser.private_packs.is_empty());
-        browser.apply_event(LegacyFtbBrowserEvent::Private(42, Ok(vec![pack.clone()])));
+        browser.apply_event(LegacyFtbBrowserEvent::Private(42, Ok(vec![pack.clone()])), &ctx);
         browser.selected = Some(SelectedPack::new(&pack));
         assert_eq!(
             browser
@@ -622,16 +656,17 @@ mod tests {
             browser.install_selection().map(|(_, version)| version),
             Some("1.1")
         );
-        browser.apply_event(LegacyFtbBrowserEvent::Private(
-            42,
-            Err(anyhow::anyhow!("late failure")),
-        ));
+        browser.apply_event(
+            LegacyFtbBrowserEvent::Private(42, Err(anyhow::anyhow!("late failure"))),
+            &ctx,
+        );
         assert!(browser.private_dialog.is_none());
         assert_eq!(browser.private_packs.len(), 1);
     }
 
     #[test]
     fn removing_saved_code_keeps_other_codes_and_ignores_inflight_response() -> Result<()> {
+        let ctx = egui::Context::default();
         let root = tempfile::tempdir()?;
         let mut browser = LegacyFtbBrowser {
             active: LegacyFtbKind::Private,
@@ -651,7 +686,7 @@ mod tests {
         browser.selected = Some(SelectedPack::new(&pack));
         browser.private_packs.push(pack.clone());
         browser.remove_code(root.path(), "fixture-private")?;
-        browser.apply_event(LegacyFtbBrowserEvent::Private(11, Ok(vec![pack])));
+        browser.apply_event(LegacyFtbBrowserEvent::Private(11, Ok(vec![pack])), &ctx);
         assert!(browser.install_selection().is_none());
         assert!(browser.private_packs.is_empty());
         let codes = ftb_legacy::read_private_codes(root.path())?;
@@ -661,14 +696,15 @@ mod tests {
 
     #[test]
     fn private_failure_uses_a_code_safe_confirmation() {
+        let ctx = egui::Context::default();
         let mut browser = LegacyFtbBrowser::default();
         browser
             .private_requests
             .insert("fixture-secret".into(), Request::Loading(1));
-        browser.apply_event(LegacyFtbBrowserEvent::Private(
-            1,
-            Err(anyhow::anyhow!("fixture-secret network URL")),
-        ));
+        browser.apply_event(
+            LegacyFtbBrowserEvent::Private(1, Err(anyhow::anyhow!("fixture-secret network URL"))),
+            &ctx,
+        );
         let Some(Request::Failed(error)) = browser.private_requests.get("fixture-secret") else {
             panic!("Expected failed request")
         };
@@ -689,7 +725,6 @@ mod tests {
             author: String::new(),
             minecraft: "1.7.10".into(),
             logo: String::new(),
-            current_version: "1.1".into(),
             directory: "Example".into(),
             archive: "Example.zip".into(),
             mods: Vec::new(),
@@ -697,7 +732,6 @@ mod tests {
             kind: LegacyFtbKind::Private,
             private_code: Some(code.into()),
             broken: false,
-            bugged: false,
         }
     }
 }

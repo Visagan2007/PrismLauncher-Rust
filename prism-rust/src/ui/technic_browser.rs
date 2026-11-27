@@ -1,21 +1,20 @@
-use std::collections::HashMap;
 use std::io::Cursor;
 use std::time::Instant;
 
 use reqwest::Url;
 
+use super::browser_ui::{IconCache, insert_icon_request};
 use super::modpack_browser::{Request, SEARCH_DELAY, spawn_request};
 use super::{Context, Event, Result, Ui, egui, mpsc, pressed_enter};
 use crate::technic::{
     TechnicClient, TechnicPack, TechnicPackDetails, TechnicSource, TechnicVersions,
 };
 
-#[allow(clippy::large_enum_variant)]
 pub(super) enum TechnicBrowserEvent {
     Search(u64, Result<Vec<TechnicPack>>),
-    Details(u64, Result<TechnicPackDetails>),
+    Details(u64, Result<Box<TechnicPackDetails>>),
     Versions(u64, Result<TechnicVersions>),
-    Artwork(Url, u64, Result<egui::TextureHandle>),
+    Artwork(Url, u64, Result<(String, image::RgbaImage)>),
 }
 
 struct Selection {
@@ -48,18 +47,18 @@ pub(super) struct TechnicBrowser {
     deadline: Option<Instant>,
     search: Request<Vec<TechnicPack>>,
     selected: Option<Selection>,
-    icons: HashMap<Url, Request<egui::TextureHandle>>,
+    icons: IconCache<Url, Request<egui::TextureHandle>>,
 }
 
 impl TechnicBrowser {
-    pub(super) fn apply_event(&mut self, event: TechnicBrowserEvent) {
+    pub(super) fn apply_event(&mut self, event: TechnicBrowserEvent, ctx: &Context) {
         match event {
             TechnicBrowserEvent::Search(id, result) => self.search.receive(id, result),
             TechnicBrowserEvent::Details(id, result) => {
                 if let Some(selected) = &mut self.selected
                     && matches!(selected.details, Request::Loading(expected) if expected == id)
                 {
-                    selected.details.receive(id, result);
+                    selected.details.receive(id, result.map(|details| *details));
                     selected.build = selected.details.ready().and_then(|details| {
                         matches!(details.source, TechnicSource::Standalone(_))
                             .then_some(details.current_version.trim())
@@ -84,8 +83,23 @@ impl TechnicBrowser {
                 }
             }
             TechnicBrowserEvent::Artwork(url, id, result) => {
-                if let Some(request) = self.icons.get_mut(&url) {
-                    request.receive(id, result);
+                let matches_pending = matches!(
+                    self.icons.peek(&url),
+                    Some(Request::Loading(expected)) if *expected == id
+                );
+                if matches_pending && let Some(request) = self.icons.get_mut(&url) {
+                    request.receive(
+                        id,
+                        result.map(|(slug, rgba)| {
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                            ctx.load_texture(
+                                format!("technic-{slug}"),
+                                color,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        }),
+                    );
                 }
             }
         }
@@ -111,7 +125,7 @@ impl TechnicBrowser {
                     .logo
                     .as_ref()
             })?;
-        self.icons.get(url).and_then(Request::ready)
+        self.icons.peek(url).and_then(Request::ready)
     }
 
     pub(super) fn show(
@@ -140,6 +154,7 @@ impl TechnicBrowser {
             self.query = Some(query.clone());
             self.search = Request::Idle;
             self.selected = None;
+            self.icons.clear();
         }
 
         let mut picked = None;
@@ -170,7 +185,14 @@ impl TechnicBrowser {
                         ui.label("No modpacks found.");
                     }
                     Request::Ready(packs) => {
-                        self.show_packs(ui, packs, &mut picked, &mut artwork);
+                        show_pack_rows(
+                            ui,
+                            packs,
+                            self.selected.as_ref(),
+                            &mut self.icons,
+                            &mut picked,
+                            &mut artwork,
+                        );
                     }
                 },
             );
@@ -251,6 +273,7 @@ impl TechnicBrowser {
     fn search_now(&mut self, ctx: &Context, tx: &mpsc::Sender<Event>, client_id: &str) {
         self.deadline = None;
         self.selected = None;
+        self.icons.clear();
         let term = self.query.clone().unwrap_or_default();
         let client_id = client_id.to_owned();
         self.search = spawn_request(ctx, tx, move |id| {
@@ -263,7 +286,7 @@ impl TechnicBrowser {
     fn request_details(&mut self, ctx: &Context, tx: &mpsc::Sender<Event>, slug: String) {
         let selected_slug = slug.clone();
         let details = spawn_request(ctx, tx, move |id| {
-            let result = TechnicClient::new().and_then(|client| client.details(&slug));
+            let result = TechnicClient::new().and_then(|client| client.details(&slug)).map(Box::new);
             Event::TechnicBrowser(TechnicBrowserEvent::Details(id, result))
         });
         self.selected = Some(Selection {
@@ -272,55 +295,6 @@ impl TechnicBrowser {
             versions: Request::Idle,
             build: None,
         });
-    }
-
-    fn show_packs(
-        &self,
-        ui: &mut Ui,
-        packs: &[TechnicPack],
-        picked: &mut Option<String>,
-        artwork: &mut Vec<(String, Url)>,
-    ) {
-        for pack in packs {
-            let selected = self
-                .selected
-                .as_ref()
-                .is_some_and(|selected| selected.slug == pack.slug);
-            let logo = pack.logo.as_ref().or_else(|| {
-                self.selected
-                    .as_ref()
-                    .filter(|choice| choice.slug == pack.slug)
-                    .and_then(|choice| choice.details.ready())
-                    .and_then(|details| details.logo.as_ref())
-            });
-            let icon = logo
-                .and_then(|url| self.icons.get(url))
-                .and_then(Request::ready);
-            let desc = self
-                .selected
-                .as_ref()
-                .filter(|choice| choice.slug == pack.slug)
-                .and_then(|choice| choice.details.ready())
-                .map(|details| details.description.as_str())
-                .unwrap_or("");
-            let item = super::ProjectItem::new(
-                &pack.name,
-                desc,
-                icon,
-                egui::vec2(48.0, 48.0),
-                selected,
-            );
-            let row = item.show(ui);
-            if row.clicked() && !selected {
-                *picked = Some(pack.slug.clone());
-            }
-            if ui.is_rect_visible(row.rect)
-                && let Some(url) = logo
-                && !self.icons.contains_key(url)
-            {
-                artwork.push((pack.slug.clone(), url.clone()));
-            }
-        }
     }
 
     fn request_artwork(
@@ -335,15 +309,63 @@ impl TechnicBrowser {
             .filter(|entry| matches!(entry, Request::Loading(_)))
             .count();
         for (slug, url) in rows.into_iter().take(4_usize.saturating_sub(active)) {
-            self.icons.entry(url.clone()).or_insert_with(|| {
-                let texture_context = ctx.clone();
+            let key = url.clone();
+            insert_icon_request(&mut self.icons, key, || {
                 spawn_request(ctx, tx, move |id| {
                     let result = TechnicClient::new()
                         .and_then(|client| client.image(&url))
-                        .and_then(|bytes| decode_artwork(bytes, &texture_context, &slug));
+                        .and_then(decode_artwork)
+                        .map(|rgba| (slug, rgba));
                     Event::TechnicBrowser(TechnicBrowserEvent::Artwork(url, id, result))
                 })
             });
+        }
+    }
+}
+
+fn show_pack_rows(
+    ui: &mut Ui,
+    packs: &[TechnicPack],
+    current_selection: Option<&Selection>,
+    icons: &mut IconCache<Url, Request<egui::TextureHandle>>,
+    picked: &mut Option<String>,
+    artwork: &mut Vec<(String, Url)>,
+) {
+    for pack in packs {
+        let selected = current_selection.is_some_and(|selected| selected.slug == pack.slug);
+        let logo = pack.logo.as_ref().or_else(|| {
+            current_selection
+                .filter(|choice| choice.slug == pack.slug)
+                .and_then(|choice| choice.details.ready())
+                .and_then(|details| details.logo.as_ref())
+        });
+        let icon = logo
+            .and_then(|url| icons.peek(url))
+            .and_then(Request::ready);
+        let desc = current_selection
+            .filter(|choice| choice.slug == pack.slug)
+            .and_then(|choice| choice.details.ready())
+            .map(|details| details.description.as_str())
+            .unwrap_or("");
+        let item = super::ProjectItem::new(
+            &pack.name,
+            desc,
+            icon,
+            egui::vec2(48.0, 48.0),
+            selected,
+        );
+        let row = item.show(ui);
+        if row.clicked() && !selected {
+            *picked = Some(pack.slug.clone());
+        }
+        if ui.is_rect_visible(row.rect)
+            && let Some(url) = logo
+        {
+            if !icons.contains_key(url) {
+                artwork.push((pack.slug.clone(), url.clone()));
+            } else {
+                let _ = icons.get(url);
+            }
         }
     }
 }
@@ -427,21 +449,14 @@ fn show_versions(ui: &mut Ui, selected: &mut Selection) -> bool {
     }
 }
 
-fn decode_artwork(bytes: Vec<u8>, ctx: &Context, slug: &str) -> Result<egui::TextureHandle> {
+fn decode_artwork(bytes: Vec<u8>) -> Result<image::RgbaImage> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(1024);
     limits.max_image_height = Some(1024);
     limits.max_alloc = Some(16 * 1024 * 1024);
     reader.limits(limits);
-    let rgba = image::imageops::thumbnail(&reader.decode()?, 96, 96);
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    Ok(ctx.load_texture(
-        format!("technic-{slug}"),
-        color,
-        egui::TextureOptions::LINEAR,
-    ))
+    Ok(image::imageops::thumbnail(&reader.decode()?, 96, 96))
 }
 
 #[cfg(test)]
@@ -450,6 +465,7 @@ mod tests {
 
     #[test]
     fn install_selection_waits_for_active_details_and_valid_solder_builds() -> Result<()> {
+        let ctx = Context::default();
         let url = Url::parse("https://example.test/content")?;
         let details = |source| TechnicPackDetails {
             slug: "fixture".into(),
@@ -472,34 +488,34 @@ mod tests {
             selected: Some(selected(2)),
             ..Default::default()
         };
-        browser.apply_event(TechnicBrowserEvent::Details(
-            1,
-            Ok(details(TechnicSource::Standalone(url.clone()))),
-        ));
+        browser.apply_event(
+            TechnicBrowserEvent::Details(1, Ok(Box::new(details(TechnicSource::Standalone(url.clone()))))),
+            &ctx,
+        );
         assert!(browser.install_selection().is_none());
-        browser.apply_event(TechnicBrowserEvent::Details(
-            2,
-            Ok(details(TechnicSource::Standalone(url.clone()))),
-        ));
+        browser.apply_event(
+            TechnicBrowserEvent::Details(2, Ok(Box::new(details(TechnicSource::Standalone(url.clone()))))),
+            &ctx,
+        );
         assert_eq!(
             browser.install_selection().map(|(_, version)| version),
             Some("2.0")
         );
 
         browser.selected = Some(selected(3));
-        browser.apply_event(TechnicBrowserEvent::Details(
-            3,
-            Ok(details(TechnicSource::Solder(url))),
-        ));
+        browser.apply_event(
+            TechnicBrowserEvent::Details(3, Ok(Box::new(details(TechnicSource::Solder(url))))),
+            &ctx,
+        );
         browser.selected.as_mut().unwrap().versions = Request::Loading(5);
         let builds = || TechnicVersions {
             recommended: "1.0".into(),
             latest: "2.0".into(),
             builds: vec!["2.0".into(), "1.0".into()],
         };
-        browser.apply_event(TechnicBrowserEvent::Versions(4, Ok(builds())));
+        browser.apply_event(TechnicBrowserEvent::Versions(4, Ok(builds())), &ctx);
         assert!(browser.install_selection().is_none());
-        browser.apply_event(TechnicBrowserEvent::Versions(5, Ok(builds())));
+        browser.apply_event(TechnicBrowserEvent::Versions(5, Ok(builds())), &ctx);
         assert_eq!(
             browser.install_selection().map(|(_, version)| version),
             Some("1.0")

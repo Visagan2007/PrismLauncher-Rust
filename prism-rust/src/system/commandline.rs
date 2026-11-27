@@ -357,6 +357,19 @@ mod tests {
                 .launch
                 .is_none()
         );
+
+        let offline_player =
+            parse_args(["--launch", "MyInst", "-o", "Player"]).unwrap();
+        assert_eq!(
+            offline_player.launch.as_ref().and_then(|l| l.offline_name.as_deref()),
+            Some("Player")
+        );
+        let offline_long =
+            parse_args(["--launch=MyInst", "--offline=Alex"]).unwrap();
+        assert_eq!(
+            offline_long.launch.as_ref().and_then(|l| l.offline_name.as_deref()),
+            Some("Alex")
+        );
     }
 
     #[test]

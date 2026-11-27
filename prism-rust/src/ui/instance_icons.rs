@@ -71,37 +71,6 @@ pub(super) fn bitmap(key: &str, dimension: u32) -> Option<(&'static str, u32, &'
     Some((key, native_size, bytes))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pinned_instance_icons_have_decodable_art_and_ordered_sizes() {
-        let ctx = eframe::egui::Context::default();
-        let artwork = super::super::Artwork::new(&ctx);
-        assert_eq!(KEYS.len(), 58);
-        for &key in KEYS {
-            assert!(
-                artwork.base_glyphs.contains_key(key) || bitmap(key, 48).is_some(),
-                "{key}"
-            );
-        }
-        for &(key, variants) in BITMAPS {
-            assert!(KEYS.contains(&key));
-            assert!(variants.windows(2).all(|pair| pair[0].0 < pair[1].0));
-            for &(size, bytes) in variants {
-                assert_eq!(
-                    image::load_from_memory(bytes).unwrap().width(),
-                    size,
-                    "{key}"
-                );
-            }
-        }
-        assert_eq!(bitmap("creeper_legacy", 24).unwrap().1, 32);
-        assert_eq!(bitmap("creeper_legacy", 48).unwrap().1, 128);
-    }
-}
-
 const BITMAPS: &[(&str, &[Bitmap])] = &[
     (
         "brick_legacy",
@@ -364,3 +333,34 @@ const BITMAPS: &[(&str, &[Bitmap])] = &[
         )],
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_instance_icons_have_decodable_art_and_ordered_sizes() {
+        let ctx = eframe::egui::Context::default();
+        let artwork = super::super::Artwork::new(&ctx);
+        assert_eq!(KEYS.len(), 58);
+        for &key in KEYS {
+            assert!(
+                artwork.base_glyphs.contains_key(key) || bitmap(key, 48).is_some(),
+                "{key}"
+            );
+        }
+        for &(key, variants) in BITMAPS {
+            assert!(KEYS.contains(&key));
+            assert!(variants.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            for &(size, bytes) in variants {
+                assert_eq!(
+                    image::load_from_memory(bytes).unwrap().width(),
+                    size,
+                    "{key}"
+                );
+            }
+        }
+        assert_eq!(bitmap("creeper_legacy", 24).unwrap().1, 32);
+        assert_eq!(bitmap("creeper_legacy", 48).unwrap().1, 128);
+    }
+}

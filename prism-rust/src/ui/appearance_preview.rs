@@ -1,4 +1,6 @@
-use eframe::egui::{Color32, Frame, RichText, Ui};
+use std::sync::Arc;
+
+use eframe::egui::{Color32, FontFamily, FontId, Frame, RichText, Ui};
 
 const LAUNCHER: &str = concat!("Prism Launcher (Rust) version: ", env!("CARGO_PKG_VERSION"));
 
@@ -32,7 +34,17 @@ pub(super) fn console_with_font(ui: &mut Ui, width: f32, font_family: &str, font
         ("[DEBUG] A secret debugging message...", debug),
     ];
     let size = font_size.clamp(5.0, 24.0);
-    let _family = font_family;
+    let named = FontFamily::Name(Arc::from(font_family));
+    let family = if ui.fonts(|fonts| fonts.families().contains(&named)) {
+        named
+    } else if font_family.eq_ignore_ascii_case("proportional")
+        || font_family.eq_ignore_ascii_case("segoe ui")
+    {
+        FontFamily::Proportional
+    } else {
+        FontFamily::Monospace
+    };
+    let font_id = FontId::new(size, family);
 
     Frame::new()
         .fill(visuals.extreme_bg_color)
@@ -44,12 +56,11 @@ pub(super) fn console_with_font(ui: &mut Ui, width: f32, font_family: &str, font
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 for (text, color) in lines {
-                    ui.label(RichText::new(text).monospace().size(size).color(color));
+                    ui.label(RichText::new(text).font(font_id.clone()).color(color));
                 }
                 ui.label(
                     RichText::new("[FATAL] A terrifying fatal error!")
-                        .monospace()
-                        .size(size)
+                        .font(font_id)
                         .color(error)
                         .background_color(Color32::BLACK),
                 );

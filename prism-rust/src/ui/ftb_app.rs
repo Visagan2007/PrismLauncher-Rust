@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-
+use super::browser_ui::{IconCache, insert_icon_request};
 use super::modpack_browser::{Request, spawn_request};
 use super::{Context, Event, PathBuf, Result, Ui, egui, mpsc};
 use crate::instances::{FtbAppPack, FtbAppScan, scan_ftb_app};
@@ -30,7 +29,7 @@ pub(super) struct FtbAppBrowser {
     packs: Request<FtbAppScan>,
     sort: Sort,
     selected: Option<PathBuf>,
-    icons: HashMap<PathBuf, Request<Option<egui::TextureHandle>>>,
+    icons: IconCache<PathBuf, Request<Option<egui::TextureHandle>>>,
 }
 
 impl FtbAppBrowser {
@@ -46,7 +45,11 @@ impl FtbAppBrowser {
         match event {
             FtbAppEvent::Scanned(id, result) => self.packs.receive(id, result),
             FtbAppEvent::Artwork(path, id, result) => {
-                if let Some(request) = self.icons.get_mut(&path) {
+                let matches_pending = matches!(
+                    self.icons.peek(&path),
+                    Some(Request::Loading(expected)) if *expected == id
+                );
+                if matches_pending && let Some(request) = self.icons.get_mut(&path) {
                     request.receive(
                         id,
                         result.map(|image| {
@@ -248,7 +251,8 @@ impl FtbAppBrowser {
             .filter(|request| matches!(request, Request::Loading(_)))
             .count();
         for pack in visible.into_iter().take(3_usize.saturating_sub(in_flight)) {
-            self.icons.entry(pack.path.clone()).or_insert_with(|| {
+            let key = pack.path.clone();
+            insert_icon_request(&mut self.icons, key, || {
                 spawn_request(ctx, tx, move |id| {
                     let artwork = pack
                         .artwork()
