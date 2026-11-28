@@ -925,3 +925,113 @@ fn recovers_interrupted_update_when_the_marker_ends_with_a_newline() -> Result<(
     assert_eq!(recovered[0].id, instance.id);
     Ok(())
 }
+
+fn png_fixture(rgba: [u8; 4]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        16,
+        16,
+        image::Rgba(rgba),
+    ));
+    img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)?;
+    Ok(bytes)
+}
+
+#[test]
+fn zip_import_installs_bundled_and_custom_icons_into_icons_dir() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let icons_dir = temp.path().join("custom-icons");
+    let store = Store::new(temp.path().join("data"))?.with_icons_dir(icons_dir.clone());
+    let custom_png = png_fixture([220, 40, 40, 255])?;
+    let override_png = png_fixture([40, 180, 90, 255])?;
+
+    let write_zip = |filename: &str, entries: &[(&str, &[u8])]| -> Result<PathBuf> {
+        let path = temp.path().join(filename);
+        let mut writer = ZipWriter::new(File::create(&path)?);
+        for (name, bytes) in entries {
+            writer.start_file(*name, SimpleFileOptions::default())?;
+            writer.write_all(bytes)?;
+        }
+        writer.finish()?;
+        Ok(path)
+    };
+
+    // 1. MultiMC/Prism export with custom iconKey + <iconKey>.png inside archive.
+    let named_zip = write_zip(
+        "named.zip",
+        &[
+            ("instance.cfg", b"[General]\niconKey=pack_custom\nname=Named Pack\n"),
+            ("mmc-pack.json", br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.1"}]}"#),
+            ("pack_custom.png", &custom_png),
+        ],
+    )?;
+    let imported = store.import_zip(&named_zip, None, "")?;
+    assert_eq!(imported.icon, "pack_custom");
+    assert_eq!(fs::read(icons_dir.join("pack_custom.png"))?, custom_png);
+
+    // 2. Archive with default iconKey and overrides/icon.png bundles its icon.
+    let overrides_zip = write_zip(
+        "overrides.zip",
+        &[
+            ("instance.cfg", b"[General]\niconKey=default\nname=Override Pack\n"),
+            ("mmc-pack.json", br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.1"}]}"#),
+            ("overrides/icon.png", &override_png),
+        ],
+    )?;
+    let imported_override = store.import_zip(&overrides_zip, None, "")?;
+    assert_eq!(imported_override.icon, "Zip_Override Pack_Icon");
+    assert_eq!(
+        fs::read(icons_dir.join("Zip_Override Pack_Icon.png"))?,
+        override_png
+    );
+
+    // 3. Explicit user icon override takes precedence over archive icon.
+    let manual_override = store.import_zip_with_options(
+        &overrides_zip,
+        Some("Manual Override"),
+        "",
+        Some("creeper"),
+        None,
+    )?;
+    assert_eq!(manual_override.icon, "creeper");
+
+    // 4. Prism export with icons/<lowercase_key>.png and >1024px resolution imports cleanly.
+    let mut large_png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        1200,
+        1200,
+        image::Rgba([20, 140, 220, 255]),
+    ))
+    .write_to(&mut std::io::Cursor::new(&mut large_png), image::ImageFormat::Png)?;
+    let subdir_zip = write_zip(
+        "prism_icons_dir.zip",
+        &[
+            ("instance.cfg", b"[General]\niconKey=MyPack\nname=Subdir Pack\n"),
+            ("mmc-pack.json", br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.1"}]}"#),
+            ("icons/mypack.png", &large_png),
+        ],
+    )?;
+    let subdir_imported = store.import_zip(&subdir_zip, None, "")?;
+    assert_eq!(subdir_imported.icon, "MyPack");
+    assert_eq!(fs::read(icons_dir.join("MyPack.png"))?, large_png);
+    let saved = image::open(icons_dir.join("MyPack.png"))?;
+    assert_eq!(saved.width(), 1200);
+    assert_eq!(saved.height(), 1200);
+
+    // 5. Generic archive with .minecraft/icon.png uses bundled icon instead of default.
+    let dot_mc_zip = write_zip(
+        "dot_mc.zip",
+        &[
+            ("instance.cfg", b"[General]\niconKey=default\nname=Dot MC Pack\n"),
+            ("mmc-pack.json", br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.1"}]}"#),
+            (".minecraft/icon.png", &override_png),
+        ],
+    )?;
+    let dot_mc_imported = store.import_zip(&dot_mc_zip, None, "")?;
+    assert_eq!(dot_mc_imported.icon, "Zip_Dot MC Pack_Icon");
+    assert_eq!(
+        fs::read(icons_dir.join("Zip_Dot MC Pack_Icon.png"))?,
+        override_png
+    );
+    Ok(())
+}

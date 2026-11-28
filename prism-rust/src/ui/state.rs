@@ -457,6 +457,15 @@ pub(super) enum Event {
         rgba: std::result::Result<(Vec<u8>, u32, u32), String>,
     },
     ScreenshotsUploaded(Result<String>),
+    SkinUrlImported {
+        request_id: u64,
+        result: Result<(Vec<u8>, String, String)>,
+    },
+    SkinUserImported {
+        request_id: u64,
+        username: String,
+        result: Result<crate::skins::requests::DownloadedUserSkin>,
+    },
     GameProcess(String, GameProcessState),
     Exited(String, Result<()>),
 }

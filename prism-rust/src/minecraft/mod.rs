@@ -10,7 +10,7 @@ mod legacy_lwjgl;
 mod library_order;
 mod loaders;
 mod log_format;
-mod models;
+pub(crate) mod models;
 mod server_lookup;
 mod server_ping;
 #[cfg(test)]
@@ -27,7 +27,7 @@ pub(crate) use launch::{
 pub use loaders::{loader_version_details, loader_versions, versions};
 pub(crate) use log_format::LogLevel;
 pub(crate) use models::LaunchTarget;
-pub use models::{LaunchSettings, LoaderVersionInfo, Session, Version};
+pub use models::{LaunchSettings, LaunchSkin, LoaderVersionInfo, Session, Version};
 pub(crate) use server_ping::ping_server;
 
 const METADATA_LIMIT: u64 = 16 * 1024 * 1024;

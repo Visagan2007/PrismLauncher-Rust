@@ -444,7 +444,7 @@ pub(super) fn launch_with_java_discovery(
         // runtime thread, connection pool and TLS state, the parsed version
         // metadata and the argument tables) is dropped when this block ends,
         // instead of being held for as long as the game keeps running.
-        let (command, java) = {
+        let (command, java, _skin_server) = {
             let client = download_client()?;
 
             notify(format!("Reading Minecraft {} metadata…", instance.version));
@@ -776,6 +776,20 @@ pub(super) fn launch_with_java_discovery(
                 &mut jvm_args,
                 &notify,
             );
+            let skin_server = if let Some(launch_skin) = &session.skin {
+                let server = crate::skins::local_server::LocalSkinServer::start(
+                    &session.username,
+                    &session.uuid,
+                    launch_skin,
+                )?;
+                jvm_args.push(format!(
+                    "-Dminecraft.api.discovery.host={}",
+                    server.discovery_url()
+                ));
+                Some(server)
+            } else {
+                None
+            };
             let extra_jvm_args: Vec<String> = components
                 .extra_jvm_args
                 .into_iter()
@@ -811,9 +825,10 @@ pub(super) fn launch_with_java_discovery(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             notify(format!("Launching Minecraft {}…", details.id));
-            (command, java)
+            (command, java, skin_server)
         };
         run_game(command, log.try_clone()?, cancelled, &notify, &game_state)?;
+        drop(_skin_server);
         let game_hook = CommandContext {
             java: &java,
             ..hook

@@ -286,6 +286,25 @@ impl NewForm {
             NewInstanceTab::Custom | NewInstanceTab::Import | NewInstanceTab::FtbAppImport => None,
         }
     }
+
+    pub(super) fn suggested_icon_image(&self) -> Option<std::sync::Arc<image::RgbaImage>> {
+        if self.icon_customized {
+            return None;
+        }
+        match self.tab {
+            NewInstanceTab::Modrinth => self.modrinth.selected_icon_image(),
+            NewInstanceTab::AtLauncher => self.atl.selected_icon_image(),
+            NewInstanceTab::CurseForge => self
+                .flame
+                .as_ref()
+                .ok()
+                .and_then(FlameBrowser::selected_icon_image),
+            NewInstanceTab::Ftb => self.ftb.selected_icon_image(),
+            NewInstanceTab::FtbLegacy => self.ftb_legacy.selected_icon_image(),
+            NewInstanceTab::Technic => self.technic.selected_icon_image(),
+            NewInstanceTab::Custom | NewInstanceTab::Import | NewInstanceTab::FtbAppImport => None,
+        }
+    }
 }
 
 impl Launcher {
@@ -822,8 +841,9 @@ impl Launcher {
                 form.name.trim().to_owned()
             };
             let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+            let cached_icon = form.suggested_icon_image();
             self.start_modrinth_install(
-                ui.ctx(), name, form.group.clone(), icon, project, version,
+                ui.ctx(), name, form.group.clone(), icon, project, version, cached_icon,
             );
             return false;
         }
@@ -836,10 +856,10 @@ impl Launcher {
             } else {
                 form.name.trim().to_owned()
             };
+            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+            let cached_icon = form.suggested_icon_image();
             self.start_curseforge_install(
-                ui.ctx(), name, form.group.clone(),
-                if form.icon_customized { form.icon.clone() } else { Default::default() },
-                project, version,
+                ui.ctx(), name, form.group.clone(), icon, project, version, cached_icon,
             );
             return false;
         }
@@ -847,6 +867,7 @@ impl Launcher {
             let Some((pack, release, source)) = form.atl.install_selection() else { return true };
             let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
             let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+            let suggested_icon = form.suggested_icon_image();
             self.start_atlauncher_install(
                 ui.ctx(),
                 modpack_install::AtLauncherInstallRequest {
@@ -856,6 +877,7 @@ impl Launcher {
                     pack: pack.clone(),
                     release: release.clone(),
                     source: source.clone(),
+                    suggested_icon,
                 },
             );
             return false;
@@ -871,7 +893,8 @@ impl Launcher {
             let Some((pack, release)) = form.ftb.selection() else { return true };
             let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
             let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
-            self.start_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), release.clone());
+            let cached_icon = form.suggested_icon_image();
+            self.start_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), release.clone(), cached_icon);
             return false;
         }
         if form.tab == NewInstanceTab::FtbLegacy {
@@ -882,14 +905,16 @@ impl Launcher {
                 form.name.trim().to_owned()
             };
             let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
-            self.start_legacy_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), version.to_owned());
+            let cached_icon = form.suggested_icon_image();
+            self.start_legacy_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), version.to_owned(), cached_icon);
             return false;
         }
         if form.tab == NewInstanceTab::Technic {
             let Some((pack, version)) = form.technic.install_selection() else { return true };
             let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
             let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
-            self.start_technic_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), version.to_owned());
+            let cached_icon = form.suggested_icon_image();
+            self.start_technic_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), version.to_owned(), cached_icon);
             return false;
         }
 

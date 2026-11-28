@@ -116,6 +116,35 @@ impl Store {
         if let Some(icon) = icon {
             validate_label("Imported instance icon", icon)?;
             write_config_value(staging.path(), "iconKey", icon)?;
+        } else {
+            let mut installed_existing = false;
+            if !matches!(original.icon.as_str(), "" | "default")
+                && let Some(found) = super::icon::find_best_icon_in(staging.path(), &original.icon)
+                    .or_else(|| {
+                        super::icon::find_best_icon_in(
+                            &staging.path().join("icons"),
+                            &original.icon,
+                        )
+                    })
+            {
+                installed_existing =
+                    super::icon::install_icon_file(self.icons_dir(), &found, &original.icon, true)
+                        .is_ok();
+            }
+            if !installed_existing {
+                let target_key = super::icon::sanitize_icon_key(
+                    &format!("Zip_{name}_Icon"),
+                    "imported_icon",
+                );
+                if let Some(installed_key) = super::icon::install_bundled_icon_from_dir(
+                    self.icons_dir(),
+                    staging.path(),
+                    &[],
+                    &target_key,
+                ) {
+                    write_config_value(staging.path(), "iconKey", &installed_key)?;
+                }
+            }
         }
         check_cancelled()?;
         self.commit(staging.path(), name, group)

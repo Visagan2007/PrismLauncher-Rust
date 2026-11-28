@@ -14,8 +14,8 @@ use anyhow::{Context, Result, ensure};
 use image::{ImageFormat, ImageReader, Limits, RgbaImage};
 use reqwest::{Url, header};
 
-const MAX_ICON_DIMENSION: u32 = 1024;
-const MAX_ICON_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ICON_DIMENSION: u32 = 4096;
+const MAX_ICON_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Decodes pack artwork bytes using a strict format allowlist and image memory limits.
 pub(crate) fn decode_icon(bytes: &[u8], allowed: &[ImageFormat], label: &str) -> Result<RgbaImage> {

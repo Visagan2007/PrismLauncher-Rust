@@ -1,4 +1,4 @@
-use super::browser_ui::{IconCache, insert_icon_request};
+use super::browser_ui::{CachedIcon, IconCache, insert_icon_request};
 use super::modpack_browser::{Request, spawn_request};
 use super::{Arc, AtomicBool, Context, Event, Ordering, Result, Ui, egui, mpsc};
 use crate::ftb::{self, FtbPack, FtbRelease, FtbSort};
@@ -16,7 +16,7 @@ pub(super) struct FtbBrowser {
     cancelled: Option<Arc<AtomicBool>>,
     sort: FtbSort,
     selected: Option<(u32, usize)>,
-    icons: IconCache<u32, Request<egui::TextureHandle>>,
+    icons: IconCache<u32, Request<CachedIcon>>,
 }
 
 impl Drop for FtbBrowser {
@@ -32,9 +32,18 @@ impl FtbBrowser {
         Some((pack, pack.versions.get(release)?))
     }
 
-    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+    fn selected_cached_icon(&self) -> Option<&CachedIcon> {
         let (id, _) = self.selected?;
         self.icons.peek(&id).and_then(Request::ready)
+    }
+
+    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+        self.selected_cached_icon().map(|cached| &cached.texture)
+    }
+
+    pub(super) fn selected_icon_image(&self) -> Option<Arc<image::RgbaImage>> {
+        self.selected_cached_icon()
+            .map(|cached| Arc::clone(&cached.image))
     }
 
     pub(super) fn close_page(&mut self) {
@@ -68,15 +77,8 @@ impl FtbBrowser {
                     request.receive(
                         id,
                         result.map(|rgba| {
-                            let rgba = image::imageops::thumbnail(&rgba, 96, 96);
-                            let size = [rgba.width() as usize, rgba.height() as usize];
-                            let pixels =
-                                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                            ctx.load_texture(
-                                format!("ftb-{pack}"),
-                                pixels,
-                                egui::TextureOptions::LINEAR,
-                            )
+                            let rgba = image::imageops::thumbnail(&rgba, 128, 128);
+                            CachedIcon::from_rgba(ctx, format!("ftb-{pack}"), rgba)
                         }),
                     );
                 }
@@ -136,7 +138,11 @@ impl FtbBrowser {
                         _ => {}
                     }
                     for pack in visible {
-                        let icon = self.icons.get(&pack.id).and_then(Request::ready);
+                        let icon = self
+                            .icons
+                            .get(&pack.id)
+                            .and_then(Request::ready)
+                            .map(|cached| &cached.texture);
                         let is_selected = selected.is_some_and(|(id, _)| id == pack.id);
                         let item = super::ProjectItem::new(
                             &pack.name,

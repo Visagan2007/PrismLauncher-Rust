@@ -26,8 +26,8 @@ pub(crate) const DATAPACK_CLASS_ID: u32 = 6945;
 const SEARCH_PAGE_SIZE: usize = 25;
 const FILE_PAGE_SIZE: usize = 50;
 const API_RESULT_LIMIT: usize = 10_000;
-const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_ICON_DIMENSION: u32 = 1024;
+const MAX_ICON_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ICON_DIMENSION: u32 = 4096;
 /// Upper bound for any single JSON API response held in memory.
 const MAX_API_BODY_BYTES: u64 = 32 * 1024 * 1024;
 /// Upper bound for `manifest.json` after decompression (zip-bomb guard).
@@ -1113,14 +1113,20 @@ fn decode_icon(source: impl Read) -> Result<image::RgbaImage> {
     ensure!(
         matches!(
             reader.format(),
-            Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+            Some(
+                image::ImageFormat::Png
+                    | image::ImageFormat::Jpeg
+                    | image::ImageFormat::WebP
+                    | image::ImageFormat::Gif
+                    | image::ImageFormat::Ico
+            )
         ),
         "Unsupported CurseForge pack icon format"
     );
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_ICON_DIMENSION);
     limits.max_image_height = Some(MAX_ICON_DIMENSION);
-    limits.max_alloc = Some(16 * 1024 * 1024);
+    limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     Ok(reader
         .decode()

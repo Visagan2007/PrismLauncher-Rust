@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use reqwest::Url;
 
-use super::browser_ui::{IconCache, insert_icon_request};
+use super::browser_ui::{CachedIcon, IconCache, insert_icon_request};
 use super::modpack_browser::{Request, SEARCH_DELAY, spawn_request};
 use super::{Context, Event, Result, Ui, egui, mpsc, pressed_enter};
 use crate::technic::{
@@ -47,7 +47,7 @@ pub(super) struct TechnicBrowser {
     deadline: Option<Instant>,
     search: Request<Vec<TechnicPack>>,
     selected: Option<Selection>,
-    icons: IconCache<Url, Request<egui::TextureHandle>>,
+    icons: IconCache<Url, Request<CachedIcon>>,
 }
 
 impl TechnicBrowser {
@@ -91,13 +91,7 @@ impl TechnicBrowser {
                     request.receive(
                         id,
                         result.map(|(slug, rgba)| {
-                            let size = [rgba.width() as usize, rgba.height() as usize];
-                            let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                            ctx.load_texture(
-                                format!("technic-{slug}"),
-                                color,
-                                egui::TextureOptions::LINEAR,
-                            )
+                            CachedIcon::from_rgba(ctx, format!("technic-{slug}"), rgba)
                         }),
                     );
                 }
@@ -111,7 +105,7 @@ impl TechnicBrowser {
         Some((details, selected.install_version(details)?))
     }
 
-    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+    fn selected_cached_icon(&self) -> Option<&CachedIcon> {
         let selected = self.selected.as_ref()?;
         let url = selected
             .details
@@ -126,6 +120,15 @@ impl TechnicBrowser {
                     .as_ref()
             })?;
         self.icons.peek(url).and_then(Request::ready)
+    }
+
+    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+        self.selected_cached_icon().map(|cached| &cached.texture)
+    }
+
+    pub(super) fn selected_icon_image(&self) -> Option<std::sync::Arc<image::RgbaImage>> {
+        self.selected_cached_icon()
+            .map(|cached| std::sync::Arc::clone(&cached.image))
     }
 
     pub(super) fn show(
@@ -327,7 +330,7 @@ fn show_pack_rows(
     ui: &mut Ui,
     packs: &[TechnicPack],
     current_selection: Option<&Selection>,
-    icons: &mut IconCache<Url, Request<egui::TextureHandle>>,
+    icons: &mut IconCache<Url, Request<CachedIcon>>,
     picked: &mut Option<String>,
     artwork: &mut Vec<(String, Url)>,
 ) {
@@ -341,7 +344,8 @@ fn show_pack_rows(
         });
         let icon = logo
             .and_then(|url| icons.peek(url))
-            .and_then(Request::ready);
+            .and_then(Request::ready)
+            .map(|cached| &cached.texture);
         let desc = current_selection
             .filter(|choice| choice.slug == pack.slug)
             .and_then(|choice| choice.details.ready())
@@ -452,11 +456,11 @@ fn show_versions(ui: &mut Ui, selected: &mut Selection) -> bool {
 fn decode_artwork(bytes: Vec<u8>) -> Result<image::RgbaImage> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(1024);
-    limits.max_image_height = Some(1024);
-    limits.max_alloc = Some(16 * 1024 * 1024);
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
-    Ok(image::imageops::thumbnail(&reader.decode()?, 96, 96))
+    Ok(image::imageops::thumbnail(&reader.decode()?, 128, 128))
 }
 
 #[cfg(test)]

@@ -2404,3 +2404,198 @@ fn settings_new_preferences_round_trip_and_playtime_sort_works() -> Result<()> {
     let _ = (&a, &b);
     Ok(())
 }
+
+#[test]
+fn skin_manager_renders_controls_and_returns_to_settings() -> Result<()> {
+    use image::{ImageFormat, Rgba, RgbaImage};
+
+    let temp = tempfile::tempdir()?;
+    let store = Store::new(temp.path().to_owned())?;
+    let account = auth::add_offline(temp.path(), "SkinPlayer")?;
+    let skins_dir = temp.path().join("skins");
+    fs::create_dir_all(skins_dir.join("capes"))?;
+
+    let skin_img = RgbaImage::from_pixel(64, 64, Rgba([80, 140, 200, 255]));
+    let mut skin_buf = std::io::Cursor::new(Vec::new());
+    skin_img.write_to(&mut skin_buf, ImageFormat::Png)?;
+    fs::write(skins_dir.join("Builder.png"), skin_buf.into_inner())?;
+
+    let cape_img = RgbaImage::from_pixel(64, 32, Rgba([200, 40, 60, 255]));
+    let mut cape_buf = std::io::Cursor::new(Vec::new());
+    cape_img.write_to(&mut cape_buf, ImageFormat::Png)?;
+    fs::write(skins_dir.join("capes").join("Migrator.png"), cape_buf.into_inner())?;
+
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.active_account = account.uuid.clone();
+    launcher.accounts = auth::accounts(temp.path())?;
+    launcher.open_skin_manager(Some(account.uuid.clone()), true);
+    assert!(matches!(launcher.dialog, Some(Dialog::Skins(_))));
+
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 820.0))),
+        ..Default::default()
+    };
+    fn collect_shapes_text(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, egui::Rect)>) {
+        fn visit_shape(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.job.text.clone(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        visit_shape(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in shapes {
+            visit_shape(&clipped.shape, out);
+        }
+    }
+
+    let mut out_texts = Vec::new();
+    let _ = ctx.run(raw, |ctx| {
+        launcher.show_dialog(ctx);
+        ctx.memory(|_| {});
+    });
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 820.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            launcher.show_dialog(ctx);
+        },
+    );
+    collect_shapes_text(&output.shapes, &mut out_texts);
+    for expected in [
+        "Model",
+        "Classic",
+        "Slim",
+        "Cape",
+        "Preview Elytra",
+        "No Cape",
+        "Open Folder",
+        "Reset Skin",
+        "Import URL",
+        "Import user",
+        "Import File",
+        "OK",
+        "Cancel",
+        "Builder",
+    ] {
+        assert!(
+            out_texts.iter().any(|(text, _)| text == expected),
+            "Missing skin dialog label: {expected}; got {:?}",
+            out_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    assert!(launcher.request_close_dialog(&ctx));
+    assert!(matches!(
+        launcher.dialog,
+        Some(Dialog::Settings(SettingPage::Accounts))
+    ));
+    Ok(())
+}
+
+#[test]
+fn skin_manager_long_cape_name_truncates_inside_left_column_without_shifting_grid() -> Result<()> {
+    use image::{ImageFormat, Rgba, RgbaImage};
+
+    let temp = tempfile::tempdir()?;
+    let store = Store::new(temp.path().to_owned())?;
+    let long_cape_id = "7c418dfbd37412a55e9f1425c9807a591ad10cf71b1edb576a587be9114c277f";
+
+    let skins_dir = temp.path().join("skins");
+    fs::create_dir_all(skins_dir.join("capes"))?;
+
+    let mut skin_buf = std::io::Cursor::new(Vec::new());
+    RgbaImage::from_pixel(64, 64, Rgba([80, 140, 200, 255]))
+        .write_to(&mut skin_buf, ImageFormat::Png)?;
+    fs::write(skins_dir.join("Builder.png"), skin_buf.into_inner())?;
+    fs::write(
+        skins_dir.join("index.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "skins": [
+                { "name": "Builder", "capeId": long_cape_id, "url": "", "model": "SLIM" }
+            ]
+        }))?,
+    )?;
+
+    let mut cape_buf = std::io::Cursor::new(Vec::new());
+    RgbaImage::from_pixel(64, 32, Rgba([200, 40, 60, 255]))
+        .write_to(&mut cape_buf, ImageFormat::Png)?;
+    fs::write(
+        skins_dir.join("capes").join(format!("{long_cape_id}.png")),
+        cape_buf.into_inner(),
+    )?;
+
+    let account = auth::add_offline(temp.path(), "SkinPlayer")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.active_account = account.uuid.clone();
+    launcher.accounts = auth::accounts(temp.path())?;
+    launcher.open_skin_manager(Some(account.uuid), false);
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 820.0));
+    let mut collect = |texts: &mut Vec<(String, egui::Rect)>| {
+        fn visit(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.job.text.clone(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        visit(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                launcher.show_dialog(ctx);
+            },
+        );
+        texts.clear();
+        for clipped in &output.shapes {
+            visit(&clipped.shape, texts);
+        }
+    };
+
+    let mut out_texts = Vec::new();
+    collect(&mut out_texts);
+    collect(&mut out_texts);
+
+    let builder_rect = out_texts
+        .iter()
+        .find(|(t, _)| t == "Builder")
+        .context("Builder item")?
+        .1;
+    let cape_text_rect = out_texts
+        .iter()
+        .find(|(t, _)| t.starts_with("7c418dfbd37"))
+        .context("Truncated cape combo label")?
+        .1;
+    // ComboBox label must stay inside the left column and never overlap or shove the right skin grid
+    assert!(
+        cape_text_rect.right() < builder_rect.left(),
+        "Cape combo ({cape_text_rect:?}) overflowed toward right skin grid ({builder_rect:?})"
+    );
+    assert!(
+        builder_rect.left() < 430.0,
+        "Right skin grid was pushed too far right: {builder_rect:?}"
+    );
+    Ok(())
+}

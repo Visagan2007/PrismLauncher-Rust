@@ -61,6 +61,8 @@ mod settings_dialog;
 #[cfg(test)]
 mod shell_tests;
 mod shortcut_dialog;
+mod skin_dialog;
+mod skin_preview;
 mod state;
 mod technic_browser;
 mod widgets;
@@ -90,6 +92,7 @@ pub(in crate::ui) use preferences::*;
 pub(crate) use project_item::ProjectItem;
 pub(in crate::ui) use settings_dialog::*;
 pub(in crate::ui) use shortcut_dialog::{ShortcutDestination, ShortcutDialogAction, ShortcutDraft, ShortcutRequest};
+pub(in crate::ui) use skin_dialog::*;
 pub(in crate::ui) use state::*;
 pub(in crate::ui) use technic_browser::{TechnicBrowser, TechnicBrowserEvent};
 pub(in crate::ui) use widgets::*;
@@ -973,7 +976,12 @@ impl Launcher {
             // Without it the launcher would stay "running" forever and refuse new launches.
             let result = run_guarded(|| {
                 let session = match resolved {
-                    ResolvedLaunchAccount::Temporary { session, .. } => Ok(session),
+                    ResolvedLaunchAccount::Temporary { mut session, demo } => {
+                        if !demo {
+                            auth::attach_skin_for_username(&root, &mut session);
+                        }
+                        Ok(session)
+                    }
                     ResolvedLaunchAccount::Stored { uuid } => auth::session(&root, &uuid),
                 };
                 match session {
@@ -1239,6 +1247,34 @@ impl Launcher {
                         .screenshots_page
                         .on_upload_finished(ctx, result);
                 }
+                Event::SkinUrlImported { request_id, result } => {
+                    let err = if let Some(Dialog::Skins(state)) = &mut self.dialog {
+                        state.on_url_imported(request_id, result)
+                    } else {
+                        None
+                    };
+                    if let Some(error) = err {
+                        self.show_error(error);
+                    }
+                }
+                Event::SkinUserImported {
+                    request_id,
+                    username,
+                    result,
+                } => {
+                    let err = if let Some(Dialog::Skins(state)) = &mut self.dialog {
+                        let account = state
+                            .account_uuid
+                            .as_deref()
+                            .and_then(|uuid| self.accounts.iter().find(|a| a.uuid == uuid));
+                        state.on_user_imported(request_id, &username, account, result)
+                    } else {
+                        None
+                    };
+                    if let Some(error) = err {
+                        self.show_error(error);
+                    }
+                }
                 Event::GameProcess(instance, state) => match state {
                     GameProcessState::Started => {
                         self.instance_badges
@@ -1413,6 +1449,22 @@ impl Launcher {
             self.show_error(error.into());
         } else {
             self.open(&target);
+        }
+    }
+
+    pub(super) fn open_skin_manager(
+        &mut self,
+        account_uuid: Option<String>,
+        return_to_settings: bool,
+    ) {
+        let skins_dir = self.configured_folder(&self.preferences.skins_folder, "skins");
+        let account = account_uuid
+            .as_deref()
+            .and_then(|uuid| self.accounts.iter().find(|a| a.uuid == uuid))
+            .cloned();
+        match SkinManageState::open(skins_dir, account.as_ref(), return_to_settings) {
+            Ok(state) => self.dialog = Some(Dialog::Skins(Box::new(state))),
+            Err(error) => self.show_error(error.context("Opening Skin Manager")),
         }
     }
 
@@ -1979,6 +2031,18 @@ impl Launcher {
         label: &str,
         shortcut: &str,
     ) -> Response {
+        self.account_menu_item_with_icon(ui, icon_key, None, checked, label, shortcut)
+    }
+
+    fn account_menu_item_with_icon(
+        &mut self,
+        ui: &mut Ui,
+        icon_key: Option<&str>,
+        icon_override: Option<egui::TextureId>,
+        checked: bool,
+        label: &str,
+        shortcut: &str,
+    ) -> Response {
         let width = 210.0;
         let (rect, resp) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
         if resp.hovered() {
@@ -1996,19 +2060,27 @@ impl Launcher {
             ui.painter().line_segment([p1, p2], Stroke::new(1.3_f32, text_color));
             ui.painter().line_segment([p2, p3], Stroke::new(1.3_f32, text_color));
         }
-        if let Some(key) = icon_key
-            && let Some(tex) = self.artwork.glyphs.get(key) {
-                let icon_rect = egui::Rect::from_min_size(
-                    pos2(rect.left() + 18.0, rect.center().y - 8.0),
-                    vec2(16.0, 16.0),
-                );
-                ui.painter().image(
-                    tex.id(),
-                    icon_rect,
-                    egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
+        let icon_rect = egui::Rect::from_min_size(
+            pos2(rect.left() + 18.0, rect.center().y - 8.0),
+            vec2(16.0, 16.0),
+        );
+        if let Some(tex_id) = icon_override {
+            ui.painter().image(
+                tex_id,
+                icon_rect,
+                egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else if let Some(key) = icon_key
+            && let Some(tex) = self.artwork.glyphs.get(key)
+        {
+            ui.painter().image(
+                tex.id(),
+                icon_rect,
+                egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
         ui.painter().text(
             pos2(rect.left() + 38.0, rect.center().y),
             Align2::LEFT_CENTER,
@@ -2034,25 +2106,25 @@ impl Launcher {
         ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
         let mut changed_account = None;
         let active = self.preferences.active_account.clone();
+        let skins_dir = self.configured_folder(&self.preferences.skins_folder, "skins");
+        let ctx = ui.ctx().clone();
 
-        let accounts: Vec<(String, String)> = self
-            .accounts
-            .iter()
-            .map(|a| (a.uuid.clone(), a.username.clone()))
-            .collect();
+        let accounts: Vec<Account> = self.accounts.clone();
 
-        for (idx, (uuid, username)) in accounts.into_iter().enumerate() {
-            let is_active = active == uuid;
+        for (idx, account) in accounts.iter().enumerate() {
+            let is_active = active == account.uuid;
             let shortcut = format!("Ctrl+{}", idx + 1);
-            let resp = self.account_menu_item(
+            let face_tex = self.artwork.account_face(&ctx, &skins_dir, account);
+            let resp = self.account_menu_item_with_icon(
                 ui,
                 Some("steve"),
+                face_tex,
                 is_active,
-                &username,
+                &account.username,
                 &shortcut,
             );
             if resp.clicked() {
-                changed_account = Some(uuid);
+                changed_account = Some(account.uuid.clone());
                 ui.close_menu();
             }
         }
@@ -2267,11 +2339,22 @@ impl Launcher {
                         let account = self
                             .accounts
                             .iter()
-                            .find(|account| account.uuid == self.preferences.active_account);
-                        let (icon, label) = account.map_or(("noaccount", "Accounts"), |account| {
+                            .find(|account| account.uuid == self.preferences.active_account)
+                            .cloned();
+                        let skins_dir = self.configured_folder(&self.preferences.skins_folder, "skins");
+                        let face_tex = account
+                            .as_ref()
+                            .and_then(|acc| self.artwork.account_face(ui.ctx(), &skins_dir, acc));
+                        let (icon, label) = account.as_ref().map_or(("noaccount", "Accounts"), |account| {
                             ("steve", account.username.as_str())
                         });
-                        let accounts = top_dropdown_button(ui, &self.artwork, icon, label);
+                        let accounts = top_dropdown_button_with_icon(
+                            ui,
+                            &self.artwork,
+                            icon,
+                            face_tex,
+                            label,
+                        );
                         accounts.context_menu(|ui| self.toolbar_context_menu(ui));
                         toolbar_menu(ui, "toolbar-accounts", &accounts, |ui| {
                             self.account_menu(ui)
@@ -2451,23 +2534,23 @@ impl Launcher {
             ui.separator();
             ui.add_space(2.0);
             ui.label(RichText::new("Launch As").small().color(ui.visuals().weak_text_color()));
-            let accounts: Vec<(String, String)> = self
-                .accounts
-                .iter()
-                .map(|a| (a.uuid.clone(), a.username.clone()))
-                .collect();
+            let accounts = self.accounts.clone();
             let active = self.preferences.active_account.clone();
-            for (uuid, username) in accounts {
-                let is_active = active == uuid;
-                let resp = self.account_menu_item(
+            let skins_dir = self.configured_folder(&self.preferences.skins_folder, "skins");
+            let ctx = ui.ctx().clone();
+            for account in accounts {
+                let is_active = active == account.uuid;
+                let face_tex = self.artwork.account_face(&ctx, &skins_dir, &account);
+                let resp = self.account_menu_item_with_icon(
                     ui,
                     Some("steve"),
+                    face_tex,
                     is_active,
-                    &username,
+                    &account.username,
                     "",
                 );
                 if resp.clicked() {
-                    launch_target_profile = Some(username);
+                    launch_target_profile = Some(account.username);
                     ui.close_menu();
                 }
             }

@@ -1,19 +1,19 @@
+use crate::instances::icon::{
+    catalogue_entry, check_directory, decode_icon, ensure_directory, icon_key, plain_entry,
+    read_icon, valid_key,
+};
+#[cfg(test)]
+use crate::instances::icon::MAX_SVG_BYTES;
 use anyhow::{Context, Result, ensure};
-use image::{ImageFormat, ImageReader, RgbaImage};
+use image::RgbaImage;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    fs::{self, File, Metadata},
-    io::{self, Cursor, Read, Write},
+    fs::{self, Metadata},
+    io::{self, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
-
-const EXTENSIONS: &[&str] = &["svg", "png", "ico", "gif", "jpg", "jpeg", "webp"];
-const MAX_ICON_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_SVG_BYTES: u64 = 1024 * 1024;
-const MAX_RASTER_SIZE: u32 = 1024;
-const ICON_TEXTURE_SIZE: u32 = 128;
 
 #[derive(PartialEq, Eq)]
 struct IconEntry {
@@ -206,107 +206,6 @@ fn sorted_entries(directory: &Path) -> io::Result<Vec<(PathBuf, Metadata)>> {
     Ok(entries)
 }
 
-fn catalogue_entry(path: &Path, metadata: &Metadata) -> bool {
-    // Prism's directory listing excludes hidden files and folders.
-    #[cfg(windows)]
-    let hidden = {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-        let _ = path;
-        metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
-    };
-    #[cfg(not(windows))]
-    let hidden = path
-        .file_name()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
-    !hidden && plain_entry(metadata)
-}
-
-fn plain_entry(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    !metadata.is_symlink()
-}
-
-fn ensure_directory(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)?;
-    check_directory(path)
-}
-
-fn check_directory(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        metadata.is_dir() && plain_entry(&metadata),
-        "Expected a local icons directory at {}",
-        path.display()
-    );
-    Ok(())
-}
-
-fn icon_key(path: &Path) -> Option<&str> {
-    let extension = path.extension()?.to_str()?;
-    if !EXTENSIONS
-        .iter()
-        .any(|supported| extension.eq_ignore_ascii_case(supported))
-    {
-        return None;
-    }
-    path.file_stem()?.to_str().filter(|key| valid_key(key))
-}
-
-fn valid_key(key: &str) -> bool {
-    if key.is_empty()
-        || key.starts_with(".prism-rust-")
-        || key.ends_with([' ', '.'])
-        || key
-            .chars()
-            .any(|ch| ch.is_control() || "<>:\"/\\|?*".contains(ch))
-    {
-        return false;
-    }
-    let stem = key
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    !matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) && !stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|suffix| {
-            matches!(
-                suffix,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-}
-
-fn read_icon(path: &Path) -> Result<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        metadata.is_file() && plain_entry(&metadata),
-        "Expected a local icon file"
-    );
-    let svg = path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
-    let limit = if svg { MAX_SVG_BYTES } else { MAX_ICON_BYTES };
-    ensure!(metadata.len() <= limit, "Icon file is too large");
-    let mut bytes = Vec::new();
-    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= limit, "Icon file is too large");
-    Ok(bytes)
-}
-
 fn unlink_icon(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => ensure!(
@@ -329,79 +228,11 @@ fn move_to_trash(path: &Path) -> bool {
     }
 }
 
-fn decode_icon(path: &Path, bytes: &[u8]) -> Result<RgbaImage> {
-    if path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
-    {
-        return render_svg(bytes);
-    }
-
-    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    ensure!(
-        matches!(
-            reader.format(),
-            Some(
-                ImageFormat::Png
-                    | ImageFormat::Jpeg
-                    | ImageFormat::Ico
-                    | ImageFormat::Gif
-                    | ImageFormat::WebP
-            )
-        ),
-        "Unsupported icon image data"
-    );
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_RASTER_SIZE);
-    limits.max_image_height = Some(MAX_RASTER_SIZE);
-    limits.max_alloc = Some(32 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode()?;
-    let texture = if image.width() > ICON_TEXTURE_SIZE || image.height() > ICON_TEXTURE_SIZE {
-        image.thumbnail(ICON_TEXTURE_SIZE, ICON_TEXTURE_SIZE)
-    } else {
-        image
-    };
-    Ok(texture.to_rgba8())
-}
-
-fn render_svg(bytes: &[u8]) -> Result<RgbaImage> {
-    use resvg::{tiny_skia, usvg};
-    let options = usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _| None),
-            resolve_string: Box::new(|_, _| None),
-        },
-        ..Default::default()
-    };
-    let svg = std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}');
-    let tree = usvg::Tree::from_str(svg, &options)?;
-    let size = tree.size();
-    let scale = ICON_TEXTURE_SIZE as f32 / size.width().max(size.height());
-    ensure!(scale.is_finite(), "Invalid SVG icon size");
-    let width = (size.width() * scale).ceil().max(1.0) as u32;
-    let height = (size.height() * scale).ceil().max(1.0) as u32;
-    let mut pixmap = tiny_skia::Pixmap::new(width, height).context("Invalid SVG icon size")?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
-    let rgba = pixmap
-        .pixels()
-        .iter()
-        .flat_map(|pixel| {
-            let color = pixel.demultiply();
-            [color.red(), color.green(), color.blue(), color.alpha()]
-        })
-        .collect();
-    RgbaImage::from_raw(width, height, rgba).context("Invalid rendered SVG icon")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{DynamicImage, Rgba};
+    use image::{DynamicImage, ImageFormat, Rgba};
+    use std::fs::File;
 
     const RECT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="24">
         <rect width="48" height="24" fill="red"/>

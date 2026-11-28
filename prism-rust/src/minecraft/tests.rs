@@ -254,6 +254,7 @@ fn main() -> std::io::Result<()> {
     let session = Session {
         username: "Fixture".into(),
         uuid: "123456781234423482341234567890ab".into(),
+        skin: None,
     };
     let expected = [0, 3, 2, 4]
         .into_iter()
@@ -327,6 +328,42 @@ fn main() -> std::io::Result<()> {
                 .any(|line| line == "[01:01:01] [main/WARN] [fixture]: decoded & intact")
         );
     }
+
+    // Launch with a configured skin passes -Dminecraft.api.discovery.host before the main class
+    fs::write(&phases, [])?;
+    let mut skinned_session = session.clone();
+    skinned_session.skin = Some(crate::minecraft::LaunchSkin {
+        skin_png: vec![137u8, 80, 78, 71, 13, 10, 26, 10],
+        skin_sha256: "a".repeat(64),
+        slim: true,
+        cape_png: None,
+        cape_sha256: None,
+    });
+    launch(
+        &store.root,
+        &instance,
+        &settings,
+        &skinned_session,
+        &AtomicBool::new(false),
+        |_| {},
+    )?;
+    let skinned_invocation = fs::read(instance.game_dir().join("fixture.argv"))?;
+    let skinned_actual: Vec<_> = std::str::from_utf8(&skinned_invocation)?
+        .split_terminator('\0')
+        .collect();
+    let disc_pos = skinned_actual
+        .iter()
+        .position(|arg| {
+            arg.starts_with("-Dminecraft.api.discovery.host=http://127.0.0.1:")
+                && arg.ends_with("/discovery")
+        })
+        .expect("Missing -Dminecraft.api.discovery.host JVM argument");
+    let main_pos = skinned_actual
+        .iter()
+        .position(|arg| *arg == "fixture.Minecraft")
+        .expect("Missing main class");
+    assert!(disc_pos < main_pos);
+
     fs::write(&phases, [])?;
     settings
         .environment
@@ -547,6 +584,7 @@ fn launch_accepts_offline_identity_without_online_credentials() {
     let mut session = Session {
         username: "OfflinePlayer".into(),
         uuid: "123456781234423482341234567890ab".into(),
+        skin: None,
     };
     // Cancellation stops the launch before filesystem, Java, or network access.
     let cancelled = AtomicBool::new(true);

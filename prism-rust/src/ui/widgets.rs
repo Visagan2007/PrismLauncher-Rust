@@ -1094,7 +1094,25 @@ pub(super) fn top_button(ui: &mut Ui, artwork: &Artwork, key: &str, label: &str)
 }
 
 pub(super) fn top_dropdown_button(ui: &mut Ui, artwork: &Artwork, key: &str, label: &str) -> Response {
-    top_button_full(ui, artwork, key, label, false, DropdownArrow::OpenChevron)
+    top_button_full_with_override(ui, artwork, key, None, label, false, DropdownArrow::OpenChevron)
+}
+
+pub(super) fn top_dropdown_button_with_icon(
+    ui: &mut Ui,
+    artwork: &Artwork,
+    fallback_key: &str,
+    icon_override: Option<egui::TextureId>,
+    label: &str,
+) -> Response {
+    top_button_full_with_override(
+        ui,
+        artwork,
+        fallback_key,
+        icon_override,
+        label,
+        false,
+        DropdownArrow::OpenChevron,
+    )
 }
 
 pub(super) fn top_button_full(
@@ -1105,8 +1123,24 @@ pub(super) fn top_button_full(
     selected: bool,
     arrow: DropdownArrow,
 ) -> Response {
+    top_button_full_with_override(ui, artwork, key, None, label, selected, arrow)
+}
+
+fn top_button_full_with_override(
+    ui: &mut Ui,
+    artwork: &Artwork,
+    key: &str,
+    icon_override: Option<egui::TextureId>,
+    label: &str,
+    selected: bool,
+    arrow: DropdownArrow,
+) -> Response {
     let font_id = egui::TextStyle::Button.resolve(ui.style());
-    let icon_width = if artwork.glyphs.contains_key(key) { 24.0 } else { 0.0 };
+    let icon_width = if icon_override.is_some() || artwork.glyphs.contains_key(key) {
+        24.0
+    } else {
+        0.0
+    };
     let width = if label.is_empty() {
         icon_width + 8.0
     } else {
@@ -1119,10 +1153,11 @@ pub(super) fn top_button_full(
         };
         icon_width + spacing + text_width + arrow_width + 6.0
     };
-    icon_button_impl(
+    icon_button_impl_with_override(
         ui,
         artwork,
         key,
+        icon_override,
         label,
         IconButtonSpec {
             size: vec2(width.min(ui.available_width().max(0.0)), TOOLBAR_ROW_HEIGHT),
@@ -1235,6 +1270,17 @@ pub(super) fn icon_button_impl(
     label: &str,
     spec: IconButtonSpec,
 ) -> Response {
+    icon_button_impl_with_override(ui, artwork, key, None, label, spec)
+}
+
+fn icon_button_impl_with_override(
+    ui: &mut Ui,
+    artwork: &Artwork,
+    key: &str,
+    icon_override: Option<egui::TextureId>,
+    label: &str,
+    spec: IconButtonSpec,
+) -> Response {
     let IconButtonSpec {
         size,
         icon_size,
@@ -1253,7 +1299,29 @@ pub(super) fn icon_button_impl(
     }
     let enabled = ui.is_enabled();
     let mut label_x = rect.left() + icon_inset;
-    if let Some(icon) = artwork.glyph_for(key, enabled) {
+    if let Some(tex_id) = icon_override {
+        let icon_x = if label.is_empty() {
+            rect.center().x - icon_size / 2.0
+        } else {
+            label_x
+        };
+        let icon_rect = egui::Rect::from_min_size(
+            pos2(icon_x, rect.center().y - icon_size / 2.0),
+            Vec2::splat(icon_size),
+        );
+        let icon_tint = if enabled {
+            Color32::WHITE
+        } else {
+            Color32::from_white_alpha(70)
+        };
+        painter.image(
+            tex_id,
+            icon_rect,
+            egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+            icon_tint,
+        );
+        label_x = icon_rect.right() + icon_gap;
+    } else if let Some(icon) = artwork.glyph_for(key, enabled) {
         let icon_x = if label.is_empty() {
             rect.center().x - icon_size / 2.0
         } else {

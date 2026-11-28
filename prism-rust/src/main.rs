@@ -7,6 +7,7 @@ pub mod java;
 pub mod minecraft;
 pub mod platform;
 pub mod services;
+pub mod skins;
 pub mod system;
 mod ui;
 pub mod worlds;

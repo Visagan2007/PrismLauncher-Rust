@@ -400,14 +400,37 @@ impl Store {
             "The Modrinth pack contains files that require approval"
         );
         let paths = download_paths(&pack.downloads, options.enabled_optional)?;
-        let icon = if options.managed.is_some() && matches!(options.icon, "" | "default") {
-            "modrinth"
+        let icon = if !matches!(options.icon, "" | "default") {
+            options.icon.to_owned()
         } else {
-            options.icon
+            let target_key =
+                super::icon::sanitize_icon_key(&format!("Modrinth_{name}_Icon"), "modrinth_icon");
+            if let Some(installed) = super::icon::install_bundled_icon_from_zip(
+                self.icons_dir(),
+                &mut pack.archive,
+                &[
+                    "",
+                    "overrides",
+                    "client-overrides",
+                    "minecraft",
+                    ".minecraft",
+                    "overrides/minecraft",
+                    "overrides/.minecraft",
+                    "client-overrides/minecraft",
+                    "client-overrides/.minecraft",
+                ],
+                &target_key,
+            ) {
+                installed
+            } else if options.managed.is_some() {
+                "modrinth".to_owned()
+            } else {
+                "default".to_owned()
+            }
         };
 
         let stage = self.stage()?;
-        initialize_instance(stage.path(), name, version, icon, loader)?;
+        initialize_instance(stage.path(), name, version, &icon, loader)?;
         write_pack_settings(stage.path(), name, &pack.index, options.managed)?;
         let minecraft = stage.path().join("minecraft");
         let provenance = stage.path().join("mrpack");
@@ -1596,6 +1619,219 @@ mod tests {
             writer.write_all(contents.as_bytes())?;
         }
         writer.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn mrpack_import_installs_bundled_icon_when_un_customized() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let icons_dir = temp.path().join("icons-override");
+        let store = Store::new(temp.path().join("data"))?.with_icons_dir(icons_dir.clone());
+        let mut root_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            16,
+            image::Rgba([20, 120, 240, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut root_png),
+            image::ImageFormat::Png,
+        )?;
+        let mut overrides_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            16,
+            image::Rgba([240, 120, 20, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut overrides_png),
+            image::ImageFormat::Png,
+        )?;
+
+        let manifest = json!({
+            "formatVersion": 1,
+            "game": "minecraft",
+            "versionId": "1.0.0",
+            "name": "Icon Pack",
+            "dependencies": { "minecraft": "1.21.1" },
+            "files": []
+        });
+
+        // Root icon.png wins over overrides/icon.png.
+        let both_path = temp.path().join("both.mrpack");
+        {
+            let mut writer = ZipWriter::new(File::create(&both_path)?);
+            let opts = SimpleFileOptions::default();
+            writer.start_file(INDEX_NAME, opts)?;
+            writer.write_all(&serde_json::to_vec(&manifest)?)?;
+            writer.start_file("overrides/icon.png", opts)?;
+            writer.write_all(&overrides_png)?;
+            writer.start_file("icon.png", opts)?;
+            writer.write_all(&root_png)?;
+            writer.finish()?;
+        }
+        let installed = store.install_mrpack(
+            Store::prepare_mrpack(&both_path)?,
+            MrpackInstallOptions {
+                name: Some("Icon Pack"),
+                group: "",
+                icon: "",
+                managed: None,
+                enabled_optional: &[],
+                allow_untrusted: false,
+                cancelled: None,
+                on_progress: None,
+            },
+        )?;
+        assert_eq!(installed.icon, "Modrinth_Icon Pack_Icon");
+        assert_eq!(
+            fs::read(icons_dir.join("Modrinth_Icon Pack_Icon.png"))?,
+            root_png
+        );
+
+        // overrides/icon.png is picked when root icon is absent.
+        let overrides_only = temp.path().join("overrides_only.mrpack");
+        {
+            let mut writer = ZipWriter::new(File::create(&overrides_only)?);
+            let opts = SimpleFileOptions::default();
+            writer.start_file(INDEX_NAME, opts)?;
+            writer.write_all(&serde_json::to_vec(&manifest)?)?;
+            writer.start_file("overrides/icon.png", opts)?;
+            writer.write_all(&overrides_png)?;
+            writer.finish()?;
+        }
+        let second = store.install_mrpack(
+            Store::prepare_mrpack(&overrides_only)?,
+            MrpackInstallOptions {
+                name: Some("Overrides Icon"),
+                group: "",
+                icon: "default",
+                managed: None,
+                enabled_optional: &[],
+                allow_untrusted: false,
+                cancelled: None,
+                on_progress: None,
+            },
+        )?;
+        assert_eq!(second.icon, "Modrinth_Overrides Icon_Icon");
+        assert_eq!(
+            fs::read(icons_dir.join("Modrinth_Overrides Icon_Icon.png"))?,
+            overrides_png
+        );
+
+        // User-selected/browser-supplied icon key overrides archive icon.
+        let custom = store.install_mrpack(
+            Store::prepare_mrpack(&both_path)?,
+            MrpackInstallOptions {
+                name: Some("Browser Selected"),
+                group: "",
+                icon: "modrinth_browser-icon",
+                managed: Some(MrpackOrigin {
+                    project_id: "proj",
+                    version_id: "ver",
+                    version_name: "1.0",
+                }),
+                enabled_optional: &[],
+                allow_untrusted: false,
+                cancelled: None,
+                on_progress: None,
+            },
+        )?;
+        assert_eq!(custom.icon, "modrinth_browser-icon");
+        Ok(())
+    }
+
+    #[test]
+    fn mrpack_install_handles_oversized_and_minecraft_folder_icons() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let icons_dir = temp.path().join("icons");
+        let store = Store::new(temp.path().join("data"))?.with_icons_dir(icons_dir.clone());
+
+        let mut large_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1200,
+            1200,
+            image::Rgba([25, 160, 210, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut large_png), image::ImageFormat::Png)?;
+
+        let mut dot_mc_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([90, 200, 90, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut dot_mc_png),
+            image::ImageFormat::Png,
+        )?;
+
+        let manifest = json!({
+            "formatVersion": 1,
+            "game": "minecraft",
+            "versionId": "1.0.0",
+            "name": "Big Icon Pack",
+            "dependencies": { "minecraft": "1.21.1" },
+            "files": []
+        });
+
+        let oversized_pack = temp.path().join("oversized.mrpack");
+        {
+            let mut writer = ZipWriter::new(File::create(&oversized_pack)?);
+            let opts = SimpleFileOptions::default();
+            writer.start_file(INDEX_NAME, opts)?;
+            writer.write_all(&serde_json::to_vec(&manifest)?)?;
+            writer.start_file("overrides/icon.png", opts)?;
+            writer.write_all(&large_png)?;
+            writer.finish()?;
+        }
+        let installed = store.install_mrpack(
+            Store::prepare_mrpack(&oversized_pack)?,
+            MrpackInstallOptions {
+                name: Some("Big Icon Pack"),
+                group: "",
+                icon: "",
+                managed: None,
+                enabled_optional: &[],
+                allow_untrusted: false,
+                cancelled: None,
+                on_progress: None,
+            },
+        )?;
+        assert_eq!(installed.icon, "Modrinth_Big Icon Pack_Icon");
+        assert_eq!(
+            fs::read(icons_dir.join("Modrinth_Big Icon Pack_Icon.png"))?,
+            large_png
+        );
+
+        let minecraft_icon_pack = temp.path().join("mc_icon.mrpack");
+        {
+            let mut writer = ZipWriter::new(File::create(&minecraft_icon_pack)?);
+            let opts = SimpleFileOptions::default();
+            writer.start_file(INDEX_NAME, opts)?;
+            writer.write_all(&serde_json::to_vec(&manifest)?)?;
+            writer.start_file("minecraft/icon.png", opts)?;
+            writer.write_all(&dot_mc_png)?;
+            writer.finish()?;
+        }
+        let mc_installed = store.install_mrpack(
+            Store::prepare_mrpack(&minecraft_icon_pack)?,
+            MrpackInstallOptions {
+                name: Some("Minecraft Folder Icon"),
+                group: "",
+                icon: "",
+                managed: None,
+                enabled_optional: &[],
+                allow_untrusted: false,
+                cancelled: None,
+                on_progress: None,
+            },
+        )?;
+        assert_eq!(mc_installed.icon, "Modrinth_Minecraft Folder Icon_Icon");
+        assert_eq!(
+            fs::read(icons_dir.join("Modrinth_Minecraft Folder Icon_Icon.png"))?,
+            dot_mc_png
+        );
         Ok(())
     }
 }

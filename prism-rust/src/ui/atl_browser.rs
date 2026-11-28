@@ -1,4 +1,4 @@
-use super::browser_ui::{IconCache, insert_icon_request};
+use super::browser_ui::{CachedIcon, IconCache, insert_icon_request};
 use super::managed_pack::plain_html;
 use super::modpack_browser::{Request, spawn_request};
 use super::{Context, Event, Result, Ui, egui, mpsc};
@@ -12,7 +12,7 @@ pub(super) enum AtlBrowserEvent {
 pub(super) struct AtlBrowser {
     catalog: Request<Vec<AtlPack>>,
     source: Result<Option<AtlContentSource>, String>,
-    icons: IconCache<u32, Request<egui::TextureHandle>>,
+    icons: IconCache<u32, Request<CachedIcon>>,
     sort: AtlSort,
     selected_pack: Option<u32>,
     selected_release: usize,
@@ -47,14 +47,7 @@ impl AtlBrowser {
                         id,
                         result.map(|rgba| {
                             let rgba = image::imageops::thumbnail(&rgba, 192, 96);
-                            let size = [rgba.width() as usize, rgba.height() as usize];
-                            let color =
-                                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                            ctx.load_texture(
-                                format!("atlauncher-{pack}"),
-                                color,
-                                egui::TextureOptions::LINEAR,
-                            )
+                            CachedIcon::from_rgba(ctx, format!("atlauncher-{pack}"), rgba)
                         }),
                     );
                 }
@@ -72,9 +65,18 @@ impl AtlBrowser {
         Some((pack, pack.versions.get(self.selected_release)?))
     }
 
-    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+    fn selected_cached_icon(&self) -> Option<&CachedIcon> {
         let selected = self.selected_pack?;
         self.icons.peek(&selected).and_then(Request::ready)
+    }
+
+    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+        self.selected_cached_icon().map(|cached| &cached.texture)
+    }
+
+    pub(super) fn selected_icon_image(&self) -> Option<std::sync::Arc<image::RgbaImage>> {
+        self.selected_cached_icon()
+            .map(|cached| std::sync::Arc::clone(&cached.image))
     }
 
     pub(super) fn install_selection(&self) -> Option<(&AtlPack, &AtlRelease, &AtlContentSource)> {
@@ -223,7 +225,11 @@ impl AtlBrowser {
                                 ui.label("No modpacks found.");
                             }
                             for pack in entries {
-                                let texture = self.icons.get(&pack.id).and_then(Request::ready);
+                                let texture = self
+                                    .icons
+                                    .get(&pack.id)
+                                    .and_then(Request::ready)
+                                    .map(|cached| &cached.texture);
                                 let desc = description_preview(&pack.description);
                                 let item = super::ProjectItem::new(
                                     &pack.name,

@@ -90,9 +90,20 @@ pub(super) enum ResolvedLaunchTarget<'a> {
     World(&'a str),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LaunchSkin {
+    pub skin_png: Vec<u8>,
+    pub skin_sha256: String,
+    pub slim: bool,
+    pub cape_png: Option<Vec<u8>>,
+    pub cape_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Session {
     pub username: String,
     pub uuid: String,
+    pub skin: Option<LaunchSkin>,
 }
 
 #[derive(Deserialize, Serialize)]

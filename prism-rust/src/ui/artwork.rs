@@ -16,6 +16,8 @@ pub(super) struct Artwork {
     pub(super) icon_theme: IconTheme,
     pub(super) custom: HashMap<String, TextureHandle>,
     pub(super) failed_custom: HashSet<String>,
+    pub(super) account_faces: HashMap<String, (String, TextureHandle)>,
+    pub(super) failed_account_faces: HashMap<String, String>,
     pub(super) icons_folder: Option<PathBuf>,
     pub(super) icon_library: Option<IconLibrary>,
 }
@@ -179,6 +181,8 @@ impl Artwork {
             icon_theme: IconTheme::default(),
             custom: HashMap::new(),
             failed_custom: HashSet::new(),
+            account_faces: HashMap::new(),
+            failed_account_faces: HashMap::new(),
             icons_folder: None,
             icon_library: None,
         }
@@ -259,6 +263,69 @@ impl Artwork {
         self.custom.clear();
         self.failed_custom.clear();
         self.icon_library = None;
+    }
+
+    pub(super) fn invalidate_account_faces(&mut self) {
+        self.account_faces.clear();
+        self.failed_account_faces.clear();
+    }
+
+    pub(super) fn account_face(
+        &mut self,
+        ctx: &Context,
+        skins_dir: &Path,
+        account: &Account,
+    ) -> Option<egui::TextureId> {
+        let skin = account.skin.as_ref()?;
+        let path_hint = skin.path.as_deref().unwrap_or_default();
+        if path_hint.is_empty() && skin.name.is_empty() {
+            return None;
+        }
+        let cache_key = format!("{}|{}|{}", skin.name, path_hint, skin.url);
+        if let Some((stored_key, tex)) = self.account_faces.get(&account.uuid)
+            && stored_key == &cache_key
+        {
+            return Some(tex.id());
+        }
+        if self.failed_account_faces.get(&account.uuid) == Some(&cache_key) {
+            return None;
+        }
+
+        let resolved = (!path_hint.is_empty())
+            .then(|| PathBuf::from(path_hint))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                (!skin.name.is_empty())
+                    .then(|| crate::skins::model::sanitize_skin_stem(&skin.name).ok())
+                    .flatten()
+                    .map(|stem| skins_dir.join(format!("{stem}.png")))
+                    .filter(|p| p.is_file())
+            });
+        let Some(path) = resolved else {
+            self.failed_account_faces
+                .insert(account.uuid.clone(), cache_key);
+            return None;
+        };
+
+        let Ok(skin_img) = crate::skins::model::load_skin_image(&path) else {
+            self.failed_account_faces
+                .insert(account.uuid.clone(), cache_key);
+            return None;
+        };
+        let face = crate::skins::model::generate_face(&skin_img);
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [face.width() as usize, face.height() as usize],
+            face.as_raw(),
+        );
+        let tex = ctx.load_texture(
+            format!("account_face_{}", account.uuid),
+            color,
+            egui::TextureOptions::NEAREST,
+        );
+        let id = tex.id();
+        self.account_faces
+            .insert(account.uuid.clone(), (cache_key, tex));
+        Some(id)
     }
 
     pub(super) fn glyph(&self, ui: &mut Ui, name: &str, size: f32) {

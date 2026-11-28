@@ -5,7 +5,7 @@ use std::{
 
 use crate::ftb_legacy::{self, LegacyFtbKind, LegacyFtbLists, LegacyFtbPack, LegacyFtbSort};
 
-use super::browser_ui::{IconCache, insert_icon_request};
+use super::browser_ui::{CachedIcon, IconCache, insert_icon_request};
 use super::managed_pack::plain_html;
 use super::modpack_browser::{Request, spawn_request};
 use super::{Event, Result, Ui, egui, mpsc};
@@ -49,7 +49,7 @@ enum PrivateDialog {
 #[derive(Default)]
 pub(super) struct LegacyFtbBrowser {
     catalog: Request<LegacyFtbLists>,
-    icons: IconCache<String, Request<egui::TextureHandle>>,
+    icons: IconCache<String, Request<CachedIcon>>,
     active: LegacyFtbKind,
     sort: LegacyFtbSort,
     selected: Option<SelectedPack>,
@@ -63,11 +63,20 @@ pub(super) struct LegacyFtbBrowser {
 }
 
 impl LegacyFtbBrowser {
-    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+    fn selected_cached_icon(&self) -> Option<&CachedIcon> {
         let selected = self.selected.as_ref()?;
         let packs = active_packs(&self.catalog, &self.private_packs, self.active);
         let pack = packs.iter().find(|pack| selected.matches(pack))?;
         self.icons.peek(&pack.logo).and_then(Request::ready)
+    }
+
+    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+        self.selected_cached_icon().map(|cached| &cached.texture)
+    }
+
+    pub(super) fn selected_icon_image(&self) -> Option<std::sync::Arc<image::RgbaImage>> {
+        self.selected_cached_icon()
+            .map(|cached| std::sync::Arc::clone(&cached.image))
     }
 
     pub(super) fn apply_event(&mut self, event: LegacyFtbBrowserEvent, ctx: &egui::Context) {
@@ -80,16 +89,7 @@ impl LegacyFtbBrowser {
                     request.receive(
                         id,
                         result.map(|(logo, image)| {
-                            let dimensions = [image.width() as usize, image.height() as usize];
-                            let pixels = egui::ColorImage::from_rgba_unmultiplied(
-                                dimensions,
-                                image.as_raw(),
-                            );
-                            ctx.load_texture(
-                                format!("ftb-legacy-{logo}"),
-                                pixels,
-                                egui::TextureOptions::LINEAR,
-                            )
+                            CachedIcon::from_rgba(ctx, format!("ftb-legacy-{logo}"), image)
                         }),
                     );
                 }
@@ -236,7 +236,11 @@ impl LegacyFtbBrowser {
                         ui.label("No modpacks found.");
                     }
                     for pack in &visible {
-                        let icon = self.icons.peek(&pack.logo).and_then(Request::ready);
+                        let icon = self
+                            .icons
+                            .peek(&pack.logo)
+                            .and_then(Request::ready)
+                            .map(|cached| &cached.texture);
                         let active = selected
                             .as_ref()
                             .is_some_and(|selected| selected.matches(pack));
@@ -361,7 +365,7 @@ impl LegacyFtbBrowser {
         insert_icon_request(&mut self.icons, key, || {
             spawn_request(ctx, tx, move |id| {
                 let result = ftb_legacy::pack_icon(&pack).map(|image| {
-                    let thumb = image::imageops::thumbnail(&image, 84, 84);
+                    let thumb = image::imageops::thumbnail(&image, 128, 128);
                     (pack.logo, thumb)
                 });
                 Event::LegacyFtbBrowser(LegacyFtbBrowserEvent::Icon(id, result))

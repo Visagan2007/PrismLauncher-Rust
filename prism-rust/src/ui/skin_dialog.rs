@@ -1,0 +1,1076 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Color32, ColorImage, Context, FontId, Key, Layout, Modifiers, Rect, Sense,
+    Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, WidgetInfo, WidgetType, pos2,
+    vec2,
+};
+
+use super::skin_preview::SkinPreviewRenderer;
+use super::widgets::{dialog_escape, prism_checkbox, prism_radio, settings_group_box};
+use crate::skins::list::{CapeOption, SkinList};
+use crate::skins::model::{SkinArmModel, generate_cape_preview};
+use crate::skins::requests::DownloadedUserSkin;
+use crate::system::auth::{self, Account, AccountCape, AccountSkin};
+
+const CELL_WIDTH: f32 = 100.0;
+const CELL_HEIGHT: f32 = 66.0;
+const PREVIEW_ICON_SIZE: f32 = 36.0;
+const GRID_SPACING: f32 = 5.0;
+
+pub(super) enum SkinDialogOutcome {
+    KeepOpen,
+    Close { changed_accounts: bool },
+    ImportUrl { request_id: u64, url: String },
+    ImportUser { request_id: u64, username: String, capes_dir: PathBuf },
+    OpenFolder(PathBuf),
+    Error(anyhow::Error),
+}
+
+enum SkinSubModal {
+    Rename {
+        original_name: String,
+        draft: String,
+        focus: bool,
+    },
+    ConfirmDelete {
+        name: String,
+    },
+}
+
+pub(super) struct SkinManageState {
+    pub(super) account_uuid: Option<String>,
+    pub(super) return_to_settings: bool,
+    pub(super) list: SkinList,
+    pub(super) selected_key: Option<String>,
+    pub(super) active_skin_key: Option<String>,
+    pub(super) capes: Vec<CapeOption>,
+    pub(super) preview_elytra: bool,
+    pub(super) url_input: String,
+    pub(super) busy_request: Option<(u64, String)>,
+    next_request_id: u64,
+    last_scan: Instant,
+    scroll_to_selection: bool,
+    sub_modal: Option<SkinSubModal>,
+    preview_renderer: SkinPreviewRenderer,
+    skin_rev: u64,
+    cape_rev: u64,
+    thumb_textures: HashMap<String, (u64, TextureHandle)>,
+    cape_preview_textures: HashMap<(String, bool), TextureHandle>,
+    cape_combo_textures: HashMap<(String, bool), TextureHandle>,
+}
+
+impl SkinManageState {
+    pub(super) fn open(
+        skins_dir: PathBuf,
+        account: Option<&Account>,
+        return_to_settings: bool,
+    ) -> anyhow::Result<Self> {
+        let list = SkinList::load(skins_dir, account)?;
+        let selected_idx = list.selected_account_skin_index(account);
+        let selected_key = selected_idx
+            .and_then(|idx| list.skins.get(idx))
+            .map(|s| s.name())
+            .or_else(|| list.skins.first().map(|s| s.name()));
+        let active_skin_key = selected_idx
+            .and_then(|idx| list.skins.get(idx))
+            .map(|s| s.name());
+        let capes = list.load_capes(account);
+
+        Ok(Self {
+            account_uuid: account.map(|a| a.uuid.clone()),
+            return_to_settings,
+            list,
+            selected_key,
+            active_skin_key,
+            capes,
+            preview_elytra: false,
+            url_input: String::new(),
+            busy_request: None,
+            next_request_id: 1,
+            last_scan: Instant::now(),
+            scroll_to_selection: true,
+            sub_modal: None,
+            preview_renderer: SkinPreviewRenderer::default(),
+            skin_rev: 1,
+            cape_rev: 1,
+            thumb_textures: HashMap::new(),
+            cape_preview_textures: HashMap::new(),
+            cape_combo_textures: HashMap::new(),
+        })
+    }
+
+    pub(super) fn on_url_imported(
+        &mut self,
+        request_id: u64,
+        result: anyhow::Result<(Vec<u8>, String, String)>,
+    ) -> Option<anyhow::Error> {
+        if self
+            .busy_request
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == request_id)
+        {
+            self.busy_request = None;
+        }
+        match result {
+            Ok((bytes, stem, url)) => {
+                match self
+                    .list
+                    .install_skin_bytes(&bytes, &stem, SkinArmModel::Classic, &url, "")
+                {
+                    Ok(name) => {
+                        self.select_skin(name);
+                        self.url_input.clear();
+                        None
+                    }
+                    Err(err) => Some(err),
+                }
+            }
+            Err(err) => Some(err),
+        }
+    }
+
+    pub(super) fn on_user_imported(
+        &mut self,
+        request_id: u64,
+        username: &str,
+        account: Option<&Account>,
+        result: anyhow::Result<DownloadedUserSkin>,
+    ) -> Option<anyhow::Error> {
+        if self
+            .busy_request
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == request_id)
+        {
+            self.busy_request = None;
+        }
+        match result {
+            Ok(downloaded) => {
+                let cape_id = downloaded.cape_id.as_deref().unwrap_or("");
+                let stem = if downloaded.profile.name.trim().is_empty() {
+                    username
+                } else {
+                    downloaded.profile.name.as_str()
+                };
+                match self.list.install_skin_bytes(
+                    &downloaded.skin_png,
+                    stem,
+                    downloaded.profile.model,
+                    &downloaded.profile.skin_url,
+                    cape_id,
+                ) {
+                    Ok(name) => {
+                        self.capes = self.list.load_capes(account);
+                        self.cape_preview_textures.clear();
+                        self.cape_combo_textures.clear();
+                        self.cape_rev = self.cape_rev.wrapping_add(1);
+                        self.select_skin(name);
+                        self.url_input.clear();
+                        None
+                    }
+                    Err(err) => Some(err),
+                }
+            }
+            Err(err) => Some(err),
+        }
+    }
+
+    fn select_skin(&mut self, name: String) {
+        self.selected_key = Some(name);
+        self.scroll_to_selection = true;
+        self.skin_rev = self.skin_rev.wrapping_add(1);
+    }
+
+    fn bump_skin_rev(&mut self, key: &str) {
+        self.thumb_textures.remove(key);
+        self.skin_rev = self.skin_rev.wrapping_add(1);
+    }
+
+    fn reconcile_disk(&mut self, account: Option<&Account>) {
+        if self.last_scan.elapsed() < Duration::from_secs(2) || self.busy_request.is_some() {
+            return;
+        }
+        self.last_scan = Instant::now();
+        let before: Vec<(String, PathBuf)> = self
+            .list
+            .skins
+            .iter()
+            .map(|s| (s.name(), s.path.clone()))
+            .collect();
+        if self.list.reload(account).is_ok() {
+            let after: Vec<(String, PathBuf)> = self
+                .list
+                .skins
+                .iter()
+                .map(|s| (s.name(), s.path.clone()))
+                .collect();
+            if before != after {
+                self.thumb_textures.clear();
+                self.skin_rev = self.skin_rev.wrapping_add(1);
+                if self
+                    .selected_key
+                    .as_deref()
+                    .is_none_or(|k| self.list.get(k).is_none())
+                {
+                    self.selected_key = self.list.skins.first().map(|s| s.name());
+                }
+            }
+        }
+    }
+
+    fn texture_for_skin_thumb(&mut self, ctx: &Context, key: &str) -> Option<TextureHandle> {
+        if let Some((rev, tex)) = self.thumb_textures.get(key)
+            && *rev == self.skin_rev
+        {
+            return Some(tex.clone());
+        }
+        let skin = self.list.get(key)?;
+        let rgba = &skin.preview;
+        let image = ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            rgba.as_raw(),
+        );
+        let tex = ctx.load_texture(
+            format!("skin_thumb_{key}"),
+            image,
+            TextureOptions::NEAREST,
+        );
+        self.thumb_textures
+            .insert(key.to_owned(), (self.skin_rev, tex.clone()));
+        Some(tex)
+    }
+
+    fn cape_preview_texture(
+        &mut self,
+        ctx: &Context,
+        cape_id: &str,
+        elytra: bool,
+        combo: bool,
+    ) -> Option<TextureHandle> {
+        let key = (cape_id.to_owned(), elytra);
+        let cache = if combo {
+            &mut self.cape_combo_textures
+        } else {
+            &mut self.cape_preview_textures
+        };
+        if let Some(tex) = cache.get(&key) {
+            return Some(tex.clone());
+        }
+        let cape = self.capes.iter().find(|c| c.id == cape_id)?;
+        let img = cape.image.as_ref()?;
+        let cropped = generate_cape_preview(img, elytra);
+        let color = ColorImage::from_rgba_unmultiplied(
+            [cropped.width() as usize, cropped.height() as usize],
+            cropped.as_raw(),
+        );
+        let tex = ctx.load_texture(
+            format!("cape_preview_{cape_id}_{elytra}_{combo}"),
+            color,
+            TextureOptions::NEAREST,
+        );
+        cache.insert(key, tex.clone());
+        Some(tex)
+    }
+
+    fn apply_selected_to_account(&mut self, root: &std::path::Path) -> anyhow::Result<bool> {
+        self.list.save()?;
+        let Some(uuid) = &self.account_uuid else {
+            return Ok(false);
+        };
+        let Some(key) = &self.selected_key else {
+            return Ok(false);
+        };
+        let Some(skin) = self.list.get(key) else {
+            return Ok(false);
+        };
+        let clean_path = crate::instances::components::strip_windows_verbatim(skin.path.clone());
+        let account_skin = AccountSkin {
+            name: skin.name(),
+            model: skin.model.as_api_str().to_owned(),
+            url: skin.url.clone(),
+            cape_id: skin.cape_id.clone(),
+            path: Some(clean_path.to_string_lossy().into_owned()),
+        };
+        let capes: Vec<AccountCape> = self
+            .capes
+            .iter()
+            .filter(|c| !c.id.is_empty())
+            .map(|c| AccountCape {
+                id: c.id.clone(),
+                alias: c.alias.clone(),
+                url: c.url.clone(),
+                path: c
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.strip_prefix(&self.list.dir).ok())
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default(),
+            })
+            .collect();
+        auth::set_account_skin(root, uuid, Some(account_skin), Some(capes))?;
+        Ok(true)
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        root: &std::path::Path,
+        account: Option<&Account>,
+        body_height: f32,
+    ) -> SkinDialogOutcome {
+        self.reconcile_disk(account);
+        if self.busy_request.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(80));
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
+
+        let ctx = ui.ctx().clone();
+        let dark = ui.visuals().dark_mode;
+        let busy = self.busy_request.is_some();
+        let mut outcome = SkinDialogOutcome::KeepOpen;
+
+        let total_h = body_height.min(ui.available_height()).max(360.0);
+        let footer_h = 32.0_f32;
+        let split_h = (total_h - footer_h - 8.0).max(260.0);
+        let total_w = ui.available_width().max(480.0);
+        let left_w = ((total_w - 8.0) * (3.0 / 11.0)).clamp(210.0, 290.0);
+        let right_w = (total_w - left_w - 8.0).max(220.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            // Left column: 3D preview + Model + Cape (matches SkinManageDialog.ui stretch="2,1,3")
+            ui.allocate_ui_with_layout(
+                vec2(left_w, split_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(left_w);
+                    ui.set_max_width(left_w);
+                    ui.set_min_height(split_h);
+                    ui.set_max_height(split_h);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+
+                    let model_h = 56.0_f32;
+                    let cape_h = (split_h * 0.36).clamp(180.0, 244.0);
+                    let preview_h = (split_h - model_h - cape_h - 12.0).max(120.0);
+
+                    // Interactive 3D preview
+                    let (selected_tex, selected_slim, selected_cape_id) = self
+                        .selected_key
+                        .as_deref()
+                        .and_then(|k| self.list.get(k))
+                        .map_or((None, false, String::new()), |s| {
+                            (Some(s.texture.clone()), s.model.is_slim(), s.cape_id.clone())
+                        });
+                    let selected_cape_img = (!selected_cape_id.is_empty())
+                        .then(|| {
+                            self.capes
+                                .iter()
+                                .find(|c| c.id == selected_cape_id)
+                                .and_then(|c| c.image.as_ref())
+                        })
+                        .flatten()
+                        .cloned();
+
+                    let (preview_rect, preview_resp) = ui.allocate_exact_size(
+                        vec2(left_w, preview_h),
+                        Sense::click_and_drag(),
+                    );
+                    if preview_resp.dragged() {
+                        let delta = preview_resp.drag_delta();
+                        self.preview_renderer.drag(delta.x, delta.y);
+                    }
+                    if preview_resp.double_clicked() {
+                        self.preview_renderer.reset_camera();
+                    }
+                    if preview_resp.hovered() {
+                        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                        if scroll_y.abs() > 0.01 {
+                            self.preview_renderer.zoom(scroll_y);
+                        }
+                    }
+
+                    let px_w = (preview_rect.width() * ctx.pixels_per_point()).round() as usize;
+                    let px_h = (preview_rect.height() * ctx.pixels_per_point()).round() as usize;
+                    let tex = self.preview_renderer.render_texture(
+                        &ctx,
+                        selected_tex.as_ref(),
+                        self.skin_rev,
+                        selected_slim,
+                        selected_cape_img.as_ref(),
+                        self.cape_rev,
+                        self.preview_elytra,
+                        dark,
+                        px_w,
+                        px_h,
+                    );
+                    ui.painter().image(
+                        tex.id(),
+                        preview_rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.painter().rect_stroke(
+                        preview_rect,
+                        2.0,
+                        ui.visuals().widgets.noninteractive.bg_stroke,
+                        StrokeKind::Inside,
+                    );
+                    preview_resp.on_hover_text("Drag to rotate • Scroll to zoom • Double-click to reset view");
+
+                    // Model radio group
+                    settings_group_box(ui, "Model", |ui| {
+                        let mut current_model = self
+                            .selected_key
+                            .as_deref()
+                            .and_then(|k| self.list.get(k))
+                            .map_or(SkinArmModel::Classic, |s| s.model);
+                        let has_skin = self.selected_key.is_some();
+                        ui.add_enabled_ui(has_skin && !busy, |ui| {
+                            ui.horizontal(|ui| {
+                                let changed_classic = prism_radio(
+                                    ui,
+                                    &mut current_model,
+                                    SkinArmModel::Classic,
+                                    "Classic",
+                                )
+                                .changed();
+                                let changed_slim = prism_radio(
+                                    ui,
+                                    &mut current_model,
+                                    SkinArmModel::Slim,
+                                    "Slim",
+                                )
+                                .changed();
+                                if (changed_classic || changed_slim)
+                                    && let Some(key) = self.selected_key.clone()
+                                    && let Some(skin) = self.list.get_mut(&key)
+                                {
+                                    skin.set_model(current_model);
+                                    self.bump_skin_rev(&key);
+                                }
+                            });
+                        });
+                    });
+
+                    // Cape & Elytra group (fills remaining left-column height flush with right list)
+                    let cape_outer_h = ui.available_height().max(138.0);
+                    settings_group_box(ui, "Cape", |ui| {
+                        let cape_inner_h = (cape_outer_h - 26.0).max(110.0);
+                        let cape_inner_w = ui.available_width().max(120.0);
+                        ui.set_min_height(cape_inner_h);
+                        ui.set_max_height(cape_inner_h);
+                        prism_checkbox(ui, &mut self.preview_elytra, "Preview Elytra");
+
+                        let mut active_cape_id = self
+                            .selected_key
+                            .as_deref()
+                            .and_then(|k| self.list.get(k))
+                            .map(|s| s.cape_id.clone())
+                            .unwrap_or_default();
+
+                        let selected_label = if active_cape_id.is_empty() {
+                            "No Cape".to_owned()
+                        } else {
+                            self.capes
+                                .iter()
+                                .find(|c| c.id == active_cape_id)
+                                .map_or_else(|| active_cape_id.clone(), |c| c.alias.clone())
+                        };
+                        let hover_label = selected_label.clone();
+
+                        let prev_cape = active_cape_id.clone();
+                        let combo_resp = ui
+                            .add_enabled_ui(!busy && self.selected_key.is_some(), |ui| {
+                                let cape_choices: Vec<(String, String, bool)> = self
+                                    .capes
+                                    .iter()
+                                    .map(|c| (c.id.clone(), c.alias.clone(), c.image.is_some()))
+                                    .collect();
+                                let combo_w = cape_inner_w.min(ui.available_width()).max(100.0);
+                                let popup_w = combo_w.max(200.0);
+                                egui::ComboBox::from_id_salt("skin_cape_combo")
+                                    .selected_text(selected_label)
+                                    .width(combo_w)
+                                    .truncate()
+                                    .show_ui(ui, |ui| {
+                                        ui.set_max_width(popup_w);
+                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                        ui.selectable_value(
+                                            &mut active_cape_id,
+                                            String::new(),
+                                            "No Cape",
+                                        );
+                                        for (cid, alias, has_img) in cape_choices {
+                                            let thumb = if has_img {
+                                                self.cape_preview_texture(
+                                                    &ctx,
+                                                    &cid,
+                                                    self.preview_elytra,
+                                                    true,
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                            let hover_alias = alias.clone();
+                                            ui.horizontal(|ui| {
+                                                if let Some(tex) = thumb {
+                                                    let sz = tex.size_vec2();
+                                                    let scale = 18.0 / sz.y.max(1.0);
+                                                    ui.image((tex.id(), sz * scale));
+                                                }
+                                                ui.selectable_value(
+                                                    &mut active_cape_id,
+                                                    cid,
+                                                    alias,
+                                                )
+                                                .on_hover_text(hover_alias);
+                                            });
+                                        }
+                                    })
+                                    .response
+                            })
+                            .inner;
+                        if hover_label.len() > 18 {
+                            combo_resp.on_hover_text(hover_label);
+                        }
+
+                        if active_cape_id != prev_cape
+                            && let Some(key) = self.selected_key.clone()
+                            && let Some(skin) = self.list.get_mut(&key)
+                        {
+                            skin.cape_id = active_cape_id.clone();
+                            self.cape_rev = self.cape_rev.wrapping_add(1);
+                        }
+
+                        ui.add_space(6.0);
+                        let remaining_h = (cape_inner_h - 60.0).max(52.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(cape_inner_w, remaining_h),
+                            Layout::centered_and_justified(egui::Direction::TopDown),
+                            |ui| {
+                                if !active_cape_id.is_empty()
+                                    && let Some(tex) = self.cape_preview_texture(
+                                        &ctx,
+                                        &active_cape_id,
+                                        self.preview_elytra,
+                                        false,
+                                    )
+                                {
+                                    let max_w = (cape_inner_w - 8.0).max(40.0);
+                                    let max_h = remaining_h.clamp(48.0, 128.0);
+                                    let sz = tex.size_vec2();
+                                    let scale = (max_w / sz.x.max(1.0)).min(max_h / sz.y.max(1.0));
+                                    ui.image((tex.id(), sz * scale));
+                                }
+                            },
+                        );
+                    });
+                },
+            );
+
+            // Right column: skin icon grid matching QListView::IconMode
+            let list_frame = egui::Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(2);
+            list_frame.show(ui, |ui| {
+                ui.set_width(right_w);
+                ui.set_min_height(split_h);
+                ui.set_max_height(split_h);
+
+                let grid_id = ui.make_persistent_id("skin_manage_grid");
+                let skin_keys: Vec<String> =
+                    self.list.skins.iter().map(|s| s.name()).collect();
+                let mut rename_requested = None;
+                let mut delete_requested = None;
+                let mut accepted_double_click = false;
+
+                let scroll = egui::ScrollArea::vertical()
+                    .id_salt(grid_id)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if skin_keys.is_empty() {
+                            ui.allocate_ui_with_layout(
+                                vec2(right_w - 8.0, (split_h - 16.0).max(100.0)),
+                                Layout::centered_and_justified(egui::Direction::TopDown),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "No skins in folder.\nUse Import File, Import URL, Import user, or drop a 64x64 / 64x32 PNG here.",
+                                        )
+                                        .color(ui.visuals().weak_text_color()),
+                                    );
+                                },
+                            );
+                            return;
+                        }
+
+                        egui::Frame::new().inner_margin(5.0).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = vec2(GRID_SPACING, GRID_SPACING);
+                            let cols = ((ui.available_width() + GRID_SPACING)
+                                / (CELL_WIDTH + GRID_SPACING))
+                                .floor()
+                                .max(1.0) as usize;
+                            for (row_idx, row) in skin_keys.chunks(cols).enumerate() {
+                                ui.horizontal(|ui| {
+                                    for (col_idx, key) in row.iter().enumerate() {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            vec2(CELL_WIDTH, CELL_HEIGHT),
+                                            Sense::hover(),
+                                        );
+                                        let id = grid_id.with(key);
+                                        let resp = ui.interact(rect, id, Sense::click());
+                                        let is_selected = self.selected_key.as_deref() == Some(key);
+                                        if is_selected
+                                            && self.scroll_to_selection
+                                            && !ui.is_sizing_pass()
+                                        {
+                                            ui.scroll_to_rect(rect, None);
+                                            self.scroll_to_selection = false;
+                                        }
+                                        if resp.has_focus() {
+                                            ui.memory_mut(|m| {
+                                                m.set_focus_lock_filter(
+                                                    id,
+                                                    egui::EventFilter {
+                                                        horizontal_arrows: true,
+                                                        vertical_arrows: true,
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                            });
+                                            let index = row_idx * cols + col_idx;
+                                            if let Some(next_idx) =
+                                                grid_arrow_target(ui, index, cols, skin_keys.len())
+                                            {
+                                                let next = skin_keys[next_idx].clone();
+                                                self.select_skin(next.clone());
+                                                ui.memory_mut(|m| {
+                                                    m.request_focus(grid_id.with(&next));
+                                                });
+                                            }
+                                        }
+                                        if resp.clicked() {
+                                            self.select_skin(key.clone());
+                                            if resp.double_clicked() && !busy {
+                                                accepted_double_click = true;
+                                            }
+                                        }
+                                        resp.context_menu(|ui| {
+                                            self.select_skin(key.clone());
+                                            if ui.button("Rename Skin").clicked() {
+                                                rename_requested = Some(key.clone());
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Delete Skin").clicked() {
+                                                delete_requested = Some(key.clone());
+                                                ui.close_menu();
+                                            }
+                                        });
+
+                                        resp.widget_info(|| {
+                                            WidgetInfo::selected(
+                                                WidgetType::SelectableLabel,
+                                                true,
+                                                is_selected,
+                                                key,
+                                            )
+                                        });
+
+                                        if ui.is_rect_visible(rect) {
+                                            let thumb = self.texture_for_skin_thumb(&ctx, key);
+                                            draw_skin_cell(
+                                                ui,
+                                                rect,
+                                                key,
+                                                thumb.as_ref(),
+                                                is_selected,
+                                                resp.hovered(),
+                                                resp.has_focus(),
+                                            );
+                                        }
+                                        resp.on_hover_text(key);
+                                    }
+                                });
+                            }
+                        });
+                    });
+
+                // Drag & drop local PNGs onto list view
+                let dropped = ui.input_mut(|input| {
+                    if input
+                        .pointer
+                        .hover_pos()
+                        .is_some_and(|p| scroll.inner_rect.contains(p))
+                    {
+                        std::mem::take(&mut input.raw.dropped_files)
+                            .into_iter()
+                            .filter_map(|item| item.path)
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    }
+                });
+                if !dropped.is_empty() && !busy {
+                    let mut last_added = None;
+                    for path in dropped {
+                        match self.list.install_skin(&path, None) {
+                            Ok(name) => last_added = Some(name),
+                            Err(err) => outcome = SkinDialogOutcome::Error(err),
+                        }
+                    }
+                    if let Some(name) = last_added {
+                        self.select_skin(name);
+                    }
+                }
+
+                // Keyboard F2 / Delete shortcuts on skin grid when sub-modal & text inputs are idle
+                if self.sub_modal.is_none()
+                    && !busy
+                    && !ctx.wants_keyboard_input()
+                    && let Some(sel) = self.selected_key.clone()
+                {
+                    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+                        rename_requested = Some(sel.clone());
+                    } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
+                        delete_requested = Some(sel);
+                    }
+                }
+
+                if let Some(name) = rename_requested {
+                    self.sub_modal = Some(SkinSubModal::Rename {
+                        original_name: name.clone(),
+                        draft: name,
+                        focus: true,
+                    });
+                } else if let Some(name) = delete_requested {
+                    if self.active_skin_key.as_deref() == Some(name.as_str()) {
+                        outcome = SkinDialogOutcome::Error(anyhow::anyhow!(
+                            "Can not delete skin that is in use."
+                        ));
+                    } else {
+                        self.sub_modal = Some(SkinSubModal::ConfirmDelete { name });
+                    }
+                } else if accepted_double_click {
+                    match self.apply_selected_to_account(root) {
+                        Ok(changed) => {
+                            outcome = SkinDialogOutcome::Close {
+                                changed_accounts: changed,
+                            };
+                        }
+                        Err(err) => outcome = SkinDialogOutcome::Error(err),
+                    }
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // Bottom controls row matching SkinManageDialog.ui:
+        // Open Folder | Reset Skin | [URL/user input] | Import URL | Import user | Import File | Cancel | OK
+        ui.allocate_ui_with_layout(
+            vec2(total_w, footer_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui.button("Open Folder").clicked() {
+                    outcome = SkinDialogOutcome::OpenFolder(self.list.dir.clone());
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Reset Skin")).clicked() {
+                    if let Some(uuid) = &self.account_uuid {
+                        match auth::set_account_skin(root, uuid, None, None) {
+                            Ok(_) => {
+                                outcome = SkinDialogOutcome::Close {
+                                    changed_accounts: true,
+                                };
+                            }
+                            Err(err) => outcome = SkinDialogOutcome::Error(err),
+                        }
+                    } else {
+                        outcome = SkinDialogOutcome::Close {
+                            changed_accounts: false,
+                        };
+                    }
+                }
+
+                let right_buttons_w = 435.0_f32;
+                let input_w = (ui.available_width() - right_buttons_w).max(110.0);
+                ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::singleline(&mut self.url_input)
+                        .desired_width(input_w)
+                        .hint_text("URL or username"),
+                );
+
+                let has_text = !self.url_input.trim().is_empty();
+                if ui
+                    .add_enabled(!busy && has_text, egui::Button::new("Import URL"))
+                    .clicked()
+                {
+                    let req_id = self.next_request_id;
+                    self.next_request_id += 1;
+                    self.busy_request = Some((req_id, "Importing skin from URL…".into()));
+                    outcome = SkinDialogOutcome::ImportUrl {
+                        request_id: req_id,
+                        url: self.url_input.trim().to_owned(),
+                    };
+                }
+                if ui
+                    .add_enabled(!busy && has_text, egui::Button::new("Import user"))
+                    .clicked()
+                {
+                    let req_id = self.next_request_id;
+                    self.next_request_id += 1;
+                    self.busy_request = Some((req_id, "Looking up player skin…".into()));
+                    outcome = SkinDialogOutcome::ImportUser {
+                        request_id: req_id,
+                        username: self.url_input.trim().to_owned(),
+                        capes_dir: self.list.capes_dir(),
+                    };
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Import File"))
+                    .clicked()
+                {
+                    if let Some(paths) = rfd::FileDialog::new()
+                        .set_title("Select Skin Texture")
+                        .add_filter("PNG Images", &["png"])
+                        .pick_files()
+                    {
+                        let mut last_added = None;
+                        for path in paths {
+                            match self.list.install_skin(&path, None) {
+                                Ok(name) => last_added = Some(name),
+                                Err(err) => outcome = SkinDialogOutcome::Error(err),
+                            }
+                        }
+                        if let Some(name) = last_added {
+                            self.select_skin(name);
+                        }
+                    }
+                }
+
+                if let Some((_, status_msg)) = &self.busy_request {
+                    ui.spinner().on_hover_text(status_msg);
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if cfg!(target_os = "macos") {
+                        if ui.button("Cancel").clicked() {
+                            outcome = SkinDialogOutcome::Close {
+                                changed_accounts: false,
+                            };
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new("OK")).clicked() {
+                            match self.apply_selected_to_account(root) {
+                                Ok(changed) => {
+                                    outcome = SkinDialogOutcome::Close {
+                                        changed_accounts: changed,
+                                    };
+                                }
+                                Err(err) => outcome = SkinDialogOutcome::Error(err),
+                            }
+                        }
+                    } else {
+                        if ui.add_enabled(!busy, egui::Button::new("OK")).clicked() {
+                            match self.apply_selected_to_account(root) {
+                                Ok(changed) => {
+                                    outcome = SkinDialogOutcome::Close {
+                                        changed_accounts: changed,
+                                    };
+                                }
+                                Err(err) => outcome = SkinDialogOutcome::Error(err),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            outcome = SkinDialogOutcome::Close {
+                                changed_accounts: false,
+                            };
+                        }
+                    }
+                });
+            },
+        );
+
+        // Render sub-modals (Rename / Confirm Delete) on top of dialog
+        self.render_sub_modal(ui, &mut outcome);
+        outcome
+    }
+
+    fn render_sub_modal(&mut self, ui: &mut Ui, outcome: &mut SkinDialogOutcome) {
+        let Some(mut modal_state) = self.sub_modal.take() else {
+            return;
+        };
+        let mut keep = true;
+        match &mut modal_state {
+            SkinSubModal::Rename {
+                original_name,
+                draft,
+                focus,
+            } => {
+                let resp = egui::Modal::new(egui::Id::new("skin_rename_modal")).show(ui.ctx(), |ui| {
+                    ui.set_width(320.0);
+                    ui.heading("Rename Skin");
+                    ui.add_space(4.0);
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(draft).desired_width(ui.available_width()),
+                    );
+                    if *focus && !ui.is_sizing_pass() {
+                        edit.request_focus();
+                        *focus = false;
+                    }
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let cancel = ui.button("Cancel").clicked();
+                        let ok = ui.button("OK").clicked() || enter;
+                        if ok {
+                            match self.list.rename_skin(original_name, draft) {
+                                Ok(new_name) => {
+                                    if self.selected_key.as_deref() == Some(original_name.as_str()) {
+                                        self.selected_key = Some(new_name.clone());
+                                    }
+                                    if self.active_skin_key.as_deref() == Some(original_name.as_str()) {
+                                        self.active_skin_key = Some(new_name.clone());
+                                    }
+                                    self.thumb_textures.remove(original_name);
+                                    self.select_skin(new_name);
+                                    keep = false;
+                                }
+                                Err(err) => {
+                                    *outcome = SkinDialogOutcome::Error(err);
+                                    keep = false;
+                                }
+                            }
+                        } else if cancel {
+                            keep = false;
+                        }
+                    });
+                });
+                if keep && dialog_escape(ui.ctx(), &resp) {
+                    keep = false;
+                }
+            }
+            SkinSubModal::ConfirmDelete { name } => {
+                let resp = egui::Modal::new(egui::Id::new("skin_delete_modal")).show(ui.ctx(), |ui| {
+                    ui.set_width(340.0);
+                    ui.heading("Confirm Deletion");
+                    ui.add_space(4.0);
+                    ui.label(format!("You are about to delete \"{name}\".\nAre you sure?"));
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("No").clicked() {
+                            keep = false;
+                        }
+                        if ui.button("Yes").clicked() {
+                            let idx = self.list.index_of(name);
+                            match self.list.delete_skin(name, true) {
+                                Ok(()) => {
+                                    self.thumb_textures.remove(name);
+                                    self.selected_key = idx
+                                        .and_then(|i| {
+                                            self.list
+                                                .skins
+                                                .get(i)
+                                                .or_else(|| self.list.skins.last())
+                                                .map(|s| s.name())
+                                        });
+                                    self.skin_rev = self.skin_rev.wrapping_add(1);
+                                }
+                                Err(err) => *outcome = SkinDialogOutcome::Error(err),
+                            }
+                            keep = false;
+                        }
+                    });
+                });
+                if keep && dialog_escape(ui.ctx(), &resp) {
+                    keep = false;
+                }
+            }
+        }
+        if keep {
+            self.sub_modal = Some(modal_state);
+        }
+    }
+}
+
+fn draw_skin_cell(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    thumb: Option<&TextureHandle>,
+    selected: bool,
+    hovered: bool,
+    focused: bool,
+) {
+    let visuals = ui.visuals();
+    let background = if selected {
+        visuals.selection.bg_fill
+    } else if hovered {
+        visuals.widgets.hovered.weak_bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    let border = if selected || focused {
+        visuals.selection.stroke
+    } else if hovered {
+        visuals.widgets.hovered.bg_stroke
+    } else {
+        Stroke::NONE
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect(rect, 3, background, border, StrokeKind::Inside);
+
+    if let Some(tex) = thumb {
+        let icon_rect = Rect::from_center_size(
+            pos2(rect.center().x, rect.top() + 24.0),
+            Vec2::splat(PREVIEW_ICON_SIZE),
+        );
+        painter.image(
+            tex.id(),
+            icon_rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
+    let text_color = if selected {
+        visuals.strong_text_color()
+    } else {
+        visuals.text_color()
+    };
+    let mut layout = egui::text::LayoutJob::simple(
+        label.to_owned(),
+        FontId::proportional(11.5),
+        text_color,
+        CELL_WIDTH - 8.0,
+    );
+    layout.halign = Align::Center;
+    let galley = ui.fonts(|f| f.layout_job(layout));
+    let text_top = (rect.bottom() - galley.size().y - 3.0).max(rect.top() + 45.0);
+    let text_pos = pos2(rect.center().x - galley.rect.center().x, text_top);
+    painter.galley(text_pos, galley, text_color);
+}
+
+fn grid_arrow_target(ui: &mut Ui, current: usize, columns: usize, total: usize) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    let last = total - 1;
+    let candidate = if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+        current.saturating_sub(1)
+    } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+        (current + 1).min(last)
+    } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+        current.saturating_sub(columns)
+    } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+        (current + columns).min(last)
+    } else {
+        return None;
+    };
+    (candidate != current).then_some(candidate)
+}

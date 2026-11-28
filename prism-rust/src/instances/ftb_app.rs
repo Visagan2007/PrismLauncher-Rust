@@ -1,16 +1,16 @@
 use std::collections::BTreeSet;
 use std::env;
-use std::fs::{self, File};
-use std::io::{self, Cursor, Read, Write};
+use std::fs::File;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use image::{DynamicImage, ImageFormat, ImageReader, RgbaImage};
+use image::{ImageFormat, ImageReader, RgbaImage};
 use serde::Deserialize;
 
 use super::{
-    Instance, Store, copy_directory, initialize_instance, is_directory, is_file, is_loader_version,
-    sorted_entries, validate_label, write_config_value,
+    Instance, Store, copy_directory, initialize_instance, install_icon_image, is_directory,
+    is_file, is_loader_version, sorted_entries, validate_label, write_config_value,
 };
 
 const MAX_JSON: u64 = 2 * 1024 * 1024;
@@ -291,23 +291,12 @@ impl Store {
                 format!("ftb_{safe_uuid}")
             }
         };
-        let icons = self.root.join("icons");
-        fs::create_dir_all(&icons)?;
-        ensure!(is_directory(&icons), "Invalid icon cache directory");
-        let destination = icons.join(format!("{key}.png"));
-        if matches!(fs::symlink_metadata(&destination), Err(error) if error.kind() == io::ErrorKind::NotFound) {
-            let temp = tempfile::NamedTempFile::new_in(&icons)?;
-            let mut writer = io::BufWriter::new(temp.as_file());
-            DynamicImage::ImageRgba8(artwork).write_to(&mut writer, ImageFormat::Png)?;
-            writer.flush()?;
-            drop(writer);
-            match temp.persist_noclobber(&destination) {
-                Ok(_) => {}
-                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.error.into()),
-            }
-        }
-        Ok(Some(key))
+        Ok(Some(install_icon_image(
+            self.icons_dir(),
+            &key,
+            &artwork,
+            false,
+        )?))
     }
 }
 
@@ -316,6 +305,7 @@ mod tests {
     use super::*;
     use crate::instances::{CONFIG, PACK, read_config};
     use serde_json::json;
+    use std::fs;
 
     #[test]
     fn imports_an_app_instance_with_legacy_loader_and_playtime() -> Result<()> {

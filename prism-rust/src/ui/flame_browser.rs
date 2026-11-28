@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use super::browser_ui::{IconCache, insert_icon_request};
+use super::browser_ui::{CachedIcon, IconCache, insert_icon_request};
 use super::modpack_browser::{Request, SEARCH_DELAY, spawn_request, toggle_filter};
 use super::{Arc, Context, Event, Result, Ui, egui, mpsc, pressed_enter};
 use crate::curseforge::{
@@ -37,7 +37,7 @@ pub(super) struct FlameBrowser {
     offset: usize,
     next_offset: Option<usize>,
     selection: Option<Selection>,
-    icons: IconCache<String, Request<egui::TextureHandle>>,
+    icons: IconCache<String, Request<CachedIcon>>,
 }
 
 impl FlameBrowser {
@@ -125,14 +125,25 @@ impl FlameBrowser {
         Some((pack, version))
     }
 
-    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+    fn selected_cached_icon(&self) -> Option<&CachedIcon> {
         let selection = self.selection.as_ref()?;
-        let pack = selection
+        let fallback = &self.packs[selection.index];
+        let url = selection
             .details
             .ready()
-            .unwrap_or(&self.packs[selection.index]);
-        let url = pack.logo.as_ref().and_then(|logo| logo.download_url())?;
+            .and_then(|pack| pack.logo.as_ref())
+            .and_then(|logo| logo.download_url())
+            .or_else(|| fallback.logo.as_ref().and_then(|logo| logo.download_url()))?;
         self.icons.peek(url).and_then(Request::ready)
+    }
+
+    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+        self.selected_cached_icon().map(|cached| &cached.texture)
+    }
+
+    pub(super) fn selected_icon_image(&self) -> Option<std::sync::Arc<image::RgbaImage>> {
+        self.selected_cached_icon()
+            .map(|cached| std::sync::Arc::clone(&cached.image))
     }
 
     pub(super) fn receive(
@@ -181,15 +192,7 @@ impl FlameBrowser {
                     Some(Request::Loading(expected)) if *expected == id
                 );
                 if matches_pending && let Some(request) = self.icons.get_mut(&url) {
-                    request.receive(
-                        id,
-                        result.map(|rgba| {
-                            let size = [rgba.width() as usize, rgba.height() as usize];
-                            let pixels =
-                                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                            ctx.load_texture(url, pixels, egui::TextureOptions::LINEAR)
-                        }),
-                    );
+                    request.receive(id, result.map(|rgba| CachedIcon::from_rgba(ctx, url, rgba)));
                 }
             }
         }
@@ -323,8 +326,13 @@ impl FlameBrowser {
             let key = url.clone();
             insert_icon_request(&mut self.icons, key, || {
                 spawn_request(&ctx, tx, move |id| {
-                    let icon = curseforge::pack_icon(&url)
-                        .map(|rgba| image::imageops::thumbnail(&rgba, 96, 96));
+                    let icon = curseforge::pack_icon(&url).map(|rgba| {
+                        if rgba.width() > 128 || rgba.height() > 128 {
+                            image::imageops::thumbnail(&rgba, 128, 128)
+                        } else {
+                            rgba
+                        }
+                    });
                     Event::FlameBrowser(FlameBrowserEvent::Icon(url, id, icon))
                 })
             });
@@ -429,7 +437,8 @@ impl FlameBrowser {
             let url = pack.logo.as_ref().and_then(|logo| logo.download_url());
             let icon = url
                 .and_then(|url| self.icons.peek(url))
-                .and_then(Request::ready);
+                .and_then(Request::ready)
+                .map(|cached| &cached.texture);
             let item = super::ProjectItem::new(
                 &pack.name,
                 &pack.summary,

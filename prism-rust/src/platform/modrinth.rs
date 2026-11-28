@@ -23,8 +23,8 @@ const PACK_SEARCH_LIMIT: usize = 25;
 // The reference model advances by 20 even though its API requests 25 hits.
 const PACK_SEARCH_STEP: usize = 20;
 #[cfg(test)]
-const PACK_ICON_MAX_DIMENSION: u32 = 1024;
-const PACK_ICON_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const PACK_ICON_MAX_DIMENSION: u32 = 4096;
+const PACK_ICON_MAX_BYTES: u64 = 16 * 1024 * 1024;
 // Upper bound for any JSON body read into memory (search pages, version lists).
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
 // Slowest transfer rate a download must sustain before its timeout expires.
@@ -618,6 +618,8 @@ fn decode_pack_icon(source: impl Read) -> Result<image::RgbaImage> {
             image::ImageFormat::Png,
             image::ImageFormat::Jpeg,
             image::ImageFormat::WebP,
+            image::ImageFormat::Gif,
+            image::ImageFormat::Ico,
         ],
         "Modrinth pack icon",
     )

@@ -1,6 +1,6 @@
 [package]
 name = "prism-rust"
-version = "0.1.1"
+version = "0.5.0"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "An unofficial Rust reimplementation of the Prism Launcher desktop workflow"
@@ -17,6 +17,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 resvg = { version = "0.45", default-features = false }
 roxmltree = "0.20"
 rfd = "0.15"
+rsa = { version = "0.9", features = ["sha1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"

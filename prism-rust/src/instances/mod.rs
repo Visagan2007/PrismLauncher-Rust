@@ -22,6 +22,7 @@ mod ftb;
 mod ftb_app;
 mod ftb_legacy;
 mod groups;
+pub(crate) mod icon;
 mod ini;
 mod jarmods;
 mod managed;
@@ -44,6 +45,9 @@ pub(crate) use flame::{
 pub(crate) use ftb::{FtbDownloads, FtbInstallOptions, ftb_curseforge_references};
 pub(crate) use ftb_app::{FtbAppPack, FtbAppScan, scan_ftb_app};
 pub(crate) use ftb_legacy::LegacyFtbInstallOptions;
+pub(crate) use icon::{
+    install_icon_from_raw_bytes, install_icon_image, sanitize_icon_key,
+};
 #[cfg(test)]
 use groups::GROUPS;
 use ini::{CONFIG, Ini, quote_ini, read_config, read_optional, write_atomic, write_config_value};
@@ -392,6 +396,7 @@ fn read_instance_commands(ini: &Ini) -> Option<LaunchCommands> {
 pub struct Store {
     pub root: PathBuf,
     instances: PathBuf,
+    icons: PathBuf,
 }
 
 pub fn default_root() -> PathBuf {
@@ -587,9 +592,23 @@ impl Store {
             !root.starts_with(&instances),
             "The instances folder cannot contain the launcher data folder",
         );
-        let store = Self { root, instances };
+        let icons = root.join("icons");
+        let store = Self {
+            root,
+            instances,
+            icons,
+        };
         store.recover_interrupted_pack_updates()?;
         Ok(store)
+    }
+
+    pub(crate) fn with_icons_dir(mut self, icons: PathBuf) -> Self {
+        self.icons = icons;
+        self
+    }
+
+    pub(crate) fn icons_dir(&self) -> &Path {
+        &self.icons
     }
 
     pub fn instances_dir(&self) -> &Path {

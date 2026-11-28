@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::browser_ui::{IconCache, insert_icon_request};
+use super::browser_ui::{CachedIcon, IconCache, insert_icon_request};
 use super::{Context, Event, RichText, Ui, egui, mpsc, pressed_enter, thread};
 use crate::modrinth::{self, PackFilters, PackProject, PackSearchPage, PackSort, PackVersion};
 
@@ -59,7 +59,7 @@ pub(super) struct ModpackBrowser {
     filters: PackFilters,
     minecraft_filter: String,
     categories: Request<Vec<String>>,
-    icons: IconCache<String, Request<egui::TextureHandle>>,
+    icons: IconCache<String, Request<CachedIcon>>,
     packs: Vec<PackProject>,
     next_offset: Option<usize>,
     search_offset: usize,
@@ -78,14 +78,27 @@ impl ModpackBrowser {
         Some((selection.details.ready().unwrap_or(project), version))
     }
 
-    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+    fn selected_cached_icon(&self) -> Option<&CachedIcon> {
         let selection = self.selection.as_ref()?;
         let project = self
             .packs
             .iter()
             .find(|pack| pack.id == selection.project_id)?;
-        let url = project.icon_url.as_deref()?;
+        let url = selection
+            .details
+            .ready()
+            .and_then(|details| details.icon_url.as_deref())
+            .or(project.icon_url.as_deref())?;
         self.icons.peek(url).and_then(Request::ready)
+    }
+
+    pub(super) fn selected_icon(&self) -> Option<&egui::TextureHandle> {
+        self.selected_cached_icon().map(|cached| &cached.texture)
+    }
+
+    pub(super) fn selected_icon_image(&self) -> Option<std::sync::Arc<image::RgbaImage>> {
+        self.selected_cached_icon()
+            .map(|cached| std::sync::Arc::clone(&cached.image))
     }
 
     #[cfg(test)]
@@ -167,15 +180,7 @@ impl ModpackBrowser {
                     Some(Request::Loading(expected)) if *expected == id
                 );
                 if matches_pending && let Some(request) = self.icons.get_mut(&url) {
-                    request.receive(
-                        id,
-                        result.map(|rgba| {
-                            let size = [rgba.width() as usize, rgba.height() as usize];
-                            let pixels =
-                                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                            ctx.load_texture(url, pixels, egui::TextureOptions::LINEAR)
-                        }),
-                    );
+                    request.receive(id, result.map(|rgba| CachedIcon::from_rgba(ctx, url, rgba)));
                 }
             }
         }
@@ -307,8 +312,13 @@ impl ModpackBrowser {
             let key = url.clone();
             insert_icon_request(&mut self.icons, key, || {
                 spawn(&ctx, tx, move |id| {
-                    let icon = modrinth::pack_icon(&url)
-                        .map(|image| image::imageops::thumbnail(&image, 96, 96));
+                    let icon = modrinth::pack_icon(&url).map(|image| {
+                        if image.width() > 128 || image.height() > 128 {
+                            image::imageops::thumbnail(&image, 128, 128)
+                        } else {
+                            image
+                        }
+                    });
                     BrowserEvent::Icon(url, id, icon)
                 })
             });
@@ -408,7 +418,8 @@ impl ModpackBrowser {
                     .icon_url
                     .as_ref()
                     .and_then(|url| self.icons.get(url))
-                    .and_then(Request::ready);
+                    .and_then(Request::ready)
+                    .map(|cached| &cached.texture);
                 let item = super::ProjectItem::new(
                     &pack.title,
                     &desc,

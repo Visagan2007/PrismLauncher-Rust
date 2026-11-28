@@ -94,16 +94,21 @@ impl Store {
                 "Invalid Technic loader version"
             );
         }
-        let icon = if matches!(options.icon, "" | "default") {
-            "grass"
+        let icon = if !matches!(options.icon, "" | "default") {
+            options.icon.to_owned()
         } else {
-            options.icon
+            let target_key = super::icon::sanitize_icon_key(
+                &format!("Technic_{}_Icon", options.name),
+                "technic_icon",
+            );
+            super::icon::install_bundled_icon_from_dir(self.icons_dir(), &game, &[], &target_key)
+                .unwrap_or_else(|| "grass".to_owned())
         };
         write_instance_profile(
             stage.path(),
             options.name,
             &profile.minecraft,
-            icon,
+            &icon,
             profile
                 .loader
                 .as_ref()
@@ -448,5 +453,33 @@ mod tests {
             md5: Some(Md5::digest(&content).into()),
             expected_size: Some(content.len() as u64),
         })
+    }
+
+    #[test]
+    fn technic_import_installs_bundled_icon_when_present() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let icons_dir = root.path().join("icons");
+        let store = Store::new(root.path().join("data"))?.with_icons_dir(icons_dir.clone());
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            16,
+            image::Rgba([90, 210, 80, 255]),
+        ))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
+        let pack = archive(&[
+            ("bin/version.json", br#"{"inheritsFrom":"1.20.1"}"#),
+            ("icon.png", &png),
+        ])?;
+        let installed = store.install_technic_pack(
+            std::iter::once(Ok(pack)),
+            options(None),
+        )?;
+        assert_eq!(installed.icon, "Technic_Technic Fixture_Icon");
+        assert_eq!(
+            fs::read(icons_dir.join("Technic_Technic Fixture_Icon.png"))?,
+            png
+        );
+        Ok(())
     }
 }

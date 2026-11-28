@@ -210,13 +210,44 @@ impl Store {
         validate_label("CurseForge pack name", &name)?;
         let install = plan_files(&pack.manifest, files, &options)?;
         let loader = resolve_loader(&pack.manifest.minecraft, options.cancelled)?;
-        let icon = pack_icon(&pack.manifest.name, options.icon);
+        let icon = if !matches!(options.icon, "" | "default") {
+            options.icon.to_owned()
+        } else {
+            let target_key =
+                super::icon::sanitize_icon_key(&format!("Flame_{name}_Icon"), "flame_icon");
+            let overrides_folder = pack
+                .manifest
+                .overrides
+                .as_ref()
+                .and_then(|path| path.to_str())
+                .unwrap_or("overrides")
+                .to_owned();
+            let overrides_mc = format!("{overrides_folder}/minecraft");
+            let overrides_dot_mc = format!("{overrides_folder}/.minecraft");
+            if let Some(installed) = super::icon::install_bundled_icon_from_zip(
+                self.icons_dir(),
+                &mut pack.archive,
+                &[
+                    "",
+                    &overrides_folder,
+                    "minecraft",
+                    ".minecraft",
+                    &overrides_mc,
+                    &overrides_dot_mc,
+                ],
+                &target_key,
+            ) {
+                installed
+            } else {
+                pack_icon(&pack.manifest.name, options.icon).to_owned()
+            }
+        };
         let stage = self.stage()?;
         initialize_instance(
             stage.path(),
             &name,
             &pack.manifest.minecraft.version,
-            icon,
+            &icon,
             loader
                 .as_ref()
                 .map(|(uid, version)| (*uid, version.as_str())),
@@ -1790,5 +1821,178 @@ mod tests {
         let mut file = writer.finish()?;
         file.rewind()?;
         Ok(file)
+    }
+
+    #[test]
+    fn flame_import_installs_bundled_icon_unless_custom_icon_supplied() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let icons_dir = temp.path().join("icons");
+        let store = Store::new(temp.path().join("data"))?.with_icons_dir(icons_dir.clone());
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            16,
+            image::Rgba([255, 140, 30, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+
+        let manifest = json!({
+            "manifestType": "minecraftModpack",
+            "manifestVersion": 1,
+            "name": "Flame Icon Pack",
+            "version": "1.0",
+            "minecraft": { "version": "1.20.1", "modLoaders": [] },
+            "overrides": "overrides",
+            "files": []
+        });
+        let write_pack = || -> Result<File> {
+            let mut writer = zip::ZipWriter::new(tempfile::tempfile()?);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file(MANIFEST_NAME, opts)?;
+            writer.write_all(&serde_json::to_vec(&manifest)?)?;
+            writer.start_file("overrides/icon.png", opts)?;
+            writer.write_all(&png)?;
+            let mut file = writer.finish()?;
+            file.rewind()?;
+            Ok(file)
+        };
+
+        let installed = store.install_flame_pack(
+            PreparedFlamePack::open(write_pack()?)?,
+            &[],
+            FlameInstallOptions {
+                name: Some("Flame Icon Pack"),
+                group: "",
+                icon: "",
+                managed: None,
+                enabled_optional: &[],
+                manual_files: &BTreeMap::new(),
+                skipped_blocked: &[],
+                allow_untrusted: false,
+                cancelled: None,
+                on_progress: None,
+            },
+            |_| unreachable!(),
+        )?;
+        assert_eq!(installed.icon, "Flame_Flame Icon Pack_Icon");
+        assert_eq!(
+            fs::read(icons_dir.join("Flame_Flame Icon Pack_Icon.png"))?,
+            png
+        );
+
+        let browser_supplied = store.install_flame_pack(
+            PreparedFlamePack::open(write_pack()?)?,
+            &[],
+            FlameInstallOptions {
+                name: Some("Flame Browser Icon"),
+                group: "",
+                icon: "curseforge_my-pack",
+                managed: None,
+                enabled_optional: &[],
+                manual_files: &BTreeMap::new(),
+                skipped_blocked: &[],
+                allow_untrusted: false,
+                cancelled: None,
+                on_progress: None,
+            },
+            |_| unreachable!(),
+        )?;
+        assert_eq!(browser_supplied.icon, "curseforge_my-pack");
+        Ok(())
+    }
+
+    #[test]
+    fn flame_import_handles_oversized_and_dot_minecraft_icons() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let icons_dir = temp.path().join("icons");
+        let store = Store::new(temp.path().join("data"))?.with_icons_dir(icons_dir.clone());
+
+        let mut large_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1200,
+            1200,
+            image::Rgba([220, 80, 40, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut large_png), image::ImageFormat::Png)?;
+
+        let mut dot_mc_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            24,
+            24,
+            image::Rgba([40, 120, 240, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut dot_mc_png),
+            image::ImageFormat::Png,
+        )?;
+
+        let manifest = json!({
+            "manifestType": "minecraftModpack",
+            "manifestVersion": 1,
+            "name": "Flame Big Icon",
+            "version": "1.0",
+            "minecraft": { "version": "1.20.1", "modLoaders": [] },
+            "overrides": "overrides",
+            "files": []
+        });
+
+        let write_pack = |entry: &str, bytes: &[u8]| -> Result<File> {
+            let mut writer = zip::ZipWriter::new(tempfile::tempfile()?);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file(MANIFEST_NAME, opts)?;
+            writer.write_all(&serde_json::to_vec(&manifest)?)?;
+            writer.start_file(entry, opts)?;
+            writer.write_all(bytes)?;
+            let mut file = writer.finish()?;
+            file.rewind()?;
+            Ok(file)
+        };
+
+        let installed = store.install_flame_pack(
+            PreparedFlamePack::open(write_pack("overrides/icon.png", &large_png)?)?,
+            &[],
+            FlameInstallOptions {
+                name: Some("Flame Big Icon"),
+                group: "",
+                icon: "",
+                managed: None,
+                enabled_optional: &[],
+                manual_files: &BTreeMap::new(),
+                skipped_blocked: &[],
+                allow_untrusted: false,
+                cancelled: None,
+                on_progress: None,
+            },
+            |_| unreachable!(),
+        )?;
+        assert_eq!(installed.icon, "Flame_Flame Big Icon_Icon");
+        assert_eq!(
+            fs::read(icons_dir.join("Flame_Flame Big Icon_Icon.png"))?,
+            large_png
+        );
+
+        let dot_mc = store.install_flame_pack(
+            PreparedFlamePack::open(write_pack(".minecraft/icon.png", &dot_mc_png)?)?,
+            &[],
+            FlameInstallOptions {
+                name: Some("Flame Dot Minecraft"),
+                group: "",
+                icon: "",
+                managed: None,
+                enabled_optional: &[],
+                manual_files: &BTreeMap::new(),
+                skipped_blocked: &[],
+                allow_untrusted: false,
+                cancelled: None,
+                on_progress: None,
+            },
+            |_| unreachable!(),
+        )?;
+        assert_eq!(dot_mc.icon, "Flame_Flame Dot Minecraft_Icon");
+        assert_eq!(
+            fs::read(icons_dir.join("Flame_Flame Dot Minecraft_Icon.png"))?,
+            dot_mc_png
+        );
+        Ok(())
     }
 }

@@ -170,6 +170,9 @@ impl Launcher {
                             }
                         },
                     );
+                    if matches!(self.dialog, Some(Dialog::Skins(_))) {
+                        return;
+                    }
 
                     ui.add_space(6.0);
                     footer_action = ui.allocate_ui_with_layout(
@@ -191,6 +194,9 @@ impl Launcher {
         );
 
         let (help, cancel, ok) = footer_action;
+        if matches!(self.dialog, Some(Dialog::Skins(_))) {
+            return false;
+        }
         if help {
             let slug = match page {
                 SettingPage::General | SettingPage::Appearance => "Launcher-settings",
@@ -218,6 +224,7 @@ impl Launcher {
                     });
                     self.clear_settings_ui_state();
                     self.apply_icons_folder();
+                    self.artwork.invalidate_account_faces();
                     self.apply_http_config();
                     if sorting_changed {
                         self.reload();
@@ -1298,6 +1305,8 @@ impl Launcher {
                 ui.set_width(table_w);
                 ui.set_max_width(table_w);
                 let active_uuid = self.preferences.active_account.clone();
+                let skins_dir = self.configured_folder(&self.preferences.skins_folder, "skins");
+                let ctx = ui.ctx().clone();
                 let acct_len = self.accounts.len();
                 let mut toggle_default_uuid: Option<String> = None;
                 let mut set_default_uuid: Option<String> = None;
@@ -1375,13 +1384,17 @@ impl Launcher {
                         }
 
                         let fg = if is_sel { highlight_fg } else { ui.visuals().text_color() };
-                        if let Some(texture) = self.artwork.glyphs.get("accounts") {
+                        let face_id = self
+                            .artwork
+                            .account_face(&ctx, &skins_dir, account)
+                            .or_else(|| self.artwork.glyphs.get("accounts").map(|tex| tex.id()));
+                        if let Some(tex_id) = face_id {
                             let icon_rect = egui::Rect::from_center_size(
                                 pos2(rect.min.x + 32.0, rect.center().y),
                                 vec2(16.0, 16.0),
                             );
                             ui.painter().image(
-                                texture.id(),
+                                tex_id,
                                 icon_rect,
                                 egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                                 Color32::WHITE,
@@ -1544,8 +1557,15 @@ impl Launcher {
                 ui.separator();
                 ui.add_space(2.0);
                 if widebar_btn(ui, true, "Manage Skins") {
-                    let folder = self.preferences.skins_folder.clone();
-                    self.open_configured_folder(&folder, "skins");
+                    let target_uuid = self
+                        .selected_account_idx
+                        .and_then(|idx| self.accounts.get(idx))
+                        .map(|acc| acc.uuid.clone())
+                        .or_else(|| {
+                            let active = self.preferences.active_account.clone();
+                            (!active.is_empty()).then_some(active)
+                        });
+                    self.open_skin_manager(target_uuid, true);
                 }
             });
         });

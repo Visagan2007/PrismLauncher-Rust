@@ -90,6 +90,7 @@ pub(super) enum Dialog {
     DeleteGroup { group: String, focus: bool },
     About(AboutTab),
     Export(PackExportForm),
+    Skins(Box<SkinManageState>),
 }
 
 pub(super) struct IconPickerDraft {
@@ -270,6 +271,11 @@ impl Launcher {
                         Dialog::Settings(_) => {
                             self.restore_settings_backup(ctx);
                             self.resume_after_settings();
+                        }
+                        Dialog::Skins(state) => {
+                            if state.return_to_settings && self.dialog.is_none() {
+                                self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
+                            }
                         }
                         Dialog::Edit(..) => self.clear_editor_state(),
                         Dialog::New(mut form) => form.ftb.close_page(),
@@ -486,6 +492,71 @@ impl Launcher {
                 }
                 !dialog_buttons(ui, |ui| ui.button("Close").clicked())
             }
+            Dialog::Skins(state) => {
+                let target_account = state
+                    .account_uuid
+                    .as_deref()
+                    .and_then(|uuid| self.accounts.iter().find(|a| a.uuid == uuid))
+                    .cloned();
+                match state.show(ui, &self.store.root, target_account.as_ref(), body_height) {
+                    SkinDialogOutcome::KeepOpen => true,
+                    SkinDialogOutcome::Close { changed_accounts } => {
+                        if changed_accounts {
+                            self.load_accounts();
+                            self.artwork.invalidate_account_faces();
+                            self.flash = "Account skin updated.".into();
+                        }
+                        false
+                    }
+                    SkinDialogOutcome::OpenFolder(dir) => {
+                        if let Err(err) = fs::create_dir_all(&dir) {
+                            self.show_error(err.into());
+                        } else {
+                            self.open(&dir);
+                        }
+                        true
+                    }
+                    SkinDialogOutcome::ImportUrl { request_id, url } => {
+                        let tx = self.tx.clone();
+                        let ctx = ui.ctx().clone();
+                        thread::spawn(move || {
+                            let result = run_guarded(|| {
+                                crate::skins::requests::download_skin_from_url(&url)
+                            });
+                            let _ = tx.send(Event::SkinUrlImported { request_id, result });
+                            ctx.request_repaint();
+                        });
+                        true
+                    }
+                    SkinDialogOutcome::ImportUser {
+                        request_id,
+                        username,
+                        capes_dir,
+                    } => {
+                        let tx = self.tx.clone();
+                        let ctx = ui.ctx().clone();
+                        thread::spawn(move || {
+                            let result = run_guarded(|| {
+                                crate::skins::requests::lookup_player_skin(
+                                    &username,
+                                    Some(&capes_dir),
+                                )
+                            });
+                            let _ = tx.send(Event::SkinUserImported {
+                                request_id,
+                                username,
+                                result,
+                            });
+                            ctx.request_repaint();
+                        });
+                        true
+                    }
+                    SkinDialogOutcome::Error(err) => {
+                        self.show_error(err);
+                        true
+                    }
+                }
+            }
         }
     }
 
@@ -520,6 +591,7 @@ impl Launcher {
             Dialog::RenameGroupWarning { .. } => ("Cannot rename group".into(), "rename-group-warning", false),
             Dialog::DeleteGroup { .. } => ("Delete group".into(), "delete-group", false),
             Dialog::About(_) => ("About Prism Launcher".into(), "about", false),
+            Dialog::Skins(_) => ("Skin Upload".into(), "skin-manage", true),
             Dialog::Export(form) => (
                 match form.format() {
                     pack_export::Format::PrismZip => {
@@ -540,6 +612,7 @@ impl Launcher {
             Dialog::Settings(_) => 640.0,
             Dialog::Edit(_, _, _) => 880.0,
             Dialog::About(_) => 460.0,
+            Dialog::Skins(_) => 940.0,
             Dialog::Export(form) => match form.format() {
                 pack_export::Format::PrismZip => 720.0,
                 pack_export::Format::Modrinth | pack_export::Format::CurseForge => 650.0,
@@ -554,6 +627,7 @@ impl Launcher {
             Dialog::New(_) => 604.0,
             Dialog::Settings(_) => 610.0,
             Dialog::Edit(_, _, _) => 580.0,
+            Dialog::Skins(_) => 680.0,
             Dialog::Export(form) => match form.format() {
                 pack_export::Format::PrismZip => 625.0,
                 pack_export::Format::Modrinth | pack_export::Format::CurseForge => 532.0,
@@ -589,6 +663,12 @@ impl Launcher {
                         .input(|i| i.viewport().monitor_size)
                         .map_or(580.0, |m| (m.y - 98.0).clamp(480.0, 620.0));
                     [880.0, max_h]
+                }
+                Dialog::Skins(_) => {
+                    let max_h = ctx
+                        .input(|i| i.viewport().monitor_size)
+                        .map_or(720.0, |m| (m.y - 98.0).clamp(520.0, 757.0));
+                    [968.0, max_h]
                 }
                 _ => [target_max_width + 40.0, target_body_height + 80.0],
             };
@@ -678,6 +758,7 @@ impl Launcher {
                                 | Dialog::GroupIcon(..)
                                 | Dialog::InstanceIcon(..)
                                 | Dialog::About(..)
+                                | Dialog::Skins(..)
                         );
                         let still_open = if is_multipane {
                             let avail_h = ui.available_height();
@@ -761,6 +842,7 @@ impl Launcher {
                             | Dialog::GroupIcon(..)
                             | Dialog::InstanceIcon(..)
                             | Dialog::About(..)
+                            | Dialog::Skins(..)
                     );
                     let k = if is_multipane {
                         self.render_dialog_contents(ui, &mut dialog, body_height)
@@ -787,8 +869,15 @@ impl Launcher {
             match dialog {
                 Dialog::Edit(..) => self.clear_editor_state(),
                 Dialog::Settings(_) => {
-                    self.clear_settings_ui_state();
-                    self.resume_after_settings();
+                    if !matches!(self.dialog, Some(Dialog::Skins(_))) {
+                        self.clear_settings_ui_state();
+                        self.resume_after_settings();
+                    }
+                }
+                Dialog::Skins(state) => {
+                    if state.return_to_settings && self.dialog.is_none() {
+                        self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
+                    }
                 }
                 Dialog::New(mut form) => {
                     form.ftb.close_page();

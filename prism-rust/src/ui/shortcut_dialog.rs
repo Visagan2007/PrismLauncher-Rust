@@ -573,10 +573,12 @@ mod tests {
             Account {
                 username: "Other".into(),
                 uuid: "01".into(),
+                ..Default::default()
             },
             Account {
                 username: "Preferred".into(),
                 uuid: "02".into(),
+                ..Default::default()
             },
         ];
         let mut draft =

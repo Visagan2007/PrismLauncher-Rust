@@ -171,6 +171,27 @@ impl<K: Eq + Hash + Clone, V> IconCache<K, V> {
     }
 }
 
+pub(super) struct CachedIcon {
+    pub(super) texture: egui::TextureHandle,
+    pub(super) image: std::sync::Arc<image::RgbaImage>,
+}
+
+impl CachedIcon {
+    pub(super) fn from_rgba(
+        ctx: &egui::Context,
+        name: impl Into<String>,
+        rgba: image::RgbaImage,
+    ) -> Self {
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let texture = ctx.load_texture(name, color, egui::TextureOptions::LINEAR);
+        Self {
+            texture,
+            image: std::sync::Arc::new(rgba),
+        }
+    }
+}
+
 /// Inserts a new icon request into `cache`, evicting completed/idle LRU icons before
 /// falling back to in-flight requests so total cached icons never exceed `cache.capacity()`.
 pub(super) fn insert_icon_request<K, T>(

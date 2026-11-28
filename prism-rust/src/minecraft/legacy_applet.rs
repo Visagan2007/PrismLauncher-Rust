@@ -91,6 +91,7 @@ mod tests {
         let player = Session {
             username: "LocalPlayer".into(),
             uuid: "123456781234423482341234567890ab".into(),
+            skin: None,
         };
         let args = ["LocalPlayer", "-", "--gameDir", "One Game"];
         let target = ResolvedLaunchTarget::Server {
