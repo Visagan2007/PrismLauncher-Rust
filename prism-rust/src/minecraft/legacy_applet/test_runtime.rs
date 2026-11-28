@@ -124,6 +124,7 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
             demo: false,
             window_size: Some((480, 270)),
             window_maximized: false,
+            ..Default::default()
         };
         let session = crate::auth::demo_session("Fixture");
         let cancelled = AtomicBool::new(false);

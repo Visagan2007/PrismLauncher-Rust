@@ -368,6 +368,117 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
     Ok(result)
 }
 
+/// Strips the Windows verbatim (`\\?\` / `\\?\UNC\`) prefix after canonicalization
+/// so paths passed to Java, native libraries, agents, and external wrappers work reliably.
+pub(crate) fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(local) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(local);
+        }
+    }
+    path
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ComponentPatchOverrides {
+    pub main_class: Option<String>,
+    pub applet_class: Option<String>,
+    pub minecraft_arguments: Option<String>,
+    pub tweakers: Vec<String>,
+    pub traits: Vec<String>,
+    pub compatible_java_majors: Vec<u32>,
+    pub compatible_java_name: Option<String>,
+    pub libraries: Vec<Value>,
+}
+
+/// Collects enabled component overrides from `patches/<uid>.json` in component order.
+pub(crate) fn resolve_component_patch_overrides(
+    instance: &Instance,
+) -> Result<ComponentPatchOverrides> {
+    let pack = read_pack_json(&instance.path)?;
+    let Some(arr) = pack["components"].as_array() else {
+        return Ok(ComponentPatchOverrides::default());
+    };
+    let patches_dir = instance.path.join("patches");
+    let mut out = ComponentPatchOverrides::default();
+    for entry in arr {
+        if entry["disabled"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(uid) = entry["uid"].as_str() else {
+            continue;
+        };
+        if !is_instance_id(uid) {
+            continue;
+        }
+        let patch_path = patches_dir.join(format!("{uid}.json"));
+        let Some(patch) = read_patch_value(&patch_path) else {
+            continue;
+        };
+        if let Some(main_class) = patch["mainClass"].as_str().filter(|s| !s.trim().is_empty()) {
+            out.main_class = Some(main_class.trim().to_owned());
+        }
+        if let Some(applet_class) = patch["appletClass"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            out.applet_class = Some(applet_class.trim().to_owned());
+        }
+        if let Some(mc_args) = patch["minecraftArguments"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            out.minecraft_arguments = Some(mc_args.trim().to_owned());
+        }
+        if let Some(tweakers) = patch.get("+tweakers").and_then(Value::as_array) {
+            for item in tweakers {
+                if let Some(t) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                    let owned = t.trim().to_owned();
+                    out.tweakers.retain(|existing| existing != &owned);
+                    out.tweakers.push(owned);
+                }
+            }
+        }
+        if let Some(traits) = patch.get("+traits").and_then(Value::as_array) {
+            for item in traits {
+                if let Some(t) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                    let owned = t.trim().to_owned();
+                    if !out.traits.contains(&owned) {
+                        out.traits.push(owned);
+                    }
+                }
+            }
+        }
+        if let Some(majors) = patch.get("compatibleJavaMajors").and_then(Value::as_array) {
+            for item in majors {
+                if let Some(major) = item.as_u64().and_then(|v| u32::try_from(v).ok())
+                    && major > 0
+                    && !out.compatible_java_majors.contains(&major)
+                {
+                    out.compatible_java_majors.push(major);
+                }
+            }
+        }
+        if let Some(java_name) = patch["compatibleJavaName"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            out.compatible_java_name = Some(java_name.trim().to_owned());
+        }
+        for key in ["libraries", "+libraries"] {
+            if let Some(libs) = patch.get(key).and_then(Value::as_array) {
+                out.libraries.extend(libs.iter().cloned());
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Resolves enabled agent `-javaagent:...` arguments and any custom `+jvmArgs` from component patches.
 pub fn patch_jvm_agent_args(instance: &Instance) -> Result<Vec<String>> {
     let pack = read_pack_json(&instance.path)?;
@@ -403,7 +514,9 @@ pub fn patch_jvm_agent_args(instance: &Instance) -> Result<Vec<String>> {
                     {
                         let agent_file = agents_dir.join(filename);
                         if is_file(&agent_file) {
-                            let canonical = agent_file.canonicalize().unwrap_or(agent_file);
+                            let canonical = strip_windows_verbatim(
+                                agent_file.canonicalize().unwrap_or(agent_file),
+                            );
                             let mut flag = format!("-javaagent:{}", canonical.display());
                             if let Some(agent_arg) = agent["argument"].as_str().filter(|s| !s.is_empty()) {
                                 flag.push('=');

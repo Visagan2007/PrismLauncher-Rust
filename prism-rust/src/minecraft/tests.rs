@@ -249,6 +249,7 @@ fn main() -> std::io::Result<()> {
         demo: false,
         window_size: Some((864, 486)),
         window_maximized: false,
+        ..Default::default()
     };
     let session = Session {
         username: "Fixture".into(),
@@ -256,8 +257,14 @@ fn main() -> std::io::Result<()> {
     };
     let expected = [0, 3, 2, 4]
         .into_iter()
-        .map(|index| fixture_paths[index].canonicalize())
-        .chain([client_path.canonicalize()])
+        .map(|index| {
+            fixture_paths[index]
+                .canonicalize()
+                .map(crate::instances::components::strip_windows_verbatim)
+        })
+        .chain([client_path
+            .canonicalize()
+            .map(crate::instances::components::strip_windows_verbatim)])
         .collect::<io::Result<Vec<_>>>()?;
     let classpath = std::env::join_paths(expected)?;
     let phases = instance.game_dir().join("fixture.phases");
@@ -535,6 +542,7 @@ fn launch_accepts_offline_identity_without_online_credentials() {
         demo: false,
         window_size: None,
         window_maximized: false,
+        ..Default::default()
     };
     let mut session = Session {
         username: "OfflinePlayer".into(),
@@ -1261,6 +1269,7 @@ fn select_launch_java_upgrades_discovered_java_to_sibling_javaw() -> Result<()> 
         demo: false,
         window_size: None,
         window_maximized: false,
+        ..Default::default()
     };
     let cancelled = AtomicBool::new(false);
     let selected = select_launch_java_with(
@@ -1368,4 +1377,286 @@ fn discord_detection_flag_only_added_when_main_class_signature_is_missing() {
         ),
         None
     );
+}
+
+#[test]
+fn strips_windows_verbatim_prefixes_in_paths_and_jvm_args() {
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            crate::instances::components::strip_windows_verbatim(PathBuf::from(
+                r"\\?\C:\Users\Player\AppData\Roaming\PrismRust"
+            )),
+            PathBuf::from(r"C:\Users\Player\AppData\Roaming\PrismRust")
+        );
+        assert_eq!(
+            crate::instances::components::strip_windows_verbatim(PathBuf::from(
+                r"\\?\UNC\server\share\instances"
+            )),
+            PathBuf::from(r"\\server\share\instances")
+        );
+        assert_eq!(
+            super::launch::strip_verbatim_prefix_in_arg(
+                r"-Dforgewrapper.librariesDir=\\?\C:\Prism\libraries"
+            ),
+            r"-Dforgewrapper.librariesDir=C:\Prism\libraries"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            crate::instances::components::strip_windows_verbatim(PathBuf::from("/tmp/prism")),
+            PathBuf::from("/tmp/prism")
+        );
+    }
+}
+
+#[test]
+fn java_compatibility_supports_multiple_majors_pinned_paths_and_autodownload_without_discovery() -> Result<()> {
+    let majors = super::launch::compatible_java_majors(16, &[]);
+    assert_eq!(majors, vec![16, 17]);
+    assert!(super::launch::java_compatibility_warning_for_majors(17, &majors, 16, false)?.is_none());
+    assert!(super::launch::java_compatibility_warning_for_majors(17, &[17, 21], 17, false)?.is_none());
+    assert!(super::launch::java_compatibility_warning_for_majors(21, &[17, 21], 17, false)?.is_none());
+    assert!(super::launch::java_compatibility_warning_for_majors(8, &[17, 21], 17, false).is_err());
+
+    let root = tempfile::tempdir()?;
+    let pinned_bin = root.path().join("pinned-java");
+    fs::write(&pinned_bin, b"stub")?;
+    let mut settings = LaunchSettings {
+        java: root.path().join("missing-java").to_string_lossy().into_owned(),
+        java_search_root: Some(root.path().to_path_buf()),
+        autodiscover_java: false,
+        autodownload_java: true,
+        pinned_java_paths: BTreeMap::from([(21, pinned_bin.to_string_lossy().into_owned())]),
+        ..Default::default()
+    };
+
+    let selected_pinned = super::launch::select_launch_java_for_majors_with(
+        Path::new(&settings.java),
+        21,
+        &[21],
+        &settings,
+        &AtomicBool::new(false),
+        &|_| {},
+        |_, _| panic!("discovery must not run when autodiscover_java is false"),
+        |_, _| Ok(None),
+        |path, _, _| {
+            if path.ends_with("pinned-java") {
+                Ok(super::launch::LaunchJava {
+                    executable: path.to_path_buf(),
+                    platform: super::models::Platform {
+                        name: "windows",
+                        arch: "x86_64".into(),
+                        version: "10".into(),
+                    },
+                    major_version: 21,
+                    bits: Some(64),
+                })
+            } else {
+                anyhow::bail!("missing")
+            }
+        },
+    )?;
+    assert_eq!(selected_pinned.major_version, 21);
+
+    settings.pinned_java_paths.clear();
+    let downloaded_bin = root.path().join("managed-java-21");
+    fs::write(&downloaded_bin, b"stub")?;
+    let mut download_ran = false;
+    let selected_downloaded = super::launch::select_launch_java_for_majors_with(
+        Path::new(&settings.java),
+        21,
+        &[21],
+        &settings,
+        &AtomicBool::new(false),
+        &|_| {},
+        |_, _| panic!("discovery must not run when autodiscover_java is false"),
+        |_, _| {
+            download_ran = true;
+            Ok(Some(crate::java_detector::JavaRuntime {
+                path: downloaded_bin.clone(),
+                major_version: 21,
+                version: "21.0.5".into(),
+                vendor: "Eclipse Adoptium".into(),
+                arch: "amd64".into(),
+            }))
+        },
+        |path, _, _| {
+            if path == downloaded_bin {
+                Ok(super::launch::LaunchJava {
+                    executable: path.to_path_buf(),
+                    platform: super::models::Platform {
+                        name: "windows",
+                        arch: "x86_64".into(),
+                        version: "10".into(),
+                    },
+                    major_version: 21,
+                    bits: Some(64),
+                })
+            } else {
+                anyhow::bail!("missing")
+            }
+        },
+    )?;
+    assert!(download_ran);
+    assert_eq!(selected_downloaded.major_version, 21);
+    Ok(())
+}
+
+#[test]
+fn detects_pre_1_6_applets_and_parses_liteloader_and_patch_overrides() -> Result<()> {
+    let make_details = |id: &str, asset_id: &str, mc_args: Option<&str>| {
+        super::models::VersionDetails {
+            id: id.into(),
+            kind: "release".into(),
+            main_class: "net.minecraft.launchwrapper.Launch".into(),
+            java_version: None,
+            asset_index: super::models::AssetIndexDownload {
+                id: asset_id.into(),
+                file: super::models::Download {
+                    sha1: String::new(),
+                    size: 0,
+                    url: "https://launchermeta.mojang.com/index.json".into(),
+                },
+            },
+            downloads: super::models::GameDownloads {
+                client: super::models::Download {
+                    sha1: String::new(),
+                    size: 0,
+                    url: "https://launcher.mojang.com/client.jar".into(),
+                },
+            },
+            libraries: Vec::new(),
+            arguments: None,
+            minecraft_arguments: mc_args.map(str::to_owned),
+            logging: None,
+        }
+    };
+    let empty_components = super::models::LaunchComponents {
+        loader: None,
+        lwjgl2_version: None,
+        main_jar: None,
+        jar_mods: Vec::new(),
+        extra_jvm_args: Vec::new(),
+        patch_overrides: Default::default(),
+    };
+    assert!(super::launch::is_legacy_applet(
+        &make_details("1.5.1", "pre-1.6", Some("--username ${auth_player_name}")),
+        &empty_components
+    ));
+    assert!(super::launch::is_legacy_applet(
+        &make_details("b1.7.3", "pre-1.6", Some("--username ${auth_player_name}")),
+        &empty_components
+    ));
+    assert!(!super::launch::is_legacy_applet(
+        &make_details("1.6.4", "legacy", Some("--username ${auth_player_name}")),
+        &empty_components
+    ));
+    let liteloader_components = super::models::LaunchComponents {
+        loader: Some((super::models::Loader::LiteLoader, "1.12.2-SNAPSHOT".into())),
+        ..empty_components
+    };
+    assert!(!super::launch::is_legacy_applet(
+        &make_details("1.5.2", "pre-1.6", None),
+        &liteloader_components
+    ));
+
+    assert!(matches!(
+        super::models::Loader::from_uid("com.mumfrey.liteloader"),
+        Some(super::models::Loader::LiteLoader)
+    ));
+    let raw_liteloader = serde_json::json!({
+        "formatVersion": 1,
+        "uid": "com.mumfrey.liteloader",
+        "version": "1.12.2-SNAPSHOT",
+        "mainClass": "net.minecraft.launchwrapper.Launch",
+        "+tweakers": ["com.mumfrey.liteloader.launch.LiteLoaderTweaker"],
+        "requires": [{"uid": "net.minecraft", "equals": "1.12.2"}],
+        "libraries": [
+            {"name": "com.mumfrey:liteloader:1.12.2-SNAPSHOT", "url": "http://dl.liteloader.com/versions/"},
+            {"name": "net.minecraft:launchwrapper:1.12"}
+        ]
+    });
+    let profile = super::loaders::build_liteloader_profile(
+        &super::assets_libs::download_client()?,
+        "1.12.2",
+        "1.12.2-SNAPSHOT",
+        &raw_liteloader,
+    )?;
+    assert_eq!(profile.main_class, "net.minecraft.launchwrapper.Launch");
+    assert_eq!(profile.libraries.len(), 2);
+    assert_eq!(
+        profile.libraries[0].url,
+        "https://dl.liteloader.com/versions/"
+    );
+
+    let root = tempfile::tempdir()?;
+    let store = crate::instances::Store::new(root.path().to_path_buf())?;
+    let instance = store.create("Custom Test", "", "1.12.2", "")?;
+    fs::write(
+        instance.path.join("mmc-pack.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "formatVersion": 1,
+            "components": [
+                {"uid": "net.minecraft", "version": "1.12.2"},
+                {"uid": "net.fabricmc.intermediary", "version": "1.12.2"},
+                {"uid": "net.fabricmc.fabric-loader", "version": "0.16.10"},
+                {"uid": "org.example.custom", "cachedName": "Custom"}
+            ]
+        }))?,
+    )?;
+    fs::create_dir_all(instance.path.join("patches"))?;
+    fs::write(
+        instance.path.join("patches").join("org.example.custom.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "formatVersion": 1,
+            "uid": "org.example.custom",
+            "mainClass": "org.example.CustomMain",
+            "+tweakers": ["org.example.Tweaker"],
+            "+traits": ["legacyServices"],
+            "compatibleJavaMajors": [8, 17]
+        }))?,
+    )?;
+    let components = super::launch::launch_components(&instance)?;
+    assert_eq!(
+        components.patch_overrides.main_class.as_deref(),
+        Some("org.example.CustomMain")
+    );
+    assert_eq!(
+        components.patch_overrides.tweakers,
+        vec!["org.example.Tweaker".to_owned()]
+    );
+    assert_eq!(
+        components.patch_overrides.traits,
+        vec!["legacyServices".to_owned()]
+    );
+    assert_eq!(components.patch_overrides.compatible_java_majors, vec![8, 17]);
+
+    let native_al = root.path().join("openal.dll");
+    fs::write(&native_al, b"stub")?;
+    let work_settings = LaunchSettings {
+        online_fixes: true,
+        native_openal: Some(native_al.clone()),
+        ..Default::default()
+    };
+    let mut jvm = Vec::new();
+    super::launch::apply_workaround_jvm_args(&work_settings, 17, true, true, &mut jvm, &|_| {});
+    assert!(jvm.iter().any(|a| a == "-Dfml.ignoreInvalidMinecraftCertificates=true"));
+    assert!(jvm.iter().any(|a| a == "-Dfml.ignorePatchDiscrepancies=true"));
+    assert!(jvm.windows(2).any(|w| w == ["--add-opens", "java.base/java.net=ALL-UNNAMED"]));
+    assert!(jvm.iter().any(|a| a == &format!("-Dorg.lwjgl.openal.libname={}", native_al.display())));
+
+    store.record_launch_started(&instance, 1_700_000_000_000)?;
+    store.record_session_finished(&instance, 42)?;
+    store.record_session_finished(&instance, 18)?;
+    let reloaded = store
+        .list()?
+        .into_iter()
+        .find(|i| i.id == instance.id)
+        .unwrap();
+    assert_eq!(reloaded.last_launch_time, 1_700_000_000_000);
+    assert_eq!(reloaded.last_time_played, 18);
+    assert_eq!(reloaded.total_time_played, 60);
+    Ok(())
 }

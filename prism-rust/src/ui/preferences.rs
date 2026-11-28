@@ -422,6 +422,15 @@ impl Preferences {
     pub(super) fn launch_settings(&self) -> LaunchSettings {
         let max_mb = self.max_mb.unwrap_or(4096).max(128);
         let min_mb = self.min_mb.unwrap_or(512).clamp(128, max_mb);
+        let pinned_java_paths = self
+            .pinned_java_paths
+            .iter()
+            .filter_map(|(major, path)| {
+                let major = major.trim().parse::<u32>().ok()?;
+                let path = path.trim();
+                (!path.is_empty()).then(|| (major, path.to_owned()))
+            })
+            .collect();
         LaunchSettings {
             java: if self.java.trim().is_empty() {
                 crate::minecraft::DEFAULT_JAVA_EXECUTABLE.into()
@@ -434,6 +443,8 @@ impl Preferences {
             ignore_java_compatibility: self.skip_java_checks,
             java_search_root: None,
             autodownload_java: self.autodownload_java,
+            autodiscover_java: self.autodetect_java,
+            pinned_java_paths,
             target: None,
             commands: if self.custom_commands_enabled {
                 self.custom_commands()
@@ -444,6 +455,26 @@ impl Preferences {
             demo: false,
             window_size: None,
             window_maximized: false,
+            online_fixes: self.online_fixes,
+            native_glfw: self
+                .use_native_glfw
+                .then(|| self.glfw_path.trim())
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+            native_openal: self
+                .use_native_openal
+                .then(|| self.openal_path.trim())
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+            native_sdl: self
+                .use_native_sdl
+                .then(|| self.sdl_path.trim())
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+            use_discrete_gpu: self.use_discrete_gpu,
+            use_zink: self.use_zink,
+            enable_mangohud: self.enable_mangohud,
+            enable_feral_gamemode: self.enable_feral_gamemode,
         }
     }
 

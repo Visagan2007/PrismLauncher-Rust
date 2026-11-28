@@ -1,40 +1,43 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use std::collections::BTreeSet;
 
-use super::{Artifact, ForgeLaunch, ForgePlan, Profile, trusted_https};
+use super::{Artifact, ForgeLaunch, ForgePlan, Profile, coordinate_path, trusted_https};
 
 pub(super) const MAIN_CLASS: &str = "net.minecraft.launchwrapper.Launch";
-const TWEAKER: &str = "net.minecraftforge.fml.common.launcher.FMLTweaker";
-const LAUNCHWRAPPER: &str = "net.minecraft:launchwrapper:1.12";
+const FML_TWEAKERS: &[&str] = &[
+    "net.minecraftforge.fml.common.launcher.FMLTweaker",
+    "cpw.mods.fml.common.launcher.FMLTweaker",
+];
 const MINECRAFT_LIBRARIES: &str = "libraries.minecraft.net";
 const FORGE_MAVEN: &str = "maven.minecraftforge.net";
+const MAVEN_CENTRAL_REPOS: &[&str] = &["repo.maven.apache.org", "repo1.maven.org"];
 
 pub(super) fn artifact_url_allowed(url: &Url) -> bool {
-    trusted_https(url) && matches!(url.host_str(), Some(MINECRAFT_LIBRARIES | FORGE_MAVEN))
+    trusted_https(url)
+        && (matches!(url.host_str(), Some(MINECRAFT_LIBRARIES | FORGE_MAVEN))
+            || MAVEN_CENTRAL_REPOS.contains(&url.host_str().unwrap_or_default()))
 }
 
 pub(super) fn plan(version: &str, minecraft: &str, profile: Profile) -> Result<ForgePlan> {
-    // These Prism Meta releases explicitly verify every required JAR. Earlier
-    // releases may rely on unchecked Maven artifacts or pre-LaunchWrapper FML.
-    ensure!(
-        minecraft == "1.12.2" && matches!(version, "14.23.5.2855" | "14.23.5.2860"),
-        "Legacy Forge {version} for Minecraft {minecraft} is outside the verified LaunchWrapper releases"
-    );
-    ensure!(
-        profile
-            .extra
-            .get("+tweakers")
-            .and_then(|value| value.as_array())
-            .is_some_and(|tweakers| tweakers.len() == 1 && tweakers[0].as_str() == Some(TWEAKER)),
-        "Legacy Forge profile has an unsupported LaunchWrapper tweaker"
-    );
+    let tweaker = profile
+        .extra
+        .get("+tweakers")
+        .and_then(|value| value.as_array())
+        .filter(|tweakers| tweakers.len() == 1)
+        .and_then(|tweakers| tweakers[0].as_str())
+        .filter(|candidate| FML_TWEAKERS.contains(candidate))
+        .context("Legacy Forge profile has an unsupported LaunchWrapper tweaker")?
+        .to_owned();
     ensure!(
         profile.minecraft_arguments.is_none()
             && profile.maven_files.is_empty()
             && profile.requires.len() == 1
             && profile.extra.keys().all(|key| {
-                matches!(key.as_str(), "+tweakers" | "name" | "order" | "releaseTime")
+                matches!(
+                    key.as_str(),
+                    "+tweakers" | "name" | "order" | "releaseTime" | "type"
+                )
             }),
         "Legacy Forge profile requires additional launch metadata"
     );
@@ -43,7 +46,9 @@ pub(super) fn plan(version: &str, minecraft: &str, profile: Profile) -> Result<F
         "Legacy Forge profile has too many libraries"
     );
 
-    let forge = format!("net.minecraftforge:forge:{minecraft}-{version}:universal");
+    let forge_primary = format!("net.minecraftforge:forge:{minecraft}-{version}:universal");
+    let forge_suffixed =
+        format!("net.minecraftforge:forge:{minecraft}-{version}-{minecraft}:universal");
     let mut artifacts = Vec::new();
     let mut classpath = Vec::new();
     let mut paths = BTreeSet::new();
@@ -54,17 +59,66 @@ pub(super) fn plan(version: &str, minecraft: &str, profile: Profile) -> Result<F
             library.rules.is_empty()
                 && library.natives.is_empty()
                 && library.extra.is_empty()
-                && library.downloads.extra.is_empty()
                 && !library.name.contains('@'),
             "Legacy Forge profile contains an unsupported library: {}",
             library.name
         );
-        let artifact = Artifact::from_library(&library)?;
+        let (artifact, has_explicit_artifact) = match &library.downloads {
+            Some(downloads) => {
+                ensure!(
+                    downloads.extra.is_empty(),
+                    "Legacy Forge profile contains an unsupported library: {}",
+                    library.name
+                );
+                let artifact = Artifact::from_library(&library)?;
+                (artifact, downloads.artifact.path.is_some())
+            }
+            None => {
+                let path = coordinate_path(&library.name)?;
+                let relative = path.to_string_lossy().replace('\\', "/");
+                let base = library
+                    .url
+                    .as_deref()
+                    .filter(|url| !url.trim().is_empty())
+                    .unwrap_or("https://libraries.minecraft.net/");
+                let base_url = Url::parse(base)
+                    .with_context(|| format!("Invalid Maven URL for {}", library.name))?;
+                let base_with_slash = if base_url.path().ends_with('/') {
+                    base_url
+                } else {
+                    let mut next = base_url.clone();
+                    next.set_path(&format!("{}/", base_url.path()));
+                    next
+                };
+                let url = base_with_slash
+                    .join(&relative)
+                    .map_err(|_| anyhow::anyhow!("Invalid Forge artifact URL"))?;
+                ensure!(
+                    artifact_url_allowed(&url),
+                    "Legacy Forge artifact URL is outside trusted repositories: {}",
+                    library.name
+                );
+                (
+                    Artifact {
+                        path,
+                        url,
+                        sha1: String::new(),
+                        sha256: None,
+                        size: 0,
+                    },
+                    true,
+                )
+            }
+        };
         let path = artifact.path.to_string_lossy().replace('\\', "/");
         ensure!(
-            library.downloads.artifact.path.is_some()
+            has_explicit_artifact
                 && artifact_url_allowed(&artifact.url)
-                && artifact.url.path().strip_prefix('/') == Some(&path),
+                && artifact
+                    .url
+                    .path()
+                    .trim_start_matches('/')
+                    .ends_with(&path),
             "Legacy Forge artifact source disagrees with its Maven coordinate: {}",
             library.name
         );
@@ -78,13 +132,13 @@ pub(super) fn plan(version: &str, minecraft: &str, profile: Profile) -> Result<F
             "Legacy Forge profile has a duplicate library: {}",
             library.name
         );
-        if library.name == forge {
+        if library.name == forge_primary || library.name == forge_suffixed {
             ensure!(
                 artifact.url.host_str() == Some(FORGE_MAVEN),
                 "Legacy Forge universal JAR is outside Forge Maven"
             );
             has_forge = true;
-        } else if library.name == LAUNCHWRAPPER {
+        } else if library.name.starts_with("net.minecraft:launchwrapper:") {
             ensure!(
                 artifact.url.host_str() == Some(MINECRAFT_LIBRARIES),
                 "LaunchWrapper JAR is outside Mojang libraries"
@@ -102,7 +156,7 @@ pub(super) fn plan(version: &str, minecraft: &str, profile: Profile) -> Result<F
         artifacts,
         classpath,
         launch: ForgeLaunch::LaunchWrapper,
-        game_arguments: vec!["--tweakClass".into(), TWEAKER.into()],
+        game_arguments: vec!["--tweakClass".into(), tweaker],
     })
 }
 
@@ -118,6 +172,8 @@ mod tests {
     const VERSION: &str = "14.23.5.2860";
     const MINECRAFT: &str = "1.12.2";
     const FORGE: &str = "net.minecraftforge:forge:1.12.2-14.23.5.2860:universal";
+    const TWEAKER: &str = "net.minecraftforge.fml.common.launcher.FMLTweaker";
+    const LAUNCHWRAPPER: &str = "net.minecraft:launchwrapper:1.12";
     const CONTENT: &[u8] = b"synthetic verified library";
 
     fn fixture() -> Result<Value> {
@@ -235,6 +291,102 @@ mod tests {
         let mut profile = fixture()?;
         profile["libraries"][0]["natives"] = json!({"windows": "natives-windows"});
         assert!(parse_fixture(&profile).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prepares_older_legacy_forge_profiles_with_maven_sha1_sidecars() -> Result<()> {
+        for (mc, version, coord, tweaker) in [
+            (
+                "1.12.2",
+                "14.23.5.2859",
+                "net.minecraftforge:forge:1.12.2-14.23.5.2859:universal",
+                "net.minecraftforge.fml.common.launcher.FMLTweaker",
+            ),
+            (
+                "1.8.9",
+                "11.15.1.2318",
+                "net.minecraftforge:forge:1.8.9-11.15.1.2318-1.8.9:universal",
+                "net.minecraftforge.fml.common.launcher.FMLTweaker",
+            ),
+            (
+                "1.7.10",
+                "10.13.4.1614",
+                "net.minecraftforge:forge:1.7.10-10.13.4.1614-1.7.10:universal",
+                "cpw.mods.fml.common.launcher.FMLTweaker",
+            ),
+            (
+                "1.6.4",
+                "9.11.1.1345",
+                "net.minecraftforge:forge:1.6.4-9.11.1.1345:universal",
+                "cpw.mods.fml.common.launcher.FMLTweaker",
+            ),
+        ] {
+            let value = json!({
+                "formatVersion": 1,
+                "uid": "net.minecraftforge",
+                "name": "Forge",
+                "version": version,
+                "order": 5,
+                "type": "release",
+                "releaseTime": "2016-01-01T00:00:00+00:00",
+                "requires": [{"uid": "net.minecraft", "equals": mc}],
+                "mainClass": MAIN_CLASS,
+                "+tweakers": [tweaker],
+                "libraries": [
+                    {"name": coord, "url": format!("https://{FORGE_MAVEN}")},
+                    {"name": LAUNCHWRAPPER},
+                ],
+            });
+            let bytes = serde_json::to_vec(&value)?;
+            let index = serde_json::to_vec(&json!({
+                "formatVersion": 1,
+                "uid": "net.minecraftforge",
+                "name": "Forge",
+                "versions": [{
+                    "version": version,
+                    "sha256": format!("{:x}", Sha256::digest(&bytes)),
+                    "requires": [{"uid": "net.minecraft", "equals": mc}],
+                }],
+            }))?;
+            let plan = ForgePlan::parse(ForgeLoader::Forge, version, mc, &index, &bytes)?;
+            let temp = tempfile::tempdir()?;
+            let libraries = temp.path().join("libraries");
+            let client = temp.path().join("client.jar");
+            fs::write(&client, b"synthetic Mojang client")?;
+            let sha1_hex = format!("{:x}", Sha1::digest(CONTENT));
+            let cancelled = AtomicBool::new(false);
+            let prepared = plan.materialize_with_checksum(
+                &libraries,
+                &client,
+                &cancelled,
+                |_| Ok(Cursor::new(CONTENT.to_vec())),
+                |artifact_url| {
+                    ensure!(
+                        artifact_url.as_str().ends_with(".jar"),
+                        "unexpected artifact url for sidecar lookup: {artifact_url}"
+                    );
+                    Ok(sha1_hex.clone())
+                },
+            )?;
+            assert_eq!(prepared.main_class, MAIN_CLASS);
+            assert_eq!(prepared.game_arguments, ["--tweakClass", tweaker]);
+            assert_eq!(prepared.classpath.len(), 2);
+            for (_, path) in &prepared.classpath {
+                assert_eq!(fs::read(path)?, CONTENT);
+            }
+            let cached = ForgePlan::parse(ForgeLoader::Forge, version, mc, &index, &bytes)?
+                .materialize_with_checksum(
+                &libraries,
+                &client,
+                &cancelled,
+                |artifact| -> Result<Cursor<Vec<u8>>> {
+                    anyhow::bail!("unexpected fetch after caching {}", artifact.url)
+                },
+                |sha1_url| anyhow::bail!("unexpected sha1 fetch after caching {sha1_url}"),
+            )?;
+            assert_eq!(cached.classpath, prepared.classpath);
+        }
         Ok(())
     }
 }

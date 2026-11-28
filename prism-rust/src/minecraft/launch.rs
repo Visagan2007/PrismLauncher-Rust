@@ -32,6 +32,152 @@ use super::models::{
 };
 use super::{DEFAULT_MINECRAFT_PORT, MAX_LOG_LINE, METADATA_LIMIT, OUTPUT_DRAIN_GRACE};
 use super::{legacy_applet, legacy_lwjgl, server_lookup};
+use crate::instances::components::{resolve_component_patch_overrides, strip_windows_verbatim};
+
+pub(super) fn is_legacy_applet(details: &VersionDetails, components: &LaunchComponents) -> bool {
+    let no_tweaker = components.patch_overrides.tweakers.is_empty()
+        && !details
+            .minecraft_arguments
+            .as_deref()
+            .is_some_and(|args| args.contains("--tweakClass"));
+    let pre_1_6 = details.id == "1.5.2" || details.asset_index.id == "pre-1.6";
+    let compatible_loader = match &components.loader {
+        None => true,
+        Some((Loader::Forge, _)) => details.id == "1.5.2",
+        Some(_) => false,
+    };
+    pre_1_6 && no_tweaker && compatible_loader
+}
+
+pub(super) fn compatible_java_majors(
+    required_major: u32,
+    patch_majors: &[u32],
+) -> Vec<u32> {
+    let mut majors = Vec::new();
+    for &major in patch_majors {
+        if major > 0 && !majors.contains(&major) {
+            majors.push(major);
+        }
+    }
+    if required_major > 0 && !majors.contains(&required_major) {
+        majors.push(required_major);
+    }
+    // Mojang manifests for 1.17 / 1.17.1 specify Java 16 while Prism Meta marks [16, 17].
+    if required_major == 16 && !majors.contains(&17) {
+        majors.push(17);
+    }
+    majors
+}
+
+pub(super) fn strip_verbatim_prefix_in_arg(arg: &str) -> String {
+    #[cfg(windows)]
+    {
+        if let Some((prefix, rest)) = arg.split_once(r"\\?\UNC\") {
+            return format!(r"{prefix}\\{rest}");
+        }
+        if let Some((prefix, rest)) = arg.split_once(r"\\?\") {
+            return format!("{prefix}{rest}");
+        }
+    }
+    arg.to_owned()
+}
+
+pub(super) fn is_compatible_java(
+    installed: u32,
+    compatible_majors: &[u32],
+    required: u32,
+) -> bool {
+    if compatible_majors.is_empty() {
+        installed == required
+    } else {
+        compatible_majors.contains(&installed) || installed == required
+    }
+}
+
+fn append_flag_if_missing(args: &mut Vec<String>, flag: &str) {
+    if !args.iter().any(|existing| existing == flag) {
+        args.push(flag.to_owned());
+    }
+}
+
+pub(super) fn apply_workaround_jvm_args(
+    settings: &LaunchSettings,
+    java_major: u32,
+    legacy_services: bool,
+    has_jar_mods: bool,
+    jvm_args: &mut Vec<String>,
+    notify: &impl Fn(String),
+) {
+    if has_jar_mods {
+        append_flag_if_missing(jvm_args, "-Dfml.ignoreInvalidMinecraftCertificates=true");
+        append_flag_if_missing(jvm_args, "-Dfml.ignorePatchDiscrepancies=true");
+    }
+    let native_mappings = [
+        ("OpenAL", "org.lwjgl.openal.libname", &settings.native_openal),
+        ("GLFW", "org.lwjgl.glfw.libname", &settings.native_glfw),
+        ("SDL", "org.lwjgl.sdl.libname", &settings.native_sdl),
+    ];
+    for (label, prop, configured) in native_mappings {
+        if let Some(path) = configured
+            && !path.as_os_str().is_empty()
+        {
+            if path.exists() {
+                let clean = strip_windows_verbatim(path.clone());
+                notify(format!("Using system {label} at {}.", clean.display()));
+                jvm_args.push(format!("-D{prop}={}", clean.display()));
+            } else {
+                notify(format!(
+                    "Warning: Configured system {label} path does not exist: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if settings.online_fixes && legacy_services && java_major >= 9 {
+        jvm_args.push("--add-opens".to_owned());
+        jvm_args.push("java.base/java.net=ALL-UNNAMED".to_owned());
+    }
+}
+
+pub(super) fn effective_launch_environment(settings: &LaunchSettings) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    #[cfg(target_os = "linux")]
+    {
+        if settings.use_discrete_gpu {
+            env.insert("DRI_PRIME".into(), "1".into());
+            env.insert("__NV_PRIME_RENDER_OFFLOAD".into(), "1".into());
+            env.insert("__VK_LAYER_NV_optimus".into(), "NVIDIA_only".into());
+            env.insert("__GLX_VENDOR_LIBRARY_NAME".into(), "nvidia".into());
+        }
+        if settings.use_zink {
+            env.insert("__GLX_VENDOR_LIBRARY_NAME".into(), "mesa".into());
+            env.insert("MESA_LOADER_DRIVER_OVERRIDE".into(), "zink".into());
+            env.insert("GALLIUM_DRIVER".into(), "zink".into());
+            env.insert("LIBGL_KOPPER_DRI2".into(), "1".into());
+        }
+        if settings.enable_mangohud {
+            env.insert("MANGOHUD".into(), "1".into());
+        }
+    }
+    for (key, value) in &settings.environment {
+        env.insert(key.clone(), value.clone());
+    }
+    env
+}
+
+pub(super) fn effective_wrapper_command(settings: &LaunchSettings) -> String {
+    let trimmed = settings.commands.wrapper.trim();
+    #[cfg(target_os = "linux")]
+    if settings.enable_feral_gamemode {
+        if trimmed.is_empty() {
+            return "gamemoderun".to_owned();
+        }
+        if !trimmed.split_ascii_whitespace().any(|tok| tok == "gamemoderun") {
+            return format!("gamemoderun {trimmed}");
+        }
+    }
+    trimmed.to_owned()
+}
 
 pub(crate) fn supports_world_join(root: &Path, version: &str) -> Result<bool> {
     let details = version_details(&download_client()?, root, version, &AtomicBool::new(false))?;
@@ -54,9 +200,11 @@ pub(crate) fn download_instance_files(
     notify: impl Fn(String),
 ) -> Result<()> {
     check_cancelled(cancelled)?;
-    let root = root.canonicalize().context("Open launcher data folder")?;
+    let root = strip_windows_verbatim(root.canonicalize().context("Open launcher data folder")?);
     let game_dir = instance.checked_game_dir()?;
     fs::create_dir_all(&game_dir).context("Create Minecraft folder")?;
+    let game_dir = strip_windows_verbatim(game_dir.canonicalize().context("Open Minecraft folder")?);
+    let _ = fs::create_dir_all(game_dir.join("server-resource-packs"));
     let components = launch_components(instance)?;
     let client = download_client()?;
     let platform = Platform {
@@ -67,11 +215,7 @@ pub(crate) fn download_instance_files(
     let natives = tempfile::TempDir::new_in(&instance.path).context("Create temporary natives folder")?;
     notify(format!("Reading Minecraft {} metadata…", instance.version));
     let mut details = version_details(&client, &root, &instance.version, cancelled)?;
-    let legacy_applet = details.id == "1.5.2"
-        && components
-            .loader
-            .as_ref()
-            .is_none_or(|(loader, _)| matches!(loader, Loader::Forge));
+    let legacy_applet = is_legacy_applet(&details, &components);
     if legacy_applet {
         details.libraries = legacy_lwjgl::libraries(&platform)?;
     }
@@ -87,7 +231,7 @@ pub(crate) fn download_instance_files(
     let mut loader_profile = None;
     let mut forge_profile = None;
     if !legacy_applet
-        && let Some((loader, version)) = components.loader
+        && let Some((loader, version)) = components.loader.clone()
     {
         notify(format!("Checking {} {version} libraries…", loader.name()));
         if let Some(forge) = loader.forge_loader() {
@@ -97,6 +241,14 @@ pub(crate) fn download_instance_files(
                 &details.id,
                 &libraries,
                 &base_jar,
+                cancelled,
+            )?);
+        } else if matches!(loader, Loader::LiteLoader) {
+            loader_profile = Some(super::loaders::read_liteloader_profile(
+                &client,
+                &root,
+                &details.id,
+                &version,
                 cancelled,
             )?);
         } else {
@@ -130,6 +282,20 @@ pub(crate) fn download_instance_files(
         natives.path(),
         cancelled,
     )?;
+    if !components.patch_overrides.libraries.is_empty() {
+        let patch_libs = super::assets_libs::parse_patch_libraries(
+            &components.patch_overrides.libraries,
+            &instance.path.join("libraries"),
+        )?;
+        let _ = super::assets_libs::install_patch_libraries(
+            &client,
+            &patch_libs,
+            &libraries,
+            natives.path(),
+            &platform,
+            cancelled,
+        )?;
+    }
     notify("Downloading Minecraft assets…".into());
     let _ = install_assets(&client, &details.asset_index, &assets, &game_dir, cancelled)?;
     let _ = install_log_configuration(&client, details.logging.as_ref(), &assets, cancelled)?;
@@ -164,7 +330,7 @@ pub(crate) fn launch_with_game_state(
     notify: impl Fn(String),
     game_state: impl Fn(GameProcessState),
 ) -> Result<()> {
-    launch_with_java_discovery(
+    let result = launch_with_java_discovery(
         LaunchRequest {
             root,
             instance,
@@ -172,10 +338,14 @@ pub(crate) fn launch_with_game_state(
             session,
         },
         cancelled,
-        notify,
+        &notify,
         game_state,
         discover_java_runtimes,
-    )
+    );
+    if let Err(ref error) = result {
+        notify(format!("Launch failed: {error:#}"));
+    }
+    result
 }
 
 pub(super) struct LaunchRequest<'a> {
@@ -213,14 +383,17 @@ pub(super) fn launch_with_java_discovery(
         format!("-Xms{}m", settings.min_mb),
         format!("-Xmx{}m", settings.max_mb),
     ]);
-    let root = root.canonicalize().context("Open launcher data folder")?;
-    let instance_dir = instance
-        .path
-        .canonicalize()
-        .context("Open instance folder")?;
+    let root = strip_windows_verbatim(root.canonicalize().context("Open launcher data folder")?);
+    let instance_dir = strip_windows_verbatim(
+        instance
+            .path
+            .canonicalize()
+            .context("Open instance folder")?,
+    );
     let game_dir = instance.checked_game_dir()?;
     fs::create_dir_all(&game_dir).context("Create Minecraft folder")?;
-    let game_dir = game_dir.canonicalize().context("Open Minecraft folder")?;
+    let game_dir = strip_windows_verbatim(game_dir.canonicalize().context("Open Minecraft folder")?);
+    let _ = fs::create_dir_all(game_dir.join("server-resource-packs"));
     let target = settings
         .target
         .as_ref()
@@ -228,319 +401,437 @@ pub(super) fn launch_with_java_discovery(
         .map(|target| resolve_launch_target(target, cancelled, &notify, server_lookup::lookup))
         .transpose()?;
     let configured_path = Path::new(settings.java.trim());
-    let preload_java =
-        java_executable(&settings.java).unwrap_or_else(|_| configured_path.to_owned());
+    let preload_java = strip_windows_verbatim(
+        java_executable(&settings.java).unwrap_or_else(|_| configured_path.to_owned()),
+    );
+    let effective_env = effective_launch_environment(settings);
+    let effective_wrapper = effective_wrapper_command(settings);
     let log = NamedTempFile::new_in(&instance_dir)?
         .persist(instance_dir.join("prism-rust-launch.log"))
         .context("Create launch log")?;
-    let hook = CommandContext {
-        instance_name: &instance.name,
-        instance_id: &instance.id,
-        instance_dir: &instance_dir,
-        game_dir: &game_dir,
-        java: &preload_java,
-        java_arguments: &configured_jvm_args,
-        environment: &settings.environment,
-    };
-    let run_hook = |hook: &CommandContext<'_>, phase, input: &str| -> Result<()> {
-        let mut output = &log;
-        let mut write_error = None;
-        let result = hook.run(phase, input, cancelled, |line| {
-            if let Err(error) = writeln!(output, "{line}") {
-                write_error.get_or_insert(error);
-            }
-            notify(line);
-        });
-        result?;
-        if let Some(error) = write_error {
-            return Err(error).context("Write custom command output");
-        }
-        Ok(())
-    };
-    run_hook(&hook, CommandPhase::PreLoad, &settings.commands.pre_load)?;
-    let components = launch_components(instance)?;
-    // The natives must outlive the game process, so they live outside the
-    // preparation scope below.
-    let natives = TempDir::new_in(&instance_dir).context("Create native library directory")?;
-    // Everything only needed to prepare the launch (the HTTP client with its
-    // runtime thread, connection pool and TLS state, the parsed version
-    // metadata and the argument tables) is dropped when this block ends,
-    // instead of being held for as long as the game keeps running.
-    let (command, java) = {
-        let client = download_client()?;
-
-        notify(format!("Reading Minecraft {} metadata…", instance.version));
-        let mut details = version_details(&client, &root, &instance.version, cancelled)?;
-        let legacy_applet = details.id == "1.5.2"
-            && components
-                .loader
-                .as_ref()
-                .is_none_or(|(loader, _)| matches!(loader, Loader::Forge));
-        let required_java = details.java_version.as_ref().map_or(8, |v| v.major_version);
-        let java_component = details.java_version.as_ref().and_then(|v| v.component.as_deref());
-        let configured_java = match java_executable(&settings.java) {
-            Ok(java) => java,
-            Err(_) if settings.java_search_root.is_some() => configured_path.to_owned(),
-            Err(error) => return Err(error),
+    let run_result = (|| -> Result<()> {
+        let hook = CommandContext {
+            instance_name: &instance.name,
+            instance_id: &instance.id,
+            instance_dir: &instance_dir,
+            game_dir: &game_dir,
+            java: &preload_java,
+            java_arguments: &configured_jvm_args,
+            environment: &effective_env,
         };
-        let LaunchJava {
-            executable: java,
-            platform,
-            major_version,
-            bits,
-        } = select_launch_java(
-            &configured_java,
-            required_java,
-            settings,
-            cancelled,
-            &notify,
-            discover_java,
-            |root, cancelled| install_launch_java(root, required_java, java_component, cancelled, &notify),
-        )?;
-        if java != configured_java {
-            let message = format!("Using detected Java {major_version} at {}", java.display());
-            writeln!(&log, "{message}").context("Write Java selection")?;
-            notify(message);
-        }
-        if let Some(message) = java_compatibility_warning(
-            major_version,
-            required_java,
-            settings.ignore_java_compatibility,
-        )? {
-            writeln!(&log, "{message}").context("Write Java compatibility warning")?;
-            notify(message);
-        }
-        if bits == Some(32) && settings.max_mb > 2048 {
-            let message = "Warning: Maximum memory exceeds 2048 MiB on 32-bit Java.";
-            writeln!(&log, "{message}").context("Write Java memory warning")?;
-            notify(message.into());
-        }
-        if legacy_applet {
-            ensure!(
-                components
-                    .lwjgl2_version
-                    .as_deref()
-                    .is_none_or(|version| version == legacy_lwjgl::VERSION),
-                "Minecraft 1.5.2 applet launch supports LWJGL {}",
-                legacy_lwjgl::VERSION
+        let run_hook = |hook: &CommandContext<'_>, phase, input: &str| -> Result<()> {
+            let mut output = &log;
+            let mut write_error = None;
+            let result = hook.run(phase, input, cancelled, |line| {
+                if let Err(error) = writeln!(output, "{line}") {
+                    write_error.get_or_insert(error);
+                }
+                notify(line);
+            });
+            result?;
+            if let Some(error) = write_error {
+                return Err(error).context("Write custom command output");
+            }
+            Ok(())
+        };
+        run_hook(&hook, CommandPhase::PreLoad, &settings.commands.pre_load)?;
+        let components = launch_components(instance)?;
+        // The natives must outlive the game process, so they live outside the
+        // preparation scope below.
+        let natives = TempDir::new_in(&instance_dir).context("Create native library directory")?;
+        let natives_dir = strip_windows_verbatim(natives.path().to_path_buf());
+        // Everything only needed to prepare the launch (the HTTP client with its
+        // runtime thread, connection pool and TLS state, the parsed version
+        // metadata and the argument tables) is dropped when this block ends,
+        // instead of being held for as long as the game keeps running.
+        let (command, java) = {
+            let client = download_client()?;
+
+            notify(format!("Reading Minecraft {} metadata…", instance.version));
+            let mut details = version_details(&client, &root, &instance.version, cancelled)?;
+            let legacy_applet = is_legacy_applet(&details, &components);
+            let required_java = details.java_version.as_ref().map_or(8, |v| v.major_version);
+            let compat_majors = compatible_java_majors(
+                required_java,
+                &components.patch_overrides.compatible_java_majors,
             );
-            // Prism's 1.5.2 component only supplies the game JAR and uses
-            // its own LWJGL component. Mojang's current manifest uses LaunchWrapper.
-            details.libraries = legacy_lwjgl::libraries(&platform)?;
-        }
+            let java_component = details
+                .java_version
+                .as_ref()
+                .and_then(|v| v.component.as_deref());
+            let configured_java = match java_executable(&settings.java) {
+                Ok(java) => java,
+                Err(_) if settings.java_search_root.is_some()
+                    || !settings.pinned_java_paths.is_empty() =>
+                {
+                    configured_path.to_owned()
+                }
+                Err(error) => return Err(error),
+            };
+            let LaunchJava {
+                executable: java,
+                platform,
+                major_version,
+                bits,
+            } = select_launch_java_for_majors(
+                &configured_java,
+                required_java,
+                &compat_majors,
+                settings,
+                cancelled,
+                &notify,
+                discover_java,
+                |root, cancelled| {
+                    install_launch_java_for_majors(
+                        root,
+                        required_java,
+                        &compat_majors,
+                        java_component,
+                        cancelled,
+                        &notify,
+                    )
+                },
+            )?;
+            let java = strip_windows_verbatim(java);
+            let configured_java_clean = strip_windows_verbatim(configured_java);
+            if java != configured_java_clean {
+                let message = format!("Using detected Java {major_version} at {}", java.display());
+                writeln!(&log, "{message}").context("Write Java selection")?;
+                notify(message);
+            }
+            if let Some(message) = java_compatibility_warning_for_majors(
+                major_version,
+                &compat_majors,
+                required_java,
+                settings.ignore_java_compatibility,
+            )? {
+                writeln!(&log, "{message}").context("Write Java compatibility warning")?;
+                notify(message);
+            }
+            if bits == Some(32) && settings.max_mb > 2048 {
+                let message = "Warning: Maximum memory exceeds 2048 MiB on 32-bit Java.";
+                writeln!(&log, "{message}").context("Write Java memory warning")?;
+                notify(message.into());
+            }
+            if legacy_applet {
+                ensure!(
+                    components
+                        .lwjgl2_version
+                        .as_deref()
+                        .is_none_or(|version| version == legacy_lwjgl::VERSION),
+                    "Minecraft 1.5.2 applet launch supports LWJGL {}",
+                    legacy_lwjgl::VERSION
+                );
+                // Prism's 1.5.2 component only supplies the game JAR and uses
+                // its own LWJGL component. Mojang's current manifest uses LaunchWrapper.
+                details.libraries = legacy_lwjgl::libraries(&platform)?;
+            }
+            let game_hook = CommandContext {
+                java: &java,
+                ..hook
+            };
+            run_hook(
+                &game_hook,
+                CommandPhase::PreLaunch,
+                &settings.commands.pre_launch,
+            )?;
+            let cache = root.join("versions").join(segment(&details.id)?);
+            let libraries = root.join("libraries");
+            let assets = root.join("assets");
+            let jar = cache.join(format!("{}.jar", details.id));
+            notify("Checking Minecraft client and libraries…".into());
+            download(&client, &details.downloads.client, &jar, cancelled)
+                .context("Install Minecraft client")?;
+            let mut jar_mods = components.jar_mods;
+            if legacy_applet
+                && let Some((Loader::Forge, version)) = &components.loader
+            {
+                notify(format!("Checking Forge {version} legacy FML libraries…"));
+                let prepared =
+                    prepare_legacy_fml(version, &details.id, &libraries, &game_dir, cancelled)?;
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(prepared.lib_dir, game_dir.join("lib"));
+                jar_mods.insert(0, prepared.jar_mod);
+            }
+            let has_jar_mods = !jar_mods.is_empty();
+            let base_jar = components
+                .main_jar
+                .map(strip_windows_verbatim)
+                .unwrap_or(jar);
+            let client_jar = if jar_mods.is_empty() {
+                base_jar
+            } else {
+                notify("Applying Minecraft jar mods…".into());
+                let patched = natives_dir.join("minecraft-patched.jar");
+                merge_local_jar_mods(&base_jar, &patched, &jar_mods, cancelled)?;
+                patched
+            };
+            let mut loader_profile = None;
+            let mut forge_profile = None;
+            if !legacy_applet
+                && let Some((loader, version)) = components.loader
+            {
+                notify(format!("Checking {} {version} libraries…", loader.name()));
+                if let Some(forge) = loader.forge_loader() {
+                    forge_profile = Some(prepare_forge(
+                        forge,
+                        &version,
+                        &details.id,
+                        &libraries,
+                        &client_jar,
+                        cancelled,
+                    )?);
+                } else if matches!(loader, Loader::LiteLoader) {
+                    loader_profile = Some(super::loaders::read_liteloader_profile(
+                        &client,
+                        &root,
+                        &details.id,
+                        &version,
+                        cancelled,
+                    )?);
+                } else {
+                    loader_profile = Some(read_loader_profile(
+                        &client,
+                        &root,
+                        loader,
+                        &details.id,
+                        &version,
+                        cancelled,
+                    )?);
+                }
+            }
+            let selected_libraries = select_libraries(
+                &details.libraries,
+                loader_profile.as_ref(),
+                forge_profile.as_ref(),
+                &platform,
+            )?;
+            let mut classpath = install_libraries(
+                &client,
+                selected_libraries,
+                &platform,
+                &libraries,
+                &natives_dir,
+                cancelled,
+            )?;
+            if !components.patch_overrides.libraries.is_empty() {
+                let patch_libs = super::assets_libs::parse_patch_libraries(
+                    &components.patch_overrides.libraries,
+                    &instance_dir.join("libraries"),
+                )?;
+                let patch_paths = super::assets_libs::install_patch_libraries(
+                    &client,
+                    &patch_libs,
+                    &libraries,
+                    &natives_dir,
+                    &platform,
+                    cancelled,
+                )?;
+                classpath.extend(patch_paths);
+            }
+            let applet_jar = legacy_applet
+                .then(|| legacy_applet::stage(&natives_dir))
+                .transpose()?;
+            let mut seen_classpath = std::collections::HashSet::new();
+            let classpath: Vec<PathBuf> = applet_jar
+                .into_iter()
+                .chain(classpath)
+                .chain([client_jar])
+                .map(strip_windows_verbatim)
+                .filter(|path| seen_classpath.insert(path.clone()))
+                .collect();
+
+            notify("Checking Minecraft assets…".into());
+            let virtual_assets =
+                install_assets(&client, &details.asset_index, &assets, &game_dir, cancelled)?;
+            let classpath =
+                std::env::join_paths(classpath).context("Build Minecraft classpath")?;
+            let classpath = classpath.to_string_lossy();
+            let game_assets = virtual_assets
+                .as_deref()
+                .unwrap_or(&assets)
+                .to_string_lossy();
+            let game_dir_text = game_dir.to_string_lossy();
+            let assets_text = assets.to_string_lossy();
+            let libraries_text = libraries.to_string_lossy();
+            let natives_text = natives_dir.to_string_lossy();
+            let separator = if cfg!(windows) { ";" } else { ":" };
+            let values = BTreeMap::from([
+                ("auth_player_name", session.username.as_str()),
+                ("auth_uuid", session.uuid.as_str()),
+                ("auth_access_token", "0"),
+                ("auth_session", "-"),
+                ("auth_xuid", ""),
+                ("clientid", ""),
+                ("user_properties", "{}"),
+                ("user_type", "legacy"),
+                ("version_name", details.id.as_str()),
+                ("version_type", details.kind.as_str()),
+                ("game_directory", game_dir_text.as_ref()),
+                ("game_assets", game_assets.as_ref()),
+                ("assets_root", assets_text.as_ref()),
+                ("assets_index_name", details.asset_index.id.as_str()),
+                ("library_directory", libraries_text.as_ref()),
+                ("natives_directory", natives_text.as_ref()),
+                ("classpath", classpath.as_ref()),
+                ("classpath_separator", separator),
+                ("launcher_name", "prism-rust"),
+                ("launcher_version", env!("CARGO_PKG_VERSION")),
+            ]);
+
+            if details.arguments.is_none()
+                && let Some(mc_args) = &components.patch_overrides.minecraft_arguments
+            {
+                details.minecraft_arguments = Some(mc_args.clone());
+            }
+            let (mut jvm_args, mut game_args) = launch_arguments(&details, &platform, &values)?;
+            if details.arguments.is_some()
+                && let Some(mc_args) = &components.patch_overrides.minecraft_arguments
+            {
+                game_args = mc_args
+                    .split_ascii_whitespace()
+                    .map(|arg| expand_values(arg, &values))
+                    .collect::<Result<_>>()?;
+            }
+            let standard_window =
+                details.arguments.is_some() || details.main_class == "net.minecraft.client.main.Main";
+            let (main_class, loader_jvm) = if legacy_applet {
+                (legacy_applet::MAIN_CLASS.to_owned(), Vec::new())
+            } else if let Some(forge) = forge_profile {
+                let loader_arguments = forge
+                    .game_arguments
+                    .iter()
+                    .map(|value| expand_values(value, &values))
+                    .collect::<Result<Vec<_>>>()?;
+                if forge.append_game_arguments {
+                    game_args.extend(loader_arguments);
+                } else {
+                    game_args = loader_arguments;
+                }
+                (forge.main_class, forge.jvm_args)
+            } else if let Some(profile) = loader_profile {
+                jvm_args.extend(interpolate(&profile.arguments.jvm, &platform, &values)?);
+                game_args.extend(interpolate(&profile.arguments.game, &platform, &values)?);
+                (profile.main_class, Vec::new())
+            } else if let Some(override_main) = components.patch_overrides.main_class {
+                (override_main, Vec::new())
+            } else {
+                (details.main_class, Vec::new())
+            };
+            if !legacy_applet {
+                for tweaker in &components.patch_overrides.tweakers {
+                    if !game_args
+                        .windows(2)
+                        .any(|pair| pair[0] == "--tweakClass" && pair[1] == *tweaker)
+                    {
+                        game_args.push("--tweakClass".into());
+                        game_args.push(tweaker.clone());
+                    }
+                }
+            }
+            if settings.demo {
+                game_args.push("--demo".into());
+            }
+            if let Some((width, height)) = settings.window_size
+                && standard_window
+            {
+                game_args.extend([
+                    "--width".into(),
+                    width.to_string(),
+                    "--height".into(),
+                    height.to_string(),
+                ]);
+            }
+            if legacy_applet {
+                game_args = legacy_applet::arguments(
+                    &instance.name,
+                    settings,
+                    session,
+                    target.as_ref(),
+                    game_args,
+                );
+            } else if let Some(target) = &target {
+                append_target_arguments(
+                    &mut game_args,
+                    details.arguments.as_ref(),
+                    &platform,
+                    target,
+                )?;
+            }
+            let log_arg =
+                install_log_configuration(&client, details.logging.as_ref(), &assets, cancelled)?
+                    .map(|arg| strip_verbatim_prefix_in_arg(&arg));
+            check_cancelled(cancelled)?;
+            let legacy_services = legacy_applet
+                || components
+                    .patch_overrides
+                    .traits
+                    .iter()
+                    .any(|t| t == "legacyServices");
+            apply_workaround_jvm_args(
+                settings,
+                major_version,
+                legacy_services,
+                has_jar_mods,
+                &mut jvm_args,
+                &notify,
+            );
+            let extra_jvm_args: Vec<String> = components
+                .extra_jvm_args
+                .into_iter()
+                .map(|arg| strip_verbatim_prefix_in_arg(&arg))
+                .collect();
+            let loader_jvm: Vec<std::ffi::OsString> = loader_jvm
+                .into_iter()
+                .map(|arg| {
+                    std::ffi::OsString::from(strip_verbatim_prefix_in_arg(&arg.to_string_lossy()))
+                })
+                .collect();
+            let discord_arg = discord_detection_jvm_arg(
+                &configured_jvm_args,
+                &jvm_args,
+                &loader_jvm,
+                &main_class,
+                &game_args,
+            );
+            let arguments = configured_jvm_args
+                .iter()
+                .cloned()
+                .chain(extra_jvm_args)
+                .chain(jvm_args)
+                .chain(discord_arg.into_iter().map(str::to_owned))
+                .map(std::ffi::OsString::from)
+                .chain(loader_jvm)
+                .chain(log_arg.into_iter().map(std::ffi::OsString::from))
+                .chain([std::ffi::OsString::from(main_class)])
+                .chain(game_args.into_iter().map(std::ffi::OsString::from));
+            let mut command = game_hook.prepare_game(&effective_wrapper, arguments)?;
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            notify(format!("Launching Minecraft {}…", details.id));
+            (command, java)
+        };
+        run_game(command, log.try_clone()?, cancelled, &notify, &game_state)?;
         let game_hook = CommandContext {
             java: &java,
             ..hook
         };
         run_hook(
             &game_hook,
-            CommandPhase::PreLaunch,
-            &settings.commands.pre_launch,
-        )?;
-        let cache = root.join("versions").join(segment(&details.id)?);
-        let libraries = root.join("libraries");
-        let assets = root.join("assets");
-        let jar = cache.join(format!("{}.jar", details.id));
-        notify("Checking Minecraft client and libraries…".into());
-        download(&client, &details.downloads.client, &jar, cancelled)
-            .context("Install Minecraft client")?;
-        let mut jar_mods = components.jar_mods;
-        if legacy_applet
-            && let Some((Loader::Forge, version)) = &components.loader
-        {
-            notify(format!("Checking Forge {version} legacy FML libraries…"));
-            let prepared =
-                prepare_legacy_fml(version, &details.id, &libraries, &game_dir, cancelled)?;
-            #[cfg(debug_assertions)]
-            debug_assert_eq!(prepared.lib_dir, game_dir.join("lib"));
-            jar_mods.insert(0, prepared.jar_mod);
-        }
-        let base_jar = components.main_jar.unwrap_or(jar);
-        let client_jar = if jar_mods.is_empty() {
-            base_jar
-        } else {
-            notify("Applying Minecraft jar mods…".into());
-            let patched = natives.path().join("minecraft-patched.jar");
-            merge_local_jar_mods(&base_jar, &patched, &jar_mods, cancelled)?;
-            patched
-        };
-        let mut loader_profile = None;
-        let mut forge_profile = None;
-        if !legacy_applet
-            && let Some((loader, version)) = components.loader
-        {
-            notify(format!("Checking {} {version} libraries…", loader.name()));
-            if let Some(forge) = loader.forge_loader() {
-                forge_profile = Some(prepare_forge(
-                    forge,
-                    &version,
-                    &details.id,
-                    &libraries,
-                    &client_jar,
-                    cancelled,
-                )?);
-            } else {
-                loader_profile = Some(read_loader_profile(
-                    &client,
-                    &root,
-                    loader,
-                    &details.id,
-                    &version,
-                    cancelled,
-                )?);
-            }
-        }
-        let selected_libraries = select_libraries(
-            &details.libraries,
-            loader_profile.as_ref(),
-            forge_profile.as_ref(),
-            &platform,
-        )?;
-        let classpath = install_libraries(
-            &client,
-            selected_libraries,
-            &platform,
-            &libraries,
-            natives.path(),
-            cancelled,
-        )?;
-        let applet_jar = legacy_applet
-            .then(|| legacy_applet::stage(natives.path()))
-            .transpose()?;
-        let classpath = applet_jar.into_iter().chain(classpath).chain([client_jar]);
-
-        notify("Checking Minecraft assets…".into());
-        let virtual_assets =
-            install_assets(&client, &details.asset_index, &assets, &game_dir, cancelled)?;
-        let classpath = std::env::join_paths(classpath).context("Build Minecraft classpath")?;
-        let classpath = classpath.to_string_lossy();
-        let game_assets = virtual_assets
-            .as_deref()
-            .unwrap_or(&assets)
-            .to_string_lossy();
-        let game_dir_text = game_dir.to_string_lossy();
-        let assets_text = assets.to_string_lossy();
-        let libraries_text = libraries.to_string_lossy();
-        let natives_text = natives.path().to_string_lossy();
-        let separator = if cfg!(windows) { ";" } else { ":" };
-        let values = BTreeMap::from([
-            ("auth_player_name", session.username.as_str()),
-            ("auth_uuid", session.uuid.as_str()),
-            ("auth_access_token", "0"),
-            ("auth_session", "-"),
-            ("auth_xuid", ""),
-            ("clientid", ""),
-            ("user_properties", "{}"),
-            ("user_type", "legacy"),
-            ("version_name", details.id.as_str()),
-            ("version_type", details.kind.as_str()),
-            ("game_directory", game_dir_text.as_ref()),
-            ("game_assets", game_assets.as_ref()),
-            ("assets_root", assets_text.as_ref()),
-            ("assets_index_name", details.asset_index.id.as_str()),
-            ("library_directory", libraries_text.as_ref()),
-            ("natives_directory", natives_text.as_ref()),
-            ("classpath", classpath.as_ref()),
-            ("classpath_separator", separator),
-            ("launcher_name", "prism-rust"),
-            ("launcher_version", env!("CARGO_PKG_VERSION")),
-        ]);
-
-        let (mut jvm_args, mut game_args) = launch_arguments(&details, &platform, &values)?;
-        let standard_window =
-            details.arguments.is_some() || details.main_class == "net.minecraft.client.main.Main";
-        let (main_class, loader_jvm) = if legacy_applet {
-            (legacy_applet::MAIN_CLASS.to_owned(), Vec::new())
-        } else if let Some(forge) = forge_profile {
-            let loader_arguments = forge
-                .game_arguments
-                .iter()
-                .map(|value| expand_values(value, &values))
-                .collect::<Result<Vec<_>>>()?;
-            if forge.append_game_arguments {
-                game_args.extend(loader_arguments);
-            } else {
-                game_args = loader_arguments;
-            }
-            (forge.main_class, forge.jvm_args)
-        } else if let Some(profile) = loader_profile {
-            jvm_args.extend(interpolate(&profile.arguments.jvm, &platform, &values)?);
-            game_args.extend(interpolate(&profile.arguments.game, &platform, &values)?);
-            (profile.main_class, Vec::new())
-        } else {
-            (details.main_class, Vec::new())
-        };
-        if settings.demo {
-            game_args.push("--demo".into());
-        }
-        if let Some((width, height)) = settings.window_size
-            && standard_window
-        {
-            game_args.extend([
-                "--width".into(),
-                width.to_string(),
-                "--height".into(),
-                height.to_string(),
-            ]);
-        }
-        if legacy_applet {
-            game_args = legacy_applet::arguments(
-                &instance.name,
-                settings,
-                session,
-                target.as_ref(),
-                game_args,
-            );
-        } else if let Some(target) = &target {
-            append_target_arguments(
-                &mut game_args,
-                details.arguments.as_ref(),
-                &platform,
-                target,
-            )?;
-        }
-        let log_arg =
-            install_log_configuration(&client, details.logging.as_ref(), &assets, cancelled)?;
-        check_cancelled(cancelled)?;
-        let discord_arg = discord_detection_jvm_arg(
-            &configured_jvm_args,
-            &jvm_args,
-            &loader_jvm,
-            &main_class,
-            &game_args,
-        );
-        let arguments = configured_jvm_args
-            .iter()
-            .cloned()
-            .chain(components.extra_jvm_args)
-            .chain(jvm_args)
-            .chain(discord_arg.into_iter().map(str::to_owned))
-            .map(std::ffi::OsString::from)
-            .chain(loader_jvm)
-            .chain(log_arg.into_iter().map(std::ffi::OsString::from))
-            .chain([std::ffi::OsString::from(main_class)])
-            .chain(game_args.into_iter().map(std::ffi::OsString::from));
-        let mut command = game_hook.prepare_game(&settings.commands.wrapper, arguments)?;
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        notify(format!("Launching Minecraft {}…", details.id));
-        (command, java)
-    };
-    run_game(command, log.try_clone()?, cancelled, &notify, &game_state)?;
-    let game_hook = CommandContext {
-        java: &java,
-        ..hook
-    };
-    run_hook(
-        &game_hook,
-        CommandPhase::PostExit,
-        &settings.commands.post_exit,
-    )
+            CommandPhase::PostExit,
+            &settings.commands.post_exit,
+        )
+    })();
+    if let Err(ref error) = run_result {
+        let _ = writeln!(&log, "\nLaunch failed: {error:#}");
+        let _ = (&log).flush();
+    }
+    run_result
 }
 
-fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
+pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
     let pack: Components = read_json_file(&instance.path.join("mmc-pack.json"), METADATA_LIMIT)
         .context("Read instance components")?;
     let mut selected = None;
@@ -552,11 +843,9 @@ fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
             continue;
         }
         match component.uid.as_str() {
-            "net.minecraft" | "org.lwjgl3" => {}
+            "net.minecraft" | "org.lwjgl3" | "net.minecraft.java" => {}
             "org.lwjgl" => lwjgl2_version = component.version,
-            "net.fabricmc.intermediary" | "org.quiltmc.hashed" if component.dependency_only => {
-                mappings_present = true
-            }
+            "net.fabricmc.intermediary" | "org.quiltmc.hashed" => mappings_present = true,
             uid if is_local_jar_mod(uid) => jar_mods.push(component.uid),
             uid => {
                 let Some(loader) = Loader::from_uid(uid) else {
@@ -581,12 +870,14 @@ fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
     );
     let resolved_jars = resolve_jar_mods(&instance.path, &jar_mods)?;
     let extra_jvm_args = patch_jvm_agent_args(instance)?;
+    let patch_overrides = resolve_component_patch_overrides(instance)?;
     Ok(LaunchComponents {
         loader: selected,
         lwjgl2_version,
         main_jar: resolved_jars.main_jar,
         jar_mods: resolved_jars.jar_mods,
         extra_jvm_args,
+        patch_overrides,
     })
 }
 
@@ -708,6 +999,7 @@ pub(super) struct LaunchJava {
     pub(super) bits: Option<u8>,
 }
 
+#[cfg(test)]
 pub(super) fn select_launch_java(
     configured: &Path,
     required: u32,
@@ -717,9 +1009,33 @@ pub(super) fn select_launch_java(
     discover: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
     install: impl FnOnce(&Path, &AtomicBool) -> Result<Option<JavaRuntime>>,
 ) -> Result<LaunchJava> {
-    select_launch_java_with(
+    select_launch_java_for_majors(
         configured,
         required,
+        &compatible_java_majors(required, &[]),
+        settings,
+        cancelled,
+        notify,
+        discover,
+        install,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_launch_java_for_majors(
+    configured: &Path,
+    required: u32,
+    compatible_majors: &[u32],
+    settings: &LaunchSettings,
+    cancelled: &AtomicBool,
+    notify: &impl Fn(String),
+    discover: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
+    install: impl FnOnce(&Path, &AtomicBool) -> Result<Option<JavaRuntime>>,
+) -> Result<LaunchJava> {
+    select_launch_java_for_majors_with(
+        configured,
+        required,
+        compatible_majors,
         settings,
         cancelled,
         notify,
@@ -729,6 +1045,7 @@ pub(super) fn select_launch_java(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn select_launch_java_with(
     configured: &Path,
@@ -740,31 +1057,91 @@ pub(super) fn select_launch_java_with(
     install: impl FnOnce(&Path, &AtomicBool) -> Result<Option<JavaRuntime>>,
     inspect: impl Fn(&Path, u32, &AtomicBool) -> Result<LaunchJava>,
 ) -> Result<LaunchJava> {
+    select_launch_java_for_majors_with(
+        configured,
+        required,
+        &compatible_java_majors(required, &[]),
+        settings,
+        cancelled,
+        notify,
+        discover,
+        install,
+        inspect,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_launch_java_for_majors_with(
+    configured: &Path,
+    required: u32,
+    compatible_majors: &[u32],
+    settings: &LaunchSettings,
+    cancelled: &AtomicBool,
+    notify: &impl Fn(String),
+    discover: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
+    install: impl FnOnce(&Path, &AtomicBool) -> Result<Option<JavaRuntime>>,
+    inspect: impl Fn(&Path, u32, &AtomicBool) -> Result<LaunchJava>,
+) -> Result<LaunchJava> {
     let checked = inspect(configured, required, cancelled);
     check_cancelled(cancelled)?;
     let needs_compatible_runtime = !checked.as_ref().is_ok_and(|java| {
-        java.major_version == required || settings.ignore_java_compatibility
+        is_compatible_java(java.major_version, compatible_majors, required)
+            || settings.ignore_java_compatibility
     });
-    if needs_compatible_runtime && let Some(root) = &settings.java_search_root {
-        notify(format!("Looking for a local Java {required} installation…"));
-        let installations = discover(root, cancelled);
-        check_cancelled(cancelled)?;
-        if let Some(runtime) = installations
-            .into_iter()
-            .find(|runtime| runtime.major_version == required)
-        {
-            let executable = graphical_java_executable(runtime.path);
-            return inspect(&executable, required, cancelled);
+    if needs_compatible_runtime {
+        for &major in compatible_majors {
+            if let Some(pinned) = settings.pinned_java_paths.get(&major)
+                && let Ok(pinned_exec) = java_executable(pinned)
+                && let Ok(java) = inspect(&pinned_exec, required, cancelled)
+                && (is_compatible_java(java.major_version, compatible_majors, required)
+                    || settings.ignore_java_compatibility)
+            {
+                return Ok(java);
+            }
         }
-        if settings.autodownload_java
-            && let Some(runtime) = install(root, cancelled)?
-        {
-            check_cancelled(cancelled)?;
-            let executable = graphical_java_executable(runtime.path);
-            return inspect(&executable, required, cancelled);
+        if let Some(root) = &settings.java_search_root {
+            if settings.autodiscover_java {
+                notify(format!("Looking for a local Java {required} installation…"));
+                let installations = discover(root, cancelled);
+                check_cancelled(cancelled)?;
+                if let Some(runtime) = installations.into_iter().find(|runtime| {
+                    is_compatible_java(runtime.major_version, compatible_majors, required)
+                }) {
+                    let executable = graphical_java_executable(runtime.path);
+                    return inspect(&executable, required, cancelled);
+                }
+            }
+            if settings.autodownload_java
+                && let Some(runtime) = install(root, cancelled)?
+            {
+                check_cancelled(cancelled)?;
+                let executable = graphical_java_executable(runtime.path);
+                return inspect(&executable, required, cancelled);
+            }
         }
     }
     checked
+}
+
+fn install_launch_java_for_majors(
+    root: &Path,
+    major: u32,
+    compatible_majors: &[u32],
+    component: Option<&str>,
+    cancelled: &AtomicBool,
+    notify: &impl Fn(String),
+) -> Result<Option<JavaRuntime>> {
+    if let Some(found) = install_launch_java(root, major, component, cancelled, notify)? {
+        return Ok(Some(found));
+    }
+    for &candidate in compatible_majors {
+        if candidate != major
+            && let Some(found) = install_launch_java(root, candidate, component, cancelled, notify)?
+        {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }
 
 fn install_launch_java(
@@ -821,12 +1198,27 @@ fn inspect_java(java: &Path, required: u32, cancelled: &AtomicBool) -> Result<La
     })
 }
 
+#[allow(dead_code)]
 pub(super) fn java_compatibility_warning(
     installed: u32,
     required: u32,
     ignore_compatibility: bool,
 ) -> Result<Option<String>> {
-    if installed == required {
+    java_compatibility_warning_for_majors(
+        installed,
+        &compatible_java_majors(required, &[]),
+        required,
+        ignore_compatibility,
+    )
+}
+
+pub(super) fn java_compatibility_warning_for_majors(
+    installed: u32,
+    compatible_majors: &[u32],
+    required: u32,
+    ignore_compatibility: bool,
+) -> Result<Option<String>> {
+    if is_compatible_java(installed, compatible_majors, required) {
         return Ok(None);
     }
     ensure!(

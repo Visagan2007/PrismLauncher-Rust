@@ -107,7 +107,10 @@ struct Profile {
 #[derive(Deserialize)]
 struct Library {
     name: String,
-    downloads: Downloads,
+    #[serde(default)]
+    downloads: Option<Downloads>,
+    #[serde(default)]
+    url: Option<String>,
     #[serde(default)]
     rules: Vec<Value>,
     #[serde(default)]
@@ -198,9 +201,13 @@ pub(crate) fn prepare_forge(
             Duration::from_secs(300),
         )?,
     };
-    let prepared = plan.materialize(library_root, client_jar, cancelled, |artifact| {
-        request_artifact(&downloads, artifact)
-    })?;
+    let prepared = plan.materialize_with_checksum(
+        library_root,
+        client_jar,
+        cancelled,
+        |artifact| request_artifact(&downloads, artifact),
+        |url| read_maven_sha1(&downloads, url),
+    )?;
     if let Some(metadata) = metadata
         && let Err(error) = metadata.save(&cache)
     {
@@ -496,12 +503,26 @@ impl ForgePlan {
         })
     }
 
+    #[cfg(test)]
     fn materialize<R: Read>(
         self,
         libraries: &Path,
         client_jar: &Path,
         cancelled: &AtomicBool,
+        fetch: impl FnMut(&Artifact) -> Result<R>,
+    ) -> Result<PreparedForge> {
+        self.materialize_with_checksum(libraries, client_jar, cancelled, fetch, |_| {
+            anyhow::bail!("Forge artifact is missing SHA-1 integrity metadata")
+        })
+    }
+
+    fn materialize_with_checksum<R: Read>(
+        self,
+        libraries: &Path,
+        client_jar: &Path,
+        cancelled: &AtomicBool,
         mut fetch: impl FnMut(&Artifact) -> Result<R>,
+        mut fetch_sha1: impl FnMut(&Url) -> Result<String>,
     ) -> Result<PreparedForge> {
         check_cancelled(cancelled)?;
         let client_jar = client_jar
@@ -518,7 +539,13 @@ impl ForgePlan {
             "Invalid Forge libraries cache directory"
         );
         for artifact in &self.artifacts {
-            ensure_cached_artifact(&libraries, artifact, cancelled, &mut fetch)?;
+            ensure_cached_artifact_with_checksum(
+                &libraries,
+                artifact,
+                cancelled,
+                &mut fetch,
+                &mut fetch_sha1,
+            )?;
         }
         check_cancelled(cancelled)?;
         let classpath = self
@@ -552,7 +579,11 @@ impl ForgePlan {
 impl Artifact {
     fn from_library(library: &Library) -> Result<Self> {
         let path = coordinate_path(&library.name)?;
-        let raw = &library.downloads.artifact;
+        let raw = &library
+            .downloads
+            .as_ref()
+            .context("Forge library is missing download metadata")?
+            .artifact;
         ensure!(
             valid_digest(&raw.sha1, 40) && raw.size > 0,
             "Forge artifact has incomplete integrity metadata: {}",
@@ -759,14 +790,45 @@ fn request_artifact(client: &Client, artifact: &Artifact) -> Result<Response> {
         .map_err(reqwest::Error::without_url)
         .context("Request trusted Forge metadata or artifact")?;
     if let Some(len) = response.content_length() {
-        ensure!(
-            len == artifact.size,
-            "Forge artifact {} declared size {len} does not match expected {}",
-            artifact.path.display(),
-            artifact.size
-        );
+        if artifact.size > 0 {
+            ensure!(
+                len == artifact.size,
+                "Forge artifact {} declared size {len} does not match expected {}",
+                artifact.path.display(),
+                artifact.size
+            );
+        } else {
+            ensure!(
+                len <= 256 * 1024 * 1024,
+                "Forge artifact {} exceeds maximum size ({len} bytes)",
+                artifact.path.display()
+            );
+        }
     }
     Ok(response)
+}
+
+fn read_maven_sha1(client: &Client, artifact_url: &Url) -> Result<String> {
+    let checksum_url = Url::parse(&format!("{artifact_url}.sha1"))
+        .map_err(|_| anyhow::anyhow!("Invalid Forge checksum URL"))?;
+    let response = client
+        .get(checksum_url)
+        .send()
+        .and_then(Response::error_for_status)
+        .map_err(reqwest::Error::without_url)
+        .context("Request Forge Maven checksum")?;
+    if let Some(len) = response.content_length() {
+        ensure!(len <= 1024, "Forge Maven checksum is too large");
+    }
+    let mut body = String::new();
+    response.take(1025).read_to_string(&mut body)?;
+    ensure!(body.len() <= 1024, "Forge Maven checksum is too large");
+    let hash = body
+        .split_ascii_whitespace()
+        .next()
+        .filter(|hash| valid_digest(hash, 40))
+        .context("Forge Maven checksum is missing or invalid")?;
+    Ok(hash.to_ascii_lowercase())
 }
 
 fn read_metadata(
@@ -898,7 +960,19 @@ fn checked_destination(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(root.join(relative))
 }
 
-fn artifact_matches(artifact: &Artifact, path: &Path, cancelled: &AtomicBool) -> Result<bool> {
+fn checksum_sidecar(path: &Path) -> PathBuf {
+    let mut raw = path.as_os_str().to_owned();
+    raw.push(".sha1");
+    PathBuf::from(raw)
+}
+
+fn artifact_matches_with_sha1(
+    expected_sha1: &str,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> Result<bool> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -908,15 +982,32 @@ fn artifact_matches(artifact: &Artifact, path: &Path, cancelled: &AtomicBool) ->
         local_regular_file(&metadata),
         "Expected a regular Forge artifact cache file"
     );
-    if metadata.len() != artifact.size {
+    if expected_size.is_some_and(|size| metadata.len() != size) {
         return Ok(false);
     }
     let file = open_regular_file(path)?;
     ensure!(
-        file.metadata()?.len() == artifact.size,
+        expected_size.is_none_or(|size| matches!(file.metadata(), Ok(m) if m.len() == size)),
         "Forge artifact cache file changed while opening"
     );
-    digest_stream(file, io::sink(), artifact, cancelled)
+    let check_artifact = Artifact {
+        path: path.to_path_buf(),
+        url: Url::parse("https://localhost/").unwrap(),
+        sha1: expected_sha1.to_owned(),
+        sha256: expected_sha256.map(str::to_owned),
+        size: expected_size.unwrap_or(0),
+    };
+    digest_stream(file, io::sink(), &check_artifact, cancelled)
+}
+
+fn artifact_matches(artifact: &Artifact, path: &Path, cancelled: &AtomicBool) -> Result<bool> {
+    artifact_matches_with_sha1(
+        &artifact.sha1,
+        artifact.sha256.as_deref(),
+        (artifact.size > 0).then_some(artifact.size),
+        path,
+        cancelled,
+    )
 }
 
 fn ensure_cached_artifact<R: Read>(
@@ -925,25 +1016,79 @@ fn ensure_cached_artifact<R: Read>(
     cancelled: &AtomicBool,
     fetch: &mut impl FnMut(&Artifact) -> Result<R>,
 ) -> Result<PathBuf> {
+    ensure_cached_artifact_with_checksum(root, artifact, cancelled, fetch, &mut |_| {
+        anyhow::bail!("Forge artifact is missing SHA-1 integrity metadata")
+    })
+}
+
+fn ensure_cached_artifact_with_checksum<R: Read>(
+    root: &Path,
+    artifact: &Artifact,
+    cancelled: &AtomicBool,
+    fetch: &mut impl FnMut(&Artifact) -> Result<R>,
+    fetch_sha1: &mut impl FnMut(&Url) -> Result<String>,
+) -> Result<PathBuf> {
     check_cancelled(cancelled)?;
     let path = checked_destination(root, &artifact.path)?;
-    if artifact_matches(artifact, &path, cancelled)? {
+    let sidecar = checksum_sidecar(&path);
+    let expected_size = (artifact.size > 0).then_some(artifact.size);
+    let resolved_sha1 = if !artifact.sha1.is_empty() {
+        if artifact_matches_with_sha1(
+            &artifact.sha1,
+            artifact.sha256.as_deref(),
+            expected_size,
+            &path,
+            cancelled,
+        )? {
+            return Ok(path);
+        }
+        artifact.sha1.clone()
+    } else if let Some(cached_sha1) = fs::read_to_string(&sidecar)
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| valid_digest(s, 40))
+        && artifact_matches_with_sha1(
+            &cached_sha1,
+            artifact.sha256.as_deref(),
+            expected_size,
+            &path,
+            cancelled,
+        )?
+    {
         return Ok(path);
-    }
+    } else {
+        let fetched = fetch_sha1(&artifact.url)?;
+        let normalized = fetched.trim().to_ascii_lowercase();
+        ensure!(
+            valid_digest(&normalized, 40),
+            "Forge artifact checksum sidecar is not a valid SHA-1 digest"
+        );
+        normalized
+    };
     let parent = path
         .parent()
         .context("Forge artifact has no parent folder")?;
     let mut output = NamedTempFile::new_in(parent)?;
     let source = fetch(artifact)
         .with_context(|| format!("Download Forge artifact {}", artifact.path.display()))?;
+    let verify_artifact = Artifact {
+        path: artifact.path.clone(),
+        url: artifact.url.clone(),
+        sha1: resolved_sha1.clone(),
+        sha256: artifact.sha256.clone(),
+        size: artifact.size,
+    };
     ensure!(
-        digest_stream(source, &mut output, artifact, cancelled)?,
+        digest_stream(source, &mut output, &verify_artifact, cancelled)?,
         "Forge artifact failed its SHA-1, pinned SHA-256, or size check: {}",
         artifact.path.display()
     );
     output.as_file().sync_all()?;
     check_cancelled(cancelled)?;
     output.persist(&path)?;
+    if artifact.sha1.is_empty() {
+        let _ = fs::write(&sidecar, &resolved_sha1);
+    }
     Ok(path)
 }
 
@@ -953,6 +1098,12 @@ fn digest_stream(
     artifact: &Artifact,
     cancelled: &AtomicBool,
 ) -> Result<bool> {
+    const MAX_MAVEN_SIZE: u64 = 256 * 1024 * 1024;
+    let max_size = if artifact.size > 0 {
+        artifact.size
+    } else {
+        MAX_MAVEN_SIZE
+    };
     let mut size = 0_u64;
     let mut sha1 = Sha1::new();
     let mut sha256 = artifact
@@ -971,7 +1122,7 @@ fn digest_stream(
         size = size
             .checked_add(count as u64)
             .context("Forge artifact size overflow")?;
-        if size > artifact.size {
+        if size > max_size {
             return Ok(false);
         }
         sha1.update(&buffer[..count]);
@@ -981,7 +1132,8 @@ fn digest_stream(
         output.write_all(&buffer[..count])?;
     }
     check_cancelled(cancelled)?;
-    Ok(size == artifact.size
+    Ok((artifact.size == 0 || size == artifact.size)
+        && size > 0
         && format!("{:x}", sha1.finalize()).eq_ignore_ascii_case(&artifact.sha1)
         && sha256.is_none_or(|(digest, expected)| {
             format!("{:x}", digest.finalize()).eq_ignore_ascii_case(expected)

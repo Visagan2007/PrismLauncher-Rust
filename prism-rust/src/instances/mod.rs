@@ -206,7 +206,9 @@ impl Instance {
                 });
         }
         overrides.commands = read_instance_commands(&ini);
-        overrides.window = ini.enabled("OverrideWindow").then(|| {
+        let override_window =
+            ini.enabled("OverrideWindow") || ini.enabled("OverrideMiscellaneous");
+        overrides.window = override_window.then(|| {
             let dimension = |name, alias, fallback| {
                 ini.get(name)
                     .or_else(|| ini.get(alias))
@@ -225,6 +227,36 @@ impl Instance {
                 maximized,
             }
         });
+        overrides.close_after_launch = override_window.then(|| ini.enabled("CloseAfterLaunch"));
+        overrides.quit_after_game_stop = override_window.then(|| ini.enabled("QuitAfterGameStop"));
+        overrides.console = ini.enabled("OverrideConsole").then(|| ConsoleOverrides {
+            show_console: ini.enabled("ShowConsole"),
+            show_console_on_error: ini.boolean("ShowConsoleOnError").unwrap_or(true),
+            auto_close_console: ini.enabled("AutoCloseConsole"),
+        });
+        overrides.record_game_time = ini
+            .enabled("OverrideGameTime")
+            .then(|| ini.boolean("RecordGameTime").unwrap_or(true) && ini.boolean("CountGameTime").unwrap_or(true));
+        overrides.online_fixes = ini
+            .enabled("OverrideLegacySettings")
+            .then(|| ini.enabled("OnlineFixes"));
+        overrides.native_libs = ini.enabled("OverrideNativeWorkarounds").then(|| NativeLibraryOverrides {
+            glfw: ini
+                .enabled("UseNativeGLFW")
+                .then(|| ini.get("CustomGLFWPath").unwrap_or_default().trim().to_owned()),
+            openal: ini
+                .enabled("UseNativeOpenAL")
+                .then(|| ini.get("CustomOpenALPath").unwrap_or_default().trim().to_owned()),
+            sdl: ini
+                .enabled("UseNativeSDL")
+                .then(|| ini.get("CustomSDLPath").unwrap_or_default().trim().to_owned()),
+        });
+        overrides.performance = ini.enabled("OverridePerformance").then(|| PerformanceOverrides {
+            enable_feral_gamemode: ini.enabled("EnableFeralGamemode"),
+            enable_mangohud: ini.enabled("EnableMangoHud"),
+            use_discrete_gpu: ini.enabled("UseDiscreteGpu"),
+            use_zink: ini.enabled("UseZink"),
+        });
         overrides.env = ini
             .enabled("OverrideEnv")
             .then(|| {
@@ -241,6 +273,28 @@ impl Instance {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ConsoleOverrides {
+    pub show_console: bool,
+    pub show_console_on_error: bool,
+    pub auto_close_console: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NativeLibraryOverrides {
+    pub glfw: Option<String>,
+    pub openal: Option<String>,
+    pub sdl: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PerformanceOverrides {
+    pub enable_feral_gamemode: bool,
+    pub enable_mangohud: bool,
+    pub use_discrete_gpu: bool,
+    pub use_zink: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct LaunchOverrides {
     pub java: Option<String>,
@@ -251,6 +305,13 @@ pub struct LaunchOverrides {
     pub(crate) target: Option<LaunchTarget>,
     pub(crate) commands: Option<LaunchCommands>,
     pub(crate) window: Option<GameWindow>,
+    pub close_after_launch: Option<bool>,
+    pub quit_after_game_stop: Option<bool>,
+    pub console: Option<ConsoleOverrides>,
+    pub record_game_time: Option<bool>,
+    pub online_fixes: Option<bool>,
+    pub native_libs: Option<NativeLibraryOverrides>,
+    pub performance: Option<PerformanceOverrides>,
     pub(crate) env: Option<Vec<(String, String)>>,
     pub(crate) account_id: Option<String>,
 }
@@ -663,6 +724,30 @@ impl Store {
     pub fn set_notes(&self, instance: &Instance, notes: &str) -> Result<()> {
         let _lock = self.lock()?;
         write_config_value(&self.checked_instance(instance)?, "notes", notes)
+    }
+
+    pub fn record_launch_started(&self, instance: &Instance, started_at_ms: i64) -> Result<()> {
+        let _lock = self.lock()?;
+        let directory = self.checked_instance(instance)?;
+        write_config_value(&directory, "lastLaunchTime", &started_at_ms.to_string())
+    }
+
+    pub fn record_session_finished(&self, instance: &Instance, duration_secs: i64) -> Result<()> {
+        let _lock = self.lock()?;
+        let directory = self.checked_instance(instance)?;
+        let mut ini = read_config(&directory)?;
+        let duration_secs = duration_secs.max(0);
+        let total = ini
+            .get("totalTimePlayed")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0)
+            .saturating_add(duration_secs);
+        ini.set("lastTimePlayed", &duration_secs.to_string());
+        ini.set("totalTimePlayed", &total.to_string());
+        write_atomic(
+            &directory.join(CONFIG),
+            (ini.lines.join("\n") + "\n").as_bytes(),
+        )
     }
 
     pub fn set_loader(&self, instance: &Instance, loader: Option<(&str, &str)>) -> Result<()> {

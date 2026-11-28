@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use md5::Md5;
 use regex::Regex;
 use reqwest::Url;
 use reqwest::blocking::{Client, Response};
@@ -175,8 +176,16 @@ fn install_loader_library(
             .chain([file.as_str()])
             .collect::<PathBuf>(),
     );
+    let raw_url = lib.url.trim();
+    let normalized_base = if raw_url.is_empty() {
+        crate::build_config::endpoints::minecraft_libraries_cdn()
+    } else if let Some(rest) = raw_url.strip_prefix("http://repo.maven.apache.org/") {
+        format!("https://repo.maven.apache.org/{rest}")
+    } else {
+        raw_url.to_owned()
+    };
     let url = extend_url(
-        &lib.url,
+        &normalized_base,
         coordinate.directory_parts().chain([file.as_str()]),
     )?;
     ensure!(
@@ -188,6 +197,7 @@ fn install_loader_library(
                     | "repo.maven.apache.org"
                     | "repo1.maven.org"
                     | "libraries.minecraft.net"
+                    | "dl.liteloader.com"
             )
         ),
         "Unsupported loader library repository {}",
@@ -197,19 +207,40 @@ fn install_loader_library(
         .size
         .unwrap_or(MAVEN_LIBRARY_LIMIT)
         .min(MAVEN_LIBRARY_LIMIT);
-    // Profiles without checksums (Quilt) would otherwise cost one request
+    // Profiles without checksums (Quilt / LiteLoader) would otherwise cost one request
     // per library on every launch, and could not launch offline at all.
     // The checksum fetched at install time is kept beside the jar.
     let sidecar = checksum_sidecar(&path);
-    let hash = if let Some(hash) = &lib.sha1 {
-        hash.clone()
-    } else if let Some(hash) = fs::read_to_string(&sidecar)
+    if let Some(cached_sha1) = fs::read_to_string(&sidecar)
         .ok()
         .map(|text| text.trim().to_owned())
         .filter(|hash| check_hash(hash).is_ok())
         .filter(|hash| matching_file(&path, hash, lib.size, limit, cancelled).unwrap_or(false))
     {
-        hash
+        let _ = cached_sha1;
+        return Ok(path);
+    }
+    if url.host_str() == Some("dl.liteloader.com") {
+        let expected_md5 = lib
+            .md5
+            .as_deref()
+            .filter(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .with_context(|| format!("LiteLoader artifact {} has no MD5 checksum", lib.name))?;
+        let computed_sha1 = verified_download_md5(
+            client,
+            url.as_ref(),
+            expected_md5,
+            lib.size,
+            limit,
+            &path,
+            cancelled,
+        )
+        .with_context(|| format!("Install LiteLoader library {}", lib.name))?;
+        let _ = fs::write(&sidecar, &computed_sha1);
+        return Ok(path);
+    }
+    let hash = if let Some(hash) = &lib.sha1 {
+        hash.clone()
     } else {
         get_maven_sha1(client, &url)
             .with_context(|| format!("Read the checksum for {}", lib.name))?
@@ -388,6 +419,53 @@ fn fetch_verified(
     Ok(file)
 }
 
+fn verified_download_md5(
+    client: &Client,
+    url: &str,
+    expected_md5: &str,
+    size: Option<u64>,
+    limit: u64,
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> Result<String> {
+    check_cancelled(cancelled)?;
+    let parent = path
+        .parent()
+        .context("Minecraft download path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let mut file = NamedTempFile::new_in(parent)?;
+    let mut body = get_within(client, url, Some(transfer_timeout(limit)))?;
+    ensure!(
+        body.status().is_success(),
+        "Unexpected download response for {url}"
+    );
+    let mut md5 = Md5::new();
+    let mut sha1 = Sha1::new();
+    let mut length = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        check_cancelled(cancelled)?;
+        let read = body.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        length += read as u64;
+        ensure!(length <= limit, "Minecraft download exceeds the expected size");
+        md5.update(&buffer[..read]);
+        sha1.update(&buffer[..read]);
+        file.write_all(&buffer[..read])?;
+    }
+    let actual_md5 = format!("{:x}", md5.finalize());
+    ensure!(
+        size.is_none_or(|size| size == length) && actual_md5.eq_ignore_ascii_case(expected_md5),
+        "Minecraft download failed its MD5 integrity check: {url}"
+    );
+    let actual_sha1 = format!("{:x}", sha1.finalize());
+    file.persist(path)
+        .with_context(|| format!("Store {}", path.display()))?;
+    Ok(actual_sha1)
+}
+
 pub(super) fn allowed(rules: Option<&[Rule]>, platform: &Platform) -> Result<bool> {
     allowed_with_features(rules, platform, &[])
 }
@@ -453,6 +531,100 @@ pub(super) enum LaunchLibrary<'a> {
     Mojang(&'a Library),
     Loader(&'a MavenLibrary),
     Prepared(&'a Path),
+}
+
+pub(super) enum PatchLibrary {
+    Mojang(Library),
+    Loader(MavenLibrary),
+    Local(PathBuf),
+}
+
+pub(super) fn parse_patch_libraries(
+    values: &[serde_json::Value],
+    instance_libraries: &Path,
+) -> Result<Vec<PatchLibrary>> {
+    let mut parsed = Vec::with_capacity(values.len());
+    for value in values {
+        if value["MMC-hint"].as_str() == Some("local") {
+            let filename = value["MMC-filename"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("Local patch library is missing MMC-filename")?;
+            let path = instance_libraries.join(relative(filename)?);
+            ensure!(
+                path.is_file(),
+                "Local patch library {} is missing at {}",
+                filename,
+                path.display()
+            );
+            parsed.push(PatchLibrary::Local(path));
+            continue;
+        }
+        if value.get("downloads").is_some() {
+            let lib: Library = serde_json::from_value(value.clone())
+                .context("Parse Mojang-format patch library")?;
+            parsed.push(PatchLibrary::Mojang(lib));
+        } else {
+            let lib: MavenLibrary = serde_json::from_value(value.clone())
+                .context("Parse Maven-format patch library")?;
+            parsed.push(PatchLibrary::Loader(lib));
+        }
+    }
+    Ok(parsed)
+}
+
+pub(super) fn install_patch_libraries(
+    client: &Client,
+    libraries: &[PatchLibrary],
+    destination: &Path,
+    natives: &Path,
+    platform: &Platform,
+    cancelled: &AtomicBool,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for lib in libraries {
+        check_cancelled(cancelled)?;
+        match lib {
+            PatchLibrary::Mojang(library) => {
+                if !allowed(library.rules.as_deref(), platform)? {
+                    continue;
+                }
+                if let Some(artifact) = &library.downloads.artifact {
+                    let path = destination.join(relative(&artifact.path)?);
+                    download(client, &artifact.file, &path, cancelled)?;
+                    paths.push(path);
+                }
+                if let Some(classifier) = library.natives.get(platform.name) {
+                    let bits = if matches!(
+                        platform.arch.as_str(),
+                        "x86" | "i386" | "i686" | "arm" | "arm32" | "armv7l"
+                    ) {
+                        "32"
+                    } else {
+                        "64"
+                    };
+                    let classifier = classifier.replace("${arch}", bits);
+                    if let Some(artifact) = library.downloads.classifiers.get(&classifier) {
+                        let path = destination.join(relative(&artifact.path)?);
+                        download(client, &artifact.file, &path, cancelled)?;
+                        extract_natives(&path, natives, &library.extract.exclude, cancelled)?;
+                    }
+                }
+            }
+            PatchLibrary::Loader(library) => {
+                if !allowed(library.rules.as_deref(), platform)? {
+                    continue;
+                }
+                let path = install_loader_library(client, library, destination, cancelled)?;
+                paths.push(path);
+            }
+            PatchLibrary::Local(path) => {
+                paths.push(path.clone());
+            }
+        }
+    }
+    Ok(paths)
 }
 
 pub(super) fn select_libraries<'a>(

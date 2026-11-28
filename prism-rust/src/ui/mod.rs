@@ -94,6 +94,19 @@ pub(in crate::ui) use state::*;
 pub(in crate::ui) use technic_browser::{TechnicBrowser, TechnicBrowserEvent};
 pub(in crate::ui) use widgets::*;
 
+#[derive(Clone, Debug)]
+struct ActiveLaunchSession {
+    instance_id: String,
+    started_at: Option<Instant>,
+    close_after_launch: bool,
+    quit_after_game_stop: bool,
+    show_console_on_launch: bool,
+    show_console_on_error: bool,
+    auto_close_console: bool,
+    record_game_time: bool,
+    minimized_by_launch: bool,
+}
+
 pub struct Launcher {
     store: Store,
     local_peer: Option<LocalPeer>,
@@ -121,6 +134,7 @@ pub struct Launcher {
     log_revision: u64,
     log_sink: LogSink,
     launcher_cancel: Option<Arc<AtomicBool>>,
+    active_launch: Option<ActiveLaunchSession>,
     instance_badges: HashMap<String, TileBadge>,
     selected_editor: Option<String>,
     managed_pack: Option<ManagedPackEditor>,
@@ -224,6 +238,7 @@ impl Launcher {
             log_revision: 0,
             log_sink: LogSink::default(),
             launcher_cancel: None,
+            active_launch: None,
             instance_badges: HashMap::new(),
             selected_editor: None,
             managed_pack: None,
@@ -844,37 +859,97 @@ impl Launcher {
         );
         let preferences = self.settings_backup.as_ref().unwrap_or(&self.preferences);
         let mut settings = preferences.launch_settings();
-        if preferences.autodetect_java {
+        if preferences.autodetect_java || preferences.autodownload_java {
             settings.java_search_root = Some(preferences.java_managed_directory(&root));
         }
+        let overrides = instance_overrides;
+        settings.apply_java_overrides(&overrides);
+        if let Some(online_fixes) = overrides.online_fixes {
+            settings.online_fixes = online_fixes;
+        }
+        if let Some(ref native_libs) = overrides.native_libs {
+            settings.native_glfw = native_libs
+                .glfw
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            settings.native_openal = native_libs
+                .openal
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            settings.native_sdl = native_libs
+                .sdl
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+        }
+        if let Some(perf) = overrides.performance {
+            settings.enable_feral_gamemode = perf.enable_feral_gamemode;
+            settings.enable_mangohud = perf.enable_mangohud;
+            settings.use_discrete_gpu = perf.use_discrete_gpu;
+            settings.use_zink = perf.use_zink;
+        }
+        let close_after_launch = overrides
+            .close_after_launch
+            .unwrap_or(preferences.hide_launcher_on_launch);
+        let quit_after_game_stop = overrides
+            .quit_after_game_stop
+            .unwrap_or(preferences.quit_launcher_on_close);
+        let (show_console_on_launch, show_console_on_error, auto_close_console) =
+            match overrides.console {
+                Some(console) => (
+                    console.show_console,
+                    console.show_console_on_error,
+                    console.auto_close_console,
+                ),
+                None => (
+                    preferences.show_console_on_launch,
+                    preferences.show_console_on_crash,
+                    preferences.hide_console_on_quit,
+                ),
+            };
+        let record_game_time = overrides
+            .record_game_time
+            .unwrap_or(preferences.record_time_spent);
+        settings.target = target.or(overrides.target);
+        let window = overrides.window.unwrap_or_else(|| preferences.game_window());
+        let bounds = ctx.input(|input| input.viewport().monitor_size);
+        settings.window_maximized = window.maximized;
+        settings.window_size = Some(match bounds {
+            Some(bounds) if window.maximized && bounds.x > 0.0 && bounds.y > 0.0 => {
+                (bounds.x.round() as u32, bounds.y.round() as u32)
+            }
+            _ => (window.width.clamp(1, 16_384), window.height.clamp(1, 16_384)),
+        });
+        if let Some(commands) = overrides.commands
+            && preferences.instance_commands_allow(&instance.id, &commands)
         {
-            let overrides = instance_overrides;
-            settings.apply_java_overrides(&overrides);
-            settings.target = target.or(overrides.target);
-            let window = overrides.window.unwrap_or_else(|| preferences.game_window());
-            let bounds = ctx.input(|input| input.viewport().monitor_size);
-            settings.window_maximized = window.maximized;
-            settings.window_size = Some(match bounds {
-                Some(bounds) if window.maximized && bounds.x > 0.0 && bounds.y > 0.0 => {
-                    (bounds.x.round() as u32, bounds.y.round() as u32)
-                }
-                _ => (window.width.clamp(1, 16_384), window.height.clamp(1, 16_384)),
-            });
-            if let Some(commands) = overrides.commands
-                && preferences.instance_commands_allow(&instance.id, &commands)
-            {
-                settings.commands = commands;
-            }
-            if let Some(env_vars) = overrides.env {
-                settings.environment = env_vars
-                    .into_iter()
-                    .filter(|(k, _)| !k.trim().is_empty())
-                    .collect();
-            }
+            settings.commands = commands;
+        }
+        if let Some(env_vars) = overrides.env {
+            settings.environment = env_vars
+                .into_iter()
+                .filter(|(k, _)| !k.trim().is_empty())
+                .collect();
         }
         settings.demo = matches!(&resolved, ResolvedLaunchAccount::Temporary { demo: true, .. });
         let cancelled = Arc::new(AtomicBool::new(false));
         self.launcher_cancel = Some(cancelled.clone());
+        self.active_launch = Some(ActiveLaunchSession {
+            instance_id: instance.id.clone(),
+            started_at: None,
+            close_after_launch,
+            quit_after_game_stop,
+            show_console_on_launch,
+            show_console_on_error,
+            auto_close_console,
+            record_game_time,
+            minimized_by_launch: false,
+        });
         self.instance_badges.remove(&instance.id);
         let profiler_msg = if let Some(p) = &self.selected_profiler {
             format!(" with {p}")
@@ -886,6 +961,12 @@ impl Launcher {
         self.log_sink.clear();
         self.log_revision = self.log_sink.revision();
         self.log_instance = Some(instance.id.clone());
+        if show_console_on_launch
+            && (self.dialog.is_none()
+                || matches!(&self.dialog, Some(Dialog::Edit(existing, _, _)) if existing.id == instance.id))
+        {
+            self.open_edit_log(instance.clone());
+        }
         let sink = self.log_sink.clone();
         thread::spawn(move || {
             // `run_guarded` guarantees `Exited` is always sent, even if launching panics.
@@ -895,8 +976,8 @@ impl Launcher {
                     ResolvedLaunchAccount::Temporary { session, .. } => Ok(session),
                     ResolvedLaunchAccount::Stored { uuid } => auth::session(&root, &uuid),
                 };
-                session.and_then(|session| {
-                    minecraft::launch_with_game_state(
+                match session {
+                    Ok(session) => minecraft::launch_with_game_state(
                         &root,
                         &instance,
                         &settings,
@@ -911,12 +992,40 @@ impl Launcher {
                             let _ = tx.send(Event::GameProcess(instance.id.clone(), state));
                             ctx.request_repaint();
                         },
-                    )
-                })
+                    ),
+                    Err(error) => {
+                        if sink.push(format!("Launch failed: {error:#}")) {
+                            ctx.request_repaint_after(LOG_REPAINT_INTERVAL);
+                        }
+                        Err(error)
+                    }
+                }
             });
             let _ = tx.send(Event::Exited(instance.id, result));
             ctx.request_repaint();
         });
+    }
+
+    fn open_edit_log(&mut self, instance: Instance) {
+        if let Some(Dialog::Edit(existing, page, _)) = &mut self.dialog
+            && existing.id == instance.id
+        {
+            *page = EditPage::Log;
+            return;
+        }
+        self.selected_editor = Some(instance.id.clone());
+        self.managed_pack = match ManagedPackEditor::open(&instance) {
+            Ok(editor) => editor,
+            Err(error) => {
+                self.show_error(error.context("Read managed pack metadata"));
+                None
+            }
+        };
+        self.resource_browser = None;
+        self.resource_update_dialog = None;
+        self.editor_page_state = EditInstanceState::default();
+        let notes = NotesDraft::load(&self.store, &instance);
+        self.dialog = Some(Dialog::Edit(instance, EditPage::Log, notes));
     }
 
     fn drain_log(&mut self) {
@@ -1132,7 +1241,41 @@ impl Launcher {
                 }
                 Event::GameProcess(instance, state) => match state {
                     GameProcessState::Started => {
-                        self.instance_badges.insert(instance, TileBadge::Running);
+                        self.instance_badges
+                            .insert(instance.clone(), TileBadge::Running);
+                        let mut should_minimize = false;
+                        let mut record_started = false;
+                        if let Some(session) = &mut self.active_launch
+                            && session.instance_id == instance
+                        {
+                            session.started_at = Some(Instant::now());
+                            record_started = session.record_game_time;
+                            let console_open = matches!(
+                                &self.dialog,
+                                Some(Dialog::Edit(inst, EditPage::Log, _)) if inst.id == instance
+                            );
+                            if session.close_after_launch
+                                && !session.show_console_on_launch
+                                && !console_open
+                            {
+                                session.minimized_by_launch = true;
+                                should_minimize = true;
+                            }
+                        }
+                        if record_started
+                            && let Some(inst) = self.instances.iter().find(|i| i.id == instance)
+                            && let Ok(now_ms) = i64::try_from(
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis(),
+                            )
+                        {
+                            let _ = self.store.record_launch_started(inst, now_ms);
+                        }
+                        if should_minimize {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
                     }
                     GameProcessState::Exited { success: true } => {
                         self.instance_badges.remove(&instance);
@@ -1151,13 +1294,53 @@ impl Launcher {
                         .launcher_cancel
                         .take()
                         .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    let active = self
+                        .active_launch
+                        .take()
+                        .filter(|session| session.instance_id == instance);
+                    if let Some(ref session) = active
+                        && session.record_game_time
+                        && let Some(started_at) = session.started_at
+                        && let Some(inst) = self.instances.iter().find(|i| i.id == instance)
+                    {
+                        let elapsed = i64::try_from(started_at.elapsed().as_secs())
+                            .unwrap_or(i64::MAX);
+                        let _ = self.store.record_session_finished(inst, elapsed);
+                    }
                     let queued_restart = self.restart_queued.take();
                     self.reload();
                     if let Some(next_instance) = queued_restart
                         && next_instance.id == instance
                     {
+                        if active.as_ref().is_some_and(|s| s.minimized_by_launch) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        }
                         self.launch(ctx, next_instance);
                         continue;
+                    }
+                    let failed = result.is_err() && !cancelled;
+                    let should_quit = !failed
+                        && !cancelled
+                        && active.as_ref().is_some_and(|s| s.quit_after_game_stop);
+                    if !should_quit && active.as_ref().is_some_and(|s| s.minimized_by_launch) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    if failed {
+                        if active.as_ref().is_none_or(|s| s.show_console_on_error)
+                            && (self.dialog.is_none()
+                                || matches!(&self.dialog, Some(Dialog::Edit(existing, _, _)) if existing.id == instance))
+                            && let Some(inst) =
+                                self.instances.iter().find(|i| i.id == instance).cloned()
+                        {
+                            self.open_edit_log(inst);
+                        }
+                    } else if active.as_ref().is_some_and(|s| s.auto_close_console)
+                        && matches!(&self.dialog, Some(Dialog::Edit(inst, EditPage::Log, _)) if inst.id == instance)
+                    {
+                        self.dialog = None;
+                        self.selected_editor = None;
                     }
                     self.flash = if cancelled {
                         "Game stopped.".into()
@@ -1169,6 +1352,9 @@ impl Launcher {
                     {
                         self.flash = "Launch failed.".into();
                         self.show_error(error);
+                    }
+                    if should_quit {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
             }
@@ -1266,19 +1452,7 @@ impl Launcher {
                 match action {
                     Action::Launch => self.launch(ctx, instance),
                     Action::Edit => {
-                        self.selected_editor = Some(instance.id.clone());
-                        self.managed_pack = match ManagedPackEditor::open(&instance) {
-                            Ok(editor) => editor,
-                            Err(error) => {
-                                self.show_error(error.context("Read managed pack metadata"));
-                                None
-                            }
-                        };
-                        self.resource_browser = None;
-                        self.resource_update_dialog = None;
-                        self.editor_page_state = EditInstanceState::default();
-                        let notes = NotesDraft::load(&self.store, &instance);
-                        self.dialog = Some(Dialog::Edit(instance, EditPage::Log, notes));
+                        self.open_edit_log(instance);
                     }
                     Action::Rename => {
                         if let Some(rename) = &mut self.inline_rename

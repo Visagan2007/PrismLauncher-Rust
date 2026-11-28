@@ -30,12 +30,52 @@ pub struct LaunchSettings {
     pub(crate) ignore_java_compatibility: bool,
     pub(crate) java_search_root: Option<PathBuf>,
     pub(crate) autodownload_java: bool,
+    pub(crate) autodiscover_java: bool,
+    pub(crate) pinned_java_paths: BTreeMap<u32, String>,
     pub(crate) target: Option<LaunchTarget>,
     pub(crate) commands: LaunchCommands,
     pub(crate) environment: BTreeMap<String, String>,
     pub(crate) demo: bool,
     pub(crate) window_size: Option<(u32, u32)>,
     pub(crate) window_maximized: bool,
+    pub(crate) online_fixes: bool,
+    pub(crate) native_glfw: Option<PathBuf>,
+    pub(crate) native_openal: Option<PathBuf>,
+    pub(crate) native_sdl: Option<PathBuf>,
+    pub(crate) use_discrete_gpu: bool,
+    pub(crate) use_zink: bool,
+    pub(crate) enable_mangohud: bool,
+    pub(crate) enable_feral_gamemode: bool,
+}
+
+impl Default for LaunchSettings {
+    fn default() -> Self {
+        Self {
+            java: String::new(),
+            min_mb: 0,
+            max_mb: 0,
+            jvm_args: String::new(),
+            ignore_java_compatibility: false,
+            java_search_root: None,
+            autodownload_java: false,
+            autodiscover_java: true,
+            pinned_java_paths: BTreeMap::new(),
+            target: None,
+            commands: LaunchCommands::default(),
+            environment: BTreeMap::new(),
+            demo: false,
+            window_size: None,
+            window_maximized: false,
+            online_fixes: false,
+            native_glfw: None,
+            native_openal: None,
+            native_sdl: None,
+            use_discrete_gpu: false,
+            use_zink: false,
+            enable_mangohud: false,
+            enable_feral_gamemode: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -229,8 +269,6 @@ pub(super) struct Components {
 pub(super) struct Component {
     pub(super) uid: String,
     pub(super) version: Option<String>,
-    #[serde(default, rename = "dependencyOnly")]
-    pub(super) dependency_only: bool,
     #[serde(default)]
     pub(super) disabled: bool,
 }
@@ -241,6 +279,7 @@ pub(super) struct LaunchComponents {
     pub(super) main_jar: Option<PathBuf>,
     pub(super) jar_mods: Vec<PathBuf>,
     pub(super) extra_jvm_args: Vec<String>,
+    pub(super) patch_overrides: crate::instances::components::ComponentPatchOverrides,
 }
 
 #[derive(Clone, Copy)]
@@ -249,6 +288,7 @@ pub(super) enum Loader {
     Quilt,
     Forge,
     NeoForge,
+    LiteLoader,
 }
 
 impl Loader {
@@ -258,6 +298,7 @@ impl Loader {
             "org.quiltmc.quilt-loader" => Some(Self::Quilt),
             "net.minecraftforge" => Some(Self::Forge),
             "net.neoforged" => Some(Self::NeoForge),
+            "com.mumfrey.liteloader" => Some(Self::LiteLoader),
             _ => None,
         }
     }
@@ -268,6 +309,7 @@ impl Loader {
             Self::Quilt => "Quilt",
             Self::Forge => "Forge",
             Self::NeoForge => "NeoForge",
+            Self::LiteLoader => "LiteLoader",
         }
     }
 
@@ -277,6 +319,7 @@ impl Loader {
             Self::Quilt => "org.quiltmc.quilt-loader",
             Self::Forge => "net.minecraftforge",
             Self::NeoForge => "net.neoforged",
+            Self::LiteLoader => "com.mumfrey.liteloader",
         }
     }
 
@@ -284,7 +327,7 @@ impl Loader {
         match self {
             Self::Fabric => Some(crate::build_config::endpoints::fabric_meta()),
             Self::Quilt => Some(crate::build_config::endpoints::quilt_meta()),
-            Self::Forge | Self::NeoForge => None,
+            Self::Forge | Self::NeoForge | Self::LiteLoader => None,
         }
     }
 
@@ -292,7 +335,7 @@ impl Loader {
         match self {
             Self::Forge => Some(ForgeLoader::Forge),
             Self::NeoForge => Some(ForgeLoader::NeoForge),
-            Self::Fabric | Self::Quilt => None,
+            Self::Fabric | Self::Quilt | Self::LiteLoader => None,
         }
     }
 }
@@ -321,10 +364,13 @@ pub(super) struct LoaderProfile {
 #[derive(Deserialize)]
 pub(super) struct MavenLibrary {
     pub(super) name: String,
+    #[serde(default)]
     pub(super) url: String,
     pub(super) sha1: Option<String>,
     pub(super) size: Option<u64>,
     pub(super) rules: Option<Vec<Rule>>,
+    #[serde(skip)]
+    pub(super) md5: Option<String>,
 }
 
 pub(super) struct MavenCoordinate<'a> {

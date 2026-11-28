@@ -86,6 +86,7 @@ mod tests {
             demo: false,
             window_size: Some((960, 540)),
             window_maximized: false,
+            ..Default::default()
         };
         let player = Session {
             username: "LocalPlayer".into(),

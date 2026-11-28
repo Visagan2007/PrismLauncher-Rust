@@ -249,11 +249,18 @@ impl Plan {
                 && library.rules.is_empty()
                 && library.natives.is_empty()
                 && library.extra.is_empty()
-                && library.downloads.extra.is_empty(),
+                && library
+                    .downloads
+                    .as_ref()
+                    .is_none_or(|downloads| downloads.extra.is_empty()),
             "Legacy Forge profile requires an unsupported jar mod"
         );
         let path = coordinate_path(&format!("{coordinate}@zip"))?;
-        let artifact = &library.downloads.artifact;
+        let artifact = &library
+            .downloads
+            .as_ref()
+            .context("Legacy Forge jar mod is missing download metadata")?
+            .artifact;
         let relative = path.to_string_lossy().replace('\\', "/");
         let url = Url::parse(&artifact.url).context("Invalid legacy Forge jar mod URL")?;
         ensure!(
