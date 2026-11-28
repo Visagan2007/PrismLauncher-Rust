@@ -403,3 +403,35 @@ fn detached_dialog_close_prioritizes_error_then_icon_picker_then_close() -> Resu
     assert!(!launcher.handle_detached_dialog_close(&ctx, &mut dialog));
     Ok(())
 }
+
+#[test]
+fn launch_settings_uses_platform_default_java_executable() -> Result<()> {
+    let settings = Preferences::default().launch_settings();
+    assert_eq!(settings.java, crate::minecraft::DEFAULT_JAVA_EXECUTABLE);
+    if cfg!(windows) {
+        assert_eq!(settings.java, "javaw");
+        let temp = tempfile::tempdir()?;
+        let both = temp.path().join("both");
+        let only_java = temp.path().join("only_java");
+        fs::create_dir_all(&both)?;
+        fs::create_dir_all(&only_java)?;
+        let both_java = both.join("java.exe");
+        let both_javaw = both.join("javaw.exe");
+        fs::write(&both_java, b"java")?;
+        fs::write(&both_javaw, b"javaw")?;
+        fs::write(only_java.join("java.exe"), b"java")?;
+
+        assert_eq!(
+            crate::minecraft::java_executable_with_path(&settings.java, Some(both.as_os_str()))?,
+            both_javaw.canonicalize()?
+        );
+        let mixed = std::env::join_paths([&only_java, &both])?;
+        assert_eq!(
+            crate::minecraft::java_executable_with_path(&settings.java, Some(&mixed))?,
+            Path::new("java")
+        );
+    } else {
+        assert_eq!(settings.java, "java");
+    }
+    Ok(())
+}

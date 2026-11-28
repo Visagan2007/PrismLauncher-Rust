@@ -124,6 +124,13 @@ impl MetaClient {
 
     /// Fetches component specification JSON
     pub fn fetch_component(&self, uid: &str, version: &str) -> Result<MetaComponent> {
+        let value = self.fetch_component_raw(uid, version)?;
+        serde_json::from_value::<MetaComponent>(value)
+            .with_context(|| format!("Failed to parse component JSON for {uid} {version}"))
+    }
+
+    /// Fetches raw component specification JSON preserving all patch fields.
+    pub fn fetch_component_raw(&self, uid: &str, version: &str) -> Result<serde_json::Value> {
         validate_segment(uid, "meta uid")?;
         validate_segment(version, "meta version")?;
         let url = format!("{}/{}/{}.json", self.base_url, uid, version);
@@ -136,7 +143,7 @@ impl MetaClient {
         }
         let bytes = crate::system::http::read_limited_bytes(resp, META_RESPONSE_LIMIT, None)
             .with_context(|| format!("Failed to read component response from {url}"))?;
-        serde_json::from_slice::<MetaComponent>(&bytes)
+        serde_json::from_slice::<serde_json::Value>(&bytes)
             .with_context(|| format!("Failed to parse component JSON from {url}"))
     }
 }

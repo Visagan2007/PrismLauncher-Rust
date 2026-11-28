@@ -49,6 +49,19 @@ fn select_curseforge_api_key<'a>(
     non_empty(build_key).or_else(|| non_empty(fallback_key))
 }
 
+/// Upstream Prism Launcher's anonymous Imgur upload Client-ID (`Launcher_IMGUR_CLIENT_ID`
+/// in `PrismLauncher/CMakeLists.txt`).
+const DEFAULT_IMGUR_CLIENT_ID: &str = "5b97b0713fba4a3";
+
+/// Resolves the Imgur client ID used for anonymous screenshot uploads.
+pub fn imgur_client_id() -> &'static str {
+    select_curseforge_api_key(
+        option_env!("PRISM_IMGUR_BUILD_CLIENT_ID"),
+        Some(DEFAULT_IMGUR_CLIENT_ID),
+    )
+    .unwrap_or(DEFAULT_IMGUR_CLIENT_ID)
+}
+
 pub mod endpoints {
     pub fn modrinth_api() -> String {
         std::env::var("PRISM_MODRINTH_API_URL")
@@ -143,6 +156,11 @@ pub mod endpoints {
     pub fn liteloader_versions() -> String {
         std::env::var("PRISM_LITELOADER_VERSIONS_URL")
             .unwrap_or_else(|_| "https://dl.liteloader.com/versions/versions.json".to_string())
+    }
+
+    pub fn imgur_api() -> String {
+        std::env::var("PRISM_IMGUR_API_URL")
+            .unwrap_or_else(|_| "https://api.imgur.com/3/".to_string())
     }
 }
 

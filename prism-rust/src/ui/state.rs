@@ -1,5 +1,3 @@
-use serde::Deserialize;
-
 use super::*;
 
 pub(super) const WIKI: &str = "https://prismlauncher.org/wiki/";
@@ -12,8 +10,8 @@ pub(super) const INSTANCE_ICON_SLOT_HEIGHT: f32 = 80.0;
 pub(super) const ACTION_ROW_HEIGHT: f32 = 22.0;
 /// Longest console line kept in memory; anything beyond this is cut off.
 pub(super) const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
-/// Largest slice of a log file that the "Other Logs" viewer keeps in memory.
-pub(super) const MAX_VIEWED_LOG_BYTES: u64 = 4 * 1024 * 1024;
+/// Largest slice of a log file that the "Other Logs" viewer keeps in memory (12 MiB upstream cap).
+pub(super) const MAX_VIEWED_LOG_BYTES: u64 = 12 * 1024 * 1024;
 /// Upper bound on cached custom instance-icon textures.
 pub(super) const MAX_CUSTOM_ICONS: usize = 1024;
 /// How long a directory listing or parsed `mmc-pack.json` is reused by the editor tabs.
@@ -22,6 +20,7 @@ pub(super) const IO_CACHE_TTL: Duration = Duration::from_millis(1500);
 pub(super) const LOG_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 /// How long a changed "last instance" setting waits before it is written to disk.
 pub(super) const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+#[cfg(test)]
 pub(super) const DISABLED_SUFFIX: &str = ".disabled";
 
 pub(super) const LANGUAGES: &[(&str, &str)] = &[
@@ -181,6 +180,7 @@ impl LogFilterCache {
         true
     }
 
+    #[cfg(test)]
     pub(super) fn line_count(&self, log: &VecDeque<String>) -> usize {
         if self.raw_query.is_empty() {
             log.len()
@@ -189,6 +189,7 @@ impl LogFilterCache {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn line_at<'a>(&self, log: &'a VecDeque<String>, visible_idx: usize) -> Option<&'a String> {
         if self.raw_query.is_empty() {
             log.get(visible_idx)
@@ -201,6 +202,7 @@ impl LogFilterCache {
 }
 
 /// A directory listing that the editor tabs reuse for `IO_CACHE_TTL`.
+#[allow(dead_code)]
 pub(super) struct FolderListing {
     pub(super) instance: PathBuf,
     pub(super) path: PathBuf,
@@ -208,14 +210,17 @@ pub(super) struct FolderListing {
     pub(super) at: Instant,
 }
 
+#[allow(dead_code)]
 pub(super) struct CachedComponents {
     pub(super) instance: PathBuf,
     pub(super) at: Instant,
     pub(super) value: Vec<(String, String)>,
 }
 
+#[allow(dead_code)]
 pub(super) type LoaderInfo = Result<(bool, Option<&'static str>), String>;
 
+#[allow(dead_code)]
 pub(super) struct CachedLoader {
     pub(super) instance: PathBuf,
     pub(super) at: Instant,
@@ -267,6 +272,7 @@ impl EditorIoCache {
 }
 
 /// The tail of a log file plus a memoised search result, shown by "Other Logs".
+#[allow(dead_code)]
 pub(super) struct CachedLog {
     pub(super) path: PathBuf,
     pub(super) lines: Vec<String>,
@@ -280,6 +286,7 @@ pub(super) struct CachedLog {
 }
 
 impl CachedLog {
+    #[cfg(test)]
     pub(super) fn load(path: &Path) -> Self {
         let stamp = file_stamp(path);
         let (lines, truncated, error) = match read_log_tail(path) {
@@ -374,6 +381,7 @@ pub(super) fn run_guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// Enables or disables a mod/pack by adding or removing the `.disabled` suffix.
 /// Never overwrites an existing file. Returns the file's new path.
+#[cfg(test)]
 pub(super) fn set_resource_enabled(path: &Path, enable: bool) -> Result<PathBuf> {
     let is_disabled = path.extension().and_then(|ext| ext.to_str()) == Some("disabled");
     if is_disabled != enable {
@@ -396,12 +404,22 @@ pub(super) fn set_resource_enabled(path: &Path, enable: bool) -> Result<PathBuf>
 }
 
 
+#[derive(Clone, Debug)]
+pub(super) struct ComponentVersionEntry {
+    pub(super) version: String,
+    pub(super) kind: String,
+    pub(super) released: String,
+}
+
 pub(super) enum Event {
     Versions(Result<Vec<Version>>),
     WorldJoinSupport(String, u64, Result<bool>),
     LoaderVersions(u64, Result<Vec<minecraft::LoaderVersionInfo>>),
-    ModResults(u64, Result<Vec<modrinth::Project>>),
-    ModInstalled(Result<String>),
+    ComponentVersions(u64, Result<Vec<ComponentVersionEntry>>),
+    DownloadAllFinished(Result<()>),
+    ResourceBrowser(crate::ui::resource_browser::ResourceBrowserEvent),
+    ResourceUpdatesChecked(crate::ui::resource_browser::ResourceUpdateCheckEvent),
+    ResourceUpdateApplied(Result<String>),
     ModpackBrowser(BrowserEvent),
     AtlBrowser(AtlBrowserEvent),
     AtlReview(AtlReviewEvent),
@@ -423,6 +441,22 @@ pub(super) enum Event {
     ManagedJavaProgress(u64, crate::managed_java::InstallProgress),
     #[cfg(all(windows, target_arch = "x86_64"))]
     ManagedJavaFinished(u64, Result<crate::java_detector::JavaRuntime>),
+    LogUploaded {
+        instance_id: String,
+        is_live_log: bool,
+        result: Result<String>,
+    },
+    ServersPinged {
+        instance_id: String,
+        request_id: u64,
+        row: usize,
+        online: Option<u32>,
+    },
+    ScreenshotThumbReady {
+        path: PathBuf,
+        rgba: std::result::Result<(Vec<u8>, u32, u32), String>,
+    },
+    ScreenshotsUploaded(Result<String>),
     GameProcess(String, GameProcessState),
     Exited(String, Result<()>),
 }
@@ -450,25 +484,6 @@ pub(super) enum Action {
     Export,
     Shortcut,
     Restore,
-}
-
-#[derive(Default)]
-pub(super) struct LoaderPicker {
-    pub(super) selected: Option<ModLoaderChoice>,
-    pub(super) version: String,
-    pub(super) available: Vec<String>,
-    pub(super) working: bool,
-    pub(super) request_id: u64,
-}
-
-#[derive(Default)]
-pub(super) struct ModBrowser {
-    pub(super) visible: bool,
-    pub(super) query: String,
-    pub(super) results: Vec<modrinth::Project>,
-    pub(super) searching: bool,
-    pub(super) installing: bool,
-    pub(super) request_id: u64,
 }
 
 pub(super) struct InlineRename {
@@ -513,6 +528,7 @@ pub(super) fn open_path(path: &Path) -> Result<()> {
 }
 
 /// Best guess of the LWJGL version for a Minecraft version that lists no LWJGL component.
+#[cfg(test)]
 pub(super) fn guessed_lwjgl_version(mc_ver: &str) -> &'static str {
     // Compare the minor version number: as a string prefix "1.2" also matches the
     // 2012-era 1.2.x releases, which use LWJGL 2.
@@ -530,199 +546,10 @@ pub(super) fn guessed_lwjgl_version(mc_ver: &str) -> &'static str {
     }
 }
 
-pub(super) fn components(instance: &Instance) -> Result<Vec<(String, String)>> {
-    #[derive(Deserialize)]
-    struct Pack {
-        components: Vec<Component>,
-    }
-    #[derive(Deserialize)]
-    struct Component {
-        uid: String,
-        version: Option<String>,
-    }
-    let pack: Pack = serde_json::from_slice(&fs::read(instance.path.join("mmc-pack.json"))?)?;
-    let mut result = Vec::new();
-    let mut has_lwjgl = false;
-    let mut has_intermediary = false;
-    let mut mc_ver = String::new();
-    let mut is_fabric = false;
-
-    for entry in &pack.components {
-        if entry.uid == "net.minecraft" {
-            mc_ver = entry.version.clone().unwrap_or_default();
-        }
-        if entry.uid == "org.lwjgl3" || entry.uid == "org.lwjgl" {
-            has_lwjgl = true;
-        }
-        if entry.uid == "net.fabricmc.intermediary" {
-            has_intermediary = true;
-        }
-        if entry.uid == "net.fabricmc.fabric-loader" {
-            is_fabric = true;
-        }
-    }
-
-    if !has_lwjgl && !mc_ver.is_empty() {
-        let lwjgl_ver = guessed_lwjgl_version(&mc_ver);
-        let lwjgl_name = if lwjgl_ver.starts_with('3') {
-            "LWJGL 3"
-        } else {
-            "LWJGL 2"
-        };
-        result.push((lwjgl_name.to_owned(), lwjgl_ver.to_owned()));
-    }
-
-    for entry in pack.components {
-        let label = match entry.uid.as_str() {
-            "org.lwjgl3" => "LWJGL 3",
-            "org.lwjgl" => "LWJGL 2",
-            "net.minecraft" => "Minecraft",
-            "net.fabricmc.intermediary" => "Intermediary Mappings",
-            "org.quiltmc.hashed" => "Hashed Mappings",
-            "net.fabricmc.fabric-loader" => "Fabric Loader",
-            "net.minecraftforge" => "Forge",
-            "net.neoforged" => "NeoForge",
-            "org.quiltmc.quilt-loader" => "Quilt Loader",
-            "com.mumfrey.liteloader" => "LiteLoader",
-            uid => uid,
-        };
-        result.push((label.to_owned(), entry.version.unwrap_or_default()));
-        if label == "Minecraft" && is_fabric && !has_intermediary && !mc_ver.is_empty() {
-            result.push(("Intermediary Mappings".to_owned(), mc_ver.clone()));
-        }
-    }
-    Ok(result)
-}
-
-pub(super) fn installed_loader(instance: &Instance) -> Result<Option<&'static str>> {
-    let data: serde_json::Value =
-        serde_json::from_slice(&fs::read(instance.path.join("mmc-pack.json"))?)?;
-    let entries = data
-        .get("components")
-        .and_then(serde_json::Value::as_array)
-        .context("Instance components are missing")?;
-    Ok(entries.iter().find_map(|entry| {
-        match entry.get("uid")?.as_str()? {
-            "net.fabricmc.fabric-loader" => Some("fabric"),
-            "org.quiltmc.quilt-loader" => Some("quilt"),
-            _ => None,
-        }
-    }))
-}
-
-pub(super) fn has_installed_loader(instance: &Instance) -> Result<bool> {
-    let data: serde_json::Value =
-        serde_json::from_slice(&fs::read(instance.path.join("mmc-pack.json"))?)?;
-    let entries = data
-        .get("components")
-        .and_then(serde_json::Value::as_array)
-        .context("Instance components are missing")?;
-    Ok(entries.iter().any(|entry| {
-        entry.get("uid").and_then(serde_json::Value::as_str).is_some_and(|uid| {
-            ModLoaderChoice::INSTALLABLE.into_iter().any(|loader| loader.uid() == Some(uid))
-        })
-    }))
-}
-
-pub(super) fn instance_folder(instance: &Instance, name: &str) -> Result<PathBuf> {
-    let folder = instance.checked_game_dir()?.join(name);
-    match fs::symlink_metadata(&folder) {
-        Ok(metadata) => ensure!(
-            metadata.is_dir(),
-            "Expected a local directory at {}",
-            folder.display()
-        ),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok(folder)
-}
-
-pub(super) fn add_resource(source: &Path, folder: &Path) -> Result<()> {
-    let name = source
-        .file_name()
-        .context("The selected file has no filename")?;
-    ensure!(source.is_file(), "Select a regular file.");
-    fs::create_dir_all(folder)?;
-    let mut staging = tempfile::NamedTempFile::new_in(folder)?;
-    std::io::copy(&mut fs::File::open(source)?, &mut staging)?;
-    staging.as_file().sync_all()?;
-    staging
-        .persist_noclobber(folder.join(name))
-        .context("Adding file; an existing file will be kept")?;
-    Ok(())
-}
-
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(super) struct FolderEntry {
     pub(super) path: PathBuf,
     pub(super) name: String,
     pub(super) modified: String,
-}
-
-pub(super) fn folder_file_entries(folder: &Path) -> Result<Vec<FolderEntry>> {
-    let entries = match fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error).with_context(|| format!("Reading {}", folder.display())),
-    };
-    let mut files = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let ft = entry.file_type()?;
-        let file_name = entry.file_name();
-        let name_lossy = file_name.to_string_lossy();
-        if !ft.is_symlink() && !name_lossy.starts_with('.') {
-            let modified = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(format_system_time)
-                .unwrap_or_else(|| "-".into());
-            files.push(FolderEntry {
-                path: entry.path(),
-                name: name_lossy.into_owned(),
-                modified,
-            });
-        }
-    }
-    files.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(files)
-}
-
-pub(super) fn format_system_time(time: std::time::SystemTime) -> String {
-    if let Ok(duration) = time.duration_since(std::time::UNIX_EPOCH) {
-        let mut secs = duration.as_secs();
-        secs /= 60;
-        let min = secs % 60;
-        secs /= 60;
-        let hour = secs % 24;
-        let mut days = (secs / 24) as i64;
-        let mut year = 1970;
-        loop {
-            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-            let days_in_year = if leap { 366 } else { 365 };
-            if days < days_in_year {
-                break;
-            }
-            days -= days_in_year;
-            year += 1;
-        }
-        let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-        let days_in_months = [
-            31, if leap { 29 } else { 28 }, 31, 30, 31, 30,
-            31, 31, 30, 31, 30, 31
-        ];
-        let mut month = 1;
-        for dim in days_in_months {
-            if days < dim {
-                break;
-            }
-            days -= dim;
-            month += 1;
-        }
-        let day = days + 1;
-        return format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}");
-    }
-    "-".into()
 }

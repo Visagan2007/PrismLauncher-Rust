@@ -253,9 +253,15 @@ impl Launcher {
         }
         match &mut self.dialog {
             Some(Dialog::Export(form)) if form.cancel_if_working() => true,
-            Some(Dialog::Edit(_, _, notes)) if notes.dirty() => {
-                // Used to do nothing at all, which looked like a frozen dialog.
-                self.flash = "You have unsaved notes. Click Save Notes, or Close to save and exit.".into();
+            Some(Dialog::Edit(..)) => {
+                let Some(Dialog::Edit(instance, page, mut notes)) = self.dialog.take() else {
+                    return false;
+                };
+                if !self.finish_edit_instance_close(&instance, &mut notes) {
+                    self.dialog = Some(Dialog::Edit(instance, page, notes));
+                    return true;
+                }
+                self.clear_editor_state();
                 true
             }
             Some(_) => {
@@ -263,7 +269,7 @@ impl Launcher {
                     match dialog {
                         Dialog::Settings(_) => {
                             self.restore_settings_backup(ctx);
-                            self.resume_new_instance();
+                            self.resume_after_settings();
                         }
                         Dialog::Edit(..) => self.clear_editor_state(),
                         Dialog::New(mut form) => form.ftb.close_page(),
@@ -491,7 +497,7 @@ impl Launcher {
             Dialog::New(_) => ("New Instance".into(), "new-instance", true),
             Dialog::Settings(_) => ("Settings".into(), "settings", true),
             Dialog::Edit(instance, _, _) => (
-                format!("Edit Instance – {}", instance.name),
+                format!("Edit Instance ({})", instance.name),
                 "edit-instance",
                 true,
             ),
@@ -547,7 +553,7 @@ impl Launcher {
             Dialog::Shortcut(..) => 290.0,
             Dialog::New(_) => 604.0,
             Dialog::Settings(_) => 610.0,
-            Dialog::Edit(_, _, _) => 540.0,
+            Dialog::Edit(_, _, _) => 580.0,
             Dialog::Export(form) => match form.format() {
                 pack_export::Format::PrismZip => 625.0,
                 pack_export::Format::Modrinth | pack_export::Format::CurseForge => 532.0,
@@ -578,12 +584,23 @@ impl Launcher {
                         .map_or(680.0, |m| (m.y - 98.0).clamp(520.0, 680.0));
                     [640.0, max_h]
                 }
+                Dialog::Edit(_, _, _) => {
+                    let max_h = ctx
+                        .input(|i| i.viewport().monitor_size)
+                        .map_or(580.0, |m| (m.y - 98.0).clamp(480.0, 620.0));
+                    [880.0, max_h]
+                }
                 _ => [target_max_width + 40.0, target_body_height + 80.0],
+            };
+            let min_size = if matches!(dialog, Dialog::Edit(..)) {
+                [680.0, 480.0]
+            } else {
+                [380.0, 260.0]
             };
             let builder = egui::ViewportBuilder::default()
                 .with_title(&label)
                 .with_inner_size(inner_size)
-                .with_min_inner_size([380.0, 260.0])
+                .with_min_inner_size(min_size)
                 .with_resizable(true);
 
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
@@ -605,7 +622,11 @@ impl Launcher {
                 {
                     match &mut dialog {
                         Dialog::Export(form) if form.cancel_if_working() => {}
-                        Dialog::Edit(_, _, notes) if notes.dirty() => {}
+                        Dialog::Edit(instance, _, notes) => {
+                            if self.finish_edit_instance_close(instance, notes) {
+                                keep_open = false;
+                            }
+                        }
                         Dialog::Settings(_) => {
                             self.restore_settings_backup(vp_ctx);
                             keep_open = false;
@@ -621,7 +642,7 @@ impl Launcher {
                 }
 
                 let style = vp_ctx.style();
-                let fill = if matches!(dialog, Dialog::New(_) | Dialog::Settings(_)) {
+                let fill = if matches!(dialog, Dialog::New(_) | Dialog::Settings(_) | Dialog::Edit(..)) {
                     style.visuals.panel_fill
                 } else if style.visuals.dark_mode {
                     Color32::from_rgb(30, 30, 30)
@@ -631,7 +652,7 @@ impl Launcher {
                 let body_h = (vp_ctx.screen_rect().height() - 70.0).max(0.0);
 
                 let panel_margin = match &dialog {
-                    Dialog::Settings(_) => Margin::ZERO,
+                    Dialog::Settings(_) | Dialog::Edit(..) => Margin::ZERO,
                     Dialog::New(_) => Margin::same(11),
                     _ => Margin { left: 16, right: 16, top: 12, bottom: 14 },
                 };
@@ -680,10 +701,14 @@ impl Launcher {
         } else {
             let available = ctx.screen_rect().size();
             let width = (available.x - 56.0).clamp(100.0, target_max_width);
-            let body_height = target_body_height.min((available.y - 140.0).max(100.0));
+            let body_height = if matches!(dialog, Dialog::Edit(..)) {
+                target_body_height.min((available.y - 60.0).max(364.0))
+            } else {
+                target_body_height.min((available.y - 140.0).max(100.0))
+            };
 
             let style = ctx.style();
-            let modal_fill = if matches!(dialog, Dialog::New(_) | Dialog::Settings(_)) {
+            let modal_fill = if matches!(dialog, Dialog::New(_) | Dialog::Settings(_) | Dialog::Edit(..)) {
                 style.visuals.panel_fill
             } else if style.visuals.dark_mode {
                 Color32::from_rgb(30, 30, 30)
@@ -702,7 +727,7 @@ impl Launcher {
             };
 
             let modal_margin = match &dialog {
-                Dialog::Settings(_) => Margin::ZERO,
+                Dialog::Settings(_) | Dialog::Edit(..) => Margin::ZERO,
                 Dialog::New(_) => Margin::same(11),
                 _ => Margin { left: 16, right: 16, top: 10, bottom: 14 },
             };
@@ -763,7 +788,7 @@ impl Launcher {
                 Dialog::Edit(..) => self.clear_editor_state(),
                 Dialog::Settings(_) => {
                     self.clear_settings_ui_state();
-                    self.resume_new_instance();
+                    self.resume_after_settings();
                 }
                 Dialog::New(mut form) => {
                     form.ftb.close_page();
@@ -784,7 +809,7 @@ impl Launcher {
         }
         match dialog {
             Dialog::Export(form) if form.cancel_if_working() => true,
-            Dialog::Edit(_, _, notes) if notes.dirty() => true,
+            Dialog::Edit(instance, _, notes) => !self.finish_edit_instance_close(instance, notes),
             Dialog::Settings(_) => {
                 self.restore_settings_backup(vp_ctx);
                 false

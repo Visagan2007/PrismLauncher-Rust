@@ -52,6 +52,7 @@ const GLYPHS: &[ThemeGlyph] = theme_glyphs![
     "centralmods",
     "checkupdate",
     "copy",
+    "coremods",
     "datapacks",
     "delete",
     "discord",
@@ -72,6 +73,7 @@ const GLYPHS: &[ThemeGlyph] = theme_glyphs![
     "refresh",
     "rename",
     "resourcepacks",
+    "screenshot-placeholder",
     "screenshots",
     "server",
     "settings",
@@ -80,6 +82,7 @@ const GLYPHS: &[ThemeGlyph] = theme_glyphs![
     "star",
     "status-bad",
     "status-good",
+    "status-linked",
     "status-running",
     "status-yellow",
     "tag",
@@ -122,8 +125,26 @@ mod tests {
             "flame",
             "noaccount",
             "cat",
+            "unknown_server",
         ]
         .map(|key| (key, artwork.glyphs[key].id()));
+        for required in [
+            "coremods",
+            "datapacks",
+            "instance-settings",
+            "loadermods",
+            "log",
+            "notes",
+            "resourcepacks",
+            "screenshot-placeholder",
+            "screenshots",
+            "server",
+            "shaderpacks",
+            "status-linked",
+            "worlds",
+        ] {
+            assert!(artwork.glyphs.contains_key(required), "missing base glyph {required}");
+        }
         let base_new = artwork.glyphs["new"].id();
         let base_cat = artwork.glyphs["cat"].id();
         let base_instance_settings = artwork.glyphs["instance-settings"].id();

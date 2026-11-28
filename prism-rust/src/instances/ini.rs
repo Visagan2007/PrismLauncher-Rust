@@ -10,6 +10,7 @@ pub(crate) const CONFIG: &str = "instance.cfg";
 /// Largest text/JSON file we are willing to load into memory.
 pub(super) const MAX_TEXT_FILE: u64 = 32 * 1024 * 1024;
 
+#[derive(Default)]
 pub(super) struct Ini {
     pub(super) lines: Vec<String>,
 }

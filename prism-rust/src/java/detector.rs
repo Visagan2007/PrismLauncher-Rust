@@ -276,7 +276,20 @@ pub(crate) fn launch_java_properties(
     cancelled: &AtomicBool,
 ) -> Result<JavaProperties> {
     #[cfg(windows)]
-    let console = console_executable(executable.to_path_buf());
+    let console = if executable.components().count() == 1
+        && !executable.is_file()
+        && executable
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("javaw") || name.eq_ignore_ascii_case("javaw.exe")
+            })
+    {
+        resolve_java_pair_on_path(env::var_os("PATH").as_deref(), false)
+            .unwrap_or_else(|| executable.to_path_buf())
+    } else {
+        console_executable(executable.to_path_buf())
+    };
     #[cfg(windows)]
     let executable = console.as_path();
     probe(executable, &[], Some(cancelled))
@@ -311,8 +324,19 @@ fn check_settings(
 }
 
 fn test_executable(java_path: &str) -> Result<PathBuf> {
+    test_executable_with_path(java_path, env::var_os("PATH").as_deref())
+}
+
+fn test_executable_with_path(
+    java_path: &str,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
     let path = PathBuf::from(java_path.trim());
     if path.as_os_str().is_empty() {
+        #[cfg(windows)]
+        if let Some(resolved) = resolve_java_pair_on_path(path_env, false) {
+            return Ok(resolved);
+        }
         return Ok(PathBuf::from("java"));
     }
     let executable = if path.is_dir() {
@@ -324,6 +348,22 @@ fn test_executable(java_path: &str) -> Result<PathBuf> {
     #[cfg(windows)]
     let executable = console_executable(executable);
     if executable.components().count() == 1 && !executable.is_file() {
+        #[cfg(windows)]
+        if executable
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("javaw")
+                    || name.eq_ignore_ascii_case("javaw.exe")
+                    || name.eq_ignore_ascii_case("java")
+                    || name.eq_ignore_ascii_case("java.exe")
+            })
+            && let Some(resolved) = resolve_java_pair_on_path(path_env, false)
+        {
+            return Ok(resolved);
+        }
+        #[cfg(not(windows))]
+        let _ = path_env;
         return Ok(executable);
     }
     let resolved = executable
@@ -335,6 +375,39 @@ fn test_executable(java_path: &str) -> Result<PathBuf> {
         executable.display()
     );
     Ok(resolved)
+}
+
+#[cfg(windows)]
+pub(crate) fn resolve_java_pair_on_path(
+    path_env: Option<&std::ffi::OsStr>,
+    prefer_graphical: bool,
+) -> Option<PathBuf> {
+    let path_env = path_env?;
+    for directory in env::split_paths(path_env) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        let javaw = directory.join("javaw.exe");
+        let java = directory.join("java.exe");
+        let has_javaw = javaw.is_file();
+        let has_java = java.is_file();
+        if !has_javaw && !has_java {
+            continue;
+        }
+        let chosen = if prefer_graphical {
+            if has_javaw {
+                javaw
+            } else {
+                return Some(PathBuf::from("java"));
+            }
+        } else if has_java {
+            java
+        } else {
+            javaw
+        };
+        return Some(chosen.canonicalize().unwrap_or(chosen));
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -717,6 +790,41 @@ mod tests {
         assert_eq!(console_executable(selected.clone()), selected);
         fs::write(&selected, "21.0.5")?;
         assert_eq!(console_executable(selected), console.canonicalize()?);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_executable_resolves_bare_javaw_to_matching_console_java_on_path() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let both = root.path().join("both");
+        let only_java = root.path().join("only_java");
+        fs::create_dir_all(&both)?;
+        fs::create_dir_all(&only_java)?;
+        let both_java = both.join("java.exe");
+        let both_javaw = both.join("javaw.exe");
+        let only_java_exe = only_java.join("java.exe");
+        fs::write(&both_java, b"java")?;
+        fs::write(&both_javaw, b"javaw")?;
+        fs::write(&only_java_exe, b"java")?;
+
+        assert_eq!(
+            test_executable_with_path("javaw", Some(both.as_os_str()))?,
+            both_java.canonicalize()?
+        );
+        assert_eq!(
+            test_executable_with_path("JAVAW.EXE", Some(both.as_os_str()))?,
+            both_java.canonicalize()?
+        );
+        let mixed = std::env::join_paths([&only_java, &both])?;
+        assert_eq!(
+            test_executable_with_path("javaw", Some(&mixed))?,
+            only_java_exe.canonicalize()?
+        );
+        assert_eq!(
+            test_executable_with_path("javaw", None)?,
+            Path::new("javaw")
+        );
         Ok(())
     }
 

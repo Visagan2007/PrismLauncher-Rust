@@ -24,7 +24,6 @@ pub(in crate::ui) use crate::local_peer::LocalPeer;
 #[cfg(target_os = "macos")]
 pub(in crate::ui) use crate::macos_menu::NativeMenu;
 pub(in crate::ui) use crate::minecraft::{self, GameProcessState, LaunchCommands, LaunchSettings, LaunchTarget, Version};
-pub(in crate::ui) use crate::modrinth;
 pub(in crate::ui) use crate::shortcut;
 
 mod appearance_preview;
@@ -55,6 +54,7 @@ mod new_instance_dialog;
 mod pack_export;
 mod preferences;
 mod project_item;
+mod resource_browser;
 pub(super) mod rich_text;
 mod screenshot;
 mod settings_dialog;
@@ -64,12 +64,10 @@ mod shortcut_dialog;
 mod state;
 mod technic_browser;
 mod widgets;
-mod world_browser;
 
 pub(in crate::ui) use artwork::*;
 pub(in crate::ui) use atl_browser::{AtlBrowser, AtlBrowserEvent};
 pub(in crate::ui) use atl_install::AtlReviewEvent;
-pub(in crate::ui) use custom_commands::InstanceCommandsDraft;
 pub(in crate::ui) use custom_icons::IconLibrary;
 pub(in crate::ui) use dialogs::*;
 pub(in crate::ui) use flame_browser::{FlameBrowser, FlameBrowserEvent};
@@ -79,7 +77,6 @@ pub(in crate::ui) use ftb_legacy::{LegacyFtbBrowser, LegacyFtbBrowserEvent};
 pub(in crate::ui) use icon_picker::{IconEntry, IconPicker, IconPickerAction};
 pub(in crate::ui) use icon_theme::IconTheme;
 pub(in crate::ui) use instance_editor::*;
-pub(in crate::ui) use instance_java::InstanceJavaDraft;
 pub(in crate::ui) use java_discovery::{DiscoveryResult, JavaDiscovery};
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(in crate::ui) use java_discovery::ManagedJavaInstall;
@@ -96,7 +93,6 @@ pub(in crate::ui) use shortcut_dialog::{ShortcutDestination, ShortcutDialogActio
 pub(in crate::ui) use state::*;
 pub(in crate::ui) use technic_browser::{TechnicBrowser, TechnicBrowserEvent};
 pub(in crate::ui) use widgets::*;
-pub(in crate::ui) use world_browser::{WorldAction, WorldBrowser};
 
 pub struct Launcher {
     store: Store,
@@ -112,7 +108,6 @@ pub struct Launcher {
     preferences: Preferences,
     versions: Vec<Version>,
     versions_loading: bool,
-    world_browser: WorldBrowser,
     world_join_support: HashMap<String, Request<bool>>,
     modpack_install: Option<PackInstall>,
     queued_imports: VecDeque<ArchiveInput>,
@@ -128,24 +123,37 @@ pub struct Launcher {
     launcher_cancel: Option<Arc<AtomicBool>>,
     instance_badges: HashMap<String, TileBadge>,
     selected_editor: Option<String>,
-    instance_commands_draft: Option<InstanceCommandsDraft>,
-    instance_java_draft: Option<InstanceJavaDraft>,
-    instance_window_draft: Option<(String, bool, GameWindow)>,
     managed_pack: Option<ManagedPackEditor>,
-    loader_picker: LoaderPicker,
-    mods: ModBrowser,
+    resource_browser: Option<resource_browser::ResourceBrowserModal>,
+    resource_update_dialog: Option<resource_browser::ResourceUpdateDialog>,
     log_instance: Option<String>,
     editor_search: String,
     editor_selected_component: Option<usize>,
     editor_selected_item: Option<PathBuf>,
-    editor_log_keep_updating: bool,
     editor_log_wrap_lines: bool,
     editor_log_color_lines: bool,
     editor_log_search: String,
     editor_log_filter_cache: LogFilterCache,
+    editor_log_match_cursor: Option<usize>,
+    editor_log_scroll_to_match: bool,
+    editor_log_scroll_to_bottom: bool,
+    editor_log_focus_search: bool,
     editor_show_mod_downloader: bool,
     editor_selected_log_file: Option<String>,
     editor_cached_other_log: Option<CachedLog>,
+    editor_other_log_wrap_lines: bool,
+    editor_other_log_color_lines: bool,
+    editor_other_log_search: String,
+    editor_other_log_match_cursor: Option<usize>,
+    editor_other_log_scroll_to_match: bool,
+    editor_other_log_scroll_to_bottom: bool,
+    editor_other_log_focus_search: bool,
+    editor_other_log_confirm_delete_all: bool,
+    editor_other_log_confirm_delete_one: Option<PathBuf>,
+    log_upload_in_flight: bool,
+    restart_queued: Option<Instance>,
+    edit_return: Option<(String, EditPage)>,
+    editor_page_state: EditInstanceState,
     io_cache: EditorIoCache,
     last_instance_dirty: Option<Instant>,
     selected_profiler: Option<String>,
@@ -203,7 +211,6 @@ impl Launcher {
             selected: None,
             versions: Vec::new(),
             versions_loading: false,
-            world_browser: WorldBrowser::default(),
             world_join_support: HashMap::new(),
             modpack_install: None,
             queued_imports: VecDeque::new(),
@@ -219,24 +226,37 @@ impl Launcher {
             launcher_cancel: None,
             instance_badges: HashMap::new(),
             selected_editor: None,
-            instance_commands_draft: None,
-            instance_java_draft: None,
-            instance_window_draft: None,
             managed_pack: None,
-            loader_picker: LoaderPicker::default(),
-            mods: ModBrowser::default(),
+            resource_browser: None,
+            resource_update_dialog: None,
             log_instance: None,
             editor_search: String::new(),
             editor_selected_component: None,
             editor_selected_item: None,
-            editor_log_keep_updating: true,
-            editor_log_wrap_lines: false,
+            editor_log_wrap_lines: true,
             editor_log_color_lines: true,
             editor_log_search: String::new(),
             editor_log_filter_cache: LogFilterCache::default(),
+            editor_log_match_cursor: None,
+            editor_log_scroll_to_match: false,
+            editor_log_scroll_to_bottom: false,
+            editor_log_focus_search: false,
             editor_show_mod_downloader: false,
             editor_selected_log_file: None,
             editor_cached_other_log: None,
+            editor_other_log_wrap_lines: true,
+            editor_other_log_color_lines: true,
+            editor_other_log_search: String::new(),
+            editor_other_log_match_cursor: None,
+            editor_other_log_scroll_to_match: false,
+            editor_other_log_scroll_to_bottom: false,
+            editor_other_log_focus_search: false,
+            editor_other_log_confirm_delete_all: false,
+            editor_other_log_confirm_delete_one: None,
+            log_upload_in_flight: false,
+            restart_queued: None,
+            edit_return: None,
+            editor_page_state: EditInstanceState::default(),
             io_cache: EditorIoCache::default(),
             last_instance_dirty: None,
             selected_profiler: None,
@@ -403,7 +423,17 @@ impl Launcher {
             {
                 self.inline_rename = None;
             }
-            if self.launcher_cancel.is_none() && self.modpack_install.is_none() && !self.mods.installing {
+            if self.launcher_cancel.is_none()
+                && self.modpack_install.is_none()
+                && !self
+                    .resource_browser
+                    .as_ref()
+                    .is_some_and(|b| b.downloading)
+                && !self
+                    .resource_update_dialog
+                    .as_ref()
+                    .is_some_and(|u| u.applying)
+            {
                 self.flash.clear();
             }
         }
@@ -576,16 +606,18 @@ impl Launcher {
     }
 
     fn clear_editor_state(&mut self) {
-        self.instance_commands_draft = None;
-        self.instance_java_draft = None;
-        self.instance_window_draft = None;
+        if let Some(err) = self
+            .editor_page_state
+            .settings_page
+            .flush_pending(&self.store)
+        {
+            self.show_error(err);
+        }
         self.selected_editor = None;
         self.managed_pack = None;
-        self.loader_picker = LoaderPicker::default();
-        self.mods = ModBrowser {
-            installing: self.mods.installing,
-            ..Default::default()
-        };
+        self.resource_browser = None;
+        self.resource_update_dialog = None;
+        self.editor_page_state.resource_page.reset_view();
         self.editor_search.clear();
         self.editor_selected_component = None;
         self.editor_selected_item = None;
@@ -593,8 +625,36 @@ impl Launcher {
         self.editor_selected_log_file = None;
         self.editor_cached_other_log = None;
         self.editor_log_filter_cache = LogFilterCache::default();
+        self.editor_log_match_cursor = None;
+        self.editor_log_scroll_to_match = false;
+        self.editor_log_scroll_to_bottom = false;
+        self.editor_log_focus_search = false;
+        self.editor_other_log_search.clear();
+        self.editor_other_log_match_cursor = None;
+        self.editor_other_log_scroll_to_match = false;
+        self.editor_other_log_scroll_to_bottom = false;
+        self.editor_other_log_focus_search = false;
+        self.editor_other_log_confirm_delete_all = false;
+        self.editor_other_log_confirm_delete_one = None;
+        self.editor_page_state = EditInstanceState::default();
         self.io_cache = EditorIoCache::default();
-        self.world_browser = WorldBrowser::default();
+    }
+
+    pub(super) fn resume_after_settings(&mut self) {
+        self.resume_new_instance();
+        self.resume_edit_instance();
+    }
+
+    fn resume_edit_instance(&mut self) {
+        let Some((id, page)) = self.edit_return.take() else {
+            return;
+        };
+        if let Some(instance) = self.instances.iter().find(|inst| inst.id == id).cloned() {
+            self.selected_editor = Some(instance.id.clone());
+            self.managed_pack = ManagedPackEditor::open(&instance).ok().flatten();
+            let notes = NotesDraft::load(&self.store, &instance);
+            self.dialog = Some(Dialog::Edit(instance, page, notes));
+        }
     }
 
     fn clear_settings_ui_state(&mut self) {
@@ -688,7 +748,7 @@ impl Launcher {
         }
     }
 
-    fn launch_with_target(
+    pub(super) fn launch_with_target(
         &mut self,
         ctx: &Context,
         instance: Instance,
@@ -746,7 +806,15 @@ impl Launcher {
         if self.launcher_cancel.is_some() {
             return;
         }
-        let resolved = match self.resolve_launch_account(profile, mode) {
+        let instance_overrides = match instance.launch_overrides() {
+            Ok(overrides) => overrides,
+            Err(error) => {
+                self.show_error(error);
+                return;
+            }
+        };
+        let effective_profile = profile.or(instance_overrides.account_id.as_deref());
+        let resolved = match self.resolve_launch_account(effective_profile, mode) {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
                 if self.shell_busy() {
@@ -779,28 +847,29 @@ impl Launcher {
         if preferences.autodetect_java {
             settings.java_search_root = Some(preferences.java_managed_directory(&root));
         }
-        match instance.launch_overrides() {
-            Ok(overrides) => {
-                settings.apply_java_overrides(&overrides);
-                settings.target = target.or(overrides.target);
-                let window = overrides.window.unwrap_or_else(|| preferences.game_window());
-                let bounds = ctx.input(|input| input.viewport().monitor_size);
-                settings.window_maximized = window.maximized;
-                settings.window_size = Some(match bounds {
-                    Some(bounds) if window.maximized && bounds.x > 0.0 && bounds.y > 0.0 => {
-                        (bounds.x.round() as u32, bounds.y.round() as u32)
-                    }
-                    _ => (window.width.clamp(1, 16_384), window.height.clamp(1, 16_384)),
-                });
-                if let Some(commands) = overrides.commands
-                    && preferences.instance_commands_allow(&instance.id, &commands)
-                {
-                    settings.commands = commands;
+        {
+            let overrides = instance_overrides;
+            settings.apply_java_overrides(&overrides);
+            settings.target = target.or(overrides.target);
+            let window = overrides.window.unwrap_or_else(|| preferences.game_window());
+            let bounds = ctx.input(|input| input.viewport().monitor_size);
+            settings.window_maximized = window.maximized;
+            settings.window_size = Some(match bounds {
+                Some(bounds) if window.maximized && bounds.x > 0.0 && bounds.y > 0.0 => {
+                    (bounds.x.round() as u32, bounds.y.round() as u32)
                 }
+                _ => (window.width.clamp(1, 16_384), window.height.clamp(1, 16_384)),
+            });
+            if let Some(commands) = overrides.commands
+                && preferences.instance_commands_allow(&instance.id, &commands)
+            {
+                settings.commands = commands;
             }
-            Err(error) => {
-                self.show_error(error);
-                return;
+            if let Some(env_vars) = overrides.env {
+                settings.environment = env_vars
+                    .into_iter()
+                    .filter(|(k, _)| !k.trim().is_empty())
+                    .collect();
             }
         }
         settings.demo = matches!(&resolved, ResolvedLaunchAccount::Temporary { demo: true, .. });
@@ -912,35 +981,31 @@ impl Launcher {
                             }
                             Err(error) => self.show_error(error),
                         }
-                    } else if matches!(self.dialog, Some(Dialog::Edit(..)))
-                        && self.loader_picker.working
-                        && self.loader_picker.request_id == id
-                    {
-                        self.loader_picker.working = false;
-                        match result {
-                            Ok(versions) => {
-                                let version_ids: Vec<String> =
-                                    versions.into_iter().map(|v| v.version).collect();
-                                self.loader_picker.version =
-                                    version_ids.first().cloned().unwrap_or_default();
-                                self.loader_picker.available = version_ids;
-                            }
-                            Err(error) => self.show_error(error),
+                    } else if matches!(self.dialog, Some(Dialog::Edit(..))) {
+                        if self.editor_page_state.version_page.has_loader_request(id) {
+                            self.editor_page_state
+                                .version_page
+                                .receive_loader_versions(id, result);
                         }
                     }
                 }
-                Event::ModResults(id, result) => {
-                    if matches!(self.dialog, Some(Dialog::Edit(..)))
-                        && self.mods.searching
-                        && self.mods.request_id == id
-                    {
-                        self.mods.searching = false;
-                        match result {
-                            Ok(items) => self.mods.results = items,
-                            Err(error) => self.show_error(error),
-                        }
+                Event::ComponentVersions(id, result) => {
+                    if matches!(self.dialog, Some(Dialog::Edit(..))) {
+                        self.editor_page_state
+                            .version_page
+                            .receive_component_versions(id, result);
                     }
                 }
+                Event::DownloadAllFinished(result) => {
+                    self.editor_page_state.version_page.downloading_all = false;
+                    match result {
+                        Ok(()) => self.flash = "All instance files downloaded.".into(),
+                        Err(error) => self.show_error(error),
+                    }
+                }
+                Event::ResourceBrowser(ev) => self.receive_resource_browser_event(ctx, ev),
+                Event::ResourceUpdatesChecked(ev) => self.receive_resource_update_event(ev),
+                Event::ResourceUpdateApplied(result) => self.receive_resource_update_applied(result),
                 Event::ModpackBrowser(event) => {
                     if let Some(form) = new_form {
                         form.modrinth.receive(event, ctx, &self.tx);
@@ -1004,8 +1069,10 @@ impl Launcher {
                         self.java_test_request = None;
                         self.java_test_ok = ok;
                         self.java_test_status = Some(status);
-                    } else if let Some(draft) = &mut self.instance_java_draft {
-                        draft.receive_test(id, ok, status);
+                    } else {
+                        self.editor_page_state
+                            .settings_page
+                            .receive_java_test(id, ok, status);
                     }
                 }
                 Event::JavaDiscovered(id, result) => self.java_discovery.finish(id, result),
@@ -1017,12 +1084,51 @@ impl Launcher {
                         self.java_discovery = JavaDiscovery::default();
                     }
                 }
-                Event::ModInstalled(result) => {
-                    self.mods.installing = false;
+                Event::LogUploaded {
+                    instance_id,
+                    is_live_log,
+                    result,
+                } => {
+                    self.log_upload_in_flight = false;
                     match result {
-                        Ok(name) => self.flash = format!("Installed {name}."),
-                        Err(error) => self.show_error(error),
+                        Ok(url) => {
+                            ctx.copy_text(url.clone());
+                            self.flash = format!("Log uploaded to: {url}");
+                            if is_live_log && self.log_instance.as_deref() == Some(instance_id.as_str()) {
+                                self.log.push_back(format!("Log uploaded to: {url}"));
+                                self.log_revision = self.log_revision.wrapping_add(1);
+                            }
+                            ctx.open_url(egui::OpenUrl::new_tab(&url));
+                        }
+                        Err(error) => {
+                            if is_live_log && self.log_instance.as_deref() == Some(instance_id.as_str()) {
+                                self.log.push_back(format!("Log upload failed: {error:#}"));
+                                self.log_revision = self.log_revision.wrapping_add(1);
+                            }
+                            self.show_error(error.context("Uploading log"));
+                        }
                     }
+                }
+                Event::ServersPinged {
+                    instance_id,
+                    request_id,
+                    row,
+                    online,
+                } => {
+                    self.editor_page_state
+                        .servers_page
+                        .apply_ping_result(&instance_id, request_id, row, online);
+                }
+                Event::ScreenshotThumbReady { path, rgba } => {
+                    self.editor_page_state
+                        .screenshots_page
+                        .on_thumb_ready(ctx, path, rgba);
+                }
+                Event::ScreenshotsUploaded(result) => {
+                    self.editor_page_state.screenshots_upload_active = false;
+                    self.editor_page_state
+                        .screenshots_page
+                        .on_upload_finished(ctx, result);
                 }
                 Event::GameProcess(instance, state) => match state {
                     GameProcessState::Started => {
@@ -1045,7 +1151,14 @@ impl Launcher {
                         .launcher_cancel
                         .take()
                         .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    let queued_restart = self.restart_queued.take();
                     self.reload();
+                    if let Some(next_instance) = queued_restart
+                        && next_instance.id == instance
+                    {
+                        self.launch(ctx, next_instance);
+                        continue;
+                    }
                     self.flash = if cancelled {
                         "Game stopped.".into()
                     } else {
@@ -1081,113 +1194,6 @@ impl Launcher {
             let _ = tx.send(Event::NewsLoaded(res));
             ctx.request_repaint();
         });
-    }
-
-    /// Lists `name` inside the instance's game directory, reusing the result for `IO_CACHE_TTL`.
-    ///
-    /// The editor tabs redraw every frame; they used to re-read the directory and stat every
-    /// file in it on each of those frames.
-    fn folder_listing(
-        &mut self,
-        ctx: &Context,
-        instance: &Instance,
-        name: &str,
-    ) -> (PathBuf, Arc<Vec<FolderEntry>>) {
-        // Keep the listing live without needing user input.
-        ctx.request_repaint_after(IO_CACHE_TTL);
-        if let Some(cached) = self.io_cache.listings.get(name)
-            && cached.instance == instance.path
-            && cached.at.elapsed() < IO_CACHE_TTL
-        {
-            return (cached.path.clone(), Arc::clone(&cached.entries));
-        }
-        let path = instance_folder(instance, name)
-            .unwrap_or_else(|_| instance.path.join(format!(".minecraft/{name}")));
-        let entries = Arc::new(folder_file_entries(&path).unwrap_or_default());
-        self.io_cache.prune_stale(Instant::now());
-        if self.io_cache.listings.len() > 8 {
-            self.io_cache.listings.clear();
-        }
-        self.io_cache.listings.insert(
-            name.to_owned(),
-            FolderListing {
-                instance: instance.path.clone(),
-                path: path.clone(),
-                entries: Arc::clone(&entries),
-                at: Instant::now(),
-            },
-        );
-        (path, entries)
-    }
-
-    fn cached_components(&mut self, instance: &Instance) -> Vec<(String, String)> {
-        if let Some(cached) = &self.io_cache.components
-            && cached.instance == instance.path
-            && cached.at.elapsed() < IO_CACHE_TTL
-        {
-            return cached.value.clone();
-        }
-        let value = components(instance).unwrap_or_default();
-        self.io_cache.components = Some(CachedComponents {
-            instance: instance.path.clone(),
-            at: Instant::now(),
-            value: value.clone(),
-        });
-        value
-    }
-
-    /// `(has an installable loader, Fabric/Quilt loader name)` read from `mmc-pack.json`.
-    fn cached_loader_info(&mut self, instance: &Instance) -> LoaderInfo {
-        if let Some(cached) = &self.io_cache.loader
-            && cached.instance == instance.path
-            && cached.at.elapsed() < IO_CACHE_TTL
-        {
-            return cached.value.clone();
-        }
-        let value = has_installed_loader(instance)
-            .and_then(|has_loader| installed_loader(instance).map(|loader| (has_loader, loader)))
-            .map_err(|error| format!("{error:#}"));
-        self.io_cache.loader = Some(CachedLoader {
-            instance: instance.path.clone(),
-            at: Instant::now(),
-            value: value.clone(),
-        });
-        value
-    }
-
-    /// Deletes the file selected in the editor and reports failures instead of ignoring them.
-    fn remove_selected_item(&mut self) {
-        let Some(target) = self.editor_selected_item.take() else {
-            return;
-        };
-        match fs::remove_file(&target) {
-            Ok(()) => self.io_cache.invalidate(),
-            Err(error) => {
-                let context = format!("Removing {}", target.display());
-                self.editor_selected_item = Some(target);
-                self.show_error(anyhow::Error::from(error).context(context));
-            }
-        }
-    }
-
-    /// Loads the tail of the selected log and re-reads it when it changes while "Keep updating" is on.
-    fn refresh_other_log(&mut self, ctx: &Context, path: &Path) {
-        let mut reload = false;
-        match &mut self.editor_cached_other_log {
-            Some(cached) if cached.path.as_path() == path => {
-                if self.editor_log_keep_updating {
-                    ctx.request_repaint_after(IO_CACHE_TTL);
-                    if cached.checked.elapsed() >= IO_CACHE_TTL {
-                        cached.checked = Instant::now();
-                        reload = file_stamp(path) != cached.stamp;
-                    }
-                }
-            }
-            _ => reload = true,
-        }
-        if reload {
-            self.editor_cached_other_log = Some(CachedLog::load(path));
-        }
     }
 
     fn open(&mut self, path: &Path) {
@@ -1247,6 +1253,7 @@ impl Launcher {
                 Err(error) => self.show_error(error),
             },
             Action::Kill => {
+                self.restart_queued = None;
                 if let Some(cancelled) = &self.launcher_cancel {
                     cancelled.store(true, Ordering::Relaxed);
                     self.flash = "Stopping Minecraft…".into();
@@ -1267,11 +1274,9 @@ impl Launcher {
                                 None
                             }
                         };
-                        self.loader_picker = LoaderPicker::default();
-                        self.mods = ModBrowser {
-                            installing: self.mods.installing,
-                            ..Default::default()
-                        };
+                        self.resource_browser = None;
+                        self.resource_update_dialog = None;
+                        self.editor_page_state = EditInstanceState::default();
                         let notes = NotesDraft::load(&self.store, &instance);
                         self.dialog = Some(Dialog::Edit(instance, EditPage::Log, notes));
                     }
@@ -1580,8 +1585,12 @@ impl Launcher {
                 self.selected_instance().is_some() && self.launcher_cancel.is_none()
             }
             Action::Delete => {
-                self.selected_instance().is_some() && self.launcher_cancel.is_none()
-                    && !self.mods.installing
+                self.selected_instance().is_some()
+                    && self.launcher_cancel.is_none()
+                    && !self
+                        .resource_browser
+                        .as_ref()
+                        .is_some_and(|b| b.downloading)
             }
             _ => self.selected_instance().is_some(),
         }
@@ -2372,7 +2381,14 @@ impl Launcher {
                         |ui| {
                             if self.launcher_cancel.is_some()
                                 || self.modpack_install.is_some()
-                                || self.mods.installing
+                                || self
+                                    .resource_browser
+                                    .as_ref()
+                                    .is_some_and(|b| b.downloading)
+                                || self
+                                    .resource_update_dialog
+                                    .as_ref()
+                                    .is_some_and(|u| u.applying)
                             {
                                 ui.spinner();
                             }

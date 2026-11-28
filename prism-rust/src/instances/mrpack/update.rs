@@ -192,28 +192,7 @@ impl Store {
     }
 
     fn replace_mrpack_instance(&self, replacement: &Path, source: &Path) -> Result<()> {
-        let backup = self.stage()?;
-        let original = backup.path().join("previous-instance");
-        let instance_id = source
-            .file_name()
-            .and_then(|id| id.to_str())
-            .context("Invalid instance folder ID")?;
-        let mut marker = File::create(backup.path().join("target-id"))?;
-        marker.write_all(instance_id.as_bytes())?;
-        marker.sync_all()?;
-        drop(marker);
-        fs::rename(source, &original).context("Move the previous instance aside")?;
-        if let Err(error) = fs::rename(replacement, source) {
-            if let Err(rollback) = fs::rename(&original, source) {
-                let _ = backup.keep();
-                bail!(
-                    "Could not publish the Modrinth update ({error}). Restore the previous instance from {} ({rollback})",
-                    original.display()
-                );
-            }
-            return Err(error).context("Publish the Modrinth update");
-        }
-        Ok(())
+        self.replace_instance_stage(replacement, source, "Modrinth")
     }
 }
 
@@ -400,34 +379,7 @@ fn snapshot_directory(
 }
 
 fn update_profile(directory: &Path, version: &str, loader: Option<(&str, &str)>) -> Result<()> {
-    let path = directory.join(PACK);
-    let mut profile: Value =
-        serde_json::from_reader(File::open(&path)?).context("Read the installed pack profile")?;
-    let components = profile["components"]
-        .as_array_mut()
-        .context("The instance has no component list")?;
-    components.retain(|component| {
-        !matches!(
-            component["uid"].as_str(),
-            Some(
-                "net.minecraft"
-                    | "net.fabricmc.fabric-loader"
-                    | "org.quiltmc.quilt-loader"
-                    | "net.minecraftforge"
-                    | "net.neoforged"
-                    | "com.mumfrey.liteloader"
-            )
-        )
-    });
-    components.insert(
-        0,
-        json!({"uid": "net.minecraft", "version": version, "important": true}),
-    );
-    if let Some((uid, version)) = loader {
-        components.push(json!({"uid": uid, "version": version}));
-    }
-    fs::write(path, serde_json::to_vec_pretty(&profile)?)?;
-    Ok(())
+    crate::instances::components::update_profile_version_and_loader(directory, version, loader)
 }
 
 #[cfg(test)]

@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
-use flate2::read::GzDecoder;
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use tempfile::NamedTempFile;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
@@ -22,6 +23,20 @@ pub struct WorldInfo {
 }
 
 impl WorldInfo {
+    /// Returns true when the world folder itself is a symbolic link or junction.
+    pub fn is_symlink(&self) -> bool {
+        fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.file_type().is_symlink())
+    }
+
+    /// Returns the display name (`level_name` when non-empty, otherwise `folder_name`).
+    pub fn display_name(&self) -> &str {
+        if self.level_name.trim().is_empty() {
+            &self.folder_name
+        } else {
+            &self.level_name
+        }
+    }
+
     pub fn formatted_last_played(&self) -> String {
         if let Some(millis) = self.last_played {
             let secs = (millis / 1000) as i64;
@@ -390,6 +405,242 @@ pub fn duplicate_world(world_path: &Path) -> Result<PathBuf> {
     bail!(
         "Could not allocate a unique destination folder for {}",
         world_path.display()
+    );
+}
+
+/// Renames a world by rewriting `Data.LevelName` inside its gzipped `level.dat`.
+pub fn rename_world(world_path: &Path, new_name: &str) -> Result<()> {
+    let trimmed = new_name.trim();
+    ensure!(!trimmed.is_empty(), "World name cannot be empty");
+    let level_dat = world_path.join("level.dat");
+    let raw = read_gzip_nbt(&level_dat).context("Read level.dat for rename")?;
+    let updated = nbt::rewrite_level_name(&raw, trimmed)?;
+    let mut temp = NamedTempFile::new_in(world_path).context("Create temporary level.dat")?;
+    {
+        let mut encoder = GzEncoder::new(&mut temp, Compression::default());
+        encoder.write_all(&updated)?;
+        encoder.finish()?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(&level_dat)
+        .map_err(|err| err.error)
+        .context("Replace level.dat")?;
+    Ok(())
+}
+
+/// Copies a world into a new uniquely named sibling folder and updates its `LevelName`.
+pub fn copy_world_with_name(world_path: &Path, new_name: &str) -> Result<PathBuf> {
+    let trimmed = new_name.trim();
+    ensure!(!trimmed.is_empty(), "World name cannot be empty");
+    let root_meta = fs::symlink_metadata(world_path)?;
+    ensure!(
+        is_plain_entry(&root_meta) && root_meta.is_dir(),
+        "World path is not a regular directory: {}",
+        world_path.display()
+    );
+    let parent = world_path
+        .parent()
+        .context("World path has no parent directory")?;
+    let base_folder = sanitize_world_folder_name(trimmed);
+    let staging = tempfile::Builder::new()
+        .prefix(".copy-world-")
+        .tempdir_in(parent)?;
+    copy_dir_contents(world_path, staging.path())?;
+    let dest = allocate_world_dir(parent, &base_folder, staging)?;
+    if dest.join("level.dat").is_file() {
+        let _ = rename_world(&dest, trimmed);
+    }
+    Ok(dest)
+}
+
+/// Extracts a zipped Minecraft world into `saves_dir`, finding the shallowest directory containing `level.dat`.
+pub fn install_world_zip(saves_dir: &Path, zip_path: &Path) -> Result<PathBuf> {
+    const MAX_WORLD_ZIP_BYTES: u64 = 1024 * 1024 * 1024;
+    fs::create_dir_all(saves_dir).context("Create saves directory")?;
+    let file = File::open(zip_path).with_context(|| format!("Open {}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file).context("Read world zip archive")?;
+
+    let mut level_prefix: Option<(usize, String)> = None;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let rel = safe_zip_entry_path(entry.name())?;
+        let components: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        if components.first().is_some_and(|c| c == "__MACOSX") {
+            continue;
+        }
+        if components.last().is_some_and(|c| c == "level.dat") {
+            let depth = components.len();
+            let prefix = if depth <= 1 {
+                String::new()
+            } else {
+                format!("{}/", components[..depth - 1].join("/"))
+            };
+            if level_prefix
+                .as_ref()
+                .is_none_or(|(best_depth, _)| depth < *best_depth)
+            {
+                level_prefix = Some((depth, prefix));
+            }
+        }
+    }
+
+    let (_, prefix) = level_prefix.context("Selected archive does not contain a Minecraft world (level.dat)")?;
+    let fallback_stem = zip_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imported World");
+    let desired_folder = prefix
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_stem);
+    let folder_base = sanitize_world_folder_name(desired_folder);
+
+    let staging = tempfile::Builder::new()
+        .prefix(".import-world-")
+        .tempdir_in(saves_dir)?;
+    let mut total_written: u64 = 0;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        if entry.is_symlink() {
+            continue;
+        }
+        let rel = safe_zip_entry_path(entry.name())?;
+        let norm = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(p) => Some(p.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let Some(subpath) = norm.strip_prefix(&prefix) else {
+            continue;
+        };
+        if subpath.is_empty() {
+            continue;
+        }
+        let target = staging.path().join(subpath);
+        if entry.is_dir() {
+            fs::create_dir_all(&target)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let remaining = MAX_WORLD_ZIP_BYTES.saturating_sub(total_written);
+        let mut out = File::create(&target)?;
+        let copied = io::copy(&mut entry.take(remaining + 1), &mut out)?;
+        ensure!(copied <= remaining, "World archive exceeds 1 GiB uncompressed limit");
+        total_written += copied;
+    }
+
+    allocate_world_dir(saves_dir, &folder_base, staging)
+}
+
+/// Sends a world directory to Trash when supported, falling back to direct removal.
+pub fn delete_world(world_path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(world_path)?;
+    ensure!(meta.is_dir(), "World path is not a directory");
+    if trash::delete(world_path).is_err() {
+        fs::remove_dir_all(world_path)
+            .with_context(|| format!("Delete world folder {}", world_path.display()))?;
+    }
+    Ok(())
+}
+
+/// Removes `icon.png` inside a world directory if present. Returns `true` if removed.
+pub fn reset_world_icon(world_path: &Path) -> Result<bool> {
+    let icon = world_path.join("icon.png");
+    match fs::symlink_metadata(&icon) {
+        Ok(meta) if meta.is_file() => {
+            fs::remove_file(&icon).with_context(|| format!("Remove {}", icon.display()))?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn sanitize_world_folder_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        "World".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn safe_zip_entry_path(raw: &str) -> Result<PathBuf> {
+    let mut clean = PathBuf::new();
+    for component in Path::new(&raw.replace('\\', "/")).components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("Archive entry contains unsafe path: {raw}");
+            }
+        }
+    }
+    Ok(clean)
+}
+
+fn allocate_world_dir(
+    parent: &Path,
+    base_name: &str,
+    staging: tempfile::TempDir,
+) -> Result<PathBuf> {
+    for index in 0..=1000_u32 {
+        let candidate = if index == 0 {
+            base_name.to_owned()
+        } else {
+            format!("{base_name}_{index}")
+        };
+        let dest = parent.join(candidate);
+        match fs::symlink_metadata(&dest) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Ok(_) => continue,
+            Err(err) => return Err(err.into()),
+        }
+        match fs::rename(staging.path(), &dest) {
+            Ok(()) => {
+                let _ = staging.keep();
+                return Ok(dest);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!(
+        "Could not allocate a unique destination folder for {}",
+        base_name
     );
 }
 
@@ -777,6 +1028,63 @@ mod tests {
         assert!(copy1.join("marker.txt").is_file());
         assert_eq!(fs::read(copy1.join("level.dat"))?, b"v1");
         assert_eq!(fs::read(copy2.join("level.dat"))?, b"v2");
+        Ok(())
+    }
+
+    #[test]
+    fn rename_world_updates_level_name_preserving_other_nbt_tags() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let world = dir.path().join("saves").join("Alpha");
+        fs::create_dir_all(&world)?;
+
+        let mut data = Vec::new();
+        string_tag(&mut data, "LevelName", "Old Title");
+        named_tag(&mut data, 3, "GameType", &1_i32.to_be_bytes());
+        named_tag(&mut data, 4, "RandomSeed", &987654321_i64.to_be_bytes());
+        named_tag(&mut data, 1, "hardcore", &[1]);
+        write_level_dat(&world, &root_with_data(data))?;
+
+        rename_world(&world, "Renamed World")?;
+        let parsed = parse_world(&world)?;
+        assert_eq!(parsed.level_name, "Renamed World");
+        assert_eq!(parsed.game_mode, "Creative");
+        assert_eq!(parsed.seed, 987654321);
+        assert!(parsed.hardcore);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_world_with_name_and_install_world_zip_work() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let saves = dir.path().join("saves");
+        let world = saves.join("Origin");
+        fs::create_dir_all(&world)?;
+        let mut data = Vec::new();
+        string_tag(&mut data, "LevelName", "Origin Name");
+        named_tag(&mut data, 4, "RandomSeed", &42_i64.to_be_bytes());
+        write_level_dat(&world, &root_with_data(data))?;
+        fs::write(world.join("icon.png"), b"png")?;
+
+        let copy = copy_world_with_name(&world, "New Copy")?;
+        let copy_info = parse_world(&copy)?;
+        assert_eq!(copy_info.level_name, "New Copy");
+        assert_eq!(copy_info.seed, 42);
+        assert!(reset_world_icon(&copy)?);
+        assert!(!reset_world_icon(&copy)?);
+
+        // Create zipped nested world (`wrapper/PackedWorld/level.dat`)
+        let zip_path = dir.path().join("world.zip");
+        {
+            let mut zw = ZipWriter::new(File::create(&zip_path)?);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("wrapper/PackedWorld/level.dat", opts)?;
+            let level_bytes = fs::read(world.join("level.dat"))?;
+            zw.write_all(&level_bytes)?;
+            zw.finish()?;
+        }
+        let installed = install_world_zip(&saves, &zip_path)?;
+        assert_eq!(installed.file_name().and_then(|s| s.to_str()), Some("PackedWorld"));
+        assert_eq!(parse_world(&installed)?.seed, 42);
         Ok(())
     }
 }

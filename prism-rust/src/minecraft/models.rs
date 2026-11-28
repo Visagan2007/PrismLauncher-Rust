@@ -231,12 +231,16 @@ pub(super) struct Component {
     pub(super) version: Option<String>,
     #[serde(default, rename = "dependencyOnly")]
     pub(super) dependency_only: bool,
+    #[serde(default)]
+    pub(super) disabled: bool,
 }
 
 pub(super) struct LaunchComponents {
     pub(super) loader: Option<(Loader, String)>,
     pub(super) lwjgl2_version: Option<String>,
+    pub(super) main_jar: Option<PathBuf>,
     pub(super) jar_mods: Vec<PathBuf>,
+    pub(super) extra_jvm_args: Vec<String>,
 }
 
 #[derive(Clone, Copy)]

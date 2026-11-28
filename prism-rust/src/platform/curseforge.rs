@@ -559,13 +559,24 @@ impl CurseForgeClient {
         filters: &FlameFilters,
         offset: usize,
     ) -> Result<FlameSearchPage> {
+        self.search_by_class(MODPACK_CLASS_ID, query, sort, filters, offset)
+    }
+
+    pub fn search_by_class(
+        &self,
+        class_id: u32,
+        query: &str,
+        sort: FlameSort,
+        filters: &FlameFilters,
+        offset: usize,
+    ) -> Result<FlameSearchPage> {
         let query = query.trim();
         if offset == 0
             && let Some(project_id) = query
                 .strip_prefix('#')
                 .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
                 .and_then(|id| id.parse::<u32>().ok())
-            && let Some(project) = self.direct_pack(project_id)?
+            && let Some(project) = self.direct_pack_in_class(project_id, class_id)?
         {
             return Ok(FlameSearchPage {
                 packs: vec![project],
@@ -588,7 +599,7 @@ impl CurseForgeClient {
             .get(format!("{}/mods/search", self.api_base))
             .query(&[
                 ("gameId", MINECRAFT_GAME_ID.to_string()),
-                ("classId", MODPACK_CLASS_ID.to_string()),
+                ("classId", class_id.to_string()),
                 ("index", offset.to_string()),
                 ("pageSize", page_size.to_string()),
                 ("searchFilter", query.to_owned()),
@@ -652,10 +663,9 @@ impl CurseForgeClient {
         Ok(project)
     }
 
-    /// Resolves a `#<id>` query. `Ok(None)` means "not a modpack we can show"
-    /// (unknown id, or the id belongs to a regular mod/world/etc.), so the
-    /// caller falls back to a normal text search.
-    fn direct_pack(&self, project_id: u32) -> Result<Option<FlameSearchItem>> {
+    /// Resolves a `#<id>` query inside `class_id`. `Ok(None)` means unknown id or
+    /// belongs to a different class, so the caller falls back to a normal text search.
+    fn direct_pack_in_class(&self, project_id: u32, class_id: u32) -> Result<Option<FlameSearchItem>> {
         let mut project = match self.project(project_id) {
             Ok(project) => project,
             Err(error)
@@ -665,7 +675,7 @@ impl CurseForgeClient {
             }
             Err(error) => return Err(error),
         };
-        if project.class_id != Some(MODPACK_CLASS_ID) {
+        if project.class_id != Some(class_id) {
             return Ok(None);
         }
         project.description = self.description(project_id)?;
@@ -699,11 +709,22 @@ impl CurseForgeClient {
         project_id: u32,
         filters: &FlameFilters,
     ) -> Result<Vec<FlameVersion>> {
+        self.project_versions(Some(MODPACK_CLASS_ID), project_id, filters)
+    }
+
+    pub fn project_versions(
+        &self,
+        expected_class: Option<u32>,
+        project_id: u32,
+        filters: &FlameFilters,
+    ) -> Result<Vec<FlameVersion>> {
         let project = self.project(project_id)?;
-        ensure!(
-            project.class_id == Some(MODPACK_CLASS_ID),
-            "CurseForge project {project_id} is not a modpack"
-        );
+        if let Some(expected) = expected_class {
+            ensure!(
+                project.class_id == Some(expected),
+                "CurseForge project {project_id} belongs to a different category"
+            );
+        }
         let mut offset = 0;
         let mut versions = Vec::new();
         loop {
@@ -713,7 +734,7 @@ impl CurseForgeClient {
                 .get(format!("{}/mods/{project_id}/files", self.api_base))
                 .query(&[("index", offset), ("pageSize", page_size)]);
             let result: DataResponse<Vec<FlameFileMetadata>> =
-                self.request(request, "Load CurseForge modpack versions")?;
+                self.request(request, "Load CurseForge project versions")?;
             let count = result.data.len();
             for file in result.data {
                 ensure!(
@@ -759,17 +780,28 @@ impl CurseForgeClient {
     }
 
     pub fn pack_archive(&self, project_id: u32, file_id: u32) -> Result<FlameResolvedFile> {
+        self.file_archive(Some(MODPACK_CLASS_ID), project_id, file_id)
+    }
+
+    pub fn file_archive(
+        &self,
+        expected_class: Option<u32>,
+        project_id: u32,
+        file_id: u32,
+    ) -> Result<FlameResolvedFile> {
         let project = self.project(project_id)?;
-        ensure!(
-            project.class_id == Some(MODPACK_CLASS_ID),
-            "The CurseForge link does not identify a modpack"
-        );
+        if let Some(expected) = expected_class {
+            ensure!(
+                project.class_id == Some(expected),
+                "The CurseForge link belongs to a different resource category"
+            );
+        }
         let response: DataResponse<FlameFileMetadata> = self.request(
             self.client.get(format!(
                 "{}/mods/{project_id}/files/{file_id}",
                 self.api_base
             )),
-            "Load CurseForge pack archive",
+            "Load CurseForge archive",
         )?;
         ensure!(
             response.data.id == file_id,
@@ -858,6 +890,16 @@ impl CurseForgeClient {
             }
             .into()
         })
+    }
+
+    pub fn class_categories(&self, class_id: u32) -> Result<Vec<FlameCategory>> {
+        let categories: DataResponse<Vec<FlameCategory>> = self.request(
+            self.client
+                .get(format!("{}/categories", self.api_base))
+                .query(&[("gameId", MINECRAFT_GAME_ID), ("classId", class_id)]),
+            "Load CurseForge categories",
+        )?;
+        Ok(categories.data)
     }
 
     fn request<T: DeserializeOwned>(&self, request: RequestBuilder, action: &str) -> Result<T> {

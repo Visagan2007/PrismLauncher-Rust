@@ -134,7 +134,7 @@ pub struct PackFilters {
 }
 
 impl PackFilters {
-    fn search_facets(&self) -> String {
+    fn search_facets_for(&self, project_type: &str) -> String {
         let mut facets = Vec::new();
         if !self.loaders.is_empty() {
             facets.push(
@@ -161,7 +161,7 @@ impl PackFilters {
         if self.open_source {
             facets.push(vec!["open_source:true".to_owned()]);
         }
-        facets.push(vec!["project_type:modpack".to_owned()]);
+        facets.push(vec![format!("project_type:{project_type}")]);
         json!(facets).to_string()
     }
 
@@ -240,9 +240,21 @@ struct PackSearchResponse {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct PackDependency {
+    pub dependency_type: String,
+    #[serde(default)]
+    pub version_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct PackVersion {
     pub id: String,
-    project_id: String,
+    #[serde(default)]
+    pub project_id: String,
     pub name: String,
     pub version_number: String,
     pub version_type: String,
@@ -251,6 +263,8 @@ pub struct PackVersion {
     pub loaders: Vec<String>,
     #[serde(default)]
     pub changelog: Option<String>,
+    #[serde(default)]
+    pub dependencies: Vec<PackDependency>,
     #[serde(rename = "files", deserialize_with = "select_pack_archive")]
     pub archive: PackArchive,
 }
@@ -360,12 +374,61 @@ pub fn search_packs(
     filters: &PackFilters,
     offset: usize,
 ) -> Result<PackSearchPage> {
-    search_packs_at(&client()?, &api_base(), query, sort, filters, offset)
+    search_typed_at(&client()?, &api_base(), "modpack", query, sort, filters, offset)
 }
 
-fn search_packs_at(
+pub fn search_resources(
+    project_type: &str,
+    query: &str,
+    sort: PackSort,
+    filters: &PackFilters,
+    offset: usize,
+) -> Result<PackSearchPage> {
+    search_typed_at(&client()?, &api_base(), project_type, query, sort, filters, offset)
+}
+
+pub fn check_updates_by_hash(
+    hashes: &[String],
+    algorithm: &str,
+    loaders: &[String],
+    game_versions: &[String],
+) -> Result<HashMap<String, PackVersion>> {
+    if hashes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mapped_versions: Vec<String> = game_versions
+        .iter()
+        .map(|v| modrinth_game_version(v))
+        .collect();
+    let response = client()?
+        .post(format!("{}/version_files/update", api_base()))
+        .json(&json!({
+            "hashes": hashes,
+            "algorithm": algorithm,
+            "loaders": loaders,
+            "game_versions": mapped_versions,
+        }))
+        .send()
+        .map_err(reqwest::Error::without_url)
+        .context("Check Modrinth updates")?;
+    let raw: HashMap<String, serde_json::Value> =
+        decode_pack_search(response, "Modrinth update check")?;
+    let mut parsed = HashMap::new();
+    for (hash, val) in raw {
+        if let Ok(ver) = serde_json::from_value::<PackVersion>(val)
+            && !ver.id.is_empty()
+            && !ver.archive.url.is_empty()
+        {
+            parsed.insert(hash, ver);
+        }
+    }
+    Ok(parsed)
+}
+
+fn search_typed_at(
     client: &Client,
     api: &str,
+    project_type: &str,
     query: &str,
     sort: PackSort,
     filters: &PackFilters,
@@ -378,7 +441,7 @@ fn search_packs_at(
         let response = request_pack_details(client, api, project_id)?;
         if response.status() != StatusCode::NOT_FOUND {
             return Ok(PackSearchPage {
-                packs: vec![decode_pack_search(response, "Modrinth modpack lookup")?],
+                packs: vec![decode_pack_search(response, "Modrinth project lookup")?],
                 total: 1,
                 next_offset: None,
                 direct_match: true,
@@ -393,12 +456,12 @@ fn search_packs_at(
             ("index", sort.parameter()),
             ("offset", &offset.to_string()),
             ("limit", &PACK_SEARCH_LIMIT.to_string()),
-            ("facets", &filters.search_facets()),
+            ("facets", &filters.search_facets_for(project_type)),
         ])
         .send()
         .map_err(reqwest::Error::without_url)
-        .context("A network error occurred. Could not load modpacks.")?;
-    let result: PackSearchResponse = decode_pack_search(response, "Modrinth modpack search")?;
+        .context("A network error occurred. Could not load search results.")?;
+    let result: PackSearchResponse = decode_pack_search(response, "Modrinth search")?;
     let count = result.hits.len();
     Ok(PackSearchPage {
         packs: result.hits,
@@ -493,6 +556,10 @@ fn parse_pack_versions(
 }
 
 pub fn pack_categories() -> Result<Vec<String>> {
+    resource_categories("modpack")
+}
+
+pub fn resource_categories(project_type: &str) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Category {
         name: String,
@@ -501,11 +568,11 @@ pub fn pack_categories() -> Result<Vec<String>> {
 
     let categories: Vec<Category> = get_json(
         client()?.get(format!("{}/tag/category", api_base())),
-        "Modrinth modpack categories",
+        "Modrinth resource categories",
     )?;
     Ok(categories
         .into_iter()
-        .filter(|category| category.project_type == "modpack")
+        .filter(|category| category.project_type == project_type)
         .map(|category| category.name)
         .collect())
 }
@@ -1241,13 +1308,15 @@ mod tests {
             exclude_disclosures: vec!["telemetry".to_owned()],
         };
         let search = "tech & adventure + 日本語";
-        let first = search_packs_at(&client, &api, search, PackSort::Follows, &filters, 0)?;
+        let first =
+            search_typed_at(&client, &api, "modpack", search, PackSort::Follows, &filters, 0)?;
         assert_eq!(first.total, 39);
         assert_eq!(first.packs[0].id, "id0");
         assert_eq!(first.next_offset, Some(20));
-        let second = search_packs_at(
+        let second = search_typed_at(
             &client,
             &api,
+            "modpack",
             search,
             PackSort::Follows,
             &filters,
@@ -1293,8 +1362,9 @@ mod tests {
             ("429 Too Many Requests", json!({})),
         ]);
         let filters = PackFilters::default();
-        let lookup =
-            |query| search_packs_at(&client, &api, query, PackSort::default(), &filters, 0);
+        let lookup = |query| {
+            search_typed_at(&client, &api, "modpack", query, PackSort::default(), &filters, 0)
+        };
         let direct = lookup("#slug")?;
         assert!(direct.direct_match);
         assert_eq!(direct.next_offset, None);
@@ -1526,6 +1596,7 @@ mod tests {
             game_versions: vec!["1.21-pre1".to_owned()],
             loaders: Vec::new(),
             changelog: None,
+            dependencies: Vec::new(),
             archive: PackArchive {
                 url: String::new(),
                 filename: String::new(),

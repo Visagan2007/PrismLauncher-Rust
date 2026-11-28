@@ -62,11 +62,86 @@ pub(crate) fn add_jar_mod(instance_path: &Path, source: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct ResolvedJarMods {
+    pub(crate) main_jar: Option<PathBuf>,
+    pub(crate) jar_mods: Vec<PathBuf>,
+}
+
+pub(crate) fn replace_minecraft_jar(instance_path: &Path, source: &Path) -> Result<()> {
+    let id = Uuid::new_v4().to_string();
+    let uid = format!("{PREFIX}{id}");
+    let filename = format!("{id}.jar");
+    let title = source
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("Minecraft");
+    let display_name = format!("{title} (main jar)");
+    let jarmods = instance_path.join("jarmods");
+    let patches = instance_path.join("patches");
+    fs::create_dir_all(&jarmods)?;
+    fs::create_dir_all(&patches)?;
+    fs::copy(source, jarmods.join(&filename))?;
+    let patch = json!({
+        "formatVersion": 1,
+        "name": display_name,
+        "uid": uid,
+        "mainJar": {
+            "name": format!("custom.jarmods:{id}:1"),
+            "MMC-hint": "local",
+            "MMC-filename": filename,
+            "MMC-displayname": title,
+        },
+    });
+    fs::write(
+        patches.join(format!("{uid}.json")),
+        serde_json::to_vec_pretty(&patch)?,
+    )?;
+
+    let profile = instance_path.join(PACK);
+    let mut contents: Value = serde_json::from_reader(File::open(&profile)?)?;
+    let components = contents["components"]
+        .as_array_mut()
+        .context("Instance has no component list")?;
+    components.retain(|entry| {
+        let Some(existing_uid) = entry["uid"].as_str() else {
+            return true;
+        };
+        if !is_local_jar_mod(existing_uid) {
+            return true;
+        }
+        let patch_path = patches.join(format!("{existing_uid}.json"));
+        let is_old_main = File::open(&patch_path)
+            .ok()
+            .and_then(|f| serde_json::from_reader::<_, JarModPatch>(f).ok())
+            .is_some_and(|p| p.main_jar.is_some() && p.jar_mods.is_empty());
+        if is_old_main {
+            if let Ok(resolved) = File::open(&patch_path)
+                .and_then(|f| Ok(serde_json::from_reader::<_, JarModPatch>(f).ok()))
+                && let Some(p) = resolved
+                && let Some(mj) = p.main_jar
+                && is_instance_id(&mj.filename)
+            {
+                let _ = fs::remove_file(jarmods.join(mj.filename));
+            }
+            let _ = fs::remove_file(&patch_path);
+            false
+        } else {
+            true
+        }
+    });
+    components.push(json!({"uid": uid, "cachedName": display_name}));
+    fs::write(profile, serde_json::to_vec_pretty(&contents)?)?;
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JarModPatch {
     uid: String,
+    #[serde(default)]
     jar_mods: Vec<LocalJarMod>,
+    #[serde(default)]
+    main_jar: Option<LocalJarMod>,
 }
 
 #[derive(Deserialize)]
@@ -77,9 +152,12 @@ struct LocalJarMod {
     hint: String,
 }
 
-pub(crate) fn jar_mod_paths(instance: &Path, components: &[String]) -> Result<Vec<PathBuf>> {
+pub(crate) fn resolve_jar_mods(instance: &Path, components: &[String]) -> Result<ResolvedJarMods> {
     if components.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ResolvedJarMods {
+            main_jar: None,
+            jar_mods: Vec::new(),
+        });
     }
     let patches = instance.join("patches");
     let jarmods = instance.join("jarmods");
@@ -87,6 +165,7 @@ pub(crate) fn jar_mod_paths(instance: &Path, components: &[String]) -> Result<Ve
         is_directory(&patches) && is_directory(&jarmods),
         "Jar mod directories are unavailable"
     );
+    let mut main_jar = None;
     let mut paths = Vec::new();
     for uid in components {
         ensure!(is_local_jar_mod(uid), "Invalid jar mod component ID");
@@ -103,9 +182,19 @@ pub(crate) fn jar_mod_paths(instance: &Path, components: &[String]) -> Result<Ve
         let patch: JarModPatch = serde_json::from_slice(&document)
             .with_context(|| format!("Read jar mod component {uid}"))?;
         ensure!(
-            patch.uid == *uid && !patch.jar_mods.is_empty(),
+            patch.uid == *uid && (!patch.jar_mods.is_empty() || patch.main_jar.is_some()),
             "Invalid jar mod component {uid}"
         );
+        if let Some(mj) = patch.main_jar {
+            ensure!(
+                is_instance_id(&mj.filename) && mj.hint == "local",
+                "Unsupported main jar in component {uid}"
+            );
+            let path = jarmods.join(&mj.filename);
+            if is_file(&path) {
+                main_jar = Some(path);
+            }
+        }
         for item in patch.jar_mods {
             ensure!(
                 is_instance_id(&item.filename) && item.hint == "local",
@@ -122,7 +211,15 @@ pub(crate) fn jar_mod_paths(instance: &Path, components: &[String]) -> Result<Ve
             paths.push(path);
         }
     }
-    Ok(paths)
+    Ok(ResolvedJarMods {
+        main_jar,
+        jar_mods: paths,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn jar_mod_paths(instance: &Path, components: &[String]) -> Result<Vec<PathBuf>> {
+    Ok(resolve_jar_mods(instance, components)?.jar_mods)
 }
 
 pub(crate) fn merge_local_jar_mods(
@@ -377,6 +474,35 @@ mod tests {
             jar.write_all(content.as_bytes())?;
         }
         jar.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn replace_minecraft_jar_resolves_as_main_jar_alongside_additive_mods() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_path_buf())?;
+        let inst = store.create("JarTest", "", "1.20.1", "default")?;
+        let scratch = tempfile::tempdir()?;
+        let base_override = scratch.path().join("custom-client.jar");
+        let addon = scratch.path().join("addon.jar");
+        write_jar(&base_override, &[("Main.class", "main")])?;
+        write_jar(&addon, &[("Addon.class", "addon")])?;
+
+        replace_minecraft_jar(&inst.path, &base_override)?;
+        add_jar_mod(&inst.path, &addon)?;
+
+        let profile: serde_json::Value =
+            serde_json::from_reader(File::open(inst.path.join("mmc-pack.json"))?)?;
+        let local_uids: Vec<String> = profile["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["uid"].as_str().map(ToOwned::to_owned))
+            .filter(|uid| is_local_jar_mod(uid))
+            .collect();
+        let resolved = resolve_jar_mods(&inst.path, &local_uids)?;
+        assert!(resolved.main_jar.is_some());
+        assert_eq!(resolved.jar_mods.len(), 1);
         Ok(())
     }
 }

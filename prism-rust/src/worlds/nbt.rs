@@ -272,3 +272,65 @@ fn byte_flag(field: Option<(Tag, &[u8])>) -> Result<bool> {
         None => Ok(false),
     }
 }
+
+/// Rewrites `Data.LevelName` inside uncompressed `level.dat` NBT while preserving all other tags verbatim.
+pub(super) fn rewrite_level_name(bytes: &[u8], new_name: &str) -> Result<Vec<u8>> {
+    ensure!(
+        new_name.len() <= usize::from(u16::MAX),
+        "World name exceeds maximum NBT string length"
+    );
+    let mut reader = Reader(bytes);
+    ensure!(
+        reader.tag()? == Tag::Compound && reader.string()?.is_empty(),
+        "Expected an unnamed root NBT compound"
+    );
+
+    let mut data_bounds = None;
+    while let Some((tag, name)) = reader.named_tag()? {
+        if name == b"Data" && data_bounds.is_none() {
+            ensure!(tag == Tag::Compound, "Expected an NBT Data compound");
+            let data_start = bytes.len() - reader.0.len();
+            reader.skip(Tag::Compound, 1)?;
+            let data_end = bytes.len() - reader.0.len();
+            data_bounds = Some((data_start, data_end));
+        } else {
+            reader.skip(tag, 1)?;
+        }
+    }
+    let (data_start, data_end) = data_bounds.context("Missing NBT Data compound")?;
+
+    let mut out = Vec::with_capacity(bytes.len() + new_name.len() + 16);
+    out.extend_from_slice(&bytes[..data_start]);
+
+    // Walk direct children inside `Data` (between data_start and trailing Tag::End at data_end - 1).
+    let mut inner = Reader(&bytes[data_start..data_end]);
+    let mut wrote_name = false;
+    while let Some((tag, name)) = inner.named_tag()? {
+        let entry_start = data_start + (&bytes[data_start..data_end].len() - inner.0.len())
+            - (1 + 2 + name.len());
+        inner.skip(tag, 2)?;
+        let entry_end = data_start + (&bytes[data_start..data_end].len() - inner.0.len());
+        if name == b"LevelName" {
+            if !wrote_name {
+                write_string_tag(&mut out, "LevelName", new_name);
+                wrote_name = true;
+            }
+        } else {
+            out.extend_from_slice(&bytes[entry_start..entry_end]);
+        }
+    }
+    if !wrote_name {
+        write_string_tag(&mut out, "LevelName", new_name);
+    }
+    out.push(Tag::End as u8);
+    out.extend_from_slice(&bytes[data_end..]);
+    Ok(out)
+}
+
+fn write_string_tag(buf: &mut Vec<u8>, key: &str, value: &str) {
+    buf.push(Tag::String as u8);
+    buf.extend_from_slice(&(key.len() as u16).to_be_bytes());
+    buf.extend_from_slice(key.as_bytes());
+    buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    buf.extend_from_slice(value.as_bytes());
+}

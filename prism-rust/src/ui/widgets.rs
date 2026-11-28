@@ -1352,3 +1352,867 @@ pub(super) fn icon_button_impl(
     }
 }
 
+/// Paints a crisp filled triangle (`down = true` for `▾`, `false` for `▴`) without relying on font glyphs.
+pub(super) fn paint_vector_triangle(painter: &egui::Painter, center: Pos2, half_w: f32, half_h: f32, color: Color32, down: bool) {
+    let pts = if down {
+        vec![
+            pos2(center.x - half_w, center.y - half_h),
+            pos2(center.x + half_w, center.y - half_h),
+            pos2(center.x, center.y + half_h),
+        ]
+    } else {
+        vec![
+            pos2(center.x - half_w, center.y + half_h),
+            pos2(center.x + half_w, center.y + half_h),
+            pos2(center.x, center.y - half_h),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// Renders a Qt-style `MenuButtonPopup` split button (main clickable action + separated vector dropdown trigger).
+/// Returns `true` when the primary button body is clicked while enabled.
+pub(super) fn menu_split_button(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &str,
+    width: f32,
+    height: f32,
+    enabled: bool,
+    popup_above: bool,
+    menu_contents: impl FnOnce(&mut Ui),
+) -> bool {
+    let popup_id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let arrow_w = 18.0_f32;
+    let sep_x = rect.right() - arrow_w;
+    let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let dark = ui.visuals().dark_mode;
+
+    let bg = if !enabled {
+        ui.visuals().widgets.noninteractive.weak_bg_fill
+    } else if popup_open {
+        ui.visuals().widgets.active.bg_fill
+    } else if resp.hovered() || resp.has_focus() {
+        ui.visuals().widgets.hovered.bg_fill
+    } else {
+        ui.visuals().widgets.inactive.bg_fill
+    };
+    let stroke = if !enabled {
+        ui.visuals().widgets.noninteractive.bg_stroke
+    } else if resp.hovered() {
+        ui.visuals().widgets.hovered.bg_stroke
+    } else {
+        ui.visuals().widgets.inactive.bg_stroke
+    };
+    let text_color = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+
+    let p = ui.painter();
+    p.rect(rect, 3.0, bg, stroke, egui::StrokeKind::Inside);
+    p.vline(
+        sep_x,
+        (rect.top() + 4.0)..=(rect.bottom() - 4.0),
+        Stroke::new(1.0_f32, stroke.color.gamma_multiply(0.8)),
+    );
+    let main_rect = egui::Rect::from_min_max(rect.min, pos2(sep_x, rect.bottom()));
+    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(12.5), text_color);
+    p.galley(
+        pos2(main_rect.center().x - galley.size().x * 0.5, main_rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_color,
+    );
+    paint_vector_triangle(p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 3.2, 2.2, text_color, true);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+
+    let mut primary_clicked = false;
+    if enabled {
+        let arrow_clicked = resp.clicked()
+            && resp.interact_pointer_pos().is_some_and(|pos| pos.x >= sep_x);
+        if arrow_clicked {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+        } else if resp.clicked() {
+            primary_clicked = true;
+        }
+    }
+
+    let placement = if popup_above {
+        egui::AboveOrBelow::Above
+    } else {
+        egui::AboveOrBelow::Below
+    };
+    ui.scope(|ui| {
+        let style = ui.style_mut();
+        style.spacing.menu_margin = Margin::symmetric(4, 3);
+        style.spacing.item_spacing = vec2(0.0, 1.0);
+        style.visuals.menu_corner_radius = CornerRadius::same(3);
+        if dark {
+            style.visuals.window_fill = Color32::from_rgb(24, 24, 24);
+            style.visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56));
+        }
+        egui::popup_above_or_below_widget(
+            ui,
+            popup_id,
+            &resp,
+            placement,
+            egui::PopupCloseBehavior::CloseOnClick,
+            menu_contents,
+        );
+    });
+    primary_clicked
+}
+
+/// Simpler two-region `WideBar` that renders top items cleanly at the top and optional bottom items flush at bottom,
+/// with vertical ScrollArea fallback only when needed so nothing overflows `height`.
+pub(super) fn widebar_split_panel(
+    ui: &mut Ui,
+    id_salt: &str,
+    width: f32,
+    height: f32,
+    bottom_rows: usize,
+    top_body: impl FnOnce(&mut Ui, f32),
+    bottom_body: impl FnOnce(&mut Ui, f32),
+) {
+    let bottom_h = if bottom_rows > 0 {
+        bottom_rows as f32 * 26.0 + 4.0
+    } else {
+        0.0
+    };
+    let top_h = (height - bottom_h).max(24.0);
+    ui.allocate_ui_with_layout(
+        vec2(width, height),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            ui.set_min_height(height);
+            ui.set_max_height(height);
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            ui.allocate_ui_with_layout(vec2(width, top_h), Layout::top_down(Align::Min), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(id_salt)
+                    .auto_shrink([false, false])
+                    .max_height(top_h)
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        top_body(ui, width);
+                    });
+            });
+            if bottom_rows > 0 {
+                ui.add_space(4.0);
+                ui.allocate_ui_with_layout(vec2(width, bottom_h - 4.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    bottom_body(ui, width);
+                });
+            }
+        },
+    );
+}
+
+/// Flat Qt `WideBar` `ActionButton` (left-aligned text, hover frame, disabled dimming).
+pub(super) fn widebar_button(ui: &mut Ui, width: f32, label: &str, enabled: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), if enabled { Sense::click() } else { Sense::hover() });
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter().with_clip_rect(rect);
+        if enabled && (resp.hovered() || resp.has_focus()) {
+            p.rect(
+                rect,
+                3.0,
+                ui.visuals().widgets.hovered.bg_fill,
+                ui.visuals().widgets.hovered.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        } else if enabled && resp.is_pointer_button_down_on() {
+            p.rect_filled(rect, 3.0, ui.visuals().widgets.active.bg_fill);
+        }
+        let fg = if enabled {
+            ui.visuals().text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(12.5), fg);
+        p.galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5), galley, fg);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    resp
+}
+
+/// Flat `WideBar` `ActionButton` with right-side separated dropdown triangle (Qt `MenuButtonPopup`).
+/// Returns `(primary_clicked, full_response)`.
+pub(super) fn widebar_menu_button(
+    ui: &mut Ui,
+    id_salt: &str,
+    width: f32,
+    label: &str,
+    enabled: bool,
+    menu_contents: impl FnOnce(&mut Ui),
+) -> (bool, Response) {
+    let popup_id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), if enabled { Sense::click() } else { Sense::hover() });
+    let arrow_w = 18.0_f32;
+    let sep_x = rect.right() - arrow_w;
+    let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter().with_clip_rect(rect);
+        if enabled && (popup_open || resp.hovered() || resp.has_focus()) {
+            p.rect(
+                rect,
+                3.0,
+                if popup_open {
+                    ui.visuals().widgets.active.bg_fill
+                } else {
+                    ui.visuals().widgets.hovered.bg_fill
+                },
+                ui.visuals().widgets.hovered.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+            p.vline(
+                sep_x,
+                (rect.top() + 4.0)..=(rect.bottom() - 4.0),
+                ui.visuals().widgets.hovered.bg_stroke,
+            );
+        }
+        let fg = if enabled {
+            ui.visuals().text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(12.5), fg);
+        p.galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5), galley, fg);
+        paint_vector_triangle(&p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 3.0, 2.0, fg, true);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+
+    let mut primary = false;
+    if enabled && resp.clicked() {
+        let on_arrow = resp.interact_pointer_pos().is_some_and(|pos| pos.x >= sep_x);
+        if on_arrow {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+        } else {
+            primary = true;
+        }
+    }
+    let dark = ui.visuals().dark_mode;
+    ui.scope(|ui| {
+        let style = ui.style_mut();
+        style.spacing.menu_margin = Margin::symmetric(4, 3);
+        style.spacing.item_spacing = vec2(0.0, 1.0);
+        style.visuals.menu_corner_radius = CornerRadius::same(3);
+        if dark {
+            style.visuals.window_fill = Color32::from_rgb(24, 24, 24);
+            style.visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56));
+        }
+        egui::popup_below_widget(ui, popup_id, &resp, egui::PopupCloseBehavior::CloseOnClick, menu_contents);
+    });
+    (primary, resp)
+}
+
+pub(super) fn widebar_separator(ui: &mut Ui) {
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
+    let color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    ui.painter().hline((rect.left() + 2.0)..=(rect.right() - 2.0), rect.center().y, Stroke::new(1.0_f32, color));
+}
+
+/// Qt checkable `QGroupBox` matching `settings_group_box` border & header layout with an inline checkbox on the top border.
+pub(super) fn checkable_settings_group_box<R>(
+    ui: &mut Ui,
+    title: &str,
+    checked: &mut bool,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> (bool, R) {
+    let width = ui.available_width().max(80.0);
+    let parent_enabled = ui.is_enabled();
+    let title_font = FontId::proportional(12.5);
+    let text_color = if parent_enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let title_galley = ui.painter().layout_no_wrap(title.to_owned(), title_font, text_color);
+    let title_size = title_galley.size();
+    let header_h = title_size.y.max(16.5);
+    let left_x = ui.cursor().left();
+    let top_y = ui.cursor().top();
+    let border_top_y = top_y + header_h * 0.5;
+    let border = ui.visuals().widgets.noninteractive.bg_stroke;
+    let (highlight_bg, _) = Launcher::prism_highlight_colors(ui.visuals());
+    let (base_bg, _) = Launcher::prism_base_colors(ui.visuals());
+    let dark = ui.visuals().dark_mode;
+
+    let cb_row_w = (13.0 + 6.0 + title_size.x + 6.0).min(width - 12.0).max(24.0);
+    let check_rect = egui::Rect::from_min_size(pos2(left_x + 8.0, top_y), vec2(cb_row_w, header_h));
+    let check_resp = ui.interact(
+        check_rect,
+        ui.make_persistent_id(("chk_group_box", title, left_x as i32, top_y as i32)),
+        if parent_enabled { Sense::click() } else { Sense::hover() },
+    );
+    let mut toggled = false;
+    if parent_enabled && check_resp.clicked() {
+        *checked = !*checked;
+        toggled = true;
+    }
+    check_resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, parent_enabled, *checked, title));
+
+    ui.add_space(header_h + 2.0);
+    let pad_x = 9.0_f32;
+    let inner = ui
+        .horizontal(|ui| {
+            ui.add_space(pad_x);
+            ui.add_enabled_ui(*checked, |ui| {
+                ui.vertical(|ui| {
+                    let inner_w = (width - pad_x * 2.0).max(40.0);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    body(ui)
+                })
+                .inner
+            })
+            .inner
+        })
+        .inner;
+    let bottom_pad = 8.0_f32;
+    let box_bottom = ui.cursor().top() + bottom_pad;
+    ui.add_space(bottom_pad);
+
+    let right_x = left_x + width;
+    let gap_left = (check_rect.left() - 3.0).max(left_x + 2.0);
+    let gap_right = (check_rect.right() + 2.0).min(right_x - 2.0);
+    let p = ui.painter();
+    p.hline(left_x..=gap_left, border_top_y, border);
+    p.hline(gap_right..=right_x, border_top_y, border);
+    p.vline(left_x, border_top_y..=box_bottom, border);
+    p.vline(right_x, border_top_y..=box_bottom, border);
+    p.hline(left_x..=right_x, box_bottom, border);
+
+    let ind = egui::Rect::from_min_size(pos2(check_rect.left(), border_top_y - 6.5), vec2(13.0, 13.0));
+    let outline = if !parent_enabled {
+        Color32::from_rgb(80, 80, 80)
+    } else if check_resp.hovered() {
+        highlight_bg
+    } else if dark {
+        Color32::from_rgb(132, 132, 132)
+    } else {
+        Color32::from_rgb(120, 120, 120)
+    };
+    if *checked {
+        let fill = if parent_enabled { highlight_bg } else { highlight_bg.gamma_multiply(0.45) };
+        p.rect_filled(ind, 2.0, fill);
+        p.rect_stroke(ind, 2.0, Stroke::new(1.0_f32, fill), egui::StrokeKind::Inside);
+        let check_fg = if parent_enabled { Color32::BLACK } else { Color32::from_gray(45) };
+        p.line_segment([ind.left_top() + vec2(3.0, 6.8), ind.left_top() + vec2(5.6, 9.6)], Stroke::new(1.8_f32, check_fg));
+        p.line_segment([ind.left_top() + vec2(5.6, 9.6), ind.left_top() + vec2(10.2, 3.6)], Stroke::new(1.8_f32, check_fg));
+    } else {
+        p.rect_filled(ind, 2.0, base_bg);
+        p.rect_stroke(ind, 2.0, Stroke::new(1.0_f32, outline), egui::StrokeKind::Inside);
+    }
+    p.galley(pos2(ind.right() + 6.0, border_top_y - title_size.y * 0.5), title_galley, text_color);
+
+    (toggled, inner)
+}
+
+/// One parsed Minecraft `§` styled span for `InfoFrame`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct McSpan {
+    pub(super) text: String,
+    pub(super) color: Option<Color32>,
+    pub(super) bold: bool,
+    pub(super) italic: bool,
+    pub(super) underline: bool,
+    pub(super) strikethrough: bool,
+}
+
+pub(super) fn parse_mc_color_codes(input: &str) -> Vec<McSpan> {
+    let color_for = |code: char| -> Option<Color32> {
+        Some(match code.to_ascii_lowercase() {
+            '0' => Color32::from_rgb(0x00, 0x00, 0x00),
+            '1' => Color32::from_rgb(0x00, 0x00, 0xAA),
+            '2' => Color32::from_rgb(0x00, 0xAA, 0x00),
+            '3' => Color32::from_rgb(0x00, 0xAA, 0xAA),
+            '4' => Color32::from_rgb(0xAA, 0x00, 0x00),
+            '5' => Color32::from_rgb(0xAA, 0x00, 0xAA),
+            '6' => Color32::from_rgb(0xFF, 0xAA, 0x00),
+            '7' => Color32::from_rgb(0xAA, 0xAA, 0xAA),
+            '8' => Color32::from_rgb(0x55, 0x55, 0x55),
+            '9' => Color32::from_rgb(0x55, 0x55, 0xFF),
+            'a' => Color32::from_rgb(0x55, 0xFF, 0x55),
+            'b' => Color32::from_rgb(0x55, 0xFF, 0xFF),
+            'c' => Color32::from_rgb(0xFF, 0x55, 0x55),
+            'd' => Color32::from_rgb(0xFF, 0x55, 0xFF),
+            'e' => Color32::from_rgb(0xFF, 0xFF, 0x55),
+            'f' => Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            _ => return None,
+        })
+    };
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut cur_color = None;
+    let mut bold = false;
+    let mut italic = false;
+    let mut underline = false;
+    let mut strikethrough = false;
+    let flush = |spans: &mut Vec<McSpan>, buf: &mut String, color, bold, italic, underline, strikethrough| {
+        if !buf.is_empty() {
+            spans.push(McSpan {
+                text: std::mem::take(buf),
+                color,
+                bold,
+                italic,
+                underline,
+                strikethrough,
+            });
+        }
+    };
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '§'
+            && let Some(&code) = chars.peek()
+        {
+            chars.next();
+            if let Some(c) = color_for(code) {
+                flush(&mut spans, &mut buf, cur_color, bold, italic, underline, strikethrough);
+                cur_color = Some(c);
+            } else {
+                match code.to_ascii_lowercase() {
+                    'l' => {
+                        flush(&mut spans, &mut buf, cur_color, bold, italic, underline, strikethrough);
+                        bold = true;
+                    }
+                    'o' => {
+                        flush(&mut spans, &mut buf, cur_color, bold, italic, underline, strikethrough);
+                        italic = true;
+                    }
+                    'n' => {
+                        flush(&mut spans, &mut buf, cur_color, bold, italic, underline, strikethrough);
+                        underline = true;
+                    }
+                    'm' => {
+                        flush(&mut spans, &mut buf, cur_color, bold, italic, underline, strikethrough);
+                        strikethrough = true;
+                    }
+                    'r' => {
+                        flush(&mut spans, &mut buf, cur_color, bold, italic, underline, strikethrough);
+                        cur_color = None;
+                        bold = false;
+                        italic = false;
+                        underline = false;
+                        strikethrough = false;
+                    }
+                    _ => {
+                        buf.push('§');
+                        buf.push(code);
+                    }
+                }
+            }
+        } else {
+            buf.push(ch);
+        }
+    }
+    flush(&mut spans, &mut buf, cur_color, bold, italic, underline, strikethrough);
+    spans
+}
+
+pub(super) fn collapse_double_newlines_and_elide(raw: &str, max_chars: usize) -> (String, bool) {
+    let trimmed = raw.trim();
+    let mut collapsed = String::with_capacity(trimmed.len());
+    let mut prev_nl = false;
+    for ch in trimmed.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            if prev_nl {
+                continue;
+            }
+            prev_nl = true;
+        } else {
+            prev_nl = false;
+        }
+        collapsed.push(ch);
+    }
+    let char_count = collapsed.chars().count();
+    if char_count > max_chars {
+        let elided: String = collapsed.chars().take(max_chars.saturating_sub(3)).collect();
+        (elided, true)
+    } else {
+        (collapsed, false)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct InfoFrameContent {
+    pub(super) name: String,
+    pub(super) homepage: String,
+    pub(super) authors: Vec<String>,
+    pub(super) description: String,
+    pub(super) issue_tracker: String,
+    pub(super) licenses: Vec<(String, String, String)>,
+    pub(super) icon: Option<egui::TextureId>,
+}
+
+impl InfoFrameContent {
+    pub(super) fn is_empty(&self) -> bool {
+        self.name.is_empty()
+            && self.description.is_empty()
+            && self.issue_tracker.is_empty()
+            && self.licenses.is_empty()
+    }
+}
+
+/// Renders upstream `InfoFrame` (max height 120px, collapsible to 0 when empty, `...` detail trigger).
+/// Returns `Some(full_text)` when user clicks an elided `...` link to open full selectable dialog.
+pub(super) fn info_frame(ui: &mut Ui, id_salt: &str, width: f32, content: &InfoFrameContent) -> Option<String> {
+    if content.is_empty() {
+        return None;
+    }
+    let mut full_popup = None;
+    let (base_bg, _) = Launcher::prism_base_colors(ui.visuals());
+    let border = ui.visuals().widgets.noninteractive.bg_stroke;
+    let max_h = 120.0_f32;
+
+    egui::Frame::new()
+        .fill(ui.visuals().panel_fill)
+        .stroke(Stroke::NONE)
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            ui.set_max_height(max_h);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if let Some(tex_id) = content.icon {
+                    let (icon_rect, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
+                    ui.painter().image(
+                        tex_id,
+                        icon_rect,
+                        egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                let area_w = if content.icon.is_some() {
+                    (width - 70.0).max(80.0)
+                } else {
+                    width
+                };
+                egui::Frame::new()
+                    .fill(base_bg)
+                    .stroke(border)
+                    .corner_radius(0.0)
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width((area_w - 14.0).max(60.0));
+                        egui::ScrollArea::vertical()
+                            .id_salt(id_salt)
+                            .auto_shrink([false, true])
+                            .max_height(max_h - 14.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                if !content.name.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let display_name = parse_mc_color_codes(&content.name)
+                                            .into_iter()
+                                            .map(|s| s.text)
+                                            .collect::<String>();
+                                        if !content.homepage.is_empty() {
+                                            ui.hyperlink_to(RichText::new(display_name).strong(), &content.homepage)
+                                                .on_hover_text(&content.homepage);
+                                        } else {
+                                            render_mc_spans(ui, &parse_mc_color_codes(&content.name));
+                                        }
+                                        if !content.authors.is_empty() {
+                                            ui.label(format!("by {}", content.authors.join(", ")));
+                                        }
+                                    });
+                                }
+                                if !content.description.is_empty() {
+                                    let (shown, elided) = collapse_double_newlines_and_elide(&content.description, 290);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        render_mc_spans(ui, &parse_mc_color_codes(&shown));
+                                        if elided && ui.link("...").clicked() {
+                                            full_popup = Some(content.description.clone());
+                                        }
+                                    });
+                                }
+                                if !content.issue_tracker.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        ui.label("Report issues to:");
+                                        ui.hyperlink_to(&content.issue_tracker, &content.issue_tracker);
+                                    });
+                                }
+                                if !content.licenses.is_empty() {
+                                    let joined_full = content
+                                        .licenses
+                                        .iter()
+                                        .map(|(n, u, d)| {
+                                            let base = if !n.is_empty() { n.as_str() } else { u.as_str() };
+                                            if !d.is_empty() && d != n {
+                                                format!("{base} {d}")
+                                            } else {
+                                                base.to_owned()
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label("License:");
+                                        if joined_full.chars().count() > 290 {
+                                            let (short, _) = collapse_double_newlines_and_elide(&joined_full, 290);
+                                            ui.label(short);
+                                            if ui.link("...").clicked() {
+                                                full_popup = Some(format!("License: {joined_full}"));
+                                            }
+                                        } else {
+                                            for (idx, (name, url, desc)) in content.licenses.iter().enumerate() {
+                                                if idx > 0 {
+                                                    ui.label(",");
+                                                }
+                                                let lbl = if !name.is_empty() { name } else { url };
+                                                if !url.is_empty() {
+                                                    ui.hyperlink_to(lbl, url);
+                                                } else if !lbl.is_empty() {
+                                                    ui.label(lbl);
+                                                }
+                                                if !desc.is_empty() && desc != name {
+                                                    ui.label(desc);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                    });
+            });
+        });
+
+    full_popup
+}
+
+fn render_mc_spans(ui: &mut Ui, spans: &[McSpan]) {
+    let mut job = egui::text::LayoutJob::default();
+    let default_color = ui.visuals().text_color();
+    for span in spans {
+        let mut fmt = egui::TextFormat {
+            font_id: FontId::proportional(12.5),
+            color: span.color.unwrap_or(default_color),
+            italics: span.italic,
+            underline: if span.underline {
+                Stroke::new(1.0_f32, span.color.unwrap_or(default_color))
+            } else {
+                Stroke::NONE
+            },
+            strikethrough: if span.strikethrough {
+                Stroke::new(1.0_f32, span.color.unwrap_or(default_color))
+            } else {
+                Stroke::NONE
+            },
+            ..Default::default()
+        };
+        if span.bold {
+            fmt.color = span.color.unwrap_or_else(|| ui.visuals().strong_text_color());
+        }
+        job.append(&span.text, 0.0, fmt);
+    }
+    ui.label(job);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ColumnSizing {
+    Fixed(f32),
+    Stretch { min: f32 },
+    Interactive(f32),
+}
+
+pub(super) struct DataTableColumn<'a> {
+    pub(super) id: &'a str,
+    pub(super) title: &'a str,
+    pub(super) sizing: ColumnSizing,
+    pub(super) sortable: bool,
+    pub(super) tooltip: Option<&'a str>,
+}
+
+/// Generalized upstream `QTreeView` framed alternating table supporting Stretch columns, clickable sort headers,
+/// optional header right-click column visibility menu, and fixed vertical height.
+pub(super) fn data_table_frame(
+    ui: &mut Ui,
+    id_salt: &str,
+    width: f32,
+    height: f32,
+    columns: &[DataTableColumn<'_>],
+    sort_col: &mut Option<(usize, bool)>,
+    empty_hint: Option<&str>,
+    row_count: usize,
+    mut header_menu: Option<&mut dyn FnMut(&mut Ui)>,
+    mut draw_row: impl FnMut(&mut Ui, usize, &[f32], f32),
+) {
+    let (base_bg, _) = Launcher::prism_base_colors(ui.visuals());
+    let dark = ui.visuals().dark_mode;
+    let header_bg = if dark {
+        Color32::from_rgb(56, 56, 56)
+    } else {
+        Color32::from_rgb(232, 232, 232)
+    };
+    let border = ui.visuals().widgets.noninteractive.bg_stroke;
+    let inner_w = (width - 4.0).max(80.0);
+    let total_h = height.max(60.0);
+    let header_h = 22.0_f32;
+    let inner_total_h = (total_h - 4.0).max(56.0);
+    let body_h = (inner_total_h - header_h - 1.0).max(32.0);
+
+    // Compute exact pixel widths matching Qt QHeaderView::Stretch / Interactive / Fixed
+    let mut fixed_sum = 0.0_f32;
+    let mut stretch_count = 0usize;
+    let mut col_widths: Vec<f32> = columns
+        .iter()
+        .map(|col| match col.sizing {
+            ColumnSizing::Fixed(w) | ColumnSizing::Interactive(w) => {
+                fixed_sum += w;
+                w
+            }
+            ColumnSizing::Stretch { min } => {
+                stretch_count += 1;
+                min
+            }
+        })
+        .collect();
+    let reserve_scroll = 14.0_f32;
+    let usable_w = (inner_w - reserve_scroll).max(60.0);
+    if stretch_count > 0 {
+        let stretch_total = (usable_w - fixed_sum).max(0.0);
+        let each = stretch_total / stretch_count as f32;
+        for (idx, col) in columns.iter().enumerate() {
+            if let ColumnSizing::Stretch { min } = col.sizing {
+                col_widths[idx] = each.max(min);
+            }
+        }
+    }
+
+    egui::Frame::new()
+        .fill(base_bg)
+        .stroke(border)
+        .corner_radius(0.0)
+        .inner_margin(Margin::same(1))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.set_height(inner_total_h);
+
+            let (hdr_rect, hdr_resp) = ui.allocate_exact_size(vec2(inner_w, header_h), Sense::click());
+            let p = ui.painter();
+            p.rect_filled(hdr_rect, 0.0, header_bg);
+            p.hline(hdr_rect.x_range(), hdr_rect.bottom(), border);
+
+            let mut x = hdr_rect.left();
+            for (idx, (col, &col_w)) in columns.iter().zip(col_widths.iter()).enumerate() {
+                let cell_rect = egui::Rect::from_min_size(pos2(x, hdr_rect.top()), vec2(col_w, header_h));
+                let cell_resp = ui.interact(cell_rect, ui.make_persistent_id((id_salt, "hdr", idx, col.id)), Sense::click());
+                if cell_resp.hovered() && col.sortable {
+                    ui.painter().rect_filled(cell_rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
+                }
+                if !col.title.is_empty() {
+                    ui.painter().with_clip_rect(cell_rect).text(
+                        pos2(x + 6.0, cell_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        col.title,
+                        FontId::proportional(12.0),
+                        ui.visuals().text_color(),
+                    );
+                }
+                if let Some((scol, asc)) = *sort_col
+                    && scol == idx
+                {
+                    paint_vector_triangle(
+                        ui.painter(),
+                        pos2((cell_rect.right() - 10.0).max(cell_rect.left() + 8.0), cell_rect.center().y),
+                        3.0,
+                        2.0,
+                        ui.visuals().weak_text_color(),
+                        !asc,
+                    );
+                }
+                if col.sortable && cell_resp.clicked() {
+                    *sort_col = match *sort_col {
+                        Some((sc, asc)) if sc == idx => Some((idx, !asc)),
+                        _ => Some((idx, true)),
+                    };
+                }
+                if let Some(tip) = col.tooltip {
+                    let resp = cell_resp.on_hover_text(tip);
+                    if let Some(ref mut menu_fn) = header_menu {
+                        resp.context_menu(|ui| menu_fn(ui));
+                    }
+                } else if let Some(ref mut menu_fn) = header_menu {
+                    cell_resp.context_menu(|ui| menu_fn(ui));
+                }
+                x += col_w;
+                if idx + 1 < columns.len() {
+                    ui.painter().vline(x, (hdr_rect.top() + 3.0)..=(hdr_rect.bottom() - 3.0), border);
+                }
+            }
+            if let Some(menu_fn) = header_menu {
+                hdr_resp.context_menu(menu_fn);
+            }
+
+            egui::ScrollArea::vertical()
+                .id_salt(id_salt)
+                .auto_shrink([false, false])
+                .min_scrolled_height(body_h)
+                .max_height(body_h)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if row_count == 0
+                        && let Some(hint) = empty_hint
+                    {
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), body_h),
+                            Layout::centered_and_justified(egui::Direction::TopDown),
+                            |ui| {
+                                ui.label(RichText::new(hint).weak().size(12.5));
+                            },
+                        );
+                    } else {
+                        let row_w = ui.available_width();
+                        for row in 0..row_count {
+                            draw_row(ui, row, &col_widths, row_w);
+                        }
+                    }
+                });
+        });
+}
+
+#[cfg(test)]
+mod widget_parity_tests {
+    use super::*;
+
+    #[test]
+    fn parses_minecraft_section_formatting_and_elides_cleanly() {
+        let spans = parse_mc_color_codes("§aHello §lWorld§r!");
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].text, "Hello ");
+        assert_eq!(spans[0].color, Some(Color32::from_rgb(0x55, 0xFF, 0x55)));
+        assert!(!spans[0].bold);
+        assert_eq!(spans[1].text, "World");
+        assert!(spans[1].bold);
+        assert_eq!(spans[2].text, "!");
+        assert!(!spans[2].bold);
+        assert_eq!(spans[2].color, None);
+
+        let long = "a\n\nb".repeat(120);
+        let (shown, elided) = collapse_double_newlines_and_elide(&long, 290);
+        assert!(elided);
+        assert!(!shown.contains("\n\n"));
+        assert_eq!(shown.chars().count(), 287);
+    }
+}
+

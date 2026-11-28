@@ -118,6 +118,12 @@ impl Artwork {
             ("bug", include_bytes!("../../assets/icons/bug.svg")),
             ("server", include_bytes!("../../assets/icons/server.svg")),
             ("datapacks", include_bytes!("../../assets/icons/datapacks.svg")),
+            ("coremods", include_bytes!("../../assets/icons/coremods.svg")),
+            ("status-linked", include_bytes!("../../assets/icons/status-linked.svg")),
+            (
+                "screenshot-placeholder",
+                include_bytes!("../../assets/icons/screenshot-placeholder.svg"),
+            ),
             ("discord", include_bytes!("../../assets/icons/discord.svg")),
             ("reddit-alien", include_bytes!("../../assets/icons/reddit-alien.svg")),
             ("matrix", include_bytes!("../../assets/icons/matrix.svg")),
@@ -154,6 +160,7 @@ impl Artwork {
                 "status-running",
                 include_bytes!("../../assets/icon-themes/status-running.png"),
             ),
+            ("unknown_server", include_bytes!("../../assets/icons/unknown_server.png")),
         ];
         for &(name, bytes) in PIXEL_GLYPHS {
             if let Ok(img) = image::load_from_memory(bytes) {

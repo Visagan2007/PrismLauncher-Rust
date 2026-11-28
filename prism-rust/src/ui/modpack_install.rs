@@ -17,9 +17,9 @@ use crate::curseforge::{self, FlameResolvedFile, FlameSearchItem, FlameVersion};
 use crate::ftb::{self, FtbManifest, FtbPack, FtbRelease};
 use crate::ftb_legacy::{self, LegacyFtbPack};
 use crate::instances::{
-    ArchiveKind, AtlAsset, AtlInstallOptions, FlameInstallOptions, FlameOrigin, FtbAppPack,
-    MrpackInstallOptions, MrpackOrigin, MrpackUpdateOptions, PreparedFlamePack, PreparedMrpack,
-    atlauncher_loader_choices, atlauncher_selected_mods, fetch_atlauncher_asset,
+    ArchiveKind, AtlAsset, AtlInstallOptions, FlameInstallOptions, FlameOrigin, FlameUpdateOptions,
+    FtbAppPack, MrpackInstallOptions, MrpackOrigin, MrpackUpdateOptions, PreparedFlamePack,
+    PreparedMrpack, atlauncher_loader_choices, atlauncher_selected_mods, fetch_atlauncher_asset,
 };
 use crate::instances::{FtbDownloads, FtbInstallOptions, ftb_curseforge_references};
 use crate::instances::{LegacyFtbInstallOptions, TechnicArchive, TechnicInstallOptions};
@@ -80,6 +80,22 @@ pub(super) struct ModrinthUpdate {
     pub source: ModrinthUpdateSource,
     pub keep_saves: bool,
     pub allow_missing_index: bool,
+}
+
+pub(super) enum FlameUpdateSource {
+    File(PathBuf),
+    Url(reqwest::Url),
+    Release {
+        project_id: u32,
+        file_id: u32,
+    },
+}
+
+pub(super) struct FlameUpdate {
+    pub instance: Instance,
+    pub project_id: Option<u32>,
+    pub source: FlameUpdateSource,
+    pub keep_saves: bool,
 }
 
 #[derive(Default)]
@@ -921,6 +937,31 @@ impl Launcher {
             let result = super::run_guarded(|| {
                 let enabled_optional = review.enabled_optional.into_iter().collect::<Vec<_>>();
                 Store::new(root).and_then(|store| {
+                    let managed = match target.origin {
+                        Some(ManagedOrigin::CurseForge(origin)) => Some(origin),
+                        _ => None,
+                    };
+                    let on_progress = |done, total| {
+                        progress.set(done as u64, total as u64);
+                    };
+                    if let Some(update) = &target.update {
+                        return store.update_flame_pack(
+                            &update.instance,
+                            review.pack,
+                            &review.files,
+                            FlameUpdateOptions {
+                                managed,
+                                enabled_optional: &enabled_optional,
+                                manual_files: &manual,
+                                skipped_blocked: &skipped,
+                                allow_untrusted: true,
+                                keep_saves: update.keep_saves,
+                                cancelled: Some(&cancelled),
+                                on_progress: Some(&on_progress),
+                            },
+                            |file| curseforge::download_file(file, &cancelled, |_, _| {}),
+                        );
+                    }
                     store.install_flame_pack(
                         review.pack,
                         &review.files,
@@ -928,18 +969,13 @@ impl Launcher {
                             name: Some(&target.name),
                             group: &target.group,
                             icon: &target.icon,
-                            managed: match target.origin {
-                                Some(ManagedOrigin::CurseForge(origin)) => Some(origin),
-                                _ => None,
-                            },
+                            managed,
                             enabled_optional: &enabled_optional,
                             manual_files: &manual,
                             skipped_blocked: &skipped,
                             allow_untrusted: true,
                             cancelled: Some(&cancelled),
-                            on_progress: Some(&|done, total| {
-                                progress.set(done as u64, total as u64);
-                            }),
+                            on_progress: Some(&on_progress),
                         },
                         |file| curseforge::download_file(file, &cancelled, |_, _| {}),
                     )
@@ -1242,6 +1278,71 @@ impl Launcher {
             });
             let _ = tx.send(Event::ModpackPrepared(
                 result.map(PreparedArchive::Modrinth),
+            ));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn start_flame_update(&mut self, ctx: &Context, update: FlameUpdate) {
+        let FlameUpdate {
+            instance,
+            project_id,
+            source,
+            keep_saves,
+        } = update;
+        let version_id = match &source {
+            FlameUpdateSource::Release { file_id, .. } => *file_id,
+            _ => 0,
+        };
+        let origin = project_id.map(|pid| {
+            ManagedOrigin::CurseForge(FlameOrigin {
+                project_id: pid,
+                version_id,
+            })
+        });
+        let trusted_source = matches!(&source, FlameUpdateSource::Release { .. });
+        let client = self.curseforge_client();
+        let target = InstallTarget {
+            name: instance.name.clone(),
+            group: instance.group.clone(),
+            icon: instance.icon.clone(),
+            origin,
+            trusted_source,
+            update: Some(UpdateTarget {
+                instance,
+                keep_saves,
+                allow_missing_index: true,
+            }),
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Progress::default());
+        self.modpack_install = Some(PackInstall {
+            target,
+            cancelled: cancelled.clone(),
+            progress: progress.clone(),
+            stage: InstallStage::Downloading,
+        });
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        thread::spawn(move || {
+            let result = super::run_guarded(|| {
+                let report = |done, total| progress.set(done, total);
+                match source {
+                    FlameUpdateSource::File(path) => Store::prepare_flame_pack(&path),
+                    FlameUpdateSource::Url(url) => archive_input::download_remote(&url, &cancelled, report)
+                        .and_then(|file| Store::prepare_flame_pack_file(file.into_file())),
+                    FlameUpdateSource::Release { project_id, file_id } => {
+                        let archive = client?.pack_archive(project_id, file_id)?;
+                        anyhow::ensure!(
+                            archive.download_url.is_some(),
+                            "This modpack is blocked for third-party launchers. Download it through CurseForge and import via Update From File."
+                        );
+                        let file = curseforge::download_file(&archive, &cancelled, report)?;
+                        Store::prepare_flame_pack_file(file)
+                    }
+                }
+            });
+            let _ = tx.send(Event::ModpackPrepared(
+                result.map(PreparedArchive::CurseForge),
             ));
             ctx.request_repaint();
         });

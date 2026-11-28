@@ -17,7 +17,8 @@ use crate::curseforge::{
 use crate::meta::MetaClient;
 
 use super::{
-    CONFIG, Instance, Store, initialize_instance, is_loader_version, read_config, safe_zip_path,
+    CONFIG, Instance, Store, components::update_profile_version_and_loader, copy_directory,
+    initialize_instance, is_loader_version, load_instance, read_config, safe_zip_path,
     validate_label,
 };
 
@@ -167,6 +168,17 @@ pub(crate) struct FlameInstallOptions<'a> {
     pub on_progress: Option<&'a dyn Fn(usize, usize)>,
 }
 
+pub(crate) struct FlameUpdateOptions<'a> {
+    pub managed: Option<FlameOrigin>,
+    pub enabled_optional: &'a [u32],
+    pub manual_files: &'a BTreeMap<u32, PathBuf>,
+    pub skipped_blocked: &'a [u32],
+    pub allow_untrusted: bool,
+    pub keep_saves: bool,
+    pub cancelled: Option<&'a AtomicBool>,
+    pub on_progress: Option<&'a dyn Fn(usize, usize)>,
+}
+
 struct InstallFile<'a> {
     metadata: &'a FlameResolvedFile,
     destination: PathBuf,
@@ -223,6 +235,7 @@ impl Store {
         }
         let game_dir = stage.path().join("minecraft");
         let mut destinations = BTreeSet::new();
+        let mut installed_rel = String::new();
         for (index, item) in install.into_iter().enumerate() {
             check_cancelled(options.cancelled)?;
             let mut source = match item.manual {
@@ -237,14 +250,222 @@ impl Store {
                 &mut destinations,
                 options.cancelled,
             )?;
+            installed_rel.push_str(&item.destination.to_string_lossy().replace('\\', "/"));
+            installed_rel.push('\n');
             if let Some(progress) = options.on_progress {
                 progress(index + 1, total);
             }
         }
+        fs::write(stage.path().join("flame/installed-files.txt"), installed_rel)?;
         check_cancelled(options.cancelled)?;
         let _lock = self.lock()?;
         check_cancelled(options.cancelled)?;
         self.commit(stage.path(), &name, options.group)
+    }
+
+    pub(crate) fn update_flame_pack(
+        &self,
+        instance: &Instance,
+        mut pack: PreparedFlamePack,
+        files: &[FlameResolvedFile],
+        options: FlameUpdateOptions<'_>,
+        mut fetch: impl FnMut(&FlameResolvedFile) -> Result<File>,
+    ) -> Result<Instance> {
+        check_cancelled(options.cancelled)?;
+        ensure!(
+            options.allow_untrusted || pack.untrusted_files().is_empty(),
+            "The CurseForge pack contains bundled mods that require approval"
+        );
+        let _lock = self.lock()?;
+        let source = self.checked_instance(instance)?;
+        let group = self.read_groups()?.group_for(&instance.id);
+        let original = load_instance(instance.id.clone(), source.clone(), group.clone())?;
+        let config = read_config(&source)?;
+        ensure!(
+            config
+                .get("ManagedPackType")
+                .is_none_or(|provider| matches!(provider.as_str(), "" | "flame")),
+            "The instance tracks a different modpack provider"
+        );
+        let old_project_str = config.get("ManagedPackID").unwrap_or_default();
+        if let Some(origin) = options.managed {
+            ensure!(
+                old_project_str.is_empty() || old_project_str == origin.project_id.to_string(),
+                "This update belongs to a different CurseForge project"
+            );
+        }
+
+        let install_opts = FlameInstallOptions {
+            name: Some(&original.name),
+            group: &group,
+            icon: &original.icon,
+            managed: options.managed,
+            enabled_optional: options.enabled_optional,
+            manual_files: options.manual_files,
+            skipped_blocked: options.skipped_blocked,
+            allow_untrusted: options.allow_untrusted,
+            cancelled: options.cancelled,
+            on_progress: options.on_progress,
+        };
+        let install = plan_files(&pack.manifest, files, &install_opts)?;
+        let loader = resolve_loader(&pack.manifest.minecraft, options.cancelled)?;
+
+        let replacement = self.stage()?;
+        copy_directory(&source, replacement.path())?;
+        check_cancelled(options.cancelled)?;
+
+        let game_name = original
+            .checked_game_dir()?
+            .file_name()
+            .context("Minecraft directory has no name")?
+            .to_owned();
+        let game_dir = replacement.path().join(game_name);
+        fs::create_dir_all(&game_dir)?;
+
+        let provenance = replacement.path().join("flame");
+        if provenance.is_dir() {
+            for inv_name in ["overrides.txt", "installed-files.txt"] {
+                let inv_path = provenance.join(inv_name);
+                if let Ok(content) = fs::read_to_string(&inv_path) {
+                    for rel in content.lines().filter(|l| !l.is_empty()) {
+                        if options.keep_saves
+                            && Path::new(rel)
+                                .components()
+                                .next()
+                                .and_then(|c| c.as_os_str().to_str())
+                                .is_some_and(|s| s.eq_ignore_ascii_case("saves"))
+                        {
+                            continue;
+                        }
+                        if let Ok(safe_rel) = relative_path(rel) {
+                            let target = game_dir.join(safe_rel);
+                            if target.is_file() {
+                                let _ = fs::remove_file(target);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&provenance);
+        }
+
+        fs::create_dir_all(&provenance)?;
+        fs::write(provenance.join(MANIFEST_NAME), &pack.raw)?;
+        let mut override_inv = String::new();
+        if pack.overrides_present {
+            for (relative, override_entry) in &pack.overrides {
+                check_cancelled(options.cancelled)?;
+                if options.keep_saves
+                    && relative
+                        .components()
+                        .next()
+                        .and_then(|c| c.as_os_str().to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("saves"))
+                {
+                    continue;
+                }
+                let target = game_dir.join(relative);
+                if override_entry.directory {
+                    fs::create_dir_all(target)?;
+                    continue;
+                }
+                fs::create_dir_all(
+                    target
+                        .parent()
+                        .context("CurseForge override has no parent")?,
+                )?;
+                let src = pack.archive.by_index(override_entry.archive_index)?;
+                let expected = src.size();
+                if target.exists() {
+                    let _ = fs::remove_file(&target);
+                }
+                let output = File::create_new(&target)?;
+                let size =
+                    copy_checked(src.take(expected.saturating_add(1)), output, options.cancelled)?;
+                ensure!(
+                    size == expected,
+                    "ZIP size mismatch for {}",
+                    relative.display()
+                );
+                override_inv.push_str(&relative.to_string_lossy().replace('\\', "/"));
+                override_inv.push('\n');
+            }
+        }
+        fs::write(provenance.join("overrides.txt"), override_inv)?;
+
+        let total = install.len();
+        if let Some(progress) = options.on_progress {
+            progress(0, total);
+        }
+        let mut destinations = BTreeSet::new();
+        let mut installed_rel = String::new();
+        for (index, item) in install.into_iter().enumerate() {
+            check_cancelled(options.cancelled)?;
+            if options.keep_saves
+                && item
+                    .destination
+                    .components()
+                    .next()
+                    .and_then(|c| c.as_os_str().to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("saves"))
+            {
+                continue;
+            }
+            let mut src = match item.manual {
+                Some(path) => open_manual_file(item.metadata, path),
+                None => fetch(item.metadata),
+            }
+            .with_context(|| format!("Acquire {}", item.metadata.file_name))?;
+            let existing = game_dir.join(&item.destination);
+            if existing.exists() {
+                let _ = fs::remove_file(&existing);
+            }
+            install_file(
+                &item,
+                &mut src,
+                &game_dir,
+                &mut destinations,
+                options.cancelled,
+            )?;
+            installed_rel.push_str(&item.destination.to_string_lossy().replace('\\', "/"));
+            installed_rel.push('\n');
+            if let Some(progress) = options.on_progress {
+                progress(index + 1, total);
+            }
+        }
+        fs::write(provenance.join("installed-files.txt"), installed_rel)?;
+
+        update_profile_version_and_loader(
+            replacement.path(),
+            &pack.manifest.minecraft.version,
+            loader.as_ref().map(|(uid, v)| (*uid, v.as_str())),
+        )?;
+        let retained_origin = options.managed.or_else(|| {
+            old_project_str
+                .parse::<u32>()
+                .ok()
+                .map(|project_id| FlameOrigin {
+                    project_id,
+                    version_id: 0,
+                })
+        });
+        write_pack_settings(
+            replacement.path(),
+            &original.name,
+            &pack.manifest,
+            retained_origin.as_ref(),
+        )?;
+        let updated = load_instance(
+            instance.id.clone(),
+            replacement.path().to_owned(),
+            original.group,
+        )?;
+        check_cancelled(options.cancelled)?;
+        self.replace_instance_stage(replacement.path(), &source, "CurseForge")?;
+        Ok(Instance {
+            path: source,
+            ..updated
+        })
     }
 }
 
@@ -1432,6 +1653,106 @@ mod tests {
         assert_eq!(config.get("ManagedPackID").as_deref(), Some(""));
         assert_eq!(config.get("ManagedPackName").as_deref(), Some("Fixture"));
         assert_eq!(config.get("ManagedPackVersionID").as_deref(), Some(""));
+        Ok(())
+    }
+
+    #[test]
+    fn updates_flame_pack_in_place_and_preserves_saves() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let v1_bytes = b"mod-v1";
+        let v2_bytes = b"mod-v2";
+        let f1 = resolved_file(101, "alpha-1.0.jar", Some("https://cdn.example/a1"), v1_bytes);
+        let f2 = resolved_file(102, "beta-2.0.jar", Some("https://cdn.example/b2"), v2_bytes);
+
+        let m1 = json!({
+            "manifestVersion": 1,
+            "manifestType": "minecraftModpack",
+            "minecraft": {"version": "1.20.1", "modLoaders": [{"id": "fabric-0.16.9", "primary": true}]},
+            "name": "FlamePack",
+            "version": "1.0.0",
+            "overrides": "overrides",
+            "files": [{"projectID": 10, "fileID": 101, "required": true}],
+        });
+        let m2 = json!({
+            "manifestVersion": 1,
+            "manifestType": "minecraftModpack",
+            "minecraft": {"version": "1.20.4", "modLoaders": [{"id": "fabric-0.16.14", "primary": true}]},
+            "name": "FlamePack",
+            "version": "2.0.0",
+            "overrides": "overrides",
+            "files": [{"projectID": 10, "fileID": 102, "required": true}],
+        });
+
+        let p1 = PreparedFlamePack::open(pack_archive(
+            &m1,
+            &[
+                ("overrides/config/old.cfg", "old"),
+                ("overrides/saves/MyWorld/level.dat", "keep-me"),
+            ],
+        )?)?;
+        let original = store.install_flame_pack(
+            p1,
+            &[f1],
+            FlameInstallOptions {
+                name: Some("FlamePack"),
+                group: "Curse",
+                icon: "flame",
+                managed: Some(FlameOrigin {
+                    project_id: 99,
+                    version_id: 1001,
+                }),
+                enabled_optional: &[],
+                manual_files: &BTreeMap::new(),
+                skipped_blocked: &[],
+                allow_untrusted: false,
+                cancelled: None,
+                on_progress: None,
+            },
+            |_| file_with(v1_bytes),
+        )?;
+        let game = original.game_dir();
+        assert!(game.join("mods/alpha-1.0.jar").is_file());
+        fs::write(game.join("mods/user-extra.jar"), b"user")?;
+
+        let p2 = PreparedFlamePack::open(pack_archive(
+            &m2,
+            &[
+                ("overrides/config/new.cfg", "new"),
+                ("overrides/saves/MyWorld/level.dat", "overwrite-attempt"),
+            ],
+        )?)?;
+        let updated = store.update_flame_pack(
+            &original,
+            p2,
+            &[f2],
+            FlameUpdateOptions {
+                managed: Some(FlameOrigin {
+                    project_id: 99,
+                    version_id: 2002,
+                }),
+                enabled_optional: &[],
+                manual_files: &BTreeMap::new(),
+                skipped_blocked: &[],
+                allow_untrusted: false,
+                keep_saves: true,
+                cancelled: None,
+                on_progress: None,
+            },
+            |_| file_with(v2_bytes),
+        )?;
+
+        assert_eq!(updated.id, original.id);
+        assert_eq!(updated.version, "1.20.4");
+        assert!(!game.join("mods/alpha-1.0.jar").exists());
+        assert!(game.join("mods/beta-2.0.jar").is_file());
+        assert_eq!(fs::read(game.join("mods/user-extra.jar"))?, b"user");
+        assert_eq!(fs::read_to_string(game.join("saves/MyWorld/level.dat"))?, "keep-me");
+        assert!(!game.join("config/old.cfg").exists());
+        assert_eq!(fs::read_to_string(game.join("config/new.cfg"))?, "new");
+        let managed = updated.managed_pack()?.unwrap();
+        assert_eq!(managed.version_id, "2002");
+        assert_eq!(managed.version_name, "2.0.0");
         Ok(())
     }
 

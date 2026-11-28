@@ -24,9 +24,12 @@ use super::assets_libs::{
 };
 use super::custom_commands::LaunchCommands;
 use super::launch::{
-    GameProcessState, append_target_arguments, expand_values, java_compatibility_warning, launch,
-    read_game_output, resolve_launch_target, run_game, server_address,
+    DISCORD_DETECTION_ARG, GameProcessState, append_target_arguments, discord_detection_jvm_arg,
+    expand_values, graphical_java_executable, java_compatibility_warning,
+    java_executable_with_path, launch, read_game_output, resolve_launch_target, run_game,
+    select_launch_java_with, server_address,
 };
+use super::DEFAULT_JAVA_EXECUTABLE;
 use super::loaders::{
     direct_loader_infos_from_entries, enrich_loader_versions_with_meta, fetch_manifest,
     filter_forge_versions, launch_manifest, liteloader_infos_from_manifest, loader_versions,
@@ -298,6 +301,7 @@ fn main() -> std::io::Result<()> {
             "-Xmx2048m",
             "-cp",
             classpath.to_str().unwrap(),
+            DISCORD_DETECTION_ARG,
             "fixture.Minecraft",
             "--username",
             "Fixture",
@@ -1094,4 +1098,274 @@ fn loader_version_details_extracts_metadata_and_enriches_from_meta() {
     assert_eq!(merged[0].release_time, "2026-09-16T08:00:00+00:00");
     assert_eq!(merged[0].kind, "release");
     assert_eq!(merged[1].version, "26.3.0.117");
+}
+
+#[test]
+fn windows_java_executable_prefers_javaw_when_available() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let jdk = temp.path().join("jdk");
+    let bin = jdk.join("bin");
+    fs::create_dir_all(&bin)?;
+
+    #[cfg(windows)]
+    {
+        let java_exe = bin.join("java.exe");
+        let javaw_exe = bin.join("javaw.exe");
+        fs::write(&java_exe, b"java")?;
+        fs::write(&javaw_exe, b"javaw")?;
+        let canonical_javaw = javaw_exe.canonicalize()?;
+
+        let only_java_dir = temp.path().join("only_java");
+        fs::create_dir_all(&only_java_dir)?;
+        let only_java = only_java_dir.join("java.exe");
+        fs::write(&only_java, b"java")?;
+
+        let custom_dir = temp.path().join("custom");
+        fs::create_dir_all(&custom_dir)?;
+        let recorder = custom_dir.join("java-recorder.exe");
+        fs::write(&recorder, b"recorder")?;
+        fs::write(custom_dir.join("javaw.exe"), b"javaw")?;
+
+        assert_eq!(
+            java_executable_with_path("", None)?,
+            Path::new(DEFAULT_JAVA_EXECUTABLE)
+        );
+        assert_eq!(DEFAULT_JAVA_EXECUTABLE, "javaw");
+        assert_eq!(
+            java_executable_with_path("", Some(bin.as_os_str()))?,
+            canonical_javaw
+        );
+        assert_eq!(
+            java_executable_with_path("", Some(only_java_dir.as_os_str()))?,
+            Path::new("java")
+        );
+        assert_eq!(
+            java_executable_with_path("java", Some(bin.as_os_str()))?,
+            canonical_javaw
+        );
+        assert_eq!(
+            java_executable_with_path("JAVA.EXE", Some(bin.as_os_str()))?,
+            canonical_javaw
+        );
+        assert_eq!(
+            java_executable_with_path("javaw", Some(bin.as_os_str()))?,
+            canonical_javaw
+        );
+        assert_eq!(
+            java_executable_with_path("JAVAW.EXE", Some(bin.as_os_str()))?,
+            canonical_javaw
+        );
+
+        let mixed_path = std::env::join_paths([&only_java_dir, &bin])?;
+        assert_eq!(
+            java_executable_with_path("", Some(&mixed_path))?,
+            Path::new("java")
+        );
+        assert_eq!(
+            java_executable_with_path("java", Some(&mixed_path))?,
+            Path::new("java")
+        );
+        assert_eq!(
+            java_executable_with_path("javaw", Some(&mixed_path))?,
+            Path::new("java")
+        );
+        assert_eq!(
+            java_executable_with_path("javaw", Some(only_java_dir.as_os_str()))?,
+            Path::new("java")
+        );
+
+        assert_eq!(
+            graphical_java_executable(java_exe.clone()),
+            javaw_exe
+        );
+        assert_eq!(
+            graphical_java_executable(recorder.clone()),
+            recorder
+        );
+        assert_eq!(
+            java_executable_with_path(jdk.to_str().unwrap(), None)?,
+            canonical_javaw
+        );
+        assert_eq!(
+            java_executable_with_path(java_exe.to_str().unwrap(), None)?,
+            canonical_javaw
+        );
+        assert_eq!(
+            java_executable_with_path(bin.join("JAVA.EXE").to_str().unwrap(), None)?,
+            canonical_javaw
+        );
+        assert_eq!(
+            java_executable_with_path(only_java.to_str().unwrap(), None)?,
+            only_java.canonicalize()?
+        );
+        assert_eq!(
+            java_executable_with_path(recorder.to_str().unwrap(), None)?,
+            recorder.canonicalize()?
+        );
+
+        fs::remove_file(&javaw_exe)?;
+        assert_eq!(
+            java_executable_with_path(jdk.to_str().unwrap(), None)?,
+            java_exe.canonicalize()?
+        );
+    }
+
+    #[cfg(not(windows))]
+    {
+        let java_bin = bin.join("java");
+        fs::write(&java_bin, b"java")?;
+        assert_eq!(DEFAULT_JAVA_EXECUTABLE, "java");
+        assert_eq!(
+            java_executable_with_path("", Some(bin.as_os_str()))?,
+            Path::new("java")
+        );
+        assert_eq!(
+            java_executable_with_path("java", Some(bin.as_os_str()))?,
+            Path::new("java")
+        );
+        assert_eq!(
+            java_executable_with_path(jdk.to_str().unwrap(), None)?,
+            java_bin.canonicalize()?
+        );
+        assert_eq!(
+            graphical_java_executable(java_bin.clone()),
+            java_bin
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn select_launch_java_upgrades_discovered_java_to_sibling_javaw() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let bin = temp.path().join("bin");
+    fs::create_dir_all(&bin)?;
+    let java_exe = bin.join("java.exe");
+    let javaw_exe = bin.join("javaw.exe");
+    fs::write(&java_exe, b"java")?;
+    fs::write(&javaw_exe, b"javaw")?;
+
+    let settings = LaunchSettings {
+        java: temp.path().join("missing.exe").to_string_lossy().into_owned(),
+        min_mb: 512,
+        max_mb: 1024,
+        jvm_args: String::new(),
+        ignore_java_compatibility: false,
+        java_search_root: Some(temp.path().to_owned()),
+        autodownload_java: false,
+        target: None,
+        commands: LaunchCommands::default(),
+        environment: BTreeMap::new(),
+        demo: false,
+        window_size: None,
+        window_maximized: false,
+    };
+    let cancelled = AtomicBool::new(false);
+    let selected = select_launch_java_with(
+        Path::new(&settings.java),
+        21,
+        &settings,
+        &cancelled,
+        &|_| {},
+        |_, _| {
+            vec![crate::java_detector::JavaRuntime {
+                path: java_exe.clone(),
+                version: "21.0.5".into(),
+                major_version: 21,
+                arch: "amd64".into(),
+                vendor: "Fixture".into(),
+            }]
+        },
+        |_, _| Ok(None),
+        |executable, required, _| {
+            if executable.ends_with("missing.exe") {
+                bail!("missing")
+            }
+            Ok(super::launch::LaunchJava {
+                executable: executable.to_path_buf(),
+                platform: Platform {
+                    name: "windows",
+                    arch: "amd64".into(),
+                    version: "10.0".into(),
+                },
+                major_version: required,
+                bits: Some(64),
+            })
+        },
+    )?;
+    assert_eq!(selected.executable, javaw_exe);
+    Ok(())
+}
+
+#[test]
+fn discord_detection_flag_only_added_when_main_class_signature_is_missing() {
+    let empty: [String; 0] = [];
+    let empty_os: [std::ffi::OsString; 0] = [];
+    assert_eq!(
+        discord_detection_jvm_arg(
+            &empty,
+            &empty,
+            &empty_os,
+            "net.minecraft.client.main.Main",
+            &empty,
+        ),
+        None
+    );
+
+    for main_class in [
+        "net.fabricmc.loader.impl.launch.knot.KnotClient",
+        "org.quiltmc.loader.impl.launch.knot.KnotClient",
+        "cpw.mods.bootstraplauncher.BootstrapLauncher",
+        "net.minecraft.launchwrapper.Launch",
+        "prismrust.legacy.LegacyApplet",
+    ] {
+        assert_eq!(
+            discord_detection_jvm_arg(&empty, &empty, &empty_os, main_class, &empty),
+            Some("-Ddiscordfix=net.minecraft.client.main.Main"),
+            "{main_class}"
+        );
+    }
+
+    assert_eq!(
+        discord_detection_jvm_arg(
+            &["-Ddiscordfix=net.minecraft.client.main.Main".into()],
+            &empty,
+            &empty_os,
+            "net.fabricmc.loader.impl.launch.knot.KnotClient",
+            &empty,
+        ),
+        None
+    );
+    assert_eq!(
+        discord_detection_jvm_arg(
+            &empty,
+            &["-Dcustom=net.minecraft.client.main.Main".into()],
+            &empty_os,
+            "net.fabricmc.loader.impl.launch.knot.KnotClient",
+            &empty,
+        ),
+        None
+    );
+    assert_eq!(
+        discord_detection_jvm_arg(
+            &empty,
+            &empty,
+            &[std::ffi::OsString::from("-Dloader=net.minecraft.client.main.Main")],
+            "cpw.mods.bootstraplauncher.BootstrapLauncher",
+            &empty,
+        ),
+        None
+    );
+    assert_eq!(
+        discord_detection_jvm_arg(
+            &empty,
+            &empty,
+            &empty_os,
+            "net.minecraft.launchwrapper.Launch",
+            &["--mainClass=net.minecraft.client.main.Main".into()],
+        ),
+        None
+    );
 }

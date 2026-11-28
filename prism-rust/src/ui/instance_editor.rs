@@ -1,5 +1,27 @@
 use super::*;
 
+mod log;
+mod notes;
+mod other_logs;
+mod resources;
+mod screenshots;
+mod servers;
+mod settings;
+mod version;
+mod worlds;
+
+#[derive(Default)]
+pub(super) struct EditInstanceState {
+    pub(super) confirm_log_upload: Option<log::PendingLogUpload>,
+    pub(super) screenshots_upload_active: bool,
+    pub(super) version_page: version::VersionPageState,
+    pub(super) resource_page: resources::ResourcesPageState,
+    pub(super) worlds_page: worlds::WorldsPageState,
+    pub(super) servers_page: servers::ServersPageState,
+    pub(super) screenshots_page: screenshots::ScreenshotsPageState,
+    pub(super) settings_page: settings::SettingsPageState,
+}
+
 pub(super) struct NotesDraft {
     pub(super) saved: String,
     pub(super) text: String,
@@ -24,13 +46,16 @@ impl NotesDraft {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-
 pub(super) enum EditPage {
     Log,
     Version,
     ManagedPack,
     Mods,
+    CoreMods,
+    NilMods,
     ResourcePacks,
+    DataPacks,
+    TexturePacks,
     ShaderPacks,
     Notes,
     Worlds,
@@ -40,1299 +65,557 @@ pub(super) enum EditPage {
     OtherLogs,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct InstancePageTraits {
+    has_forge: bool,
+    mc_pre_1_6: bool,
+    has_nilmods_dir: bool,
+    global_data_packs: bool,
+    has_texturepacks_trait: bool,
+}
 
+impl InstancePageTraits {
+    fn inspect(instance: &Instance) -> Self {
+        let mut has_forge = false;
+        let mut mc_pre_1_6 = false;
+        let mut has_texturepacks_trait = false;
+        if let Ok(raw) = fs::read_to_string(instance.path.join("mmc-pack.json"))
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(components) = val.get("components").and_then(|v| v.as_array())
+        {
+            for comp in components {
+                let uid = comp.get("uid").and_then(|v| v.as_str()).unwrap_or_default();
+                let ver = comp.get("version").and_then(|v| v.as_str()).unwrap_or_default();
+                if uid == "net.minecraftforge" {
+                    has_forge = true;
+                }
+                if uid == "net.minecraft" {
+                    mc_pre_1_6 = is_legacy_pre_1_6_mc(ver);
+                }
+            }
+        }
+        let mc_patch_path = instance.path.join("patches/net.minecraft.json");
+        if let Ok(raw) = fs::read_to_string(&mc_patch_path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            if let Some(release_time) = val.get("releaseTime").and_then(|v| v.as_str())
+                && release_time < "2013-07-01"
+            {
+                mc_pre_1_6 = true;
+            }
+            if let Some(traits) = val.get("+traits").and_then(|v| v.as_array())
+                && traits.iter().any(|t| t.as_str() == Some("texturepacks"))
+            {
+                has_texturepacks_trait = true;
+            }
+        }
+        if mc_pre_1_6 {
+            has_texturepacks_trait = true;
+        }
+        let global_data_packs = fs::read_to_string(instance.path.join("instance.cfg"))
+            .ok()
+            .is_some_and(|cfg| {
+                cfg.lines()
+                    .any(|line| line.trim() == "GlobalDataPacksEnabled=true")
+            });
+        let has_nilmods_dir = instance.game_dir().join("nilmods").is_dir();
+
+        Self {
+            has_forge,
+            mc_pre_1_6,
+            has_nilmods_dir,
+            global_data_packs,
+            has_texturepacks_trait,
+        }
+    }
+}
+
+fn is_legacy_pre_1_6_mc(ver: &str) -> bool {
+    let v = ver.trim();
+    if v.starts_with('b') || v.starts_with('a') || v.starts_with('c') || v.starts_with("inf") || v.starts_with("rd-") {
+        return true;
+    }
+    matches!(
+        v.split('.').take(2).collect::<Vec<_>>().as_slice(),
+        ["1", "0" | "1" | "2" | "3" | "4" | "5"]
+    )
+}
+
+impl EditPage {
+    pub(super) const ALL: [EditPage; 16] = [
+        EditPage::Log,
+        EditPage::Version,
+        EditPage::ManagedPack,
+        EditPage::Mods,
+        EditPage::CoreMods,
+        EditPage::NilMods,
+        EditPage::ResourcePacks,
+        EditPage::DataPacks,
+        EditPage::TexturePacks,
+        EditPage::ShaderPacks,
+        EditPage::Notes,
+        EditPage::Worlds,
+        EditPage::Servers,
+        EditPage::Screenshots,
+        EditPage::Settings,
+        EditPage::OtherLogs,
+    ];
+
+    fn display_name(self, managed: Option<&ManagedPackEditor>) -> &'static str {
+        match self {
+            EditPage::Log => "Minecraft Log",
+            EditPage::Version => "Version",
+            EditPage::ManagedPack => match managed.map(|m| m.provider()) {
+                Some("flame") => "CurseForge",
+                _ => "Modrinth",
+            },
+            EditPage::Mods => "Mods",
+            EditPage::CoreMods => "Core Mods",
+            EditPage::NilMods => "Nilmods",
+            EditPage::ResourcePacks => "Resource Packs",
+            EditPage::DataPacks => "Data Packs",
+            EditPage::TexturePacks => "Texture Packs",
+            EditPage::ShaderPacks => "Shader Packs",
+            EditPage::Notes => "Notes",
+            EditPage::Worlds => "Worlds",
+            EditPage::Servers => "Servers",
+            EditPage::Screenshots => "Screenshots",
+            EditPage::Settings => "Settings",
+            EditPage::OtherLogs => "Other Logs",
+        }
+    }
+
+    fn icon_key(self, managed: Option<&ManagedPackEditor>) -> &'static str {
+        match self {
+            EditPage::Log | EditPage::OtherLogs => "log",
+            EditPage::Version => "star",
+            EditPage::ManagedPack => match managed.map(|m| m.provider()) {
+                Some("flame") => "flame",
+                _ => "modrinth",
+            },
+            EditPage::Mods => "loadermods",
+            EditPage::CoreMods | EditPage::NilMods => "coremods",
+            EditPage::ResourcePacks | EditPage::DataPacks | EditPage::TexturePacks => "resourcepacks",
+            EditPage::ShaderPacks => "shaderpacks",
+            EditPage::Notes => "notes",
+            EditPage::Worlds => "worlds",
+            EditPage::Servers => "server",
+            EditPage::Screenshots => "screenshots",
+            EditPage::Settings => "settings",
+        }
+    }
+
+    fn help_page(self, managed: Option<&ManagedPackEditor>) -> &'static str {
+        match self {
+            EditPage::Log => "Minecraft-Logs",
+            EditPage::Version => "Instance-Version",
+            EditPage::ManagedPack => match managed.map(|m| m.provider()) {
+                Some("flame") => "curseforge-managed-pack",
+                _ => "modrinth-managed-pack",
+            },
+            EditPage::Mods => "Loader-mods",
+            EditPage::CoreMods => "Core-mods",
+            EditPage::NilMods => "Nilmods",
+            EditPage::ResourcePacks => "Resource-packs",
+            EditPage::DataPacks => "Data-packs",
+            EditPage::TexturePacks => "Texture-packs",
+            EditPage::ShaderPacks => "shader-packs",
+            EditPage::Notes => "Notes",
+            EditPage::Worlds => "Worlds",
+            EditPage::Servers => "Servers-management",
+            EditPage::Screenshots => "Screenshots-management",
+            EditPage::Settings => "Instance-settings",
+            EditPage::OtherLogs => "Other-Logs",
+        }
+    }
+
+    fn should_display(self, traits: &InstancePageTraits, has_managed_pack: bool) -> bool {
+        match self {
+            EditPage::ManagedPack => has_managed_pack,
+            EditPage::CoreMods => traits.has_forge && traits.mc_pre_1_6,
+            EditPage::NilMods => traits.has_nilmods_dir,
+            EditPage::DataPacks => traits.global_data_packs,
+            EditPage::TexturePacks => traits.has_texturepacks_trait,
+            _ => true,
+        }
+    }
+}
+
+pub(super) fn compute_page_container_heights(body_height: f32, header_used: f32) -> (f32, f32, f32) {
+    let container_height = body_height.max(364.0);
+    let footer_block_h = 38.0;
+    let page_height = (container_height - header_used - footer_block_h).max(160.0);
+    (container_height, footer_block_h, page_height)
+}
 
 impl Launcher {
+    pub(super) fn finish_edit_instance_close(&mut self, instance: &Instance, notes: &mut NotesDraft) -> bool {
+        if self.editor_page_state.screenshots_upload_active {
+            self.flash = "Wait for the screenshot upload to finish before closing.".into();
+            return false;
+        }
+        if notes.dirty() && !self.save_notes(instance, notes) {
+            return false;
+        }
+        self.editor_page_state.servers_page.flush_pending();
+        if let Some(err) = self
+            .editor_page_state
+            .settings_page
+            .flush_pending(&self.store)
+        {
+            self.show_error(err);
+        }
+        true
+    }
+
     pub(super) fn edit(
         &mut self,
         ui: &mut Ui,
         instance: &Instance,
         page: &mut EditPage,
         notes: &mut NotesDraft,
-        _body_height: f32,
+        body_height: f32,
     ) -> bool {
         if !self.io_cache.is_empty() {
             self.io_cache.prune_stale(Instant::now());
         }
-        let content_height = (ui.available_height() - 48.0).max(100.0);
+        let traits = InstancePageTraits::inspect(instance);
+        let has_managed = self.managed_pack.is_some();
+        if !page.should_display(&traits, has_managed) {
+            *page = EditPage::Log;
+        }
+
+        let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
+        let (base_bg, _) = Self::prism_base_colors(ui.visuals());
+        let frame_border = ui.visuals().widgets.noninteractive.bg_stroke;
+        let container_height = body_height.max(364.0);
         let mut close_dialog = false;
 
         ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), content_height),
+            vec2(ui.available_width(), container_height),
             Layout::left_to_right(Align::Min),
             |ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(148.0);
-                    ui.set_max_width(148.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("editor_sidebar_scroll")
-                        .auto_shrink([false, false])
-                        .max_height(content_height)
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_width(144.0);
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                let sections = [
-                                    (EditPage::Log, "Minecraft Log", "log"),
-                                    (EditPage::Version, "Version", "star"),
-                                    (EditPage::ManagedPack, "Managed Pack", "modrinth"),
-                                    (EditPage::Mods, "Mods", "loadermods"),
-                                    (EditPage::ResourcePacks, "Resource Packs", "resourcepacks"),
-                                    (EditPage::ShaderPacks, "Shader Packs", "shaderpacks"),
-                                    (EditPage::Notes, "Notes", "notes"),
-                                    (EditPage::Worlds, "Worlds", "worlds"),
-                                    (EditPage::Servers, "Servers", "server"),
-                                    (EditPage::Screenshots, "Screenshots", "screenshots"),
-                                    (EditPage::Settings, "Settings", "settings"),
-                                    (EditPage::OtherLogs, "Other Logs", "log"),
-                                ];
-                                for (section, label, icon_key) in sections {
-                                    if section == EditPage::ManagedPack && self.managed_pack.is_none() {
-                                        continue;
-                                    }
-                                    let is_selected = *page == section;
-                                    let (rect, resp) = ui.allocate_exact_size(vec2(144.0, 28.0), Sense::click());
-                                    if is_selected {
-                                        let fill = if resp.hovered() {
-                                            Color32::from_rgb(55, 145, 128)
-                                        } else {
-                                            Color32::from_rgb(45, 128, 112)
-                                        };
-                                        ui.painter().rect_filled(rect, 4.0, fill);
-                                    } else if resp.hovered() {
-                                        ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(56, 56, 56));
-                                    }
+                ui.spacing_mut().item_spacing.x = 8.0;
+                const PAGE_LIST_WIDTH: f32 = 132.0;
+                const PAGE_ROW_HEIGHT: f32 = 32.0;
 
-                                    if let Some(tex) = self.artwork.glyphs.get(icon_key) {
+                egui::Frame::new()
+                    .fill(base_bg)
+                    .stroke(frame_border)
+                    .corner_radius(0.0)
+                    .inner_margin(Margin::same(1))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            let inner_w = PAGE_LIST_WIDTH - 4.0;
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.set_min_height((container_height - 4.0).max(360.0));
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("editor_sidebar_scroll")
+                                .auto_shrink([false, false])
+                                .max_height((container_height - 4.0).max(360.0))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    for section in EditPage::ALL {
+                                        if !section.should_display(&traits, has_managed) {
+                                            continue;
+                                        }
+                                        let is_selected = *page == section;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            vec2(inner_w, PAGE_ROW_HEIGHT),
+                                            Sense::click(),
+                                        );
+                                        let painter = ui.painter().with_clip_rect(rect);
+                                        if is_selected {
+                                            painter.rect_filled(rect, 0.0, highlight_bg);
+                                        } else if resp.hovered() {
+                                            painter.rect_filled(
+                                                rect,
+                                                0.0,
+                                                ui.visuals().widgets.hovered.bg_fill,
+                                            );
+                                        }
                                         let icon_rect = egui::Rect::from_min_size(
-                                            pos2(rect.left() + 6.0, rect.center().y - 8.0),
-                                            vec2(16.0, 16.0),
+                                            pos2(rect.left() + 4.0, rect.center().y - 12.0),
+                                            vec2(24.0, 24.0),
                                         );
-                                        ui.painter().image(
-                                            tex.id(),
-                                            icon_rect,
-                                            egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                                            Color32::WHITE,
+                                        if section == EditPage::Version {
+                                            ui.allocate_new_ui(
+                                                egui::UiBuilder::new().max_rect(icon_rect),
+                                                |ui| {
+                                                    self.artwork.instance_icon(
+                                                        ui,
+                                                        &self.store.root,
+                                                        &instance.icon,
+                                                        24.0,
+                                                    );
+                                                },
+                                            );
+                                        } else if let Some(texture) =
+                                            self.artwork.glyphs.get(section.icon_key(self.managed_pack.as_ref()))
+                                        {
+                                            painter.image(
+                                                texture.id(),
+                                                icon_rect,
+                                                egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                        let text_color = if is_selected {
+                                            highlight_fg
+                                        } else {
+                                            ui.visuals().text_color()
+                                        };
+                                        painter.text(
+                                            pos2(rect.left() + 32.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            section.display_name(self.managed_pack.as_ref()),
+                                            FontId::proportional(12.5),
+                                            text_color,
                                         );
+                                        if resp.clicked() && *page != section {
+                                            if *page == EditPage::Notes && notes.dirty() {
+                                                let _ = self.save_notes(instance, notes);
+                                            }
+                                            *page = section;
+                                        }
                                     }
-
-                                    let text_color = if is_selected || resp.hovered() {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::from_gray(210)
-                                    };
-                                    ui.painter().text(
-                                        pos2(rect.left() + 28.0, rect.center().y),
-                                        Align2::LEFT_CENTER,
-                                        label,
-                                        FontId::proportional(12.0),
-                                        text_color,
-                                    );
-                                    if resp.clicked() {
-                                        *page = section;
-                                    }
-                                }
-                            });
+                                });
                         });
-                });
-                ui.add_space(6.0);
-                vertical_separator(ui, content_height);
-                ui.add_space(6.0);
+                    });
+
+                let right_width = (ui.available_width() - 8.0).max(240.0);
+                let content_w = (right_width - 8.0).max(220.0);
                 ui.vertical(|ui| {
-                    let right_width = (ui.available_width() - 4.0).max(100.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     ui.set_width(right_width);
                     ui.set_max_width(right_width);
-                    match page {
-                        EditPage::Version => self.editor_version_tab(ui, instance, content_height),
-                        EditPage::ManagedPack => self.managed_pack_page(ui, instance),
-                        EditPage::Log => self.editor_log_tab(ui, instance, content_height),
-                        EditPage::Mods => self.editor_mods_tab(ui, instance, content_height),
-                        EditPage::ResourcePacks => {
-                            self.editor_packs_tab(ui, instance, "Resource Packs", "resourcepacks", "zip", content_height)
-                        }
-                        EditPage::ShaderPacks => {
-                            self.editor_packs_tab(ui, instance, "Shader Packs", "shaderpacks", "zip", content_height)
-                        }
-                        EditPage::Notes => self.editor_notes_tab(ui, instance, notes, content_height),
-                        EditPage::Worlds => self.worlds_page(ui, instance),
-                        EditPage::Servers => self.editor_servers_tab(ui, instance, content_height),
-                        EditPage::Screenshots => self.editor_screenshots_tab(ui, instance, content_height),
-                        EditPage::Settings => self.editor_settings_tab(ui, instance, content_height),
-                        EditPage::OtherLogs => self.editor_other_logs_tab(ui, instance, content_height),
+                    let right_top = ui.cursor().top();
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(page.display_name(self.managed_pack.as_ref()))
+                            .size(15.5)
+                            .strong(),
+                    );
+                    ui.add_space(6.0);
+
+                    let header_used = (ui.cursor().top() - right_top).max(28.0);
+                    let (_, _, page_height) =
+                        compute_page_container_heights(container_height, header_used);
+                    ui.allocate_ui_with_layout(
+                        vec2(content_w, page_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_min_height(page_height);
+                            ui.set_max_height(page_height);
+                            ui.set_width(content_w);
+                            ui.set_max_width(content_w);
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            match page {
+                                EditPage::Log => {
+                                    self.editor_log_tab(ui, instance, content_w, page_height);
+                                }
+                                EditPage::Notes => {
+                                    self.editor_notes_tab(ui, instance, notes, content_w, page_height);
+                                }
+                                EditPage::OtherLogs => {
+                                    self.editor_other_logs_tab(ui, instance, content_w, page_height);
+                                }
+                                EditPage::Version => {
+                                    self.editor_version_tab(ui, instance, content_w, page_height);
+                                }
+                                EditPage::ManagedPack => {
+                                    self.managed_pack_page_framed(ui, instance, content_w, page_height);
+                                }
+                                EditPage::Mods => {
+                                    self.editor_resources_tab(
+                                        ui,
+                                        instance,
+                                        crate::instances::resources::ResourceKind::Mods,
+                                        None,
+                                        content_w,
+                                        page_height,
+                                    );
+                                }
+                                EditPage::CoreMods => {
+                                    self.editor_resources_tab(
+                                        ui,
+                                        instance,
+                                        crate::instances::resources::ResourceKind::CoreMods,
+                                        None,
+                                        content_w,
+                                        page_height,
+                                    );
+                                }
+                                EditPage::NilMods => {
+                                    self.editor_resources_tab(
+                                        ui,
+                                        instance,
+                                        crate::instances::resources::ResourceKind::NilMods,
+                                        None,
+                                        content_w,
+                                        page_height,
+                                    );
+                                }
+                                EditPage::ResourcePacks => {
+                                    self.editor_resources_tab(
+                                        ui,
+                                        instance,
+                                        crate::instances::resources::ResourceKind::ResourcePacks,
+                                        None,
+                                        content_w,
+                                        page_height,
+                                    );
+                                }
+                                EditPage::DataPacks => {
+                                    self.editor_resources_tab(
+                                        ui,
+                                        instance,
+                                        crate::instances::resources::ResourceKind::DataPacks,
+                                        None,
+                                        content_w,
+                                        page_height,
+                                    );
+                                }
+                                EditPage::TexturePacks => {
+                                    self.editor_resources_tab(
+                                        ui,
+                                        instance,
+                                        crate::instances::resources::ResourceKind::TexturePacks,
+                                        None,
+                                        content_w,
+                                        page_height,
+                                    );
+                                }
+                                EditPage::ShaderPacks => {
+                                    self.editor_resources_tab(
+                                        ui,
+                                        instance,
+                                        crate::instances::resources::ResourceKind::ShaderPacks,
+                                        None,
+                                        content_w,
+                                        page_height,
+                                    );
+                                }
+                                EditPage::Worlds => {
+                                    self.editor_worlds_tab(ui, instance, content_w, page_height);
+                                }
+                                EditPage::Servers => {
+                                    self.editor_servers_tab(ui, instance, content_w, page_height);
+                                }
+                                EditPage::Screenshots => {
+                                    self.editor_screenshots_tab(ui, instance, content_w, page_height);
+                                }
+                                EditPage::Settings => {
+                                    self.editor_settings_tab(ui, instance, content_w, page_height);
+                                }
+                            }
+                        },
+                    );
+
+                    ui.add_space(6.0);
+                    let is_running = self.launcher_cancel.is_some();
+                    if is_running
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+                    {
+                        self.act(ui.ctx(), Action::Kill);
                     }
+                    ui.allocate_ui_with_layout(
+                        vec2(content_w, 24.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_width(content_w);
+                            ui.set_max_width(content_w);
+                            ui.spacing_mut().button_padding = vec2(10.0, 3.0);
+                            if ui.add(egui::Button::new("Help").min_size(vec2(74.0, 24.0))).clicked() {
+                                let slug = page.help_page(self.managed_pack.as_ref());
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                                    "https://prismlauncher.org/wiki/help-pages/{slug}/"
+                                )));
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.spacing_mut().button_padding = vec2(10.0, 3.0);
+                                if ui
+                                    .add(egui::Button::new("Close").min_size(vec2(74.0, 24.0)))
+                                    .clicked()
+                                {
+                                    close_dialog = self.finish_edit_instance_close(instance, notes);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        is_running,
+                                        egui::Button::new("Kill").min_size(vec2(74.0, 24.0)),
+                                    )
+                                    .on_hover_text("Kill the running instance (Ctrl+K)")
+                                    .clicked()
+                                {
+                                    self.act(ui.ctx(), Action::Kill);
+                                }
+                                if is_running
+                                    && ui
+                                        .add(egui::Button::new("Restart").min_size(vec2(74.0, 24.0)))
+                                        .on_hover_text("Stop and immediately relaunch this instance")
+                                        .clicked()
+                                {
+                                    self.restart_queued = Some(instance.clone());
+                                    if let Some(cancelled) = &self.launcher_cancel {
+                                        cancelled.store(true, Ordering::Relaxed);
+                                        self.flash = "Restarting Minecraft…".into();
+                                    }
+                                }
+                                let launch_id = format!("instance_window_launch_{}", instance.id);
+                                let launch_clicked = widgets::menu_split_button(
+                                    ui,
+                                    &launch_id,
+                                    "Launch",
+                                    86.0,
+                                    24.0,
+                                    !is_running,
+                                    true,
+                                    |ui| {
+                                        self.launch_menu(ui, instance.clone());
+                                    },
+                                );
+                                if launch_clicked {
+                                    self.launch(ui.ctx(), instance.clone());
+                                }
+                            });
+                        },
+                    );
+                    ui.add_space(6.0);
                 });
             },
         );
 
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            if ui.button("Help").clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(WIKI));
+        if let Some(pending) = self.editor_page_state.confirm_log_upload.clone() {
+            let decision = egui::Modal::new(Id::new("confirm_log_upload_modal"))
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(380.0);
+                    ui.heading("Confirm Upload");
+                    ui.separator();
+                    ui.label(format!(
+                        "You are about to upload \"{}\" to mclo.gs.\nThis link will be public; anyone with the link will be able to read it.\n\nAre you sure?",
+                        pending.title
+                    ));
+                    widgets::dialog_buttons(ui, |ui| {
+                        let yes = ui.button("Yes").clicked();
+                        let no = ui.button("No").clicked();
+                        (yes, no)
+                    })
+                });
+            if decision.inner.0 {
+                self.editor_page_state.confirm_log_upload = None;
+                self.start_log_upload(ui.ctx(), pending);
+            } else if decision.inner.1 || widgets::dialog_escape(ui.ctx(), &decision) {
+                self.editor_page_state.confirm_log_upload = None;
             }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().button_padding = vec2(12.0, 4.0);
-                if ui.button("Close").clicked() {
-                    // Closing used to throw away unsaved notes without a word.
-                    // Save them first; stay open if saving fails (the error is shown).
-                    close_dialog = !notes.dirty() || self.save_notes(instance, notes);
-                }
-                let is_running = self.launcher_cancel.is_some();
-                if ui
-                    .add_enabled(is_running, egui::Button::new("Kill"))
-                    .clicked()
-                {
-                    self.act(ui.ctx(), Action::Kill);
-                }
-                let launch_popup_id = ui.make_persistent_id("editor_launch_menu");
-                let (launch_rect, launch_resp) = ui.allocate_exact_size(vec2(84.0, 24.0), Sense::click());
-                let btn_bg = if is_running {
-                    ui.visuals().widgets.inactive.bg_fill
-                } else if launch_resp.hovered() {
-                    ui.visuals().widgets.hovered.bg_fill
-                } else {
-                    ui.visuals().widgets.inactive.bg_fill
-                };
-                ui.painter().rect_filled(launch_rect, 4.0, btn_bg);
-                ui.painter().rect_stroke(
-                    launch_rect,
-                    4.0,
-                    ui.visuals().widgets.inactive.bg_stroke,
-                    egui::StrokeKind::Inside,
-                );
-
-                let arrow_w = 18.0;
-                let sep_x = launch_rect.right() - arrow_w;
-                let arrow_clicked = !is_running
-                    && launch_resp.clicked()
-                    && launch_resp.interact_pointer_pos().is_some_and(|pos| pos.x >= sep_x);
-                let main_clicked = !is_running && launch_resp.clicked() && !arrow_clicked;
-
-                let text_color = if is_running {
-                    ui.visuals().weak_text_color()
-                } else {
-                    ui.visuals().text_color()
-                };
-                ui.painter().text(
-                    pos2(launch_rect.left() + 10.0, launch_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "Launch",
-                    FontId::proportional(12.0),
-                    text_color,
-                );
-                ui.painter().text(
-                    pos2(launch_rect.right() - 8.0, launch_rect.center().y),
-                    Align2::CENTER_CENTER,
-                    "▾",
-                    FontId::proportional(10.0),
-                    text_color,
-                );
-
-                if !is_running {
-                    if arrow_clicked {
-                        ui.memory_mut(|m| m.toggle_popup(launch_popup_id));
-                    }
-                    if main_clicked {
-                        self.launch(ui.ctx(), instance.clone());
-                    }
-                    egui::popup_above_or_below_widget(
-                        ui,
-                        launch_popup_id,
-                        &launch_resp,
-                        egui::AboveOrBelow::Above,
-                        egui::PopupCloseBehavior::CloseOnClick,
-                        |ui| {
-                            self.launch_menu(ui, instance.clone());
-                        },
-                    );
-                }
-            });
-        });
+        }
 
         !close_dialog
-    }
-
-    pub(super) fn editor_version_tab(&mut self, ui: &mut Ui, instance: &Instance, height: f32) {
-        ui.horizontal(|ui| {
-            let left_width = (ui.available_width() - 150.0).max(180.0);
-            ui.allocate_ui_with_layout(
-                vec2(left_width, height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.heading("Version");
-                    ui.separator();
-                    ui.add_space(2.0);
-                    let comps = self.cached_components(instance);
-                    if self.editor_selected_component.is_none() && !comps.is_empty() {
-                        self.editor_selected_component = Some(0);
-                    }
-                    let filter = self.editor_search.to_ascii_lowercase();
-                    let scroll_h = (height - 80.0).max(80.0);
-
-                    // Table Header
-                    let col_name_w = (left_width - 90.0).max(120.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(24.0);
-                        ui.add_sized([col_name_w - 24.0, 18.0], egui::Label::new(RichText::new("Name").strong()));
-                        ui.add_sized([60.0, 18.0], egui::Label::new(RichText::new("Version").strong()));
-                    });
-                    ui.separator();
-
-                    egui::ScrollArea::vertical()
-                        .id_salt("editor_version_scroll")
-                        .auto_shrink([false, false])
-                        .max_height(scroll_h)
-                        .show(ui, |ui| {
-                            let table_w = left_width - 8.0;
-                            for (idx, (name, version)) in comps.iter().enumerate() {
-                                if !filter.is_empty()
-                                    && !contains_ignore_ascii_case(name, &filter)
-                                    && !contains_ignore_ascii_case(version, &filter)
-                                {
-                                    continue;
-                                }
-                                let is_sel = self.editor_selected_component == Some(idx);
-                                let (row_rect, row_resp) = ui.allocate_exact_size(vec2(table_w, 22.0), Sense::click());
-                                if is_sel {
-                                    ui.painter().rect_filled(row_rect, 2.0, Color32::from_rgb(0, 120, 212));
-                                } else if row_resp.hovered() {
-                                    ui.painter().rect_filled(row_rect, 2.0, ui.visuals().widgets.hovered.bg_fill);
-                                }
-                                if row_resp.clicked() {
-                                    self.editor_selected_component = Some(idx);
-                                }
-
-                                // Checkbox [✓]
-                                let cb_rect = egui::Rect::from_center_size(
-                                    pos2(row_rect.left() + 12.0, row_rect.center().y),
-                                    vec2(14.0, 14.0),
-                                );
-                                ui.painter().rect_filled(
-                                    cb_rect,
-                                    2.0,
-                                    if is_sel { Color32::from_rgb(0, 90, 180) } else { Color32::from_rgb(30, 140, 90) },
-                                );
-                                ui.painter().rect_stroke(
-                                    cb_rect,
-                                    2.0,
-                                    Stroke::new(1.0_f32, Color32::from_gray(180)),
-                                    egui::StrokeKind::Inside,
-                                );
-                                let p1 = pos2(cb_rect.left() + 3.0, cb_rect.center().y);
-                                let p2 = pos2(cb_rect.left() + 6.0, cb_rect.center().y + 3.0);
-                                let p3 = pos2(cb_rect.left() + 11.0, cb_rect.center().y - 3.0);
-                                ui.painter().line_segment([p1, p2], Stroke::new(1.4_f32, Color32::WHITE));
-                                ui.painter().line_segment([p2, p3], Stroke::new(1.4_f32, Color32::WHITE));
-
-                                let text_color = if is_sel {
-                                    Color32::WHITE
-                                } else {
-                                    ui.visuals().text_color()
-                                };
-                                ui.painter().text(
-                                    pos2(row_rect.left() + 26.0, row_rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    name,
-                                    FontId::proportional(12.0),
-                                    text_color,
-                                );
-                                ui.painter().text(
-                                    pos2(row_rect.right() - 8.0, row_rect.center().y),
-                                    Align2::RIGHT_CENTER,
-                                    version,
-                                    FontId::proportional(12.0),
-                                    text_color,
-                                );
-                            }
-                        });
-
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.editor_search)
-                            .hint_text("Search")
-                            .desired_width(left_width - 8.0),
-                    );
-
-                    if self.loader_picker.selected.is_some() {
-                        self.loader_settings(ui, instance);
-                    }
-                },
-            );
-
-            ui.add_space(6.0);
-            vertical_separator(ui, height);
-            ui.add_space(6.0);
-
-            ui.vertical(|ui| {
-                ui.set_width(136.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("editor_version_actions_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(height)
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(136.0);
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            let btn_w = 132.0;
-
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("Change Version")).clicked() {
-                                self.flash = "Change Version clicked.".into();
-                            }
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Move Up")).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Move Down")).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Remove")).clicked();
-
-                            ui.separator();
-
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Customize")).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Edit")).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Revert")).clicked();
-
-                            ui.separator();
-
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("Install Loader")).clicked() {
-                                if self.loader_picker.selected.is_none() {
-                                    self.loader_picker.selected = Some(ModLoaderChoice::Fabric);
-                                } else {
-                                    self.loader_picker = LoaderPicker::default();
-                                }
-                            }
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Add to Minecraft.jar")).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Replace Minecraft.jar")).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Add Agents")).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Add Empty")).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Import Components")).clicked();
-
-                            ui.separator();
-
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("Open .minecraft")).clicked()
-                                && let Ok(dir) = instance.checked_game_dir() {
-                                    self.open(&dir);
-                                }
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("Open libraries")).clicked() {
-                                self.open(&self.store.root.join("libraries"));
-                            }
-
-                            ui.separator();
-
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("Reload")).clicked() {
-                                self.reload();
-                            }
-                            ui.add_enabled(false, egui::Button::new("Download all").min_size(vec2(btn_w, 24.0)))
-                                .on_disabled_hover_text("Not available in this build.");
-                        });
-                    });
-            });
-        });
-    }
-
-    pub(super) fn editor_log_tab(&mut self, ui: &mut Ui, instance: &Instance, height: f32) {
-        let owns_log = self.log_instance.as_ref() == Some(&instance.id);
-        ui.horizontal(|ui| {
-            ui.heading("Minecraft Log");
-            ui.add_space(8.0);
-            let mut updating = !self.log_sink.paused();
-            if ui.add_enabled(
-                owns_log || self.log_instance.is_none(),
-                egui::Checkbox::new(&mut updating, "Keep updating"),
-            ).changed() {
-                self.log_sink.set_paused(!updating);
-            }
-            ui.checkbox(&mut self.editor_log_wrap_lines, "Wrap lines");
-            ui.checkbox(&mut self.editor_log_color_lines, "Color lines");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().button_padding = vec2(10.0, 3.0);
-                if ui.add_enabled(owns_log, egui::Button::new("Clear")).clicked() {
-                    self.log_sink.clear();
-                    self.log.clear();
-                    self.log_revision = self.log_sink.revision();
-                }
-                ui.add_enabled(false, egui::Button::new("Upload"))
-                    .on_disabled_hover_text("Uploading logs is not available in this build.");
-                if ui.add_enabled(owns_log, egui::Button::new("Copy")).clicked() {
-                    let mut text = String::with_capacity(self.log.iter().map(|line| line.len() + 1).sum());
-                    for (index, line) in self.log.iter().enumerate() {
-                        if index > 0 {
-                            text.push('\n');
-                        }
-                        text.push_str(line);
-                    }
-                    ui.ctx().copy_text(text);
-                    self.flash = "Log copied to clipboard.".into();
-                }
-            });
-        });
-
-        ui.add_space(4.0);
-        let log_h = (height - 75.0).max(60.0);
-
-        let log_resp = egui::Frame::new()
-            .fill(Color32::from_rgb(18, 18, 18))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 45, 45)))
-            .corner_radius(4.0)
-            .inner_margin(Margin::same(6))
-            .show(ui, |ui| {
-                if self.log.is_empty() || !owns_log {
-                    ui.colored_label(
-                        Color32::from_gray(140),
-                        "Launch an instance to see its console output here.",
-                    );
-                    None
-                } else {
-                    self.editor_log_filter_cache.update(
-                        &self.log,
-                        self.log_revision,
-                        &self.editor_log_search,
-                    );
-                    let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(15.0);
-                    let filter_cache = &self.editor_log_filter_cache;
-                    let log = &self.log;
-                    let color_lines = self.editor_log_color_lines;
-                    let wrap_lines = self.editor_log_wrap_lines;
-                    let count = filter_cache.line_count(log);
-                    let scroll = egui::ScrollArea::both()
-                        .id_salt(("editor_log_view", &instance.id))
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .max_height(log_h)
-                        .show_rows(ui, row_h, count, |ui, row_range| {
-                            for idx in row_range {
-                                let Some(line) = filter_cache.line_at(log, idx) else {
-                                    continue;
-                                };
-                                let color = if color_lines {
-                                    use minecraft::LogLevel;
-                                    match LogLevel::guess(line, LogLevel::Unknown) {
-                                        LogLevel::Error | LogLevel::Fatal => Color32::from_rgb(255, 85, 85),
-                                        LogLevel::Warning => Color32::from_rgb(255, 170, 0),
-                                        LogLevel::Debug => Color32::from_rgb(85, 255, 255),
-                                        _ => Color32::from_rgb(215, 215, 215),
-                                    }
-                                } else {
-                                    Color32::from_rgb(215, 215, 215)
-                                };
-                                let rich = RichText::new(line).monospace().color(color);
-                                if wrap_lines {
-                                    ui.label(rich);
-                                } else {
-                                    ui.add(egui::Label::new(rich).truncate());
-                                }
-                            }
-                        });
-                    Some(scroll)
-                }
-            });
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let search_w = (ui.available_width() - 140.0).max(100.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.editor_log_search)
-                    .hint_text("Search")
-                    .desired_width(search_w),
-            );
-            ui.button("Find").clicked();
-            if ui.add_enabled(log_resp.inner.is_some(), egui::Button::new("Bottom")).clicked()
-                && let Some(scroll) = log_resp.inner
-            {
-                let mut state = scroll.state;
-                state.offset.y = (scroll.content_size.y - scroll.inner_rect.height()).max(0.0);
-                state.store(ui.ctx(), scroll.id);
-                ui.ctx().request_repaint();
-            }
-        });
-    }
-
-    pub(super) fn editor_mods_tab(&mut self, ui: &mut Ui, instance: &Instance, height: f32) {
-        let (mods_path, entries) = self.folder_listing(ui.ctx(), instance, "mods");
-        let total = entries.len();
-        let enabled_count = entries.iter().filter(|e| !e.name.ends_with(".disabled")).count();
-
-        ui.horizontal(|ui| {
-            let left_width = (ui.available_width() - 146.0).max(180.0);
-            ui.allocate_ui_with_layout(
-                vec2(left_width, height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.heading("Mods");
-                    ui.separator();
-                    ui.label(format!("{total} installed, {enabled_count} enabled"));
-                    ui.add_space(2.0);
-
-                    if self.editor_show_mod_downloader {
-                        self.mod_browser(ui, instance);
-                        ui.add_space(4.0);
-                    }
-
-                    let filter = self.editor_search.to_ascii_lowercase();
-                    egui::ScrollArea::vertical()
-                        .id_salt("editor_mods_scroll")
-                        .auto_shrink([false, false])
-                        .max_height((height - 75.0).max(60.0))
-                        .show(ui, |ui| {
-                            egui::Grid::new("editor_mods_grid")
-                                .striped(true)
-                                .min_col_width(80.0)
-                                .spacing([16.0, 4.0])
-                                .show(ui, |ui| {
-                                    ui.strong("Enable");
-                                    ui.strong("Name");
-                                    ui.strong("Last Modified");
-                                    ui.end_row();
-
-                                    for entry in entries.iter() {
-                                        if !filter.is_empty() && !contains_ignore_ascii_case(&entry.name, &filter) {
-                                            continue;
-                                        }
-
-                                        let mut enabled = !entry.name.ends_with(".disabled");
-
-                                        if ui.checkbox(&mut enabled, "").changed() {
-                                            match set_resource_enabled(&entry.path, enabled) {
-                                                Ok(new_path) => {
-                                                    if self.editor_selected_item.as_ref() == Some(&entry.path) {
-                                                        self.editor_selected_item = Some(new_path);
-                                                    }
-                                                    self.io_cache.invalidate();
-                                                }
-                                                Err(error) => self.show_error(error),
-                                            }
-                                        }
-
-                                        let is_sel = self.editor_selected_item.as_ref() == Some(&entry.path);
-                                        let clean_name = if entry.name.ends_with(".disabled") {
-                                            entry.name.trim_end_matches(".disabled")
-                                        } else {
-                                            &entry.name
-                                        };
-
-                                        if ui.selectable_label(is_sel, clean_name).clicked() {
-                                            self.editor_selected_item = Some(entry.path.clone());
-                                        }
-
-                                        ui.label(&entry.modified);
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.editor_search)
-                            .hint_text("Search")
-                            .desired_width(left_width - 8.0),
-                    );
-                },
-            );
-
-            ui.add_space(4.0);
-            vertical_separator(ui, height);
-            ui.add_space(4.0);
-
-            ui.vertical(|ui| {
-                ui.set_width(136.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("editor_mods_actions_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(height)
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(136.0);
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            let btn_w = 132.0;
-
-                            let dl_label = if self.editor_show_mod_downloader {
-                                "Hide Download"
-                            } else {
-                                "Download Mods"
-                            };
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new(dl_label)).clicked() {
-                                self.editor_show_mod_downloader = !self.editor_show_mod_downloader;
-                            }
-                            ui.add_enabled(false, egui::Button::new("Check for Updates ▾").min_size(vec2(btn_w, 24.0)))
-                                .on_disabled_hover_text("Not available in this build.");
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Change Version")).clicked();
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("Add File")).clicked()
-                                && let Some(picked) = rfd::FileDialog::new()
-                                    .add_filter("Mods (*.jar;*.zip)", &["jar", "zip"])
-                                    .pick_file()
-                                {
-                                    self.io_cache.invalidate();
-                                    if let Err(e) = add_resource(&picked, &mods_path) {
-                                        self.show_error(e);
-                                    } else {
-                                        self.flash = "Added mod.".into();
-                                    }
-                                }
-
-                            ui.separator();
-
-                            let has_sel = self.editor_selected_item.is_some();
-                            if ui.add_enabled(has_sel, egui::Button::new("Remove").min_size(vec2(btn_w, 24.0))).clicked() {
-                                self.remove_selected_item();
-                            }
-                            for (label, enable) in [("Enable", true), ("Disable", false)] {
-                                if ui.add_enabled(has_sel, egui::Button::new(label).min_size(vec2(btn_w, 24.0))).clicked()
-                                    && let Some(target) = self.editor_selected_item.clone()
-                                {
-                                    match set_resource_enabled(&target, enable) {
-                                        Ok(new_path) => {
-                                            self.editor_selected_item = Some(new_path);
-                                            self.io_cache.invalidate();
-                                        }
-                                        Err(error) => self.show_error(error),
-                                    }
-                                }
-                            }
-
-                            ui.separator();
-
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("View Homepage")).clicked();
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("Export List")).clicked() {
-                                let list = entries
-                                    .iter()
-                                    .map(|e| e.name.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                ui.ctx().copy_text(list);
-                                self.flash = "Mod list copied to clipboard.".into();
-                            }
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("View Folder")).clicked() {
-                                let _ = fs::create_dir_all(&mods_path);
-                                self.open(&mods_path);
-                            }
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("View Configs")).clicked()
-                                && let Ok(cfg_path) = instance_folder(instance, "config") {
-                                    let _ = fs::create_dir_all(&cfg_path);
-                                    self.open(&cfg_path);
-                                }
-                        });
-                    });
-            });
-        });
-    }
-
-    pub(super) fn editor_packs_tab(
-        &mut self,
-        ui: &mut Ui,
-        instance: &Instance,
-        label: &str,
-        folder: &str,
-        ext: &str,
-        height: f32,
-    ) {
-        let (pack_path, entries) = self.folder_listing(ui.ctx(), instance, folder);
-        let total = entries.len();
-        let enabled_count = entries.iter().filter(|e| !e.name.ends_with(".disabled")).count();
-
-        ui.horizontal(|ui| {
-            let left_width = (ui.available_width() - 146.0).max(180.0);
-            ui.allocate_ui_with_layout(
-                vec2(left_width, height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.heading(label);
-                    ui.separator();
-                    ui.label(format!("{total} installed, {enabled_count} enabled"));
-                    ui.add_space(2.0);
-
-                    let filter = self.editor_search.to_ascii_lowercase();
-                    egui::ScrollArea::vertical()
-                        .id_salt(format!("editor_{folder}_scroll"))
-                        .auto_shrink([false, false])
-                        .max_height((height - 75.0).max(60.0))
-                        .show(ui, |ui| {
-                            egui::Grid::new(format!("editor_{folder}_grid"))
-                                .striped(true)
-                                .min_col_width(80.0)
-                                .spacing([16.0, 4.0])
-                                .show(ui, |ui| {
-                                    ui.strong("Enable");
-                                    ui.strong("Name");
-                                    ui.strong("Last Modified");
-                                    ui.end_row();
-
-                                    for entry in entries.iter() {
-                                        if !filter.is_empty() && !contains_ignore_ascii_case(&entry.name, &filter) {
-                                            continue;
-                                        }
-
-                                        let mut enabled = !entry.name.ends_with(".disabled");
-
-                                        if ui.checkbox(&mut enabled, "").changed() {
-                                            match set_resource_enabled(&entry.path, enabled) {
-                                                Ok(new_path) => {
-                                                    if self.editor_selected_item.as_ref() == Some(&entry.path) {
-                                                        self.editor_selected_item = Some(new_path);
-                                                    }
-                                                    self.io_cache.invalidate();
-                                                }
-                                                Err(error) => self.show_error(error),
-                                            }
-                                        }
-
-                                        let is_sel = self.editor_selected_item.as_ref() == Some(&entry.path);
-                                        let clean_name = if entry.name.ends_with(".disabled") {
-                                            entry.name.trim_end_matches(".disabled")
-                                        } else {
-                                            &entry.name
-                                        };
-
-                                        if ui.selectable_label(is_sel, clean_name).clicked() {
-                                            self.editor_selected_item = Some(entry.path.clone());
-                                        }
-
-                                        ui.label(&entry.modified);
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.editor_search)
-                            .hint_text("Search")
-                            .desired_width(left_width - 8.0),
-                    );
-                },
-            );
-
-            ui.add_space(4.0);
-            vertical_separator(ui, height);
-            ui.add_space(4.0);
-
-            ui.vertical(|ui| {
-                ui.set_width(136.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(format!("editor_{folder}_actions_scroll"))
-                    .auto_shrink([false, false])
-                    .max_height(height)
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(136.0);
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            let btn_w = 132.0;
-
-                            ui.add_sized([btn_w, 24.0], egui::Button::new(format!("Download {label}"))).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Check for Updates ▾")).clicked();
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("Add File")).clicked()
-                                && let Some(picked) = rfd::FileDialog::new()
-                                    .add_filter(label, &[ext])
-                                    .pick_file()
-                                {
-                                    self.io_cache.invalidate();
-                                    if let Err(e) = add_resource(&picked, &pack_path) {
-                                        self.show_error(e);
-                                    } else {
-                                        self.flash = "Added pack.".into();
-                                    }
-                                }
-
-                            ui.separator();
-
-                            let has_sel = self.editor_selected_item.is_some();
-                            if ui.add_enabled(has_sel, egui::Button::new("Remove").min_size(vec2(btn_w, 24.0))).clicked() {
-                                self.remove_selected_item();
-                            }
-                            for (label, enable) in [("Enable", true), ("Disable", false)] {
-                                if ui.add_enabled(has_sel, egui::Button::new(label).min_size(vec2(btn_w, 24.0))).clicked()
-                                    && let Some(target) = self.editor_selected_item.clone()
-                                {
-                                    match set_resource_enabled(&target, enable) {
-                                        Ok(new_path) => {
-                                            self.editor_selected_item = Some(new_path);
-                                            self.io_cache.invalidate();
-                                        }
-                                        Err(error) => self.show_error(error),
-                                    }
-                                }
-                            }
-
-                            ui.separator();
-
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("View Homepage")).clicked();
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("View Folder")).clicked() {
-                                let _ = fs::create_dir_all(&pack_path);
-                                self.open(&pack_path);
-                            }
-                        });
-                    });
-            });
-        });
-    }
-
-    pub(super) fn editor_notes_tab(&mut self, ui: &mut Ui, instance: &Instance, notes: &mut NotesDraft, height: f32) {
-        ui.heading("Notes");
-        ui.separator();
-        if let Some(error) = &notes.load_error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-            if ui.button("Retry loading notes").clicked() {
-                *notes = NotesDraft::load(&self.store, instance);
-            }
-            return;
-        }
-        let _edit_h = (height - 80.0).max(100.0);
-        ui.add(
-            egui::TextEdit::multiline(&mut notes.text)
-                .desired_rows(15)
-                .desired_width(ui.available_width()),
-        );
-        ui.add_space(6.0);
-        if ui
-            .add_enabled(notes.dirty(), egui::Button::new("Save Notes").min_size(vec2(100.0, 26.0)))
-            .clicked()
-        {
-            self.save_notes(instance, notes);
-        }
-    }
-
-    pub(super) fn editor_servers_tab(&mut self, ui: &mut Ui, instance: &Instance, height: f32) {
-        let game_dir = instance.checked_game_dir().unwrap_or_else(|_| instance.path.clone());
-        ui.horizontal(|ui| {
-            let left_width = (ui.available_width() - 146.0).max(180.0);
-            ui.allocate_ui_with_layout(
-                vec2(left_width, height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.heading("Servers");
-                    ui.separator();
-                    ui.label("Manage multiplayer servers configured for this instance.");
-                    ui.add_space(6.0);
-
-                    let list_h = (height - 180.0).max(60.0);
-                    group_box(ui, "Server List", |ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2(ui.available_width(), list_h),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.label("No servers configured or servers.dat is managed in-game.");
-                            },
-                        );
-                    });
-
-                    ui.add_space(6.0);
-                    group_box(ui, "Server Details", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Name:");
-                            let mut name = String::new();
-                            ui.add(egui::TextEdit::singleline(&mut name).desired_width(180.0));
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Address:");
-                            let mut addr = String::new();
-                            ui.add(egui::TextEdit::singleline(&mut addr).desired_width(180.0));
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Resources:");
-                            let mut choice = "Ask to download";
-                            egui::ComboBox::from_id_salt("server_res_combo")
-                                .selected_text(choice)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut choice, "Ask to download", "Ask to download");
-                                    ui.selectable_value(&mut choice, "Always download", "Always download");
-                                    ui.selectable_value(&mut choice, "Never download", "Never download");
-                                });
-                        });
-                    });
-                },
-            );
-
-            ui.add_space(4.0);
-            vertical_separator(ui, height);
-            ui.add_space(4.0);
-
-            ui.vertical(|ui| {
-                ui.set_width(136.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("editor_servers_actions_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(height)
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(136.0);
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            let btn_w = 132.0;
-
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Add")).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Remove")).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Move Up")).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Move Down")).clicked();
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Join")).clicked();
-
-                            ui.separator();
-
-                            ui.add_sized([btn_w, 24.0], egui::Button::new("Refresh")).clicked();
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("View Folder")).clicked() {
-                                self.open(&game_dir);
-                            }
-                        });
-                    });
-            });
-        });
-    }
-
-    pub(super) fn editor_screenshots_tab(&mut self, ui: &mut Ui, instance: &Instance, height: f32) {
-        let (shots_path, entries) = self.folder_listing(ui.ctx(), instance, "screenshots");
-        let total = entries.len();
-
-        ui.horizontal(|ui| {
-            let left_width = (ui.available_width() - 146.0).max(180.0);
-            ui.allocate_ui_with_layout(
-                vec2(left_width, height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.heading("Screenshots");
-                    ui.separator();
-                    ui.label(format!("{total} available"));
-                    ui.add_space(2.0);
-
-                    if entries.is_empty() {
-                        ui.label("No screenshots captured yet. Press F2 in-game to take screenshots.");
-                    } else {
-                        let filter = self.editor_search.to_ascii_lowercase();
-                        egui::ScrollArea::vertical()
-                            .id_salt("editor_screenshots_scroll")
-                            .auto_shrink([false, false])
-                            .max_height((height - 75.0).max(60.0))
-                            .show(ui, |ui| {
-                                egui::Grid::new("editor_screenshots_grid")
-                                    .striped(true)
-                                    .min_col_width(120.0)
-                                    .spacing([16.0, 4.0])
-                                    .show(ui, |ui| {
-                                        ui.strong("Filename");
-                                        ui.strong("Date Modified");
-                                        ui.end_row();
-
-                                        for entry in entries.iter() {
-                                            if !filter.is_empty() && !contains_ignore_ascii_case(&entry.name, &filter) {
-                                                continue;
-                                            }
-
-                                            let is_sel = self.editor_selected_item.as_ref() == Some(&entry.path);
-                                            if ui.selectable_label(is_sel, &entry.name).clicked() {
-                                                self.editor_selected_item = Some(entry.path.clone());
-                                            }
-                                            ui.label(&entry.modified);
-                                            ui.end_row();
-                                        }
-                                    });
-                            });
-
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.editor_search)
-                                .hint_text("Search")
-                                .desired_width(left_width - 8.0),
-                        );
-                    }
-                },
-            );
-
-            ui.add_space(4.0);
-            vertical_separator(ui, height);
-            ui.add_space(4.0);
-
-            ui.vertical(|ui| {
-                ui.set_width(136.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("editor_screenshots_actions_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(height)
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(136.0);
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            let btn_w = 132.0;
-
-                            let has_sel = self.editor_selected_item.is_some();
-                            let image_to_copy = entries.iter().find(|entry| {
-                                self.editor_selected_item.as_ref() == Some(&entry.path)
-                                    && screenshot::is_png(&entry.path)
-                            });
-                            ui.add_enabled(false, egui::Button::new("Upload").min_size(vec2(btn_w, 24.0)))
-                                .on_disabled_hover_text("Uploading screenshots is not available in this build.");
-                            if ui.add_enabled(image_to_copy.is_some(), egui::Button::new("Copy Image").min_size(vec2(btn_w, 24.0))).clicked()
-                                && let Some(entry) = image_to_copy {
-                                    let result = instance_folder(instance, "screenshots").and_then(|folder| {
-                                        ensure!(entry.path.parent() == Some(folder.as_path()), "Select an image in this instance's screenshots folder");
-                                        screenshot::copy_image(ui.ctx(), &entry.path)
-                                    });
-                                    match result {
-                                        Ok(()) => self.flash = "Screenshot copied to clipboard.".into(),
-                                        Err(error) => self.show_error(error.context("Copy screenshot image")),
-                                    }
-                                }
-                            if ui.add_enabled(has_sel, egui::Button::new("Copy File(s)").min_size(vec2(btn_w, 24.0))).clicked()
-                                && let Some(target) = &self.editor_selected_item {
-                                    ui.ctx().copy_text(target.display().to_string());
-                                    self.flash = "File path copied to clipboard.".into();
-                                }
-                            if ui.add_enabled(has_sel, egui::Button::new("Delete").min_size(vec2(btn_w, 24.0))).clicked() {
-                                self.remove_selected_item();
-                            }
-                            ui.add_enabled(false, egui::Button::new("Rename").min_size(vec2(btn_w, 24.0)))
-                                .on_disabled_hover_text("Not available in this build.");
-
-                            ui.separator();
-
-                            if ui.add_sized([btn_w, 24.0], egui::Button::new("View Folder")).clicked() {
-                                let _ = fs::create_dir_all(&shots_path);
-                                self.open(&shots_path);
-                            }
-                        });
-                    });
-            });
-        });
-    }
-
-    pub(super) fn editor_settings_tab(&mut self, ui: &mut Ui, instance: &Instance, height: f32) {
-        egui::ScrollArea::vertical()
-            .id_salt(("editor_settings_scroll", &instance.id))
-            .max_height(height)
-            .show(ui, |ui| {
-                ui.heading("Settings");
-                ui.separator();
-                ui.add_space(2.0);
-
-                ui.horizontal(|ui| {
-                    if ui.button("Open Global Settings").clicked() {
-                        self.dialog = Some(Dialog::Settings(SettingPage::General));
-                    }
-                    ui.label(RichText::new("The settings here are overrides for global settings.").italics());
-                });
-                ui.add_space(6.0);
-
-                self.editor_game_window_settings(ui, instance);
-
-                ui.add_space(8.0);
-
-                self.instance_java_settings(ui, instance);
-
-                ui.add_space(8.0);
-
-                self.instance_custom_commands(ui, instance);
-                ui.add_space(8.0);
-                group_box(ui, "Game Time", |ui| {
-                    let total_dur = crate::instances::prettify_duration(instance.total_time_played, true);
-                    ui.label(format!("Total playtime for this instance: {total_dur}"));
-                });
-            });
-    }
-
-    pub(super) fn editor_game_window_settings(&mut self, ui: &mut Ui, instance: &Instance) {
-        if self.instance_window_draft.as_ref().is_none_or(|(id, _, _)| id != &instance.id) {
-            match instance.launch_overrides() {
-                Ok(overrides) => {
-                    let window = overrides.window.unwrap_or_else(|| self.preferences.game_window());
-                    self.instance_window_draft = Some((instance.id.clone(), overrides.window.is_some(), window));
-                }
-                Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
-                    return;
-                }
-            }
-        }
-        let (_, enabled, window) = self.instance_window_draft.as_mut().unwrap();
-        let save = group_box(ui, "Game Window", |ui| {
-            ui.checkbox(enabled, "Override global window settings");
-            ui.add_enabled_ui(*enabled, |ui| {
-                ui.checkbox(&mut window.maximized, "Start Minecraft maximized");
-                ui.add_enabled_ui(!window.maximized, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Window size");
-                        ui.add(egui::DragValue::new(&mut window.width).range(1..=16_384));
-                        ui.label("×");
-                        ui.add(egui::DragValue::new(&mut window.height).range(1..=16_384));
-                    });
-                });
-            });
-            ui.button("Save Window Settings").clicked()
-        });
-        if save && !ui.is_sizing_pass() {
-            let window = (*enabled).then_some(*window);
-            match self.store.set_game_window_override(instance, window) {
-                Ok(()) => self.flash = "Window settings saved.".into(),
-                Err(error) => self.show_error(error),
-            }
-        }
-    }
-
-    pub(super) fn editor_other_logs_tab(&mut self, ui: &mut Ui, instance: &Instance, height: f32) {
-        ui.heading("Other Logs");
-        ui.separator();
-        ui.add_space(4.0);
-        let (logs_folder, log_entries) = self.folder_listing(ui.ctx(), instance, "logs");
-        let (_, crash_entries) = self.folder_listing(ui.ctx(), instance, "crash-reports");
-        let has_logs = !log_entries.is_empty() || !crash_entries.is_empty();
-
-        ui.horizontal(|ui| {
-            let selected_label = self
-                .editor_selected_log_file
-                .as_deref()
-                .unwrap_or(if has_logs { "Select a log file" } else { "No log files found" });
-
-            egui::ComboBox::from_id_salt("other_logs_combo")
-                .selected_text(selected_label)
-                .width(220.0)
-                .show_ui(ui, |ui| {
-                    for (prefix, entries) in [("logs", &log_entries), ("crash-reports", &crash_entries)] {
-                        for entry in entries.iter() {
-                            let label = format!("{prefix}/{}", entry.name);
-                            let is_sel = self.editor_selected_log_file.as_deref() == Some(label.as_str());
-                            if ui.selectable_label(is_sel, &label).clicked() {
-                                self.editor_selected_item = Some(entry.path.clone());
-                                self.editor_selected_log_file = Some(label);
-                            }
-                        }
-                    }
-                });
-
-            let has_sel = self.editor_selected_item.is_some();
-            if ui.add_enabled(has_sel, egui::Button::new("Delete Selected")).clicked() {
-                self.remove_selected_item();
-                if self.editor_selected_item.is_none() {
-                    self.editor_selected_log_file = None;
-                    self.editor_cached_other_log = None;
-                }
-            }
-            if ui.button("Delete All").clicked() {
-                let mut failures = Vec::new();
-                for entry in log_entries.iter().chain(crash_entries.iter()) {
-                    if let Err(error) = fs::remove_file(&entry.path) {
-                        failures.push(format!("{}: {error}", entry.name));
-                    }
-                }
-                self.io_cache.invalidate();
-                self.editor_selected_item = None;
-                self.editor_selected_log_file = None;
-                self.editor_cached_other_log = None;
-                if !failures.is_empty() {
-                    self.show_error(anyhow::anyhow!(
-                        "Some files could not be removed:\n{}",
-                        failures.join("\n")
-                    ));
-                }
-            }
-        });
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.editor_log_keep_updating, "Keep updating");
-            ui.checkbox(&mut self.editor_log_wrap_lines, "Wrap lines");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled(false, egui::Button::new("Upload"))
-                    .on_disabled_hover_text("Uploading logs is not available in this build.");
-                if ui.button("Copy").clicked()
-                    && let Some(path) = self.editor_selected_item.clone()
-                {
-                    match fs::read_to_string(&path) {
-                        Ok(content) => {
-                            ui.ctx().copy_text(content);
-                            self.flash = "Log copied to clipboard.".into();
-                        }
-                        Err(error) => {
-                            let context = format!("Reading {}", path.display());
-                            self.show_error(anyhow::Error::from(error).context(context));
-                        }
-                    }
-                }
-                if ui.button("Open Folder").clicked() {
-                    self.open(&logs_folder);
-                }
-            });
-        });
-
-        ui.add_space(4.0);
-        let log_h = (height - 110.0).max(60.0);
-        let filter = self.editor_log_search.to_ascii_lowercase();
-
-        match self.editor_selected_item.clone() {
-            Some(path) => self.refresh_other_log(ui.ctx(), &path),
-            None => self.editor_cached_other_log = None,
-        }
-
-        let wrap_lines = self.editor_log_wrap_lines;
-        let keep_updating = self.editor_log_keep_updating;
-        let log_resp = egui::Frame::new()
-            .fill(Color32::from_rgb(18, 18, 18))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 45, 45)))
-            .corner_radius(4.0)
-            .inner_margin(Margin::same(6))
-            .show(ui, |ui| match &mut self.editor_cached_other_log {
-                None => {
-                    ui.colored_label(Color32::from_gray(140), "Select a log file above to view its contents.");
-                }
-                Some(cached) => {
-                    if let Some(error) = &cached.error {
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            format!("Could not read the selected log file: {error}"),
-                        );
-                        return;
-                    }
-                    if cached.truncated {
-                        ui.label(RichText::new("Only the last 4 MiB of this file is shown.").weak());
-                    }
-                    // The search result is memoised, so typing in the box does not rescan
-                    // every line on every frame.
-                    cached.update_matches(&filter);
-                    let cached = &*cached;
-                    let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(15.0);
-                    let count = if filter.is_empty() { cached.lines.len() } else { cached.matches.len() };
-                    egui::ScrollArea::both()
-                        .id_salt("other_log_view_scroll")
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(keep_updating)
-                        .max_height(log_h)
-                        .show_rows(ui, row_h, count, |ui, row_range| {
-                            for idx in row_range {
-                                let line_index = if filter.is_empty() {
-                                    idx
-                                } else {
-                                    match cached.matches.get(idx) {
-                                        Some(&line_index) => line_index,
-                                        None => continue,
-                                    }
-                                };
-                                let Some(line) = cached.lines.get(line_index) else { continue };
-                                let rich = RichText::new(line.as_str())
-                                    .monospace()
-                                    .color(Color32::from_rgb(215, 215, 215));
-                                if wrap_lines {
-                                    ui.label(rich);
-                                } else {
-                                    ui.add(egui::Label::new(rich).truncate());
-                                }
-                            }
-                        });
-                }
-            });
-
-        if log_resp.response.hovered()
-            && ui.input(|i| i.raw_scroll_delta.y > 0.0 || i.smooth_scroll_delta.y > 0.0)
-        {
-            self.editor_log_keep_updating = false;
-        }
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.editor_log_search)
-                    .hint_text("Search")
-                    .desired_width(180.0),
-            );
-            ui.button("Find").clicked();
-            ui.separator();
-            if ui.button("Bottom").clicked() {
-                self.editor_log_keep_updating = true;
-            }
-        });
     }
 
     pub(super) fn save_notes(&mut self, instance: &Instance, notes: &mut NotesDraft) -> bool {
@@ -1348,267 +631,110 @@ impl Launcher {
             }
         }
     }
+}
 
-    pub(super) fn worlds_page(&mut self, ui: &mut Ui, instance: &Instance) {
-        let game_dir = match instance.checked_game_dir() {
-            Ok(path) => path,
-            Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
-                return;
-            }
-        };
-        let request = self.world_join_support.entry(instance.version.clone()).or_default();
-        let retry = match request {
-            Request::Idle => true,
-            Request::Loading(_) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Checking Quick Play support…");
-                });
-                false
-            }
-            Request::Failed(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                ui.button("Retry Quick Play check").clicked()
-            }
-            Request::Ready(_) => false,
-        };
-        if retry && !ui.is_sizing_pass() {
-            let (root, version) = (self.store.root.clone(), instance.version.clone());
-            *request = spawn_request(ui.ctx(), &self.tx, move |id| {
-                let result = minecraft::supports_world_join(&root, &version);
-                Event::WorldJoinSupport(version, id, result)
-            });
-        }
-        let show_join = request.ready() == Some(&true) && self.launcher_cancel.is_none();
-        match self.world_browser.show(ui, &game_dir, show_join) {
-            Some(WorldAction::Join(target)) => {
-                if self.accounts.iter().any(|account| account.uuid == self.preferences.active_account) {
-                    self.launch_with_target(ui.ctx(), instance.clone(), Some(target), None);
-                } else {
-                    self.show_error(anyhow::anyhow!(
-                        "Select a default account in Settings → Accounts before joining a world."
-                    ));
-                }
-            }
-            Some(WorldAction::OpenFolder(path)) => {
-                if path == game_dir.join("saves")
-                    && let Err(error) = fs::create_dir_all(&path)
-                {
-                    self.show_error(error.into());
-                } else {
-                    self.open(&path);
-                }
-            }
-            None => {}
+#[cfg(test)]
+mod edit_instance_shell_tests {
+    use super::*;
+
+    #[test]
+    fn page_container_height_budget_never_overflows_footer() {
+        for body_h in [420.0_f32, 480.0, 540.0, 580.0, 720.0] {
+            let (container_h, footer_h, page_h) = compute_page_container_heights(body_h, 30.0);
+            assert!(container_h >= 364.0);
+            assert!(page_h >= 160.0);
+            assert!(page_h + 30.0 + footer_h <= container_h + 0.01);
         }
     }
 
-    pub(super) fn loader_settings(&mut self, ui: &mut Ui, instance: &Instance) {
-        ui.add_space(9.0);
-        ui.separator();
-        let has_loader = match self.cached_loader_info(instance) {
-            Ok((found, _)) => found,
-            Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                return;
-            }
-        };
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            for loader in ModLoaderChoice::INSTALLABLE {
-                let Some(uid) = loader.uid() else { continue };
-                if ui
-                    .add_enabled(
-                        self.launcher_cancel.is_none() && !self.mods.installing,
-                        egui::Button::new(format!("Install {}...", loader.name())).min_size(vec2(0.0, 24.0)),
-                    )
-                    .clicked()
-                {
-                    let id = self.next_request_id();
-                    self.loader_picker = LoaderPicker {
-                        selected: Some(loader),
-                        working: true,
-                        request_id: id,
-                        ..Default::default()
-                    };
-                    let (tx, ctx, version) = (
-                        self.tx.clone(),
-                        ui.ctx().clone(),
-                        instance.version.clone(),
-                    );
-                    thread::spawn(move || {
-                        let result = run_guarded(|| minecraft::loader_version_details(uid, &version));
-                        let _ = tx.send(Event::LoaderVersions(id, result));
-                        ctx.request_repaint();
-                    });
-                }
-            }
-            if has_loader
-                && ui
-                    .add_enabled(
-                        self.launcher_cancel.is_none() && !self.mods.installing,
-                        egui::Button::new("Remove Loader").min_size(vec2(0.0, 24.0)),
-                    )
-                    .clicked()
-            {
-                match self.store.set_loader(instance, None) {
-                    Ok(()) => {
-                        self.loader_picker = LoaderPicker::default();
-                        self.mods = ModBrowser::default();
-                        self.reload();
-                        self.flash = "Removed loader.".into();
-                    }
-                    Err(error) => self.show_error(error),
-                }
-            }
-        });
-        let Some(loader) = self.loader_picker.selected else {
-            return;
-        };
-        let Some(uid) = loader.uid() else {
-            return;
-        };
-        if self.loader_picker.working {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Loading compatible versions…");
-            });
-        } else if self.loader_picker.available.is_empty() {
-            ui.label("No compatible loader versions were found.");
-        } else {
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("loader-version")
-                    .height(190.0)
-                    .selected_text(&self.loader_picker.version)
-                    .show_ui(ui, |ui| {
-                        for version in &self.loader_picker.available {
-                            ui.selectable_value(
-                                &mut self.loader_picker.version,
-                                version.clone(),
-                                version,
-                            );
-                        }
-                    });
-                if ui
-                    .add_enabled(
-                        self.launcher_cancel.is_none() && !self.mods.installing,
-                        egui::Button::new("Install"),
-                    )
-                    .clicked()
-                {
-                    match self.store.set_loader(
-                        instance,
-                        Some((uid, &self.loader_picker.version)),
-                    ) {
-                        Ok(()) => {
-                            self.flash = format!(
-                                "Installed {} {}.",
-                                loader.name(), self.loader_picker.version
-                            );
-                            self.loader_picker = LoaderPicker::default();
-                            self.mods = ModBrowser::default();
-                            self.reload();
-                        }
-                        Err(error) => self.show_error(error),
-                    }
-                }
-            });
+    #[test]
+    fn edit_page_registers_all_sixteen_upstream_pages_in_order() {
+        assert_eq!(EditPage::ALL.len(), 16);
+        let labels: Vec<&str> = EditPage::ALL
+            .iter()
+            .map(|p| p.display_name(None))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Minecraft Log",
+                "Version",
+                "Modrinth",
+                "Mods",
+                "Core Mods",
+                "Nilmods",
+                "Resource Packs",
+                "Data Packs",
+                "Texture Packs",
+                "Shader Packs",
+                "Notes",
+                "Worlds",
+                "Servers",
+                "Screenshots",
+                "Settings",
+                "Other Logs",
+            ]
+        );
+        for page in EditPage::ALL {
+            assert!(!page.help_page(None).is_empty());
         }
     }
 
-    pub(super) fn mod_browser(&mut self, ui: &mut Ui, instance: &Instance) {
-        if ui
-            .button(if self.mods.visible {
-                "Close Modrinth"
-            } else {
-                "Download Mods..."
-            })
-            .clicked()
-        {
-            self.mods.visible = !self.mods.visible;
-        }
-        if !self.mods.visible {
-            return;
-        }
-        let loader = match self.cached_loader_info(instance) {
-            Ok((_, Some(loader))) => loader,
-            Ok((_, None)) => {
-                ui.label("Install Fabric or Quilt on the Version page to download compatible mods.");
-                return;
-            }
-            Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                return;
-            }
+    #[test]
+    fn conditional_pages_follow_upstream_visibility_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst_dir = dir.path().join("inst");
+        let mc_dir = inst_dir.join(".minecraft");
+        fs::create_dir_all(mc_dir.join("logs")).unwrap();
+        fs::write(
+            inst_dir.join("instance.cfg"),
+            "name=Test\nGlobalDataPacksEnabled=true\n",
+        )
+        .unwrap();
+        fs::write(
+            inst_dir.join("mmc-pack.json"),
+            r#"{"components":[{"uid":"net.minecraft","version":"1.5.2"},{"uid":"net.minecraftforge","version":"7.8.1"}]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(mc_dir.join("nilmods")).unwrap();
+
+        let inst = Instance {
+            id: "inst".into(),
+            name: "Test".into(),
+            group: String::new(),
+            version: "1.5.2".into(),
+            icon: "default".into(),
+            path: inst_dir,
+            total_time_played: 0,
+            last_time_played: 0,
+            last_launch_time: 0,
         };
-        ui.horizontal_wrapped(|ui| {
-            let input = ui.add(
-                egui::TextEdit::singleline(&mut self.mods.query)
-                    .hint_text("Search Modrinth")
-                    .desired_width((ui.available_width() - 96.0).max(100.0)),
-            );
-            let enter = pressed_enter(ui, &input);
-            if ui
-                .add_enabled(!self.mods.searching, egui::Button::new("Search"))
-                .clicked()
-                || (enter && !self.mods.searching)
-            {
-                let id = self.next_request_id();
-                self.mods.searching = true;
-                self.mods.request_id = id;
-                self.mods.results.clear();
-                let (tx, ctx, version, query) = (
-                    self.tx.clone(),
-                    ui.ctx().clone(),
-                    instance.version.clone(),
-                    self.mods.query.clone(),
-                );
-                thread::spawn(move || {
-                    let result = run_guarded(|| modrinth::search(&query, &version, loader));
-                    let _ = tx.send(Event::ModResults(id, result));
-                    ctx.request_repaint();
-                });
-            }
-            if self.mods.searching || self.mods.installing {
-                ui.spinner();
-            }
-        });
-        let mut selection = None;
-        egui::ScrollArea::vertical()
-            .id_salt("modrinth-search")
-            .max_height(155.0)
-            .show(ui, |ui| {
-                for project in &self.mods.results {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.mods.installing && self.launcher_cancel.is_none(),
-                                egui::Button::new("Install"),
-                            )
-                            .clicked()
-                        {
-                            selection = Some(project.id.clone());
-                        }
-                        ui.vertical(|ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(&project.title).strong()).truncate(),
-                            )
-                            .on_hover_text(&project.description);
-                            ui.add(egui::Label::new(&project.author).truncate());
-                        });
-                    });
-                }
-            });
-        if let Some(project_id) = selection {
-            self.mods.installing = true;
-            let (tx, ctx, instance) = (self.tx.clone(), ui.ctx().clone(), instance.clone());
-            thread::spawn(move || {
-                let result = run_guarded(|| modrinth::install(&instance, &project_id, loader));
-                let _ = tx.send(Event::ModInstalled(result));
-                ctx.request_repaint();
-            });
-        }
-        ui.separator();
+        let traits = InstancePageTraits::inspect(&inst);
+        assert!(EditPage::CoreMods.should_display(&traits, false));
+        assert!(EditPage::NilMods.should_display(&traits, false));
+        assert!(EditPage::DataPacks.should_display(&traits, false));
+        assert!(EditPage::TexturePacks.should_display(&traits, false));
+        assert!(!EditPage::ManagedPack.should_display(&traits, false));
+        assert!(EditPage::ManagedPack.should_display(&traits, true));
+    }
+
+    #[test]
+    fn other_logs_reads_plain_and_gzipped_logs() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gz_path = dir.path().join("2026-11-28-1.log.gz");
+        let file = fs::File::create(&gz_path).unwrap();
+        let mut enc = GzEncoder::new(file, Compression::default());
+        enc.write_all(b"[12:00:00] [main/INFO]: Hello compressed log\n[12:00:01] [main/WARN]: Watch out\n")
+            .unwrap();
+        enc.finish().unwrap();
+
+        let (lines, truncated) = other_logs::read_other_log_file(&gz_path).unwrap();
+        assert!(!truncated);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("Hello compressed log"));
+        assert!(lines[1].contains("Watch out"));
     }
 }

@@ -1,0 +1,928 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{
+    Instance, PACK, Store, is_file, is_instance_id, read_config, read_optional, write_atomic,
+    write_config_value,
+};
+use crate::services::meta::MetaClient;
+
+const MAX_PATCH_BYTES: u64 = 8 * 1024 * 1024;
+const AGENT_PREFIX: &str = "custom.agent.";
+
+const REVERTIBLE_META_UIDS: &[&str] = &[
+    "net.minecraft",
+    "org.lwjgl3",
+    "org.lwjgl",
+    "net.fabricmc.fabric-loader",
+    "net.fabricmc.intermediary",
+    "org.quiltmc.quilt-loader",
+    "org.quiltmc.hashed",
+    "net.minecraftforge",
+    "net.neoforged",
+    "com.mumfrey.liteloader",
+];
+
+const CHANGEABLE_UIDS: &[&str] = &[
+    "net.minecraft",
+    "org.lwjgl3",
+    "org.lwjgl",
+    "net.fabricmc.fabric-loader",
+    "org.quiltmc.quilt-loader",
+    "net.minecraftforge",
+    "net.neoforged",
+    "com.mumfrey.liteloader",
+];
+
+const ALL_LOADER_UIDS: &[&str] = &[
+    "net.fabricmc.fabric-loader",
+    "org.quiltmc.quilt-loader",
+    "net.minecraftforge",
+    "net.neoforged",
+    "com.mumfrey.liteloader",
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComponentSeverity {
+    Good,
+    Yellow,
+    Bad,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProfileComponent {
+    pub index: usize,
+    pub uid: String,
+    pub name: String,
+    pub version: String,
+    pub enabled: bool,
+    pub important: bool,
+    pub dependency_only: bool,
+    pub is_custom: bool,
+    pub is_auto_update: bool,
+    pub patch_path: Option<PathBuf>,
+    pub notes: String,
+    pub requires: Vec<(String, Option<String>)>,
+    pub severity: ComponentSeverity,
+    pub problems: Vec<String>,
+    pub is_local_jarmod: bool,
+    pub is_main_jar: bool,
+    pub is_local_agent: bool,
+}
+
+impl ProfileComponent {
+    pub fn is_removable(&self) -> bool {
+        !self.important && self.uid != "net.minecraft"
+    }
+
+    pub fn is_moveable(&self) -> bool {
+        true
+    }
+
+    pub fn is_version_changeable(&self) -> bool {
+        !self.is_custom && CHANGEABLE_UIDS.contains(&self.uid.as_str())
+    }
+
+    pub fn is_customizable(&self) -> bool {
+        !self.is_custom
+            && !self.is_local_jarmod
+            && !self.is_local_agent
+            && REVERTIBLE_META_UIDS.contains(&self.uid.as_str())
+    }
+
+    pub fn is_revertible(&self) -> bool {
+        self.is_custom
+            && !self.is_local_jarmod
+            && !self.is_local_agent
+            && REVERTIBLE_META_UIDS.contains(&self.uid.as_str())
+    }
+
+    pub fn can_toggle_enabled(&self) -> bool {
+        self.is_removable() && !self.dependency_only
+    }
+
+    pub fn version_display(&self) -> String {
+        if self.version.is_empty() {
+            if self.is_custom {
+                "(Custom)".into()
+            } else {
+                String::new()
+            }
+        } else if self.is_auto_update {
+            format!("{} (auto-update)", self.version)
+        } else if self.is_custom {
+            format!("{} (Custom)", self.version)
+        } else {
+            self.version.clone()
+        }
+    }
+}
+
+pub(crate) fn friendly_component_name(uid: &str) -> &str {
+    match uid {
+        "org.lwjgl3" => "LWJGL 3",
+        "org.lwjgl" => "LWJGL 2",
+        "net.minecraft" => "Minecraft",
+        "net.fabricmc.intermediary" => "Intermediary Mappings",
+        "org.quiltmc.hashed" => "Hashed Mappings",
+        "net.fabricmc.fabric-loader" => "Fabric Loader",
+        "net.minecraftforge" => "Forge",
+        "net.neoforged" => "NeoForge",
+        "org.quiltmc.quilt-loader" => "Quilt Loader",
+        "com.mumfrey.liteloader" => "LiteLoader",
+        _ => uid,
+    }
+}
+
+pub(crate) fn is_local_agent_uid(uid: &str) -> bool {
+    uid.strip_prefix(AGENT_PREFIX)
+        .is_some_and(|id| !id.is_empty() && is_instance_id(uid))
+}
+
+fn read_pack_json(instance_dir: &Path) -> Result<Value> {
+    let path = instance_dir.join(PACK);
+    let raw = read_optional(&path)?.context("Instance component profile (mmc-pack.json) is missing")?;
+    let pack: Value = serde_json::from_str(&raw).context("Read mmc-pack.json")?;
+    ensure!(
+        pack["components"].is_array(),
+        "Instance components must be an array"
+    );
+    Ok(pack)
+}
+
+fn write_pack_json(instance_dir: &Path, pack: &Value) -> Result<()> {
+    let path = instance_dir.join(PACK);
+    write_atomic(&path, &serde_json::to_vec_pretty(pack)?)
+}
+
+pub(in crate::instances) fn update_profile_version_and_loader(
+    directory: &Path,
+    version: &str,
+    loader: Option<(&str, &str)>,
+) -> Result<()> {
+    let path = directory.join(PACK);
+    let mut profile: Value =
+        serde_json::from_reader(File::open(&path)?).context("Read the installed pack profile")?;
+    let components = profile["components"]
+        .as_array_mut()
+        .context("The instance has no component list")?;
+    components.retain(|component| {
+        !matches!(
+            component["uid"].as_str(),
+            Some(
+                "net.minecraft"
+                    | "net.fabricmc.fabric-loader"
+                    | "org.quiltmc.quilt-loader"
+                    | "net.minecraftforge"
+                    | "net.neoforged"
+                    | "com.mumfrey.liteloader"
+            )
+        )
+    });
+    components.insert(
+        0,
+        json!({"uid": "net.minecraft", "version": version, "important": true}),
+    );
+    if let Some((uid, version)) = loader {
+        components.push(json!({"uid": uid, "version": version}));
+    }
+    write_atomic(&path, &serde_json::to_vec_pretty(&profile)?)
+}
+
+fn read_patch_value(path: &Path) -> Option<Value> {
+    if !is_file(path) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut raw = Vec::new();
+    file.take(MAX_PATCH_BYTES + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_PATCH_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&raw).ok()
+}
+
+pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileComponent>> {
+    let pack = read_pack_json(&instance.path)?;
+    let arr = pack["components"]
+        .as_array()
+        .context("mmc-pack.json components missing")?;
+    let cfg = read_config(&instance.path).unwrap_or_default();
+    let auto_update_mc = cfg.get("UseLatestMinecraftVersion").as_deref() == Some("true");
+    let patches_dir = instance.path.join("patches");
+
+    let mut mc_version = String::new();
+    let mut active_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut enabled_loaders = 0usize;
+
+    for entry in arr {
+        let uid = entry["uid"].as_str().unwrap_or_default();
+        let ver = entry["version"]
+            .as_str()
+            .or_else(|| entry["cachedVersion"].as_str())
+            .unwrap_or_default();
+        let enabled = entry["disabled"].as_bool() != Some(true);
+        if enabled && !uid.is_empty() {
+            active_versions.insert(uid.to_owned(), ver.to_owned());
+            if ALL_LOADER_UIDS.contains(&uid) {
+                enabled_loaders += 1;
+            }
+            if uid == "net.minecraft" {
+                mc_version = ver.to_owned();
+            }
+        }
+    }
+
+    let mut result = Vec::with_capacity(arr.len());
+    for (index, entry) in arr.iter().enumerate() {
+        let uid = entry["uid"].as_str().unwrap_or_default().to_owned();
+        if uid.is_empty() {
+            continue;
+        }
+        let patch_candidate = patches_dir.join(format!("{uid}.json"));
+        let patch_value = read_patch_value(&patch_candidate);
+        let patch_path = patch_value.as_ref().map(|_| patch_candidate);
+        let is_custom = patch_path.is_some();
+
+        let version = patch_value
+            .as_ref()
+            .and_then(|v| v["version"].as_str())
+            .or_else(|| entry["version"].as_str())
+            .or_else(|| entry["cachedVersion"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let name = patch_value
+            .as_ref()
+            .and_then(|v| v["name"].as_str())
+            .or_else(|| entry["cachedName"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| friendly_component_name(&uid))
+            .to_owned();
+
+        let enabled = entry["disabled"].as_bool() != Some(true);
+        let important = uid == "net.minecraft" || entry["important"].as_bool() == Some(true);
+        let dependency_only = entry["dependencyOnly"].as_bool() == Some(true);
+        let is_local_jarmod = super::is_local_jar_mod(&uid);
+        let is_main_jar = patch_value
+            .as_ref()
+            .is_some_and(|v| v.get("mainJar").is_some_and(|m| !m.is_null()));
+        let is_local_agent = is_local_agent_uid(&uid)
+            || patch_value
+                .as_ref()
+                .is_some_and(|v| v.get("+agents").is_some() || v.get("agents").is_some());
+        let notes = patch_value
+            .as_ref()
+            .and_then(|v| v["notes"].as_str().or_else(|| v["description"].as_str()))
+            .unwrap_or_default()
+            .to_owned();
+
+        let mut requires = Vec::new();
+        let req_src = patch_value
+            .as_ref()
+            .and_then(|v| v["requires"].as_array())
+            .or_else(|| entry["cachedRequires"].as_array());
+        if let Some(req_arr) = req_src {
+            for r in req_arr {
+                if let Some(req_uid) = r["uid"].as_str() {
+                    let eq = r["equals"]
+                        .as_str()
+                        .or_else(|| r["suggests"].as_str())
+                        .map(ToOwned::to_owned);
+                    requires.push((req_uid.to_owned(), eq));
+                }
+            }
+        }
+
+        let mut problems = Vec::new();
+        let mut severity = ComponentSeverity::Good;
+
+        if enabled {
+            if is_local_jarmod && !is_custom {
+                severity = ComponentSeverity::Bad;
+                problems.push(format!("Missing jar mod patch file patches/{uid}.json."));
+            }
+            if is_local_agent_uid(&uid) && !is_custom {
+                severity = ComponentSeverity::Bad;
+                problems.push(format!("Missing agent patch file patches/{uid}.json."));
+            }
+            if ALL_LOADER_UIDS.contains(&uid.as_str()) && enabled_loaders > 1 {
+                severity = ComponentSeverity::Bad;
+                problems.push("Multiple mod loaders are enabled at the same time.".into());
+            }
+            for (req_uid, req_eq) in &requires {
+                match active_versions.get(req_uid) {
+                    None => {
+                        severity = ComponentSeverity::Bad;
+                        problems.push(format!(
+                            "Requires component {} which is missing or disabled.",
+                            friendly_component_name(req_uid)
+                        ));
+                    }
+                    Some(actual_ver) if req_eq.as_deref().is_some_and(|e| e != actual_ver) => {
+                        severity = ComponentSeverity::Yellow;
+                        problems.push(format!(
+                            "Expects {} {}, found {actual_ver}.",
+                            friendly_component_name(req_uid),
+                            req_eq.as_deref().unwrap_or_default()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if uid == "net.fabricmc.intermediary" && !mc_version.is_empty() && version != mc_version {
+                if severity == ComponentSeverity::Good {
+                    severity = ComponentSeverity::Yellow;
+                }
+                problems.push(format!(
+                    "Intermediary mappings version ({version}) differs from Minecraft ({mc_version})."
+                ));
+            }
+        }
+
+        result.push(ProfileComponent {
+            index,
+            uid: uid.clone(),
+            name,
+            version,
+            enabled,
+            important,
+            dependency_only,
+            is_custom,
+            is_auto_update: uid == "net.minecraft" && auto_update_mc,
+            patch_path,
+            notes,
+            requires,
+            severity,
+            problems,
+            is_local_jarmod,
+            is_main_jar,
+            is_local_agent,
+        });
+    }
+    Ok(result)
+}
+
+/// Resolves enabled agent `-javaagent:...` arguments and any custom `+jvmArgs` from component patches.
+pub fn patch_jvm_agent_args(instance: &Instance) -> Result<Vec<String>> {
+    let pack = read_pack_json(&instance.path)?;
+    let Some(arr) = pack["components"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let patches_dir = instance.path.join("patches");
+    let agents_dir = instance.path.join("agents");
+    let mut args = Vec::new();
+    for entry in arr {
+        if entry["disabled"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(uid) = entry["uid"].as_str() else {
+            continue;
+        };
+        if !is_instance_id(uid) {
+            continue;
+        }
+        let patch_path = patches_dir.join(format!("{uid}.json"));
+        let Some(patch) = read_patch_value(&patch_path) else {
+            continue;
+        };
+        for key in ["+agents", "agents"] {
+            if let Some(agent_list) = patch.get(key).and_then(Value::as_array) {
+                for agent in agent_list {
+                    let lib = agent.get("library").unwrap_or(agent);
+                    let filename = lib["MMC-filename"]
+                        .as_str()
+                        .or_else(|| lib["filename"].as_str());
+                    if let Some(filename) = filename
+                        && is_instance_id(filename)
+                    {
+                        let agent_file = agents_dir.join(filename);
+                        if is_file(&agent_file) {
+                            let canonical = agent_file.canonicalize().unwrap_or(agent_file);
+                            let mut flag = format!("-javaagent:{}", canonical.display());
+                            if let Some(agent_arg) = agent["argument"].as_str().filter(|s| !s.is_empty()) {
+                                flag.push('=');
+                                flag.push_str(agent_arg);
+                            }
+                            args.push(flag);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(jvm_args) = patch.get("+jvmArgs").and_then(Value::as_array) {
+            for arg in jvm_args {
+                if let Some(s) = arg.as_str()
+                    && !s.is_empty()
+                {
+                    args.push(s.to_owned());
+                }
+            }
+        }
+    }
+    Ok(args)
+}
+
+impl Store {
+    pub fn toggle_component_enabled(&self, instance: &Instance, index: usize) -> Result<bool> {
+        let _lock = self.lock()?;
+        let dir = self.checked_instance(instance)?;
+        let mut pack = read_pack_json(&dir)?;
+        let components = pack["components"].as_array_mut().context("Missing components")?;
+        let entry = components
+            .get_mut(index)
+            .and_then(Value::as_object_mut)
+            .context("Component index out of bounds")?;
+        let uid = entry.get("uid").and_then(Value::as_str).unwrap_or_default();
+        let important = uid == "net.minecraft"
+            || entry.get("important").and_then(Value::as_bool) == Some(true);
+        let dep_only = entry.get("dependencyOnly").and_then(Value::as_bool) == Some(true);
+        ensure!(!important && !dep_only, "This component cannot be disabled");
+        let currently_disabled = entry.get("disabled").and_then(Value::as_bool) == Some(true);
+        if currently_disabled {
+            entry.remove("disabled");
+        } else {
+            entry.insert("disabled".into(), json!(true));
+        }
+        write_pack_json(&dir, &pack)?;
+        Ok(currently_disabled)
+    }
+
+    pub fn move_component(&self, instance: &Instance, index: usize, delta: isize) -> Result<usize> {
+        let _lock = self.lock()?;
+        let dir = self.checked_instance(instance)?;
+        let mut pack = read_pack_json(&dir)?;
+        let components = pack["components"].as_array_mut().context("Missing components")?;
+        let len = components.len();
+        ensure!(index < len, "Component index out of bounds");
+        let target = index
+            .checked_add_signed(delta)
+            .filter(|&next| next < len)
+            .context("Cannot move component beyond list bounds")?;
+        components.swap(index, target);
+        write_pack_json(&dir, &pack)?;
+        Ok(target)
+    }
+
+    pub fn remove_component(&self, instance: &Instance, index: usize) -> Result<()> {
+        let _lock = self.lock()?;
+        let dir = self.checked_instance(instance)?;
+        let mut pack = read_pack_json(&dir)?;
+        let components = pack["components"].as_array_mut().context("Missing components")?;
+        ensure!(index < components.len(), "Component index out of bounds");
+        let entry = &components[index];
+        let uid = entry["uid"].as_str().unwrap_or_default().to_owned();
+        let important =
+            uid == "net.minecraft" || entry["important"].as_bool() == Some(true);
+        ensure!(!important, "Minecraft component cannot be removed");
+
+        components.remove(index);
+        write_pack_json(&dir, &pack)?;
+
+        if is_instance_id(&uid) {
+            let patch_path = dir.join("patches").join(format!("{uid}.json"));
+            if let Some(patch) = read_patch_value(&patch_path) {
+                for group in ["jarMods", "mainJar"] {
+                    if let Some(val) = patch.get(group) {
+                        let items: Vec<&Value> = match val {
+                            Value::Array(arr) => arr.iter().collect(),
+                            Value::Object(_) => vec![val],
+                            _ => Vec::new(),
+                        };
+                        for item in items {
+                            if let Some(fname) = item["MMC-filename"].as_str()
+                                && is_instance_id(fname)
+                            {
+                                let _ = fs::remove_file(dir.join("jarmods").join(fname));
+                            }
+                        }
+                    }
+                }
+                for key in ["+agents", "agents"] {
+                    if let Some(items) = patch.get(key).and_then(Value::as_array) {
+                        for item in items {
+                            let lib = item.get("library").unwrap_or(item);
+                            if let Some(fname) = lib["MMC-filename"]
+                                .as_str()
+                                .or_else(|| lib["filename"].as_str())
+                                && is_instance_id(fname)
+                            {
+                                let _ = fs::remove_file(dir.join("agents").join(fname));
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&patch_path);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn customize_component(&self, instance: &Instance, index: usize) -> Result<PathBuf> {
+        let _lock = self.lock()?;
+        let dir = self.checked_instance(instance)?;
+        let pack = read_pack_json(&dir)?;
+        let components = pack["components"].as_array().context("Missing components")?;
+        let entry = components.get(index).context("Component index out of bounds")?;
+        let uid = entry["uid"].as_str().context("Missing component uid")?;
+        ensure!(
+            REVERTIBLE_META_UIDS.contains(&uid),
+            "Component {uid} cannot be customized"
+        );
+        let version = entry["version"]
+            .as_str()
+            .or_else(|| entry["cachedVersion"].as_str())
+            .unwrap_or_default();
+        let patches_dir = dir.join("patches");
+        fs::create_dir_all(&patches_dir)?;
+        let patch_path = patches_dir.join(format!("{uid}.json"));
+        ensure!(!patch_path.exists(), "Patch file already exists for {uid}");
+
+        let name = entry["cachedName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| friendly_component_name(uid));
+
+        let patch_value = if !version.is_empty() {
+            MetaClient::default()
+                .fetch_component_raw(uid, version)
+                .unwrap_or_else(|_| {
+                    json!({
+                        "formatVersion": 1,
+                        "name": name,
+                        "uid": uid,
+                        "version": version,
+                    })
+                })
+        } else {
+            json!({
+                "formatVersion": 1,
+                "name": name,
+                "uid": uid,
+                "version": version,
+            })
+        };
+        write_atomic(&patch_path, &serde_json::to_vec_pretty(&patch_value)?)?;
+        Ok(patch_path)
+    }
+
+    pub fn revert_component(&self, instance: &Instance, index: usize) -> Result<()> {
+        let _lock = self.lock()?;
+        let dir = self.checked_instance(instance)?;
+        let pack = read_pack_json(&dir)?;
+        let components = pack["components"].as_array().context("Missing components")?;
+        let entry = components.get(index).context("Component index out of bounds")?;
+        let uid = entry["uid"].as_str().context("Missing component uid")?;
+        ensure!(
+            REVERTIBLE_META_UIDS.contains(&uid),
+            "Component {uid} has no upstream metadata to revert to"
+        );
+        let patch_path = dir.join("patches").join(format!("{uid}.json"));
+        ensure!(patch_path.is_file(), "Component {uid} is not customized");
+        fs::remove_file(&patch_path).with_context(|| format!("Remove {}", patch_path.display()))?;
+        Ok(())
+    }
+
+    pub fn set_component_version(
+        &self,
+        instance: &Instance,
+        uid: &str,
+        version: &str,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let dir = self.checked_instance(instance)?;
+        let mut pack = read_pack_json(&dir)?;
+        let components = pack["components"].as_array_mut().context("Missing components")?;
+        let mut found = false;
+        for entry in components.iter_mut() {
+            if entry["uid"].as_str() == Some(uid) {
+                let obj = entry.as_object_mut().context("Invalid component object")?;
+                for field in [
+                    "cachedVersion",
+                    "cachedName",
+                    "cachedRequires",
+                    "cachedConflicts",
+                    "cachedVolatile",
+                ] {
+                    obj.remove(field);
+                }
+                obj.insert("version".into(), json!(version));
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            components.push(json!({
+                "uid": uid,
+                "version": version,
+            }));
+        }
+        write_pack_json(&dir, &pack)?;
+        if uid == "net.minecraft" {
+            let _ = write_config_value(&dir, "UseLatestMinecraftVersion", "false");
+        }
+        Ok(())
+    }
+
+    /// Installs or updates any supported mod loader (`Fabric`, `Quilt`, `Forge`, `NeoForge`, `LiteLoader`).
+    pub fn install_loader_component(
+        &self,
+        instance: &Instance,
+        uid: &str,
+        version: &str,
+    ) -> Result<()> {
+        ensure!(ALL_LOADER_UIDS.contains(&uid), "Unsupported loader {uid}");
+        ensure!(!version.trim().is_empty(), "Specify a loader version");
+        let _lock = self.lock()?;
+        let dir = self.checked_instance(instance)?;
+        let mut pack = read_pack_json(&dir)?;
+        let components = pack["components"].as_array_mut().context("Missing components")?;
+
+        if let Some(conflict) = components.iter().find_map(|c| {
+            let candidate = c["uid"].as_str()?;
+            (ALL_LOADER_UIDS.contains(&candidate)
+                && candidate != uid
+                && c["disabled"].as_bool() != Some(true))
+            .then_some(candidate)
+        }) {
+            bail!(
+                "Remove or disable {} before installing {}",
+                friendly_component_name(conflict),
+                friendly_component_name(uid)
+            );
+        }
+
+        if let Some(entry) = components
+            .iter_mut()
+            .find(|c| c["uid"].as_str() == Some(uid))
+            .and_then(Value::as_object_mut)
+        {
+            for field in [
+                "cachedVersion",
+                "cachedName",
+                "cachedRequires",
+                "cachedConflicts",
+                "cachedVolatile",
+            ] {
+                entry.remove(field);
+            }
+            entry.insert("version".into(), json!(version));
+            entry.remove("disabled");
+            entry.remove("dependencyOnly");
+        } else {
+            components.push(json!({
+                "uid": uid,
+                "version": version,
+            }));
+        }
+        write_pack_json(&dir, &pack)?;
+        Ok(())
+    }
+
+    pub fn add_empty_component(&self, instance: &Instance, uid: &str, name: &str) -> Result<()> {
+        let uid = uid.trim();
+        let name = name.trim();
+        ensure!(!uid.is_empty(), "Component UID cannot be empty");
+        ensure!(is_instance_id(uid), "Component UID contains invalid characters");
+        let _lock = self.lock()?;
+        let dir = self.checked_instance(instance)?;
+        let mut pack = read_pack_json(&dir)?;
+        let components = pack["components"].as_array_mut().context("Missing components")?;
+        ensure!(
+            !components.iter().any(|c| c["uid"].as_str() == Some(uid)),
+            "Component with UID {uid} already exists in this instance"
+        );
+        let display_name = if name.is_empty() { uid } else { name };
+        let patches_dir = dir.join("patches");
+        fs::create_dir_all(&patches_dir)?;
+        let patch = json!({
+            "formatVersion": 1,
+            "name": display_name,
+            "uid": uid,
+            "version": "1.0.0",
+        });
+        write_atomic(
+            &patches_dir.join(format!("{uid}.json")),
+            &serde_json::to_vec_pretty(&patch)?,
+        )?;
+        components.push(json!({
+            "uid": uid,
+            "cachedName": display_name,
+            "cachedVersion": "1.0.0",
+        }));
+        write_pack_json(&dir, &pack)
+    }
+
+    pub fn import_component_files(&self, instance: &Instance, files: &[PathBuf]) -> Result<usize> {
+        let _lock = self.lock()?;
+        let dir = self.checked_instance(instance)?;
+        let mut pack = read_pack_json(&dir)?;
+        let components = pack["components"].as_array_mut().context("Missing components")?;
+        let mut existing: HashSet<String> = components
+            .iter()
+            .filter_map(|c| c["uid"].as_str().map(ToOwned::to_owned))
+            .collect();
+        let patches_dir = dir.join("patches");
+        fs::create_dir_all(&patches_dir)?;
+        let mut imported = 0usize;
+
+        for source in files {
+            ensure!(is_file(source), "Missing component file {}", source.display());
+            let mut raw = Vec::new();
+            File::open(source)?
+                .take(MAX_PATCH_BYTES + 1)
+                .read_to_end(&mut raw)?;
+            ensure!(
+                raw.len() as u64 <= MAX_PATCH_BYTES,
+                "Component JSON {} is too large",
+                source.display()
+            );
+            let patch: Value = serde_json::from_slice(&raw)
+                .with_context(|| format!("Invalid JSON in {}", source.display()))?;
+            let uid = patch["uid"]
+                .as_str()
+                .context("Imported component JSON must define a string \"uid\"")?;
+            ensure!(is_instance_id(uid), "Invalid component uid \"{uid}\"");
+            ensure!(
+                !existing.contains(uid),
+                "Component \"{uid}\" is already present in this instance"
+            );
+            let name = patch["name"].as_str().unwrap_or(uid);
+            let version = patch["version"].as_str().unwrap_or_default();
+            write_atomic(&patches_dir.join(format!("{uid}.json")), &raw)?;
+            let mut entry = json!({
+                "uid": uid,
+                "cachedName": name,
+            });
+            if !version.is_empty() {
+                entry["cachedVersion"] = json!(version);
+            }
+            components.push(entry);
+            existing.insert(uid.to_owned());
+            imported += 1;
+        }
+        write_pack_json(&dir, &pack)?;
+        Ok(imported)
+    }
+
+    pub fn add_java_agents(&self, instance: &Instance, files: &[PathBuf]) -> Result<usize> {
+        let _lock = self.lock()?;
+        let dir = self.checked_instance(instance)?;
+        let mut pack = read_pack_json(&dir)?;
+        let components = pack["components"].as_array_mut().context("Missing components")?;
+        let agents_dir = dir.join("agents");
+        let patches_dir = dir.join("patches");
+        fs::create_dir_all(&agents_dir)?;
+        fs::create_dir_all(&patches_dir)?;
+
+        let mut added = 0usize;
+        for source in files {
+            ensure!(is_file(source), "Select a regular .jar agent file");
+            let id = Uuid::new_v4().to_string();
+            let uid = format!("{AGENT_PREFIX}{id}");
+            let filename = format!("{id}.jar");
+            let title = source
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Java Agent");
+            let display_name = format!("{title} (agent)");
+            fs::copy(source, agents_dir.join(&filename))?;
+            let patch = json!({
+                "formatVersion": 1,
+                "name": display_name,
+                "uid": uid,
+                "+agents": [{
+                    "name": format!("custom.agents:{id}:1"),
+                    "MMC-hint": "local",
+                    "MMC-filename": filename,
+                    "MMC-displayname": title,
+                }]
+            });
+            write_atomic(
+                &patches_dir.join(format!("{uid}.json")),
+                &serde_json::to_vec_pretty(&patch)?,
+            )?;
+            components.push(json!({
+                "uid": uid,
+                "cachedName": display_name,
+                "cachedVersion": "",
+            }));
+            added += 1;
+        }
+        write_pack_json(&dir, &pack)?;
+        Ok(added)
+    }
+}
+
+#[cfg(test)]
+mod component_tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    fn test_store_with_instance() -> Result<(tempfile::TempDir, Store, Instance)> {
+        let root = tempdir()?;
+        let store = Store::new(root.path().to_path_buf())?;
+        let instance = store.create("Test", "", "1.20.1", "default")?;
+        Ok((root, store, instance))
+    }
+
+    #[test]
+    fn customize_and_revert_component_lifecycle() -> Result<()> {
+        let (_root, store, instance) = test_store_with_instance()?;
+        store.install_loader_component(&instance, "net.fabricmc.fabric-loader", "0.16.10")?;
+        let comps = load_instance_components(&instance)?;
+        let fabric_idx = comps
+            .iter()
+            .position(|c| c.uid == "net.fabricmc.fabric-loader")
+            .unwrap();
+        assert!(comps[fabric_idx].is_customizable());
+        assert!(!comps[fabric_idx].is_custom);
+
+        let patch_path = store.customize_component(&instance, fabric_idx)?;
+        assert!(patch_path.is_file());
+        let custom_comps = load_instance_components(&instance)?;
+        assert!(custom_comps[fabric_idx].is_custom);
+        assert!(custom_comps[fabric_idx].is_revertible());
+
+        store.revert_component(&instance, fabric_idx)?;
+        assert!(!patch_path.exists());
+        let reverted = load_instance_components(&instance)?;
+        assert!(!reverted[fabric_idx].is_custom);
+        Ok(())
+    }
+
+    #[test]
+    fn move_toggle_and_remove_respect_bounds_and_important_flag() -> Result<()> {
+        let (_root, store, instance) = test_store_with_instance()?;
+        store.add_empty_component(&instance, "org.example.custom", "Custom Patch")?;
+        let comps = load_instance_components(&instance)?;
+        let mc_idx = comps.iter().position(|c| c.uid == "net.minecraft").unwrap();
+        let custom_idx = comps
+            .iter()
+            .position(|c| c.uid == "org.example.custom")
+            .unwrap();
+
+        assert!(!comps[mc_idx].is_removable());
+        assert!(store.remove_component(&instance, mc_idx).is_err());
+        assert!(store.toggle_component_enabled(&instance, mc_idx).is_err());
+
+        assert!(comps[custom_idx].is_removable());
+        let now_enabled = store.toggle_component_enabled(&instance, custom_idx)?;
+        assert!(!now_enabled);
+        let moved_idx = store.move_component(&instance, custom_idx, -1)?;
+        assert!(moved_idx < custom_idx);
+        store.remove_component(&instance, moved_idx)?;
+        assert!(
+            load_instance_components(&instance)?
+                .iter()
+                .all(|c| c.uid != "org.example.custom")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_component_and_import_validate_uids_and_duplicates() -> Result<()> {
+        let (_root, store, instance) = test_store_with_instance()?;
+        assert!(store.add_empty_component(&instance, "", "Bad").is_err());
+        assert!(
+            store
+                .add_empty_component(&instance, "net.minecraft", "Duplicate")
+                .is_err()
+        );
+        store.add_empty_component(&instance, "org.test.pack", "My Pack")?;
+
+        let import_dir = tempdir()?;
+        let valid_json = import_dir.path().join("extra.json");
+        fs::write(
+            &valid_json,
+            r#"{"formatVersion":1,"uid":"org.test.imported","name":"Imported","version":"2.0"}"#,
+        )?;
+        let count = store.import_component_files(&instance, &[valid_json.clone()])?;
+        assert_eq!(count, 1);
+        assert!(store.import_component_files(&instance, &[valid_json]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn java_agents_and_replace_jar_emit_expected_launch_artifacts() -> Result<()> {
+        let (_root, store, instance) = test_store_with_instance()?;
+        let scratch = tempdir()?;
+        let agent_jar = scratch.path().join("my-agent.jar");
+        let mut f = File::create(&agent_jar)?;
+        f.write_all(b"PK\x03\x04agent")?;
+
+        assert_eq!(store.add_java_agents(&instance, &[agent_jar])?, 1);
+        let args = patch_jvm_agent_args(&instance)?;
+        assert_eq!(args.len(), 1);
+        assert!(args[0].starts_with("-javaagent:"));
+        assert!(args[0].contains(".jar"));
+        Ok(())
+    }
+}

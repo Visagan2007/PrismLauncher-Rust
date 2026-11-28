@@ -13,7 +13,10 @@ use anyhow::{Context, Result, bail, ensure};
 use tempfile::{NamedTempFile, TempDir};
 
 use crate::forge::{prepare_forge, prepare_legacy_fml};
-use crate::instances::{Instance, is_local_jar_mod, jar_mod_paths, merge_local_jar_mods};
+use crate::instances::{
+    Instance, components::patch_jvm_agent_args, is_local_jar_mod, merge_local_jar_mods,
+    resolve_jar_mods,
+};
 use crate::java_detector::{JavaRuntime, discover_java_runtimes, launch_java_properties};
 
 use super::assets_libs::{
@@ -42,6 +45,96 @@ pub(crate) fn supports_world_join(root: &Path, version: &str) -> Result<bool> {
         &platform,
         "is_quick_play_singleplayer",
     )
+}
+
+pub(crate) fn download_instance_files(
+    root: &Path,
+    instance: &Instance,
+    cancelled: &AtomicBool,
+    notify: impl Fn(String),
+) -> Result<()> {
+    check_cancelled(cancelled)?;
+    let root = root.canonicalize().context("Open launcher data folder")?;
+    let game_dir = instance.checked_game_dir()?;
+    fs::create_dir_all(&game_dir).context("Create Minecraft folder")?;
+    let components = launch_components(instance)?;
+    let client = download_client()?;
+    let platform = Platform {
+        name: platform_name()?,
+        arch: std::env::consts::ARCH.into(),
+        version: String::new(),
+    };
+    let natives = tempfile::TempDir::new_in(&instance.path).context("Create temporary natives folder")?;
+    notify(format!("Reading Minecraft {} metadata…", instance.version));
+    let mut details = version_details(&client, &root, &instance.version, cancelled)?;
+    let legacy_applet = details.id == "1.5.2"
+        && components
+            .loader
+            .as_ref()
+            .is_none_or(|(loader, _)| matches!(loader, Loader::Forge));
+    if legacy_applet {
+        details.libraries = legacy_lwjgl::libraries(&platform)?;
+    }
+    let cache = root.join("versions").join(segment(&details.id)?);
+    let libraries = root.join("libraries");
+    let assets = root.join("assets");
+    let jar = cache.join(format!("{}.jar", details.id));
+    notify("Downloading Minecraft client and libraries…".into());
+    download(&client, &details.downloads.client, &jar, cancelled)
+        .context("Install Minecraft client")?;
+    let mut jar_mods = components.jar_mods;
+    let base_jar = components.main_jar.unwrap_or(jar);
+    let mut loader_profile = None;
+    let mut forge_profile = None;
+    if !legacy_applet
+        && let Some((loader, version)) = components.loader
+    {
+        notify(format!("Checking {} {version} libraries…", loader.name()));
+        if let Some(forge) = loader.forge_loader() {
+            forge_profile = Some(prepare_forge(
+                forge,
+                &version,
+                &details.id,
+                &libraries,
+                &base_jar,
+                cancelled,
+            )?);
+        } else {
+            loader_profile = Some(read_loader_profile(
+                &client,
+                &root,
+                loader,
+                &details.id,
+                &version,
+                cancelled,
+            )?);
+        }
+    } else if legacy_applet
+        && let Some((Loader::Forge, version)) = &components.loader
+    {
+        let prepared = prepare_legacy_fml(version, &details.id, &libraries, &game_dir, cancelled)?;
+        jar_mods.insert(0, prepared.jar_mod);
+    }
+    let _ = jar_mods;
+    let selected_libraries = select_libraries(
+        &details.libraries,
+        loader_profile.as_ref(),
+        forge_profile.as_ref(),
+        &platform,
+    )?;
+    let _ = install_libraries(
+        &client,
+        selected_libraries,
+        &platform,
+        &libraries,
+        natives.path(),
+        cancelled,
+    )?;
+    notify("Downloading Minecraft assets…".into());
+    let _ = install_assets(&client, &details.asset_index, &assets, &game_dir, cancelled)?;
+    let _ = install_log_configuration(&client, details.logging.as_ref(), &assets, cancelled)?;
+    notify("All instance files downloaded.".into());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -262,12 +355,13 @@ pub(super) fn launch_with_java_discovery(
             debug_assert_eq!(prepared.lib_dir, game_dir.join("lib"));
             jar_mods.insert(0, prepared.jar_mod);
         }
+        let base_jar = components.main_jar.unwrap_or(jar);
         let client_jar = if jar_mods.is_empty() {
-            jar
+            base_jar
         } else {
             notify("Applying Minecraft jar mods…".into());
             let patched = natives.path().join("minecraft-patched.jar");
-            merge_local_jar_mods(&jar, &patched, &jar_mods, cancelled)?;
+            merge_local_jar_mods(&base_jar, &patched, &jar_mods, cancelled)?;
             patched
         };
         let mut loader_profile = None;
@@ -408,10 +502,19 @@ pub(super) fn launch_with_java_discovery(
         let log_arg =
             install_log_configuration(&client, details.logging.as_ref(), &assets, cancelled)?;
         check_cancelled(cancelled)?;
+        let discord_arg = discord_detection_jvm_arg(
+            &configured_jvm_args,
+            &jvm_args,
+            &loader_jvm,
+            &main_class,
+            &game_args,
+        );
         let arguments = configured_jvm_args
             .iter()
             .cloned()
+            .chain(components.extra_jvm_args)
             .chain(jvm_args)
+            .chain(discord_arg.into_iter().map(str::to_owned))
             .map(std::ffi::OsString::from)
             .chain(loader_jvm)
             .chain(log_arg.into_iter().map(std::ffi::OsString::from))
@@ -445,6 +548,9 @@ fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
     let mut mappings_present = false;
     let mut jar_mods = Vec::new();
     for component in pack.components {
+        if component.disabled {
+            continue;
+        }
         match component.uid.as_str() {
             "net.minecraft" | "org.lwjgl3" => {}
             "org.lwjgl" => lwjgl2_version = component.version,
@@ -453,8 +559,14 @@ fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
             }
             uid if is_local_jar_mod(uid) => jar_mods.push(component.uid),
             uid => {
-                let loader = Loader::from_uid(uid)
-                    .with_context(|| format!("Launching the component {uid} is unsupported"))?;
+                let Some(loader) = Loader::from_uid(uid) else {
+                    if crate::instances::components::is_local_agent_uid(uid)
+                        || is_custom_optional_uid(uid, &instance.path)
+                    {
+                        continue;
+                    }
+                    bail!("Launching the component {uid} is unsupported");
+                };
                 ensure!(selected.is_none(), "Select only one Minecraft mod loader");
                 let version = component
                     .version
@@ -467,38 +579,133 @@ fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
         !mappings_present || selected.is_some(),
         "The instance needs a mod loader for its mappings"
     );
+    let resolved_jars = resolve_jar_mods(&instance.path, &jar_mods)?;
+    let extra_jvm_args = patch_jvm_agent_args(instance)?;
     Ok(LaunchComponents {
         loader: selected,
         lwjgl2_version,
-        jar_mods: jar_mod_paths(&instance.path, &jar_mods)?,
+        main_jar: resolved_jars.main_jar,
+        jar_mods: resolved_jars.jar_mods,
+        extra_jvm_args,
     })
 }
 
+fn is_custom_optional_uid(uid: &str, instance_path: &Path) -> bool {
+    !matches!(uid, "net.minecraft" | "org.lwjgl3" | "org.lwjgl")
+        && instance_path.join("patches").join(format!("{uid}.json")).is_file()
+}
+
+const MINECRAFT_MAIN_CLASS: &str = "net.minecraft.client.main.Main";
+pub(super) const DISCORD_DETECTION_ARG: &str = "-Ddiscordfix=net.minecraft.client.main.Main";
+
+pub(super) fn discord_detection_jvm_arg(
+    configured_jvm_args: &[String],
+    jvm_args: &[String],
+    loader_jvm: &[std::ffi::OsString],
+    main_class: &str,
+    game_args: &[String],
+) -> Option<&'static str> {
+    let present = main_class.contains(MINECRAFT_MAIN_CLASS)
+        || configured_jvm_args
+            .iter()
+            .chain(jvm_args)
+            .chain(game_args)
+            .any(|arg| arg.contains(MINECRAFT_MAIN_CLASS))
+        || loader_jvm
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains(MINECRAFT_MAIN_CLASS));
+    (!present).then_some(DISCORD_DETECTION_ARG)
+}
+
+pub(crate) const DEFAULT_JAVA_EXECUTABLE: &str = if cfg!(windows) { "javaw" } else { "java" };
+
 fn java_executable(configured: &str) -> Result<PathBuf> {
+    java_executable_with_path(configured, std::env::var_os("PATH").as_deref())
+}
+
+pub(crate) fn java_executable_with_path(
+    configured: &str,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
     let configured = configured.trim();
     if configured.is_empty() {
-        return Ok(PathBuf::from("java"));
+        return Ok(resolve_bare_java_on_path(DEFAULT_JAVA_EXECUTABLE, path_env, true));
     }
     let path = Path::new(configured);
     if path.components().count() == 1 && !path.is_file() {
-        return Ok(path.to_path_buf());
+        return Ok(resolve_bare_java_on_path(configured, path_env, false));
     }
     let binary = if path.is_dir() {
-        path.join("bin")
-            .join(if cfg!(windows) { "java.exe" } else { "java" })
+        let bin = path.join("bin");
+        #[cfg(windows)]
+        {
+            let javaw = bin.join("javaw.exe");
+            if javaw.is_file() {
+                javaw
+            } else {
+                bin.join("java.exe")
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            bin.join("java")
+        }
     } else {
-        path.to_path_buf()
+        graphical_java_executable(path.to_path_buf())
     };
-    binary
+    let canonical = binary
         .canonicalize()
-        .with_context(|| format!("Open Java executable {}", binary.display()))
+        .with_context(|| format!("Open Java executable {}", binary.display()))?;
+    Ok(graphical_java_executable(canonical))
+}
+
+fn resolve_bare_java_on_path(
+    configured: &str,
+    path_env: Option<&std::ffi::OsStr>,
+    was_empty: bool,
+) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let should_resolve = was_empty
+            || configured.eq_ignore_ascii_case("java")
+            || configured.eq_ignore_ascii_case("java.exe")
+            || configured.eq_ignore_ascii_case("javaw")
+            || configured.eq_ignore_ascii_case("javaw.exe");
+        if should_resolve
+            && let Some(resolved) = crate::java_detector::resolve_java_pair_on_path(path_env, true)
+        {
+            return resolved;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (path_env, was_empty);
+    PathBuf::from(configured)
+}
+
+pub(super) fn graphical_java_executable(executable: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let is_java = executable
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("java") || name.eq_ignore_ascii_case("java.exe")
+            });
+        if is_java {
+            let javaw = executable.with_file_name("javaw.exe");
+            if javaw.is_file() {
+                return javaw;
+            }
+        }
+    }
+    executable
 }
 
 pub(super) struct LaunchJava {
     pub(super) executable: PathBuf,
-    platform: Platform,
+    pub(super) platform: Platform,
     pub(super) major_version: u32,
-    bits: Option<u8>,
+    pub(super) bits: Option<u8>,
 }
 
 pub(super) fn select_launch_java(
@@ -510,7 +717,30 @@ pub(super) fn select_launch_java(
     discover: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
     install: impl FnOnce(&Path, &AtomicBool) -> Result<Option<JavaRuntime>>,
 ) -> Result<LaunchJava> {
-    let checked = inspect_java(configured, required, cancelled);
+    select_launch_java_with(
+        configured,
+        required,
+        settings,
+        cancelled,
+        notify,
+        discover,
+        install,
+        inspect_java,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_launch_java_with(
+    configured: &Path,
+    required: u32,
+    settings: &LaunchSettings,
+    cancelled: &AtomicBool,
+    notify: &impl Fn(String),
+    discover: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
+    install: impl FnOnce(&Path, &AtomicBool) -> Result<Option<JavaRuntime>>,
+    inspect: impl Fn(&Path, u32, &AtomicBool) -> Result<LaunchJava>,
+) -> Result<LaunchJava> {
+    let checked = inspect(configured, required, cancelled);
     check_cancelled(cancelled)?;
     let needs_compatible_runtime = !checked.as_ref().is_ok_and(|java| {
         java.major_version == required || settings.ignore_java_compatibility
@@ -523,13 +753,15 @@ pub(super) fn select_launch_java(
             .into_iter()
             .find(|runtime| runtime.major_version == required)
         {
-            return inspect_java(&runtime.path, required, cancelled);
+            let executable = graphical_java_executable(runtime.path);
+            return inspect(&executable, required, cancelled);
         }
         if settings.autodownload_java
             && let Some(runtime) = install(root, cancelled)?
         {
             check_cancelled(cancelled)?;
-            return inspect_java(&runtime.path, required, cancelled);
+            let executable = graphical_java_executable(runtime.path);
+            return inspect(&executable, required, cancelled);
         }
     }
     checked

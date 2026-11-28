@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     env,
     fs::{self, File},
-    io,
+    io::{self, Write},
     path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -15,6 +15,8 @@ use crate::minecraft::{LaunchCommands, LaunchTarget};
 
 mod archive;
 mod atlauncher;
+pub mod components;
+pub mod config_overrides;
 mod flame;
 mod ftb;
 mod ftb_app;
@@ -24,6 +26,8 @@ mod ini;
 mod jarmods;
 mod managed;
 mod mrpack;
+pub mod resources;
+pub mod servers_dat;
 mod technic;
 #[cfg(test)]
 mod tests;
@@ -34,7 +38,9 @@ pub(crate) use atlauncher::{
     AtlAsset, AtlInstallOptions, atlauncher_loader_choices, atlauncher_selected_mods,
     fetch_atlauncher_asset, validate_atlauncher_manual_file,
 };
-pub(crate) use flame::{FlameInstallOptions, FlameOrigin, PreparedFlamePack, validate_flame_file};
+pub(crate) use flame::{
+    FlameInstallOptions, FlameOrigin, FlameUpdateOptions, PreparedFlamePack, validate_flame_file,
+};
 pub(crate) use ftb::{FtbDownloads, FtbInstallOptions, ftb_curseforge_references};
 pub(crate) use ftb_app::{FtbAppPack, FtbAppScan, scan_ftb_app};
 pub(crate) use ftb_legacy::LegacyFtbInstallOptions;
@@ -43,7 +49,12 @@ use groups::GROUPS;
 use ini::{CONFIG, Ini, quote_ini, read_config, read_optional, write_atomic, write_config_value};
 #[cfg(test)]
 use ini::MAX_TEXT_FILE;
-pub(crate) use jarmods::{is_local_jar_mod, jar_mod_paths, merge_local_jar_mods};
+#[allow(unused_imports)]
+pub(crate) use jarmods::{
+    add_jar_mod, is_local_jar_mod, merge_local_jar_mods, replace_minecraft_jar, resolve_jar_mods,
+};
+#[cfg(test)]
+pub(crate) use jarmods::jar_mod_paths;
 pub(crate) use managed::ManagedPack;
 pub use mrpack::{
     MrpackExportOptions, MrpackInstallOptions, MrpackOrigin, MrpackUpdateOptions, PreparedMrpack,
@@ -159,6 +170,13 @@ impl Instance {
         Ok(path)
     }
 
+    pub fn global_datapacks_path(&self) -> Option<String> {
+        read_config(&self.path)
+            .ok()
+            .and_then(|ini| ini.get("GlobalDataPacksPath"))
+    }
+
+    #[cfg(test)]
     pub(crate) fn java_settings(&self) -> Result<InstanceJavaSettings> {
         Ok(InstanceJavaSettings::from_ini(&read_config(&self.path)?))
     }
@@ -207,6 +225,18 @@ impl Instance {
                 maximized,
             }
         });
+        overrides.env = ini
+            .enabled("OverrideEnv")
+            .then(|| {
+                ini.get("Env")
+                    .map(|raw| config_overrides::parse_env_json(&raw))
+                    .unwrap_or_default()
+            });
+        overrides.account_id = ini
+            .enabled("UseAccountForInstance")
+            .then(|| ini.get("InstanceAccountId"))
+            .flatten()
+            .filter(|id| !id.trim().is_empty());
         Ok(overrides)
     }
 }
@@ -221,6 +251,8 @@ pub struct LaunchOverrides {
     pub(crate) target: Option<LaunchTarget>,
     pub(crate) commands: Option<LaunchCommands>,
     pub(crate) window: Option<GameWindow>,
+    pub(crate) env: Option<Vec<(String, String)>>,
+    pub(crate) account_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -322,6 +354,7 @@ pub fn default_root() -> PathBuf {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) fn set_instance_java_settings(
         &self,
         instance: &Instance,
@@ -400,6 +433,7 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn set_game_window_override(
         &self,
         instance: &Instance,
@@ -938,6 +972,36 @@ impl Store {
             ..instance
         })
     }
+
+    pub(in crate::instances) fn replace_instance_stage(
+        &self,
+        replacement: &Path,
+        source: &Path,
+        provider_label: &str,
+    ) -> Result<()> {
+        let backup = self.stage()?;
+        let original = backup.path().join("previous-instance");
+        let instance_id = source
+            .file_name()
+            .and_then(|id| id.to_str())
+            .context("Invalid instance folder ID")?;
+        let mut marker = File::create(backup.path().join("target-id"))?;
+        marker.write_all(instance_id.as_bytes())?;
+        marker.sync_all()?;
+        drop(marker);
+        fs::rename(source, &original).context("Move the previous instance aside")?;
+        if let Err(error) = fs::rename(replacement, source) {
+            if let Err(rollback) = fs::rename(&original, source) {
+                let _ = backup.keep();
+                bail!(
+                    "Could not publish the {provider_label} update ({error}). Restore the previous instance from {} ({rollback})",
+                    original.display()
+                );
+            }
+            return Err(error).with_context(|| format!("Publish the {provider_label} update"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1033,6 +1097,13 @@ pub fn format_epoch_date(millis: i64) -> String {
     format!("{d:02}-{m:02}-{y} {hour12:02}:{minute:02} {am_pm}")
 }
 
+pub(crate) fn format_system_time_compat(time: SystemTime) -> String {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => format_epoch_date(d.as_millis() as i64),
+        Err(_) => "-".into(),
+    }
+}
+
 pub fn prettify_duration(seconds: i64, hours_only: bool) -> String {
     let seconds = seconds.max(0);
     let secs = seconds % 60;
@@ -1104,7 +1175,7 @@ fn validate_label(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_instance_id(id: &str) -> bool {
+pub(super) fn is_instance_id(id: &str) -> bool {
     let mut parts = Path::new(id).components();
     matches!(parts.next(), Some(Component::Normal(_)))
         && parts.next().is_none()

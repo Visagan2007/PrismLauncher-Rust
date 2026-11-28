@@ -1,26 +1,5 @@
-use super::{Instance, Launcher, Preferences, Result, Ui, egui, prism_checkbox, settings_group_box};
+use super::{Instance, Launcher, Preferences, Result, Ui, egui};
 use crate::minecraft::LaunchCommands;
-
-pub(super) struct InstanceCommandsDraft {
-    instance_id: String,
-    use_override: bool,
-    commands: LaunchCommands,
-    unapplied: bool,
-}
-
-impl InstanceCommandsDraft {
-    fn load(instance: &Instance, preferences: &Preferences) -> Result<Self> {
-        let saved = instance.launch_overrides()?.commands;
-        Ok(Self {
-            instance_id: instance.id.clone(),
-            use_override: saved.is_some(),
-            unapplied: saved.as_ref().is_some_and(|commands| {
-                !preferences.instance_commands_allow(&instance.id, commands)
-            }),
-            commands: saved.unwrap_or_else(|| preferences.custom_commands()),
-        })
-    }
-}
 
 impl Preferences {
     pub(super) fn custom_commands(&self) -> LaunchCommands {
@@ -86,52 +65,7 @@ impl Launcher {
         ui.label("Wrapper command allows launching using an extra wrapper program (like 'optirun' on Linux)");
     }
 
-    pub(super) fn instance_custom_commands(&mut self, ui: &mut Ui, instance: &Instance) {
-        if self
-            .instance_commands_draft
-            .as_ref()
-            .is_none_or(|draft| draft.instance_id != instance.id)
-        {
-            match InstanceCommandsDraft::load(instance, &self.preferences) {
-                Ok(draft) => self.instance_commands_draft = Some(draft),
-                Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
-                    return;
-                }
-            }
-        }
-        let draft = self.instance_commands_draft.as_mut().unwrap();
-        let save = settings_group_box(ui, "Custom Commands", |ui| {
-            prism_checkbox(ui, &mut draft.use_override, "Override global custom commands");
-            ui.add_enabled_ui(draft.use_override, |ui| {
-                command_fields(
-                    ui,
-                    [
-                        &mut draft.commands.pre_load,
-                        &mut draft.commands.pre_launch,
-                        &mut draft.commands.wrapper,
-                        &mut draft.commands.post_exit,
-                    ],
-                );
-            });
-            if draft.use_override && draft.unapplied {
-                ui.label("Review these commands and save them to enable them for this instance.");
-            }
-            ui.button("Save Commands").clicked()
-        });
-        if !save || ui.is_sizing_pass() {
-            return;
-        }
-        let commands = draft.use_override.then(|| draft.commands.clone());
-        if let Err(error) = self.save_instance_commands(instance, commands.as_ref()) {
-            self.show_error(error);
-        } else {
-            self.instance_commands_draft.as_mut().unwrap().unapplied = false;
-            self.flash = "Custom commands saved.".into();
-        }
-    }
-
-    fn save_instance_commands(
+    pub(super) fn save_instance_commands(
         &mut self,
         instance: &Instance,
         commands: Option<&LaunchCommands>,
@@ -151,7 +85,7 @@ impl Launcher {
     }
 }
 
-fn command_fields(ui: &mut Ui, values: [&mut String; 4]) -> bool {
+pub(super) fn command_fields(ui: &mut Ui, values: [&mut String; 4]) -> bool {
     let mut changed = false;
     for (label, value) in [
         "Pre-load Command",

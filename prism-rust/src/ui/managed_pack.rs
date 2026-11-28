@@ -1,9 +1,11 @@
 use super::modpack_browser::{Request, spawn_request};
-use super::modpack_install::{ModrinthUpdate, ModrinthUpdateSource};
+use super::modpack_install::{FlameUpdate, FlameUpdateSource, ModrinthUpdate, ModrinthUpdateSource};
+use super::widgets;
 use super::{Context, Event, Instance, Launcher, Result, Ui, egui, mpsc};
 use crate::curseforge::{CurseForgeClient, FlameFilters};
 use crate::instances::{ManagedPack, Store};
 use crate::modrinth;
+use eframe::egui::{Align, Layout, RichText, vec2};
 
 pub(super) enum ManagedPackEvent {
     Versions(u64, Result<Vec<ManagedRelease>>),
@@ -18,6 +20,22 @@ pub(super) struct ManagedRelease {
     modrinth_archive: Option<modrinth::PackArchive>,
 }
 
+pub(super) enum PackUpdateDispatch {
+    Modrinth(ModrinthUpdate),
+    CurseForge(FlameUpdate),
+}
+
+enum PendingSource {
+    Modrinth(ModrinthUpdateSource),
+    CurseForge(FlameUpdateSource),
+}
+
+struct UpdateReview {
+    source: PendingSource,
+    keep_saves: bool,
+    allow_missing_index: bool,
+}
+
 pub(super) struct ManagedPackEditor {
     pack: ManagedPack,
     url: String,
@@ -28,13 +46,11 @@ pub(super) struct ManagedPackEditor {
     override_url: Option<String>,
 }
 
-struct UpdateReview {
-    source: ModrinthUpdateSource,
-    keep_saves: bool,
-    allow_missing_index: bool,
-}
-
 impl ManagedPackEditor {
+    pub(super) fn provider(&self) -> &str {
+        &self.pack.provider
+    }
+
     pub(super) fn open(instance: &Instance) -> Result<Option<Self>> {
         Ok(instance
             .managed_pack()?
@@ -57,88 +73,135 @@ impl ManagedPackEditor {
         }
     }
 
-    fn show(
+    fn show_page_1_to_1(
         &mut self,
         ui: &mut Ui,
         instance: &Instance,
         store: &Store,
         tx: &mpsc::Sender<Event>,
         client: impl Fn() -> Result<CurseForgeClient>,
-    ) -> Result<()> {
+        width: f32,
+        height: f32,
+        ready_to_update: bool,
+    ) -> Result<Option<PackUpdateDispatch>> {
         let is_modrinth = self.pack.provider == "modrinth";
-        let provider = if is_modrinth {
-            "Modrinth"
-        } else {
-            "CurseForge"
-        };
-        if self.pack.project_id.is_empty() {
-            ui.heading(&instance.name);
-            ui.label(format!("This is a local {provider} modpack."));
-            let result = ui
-                .horizontal(|ui| {
-                    ui.label("URL:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.url)
-                            .hint_text("https://…")
-                            .desired_width(ui.available_width()),
-                    )
-                })
-                .inner;
-            if (result.lost_focus()
-                || (result.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))))
-                && self.url != self.pack.local_url
-            {
-                store.set_managed_pack_url(instance, &self.url)?;
-                self.pack.local_url.clone_from(&self.url);
-            }
-            return Ok(());
-        }
-        ui.heading(&self.pack.name);
-        ui.label(format!("Installed version: {}", self.pack.version_name));
-        ui.horizontal_wrapped(|ui| {
-            let link = if is_modrinth
-                && self
-                    .pack
-                    .project_id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric())
-            {
-                Some(format!("https://modrinth.com/mod/{}", self.pack.project_id))
-            } else if !is_modrinth && self.pack.project_id.parse::<u32>().is_ok() {
-                Some(format!(
-                    "https://www.curseforge.com/projects/{}",
-                    self.pack.project_id
-                ))
-            } else {
-                None
-            };
-            if let Some(link) = link {
-                ui.hyperlink_to(provider, link);
-            }
-            ui.label(format!("Pack ID: {}", self.pack.project_id));
-            ui.label(format!("Version ID: {}", self.pack.version_id));
-        });
-        ui.separator();
+        let is_local = self.pack.project_id.is_empty();
+        let provider_label = if is_modrinth { "Modrinth" } else { "CurseForge" };
+        let mut trigger_reload = matches!(self.versions, Request::Idle) && !is_local;
+        let mut picked: Option<PendingSource> = None;
 
-        let mut fetch = matches!(self.versions, Request::Idle);
-        match &self.versions {
-            Request::Idle | Request::Loading(_) => {
+        let top_y = ui.cursor().top();
+        // 1. Upstream "Pack Information" QGroupBox (exact 2-col metadata grid)
+        widgets::settings_group_box(ui, "Pack Information", |ui| {
+            let label_w = 134.0;
+            let val_w = (width - label_w - 36.0).max(120.0);
+            let pack_name = if is_local {
+                instance.name.as_str()
+            } else if !self.pack.name.is_empty() {
+                self.pack.name.as_str()
+            } else {
+                instance.name.as_str()
+            };
+            ui.horizontal(|ui| {
+                ui.add_sized([label_w, 18.0], egui::Label::new("Pack Name:"));
+                ui.add_sized(
+                    [val_w, 18.0],
+                    egui::Label::new(RichText::new(pack_name).strong()).truncate(),
+                );
+            });
+            if !is_local {
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Fetching changelogs…");
+                    ui.add_sized([label_w, 18.0], egui::Label::new("Current version:"));
+                    ui.add_sized([val_w, 18.0], egui::Label::new(&self.pack.version_name).truncate());
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([label_w, 18.0], egui::Label::new("Provider information:"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let link = if is_modrinth
+                            && self
+                                .pack
+                                .project_id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric())
+                        {
+                            Some(format!("https://modrinth.com/mod/{}", self.pack.project_id))
+                        } else if !is_modrinth && self.pack.project_id.parse::<u32>().is_ok() {
+                            Some(format!(
+                                "https://www.curseforge.com/projects/{}",
+                                self.pack.project_id
+                            ))
+                        } else {
+                            None
+                        };
+                        ui.label("Website:");
+                        if let Some(link) = link {
+                            ui.hyperlink_to(provider_label, link);
+                        } else {
+                            ui.label(provider_label);
+                        }
+                        ui.label("|");
+                        ui.label(format!("Pack ID: {}", self.pack.project_id));
+                        ui.label("|");
+                        ui.label(format!("Version ID: {}", self.pack.version_id));
+                    });
                 });
             }
-            Request::Failed(error) => {
-                ui.label("Failed to search for available versions.");
-                ui.label(error);
-                fetch = ui.button("Reload").clicked();
-            }
-            Request::Ready(versions) if versions.is_empty() => {
-                ui.label("No version is available.");
-                fetch = ui.button("Reload").clicked();
-            }
-            Request::Ready(versions) => {
-                let label = |version: &ManagedRelease| {
+        });
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        // 2. Upstream action row:
+        // "Update to version:" | comboBox / urlLine | "Update Pack" | "Update From File" | "Update From URL"
+        let mut save_url_err: Option<anyhow::Error> = None;
+        ui.allocate_ui_with_layout(vec2(width, 26.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label("Update to version:");
+
+            let file_btn_w = 112.0;
+            let url_btn_w = if is_local { 0.0 } else { 112.0 };
+            let update_btn_w = 96.0;
+            let gap_total = if is_local { 18.0 } else { 24.0 };
+            let used_right = file_btn_w + url_btn_w + update_btn_w + gap_total;
+            let control_w = (ui.available_width() - used_right).max(120.0);
+
+            if is_local {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.url)
+                        .hint_text("https://…")
+                        .desired_width(control_w),
+                );
+                if (edit.lost_focus()
+                    || (edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                    && self.url != self.pack.local_url
+                {
+                    if let Err(err) = store.set_managed_pack_url(instance, &self.url) {
+                        save_url_err = Some(err);
+                    } else {
+                        self.pack.local_url.clone_from(&self.url);
+                    }
+                }
+                let valid_url = update_url(&self.url);
+                if ui
+                    .add_enabled(
+                        ready_to_update && valid_url.is_some(),
+                        egui::Button::new("Update Pack").min_size(vec2(update_btn_w, 24.0)),
+                    )
+                    .clicked()
+                    && let Some(u) = valid_url
+                {
+                    picked = Some(if is_modrinth {
+                        PendingSource::Modrinth(ModrinthUpdateSource::Url(u))
+                    } else {
+                        PendingSource::CurseForge(FlameUpdateSource::Url(u))
+                    });
+                }
+            } else {
+                let label_for = |version: &ManagedRelease| {
                     let current = if is_modrinth {
                         version.name == self.pack.version_name
                     } else {
@@ -150,60 +213,358 @@ impl ManagedPackEditor {
                         version.display_name.clone()
                     }
                 };
-                let previous = self.selected;
-                egui::ComboBox::from_label("Version selected:")
-                    .selected_text(label(&versions[self.selected]))
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        for (index, version) in versions.iter().enumerate() {
-                            ui.selectable_value(&mut self.selected, index, label(version));
-                        }
-                    });
-                if is_modrinth {
-                    if let Some(changelog) = versions[self.selected]
-                        .changelog
-                        .as_deref()
-                        .filter(|text| !text.is_empty())
-                    {
-                        super::rich_text::render(ui, changelog);
-                    } else {
-                        ui.label("No changelog is available.");
-                    }
-                } else {
-                    if !ui.is_sizing_pass()
-                        && (previous != self.selected || matches!(self.changelog, Request::Idle))
-                    {
-                        let project_id = self.pack.project_id.parse::<u32>();
-                        let file_id = versions[self.selected].id.parse::<u32>();
-                        let client = client();
-                        self.changelog = spawn_request(ui.ctx(), tx, move |id| {
-                            let result = (|| client?.pack_changelog(project_id?, file_id?))();
-                            Event::ManagedPack(ManagedPackEvent::Changelog(id, result))
+                match &self.versions {
+                    Request::Idle | Request::Loading(_) => {
+                        ui.add_enabled_ui(false, |ui| {
+                            egui::ComboBox::from_id_salt("managed_pack_versions_combo")
+                                .width(control_w)
+                                .selected_text("Fetching versions...")
+                                .show_ui(ui, |_| {});
                         });
                     }
-                    match &self.changelog {
-                        Request::Ready(changelog) => {
-                            if !changelog.trim().is_empty() {
-                                super::rich_text::render(ui, changelog);
-                            } else {
-                                ui.label("No changelog is available.");
-                            }
+                    Request::Failed(_) => {
+                        ui.add_enabled_ui(false, |ui| {
+                            egui::ComboBox::from_id_salt("managed_pack_versions_combo")
+                                .width(control_w)
+                                .selected_text("Failed to load versions")
+                                .show_ui(ui, |_| {});
+                        });
+                    }
+                    Request::Ready(versions) if versions.is_empty() => {
+                        ui.add_enabled_ui(false, |ui| {
+                            egui::ComboBox::from_id_salt("managed_pack_versions_combo")
+                                .width(control_w)
+                                .selected_text("No versions available")
+                                .show_ui(ui, |_| {});
+                        });
+                    }
+                    Request::Ready(versions) => {
+                        if self.selected >= versions.len() {
+                            self.selected = 0;
                         }
-                        Request::Failed(error) => {
-                            ui.label("Failed to request changelog data for this modpack.")
-                                .on_hover_text(error);
+                        egui::ComboBox::from_id_salt("managed_pack_versions_combo")
+                            .width(control_w)
+                            .selected_text(label_for(&versions[self.selected]))
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for (index, version) in versions.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut self.selected,
+                                        index,
+                                        label_for(version),
+                                    );
+                                }
+                            });
+                    }
+                }
+
+                let release_ready = if is_modrinth {
+                    self.versions
+                        .ready()
+                        .and_then(|v| v.get(self.selected))
+                        .and_then(|r| r.modrinth_archive.as_ref())
+                        .is_some()
+                } else {
+                    self.versions
+                        .ready()
+                        .and_then(|v| v.get(self.selected))
+                        .and_then(|r| r.id.parse::<u32>().ok())
+                        .is_some()
+                        && self.pack.project_id.parse::<u32>().is_ok()
+                };
+                if ui
+                    .add_enabled(
+                        ready_to_update && release_ready,
+                        egui::Button::new("Update Pack").min_size(vec2(update_btn_w, 24.0)),
+                    )
+                    .clicked()
+                    && let Some(release) = self.versions.ready().and_then(|v| v.get(self.selected))
+                {
+                    if is_modrinth {
+                        if let Some(archive) = &release.modrinth_archive {
+                            picked = Some(PendingSource::Modrinth(ModrinthUpdateSource::Release {
+                                archive: archive.clone(),
+                                id: release.id.clone(),
+                                name: release.name.clone(),
+                            }));
                         }
-                        _ => {
-                            ui.spinner();
-                        }
+                    } else if let (Ok(project_id), Ok(file_id)) =
+                        (self.pack.project_id.parse::<u32>(), release.id.parse::<u32>())
+                    {
+                        picked = Some(PendingSource::CurseForge(FlameUpdateSource::Release {
+                            project_id,
+                            file_id,
+                        }));
                     }
                 }
             }
+
+            if ui
+                .add_enabled(
+                    ready_to_update,
+                    egui::Button::new("Update From File").min_size(vec2(file_btn_w, 24.0)),
+                )
+                .clicked()
+            {
+                let dialog = if is_modrinth {
+                    rfd::FileDialog::new().add_filter("Modrinth pack", &["mrpack", "zip"])
+                } else {
+                    rfd::FileDialog::new().add_filter("CurseForge pack", &["zip"])
+                };
+                if let Some(path) = dialog.pick_file() {
+                    self.override_url = None;
+                    picked = Some(if is_modrinth {
+                        PendingSource::Modrinth(ModrinthUpdateSource::File(path))
+                    } else {
+                        PendingSource::CurseForge(FlameUpdateSource::File(path))
+                    });
+                }
+            }
+
+            if !is_local
+                && ui
+                    .add_enabled(
+                        ready_to_update,
+                        egui::Button::new("Update From URL").min_size(vec2(url_btn_w, 24.0)),
+                    )
+                    .clicked()
+            {
+                if self.override_url.is_none() {
+                    self.override_url = Some(String::new());
+                } else {
+                    self.override_url = None;
+                }
+            }
+        });
+        if let Some(err) = save_url_err {
+            return Err(err);
         }
-        if fetch && !ui.is_sizing_pass() {
+
+        // Optional Update From URL input strip
+        if let Some(draft) = &mut self.override_url {
+            ui.add_space(4.0);
+            let mut close_draft = false;
+            ui.horizontal(|ui| {
+                ui.label("Package URL:");
+                let url_w = (ui.available_width() - 165.0).max(120.0);
+                ui.add(
+                    egui::TextEdit::singleline(draft)
+                        .hint_text("https://…")
+                        .desired_width(url_w),
+                );
+                let parsed = update_url(draft);
+                if ui
+                    .add_enabled(parsed.is_some(), egui::Button::new("Continue"))
+                    .clicked()
+                    && let Some(u) = parsed
+                {
+                    picked = Some(if is_modrinth {
+                        PendingSource::Modrinth(ModrinthUpdateSource::Url(u))
+                    } else {
+                        PendingSource::CurseForge(FlameUpdateSource::Url(u))
+                    });
+                    close_draft = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close_draft = true;
+                }
+            });
+            if close_draft {
+                self.override_url = None;
+            }
+        }
+
+        if let Some(source) = picked {
+            self.pending_update = Some(UpdateReview {
+                source,
+                keep_saves: true,
+                allow_missing_index: false,
+            });
+        }
+
+        // Inline update confirmation strip if active
+        let mut dispatched: Option<PackUpdateDispatch> = None;
+        let mut confirm_action: Option<bool> = None;
+        if let Some(review) = &mut self.pending_update {
+            ui.add_space(4.0);
+            widgets::settings_group_box(ui, "Confirm Modpack Update", |ui| {
+                ui.checkbox(&mut review.keep_saves, "Keep existing saves");
+                let missing_index = is_modrinth
+                    && !instance.path.join("mrpack/modrinth.index.json").is_file();
+                if missing_index {
+                    ui.checkbox(
+                        &mut review.allow_missing_index,
+                        "Continue without the previous Modrinth index",
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !missing_index || review.allow_missing_index,
+                            egui::Button::new("Apply Update"),
+                        )
+                        .clicked()
+                    {
+                        confirm_action = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        confirm_action = Some(false);
+                    }
+                });
+            });
+        }
+        match confirm_action {
+            Some(true) => {
+                if let Some(done) = self.pending_update.take() {
+                    dispatched = Some(match done.source {
+                        PendingSource::Modrinth(src) => {
+                            PackUpdateDispatch::Modrinth(ModrinthUpdate {
+                                instance: instance.clone(),
+                                project_id: self.pack.project_id.clone(),
+                                source: src,
+                                keep_saves: done.keep_saves,
+                                allow_missing_index: done.allow_missing_index,
+                            })
+                        }
+                        PendingSource::CurseForge(src) => {
+                            PackUpdateDispatch::CurseForge(FlameUpdate {
+                                instance: instance.clone(),
+                                project_id: self.pack.project_id.parse::<u32>().ok(),
+                                source: src,
+                                keep_saves: done.keep_saves,
+                            })
+                        }
+                    });
+                }
+            }
+            Some(false) => {
+                self.pending_update = None;
+            }
+            None => {}
+        }
+
+        ui.add_space(4.0);
+        let reload_failed = !is_local && matches!(self.versions, Request::Failed(_));
+        let bottom_btn_h = if reload_failed { 30.0 } else { 0.0 };
+        let used_h = (ui.cursor().top() - top_y).max(0.0);
+        let changelog_h = (height - used_h - bottom_btn_h).max(110.0);
+
+        // 3. Expanding "Changelog" QGroupBox
+        widgets::settings_group_box(ui, "Changelog", |ui| {
+            let inner_h = (changelog_h - 32.0).max(70.0);
+            egui::ScrollArea::vertical()
+                .id_salt(("managed_pack_changelog", &instance.id))
+                .auto_shrink([false, false])
+                .max_height(inner_h)
+                .show(ui, |ui| {
+                    ui.set_width((width - 28.0).max(120.0));
+                    if is_local {
+                        ui.label(format!("This is a local {provider_label} modpack."));
+                        return;
+                    }
+                    match &self.versions {
+                        Request::Idle | Request::Loading(_) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Fetching changelogs…");
+                            });
+                        }
+                        Request::Failed(error) => {
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                format!("Failed to fetch modpack versions: {error}"),
+                            );
+                        }
+                        Request::Ready(versions) if versions.is_empty() => {
+                            ui.label("No changelog available for this version!");
+                        }
+                        Request::Ready(versions) => {
+                            let sel_idx = self.selected.min(versions.len() - 1);
+                            if is_modrinth {
+                                if let Some(changelog) = versions[sel_idx]
+                                    .changelog
+                                    .as_deref()
+                                    .filter(|t| !t.trim().is_empty())
+                                {
+                                    super::rich_text::render(ui, changelog);
+                                } else {
+                                    ui.label("No changelog available for this version!");
+                                }
+                            } else {
+                                let cur_id = versions[sel_idx].id.clone();
+                                if !ui.is_sizing_pass() && matches!(self.changelog, Request::Idle) {
+                                    if let (Ok(pid), Ok(fid)) = (
+                                        self.pack.project_id.parse::<u32>(),
+                                        cur_id.parse::<u32>(),
+                                    ) {
+                                        let c = client();
+                                        self.changelog = spawn_request(ui.ctx(), tx, move |id| {
+                                            let res = c.and_then(|cl| cl.pack_changelog(pid, fid));
+                                            Event::ManagedPack(ManagedPackEvent::Changelog(id, res))
+                                        });
+                                    }
+                                }
+                                match &self.changelog {
+                                    Request::Ready(changelog) if !changelog.trim().is_empty() => {
+                                        super::rich_text::render(ui, changelog);
+                                    }
+                                    Request::Ready(_) => {
+                                        ui.label("No changelog available for this version!");
+                                    }
+                                    Request::Failed(err) => {
+                                        ui.label("Failed to request changelog data for this modpack.")
+                                            .on_hover_text(err);
+                                    }
+                                    _ => {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label("Loading changelog…");
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+        });
+
+        if !is_modrinth
+            && let Request::Ready(versions) = &self.versions
+            && !versions.is_empty()
+        {
+            let sel_idx = self.selected.min(versions.len() - 1);
+            let prev_id = ui.data(|d| d.get_temp::<String>(Id::new(("cf_last_ver", &instance.id))));
+            let cur_id = versions[sel_idx].id.clone();
+            if prev_id.as_deref() != Some(cur_id.as_str()) {
+                ui.data_mut(|d| {
+                    d.insert_temp(Id::new(("cf_last_ver", &instance.id)), cur_id.clone());
+                });
+                if !ui.is_sizing_pass()
+                    && let (Ok(pid), Ok(fid)) =
+                        (self.pack.project_id.parse::<u32>(), cur_id.parse::<u32>())
+                {
+                    let c = client();
+                    self.changelog = spawn_request(ui.ctx(), tx, move |id| {
+                        let res = c.and_then(|cl| cl.pack_changelog(pid, fid));
+                        Event::ManagedPack(ManagedPackEvent::Changelog(id, res))
+                    });
+                }
+            }
+        }
+
+        if reload_failed {
+            ui.add_space(4.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Reload page").clicked() {
+                    trigger_reload = true;
+                }
+            });
+        }
+
+        if trigger_reload && !ui.is_sizing_pass() {
             self.load_versions(ui.ctx(), tx, (!is_modrinth).then(client));
         }
-        Ok(())
+        Ok(dispatched)
     }
 
     fn load_versions(
@@ -212,38 +573,31 @@ impl ManagedPackEditor {
         tx: &mpsc::Sender<Event>,
         client: Option<Result<CurseForgeClient>>,
     ) {
-        self.selected = 0;
-        self.changelog = Request::Idle;
         let project = self.pack.project_id.clone();
+        self.changelog = Request::Idle;
         self.versions = spawn_request(ctx, tx, move |id| {
-            let result = (|| {
+            let result = (|| -> Result<Vec<ManagedRelease>> {
                 if let Some(client) = client {
                     Ok(client?
                         .pack_versions(project.parse()?, &FlameFilters::default())?
                         .into_iter()
-                        .map(|version| {
-                            let display_name = version.display_name();
-                            ManagedRelease {
-                                id: version.id.to_string(),
-                                name: version.name,
-                                display_name,
-                                changelog: None,
-                                modrinth_archive: None,
-                            }
+                        .map(|version| ManagedRelease {
+                            id: version.id.to_string(),
+                            name: version.name.clone(),
+                            display_name: version.display_name(),
+                            changelog: None,
+                            modrinth_archive: None,
                         })
                         .collect())
                 } else {
                     Ok(modrinth::managed_pack_versions(&project)?
                         .into_iter()
-                        .map(|version| {
-                            let display_name = version.display_name();
-                            ManagedRelease {
-                                id: version.id,
-                                name: version.name,
-                                display_name,
-                                changelog: version.changelog,
-                                modrinth_archive: Some(version.archive),
-                            }
+                        .map(|version| ManagedRelease {
+                            display_name: version.display_name(),
+                            id: version.id,
+                            name: version.name,
+                            changelog: version.changelog,
+                            modrinth_archive: Some(version.archive),
                         })
                         .collect())
                 }
@@ -251,169 +605,44 @@ impl ManagedPackEditor {
             Event::ManagedPack(ManagedPackEvent::Versions(id, result))
         });
     }
+}
 
-    fn update_controls(
+use eframe::egui::Id;
+
+impl Launcher {
+    pub(super) fn managed_pack_page_framed(
         &mut self,
         ui: &mut Ui,
         instance: &Instance,
-        ready: bool,
-    ) -> Option<ModrinthUpdate> {
-        if self.pack.provider != "modrinth" {
-            return None;
-        }
-        ui.separator();
-        if !ready {
-            ui.label("Close Minecraft before updating this pack.");
-            return None;
-        }
-        if let Some(review) = &mut self.pending_update {
-            ui.strong(format!("Update {}?", instance.name));
-            if let ModrinthUpdateSource::Url(url) = &review.source {
-                ui.label(format!(
-                    "Download from {}",
-                    url.host_str().unwrap_or_default()
-                ));
-            }
-            ui.checkbox(&mut review.keep_saves, "Keep existing saves");
-            let missing_index = !instance.path.join("mrpack/modrinth.index.json").is_file();
-            if missing_index {
-                ui.checkbox(
-                    &mut review.allow_missing_index,
-                    "Continue without the previous Modrinth index",
-                );
-            }
-            let (confirm, cancel) = ui
-                .horizontal(|ui| {
-                    let confirm = ui
-                        .add_enabled(
-                            !missing_index || review.allow_missing_index,
-                            egui::Button::new("Update Pack"),
-                        )
-                        .clicked();
-                    (confirm, ui.button("Cancel").clicked())
-                })
-                .inner;
-            if confirm {
-                let review = self.pending_update.take()?;
-                return Some(ModrinthUpdate {
-                    instance: instance.clone(),
-                    project_id: self.pack.project_id.clone(),
-                    source: review.source,
-                    keep_saves: review.keep_saves,
-                    allow_missing_index: review.allow_missing_index,
-                });
-            }
-            if cancel {
-                self.pending_update = None;
-            }
-            return None;
-        }
-
-        let mut picked = None;
-        ui.horizontal_wrapped(|ui| {
-            if self.pack.project_id.is_empty() {
-                let url = update_url(&self.url);
-                if ui
-                    .add_enabled(url.is_some(), egui::Button::new("Update Pack"))
-                    .clicked()
-                {
-                    picked = url.map(ModrinthUpdateSource::Url);
-                }
-            } else {
-                let release = self
-                    .versions
-                    .ready()
-                    .and_then(|versions| versions.get(self.selected));
-                let available = release
-                    .and_then(|release| release.modrinth_archive.as_ref())
-                    .is_some();
-                if ui
-                    .add_enabled(available, egui::Button::new("Update Pack"))
-                    .clicked()
-                    && let Some(release) = release
-                    && let Some(archive) = &release.modrinth_archive
-                {
-                    picked = Some(ModrinthUpdateSource::Release {
-                        archive: archive.clone(),
-                        id: release.id.clone(),
-                        name: release.name.clone(),
-                    });
-                }
-                if ui.button("Update from URL…").clicked() && self.override_url.is_none() {
-                    self.override_url = Some(String::new());
-                }
-            }
-            if ui.button("Update from File…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Modrinth pack", &["mrpack", "zip"])
-                    .pick_file()
-            {
-                self.override_url = None;
-                picked = Some(ModrinthUpdateSource::File(path));
-            }
-        });
-        if let Some(draft) = &mut self.override_url {
-            let (download, cancel) = ui
-                .horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(draft).hint_text("https://…"));
-                    let url = update_url(draft);
-                    let download = ui
-                        .add_enabled(url.is_some(), egui::Button::new("Continue"))
-                        .clicked();
-                    (
-                        download.then_some(url).flatten(),
-                        ui.button("Cancel").clicked(),
-                    )
-                })
-                .inner;
-            if let Some(url) = download {
-                picked = Some(ModrinthUpdateSource::Url(url));
-                self.override_url = None;
-            } else if cancel {
-                self.override_url = None;
-            }
-        }
-        if let Some(source) = picked {
-            self.pending_update = Some(UpdateReview {
-                source,
-                keep_saves: true,
-                allow_missing_index: false,
-            });
-        }
-        None
-    }
-}
-
-impl Launcher {
-    pub(super) fn managed_pack_page(&mut self, ui: &mut Ui, instance: &Instance) {
-        // Temporarily take the editor so the page can also consult application preferences.
+        width: f32,
+        height: f32,
+    ) {
         let Some(mut editor) = self.managed_pack.take() else {
             return;
         };
         let playing =
             self.launcher_cancel.is_some() && self.log_instance.as_deref() == Some(&instance.id);
-        let install_idle = self.modpack_install.is_none();
-        let (result, update) = egui::ScrollArea::vertical()
-            .id_salt("managed_pack_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let result = editor.show(ui, instance, &self.store, &self.tx, || {
-                    self.curseforge_client()
-                });
-                let update = if result.is_ok() && install_idle {
-                    editor.update_controls(ui, instance, !playing)
-                } else {
-                    None
-                };
-                (result, update)
-            })
-            .inner;
-        if let Some(update) = update {
-            self.start_modrinth_update(ui.ctx(), update);
-        }
+        let ready = self.modpack_install.is_none() && !playing;
+        let result = editor.show_page_1_to_1(
+            ui,
+            instance,
+            &self.store,
+            &self.tx,
+            || self.curseforge_client(),
+            width,
+            height,
+            ready,
+        );
         self.managed_pack = Some(editor);
-        if let Err(error) = result {
-            self.show_error(error);
+        match result {
+            Ok(Some(PackUpdateDispatch::Modrinth(update))) => {
+                self.start_modrinth_update(ui.ctx(), update);
+            }
+            Ok(Some(PackUpdateDispatch::CurseForge(update))) => {
+                self.start_flame_update(ui.ctx(), update);
+            }
+            Ok(None) => {}
+            Err(error) => self.show_error(error),
         }
     }
 }

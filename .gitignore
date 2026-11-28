@@ -1,4 +1,5 @@
 # Rust build artifacts
+/target/
 target/
 **/target/
 **/*.rs.bk
@@ -45,6 +46,7 @@ coverage/
 
 # Operating system files
 .DS_Store
+*/.DS_Store
 **/.DS_Store
 Thumbs.db
 ehthumbs.db

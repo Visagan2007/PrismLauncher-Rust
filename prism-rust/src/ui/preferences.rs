@@ -108,6 +108,8 @@ pub(super) struct Preferences {
     pub(super) mod_metadata_disabled: bool,
     #[serde(default, alias = "ModDependenciesDisabled")]
     pub(super) mod_dependencies_disabled: bool,
+    #[serde(default, alias = "OverrideModDownloadLoaders")]
+    pub(super) override_mod_download_loaders: bool,
     #[serde(default, alias = "ShowModIncompat")]
     pub(super) show_mod_incompat: bool,
     #[serde(default, alias = "SkipModpackUpdatePrompt")]
@@ -258,6 +260,7 @@ impl Default for Preferences {
             downloads_dir_move: false,
             mod_metadata_disabled: false,
             mod_dependencies_disabled: false,
+            override_mod_download_loaders: false,
             show_mod_incompat: false,
             skip_modpack_update_prompt: false,
             mod_update_channel: default_mod_update_channel(),
@@ -421,7 +424,7 @@ impl Preferences {
         let min_mb = self.min_mb.unwrap_or(512).clamp(128, max_mb);
         LaunchSettings {
             java: if self.java.trim().is_empty() {
-                "java".into()
+                crate::minecraft::DEFAULT_JAVA_EXECUTABLE.into()
             } else {
                 self.java.trim().into()
             },

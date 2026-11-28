@@ -12,16 +12,23 @@ mod loaders;
 mod log_format;
 mod models;
 mod server_lookup;
+mod server_ping;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use assets_libs::verified_download;
 pub(crate) use custom_commands::LaunchCommands;
-pub(crate) use launch::{GameProcessState, launch_with_game_state, supports_world_join};
+#[cfg(test)]
+pub(crate) use launch::java_executable_with_path;
+pub(crate) use launch::{
+    DEFAULT_JAVA_EXECUTABLE, GameProcessState, download_instance_files, launch_with_game_state,
+    supports_world_join,
+};
 pub use loaders::{loader_version_details, loader_versions, versions};
 pub(crate) use log_format::LogLevel;
 pub(crate) use models::LaunchTarget;
 pub use models::{LaunchSettings, LoaderVersionInfo, Session, Version};
+pub(crate) use server_ping::ping_server;
 
 const METADATA_LIMIT: u64 = 16 * 1024 * 1024;
 const MAVEN_LIBRARY_LIMIT: u64 = 256 * 1024 * 1024;
