@@ -323,7 +323,7 @@ fn check_settings(
     ))
 }
 
-fn test_executable(java_path: &str) -> Result<PathBuf> {
+pub fn test_executable(java_path: &str) -> Result<PathBuf> {
     test_executable_with_path(java_path, env::var_os("PATH").as_deref())
 }
 

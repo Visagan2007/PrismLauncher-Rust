@@ -10,6 +10,10 @@ use eframe::egui::{
 
 use super::skin_preview::SkinPreviewRenderer;
 use super::widgets::{dialog_escape, prism_checkbox, prism_radio, settings_group_box};
+use super::{
+    Artwork, MessageBoxIcon, MessageBoxResult, MessageBoxSpec, MessageBoxState, MessageButton,
+    show_embedded_message_modal,
+};
 use crate::skins::list::{CapeOption, SkinList};
 use crate::skins::model::{SkinArmModel, generate_cape_preview};
 use crate::skins::requests::DownloadedUserSkin;
@@ -26,7 +30,11 @@ pub(super) enum SkinDialogOutcome {
     ImportUrl { request_id: u64, url: String },
     ImportUser { request_id: u64, username: String, capes_dir: PathBuf },
     OpenFolder(PathBuf),
-    Error(anyhow::Error),
+    Error {
+        title: &'static str,
+        icon: MessageBoxIcon,
+        error: anyhow::Error,
+    },
 }
 
 enum SkinSubModal {
@@ -37,6 +45,14 @@ enum SkinSubModal {
     },
     ConfirmDelete {
         name: String,
+        msg_state: MessageBoxState,
+    },
+    Notice {
+        id: &'static str,
+        title: &'static str,
+        icon: MessageBoxIcon,
+        body: String,
+        state: MessageBoxState,
     },
 }
 
@@ -316,6 +332,7 @@ impl SkinManageState {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
+        artwork: &mut Artwork,
         root: &std::path::Path,
         account: Option<&Account>,
         body_height: f32,
@@ -719,7 +736,13 @@ impl SkinManageState {
                     for path in dropped {
                         match self.list.install_skin(&path, None) {
                             Ok(name) => last_added = Some(name),
-                            Err(err) => outcome = SkinDialogOutcome::Error(err),
+                            Err(err) => {
+                                outcome = SkinDialogOutcome::Error {
+                                    title: "Selected file is not a valid skin",
+                                    icon: MessageBoxIcon::Critical,
+                                    error: err,
+                                };
+                            }
                         }
                     }
                     if let Some(name) = last_added {
@@ -748,11 +771,18 @@ impl SkinManageState {
                     });
                 } else if let Some(name) = delete_requested {
                     if self.active_skin_key.as_deref() == Some(name.as_str()) {
-                        outcome = SkinDialogOutcome::Error(anyhow::anyhow!(
-                            "Can not delete skin that is in use."
-                        ));
+                        self.sub_modal = Some(SkinSubModal::Notice {
+                            id: "skin_delete_in_use",
+                            title: "Delete error",
+                            icon: MessageBoxIcon::Warning,
+                            body: "Can not delete skin that is in use.".into(),
+                            state: MessageBoxState::default(),
+                        });
                     } else {
-                        self.sub_modal = Some(SkinSubModal::ConfirmDelete { name });
+                        self.sub_modal = Some(SkinSubModal::ConfirmDelete {
+                            name,
+                            msg_state: MessageBoxState::default(),
+                        });
                     }
                 } else if accepted_double_click {
                     match self.apply_selected_to_account(root) {
@@ -761,7 +791,13 @@ impl SkinManageState {
                                 changed_accounts: changed,
                             };
                         }
-                        Err(err) => outcome = SkinDialogOutcome::Error(err),
+                        Err(err) => {
+                            outcome = SkinDialogOutcome::Error {
+                                title: "Skin Upload",
+                                icon: MessageBoxIcon::Warning,
+                                error: err,
+                            };
+                        }
                     }
                 }
             });
@@ -787,7 +823,13 @@ impl SkinManageState {
                                     changed_accounts: true,
                                 };
                             }
-                            Err(err) => outcome = SkinDialogOutcome::Error(err),
+                            Err(err) => {
+                                outcome = SkinDialogOutcome::Error {
+                                    title: "Skin Delete",
+                                    icon: MessageBoxIcon::Warning,
+                                    error: err,
+                                };
+                            }
                         }
                     } else {
                         outcome = SkinDialogOutcome::Close {
@@ -844,7 +886,13 @@ impl SkinManageState {
                         for path in paths {
                             match self.list.install_skin(&path, None) {
                                 Ok(name) => last_added = Some(name),
-                                Err(err) => outcome = SkinDialogOutcome::Error(err),
+                                Err(err) => {
+                                    outcome = SkinDialogOutcome::Error {
+                                        title: "Selected file is not a valid skin",
+                                        icon: MessageBoxIcon::Critical,
+                                        error: err,
+                                    };
+                                }
                             }
                         }
                         if let Some(name) = last_added {
@@ -872,7 +920,13 @@ impl SkinManageState {
                                         changed_accounts: changed,
                                     };
                                 }
-                                Err(err) => outcome = SkinDialogOutcome::Error(err),
+                                Err(err) => {
+                                    outcome = SkinDialogOutcome::Error {
+                                        title: "Skin Upload",
+                                        icon: MessageBoxIcon::Warning,
+                                        error: err,
+                                    };
+                                }
                             }
                         }
                     } else {
@@ -883,7 +937,13 @@ impl SkinManageState {
                                         changed_accounts: changed,
                                     };
                                 }
-                                Err(err) => outcome = SkinDialogOutcome::Error(err),
+                                Err(err) => {
+                                    outcome = SkinDialogOutcome::Error {
+                                        title: "Skin Upload",
+                                        icon: MessageBoxIcon::Warning,
+                                        error: err,
+                                    };
+                                }
                             }
                         }
                         if ui.button("Cancel").clicked() {
@@ -896,12 +956,18 @@ impl SkinManageState {
             },
         );
 
-        // Render sub-modals (Rename / Confirm Delete) on top of dialog
-        self.render_sub_modal(ui, &mut outcome);
+        // Render sub-modals (Rename / Confirm Delete / Notice) on top of dialog
+        self.render_sub_modal(ui, artwork, root, &mut outcome);
         outcome
     }
 
-    fn render_sub_modal(&mut self, ui: &mut Ui, outcome: &mut SkinDialogOutcome) {
+    fn render_sub_modal(
+        &mut self,
+        ui: &mut Ui,
+        artwork: &mut Artwork,
+        root: &std::path::Path,
+        outcome: &mut SkinDialogOutcome,
+    ) {
         let Some(mut modal_state) = self.sub_modal.take() else {
             return;
         };
@@ -942,7 +1008,11 @@ impl SkinManageState {
                                     keep = false;
                                 }
                                 Err(err) => {
-                                    *outcome = SkinDialogOutcome::Error(err);
+                                    *outcome = SkinDialogOutcome::Error {
+                                        title: "Rename Skin",
+                                        icon: MessageBoxIcon::Warning,
+                                        error: err,
+                                    };
                                     keep = false;
                                 }
                             }
@@ -955,39 +1025,58 @@ impl SkinManageState {
                     keep = false;
                 }
             }
-            SkinSubModal::ConfirmDelete { name } => {
-                let resp = egui::Modal::new(egui::Id::new("skin_delete_modal")).show(ui.ctx(), |ui| {
-                    ui.set_width(340.0);
-                    ui.heading("Confirm Deletion");
-                    ui.add_space(4.0);
-                    ui.label(format!("You are about to delete \"{name}\".\nAre you sure?"));
-                    ui.add_space(8.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("No").clicked() {
-                            keep = false;
-                        }
-                        if ui.button("Yes").clicked() {
-                            let idx = self.list.index_of(name);
-                            match self.list.delete_skin(name, true) {
-                                Ok(()) => {
-                                    self.thumb_textures.remove(name);
-                                    self.selected_key = idx
-                                        .and_then(|i| {
-                                            self.list
-                                                .skins
-                                                .get(i)
-                                                .or_else(|| self.list.skins.last())
-                                                .map(|s| s.name())
-                                        });
-                                    self.skin_rev = self.skin_rev.wrapping_add(1);
-                                }
-                                Err(err) => *outcome = SkinDialogOutcome::Error(err),
+            SkinSubModal::ConfirmDelete { name, msg_state } => {
+                let spec = MessageBoxSpec::warning(
+                    "skin_delete_modal",
+                    "Confirm Deletion",
+                    format!("You are about to delete \"{name}\".\nAre you sure?"),
+                )
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("no");
+                match show_embedded_message_modal(ui.ctx(), artwork, root, &spec, msg_state) {
+                    MessageBoxResult::Pending => {}
+                    MessageBoxResult::Triggered("yes") => {
+                        let idx = self.list.index_of(name);
+                        match self.list.delete_skin(name, true) {
+                            Ok(()) => {
+                                self.thumb_textures.remove(name);
+                                self.selected_key = idx.and_then(|i| {
+                                    self.list
+                                        .skins
+                                        .get(i)
+                                        .or_else(|| self.list.skins.last())
+                                        .map(|s| s.name())
+                                });
+                                self.skin_rev = self.skin_rev.wrapping_add(1);
                             }
-                            keep = false;
+                            Err(err) => {
+                                *outcome = SkinDialogOutcome::Error {
+                                    title: "Delete error",
+                                    icon: MessageBoxIcon::Warning,
+                                    error: err,
+                                };
+                            }
                         }
-                    });
-                });
-                if keep && dialog_escape(ui.ctx(), &resp) {
+                        keep = false;
+                    }
+                    MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {
+                        keep = false;
+                    }
+                }
+            }
+            SkinSubModal::Notice {
+                id,
+                title,
+                icon,
+                body,
+                state,
+            } => {
+                let spec = MessageBoxSpec::new(id, *title, *icon, body.as_str())
+                    .with_buttons([MessageButton::ok()])
+                    .with_default("ok");
+                if show_embedded_message_modal(ui.ctx(), artwork, root, &spec, state)
+                    != MessageBoxResult::Pending
+                {
                     keep = false;
                 }
             }

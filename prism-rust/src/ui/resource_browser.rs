@@ -14,6 +14,10 @@ use super::browser_ui::{IconCache, insert_icon_request};
 use super::modpack_browser::{Request, SEARCH_DELAY, spawn_request};
 use super::pressed_enter;
 use super::widgets;
+use super::{
+    MessageBoxResult, MessageBoxSpec, MessageBoxState, MessageButton, MessageSegment,
+    show_embedded_message_modal,
+};
 use crate::curseforge::{
     self, CurseForgeClient, FlameFilters, FlameResolvedFile, FlameSearchItem, FlameSort, FlameVersion,
 };
@@ -373,6 +377,7 @@ pub(in crate::ui) struct ResourceUpdateReport {
     pub(in crate::ui) updates: Vec<PendingResourceUpdate>,
     pub(in crate::ui) failed_checks: Vec<(String, String, Option<String>)>,
     pub(in crate::ui) skipped_no_metadata: Vec<String>,
+    pub(in crate::ui) warnings: Vec<String>,
 }
 
 pub(in crate::ui) enum ResourceUpdateCheckEvent {
@@ -500,6 +505,7 @@ pub(in crate::ui) struct ResourceBrowserModal {
     pub(in crate::ui) changing: Option<ChangingResource>,
     pub(in crate::ui) review_step: bool,
     pub(in crate::ui) confirm_close: bool,
+    pub(in crate::ui) confirm_close_state: MessageBoxState,
     pub(in crate::ui) downloading: bool,
     pub(in crate::ui) download_request_id: u64,
 }
@@ -548,6 +554,7 @@ impl ResourceBrowserModal {
             changing: None,
             review_step: false,
             confirm_close: false,
+            confirm_close_state: MessageBoxState::default(),
             downloading: false,
             download_request_id: 0,
         }
@@ -834,7 +841,8 @@ impl ResourceBrowserModal {
         &mut self,
         ctx: &Context,
         tx: &mpsc::Sender<super::Event>,
-        artwork: &super::Artwork,
+        artwork: &mut super::Artwork,
+        root: &Path,
         override_loaders_pref: &mut bool,
         mod_dependencies_disabled: bool,
     ) -> BrowserAction {
@@ -984,6 +992,7 @@ impl ResourceBrowserModal {
                                 action = BrowserAction::Close;
                             } else {
                                 self.confirm_close = true;
+                                self.confirm_close_state = MessageBoxState::default();
                             }
                         }
                         let review_resp = ui
@@ -995,6 +1004,7 @@ impl ResourceBrowserModal {
                                 "Opens a new popup to review your selected resources and confirm your selection. Shortcut: Ctrl+Return",
                             );
                         let ctrl_enter = count > 0
+                            && !self.confirm_close
                             && ui.input_mut(|i| {
                                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
                             });
@@ -1007,21 +1017,31 @@ impl ResourceBrowserModal {
         });
 
         if self.confirm_close {
-            let confirm = egui::Modal::new(Id::new("resource_download_confirm_close")).show(ctx, |ui| {
-                ui.set_width(360.0);
-                ui.heading("Confirmation Needed");
-                ui.separator();
-                ui.label(format!(
+            let spec = MessageBoxSpec::question(
+                "resource_download_confirm_close",
+                "Confirmation Needed",
+                format!(
                     "You have {} selected resources.\nAre you sure you want to close this dialog?",
                     self.selected_downloads.len()
-                ));
-                widgets::dialog_buttons(ui, |ui| (ui.button("Yes").clicked(), ui.button("No").clicked()))
-            });
-            if confirm.inner.0 {
-                self.confirm_close = false;
-                return BrowserAction::Close;
-            } else if confirm.inner.1 || widgets::dialog_escape(ctx, &confirm) {
-                self.confirm_close = false;
+                ),
+            )
+            .with_buttons([MessageButton::yes(), MessageButton::no()])
+            .with_default("no");
+            match show_embedded_message_modal(
+                ctx,
+                artwork,
+                root,
+                &spec,
+                &mut self.confirm_close_state,
+            ) {
+                MessageBoxResult::Pending => {}
+                MessageBoxResult::Triggered("yes") => {
+                    self.confirm_close = false;
+                    return BrowserAction::Close;
+                }
+                MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {
+                    self.confirm_close = false;
+                }
             }
         } else if widgets::dialog_escape(ctx, &modal) && !self.downloading {
             if self.review_step {
@@ -1030,6 +1050,7 @@ impl ResourceBrowserModal {
                 return BrowserAction::Close;
             } else {
                 self.confirm_close = true;
+                self.confirm_close_state = MessageBoxState::default();
             }
         }
 
@@ -1801,6 +1822,8 @@ pub(in crate::ui) struct ResourceUpdateDialog {
     pub(in crate::ui) disable_unavailable: bool,
     pub(in crate::ui) show_deps: bool,
     pub(in crate::ui) applying: bool,
+    pub(in crate::ui) failed_ack: bool,
+    pub(in crate::ui) failed_msg_state: MessageBoxState,
 }
 
 impl ResourceUpdateDialog {
@@ -1811,18 +1834,76 @@ impl ResourceUpdateDialog {
             disable_unavailable: false,
             show_deps: true,
             applying: false,
+            failed_ack: false,
+            failed_msg_state: MessageBoxState::default(),
         }
     }
 
     pub(in crate::ui) fn show(
         &mut self,
         ctx: &Context,
+        artwork: &mut super::Artwork,
+        root: &Path,
         tx: &mpsc::Sender<super::Event>,
         flame_client: Option<CurseForgeClient>,
     ) -> UpdateDialogAction {
         let Some(report) = &mut self.report else {
             return UpdateDialogAction::Closed;
         };
+        if !report.failed_checks.is_empty() && !self.failed_ack {
+            let mut segments = vec![MessageSegment::Text(
+                "Could not check or get the following resources for updates:\nDo you wish to proceed without those resources?\n\n".to_owned(),
+            )];
+            for (name, reason, url) in &report.failed_checks {
+                segments.push(MessageSegment::Text(format!("Mod name: {name}")));
+                if !reason.is_empty() {
+                    segments.push(MessageSegment::Text(format!("\nReason: {reason}")));
+                }
+                if let Some(u) = url {
+                    segments.push(MessageSegment::Text(
+                        "\nPossible solution: Getting the latest version manually:\n".to_owned(),
+                    ));
+                    segments.push(MessageSegment::Link {
+                        label: u.clone(),
+                        url: u.clone(),
+                    });
+                }
+                segments.push(MessageSegment::Text("\n\n".to_owned()));
+            }
+            let spec = MessageBoxSpec::warning(
+                "resource_update_failed_checks",
+                "Failed to check for updates",
+                "",
+            )
+            .with_segments(segments)
+            .with_checkbox("Disable unavailable mods")
+            .with_buttons([MessageButton::ok(), MessageButton::cancel()])
+            .with_default("ok");
+            match show_embedded_message_modal(
+                ctx,
+                artwork,
+                root,
+                &spec,
+                &mut self.failed_msg_state,
+            ) {
+                MessageBoxResult::Pending => return UpdateDialogAction::KeepOpen,
+                MessageBoxResult::Triggered("ok") => {
+                    self.disable_unavailable = self.failed_msg_state.checked;
+                    self.failed_ack = true;
+                    if report.updates.is_empty() {
+                        return if self.disable_unavailable {
+                            UpdateDialogAction::DisableUnavailableOnly
+                        } else {
+                            UpdateDialogAction::Closed
+                        };
+                    }
+                    return UpdateDialogAction::KeepOpen;
+                }
+                MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {
+                    return UpdateDialogAction::Closed;
+                }
+            }
+        }
         let mut action = UpdateDialogAction::KeepOpen;
         let screen = ctx.screen_rect().size();
         let dlg_w = (screen.x * 0.78).clamp(520.0, 820.0);
@@ -1841,31 +1922,6 @@ impl ResourceUpdateDialog {
                     ui.label("Downloading and applying updates…");
                 });
                 return;
-            }
-
-            if !report.failed_checks.is_empty() {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!(
-                        "{} resource(s) could not be checked for updates:",
-                        report.failed_checks.len()
-                    ),
-                );
-                egui::ScrollArea::vertical()
-                    .id_salt("res_upd_failed_scroll")
-                    .max_height(84.0)
-                    .show(ui, |ui| {
-                        for (name, reason, url) in &report.failed_checks {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(format!("• {name}: {reason}"));
-                                if let Some(u) = url {
-                                    ui.hyperlink_to("Manual download", u);
-                                }
-                            });
-                        }
-                    });
-                ui.checkbox(&mut self.disable_unavailable, "Disable unavailable mods");
-                ui.separator();
             }
 
             ui.label("You're about to update the following resources:");
@@ -1973,6 +2029,7 @@ impl ResourceUpdateDialog {
 pub(in crate::ui) enum UpdateDialogAction {
     KeepOpen,
     DisableUnavailableAndApply,
+    DisableUnavailableOnly,
     Closed,
 }
 
@@ -2333,6 +2390,7 @@ fn check_updates_blocking(
         updates: Vec::new(),
         failed_checks: Vec::new(),
         skipped_no_metadata: Vec::new(),
+        warnings: Vec::new(),
     };
 
     let mut mr_hashes: HashMap<String, (&ResourceEntry, String)> = HashMap::new();
@@ -2534,25 +2592,38 @@ fn check_updates_blocking(
             if !installed_pids.insert(dep_pid.clone()) {
                 continue;
             }
-            if let (Ok(details), Ok(vs)) = (
-                modrinth::pack_details(&dep_pid),
-                modrinth::pack_versions(&dep_pid, &filters),
-            ) && let Some(latest) = vs.into_iter().next()
-            {
-                let u_ver = UnifiedVersion::from_modrinth(latest);
-                report.updates.push(PendingResourceUpdate {
-                    name: details.title.clone(),
-                    old_path: PathBuf::new(),
-                    enabled: true,
-                    provider: ProviderTab::Modrinth,
-                    old_version: "Not installed".into(),
-                    new_version: u_ver,
-                    slug: details.slug.unwrap_or(dep_pid),
-                    required_by: req_by,
-                    maybe_installed: false,
-                    checked: true,
-                    target_folder: target_folder.to_path_buf(),
-                });
+            let details = match modrinth::pack_details(&dep_pid) {
+                Ok(details) => details,
+                Err(err) => {
+                    report.warnings.push(format!(
+                        "Dependency {dep_pid} (required by {}): {err:#}",
+                        req_by.join(", ")
+                    ));
+                    continue;
+                }
+            };
+            match modrinth::pack_versions(&dep_pid, &filters) {
+                Ok(vs) if !vs.is_empty() => {
+                    let latest = vs.into_iter().next().unwrap();
+                    let u_ver = UnifiedVersion::from_modrinth(latest);
+                    report.updates.push(PendingResourceUpdate {
+                        name: details.title.clone(),
+                        old_path: PathBuf::new(),
+                        enabled: true,
+                        provider: ProviderTab::Modrinth,
+                        old_version: "Not installed".into(),
+                        new_version: u_ver,
+                        slug: details.slug.unwrap_or(dep_pid),
+                        required_by: req_by,
+                        maybe_installed: false,
+                        checked: true,
+                        target_folder: target_folder.to_path_buf(),
+                    });
+                }
+                _ => report.warnings.push(format!(
+                    "Could not find compatible dependency {} for Minecraft {}",
+                    details.title, mc_version
+                )),
             }
         }
     }
@@ -2571,7 +2642,15 @@ fn spawn_apply_updates(
     thread::spawn(move || {
         let result = super::run_guarded(|| {
             let mut applied = 0usize;
+            let mut warnings = Vec::new();
             for upd in updates {
+                if upd.new_version.download_url.is_none() {
+                    warnings.push(format!(
+                        "{} ({}): download disallowed for third-party launchers",
+                        upd.name, upd.new_version.filename
+                    ));
+                    continue;
+                }
                 if !upd.old_path.as_os_str().is_empty() && upd.old_path.exists() {
                     let _ = fs::remove_file(&upd.old_path);
                 }
@@ -2587,7 +2666,7 @@ fn spawn_apply_updates(
                 )?;
                 applied += 1;
             }
-            Ok(format!("Updated {applied} resource(s)."))
+            Ok((format!("Updated {applied} resource(s)."), warnings))
         });
         let _ = tx.send(super::Event::ResourceUpdateApplied(result));
         ctx.request_repaint();
@@ -2635,6 +2714,7 @@ mod resource_browser_tests {
     fn update_check_skips_locked_and_empty_metadata() {
         let temp = tempfile::tempdir().unwrap();
         let locked_entry = ResourceEntry {
+            hard_linked: false,
             path: temp.path().join("sodium.jar"),
             file_name: "sodium.jar".into(),
             internal_id: "sodium".into(),
@@ -2675,6 +2755,7 @@ mod resource_browser_tests {
             }),
         };
         let manual_entry = ResourceEntry {
+            hard_linked: false,
             path: temp.path().join("manual.jar"),
             file_name: "manual.jar".into(),
             internal_id: "manual".into(),

@@ -45,6 +45,15 @@ impl LogLevel {
     }
 
     pub(crate) fn guess(line: &str, previous: Self) -> Self {
+        if line.starts_with("Clipboard copy at: ")
+            || line.starts_with("Log upload triggered at: ")
+            || line.starts_with("Log uploaded to: ")
+        {
+            return Self::Launcher;
+        }
+        if line.starts_with("Log upload failed: ") || line == "Log upload canceled" {
+            return Self::Error;
+        }
         if let Some((timestamp, header)) = line.strip_prefix('[').and_then(|s| s.split_once("] ["))
             && !timestamp.is_empty()
             && !timestamp.contains(']')

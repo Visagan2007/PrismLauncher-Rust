@@ -55,6 +55,12 @@ pub(super) fn parse_update_interval_hours(value: &str) -> u32 {
     }
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+pub(super) struct ConsoleWindowGeometry {
+    pub(super) size: [f32; 2],
+    pub(super) position: [f32; 2],
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct Preferences {
@@ -74,6 +80,10 @@ pub(super) struct Preferences {
     pub(super) hide_instance_toolbar: bool,
     #[serde(default = "default_detach_dialogs", alias = "DetachDialogs")]
     pub detach_dialogs: bool,
+    #[serde(rename = "ConsoleWindowGeometry", skip_serializing_if = "Option::is_none")]
+    pub(super) console_window_geometry: Option<ConsoleWindowGeometry>,
+    #[serde(rename = "ConsoleWindowState", skip_serializing_if = "Option::is_none")]
+    pub(super) console_window_maximized: Option<bool>,
     pub(super) last_instance: String,
     #[serde(alias = "LastUsedGroupForNewInstance")]
     pub(super) last_new_instance_group: String,
@@ -116,6 +126,8 @@ pub(super) struct Preferences {
     pub(super) skip_modpack_update_prompt: bool,
     #[serde(default = "default_mod_update_channel")]
     pub(super) mod_update_channel: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) resource_column_visibility: BTreeMap<String, HashMap<String, bool>>,
     #[serde(default = "default_true", alias = "DownloadGameFilesDuringInstanceCreation")]
     pub(super) download_game_files: bool,
     #[serde(default = "default_console_max_lines", alias = "ConsoleMaxLines")]
@@ -210,6 +222,8 @@ pub(super) struct Preferences {
     #[serde(default, alias = "WorldTools", skip_serializing_if = "Vec::is_empty")]
     pub(super) world_tools: Vec<(String, String)>,
     pub(super) jprofiler_path: String,
+    #[serde(alias = "JProfilerPort")]
+    pub(super) jprofiler_port: u16,
     pub(super) visualvm_path: String,
     // Proxy
     pub(super) proxy_type: String,
@@ -235,6 +249,8 @@ impl Default for Preferences {
             show_news_toolbar: true,
             hide_instance_toolbar: false,
             detach_dialogs: default_detach_dialogs(),
+            console_window_geometry: None,
+            console_window_maximized: None,
             last_instance: String::new(),
             last_new_instance_group: String::new(),
             additional_instance_dirs: Vec::new(),
@@ -264,6 +280,7 @@ impl Default for Preferences {
             show_mod_incompat: false,
             skip_modpack_update_prompt: false,
             mod_update_channel: default_mod_update_channel(),
+            resource_column_visibility: BTreeMap::new(),
             download_game_files: true,
             console_max_lines: default_console_max_lines(),
             console_overflow_stop: true,
@@ -328,6 +345,7 @@ impl Default for Preferences {
             mcedit_path: String::new(),
             world_tools: Vec::new(),
             jprofiler_path: String::new(),
+            jprofiler_port: 42042,
             visualvm_path: String::new(),
             proxy_type: "Use system settings".into(),
             proxy_addr: "127.0.0.1".into(),
@@ -339,6 +357,15 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub(super) fn configured_profiler(&self, key: &str) -> Result<Option<crate::minecraft::profiler::Profiler>> {
+        crate::minecraft::profiler::Profiler::configured(
+            key,
+            &self.jprofiler_path,
+            self.jprofiler_port,
+            &self.visualvm_path,
+        )
+    }
+
     pub(super) fn effective_update_interval_hours(&self) -> u32 {
         self.update_interval_hours
             .unwrap_or_else(|| parse_update_interval_hours(&self.update_interval))
@@ -475,6 +502,7 @@ impl Preferences {
             use_zink: self.use_zink,
             enable_mangohud: self.enable_mangohud,
             enable_feral_gamemode: self.enable_feral_gamemode,
+            profiler: None,
         }
     }
 

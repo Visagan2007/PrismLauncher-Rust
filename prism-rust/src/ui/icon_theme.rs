@@ -83,6 +83,7 @@ const GLYPHS: &[ThemeGlyph] = theme_glyphs![
     "status-bad",
     "status-good",
     "status-linked",
+    "status-locked",
     "status-running",
     "status-yellow",
     "tag",

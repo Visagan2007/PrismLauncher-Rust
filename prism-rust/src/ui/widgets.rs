@@ -31,16 +31,63 @@ pub(super) fn dialog_buttons<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> 
     .inner
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum DialogButtonGroup {
+    Accept,
+    Destructive,
+    Reject,
+}
+
+/// Orders footer buttons for a `right_to_left` layout matching Qt's
+/// `QDialogButtonBox` convention (affirmative actions left of reject actions on
+/// Windows/Linux, rightmost on macOS).
+pub(in crate::ui) fn platform_button_order<T>(
+    items: &[T],
+    group_of: impl Fn(&T) -> DialogButtonGroup,
+) -> Vec<&T> {
+    let mut accept = Vec::new();
+    let mut destructive = Vec::new();
+    let mut reject = Vec::new();
+    for item in items {
+        match group_of(item) {
+            DialogButtonGroup::Accept => accept.push(item),
+            DialogButtonGroup::Destructive => destructive.push(item),
+            DialogButtonGroup::Reject => reject.push(item),
+        }
+    }
+    // Within each group, reverse for `right_to_left` so visual left-to-right
+    // preserves the caller's declaration order.
+    accept.reverse();
+    destructive.reverse();
+    reject.reverse();
+    if cfg!(target_os = "macos") {
+        accept.into_iter().chain(reject).chain(destructive).collect()
+    } else {
+        reject.into_iter().chain(destructive).chain(accept).collect()
+    }
+}
+
 pub(super) fn group_dialog_buttons(ui: &mut Ui, confirm: &str, cancel: &str) -> (Response, Response) {
     dialog_buttons(ui, |ui| {
         // The footer is laid out from the right. Qt places the affirmative action
         // first on Windows and the default Linux layout, and last on macOS.
-        if cfg!(target_os = "macos") {
-            (ui.button(confirm), ui.button(cancel))
-        } else {
-            let cancel = ui.button(cancel);
-            (ui.button(confirm), cancel)
+        let pair = [
+            (confirm, DialogButtonGroup::Accept),
+            (cancel, DialogButtonGroup::Reject),
+        ];
+        let mut accept = None;
+        let mut reject = None;
+        for &(label, group) in platform_button_order(&pair, |(_, group)| *group) {
+            let response = ui.button(label);
+            match group {
+                DialogButtonGroup::Accept => accept = Some(response),
+                DialogButtonGroup::Destructive | DialogButtonGroup::Reject => reject = Some(response),
+            }
         }
+        (
+            accept.expect("confirm button rendered"),
+            reject.expect("cancel button rendered"),
+        )
     })
 }
 
@@ -470,8 +517,17 @@ pub(super) fn settings_group_box<R>(
 }
 
 pub(super) fn prism_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
-    let enabled = ui.is_enabled();
     let (highlight_bg, _) = Launcher::prism_highlight_colors(ui.visuals());
+    prism_checkbox_with_accent(ui, checked, label, highlight_bg)
+}
+
+pub(super) fn prism_checkbox_with_accent(
+    ui: &mut Ui,
+    checked: &mut bool,
+    label: &str,
+    accent: Color32,
+) -> Response {
+    let enabled = ui.is_enabled();
     let (base_bg, _) = Launcher::prism_base_colors(ui.visuals());
     let dark = ui.visuals().dark_mode;
     let row_h = 16.5_f32;
@@ -482,7 +538,7 @@ pub(super) fn prism_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Re
         ui.visuals().weak_text_color()
     };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
-    let desired_w = (13.0 + 6.0 + galley.size().x + 2.0).max(20.0);
+    let desired_w = (14.0 + 6.0 + galley.size().x + 2.0).max(20.0);
     let (rect, mut resp) = ui.allocate_exact_size(vec2(desired_w, row_h), Sense::click());
     if resp.clicked() && enabled {
         *checked = !*checked;
@@ -490,13 +546,13 @@ pub(super) fn prism_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Re
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *checked, label));
     let indicator = egui::Rect::from_min_size(
-        pos2(rect.left(), rect.center().y - 6.5),
-        vec2(13.0, 13.0),
+        pos2(rect.left(), rect.center().y - 7.0),
+        vec2(14.0, 14.0),
     );
     let outline = if !enabled {
         Color32::from_rgb(80, 80, 80)
     } else if resp.hovered() {
-        highlight_bg
+        accent
     } else if dark {
         Color32::from_rgb(132, 132, 132)
     } else {
@@ -504,21 +560,21 @@ pub(super) fn prism_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Re
     };
     let p = ui.painter();
     if *checked {
-        let fill = if enabled { highlight_bg } else { highlight_bg.gamma_multiply(0.45) };
-        p.rect_filled(indicator, 2.0, fill);
-        p.rect_stroke(indicator, 2.0, Stroke::new(1.0_f32, fill), egui::StrokeKind::Inside);
+        let fill = if enabled { accent } else { accent.gamma_multiply(0.45) };
+        p.rect_filled(indicator, 3.0, fill);
+        p.rect_stroke(indicator, 3.0, Stroke::new(1.0_f32, fill), egui::StrokeKind::Inside);
         let check_fg = if enabled { Color32::BLACK } else { Color32::from_gray(45) };
         p.line_segment(
-            [indicator.left_top() + vec2(3.0, 6.8), indicator.left_top() + vec2(5.6, 9.6)],
+            [indicator.left_top() + vec2(3.2, 7.2), indicator.left_top() + vec2(5.9, 10.1)],
             Stroke::new(1.8_f32, check_fg),
         );
         p.line_segment(
-            [indicator.left_top() + vec2(5.6, 9.6), indicator.left_top() + vec2(10.2, 3.6)],
+            [indicator.left_top() + vec2(5.9, 10.1), indicator.left_top() + vec2(10.8, 3.9)],
             Stroke::new(1.8_f32, check_fg),
         );
     } else {
-        p.rect_filled(indicator, 2.0, base_bg);
-        p.rect_stroke(indicator, 2.0, Stroke::new(1.0_f32, outline), egui::StrokeKind::Inside);
+        p.rect_filled(indicator, 3.0, base_bg);
+        p.rect_stroke(indicator, 3.0, Stroke::new(1.0_f32, outline), egui::StrokeKind::Inside);
     }
     p.galley(
         pos2(indicator.right() + 6.0, rect.center().y - galley.size().y * 0.5),
@@ -789,18 +845,23 @@ pub(super) fn settings_tab_bar<T: Copy + PartialEq>(
             pos2(x, bar_rect.top() + top_offset),
             pos2(x + tab_w, bar_rect.bottom()),
         );
-        let resp = ui.interact(tab_rect, ui.make_persistent_id(("tab", *label)), Sense::click());
-        if resp.clicked() {
+        let tab_hit = tab_rect.intersect(bar_rect);
+        let resp = if tab_hit.is_positive() {
+            Some(ui.interact(tab_hit, ui.make_persistent_id(("tab", *label)), Sense::click()))
+        } else {
+            None
+        };
+        if resp.as_ref().is_some_and(egui::Response::clicked) {
             *current = *tab;
         }
         let bg = if selected {
             active_bg
-        } else if resp.hovered() {
+        } else if resp.as_ref().is_some_and(egui::Response::hovered) {
             ui.visuals().widgets.hovered.bg_fill
         } else {
             inactive_bg
         };
-        let p = ui.painter();
+        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(bar_rect));
         p.rect_filled(tab_rect, 0.0, bg);
         p.hline(tab_rect.x_range(), tab_rect.top(), border);
         p.vline(tab_rect.left(), tab_rect.y_range(), border);
@@ -1451,43 +1512,48 @@ pub(super) fn menu_split_button(
     menu_contents: impl FnOnce(&mut Ui),
 ) -> bool {
     let popup_id = ui.make_persistent_id(id_salt);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let arrow_w = 18.0_f32;
-    let sep_x = rect.right() - arrow_w;
-    let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
-    let dark = ui.visuals().dark_mode;
-
-    let bg = if !enabled {
-        ui.visuals().widgets.noninteractive.weak_bg_fill
-    } else if popup_open {
-        ui.visuals().widgets.active.bg_fill
-    } else if resp.hovered() || resp.has_focus() {
-        ui.visuals().widgets.hovered.bg_fill
-    } else {
-        ui.visuals().widgets.inactive.bg_fill
-    };
-    let stroke = if !enabled {
-        ui.visuals().widgets.noninteractive.bg_stroke
-    } else if resp.hovered() {
-        ui.visuals().widgets.hovered.bg_stroke
-    } else {
-        ui.visuals().widgets.inactive.bg_stroke
-    };
+    let font = egui::TextStyle::Button.resolve(ui.style());
     let text_color = if enabled {
         ui.visuals().text_color()
     } else {
         ui.visuals().weak_text_color()
     };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
+    let arrow_w = 18.0_f32;
+    let actual_w = width.max(galley.size().x + arrow_w + 20.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(actual_w, height),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let sep_x = rect.right() - arrow_w;
+    let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let dark = ui.visuals().dark_mode;
+
+    let widget_visuals = if !enabled {
+        &ui.visuals().widgets.noninteractive
+    } else if popup_open {
+        &ui.visuals().widgets.active
+    } else if resp.hovered() || resp.has_focus() {
+        &ui.visuals().widgets.hovered
+    } else {
+        &ui.visuals().widgets.inactive
+    };
+    let bg = if !enabled {
+        widget_visuals.weak_bg_fill
+    } else {
+        widget_visuals.bg_fill
+    };
+    let stroke = widget_visuals.bg_stroke;
+    let corner_radius = widget_visuals.corner_radius;
 
     let p = ui.painter();
-    p.rect(rect, 3.0, bg, stroke, egui::StrokeKind::Inside);
+    p.rect(rect, corner_radius, bg, stroke, egui::StrokeKind::Inside);
     p.vline(
         sep_x,
         (rect.top() + 4.0)..=(rect.bottom() - 4.0),
         Stroke::new(1.0_f32, stroke.color.gamma_multiply(0.8)),
     );
     let main_rect = egui::Rect::from_min_max(rect.min, pos2(sep_x, rect.bottom()));
-    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(12.5), text_color);
     p.galley(
         pos2(main_rect.center().x - galley.size().x * 0.5, main_rect.center().y - galley.size().y * 0.5),
         galley,
@@ -1533,6 +1599,29 @@ pub(super) fn menu_split_button(
     primary_clicked
 }
 
+pub(super) const WIDEBAR_BUTTON_HEIGHT: f32 = 25.0;
+pub(super) const WIDEBAR_SPACING_Y: f32 = 3.0;
+pub(super) const WIDEBAR_SEPARATOR_HEIGHT: f32 = 8.0;
+pub(super) const WIDEBAR_MIN_WIDTH: f32 = 100.0;
+pub(super) const WIDEBAR_MAX_WIDTH: f32 = 108.0;
+
+/// Computes a compact right-hand `WideBar` width clamped to `[min_w, WIDEBAR_MAX_WIDTH]`
+/// so the action bar stays trim while long labels wrap cleanly instead of clipping.
+pub(super) fn widebar_width(ui: &Ui, buttons: &[&str], menus: &[&str], min_w: f32) -> f32 {
+    let font = FontId::proportional(12.0);
+    let fg = ui.visuals().text_color();
+    let mut max_w = min_w;
+    for label in buttons {
+        let w = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), fg).size().x + 14.0;
+        max_w = max_w.max(w);
+    }
+    for label in menus {
+        let w = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), fg).size().x + 28.0;
+        max_w = max_w.max(w);
+    }
+    max_w.min(WIDEBAR_MAX_WIDTH.max(min_w)).ceil()
+}
+
 /// Simpler two-region `WideBar` that renders top items cleanly at the top and optional bottom items flush at bottom,
 /// with vertical ScrollArea fallback only when needed so nothing overflows `height`.
 pub(super) fn widebar_split_panel(
@@ -1545,11 +1634,13 @@ pub(super) fn widebar_split_panel(
     bottom_body: impl FnOnce(&mut Ui, f32),
 ) {
     let bottom_h = if bottom_rows > 0 {
-        bottom_rows as f32 * 26.0 + 4.0
+        bottom_rows as f32 * WIDEBAR_BUTTON_HEIGHT
+            + (bottom_rows.saturating_sub(1)) as f32 * WIDEBAR_SPACING_Y
+            + 6.0
     } else {
         0.0
     };
-    let top_h = (height - bottom_h).max(24.0);
+    let top_h = (height - bottom_h).max(WIDEBAR_BUTTON_HEIGHT);
     ui.allocate_ui_with_layout(
         vec2(width, height),
         Layout::top_down(Align::Min),
@@ -1567,15 +1658,16 @@ pub(super) fn widebar_split_panel(
                     .max_height(top_h)
                     .show(ui, |ui| {
                         ui.set_width(width);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        top_body(ui, width);
+                        ui.spacing_mut().item_spacing.y = WIDEBAR_SPACING_Y;
+                        let inner_w = ui.available_width().min(width).max(1.0);
+                        top_body(ui, inner_w);
                     });
             });
             if bottom_rows > 0 {
-                ui.add_space(4.0);
-                ui.allocate_ui_with_layout(vec2(width, bottom_h - 4.0), Layout::top_down(Align::Min), |ui| {
+                ui.add_space(6.0);
+                ui.allocate_ui_with_layout(vec2(width, bottom_h - 6.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(width);
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = WIDEBAR_SPACING_Y;
                     bottom_body(ui, width);
                 });
             }
@@ -1583,29 +1675,84 @@ pub(super) fn widebar_split_panel(
     );
 }
 
-/// Flat Qt `WideBar` `ActionButton` (left-aligned text, hover frame, disabled dimming).
+fn widebar_button_layout(ui: &Ui, label: &str, max_text_w: f32, fg: Color32) -> (std::sync::Arc<egui::Galley>, f32) {
+    let font = FontId::proportional(12.0);
+    let single = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), fg);
+    if single.size().x <= max_text_w {
+        return (single, WIDEBAR_BUTTON_HEIGHT);
+    }
+    let mut job = egui::text::LayoutJob::single_section(
+        label.to_owned(),
+        egui::TextFormat::simple(font, fg),
+    );
+    job.halign = Align::Center;
+    job.wrap = egui::epaint::text::TextWrapping {
+        max_width: max_text_w.max(24.0),
+        ..Default::default()
+    };
+    let wrapped = ui.painter().layout_job(job);
+    let height = WIDEBAR_BUTTON_HEIGHT.max(wrapped.size().y.ceil() + 8.0);
+    (wrapped, height)
+}
+
+fn widebar_fg_and_hover_frame(
+    ui: &Ui,
+    resp: &Response,
+    enabled: bool,
+    popup_open: bool,
+) -> (Color32, Option<(Color32, Stroke, CornerRadius)>) {
+    let fg = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let frame = if !enabled {
+        None
+    } else if popup_open || resp.is_pointer_button_down_on() {
+        Some((
+            ui.visuals().widgets.active.bg_fill,
+            ui.visuals().widgets.hovered.bg_stroke,
+            ui.visuals().widgets.active.corner_radius,
+        ))
+    } else if resp.hovered() || resp.has_focus() {
+        Some((
+            ui.visuals().widgets.hovered.bg_fill,
+            ui.visuals().widgets.hovered.bg_stroke,
+            ui.visuals().widgets.hovered.corner_radius,
+        ))
+    } else {
+        None
+    };
+    (fg, frame)
+}
+
+/// Flat Qt `WideBar` `ActionButton` (centered text, wraps long labels cleanly on narrow rails).
 pub(super) fn widebar_button(ui: &mut Ui, width: f32, label: &str, enabled: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), if enabled { Sense::click() } else { Sense::hover() });
+    let fg_color = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let max_text_w = (width - 10.0).max(24.0);
+    let (galley, btn_h) = widebar_button_layout(ui, label, max_text_w, fg_color);
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(width, btn_h),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
     if ui.is_rect_visible(rect) {
         let p = ui.painter().with_clip_rect(rect);
-        if enabled && (resp.hovered() || resp.has_focus()) {
-            p.rect(
-                rect,
-                3.0,
-                ui.visuals().widgets.hovered.bg_fill,
-                ui.visuals().widgets.hovered.bg_stroke,
-                egui::StrokeKind::Inside,
-            );
-        } else if enabled && resp.is_pointer_button_down_on() {
-            p.rect_filled(rect, 3.0, ui.visuals().widgets.active.bg_fill);
+        let (fg, frame) = widebar_fg_and_hover_frame(ui, &resp, enabled, false);
+        if let Some((fill, stroke, corner)) = frame {
+            p.rect(rect, corner, fill, stroke, egui::StrokeKind::Inside);
         }
-        let fg = if enabled {
-            ui.visuals().text_color()
-        } else {
-            ui.visuals().weak_text_color()
-        };
-        let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(12.5), fg);
-        p.galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5), galley, fg);
+        p.galley(
+            pos2(
+                rect.center().x - galley.rect.center().x,
+                rect.center().y - galley.rect.center().y,
+            ),
+            galley,
+            fg,
+        );
     }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     resp
@@ -1622,38 +1769,37 @@ pub(super) fn widebar_menu_button(
     menu_contents: impl FnOnce(&mut Ui),
 ) -> (bool, Response) {
     let popup_id = ui.make_persistent_id(id_salt);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), if enabled { Sense::click() } else { Sense::hover() });
-    let arrow_w = 18.0_f32;
+    let fg_color = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let arrow_w = 14.0_f32;
+    let max_text_w = (width - arrow_w - 8.0).max(24.0);
+    let (galley, btn_h) = widebar_button_layout(ui, label, max_text_w, fg_color);
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(width, btn_h),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
     let sep_x = rect.right() - arrow_w;
     let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
     if ui.is_rect_visible(rect) {
         let p = ui.painter().with_clip_rect(rect);
-        if enabled && (popup_open || resp.hovered() || resp.has_focus()) {
-            p.rect(
-                rect,
-                3.0,
-                if popup_open {
-                    ui.visuals().widgets.active.bg_fill
-                } else {
-                    ui.visuals().widgets.hovered.bg_fill
-                },
-                ui.visuals().widgets.hovered.bg_stroke,
-                egui::StrokeKind::Inside,
-            );
-            p.vline(
-                sep_x,
-                (rect.top() + 4.0)..=(rect.bottom() - 4.0),
-                ui.visuals().widgets.hovered.bg_stroke,
-            );
+        let (fg, frame) = widebar_fg_and_hover_frame(ui, &resp, enabled, popup_open);
+        if let Some((fill, stroke, corner)) = frame {
+            p.rect(rect, corner, fill, stroke, egui::StrokeKind::Inside);
+            p.vline(sep_x, (rect.top() + 4.0)..=(rect.bottom() - 4.0), stroke);
         }
-        let fg = if enabled {
-            ui.visuals().text_color()
-        } else {
-            ui.visuals().weak_text_color()
-        };
-        let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(12.5), fg);
-        p.galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5), galley, fg);
-        paint_vector_triangle(&p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 3.0, 2.0, fg, true);
+        let text_area = egui::Rect::from_min_max(rect.min, pos2(sep_x, rect.bottom()));
+        p.galley(
+            pos2(
+                text_area.center().x - galley.rect.center().x,
+                text_area.center().y - galley.rect.center().y,
+            ),
+            galley,
+            fg,
+        );
+        paint_vector_triangle(&p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 2.8, 1.9, fg, true);
     }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
 
@@ -1683,9 +1829,13 @@ pub(super) fn widebar_menu_button(
 
 pub(super) fn widebar_separator(ui: &mut Ui) {
     let width = ui.available_width().max(1.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
-    let color = ui.visuals().widgets.noninteractive.bg_stroke.color;
-    ui.painter().hline((rect.left() + 2.0)..=(rect.right() - 2.0), rect.center().y, Stroke::new(1.0_f32, color));
+    let (rect, _) = ui.allocate_exact_size(vec2(width, WIDEBAR_SEPARATOR_HEIGHT), Sense::hover());
+    let color = if ui.visuals().dark_mode {
+        Color32::from_gray(64)
+    } else {
+        ui.visuals().widgets.noninteractive.bg_stroke.color
+    };
+    ui.painter().hline((rect.left() + 4.0)..=(rect.right() - 4.0), rect.center().y, Stroke::new(1.0_f32, color));
 }
 
 /// Qt checkable `QGroupBox` matching `settings_group_box` border & header layout with an inline checkbox on the top border.
@@ -2122,7 +2272,7 @@ pub(super) fn data_table_frame(
     row_count: usize,
     mut header_menu: Option<&mut dyn FnMut(&mut Ui)>,
     mut draw_row: impl FnMut(&mut Ui, usize, &[f32], f32),
-) {
+) -> Option<(usize, f32)> {
     let (base_bg, _) = Launcher::prism_base_colors(ui.visuals());
     let dark = ui.visuals().dark_mode;
     let header_bg = if dark {
@@ -2135,7 +2285,6 @@ pub(super) fn data_table_frame(
     let total_h = height.max(60.0);
     let header_h = 22.0_f32;
     let inner_total_h = (total_h - 4.0).max(56.0);
-    let body_h = (inner_total_h - header_h - 1.0).max(32.0);
 
     // Compute exact pixel widths matching Qt QHeaderView::Stretch / Interactive / Fixed
     let mut fixed_sum = 0.0_f32;
@@ -2165,6 +2314,16 @@ pub(super) fn data_table_frame(
         }
     }
 
+    let resizable = header_menu.is_some();
+    let table_w = if resizable {
+        inner_w.max(col_widths.iter().sum::<f32>() + reserve_scroll)
+    } else {
+        inner_w
+    };
+    let scroll_h = if table_w > inner_w { 14.0 } else { 0.0 };
+    let body_h = (inner_total_h - header_h - scroll_h - 1.0).max(32.0);
+    let mut resized = None;
+
     egui::Frame::new()
         .fill(base_bg)
         .stroke(border)
@@ -2176,87 +2335,116 @@ pub(super) fn data_table_frame(
             ui.set_max_width(inner_w);
             ui.set_height(inner_total_h);
 
-            let (hdr_rect, hdr_resp) = ui.allocate_exact_size(vec2(inner_w, header_h), Sense::click());
-            let p = ui.painter();
-            p.rect_filled(hdr_rect, 0.0, header_bg);
-            p.hline(hdr_rect.x_range(), hdr_rect.bottom(), border);
+            let render_table = |ui: &mut Ui| {
+                ui.set_width(table_w);
+                let (hdr_rect, hdr_resp) = ui.allocate_exact_size(vec2(table_w, header_h), Sense::click());
+                let p = ui.painter();
+                p.rect_filled(hdr_rect, 0.0, header_bg);
+                p.hline(hdr_rect.x_range(), hdr_rect.bottom(), border);
 
-            let mut x = hdr_rect.left();
-            for (idx, (col, &col_w)) in columns.iter().zip(col_widths.iter()).enumerate() {
-                let cell_rect = egui::Rect::from_min_size(pos2(x, hdr_rect.top()), vec2(col_w, header_h));
-                let cell_resp = ui.interact(cell_rect, ui.make_persistent_id((id_salt, "hdr", idx, col.id)), Sense::click());
-                if cell_resp.hovered() && col.sortable {
-                    ui.painter().rect_filled(cell_rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
-                }
-                if !col.title.is_empty() {
-                    ui.painter().with_clip_rect(cell_rect).text(
-                        pos2(x + 6.0, cell_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        col.title,
-                        FontId::proportional(12.0),
-                        ui.visuals().text_color(),
-                    );
-                }
-                if let Some((scol, asc)) = *sort_col
-                    && scol == idx
-                {
-                    paint_vector_triangle(
-                        ui.painter(),
-                        pos2((cell_rect.right() - 10.0).max(cell_rect.left() + 8.0), cell_rect.center().y),
-                        3.0,
-                        2.0,
-                        ui.visuals().weak_text_color(),
-                        !asc,
-                    );
-                }
-                if col.sortable && cell_resp.clicked() {
-                    *sort_col = match *sort_col {
-                        Some((sc, asc)) if sc == idx => Some((idx, !asc)),
-                        _ => Some((idx, true)),
-                    };
-                }
-                if let Some(tip) = col.tooltip {
-                    let resp = cell_resp.on_hover_text(tip);
-                    if let Some(ref mut menu_fn) = header_menu {
-                        resp.context_menu(|ui| menu_fn(ui));
+                let mut x = hdr_rect.left();
+                for (idx, (col, &col_w)) in columns.iter().zip(col_widths.iter()).enumerate() {
+                    let cell_rect = egui::Rect::from_min_size(pos2(x, hdr_rect.top()), vec2(col_w, header_h));
+                    let cell_resp = ui.interact(cell_rect, ui.make_persistent_id((id_salt, "hdr", idx, col.id)), Sense::click());
+                    if cell_resp.hovered() && col.sortable {
+                        ui.painter().rect_filled(cell_rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
                     }
-                } else if let Some(ref mut menu_fn) = header_menu {
-                    cell_resp.context_menu(|ui| menu_fn(ui));
-                }
-                x += col_w;
-                if idx + 1 < columns.len() {
-                    ui.painter().vline(x, (hdr_rect.top() + 3.0)..=(hdr_rect.bottom() - 3.0), border);
-                }
-            }
-            if let Some(menu_fn) = header_menu {
-                hdr_resp.context_menu(menu_fn);
-            }
-
-            egui::ScrollArea::vertical()
-                .id_salt(id_salt)
-                .auto_shrink([false, false])
-                .min_scrolled_height(body_h)
-                .max_height(body_h)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    if row_count == 0
-                        && let Some(hint) = empty_hint
-                    {
-                        ui.allocate_ui_with_layout(
-                            vec2(ui.available_width(), body_h),
-                            Layout::centered_and_justified(egui::Direction::TopDown),
-                            |ui| {
-                                ui.label(RichText::new(hint).weak().size(12.5));
-                            },
+                    if !col.title.is_empty() {
+                        ui.painter().with_clip_rect(cell_rect).text(
+                            pos2(x + 6.0, cell_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            col.title,
+                            FontId::proportional(12.0),
+                            ui.visuals().text_color(),
                         );
-                    } else {
-                        let row_w = ui.available_width();
-                        for row in 0..row_count {
-                            draw_row(ui, row, &col_widths, row_w);
+                    }
+                    if let Some((scol, asc)) = *sort_col
+                        && scol == idx
+                    {
+                        paint_vector_triangle(
+                            ui.painter(),
+                            pos2((cell_rect.right() - 10.0).max(cell_rect.left() + 8.0), cell_rect.center().y),
+                            3.0,
+                            2.0,
+                            ui.visuals().weak_text_color(),
+                            !asc,
+                        );
+                    }
+                    if col.sortable && cell_resp.clicked() {
+                        *sort_col = match *sort_col {
+                            Some((sc, asc)) if sc == idx => Some((idx, !asc)),
+                            _ => Some((idx, true)),
+                        };
+                    }
+                    if let Some(tip) = col.tooltip {
+                        let resp = cell_resp.on_hover_text(tip);
+                        if let Some(ref mut menu_fn) = header_menu {
+                            resp.context_menu(|ui| menu_fn(ui));
+                        }
+                    } else if let Some(ref mut menu_fn) = header_menu {
+                        cell_resp.context_menu(|ui| menu_fn(ui));
+                    }
+                    x += col_w;
+                    if resizable && matches!(col.sizing, ColumnSizing::Interactive(_)) {
+                        let handle = ui.interact(
+                            egui::Rect::from_center_size(pos2(x, cell_rect.center().y), vec2(8.0, header_h)),
+                            ui.make_persistent_id((id_salt, "resize", col.id)),
+                            Sense::drag(),
+                        ).on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
+                        if let Some(pointer) = handle.interact_pointer_pos() {
+                            if handle.dragged() {
+                                ui.painter().vline(pointer.x, hdr_rect.y_range(), ui.visuals().selection.stroke);
+                            }
+                            if handle.drag_stopped() {
+                                let width = (col_w + pointer.x - x).clamp(36.0, 1200.0).round();
+                                resized = Some((idx, width));
+                            }
                         }
                     }
-                });
+                    if idx + 1 < columns.len() {
+                        ui.painter().vline(x, (hdr_rect.top() + 3.0)..=(hdr_rect.bottom() - 3.0), border);
+                    }
+                }
+                if let Some(menu_fn) = header_menu {
+                    hdr_resp.context_menu(menu_fn);
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt(id_salt)
+                    .auto_shrink([false, false])
+                    .min_scrolled_height(body_h)
+                    .max_height(body_h)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if row_count == 0
+                            && let Some(hint) = empty_hint
+                        {
+                            ui.allocate_ui_with_layout(
+                                vec2(ui.available_width(), body_h),
+                                Layout::centered_and_justified(egui::Direction::TopDown),
+                                |ui| {
+                                    ui.label(RichText::new(hint).weak().size(12.5));
+                                },
+                            );
+                        } else {
+                            let row_w = ui.available_width();
+                            for row in 0..row_count {
+                                draw_row(ui, row, &col_widths, row_w);
+                            }
+                        }
+                    });
+            };
+            if scroll_h > 0.0 {
+                egui::ScrollArea::horizontal()
+                    .id_salt((id_salt, "horizontal"))
+                    .max_width(inner_w)
+                    .auto_shrink([false, true])
+                    .show(ui, render_table);
+            } else {
+                render_table(ui);
+            }
         });
+    resized
 }
 
 #[cfg(test)]

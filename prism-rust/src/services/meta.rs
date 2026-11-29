@@ -28,6 +28,16 @@ pub struct MetaVersionEntry {
     pub sha256: Option<String>,
 }
 
+impl MetaVersionEntry {
+    pub(crate) fn minecraft_parent(&self) -> Option<&str> {
+        self.requires
+            .iter()
+            .find(|req| req.uid == "net.minecraft")
+            .and_then(|req| req.equals.as_deref())
+            .filter(|version| !version.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MetaIndex {
     #[serde(rename = "formatVersion", default)]
@@ -168,13 +178,7 @@ fn compatible_entries(mut index: MetaIndex, uid: &str, minecraft: &str) -> Vec<M
     );
     index.versions.retain(|entry| {
         minecraft.is_empty() || {
-            let parent = entry
-                .requires
-                .iter()
-                .find(|req| req.uid == "net.minecraft")
-                .and_then(|req| req.equals.as_deref())
-                .filter(|version| !version.is_empty());
-            match parent {
+            match entry.minecraft_parent() {
                 Some(parent) => parent == minecraft,
                 None => !has_exact_parent,
             }

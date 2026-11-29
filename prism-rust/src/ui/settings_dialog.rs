@@ -1,5 +1,19 @@
 use super::*;
 
+pub(in crate::ui) enum SettingsMessageModal {
+    RemoveAccount {
+        uuid: String,
+        state: MessageBoxState,
+    },
+    Notice {
+        id: &'static str,
+        title: String,
+        icon: MessageBoxIcon,
+        body: String,
+        state: MessageBoxState,
+    },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingPage {
     General,
@@ -40,11 +54,15 @@ impl Launcher {
         let container_height = body_height.max(364.0);
         let footer_block_h = 36.0;
         let mut footer_action = (false, false, false);
+        let modal_open = self.pending_settings_modal.is_some();
 
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), container_height),
             Layout::left_to_right(Align::Min),
             |ui| {
+                if modal_open {
+                    ui.disable();
+                }
                 ui.spacing_mut().item_spacing.x = 6.0;
                 const PAGE_LIST_WIDTH: f32 = 118.0;
                 const PAGE_ROW_HEIGHT: f32 = 32.0;
@@ -229,11 +247,41 @@ impl Launcher {
                     if sorting_changed {
                         self.reload();
                     }
+                    let bad_pinned =
+                        unresolvable_pinned_java_paths(&self.preferences.pinned_java_paths);
+                    if !bad_pinned.is_empty() {
+                        let list = bad_pinned
+                            .into_iter()
+                            .map(|(major, path)| format!("Java {major}: {path}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let body = format!(
+                            "The following pinned Java paths could not be found on your system. They were saved anyway, \
+                             but instances needing those versions will fall back to the usual detection.\n\n{list}"
+                        );
+                        let continuation =
+                            if self.edit_return.is_some() || self.new_instance_draft.is_some() {
+                                MessageContinuation::ResumeAfterSettings
+                            } else {
+                                MessageContinuation::None
+                            };
+                        self.open_message_box(
+                            MessageBoxSpec::warning(
+                                "pinned-java-warning",
+                                "Pinned Java Installations",
+                                body,
+                            )
+                            .with_buttons([MessageButton::ok()])
+                            .with_default("ok"),
+                            continuation,
+                        );
+                    }
                     return false;
                 }
                 Err(error) => self.show_error(error.context("Saving launcher settings")),
             }
         }
+        self.render_settings_modal(ui.ctx());
         true
     }
 
@@ -422,18 +470,7 @@ impl Launcher {
                     if ui.add(egui::Button::new("Add").min_size(vec2(75.0, 22.0))).clicked()
                         && let Some(picked) = rfd::FileDialog::new().pick_folder()
                     {
-                        let cooked = picked.to_string_lossy().into_owned();
-                        if !cooked.is_empty()
-                            && !self
-                                .preferences
-                                .additional_instance_dirs
-                                .iter()
-                                .any(|d| d.eq_ignore_ascii_case(&cooked))
-                        {
-                            self.preferences.additional_instance_dirs.push(cooked);
-                            self.selected_additional_inst_dir =
-                                Some(self.preferences.additional_instance_dirs.len() - 1);
-                        }
+                        self.try_add_additional_instance_dir(&picked);
                     }
                 });
             });
@@ -1162,9 +1199,25 @@ impl Launcher {
                                     )
                                     .clicked()
                                 {
-                                    let id = self.start_java_test(ui.ctx(), self.preferences.launch_settings());
-                                    self.java_test_request = Some(id);
-                                    self.java_test_status = None;
+                                    if let Some((title, msg)) =
+                                        check_jvm_args_warning(&self.preferences.jvm_args)
+                                    {
+                                        self.pending_settings_modal =
+                                            Some(SettingsMessageModal::Notice {
+                                                id: "settings-jvm-args-warning",
+                                                title: title.to_owned(),
+                                                icon: MessageBoxIcon::Warning,
+                                                body: msg.to_owned(),
+                                                state: MessageBoxState::default(),
+                                            });
+                                    } else {
+                                        let id = self.start_java_test(
+                                            ui.ctx(),
+                                            self.preferences.launch_settings(),
+                                        );
+                                        self.java_test_request = Some(id);
+                                        self.java_test_status = None;
+                                    }
                                 }
                             });
                             if self.java_test_request.is_some() {
@@ -1523,20 +1576,10 @@ impl Launcher {
                     && let Some(idx) = self.selected_account_idx
                     && let Some(acc) = self.accounts.get(idx)
                 {
-                    let uuid = acc.uuid.clone();
-                    match auth::remove(&self.store.root, &uuid) {
-                        Ok(()) => {
-                            self.preferences.account_order.retain(|id| *id != uuid);
-                            if self.preferences.active_account == uuid {
-                                self.set_active_account(String::new());
-                            } else {
-                                self.save_account_preferences();
-                            }
-                            self.load_accounts();
-                            self.selected_account_idx = None;
-                        }
-                        Err(err) => self.show_error(err),
-                    }
+                    self.pending_settings_modal = Some(SettingsMessageModal::RemoveAccount {
+                        uuid: acc.uuid.clone(),
+                        state: MessageBoxState::default(),
+                    });
                 }
                 if widebar_btn(ui, has_selection, "Set Default")
                     && let Some(idx) = self.selected_account_idx
@@ -1728,7 +1771,17 @@ impl Launcher {
                 if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
                     && let Some(picked) = rfd::FileDialog::new().pick_file()
                 {
-                    self.preferences.text_editor_path = picked.to_string_lossy().into_owned();
+                    if is_executable_file(&picked) {
+                        self.preferences.text_editor_path = picked.to_string_lossy().into_owned();
+                    } else {
+                        self.pending_settings_modal = Some(SettingsMessageModal::Notice {
+                            id: "settings-invalid-editor",
+                            title: "Invalid".to_owned(),
+                            icon: MessageBoxIcon::Warning,
+                            body: "The file chosen does not seem to be an executable".to_owned(),
+                            state: MessageBoxState::default(),
+                        });
+                    }
                 }
             });
             ui.label(
@@ -1759,7 +1812,7 @@ impl Launcher {
             ui.horizontal(|ui| {
                 ui.add_space(label_w + 6.0);
                 if ui.add_sized([btn_w, 22.0], egui::Button::new("Check")).clicked() {
-                    self.flash = check_tool_path("JProfiler", &self.preferences.jprofiler_path);
+                    self.check_profiler_setup("JProfiler");
                 }
                 ui.add_space(6.0);
                 let _ = ui.hyperlink_to(
@@ -1784,7 +1837,7 @@ impl Launcher {
             ui.horizontal(|ui| {
                 ui.add_space(label_w + 6.0);
                 if ui.add_sized([btn_w, 22.0], egui::Button::new("Check")).clicked() {
-                    self.flash = check_tool_path("VisualVM", &self.preferences.visualvm_path);
+                    self.check_profiler_setup("VisualVM");
                 }
                 ui.add_space(6.0);
                 let _ = ui.hyperlink_to("VisualVM Website", "https://visualvm.github.io/");
@@ -1841,6 +1894,7 @@ impl Launcher {
                     } else {
                         base_bg
                     };
+                    let mut picked_world_tool_invalid = false;
                     let (name, cmd) = &mut self.preferences.world_tools[idx];
                     egui::Frame::new().fill(bg).inner_margin(Margin::symmetric(2, 1)).show(ui, |ui| {
                         ui.set_width((row_w - 6.0).max(80.0));
@@ -1854,15 +1908,28 @@ impl Launcher {
                             if ui.add_sized([30.0, 20.0], egui::Button::new("...")).clicked()
                                 && let Some(picked) = rfd::FileDialog::new().pick_file()
                             {
-                                *cmd = format!("{} ${{WORLD_PATH}}", picked.to_string_lossy());
-                                if name.trim().is_empty()
-                                    && let Some(stem) = picked.file_stem()
-                                {
-                                    *name = stem.to_string_lossy().into_owned();
+                                if is_executable_file(&picked) {
+                                    *cmd = format!("{} ${{WORLD_PATH}}", picked.to_string_lossy());
+                                    if name.trim().is_empty()
+                                        && let Some(stem) = picked.file_stem()
+                                    {
+                                        *name = stem.to_string_lossy().into_owned();
+                                    }
+                                } else {
+                                    picked_world_tool_invalid = true;
                                 }
                             }
                         });
                     });
+                    if picked_world_tool_invalid {
+                        self.pending_settings_modal = Some(SettingsMessageModal::Notice {
+                            id: "settings-invalid-world-tool",
+                            title: "Invalid command".to_owned(),
+                            icon: MessageBoxIcon::Warning,
+                            body: "The selected file is not executable".to_owned(),
+                            state: MessageBoxState::default(),
+                        });
+                    }
                 },
             );
         });
@@ -1939,4 +2006,451 @@ impl Launcher {
         });
     }
 
+    fn render_settings_modal(&mut self, ctx: &Context) {
+        let Some(mut modal) = self.pending_settings_modal.take() else {
+            return;
+        };
+        match &mut modal {
+            SettingsMessageModal::RemoveAccount { uuid, state } => {
+                let spec = MessageBoxSpec::question(
+                    "settings-remove-account",
+                    "Remove account?",
+                    "Do you really want to delete this account?",
+                )
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("no");
+                match show_embedded_message_modal(
+                    ctx,
+                    &mut self.artwork,
+                    &self.store.root,
+                    &spec,
+                    state,
+                ) {
+                    MessageBoxResult::Pending => {
+                        self.pending_settings_modal = Some(modal);
+                    }
+                    MessageBoxResult::Triggered("yes") => {
+                        let uuid = uuid.clone();
+                        match auth::remove(&self.store.root, &uuid) {
+                            Ok(()) => {
+                                self.preferences.account_order.retain(|id| *id != uuid);
+                                if self.preferences.active_account == uuid {
+                                    self.set_active_account(String::new());
+                                } else {
+                                    self.save_account_preferences();
+                                }
+                                self.load_accounts();
+                                self.selected_account_idx = None;
+                            }
+                            Err(err) => self.show_error(err),
+                        }
+                    }
+                    MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {}
+                }
+            }
+            SettingsMessageModal::Notice {
+                id,
+                title,
+                icon,
+                body,
+                state,
+            } => {
+                let spec = MessageBoxSpec::new(id, title.as_str(), *icon, body.as_str())
+                    .with_buttons([MessageButton::ok()])
+                    .with_default("ok");
+                if show_embedded_message_modal(
+                    ctx,
+                    &mut self.artwork,
+                    &self.store.root,
+                    &spec,
+                    state,
+                ) == MessageBoxResult::Pending
+                {
+                    self.pending_settings_modal = Some(modal);
+                }
+            }
+        }
+    }
+
+    pub(in crate::ui) fn try_add_additional_instance_dir(&mut self, picked: &Path) {
+        let primary = self.configured_folder(&self.preferences.instances_folder, "instances");
+        if paths_match(picked, self.store.instances_dir()) {
+            self.pending_settings_modal = Some(SettingsMessageModal::Notice {
+                id: "settings-duplicate-dir",
+                title: "Duplicate directory".to_owned(),
+                icon: MessageBoxIcon::Warning,
+                body: "This is already your primary instance directory.".to_owned(),
+                state: MessageBoxState::default(),
+            });
+            return;
+        }
+        match validate_additional_instance_dir(
+            &primary,
+            &self.preferences.additional_instance_dirs,
+            picked,
+        ) {
+            Ok(cooked) => {
+                self.preferences.additional_instance_dirs.push(cooked);
+                self.selected_additional_inst_dir =
+                    Some(self.preferences.additional_instance_dirs.len() - 1);
+            }
+            Err(msg) => {
+                self.pending_settings_modal = Some(SettingsMessageModal::Notice {
+                    id: "settings-duplicate-dir",
+                    title: "Duplicate directory".to_owned(),
+                    icon: MessageBoxIcon::Warning,
+                    body: msg.to_owned(),
+                    state: MessageBoxState::default(),
+                });
+            }
+        }
+    }
+
+    pub(in crate::ui) fn check_profiler_setup(&mut self, tool: &str) {
+        let configured = match tool {
+            "JProfiler" => &self.preferences.jprofiler_path,
+            _ => &self.preferences.visualvm_path,
+        };
+        self.flash = check_tool_path(tool, configured);
+        match validate_profiler_path(tool, configured) {
+            Ok(()) => {
+                self.pending_settings_modal = Some(SettingsMessageModal::Notice {
+                    id: "settings-profiler-check",
+                    title: "OK".to_owned(),
+                    icon: MessageBoxIcon::Information,
+                    body: format!("{tool} setup seems to be OK"),
+                    state: MessageBoxState::default(),
+                });
+            }
+            Err(msg) => {
+                self.pending_settings_modal = Some(SettingsMessageModal::Notice {
+                    id: "settings-profiler-check",
+                    title: "Error".to_owned(),
+                    icon: MessageBoxIcon::Critical,
+                    body: format!("Error while checking {tool} install:\n{msg}"),
+                    state: MessageBoxState::default(),
+                });
+            }
+        }
+    }
+}
+
+pub(in crate::ui) fn check_jvm_args_warning(
+    jvm_args: &str,
+) -> Option<(&'static str, &'static str)> {
+    if jvm_args.contains("-XX:PermSize=")
+        || jvm_args.contains("-Xmx")
+        || jvm_args.contains("-Xms")
+        || jvm_args.contains("-XX-MaxHeapSize")
+        || jvm_args.contains("-XX:InitialHeapSize")
+    {
+        return Some((
+            "JVM arguments warning",
+            "You tried to manually set a JVM memory option (using \"-XX:PermSize\", \"-XX-MaxHeapSize\", \"-XX:InitialHeapSize\", \"-Xmx\" or \"-Xms\").\nThere are dedicated boxes for these in the settings (Java tab, in the Memory group at the top).\nThis message will be displayed until you remove them from the JVM arguments.",
+        ));
+    }
+    if jvm_args.contains("-version:") {
+        return Some((
+            "JVM arguments warning",
+            "You tried to pass required Java version argument to the JVM (using \"-version:xxx\"). This is not safe and will not be allowed.\nThis message will be displayed until you remove this from the JVM arguments.",
+        ));
+    }
+    None
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    let norm = |p: &Path| {
+        let mut s = p.to_string_lossy().replace('\\', "/");
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    if cfg!(windows) {
+        na.eq_ignore_ascii_case(&nb)
+    } else {
+        na == nb
+    }
+}
+
+pub(in crate::ui) fn validate_additional_instance_dir(
+    primary: &Path,
+    existing: &[String],
+    candidate: &Path,
+) -> std::result::Result<String, &'static str> {
+    let cooked = candidate.to_string_lossy().trim().to_owned();
+    if cooked.is_empty() {
+        return Err("This directory has already been added.");
+    }
+    let cand_path = Path::new(&cooked);
+    if paths_match(cand_path, primary) {
+        return Err("This is already your primary instance directory.");
+    }
+    if existing.iter().any(|d| paths_match(cand_path, Path::new(d))) {
+        return Err("This directory has already been added.");
+    }
+    Ok(cooked)
+}
+
+fn is_resolvable_java_path(trimmed: &str) -> bool {
+    let Ok(resolved) = crate::java_detector::test_executable(trimmed) else {
+        return false;
+    };
+    if resolved.is_file() {
+        return true;
+    }
+    if resolved.components().count() == 1
+        && let Some(path_env) = std::env::var_os("PATH")
+    {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(&resolved);
+            if candidate.is_file() {
+                return true;
+            }
+            #[cfg(windows)]
+            if candidate.extension().is_none() && dir.join(format!("{}.exe", resolved.to_string_lossy())).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(in crate::ui) fn unresolvable_pinned_java_paths(
+    pinned: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut bad = Vec::new();
+    for (major, raw_path) in pinned {
+        let trimmed = raw_path.trim();
+        if !trimmed.is_empty() && !is_resolvable_java_path(trimmed) {
+            bad.push((major.clone(), trimmed.to_owned()));
+        }
+    }
+    bad.sort_by(|(a, _), (b, _)| {
+        (a.parse::<u32>().unwrap_or(u32::MAX), a.as_str())
+            .cmp(&(b.parse::<u32>().unwrap_or(u32::MAX), b.as_str()))
+    });
+    bad
+}
+
+pub(in crate::ui) fn validate_profiler_path(tool: &str, configured: &str) -> std::result::Result<(), String> {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{tool} path is not configured."));
+    }
+    let path = Path::new(trimmed);
+    if !path.exists() {
+        return Err(format!("{tool} was not found at {trimmed}."));
+    }
+    match tool {
+        "JProfiler" if !path.is_dir() => Err(format!("Invalid JProfiler install: {trimmed}")),
+        "VisualVM" if !path.is_file() => Err(format!("Invalid path to VisualVM: {trimmed}")),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn has_windows_executable_extension(path: &Path, pathext: Option<&std::ffi::OsStr>) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    if ext.is_empty() {
+        return false;
+    }
+    let pathext_cow = pathext.map(|val| val.to_string_lossy());
+    let mut entries = pathext_cow
+        .as_deref()
+        .unwrap_or("")
+        .split(';')
+        .map(|entry| entry.trim().trim_start_matches('.'))
+        .filter(|entry| !entry.is_empty())
+        .peekable();
+    if entries.peek().is_none() {
+        ["exe", "com", "bat", "cmd"]
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    } else {
+        entries.any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    }
+}
+
+pub(in crate::ui) fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let pathext = std::env::var_os("PATHEXT");
+        if !has_windows_executable_extension(path, pathext.as_deref()) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(in crate::ui) fn runtime_is_64bit(runtime: &crate::java_detector::JavaRuntime) -> bool {
+    let arch = runtime.arch.trim().to_ascii_lowercase();
+    if matches!(
+        arch.as_str(),
+        "x86"
+            | "i386"
+            | "i486"
+            | "i586"
+            | "i686"
+            | "x86_32"
+            | "arm"
+            | "arm32"
+            | "aarch32"
+            | "armv6l"
+            | "armv7l"
+            | "armv8l"
+            | "ppc"
+            | "sparc"
+            | "s390"
+            | "mips"
+            | "mipsel"
+            | "32"
+            | "32-bit"
+    ) {
+        return false;
+    }
+    !(arch.contains("32") || (arch.contains("x86") && !arch.contains("64")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jvm_args_warning_detects_heap_and_version_flags() {
+        let mem_title = "JVM arguments warning";
+        let mem_body = "You tried to manually set a JVM memory option (using \"-XX:PermSize\", \"-XX-MaxHeapSize\", \"-XX:InitialHeapSize\", \"-Xmx\" or \"-Xms\").\nThere are dedicated boxes for these in the settings (Java tab, in the Memory group at the top).\nThis message will be displayed until you remove them from the JVM arguments.";
+        for arg in [
+            "-Xmx2G",
+            "-XX:+UseG1GC -Xms512m",
+            "-XX:PermSize=128m",
+            "-XX-MaxHeapSize=2G",
+            "-XX:InitialHeapSize=512m",
+        ] {
+            assert_eq!(check_jvm_args_warning(arg), Some((mem_title, mem_body)));
+        }
+
+        let ver_body = "You tried to pass required Java version argument to the JVM (using \"-version:xxx\"). This is not safe and will not be allowed.\nThis message will be displayed until you remove this from the JVM arguments.";
+        assert_eq!(
+            check_jvm_args_warning("-XX:+UseG1GC -version:17"),
+            Some((mem_title, ver_body))
+        );
+
+        assert_eq!(
+            check_jvm_args_warning("-XX:+UseG1GC -XX:+UnlockExperimentalVMOptions"),
+            None
+        );
+        assert_eq!(check_jvm_args_warning(""), None);
+    }
+
+    #[test]
+    fn duplicate_directory_and_pinned_java_helpers_detect_invalid_inputs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let primary = root.path().join("instances");
+        let extra = root.path().join("extra");
+        fs::create_dir_all(&primary)?;
+        fs::create_dir_all(&extra)?;
+
+        assert_eq!(
+            validate_additional_instance_dir(&primary, &[], &primary),
+            Err("This is already your primary instance directory.")
+        );
+        let existing = vec![extra.to_string_lossy().into_owned()];
+        assert_eq!(
+            validate_additional_instance_dir(&primary, &existing, &extra),
+            Err("This directory has already been added.")
+        );
+        let fresh = root.path().join("fresh");
+        fs::create_dir_all(&fresh)?;
+        assert!(validate_additional_instance_dir(&primary, &existing, &fresh).is_ok());
+
+        let existing_java = root.path().join(if cfg!(windows) { "javaw.exe" } else { "java" });
+        fs::write(&existing_java, b"stub")?;
+        let missing_java = root.path().join("missing-java.exe");
+        let pinned = BTreeMap::from([
+            ("8".to_owned(), String::new()),
+            ("17".to_owned(), existing_java.to_string_lossy().into_owned()),
+            ("21".to_owned(), missing_java.to_string_lossy().into_owned()),
+            ("25".to_owned(), "nonexistent_bare_java_binary_xyz".to_owned()),
+        ]);
+        let bad = unresolvable_pinned_java_paths(&pinned);
+        assert_eq!(
+            bad,
+            vec![
+                ("21".to_owned(), missing_java.to_string_lossy().into_owned()),
+                ("25".to_owned(), "nonexistent_bare_java_binary_xyz".to_owned()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn executable_file_check_filters_windows_extensions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let txt_path = root.path().join("notes.txt");
+        let json_path = root.path().join("config.json");
+        let noext_path = root.path().join("plainfile");
+        let exe_path = root.path().join("editor.exe");
+        let upper_exe_path = root.path().join("TOOL.EXE");
+        let cmd_path = root.path().join("runner.cmd");
+        let bat_path = root.path().join("script.Bat");
+        let dir_path = root.path().join("subdir.exe");
+
+        for file in [
+            &txt_path,
+            &json_path,
+            &noext_path,
+            &exe_path,
+            &upper_exe_path,
+            &cmd_path,
+            &bat_path,
+        ] {
+            fs::write(file, b"stub")?;
+        }
+        fs::create_dir_all(&dir_path)?;
+
+        assert!(!is_executable_file(&dir_path));
+        assert!(!is_executable_file(&root.path().join("missing.exe")));
+
+        #[cfg(not(unix))]
+        {
+            assert!(!is_executable_file(&txt_path));
+            assert!(!is_executable_file(&json_path));
+            assert!(!is_executable_file(&noext_path));
+            assert!(is_executable_file(&exe_path));
+            assert!(is_executable_file(&upper_exe_path));
+            assert!(is_executable_file(&cmd_path));
+            assert!(is_executable_file(&bat_path));
+
+            use std::ffi::OsStr;
+            assert!(has_windows_executable_extension(&exe_path, None));
+            assert!(has_windows_executable_extension(&cmd_path, Some(OsStr::new(""))));
+            assert!(has_windows_executable_extension(&bat_path, Some(OsStr::new("exe;Cmd;BAT"))));
+            assert!(!has_windows_executable_extension(&txt_path, Some(OsStr::new("exe;Cmd;BAT"))));
+            assert!(!has_windows_executable_extension(&root.path().join("dot."), Some(OsStr::new(";exe"))));
+        }
+        Ok(())
+    }
 }

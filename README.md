@@ -79,6 +79,8 @@ cargo run --manifest-path prism-rust/Cargo.toml
 cargo build --manifest-path prism-rust/Cargo.toml --release
 ```
 
+On Windows, the release executable is `prism-rust/target/release/PrismLauncher-Rust.exe`.
+
 > [!TIP]
 > Want a distributable package? The [platform guides](#platforms) include one-command bundle scripts for Windows and macOS.
 
@@ -269,24 +271,24 @@ Prism Launcher (Rust) replicates the exact UI hierarchy and layout of the origin
 The executable includes CLI options for automation, direct instance launching, single-instance IPC, archive imports, and headless version queries:
 
 ```text
-Usage: prism-rust [OPTIONS] [PATH_OR_URL]...
+Usage: PrismLauncher-Rust [OPTIONS] [PATH_OR_URL]...
 ```
 
 | Flag | Alias / Arg | Description | Example |
 | :--- | :--- | :--- | :--- |
-| `-d`, `--dir`, `--data-dir` | `<DIRECTORY>` | Use a custom launcher data & instances directory. | `prism-rust --dir D:\MinecraftData` |
-| `-l`, `--launch` | `<INSTANCE_ID>` | Launch the specified instance directly. | `prism-rust --launch "1.21.4-Vanilla"` |
-| `-s`, `--server` | `<ADDRESS>` | Join a server address after launching an instance. | `prism-rust -l MyInst -s play.example.com` |
-| `-w`, `--world` | `<WORLD>` | Open a world on launch where Quick Play is supported. | `prism-rust -l MyInst -w Survival` |
-| `-a`, `--profile` | `<PLAYER>` | Select a saved account by player name. | `prism-rust -l MyInst -a Steve` |
-| `-o`, `--offline` | `<PLAYER>` | Request an offline launch for that player name. | `prism-rust -l MyInst -o Steve` |
-| `--show` | `<INSTANCE_ID>` | Open the Edit Instance dialog for an instance. | `prism-rust --show MyInst` |
-| `--show-window` | — | Raise/show the main launcher window. | `prism-rust --show-window` |
-| `-I`, `--import` | `<PATH_OR_URL>` | Queue a modpack/archive path or URL for import (repeatable; positional args also supported). | `prism-rust -I pack.mrpack` |
-| `--alive` | — | Write a `live.check` marker after startup. | `prism-rust --alive` |
-| `--list-versions` | — | Query Mojang's manifest and print available versions to stdout. | `prism-rust --list-versions` |
-| `-v`, `-V`, `--version` | — | Display version information and exit. | `prism-rust --version` |
-| `-h`, `--help` | — | Display help information and exit. | `prism-rust --help` |
+| `-d`, `--dir`, `--data-dir` | `<DIRECTORY>` | Use a custom launcher data & instances directory. | `PrismLauncher-Rust --dir D:\MinecraftData` |
+| `-l`, `--launch` | `<INSTANCE_ID>` | Launch the specified instance directly. | `PrismLauncher-Rust --launch "1.21.4-Vanilla"` |
+| `-s`, `--server` | `<ADDRESS>` | Join a server address after launching an instance. | `PrismLauncher-Rust -l MyInst -s play.example.com` |
+| `-w`, `--world` | `<WORLD>` | Open a world on launch where Quick Play is supported. | `PrismLauncher-Rust -l MyInst -w Survival` |
+| `-a`, `--profile` | `<PLAYER>` | Select a saved account by player name. | `PrismLauncher-Rust -l MyInst -a Steve` |
+| `-o`, `--offline` | `<PLAYER>` | Request an offline launch for that player name. | `PrismLauncher-Rust -l MyInst -o Steve` |
+| `--show` | `<INSTANCE_ID>` | Open the Edit Instance dialog for an instance. | `PrismLauncher-Rust --show MyInst` |
+| `--show-window` | — | Raise/show the main launcher window. | `PrismLauncher-Rust --show-window` |
+| `-I`, `--import` | `<PATH_OR_URL>` | Queue a modpack/archive path or URL for import (repeatable; positional args also supported). | `PrismLauncher-Rust -I pack.mrpack` |
+| `--alive` | — | Write a `live.check` marker after startup. | `PrismLauncher-Rust --alive` |
+| `--list-versions` | — | Query Mojang's manifest and print available versions to stdout. | `PrismLauncher-Rust --list-versions` |
+| `-v`, `-V`, `--version` | — | Display version information and exit. | `PrismLauncher-Rust --version` |
+| `-h`, `--help` | — | Display help information and exit. | `PrismLauncher-Rust --help` |
 
 ## <a id="platforms"></a>🖥️ Platform Support
 

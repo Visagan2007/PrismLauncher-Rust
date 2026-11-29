@@ -55,7 +55,7 @@ else
     "$cargo_bin" build --locked
 fi
 
-executable="$CARGO_TARGET_DIR/$profile/prism-rust"
+executable="$CARGO_TARGET_DIR/$profile/PrismLauncher-Rust"
 if [ ! -x "$executable" ]; then
     printf '%s\n' "Executable not found or not executable at $executable" >&2
     exit 1

@@ -3,11 +3,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use eframe::egui::{self, Align, Color32, Context, Id, Layout, Margin, Sense, Ui, pos2, vec2};
+use eframe::egui::{self, Align, Color32, Context, Layout, Margin, Sense, Ui, pos2, vec2};
 
 use super::screenshot;
 use super::widgets;
-use super::{Event, IO_CACHE_TTL, Launcher};
+use super::{
+    Event, IO_CACHE_TTL, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
+    MessageButton, MessageButtonRole, MessageSegment, show_embedded_message_modal,
+    trash_display_name,
+};
 use crate::instances::Instance;
 use crate::services::imgur;
 
@@ -25,9 +29,9 @@ enum ThumbState {
 }
 
 enum ScreenshotsModal {
-    ConfirmDelete(Vec<PathBuf>),
-    ConfirmUpload(Vec<PathBuf>),
-    UploadResult(std::result::Result<String, String>),
+    ConfirmDelete(Vec<PathBuf>, MessageBoxState),
+    ConfirmUpload(Vec<PathBuf>, MessageBoxState),
+    UploadResult(std::result::Result<String, String>, MessageBoxState),
 }
 
 #[derive(Default)]
@@ -81,10 +85,16 @@ impl ScreenshotsPageState {
         match result {
             Ok(url) => {
                 ctx.copy_text(url.clone());
-                self.modal = Some(ScreenshotsModal::UploadResult(Ok(url)));
+                self.modal = Some(ScreenshotsModal::UploadResult(
+                    Ok(url),
+                    MessageBoxState::default(),
+                ));
             }
             Err(err) => {
-                self.modal = Some(ScreenshotsModal::UploadResult(Err(format!("{err:#}"))));
+                self.modal = Some(ScreenshotsModal::UploadResult(
+                    Err(format!("{err:#}")),
+                    MessageBoxState::default(),
+                ));
             }
         }
     }
@@ -197,6 +207,7 @@ impl Launcher {
         let mut act_copy_files = false;
         let mut act_delete = false;
         let mut act_rename = false;
+        let mut act_view_folder = false;
         let mut double_clicked_path: Option<PathBuf> = None;
         let mut clicked_cell: Option<(usize, PathBuf)> = None;
         let mut clear_selection = false;
@@ -230,7 +241,12 @@ impl Launcher {
             }
         }
 
-        let widebar_w = 142.0_f32;
+        let widebar_w = widgets::widebar_width(
+            ui,
+            &["Upload", "Copy Image", "Copy File(s)", "Delete", "Rename", "View Folder"],
+            &[],
+            widgets::WIDEBAR_MIN_WIDTH,
+        );
         let left_w = (width - widebar_w - 6.0).max(200.0);
         let (base_bg, _) = Self::prism_base_colors(ui.visuals());
         let (hi_bg, hi_fg) = Self::prism_highlight_colors(ui.visuals());
@@ -377,8 +393,19 @@ impl Launcher {
                                                 .inline_rename
                                                 && rpath == &item.path
                                             {
-                                                let edit = ui.put(
-                                                    label_rect,
+                                                let mut edit_ui = ui.new_child(
+                                                    egui::UiBuilder::new()
+                                                        .max_rect(label_rect)
+                                                        .layout(
+                                                            egui::Layout::centered_and_justified(
+                                                                egui::Direction::TopDown,
+                                                            ),
+                                                        ),
+                                                );
+                                                edit_ui.set_clip_rect(
+                                                    ui.clip_rect().intersect(label_rect),
+                                                );
+                                                let edit = edit_ui.add(
                                                     egui::TextEdit::singleline(buf)
                                                         .horizontal_align(Align::Center),
                                                 );
@@ -459,6 +486,11 @@ impl Launcher {
                                                 act_rename = true;
                                                 menu_ui.close_menu();
                                             }
+                                            menu_ui.separator();
+                                            if menu_ui.button("View Folder").clicked() {
+                                                act_view_folder = true;
+                                                menu_ui.close_menu();
+                                            }
                                         });
                                     }
                                 });
@@ -475,8 +507,6 @@ impl Launcher {
                             }
                         });
                 });
-
-            widgets::vertical_separator(ui, height);
 
             widgets::widebar_split_panel(
                 ui,
@@ -518,11 +548,7 @@ impl Launcher {
                 },
                 |ui, w| {
                     if widgets::widebar_button(ui, w, "View Folder", true).clicked() {
-                        if let Err(err) = fs::create_dir_all(&shots_path) {
-                            self.show_error(err.into());
-                        } else {
-                            self.open(&shots_path);
-                        }
+                        act_view_folder = true;
                     }
                 },
             );
@@ -570,7 +596,7 @@ impl Launcher {
                 let new_file = format!("{trimmed}.png");
                 let dest = parent.join(&new_file);
                 if dest != path {
-                    match fs::rename(&path, &dest) {
+                    match rename_screenshot(&path, &dest, trimmed) {
                         Ok(()) => {
                             let state = &mut self.editor_page_state.screenshots_page;
                             if state.selected_paths.remove(&path) {
@@ -582,7 +608,7 @@ impl Launcher {
                             state.thumbnails.remove(&path);
                             state.invalidate();
                         }
-                        Err(err) => self.show_error(anyhow::Error::from(err).context("Rename screenshot")),
+                        Err(err) => self.show_error(err.context("Rename screenshot")),
                     }
                 }
             }
@@ -598,13 +624,17 @@ impl Launcher {
             }
         }
         if act_copy_files && !selected_list.is_empty() {
-            let joined = selected_list
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            ui.ctx().copy_text(joined);
-            self.flash = "File path(s) copied to clipboard.".into();
+            match screenshot::copy_files(ui.ctx(), &selected_list) {
+                Ok(()) => self.flash = "File(s) copied to clipboard.".into(),
+                Err(error) => self.show_error(error),
+            }
+        }
+        if act_view_folder {
+            if let Err(error) = fs::create_dir_all(&shots_path) {
+                self.show_error(error.into());
+            } else {
+                self.open(&shots_path);
+            }
         }
         if act_rename
             && let Some(first_path) = selected_list.first()
@@ -614,69 +644,80 @@ impl Launcher {
                 Some((item.path.clone(), item.stem.clone(), true));
         }
         if act_delete && !selected_list.is_empty() {
-            self.editor_page_state.screenshots_page.modal =
-                Some(ScreenshotsModal::ConfirmDelete(selected_list.clone()));
+            self.editor_page_state.screenshots_page.modal = Some(ScreenshotsModal::ConfirmDelete(
+                selected_list.clone(),
+                MessageBoxState::default(),
+            ));
         }
         if act_upload && !selected_list.is_empty() && !upload_busy {
-            self.editor_page_state.screenshots_page.modal =
-                Some(ScreenshotsModal::ConfirmUpload(selected_list));
+            self.editor_page_state.screenshots_page.modal = Some(ScreenshotsModal::ConfirmUpload(
+                selected_list,
+                MessageBoxState::default(),
+            ));
         }
 
         self.render_screenshots_modals(ui.ctx());
     }
 
     fn render_screenshots_modals(&mut self, ctx: &Context) {
-        let Some(modal) = self.editor_page_state.screenshots_page.modal.take() else {
+        let Some(mut modal) = self.editor_page_state.screenshots_page.modal.take() else {
             return;
         };
         let mut keep = true;
-        match &modal {
-            ScreenshotsModal::ConfirmDelete(paths) => {
+        match &mut modal {
+            ScreenshotsModal::ConfirmDelete(paths, msg_state) => {
+                let trash_name = trash_display_name();
                 let text = if paths.len() == 1 {
-                    "You are about to delete the selected screenshot.\nThis screenshot will be sent to your Trash if possible - if not it will be permanently deleted!\n\nAre you sure?".to_owned()
+                    format!(
+                        "You are about to delete the selected screenshot.\nThis screenshot will be sent to your {trash_name} if possible - if not it will be permanently deleted!\n\nAre you sure?"
+                    )
                 } else {
                     format!(
-                        "You are about to delete {} screenshots.\nThese screenshots will be sent to your Trash if possible - if not they will be permanently deleted!\n\nAre you sure?",
+                        "You are about to delete {} screenshots.\nThese screenshots will be sent to your {trash_name} if possible - if not they will be permanently deleted!\n\nAre you sure?",
                         paths.len()
                     )
                 };
-                let resp = egui::Modal::new(Id::new("screenshots_confirm_delete")).show(ctx, |ui| {
-                    ui.set_width(410.0);
-                    ui.heading("Confirm Deletion");
-                    ui.separator();
-                    ui.label(text);
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Yes").clicked() {
-                            for p in paths {
-                                let res = trash::delete(p).or_else(|_| fs::remove_file(p));
-                                match res {
-                                    Ok(()) => {
-                                        self.editor_page_state
-                                            .screenshots_page
-                                            .thumbnails
-                                            .remove(p);
-                                        self.editor_page_state
-                                            .screenshots_page
-                                            .selected_paths
-                                            .remove(p);
-                                    }
-                                    Err(err) => self.show_error(err.into()),
+                let spec = MessageBoxSpec::warning(
+                    "screenshots_confirm_delete",
+                    "Confirm Deletion",
+                    text,
+                )
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("no");
+                match show_embedded_message_modal(
+                    ctx,
+                    &mut self.artwork,
+                    &self.store.root,
+                    &spec,
+                    msg_state,
+                ) {
+                    MessageBoxResult::Pending => {}
+                    MessageBoxResult::Triggered("yes") => {
+                        for p in paths.iter() {
+                            let res = trash::delete(p).or_else(|_| fs::remove_file(p));
+                            match res {
+                                Ok(()) => {
+                                    self.editor_page_state
+                                        .screenshots_page
+                                        .thumbnails
+                                        .remove(p);
+                                    self.editor_page_state
+                                        .screenshots_page
+                                        .selected_paths
+                                        .remove(p);
                                 }
+                                Err(err) => self.show_error(err.into()),
                             }
-                            self.editor_page_state.screenshots_page.invalidate();
-                            keep = false;
                         }
-                        if ui.button("No").clicked() {
-                            keep = false;
-                        }
-                    });
-                });
-                if widgets::dialog_escape(ctx, &resp) {
-                    keep = false;
+                        self.editor_page_state.screenshots_page.invalidate();
+                        keep = false;
+                    }
+                    MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {
+                        keep = false;
+                    }
                 }
             }
-            ScreenshotsModal::ConfirmUpload(paths) => {
+            ScreenshotsModal::ConfirmUpload(paths, msg_state) => {
                 let text = if paths.len() == 1 {
                     "You are about to upload the selected screenshot to api.imgur.com.\nYou should double-check for personal information.\n\nAre you sure?".to_owned()
                 } else {
@@ -685,67 +726,85 @@ impl Launcher {
                         paths.len()
                     )
                 };
-                let resp = egui::Modal::new(Id::new("screenshots_confirm_upload")).show(ctx, |ui| {
-                    ui.set_width(410.0);
-                    ui.heading("Confirm Upload");
-                    ui.separator();
-                    ui.label(text);
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Yes").clicked() {
-                            self.editor_page_state.screenshots_upload_active = true;
-                            let upload_paths = paths.clone();
-                            let tx = self.tx.clone();
-                            let repaint_ctx = ctx.clone();
-                            std::thread::spawn(move || {
-                                let result = imgur::upload_screenshots(&upload_paths);
-                                let _ = tx.send(Event::ScreenshotsUploaded(result));
-                                repaint_ctx.request_repaint();
-                            });
-                            keep = false;
-                        }
-                        if ui.button("No").clicked() {
-                            keep = false;
-                        }
-                    });
-                });
-                if widgets::dialog_escape(ctx, &resp) {
-                    keep = false;
+                let spec = MessageBoxSpec::warning(
+                    "screenshots_confirm_upload",
+                    "Confirm Upload",
+                    text,
+                )
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("no");
+                match show_embedded_message_modal(
+                    ctx,
+                    &mut self.artwork,
+                    &self.store.root,
+                    &spec,
+                    msg_state,
+                ) {
+                    MessageBoxResult::Pending => {}
+                    MessageBoxResult::Triggered("yes") => {
+                        self.editor_page_state.screenshots_upload_active = true;
+                        let upload_paths = paths.clone();
+                        let tx = self.tx.clone();
+                        let repaint_ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let result = imgur::upload_screenshots(&upload_paths);
+                            let _ = tx.send(Event::ScreenshotsUploaded(result));
+                            repaint_ctx.request_repaint();
+                        });
+                        keep = false;
+                    }
+                    MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {
+                        keep = false;
+                    }
                 }
             }
-            ScreenshotsModal::UploadResult(result) => {
-                let resp = egui::Modal::new(Id::new("screenshots_upload_result")).show(ctx, |ui| {
-                    ui.set_width(420.0);
-                    ui.heading("Upload finished");
-                    ui.separator();
-                    match result {
-                        Ok(url) => {
-                            ui.label("Your screenshot has been uploaded to the following URL (copied to clipboard):");
-                            ui.add_space(4.0);
-                            let _ = ui.hyperlink(url.as_str());
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("Copy URL").clicked() {
-                                    ctx.copy_text(url.clone());
-                                    self.flash = "Copied Imgur link to clipboard.".into();
-                                }
-                                if ui.button("OK").clicked() {
-                                    keep = false;
-                                }
-                            });
-                        }
-                        Err(err) => {
-                            ui.label("Upload failed:");
-                            ui.colored_label(ui.visuals().error_fg_color, err.as_str());
-                            ui.add_space(10.0);
-                            if ui.button("OK").clicked() {
-                                keep = false;
-                            }
+            ScreenshotsModal::UploadResult(result, msg_state) => {
+                let spec = match result {
+                    Ok(url) => MessageBoxSpec::information(
+                        "screenshots_upload_result",
+                        "Upload finished",
+                        "",
+                    )
+                    .with_segments([
+                        MessageSegment::Text(
+                            "Your screenshot has been uploaded to the following URL (copied to clipboard):\n"
+                                .into(),
+                        ),
+                        MessageSegment::Link {
+                            label: url.clone(),
+                            url: url.clone(),
+                        },
+                    ])
+                    .with_buttons([
+                        MessageButton::custom("copy", "Copy URL", MessageButtonRole::Help),
+                        MessageButton::ok(),
+                    ])
+                    .with_default("ok"),
+                    Err(err) => MessageBoxSpec::critical(
+                        "screenshots_upload_result",
+                        "Failed to upload screenshots!",
+                        err.as_str(),
+                    )
+                    .with_buttons([MessageButton::ok()])
+                    .with_default("ok"),
+                };
+                match show_embedded_message_modal(
+                    ctx,
+                    &mut self.artwork,
+                    &self.store.root,
+                    &spec,
+                    msg_state,
+                ) {
+                    MessageBoxResult::Pending => {}
+                    MessageBoxResult::Triggered("copy") => {
+                        if let Ok(url) = result {
+                            ctx.copy_text(url.clone());
+                            self.flash = "Copied Imgur link to clipboard.".into();
                         }
                     }
-                });
-                if widgets::dialog_escape(ctx, &resp) {
-                    keep = false;
+                    MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {
+                        keep = false;
+                    }
                 }
             }
         }
@@ -753,6 +812,18 @@ impl Launcher {
             self.editor_page_state.screenshots_page.modal = Some(modal);
         }
     }
+}
+
+fn rename_screenshot(source: &Path, destination: &Path, stem: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !matches!(stem, "." | "..")
+            && !stem.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+            && !stem.chars().any(char::is_control),
+        "Invalid screenshot name: {stem}"
+    );
+    anyhow::ensure!(!destination.try_exists()?, "A screenshot named {stem} already exists.");
+    fs::rename(source, destination)?;
+    Ok(())
 }
 
 fn scan_screenshots(folder: &Path) -> anyhow::Result<Vec<ScreenshotItem>> {
@@ -828,6 +899,70 @@ mod tests {
         assert!(items.iter().all(|i| !i.stem.ends_with(".png")));
         assert!(items.iter().any(|i| i.stem == "alpha"));
         assert!(items.iter().any(|i| i.stem == "2026-01-01_10.00.00"));
+        Ok(())
+    }
+
+    #[test]
+    fn screenshot_inline_rename_does_not_overlap_adjacent_tile() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_owned())?;
+        let fixture = store.create("Screenshot Rename Fixture", "", "1.21.1", "grass")?;
+        let shots_dir = fixture.game_dir().join("screenshots");
+        fs::create_dir_all(&shots_dir)?;
+
+        let img = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            8,
+            8,
+            image::Rgba([60, 140, 220, 255]),
+        ));
+        img.save(shots_dir.join("alpha.png"))?;
+        img.save(shots_dir.join("beta.png"))?;
+
+        let ctx = Context::default();
+        let mut launcher = crate::ui::Launcher::new_with_context(&ctx, store);
+        let mut notes = crate::ui::instance_editor::NotesDraft::load(&launcher.store, &fixture);
+        let mut page = crate::ui::instance_editor::EditPage::Screenshots;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1008.0, 746.0));
+
+        let label_pos = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.pos.x > 140.0 && text.galley.job.text.trim() == label =>
+                    {
+                        Some(text.pos)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing screenshot label {label}"))
+        };
+
+        let baseline = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, 746.0));
+            });
+        });
+        assert_eq!(launcher.editor_page_state.screenshots_page.entries.len(), 2);
+        let first = launcher.editor_page_state.screenshots_page.entries[0].clone();
+        let second = launcher.editor_page_state.screenshots_page.entries[1].clone();
+        let base_first = label_pos(&baseline.shapes, &first.stem);
+        let base_second = label_pos(&baseline.shapes, &second.stem);
+        assert!(base_second.x > base_first.x + 100.0, "Expected tiles side-by-side in one row");
+
+        launcher.editor_page_state.screenshots_page.inline_rename =
+            Some((first.path.clone(), first.stem.clone(), true));
+        let renaming = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, 746.0));
+            });
+        });
+        let rename_second = label_pos(&renaming.shapes, &second.stem);
+        assert!(
+            (rename_second.x - base_second.x).abs() < 0.5
+                && (rename_second.y - base_second.y).abs() < 0.5,
+            "Adjacent screenshot tile shifted during inline rename: baseline={base_second:?}, renaming={rename_second:?}"
+        );
         Ok(())
     }
 }

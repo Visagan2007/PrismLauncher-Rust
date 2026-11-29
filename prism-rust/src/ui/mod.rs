@@ -48,6 +48,7 @@ mod instance_icons;
 mod instance_java;
 mod java_discovery;
 mod managed_pack;
+mod message_box;
 mod modpack_browser;
 mod modpack_install;
 mod new_instance_dialog;
@@ -83,6 +84,7 @@ pub(in crate::ui) use java_discovery::{DiscoveryResult, JavaDiscovery};
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(in crate::ui) use java_discovery::ManagedJavaInstall;
 pub(in crate::ui) use managed_pack::{ManagedPackEditor, ManagedPackEvent};
+pub(in crate::ui) use message_box::*;
 pub(in crate::ui) use modpack_browser::{BrowserEvent, ModpackBrowser};
 pub(in crate::ui) use modpack_browser::{Request, spawn_request};
 pub(in crate::ui) use modpack_install::{PackInstall, PreparedArchive};
@@ -96,6 +98,48 @@ pub(in crate::ui) use skin_dialog::*;
 pub(in crate::ui) use state::*;
 pub(in crate::ui) use technic_browser::{TechnicBrowser, TechnicBrowserEvent};
 pub(in crate::ui) use widgets::*;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::ui) enum MemoryPressureKind {
+    LowFreeMemory {
+        allocated_mib: u32,
+        free_mib: u64,
+        total_mib: u64,
+    },
+}
+
+pub(in crate::ui) fn check_memory_pressure(
+    allocated_mib: u32,
+    available_mib: Option<u64>,
+    total_mib: Option<u64>,
+    warn_low_memory: bool,
+) -> Option<MemoryPressureKind> {
+    if !warn_low_memory {
+        return None;
+    }
+    let free_mib = available_mib.filter(|&avail| avail > 0)?;
+    if f64::from(allocated_mib) * 0.7 > free_mib as f64 {
+        Some(MemoryPressureKind::LowFreeMemory {
+            allocated_mib,
+            free_mib,
+            total_mib: total_mib.unwrap_or(0),
+        })
+    } else {
+        None
+    }
+}
+
+pub(super) struct PendingLaunch {
+    instance: Instance,
+    resolved: ResolvedLaunchAccount,
+    settings: LaunchSettings,
+    close_after_launch: bool,
+    quit_after_game_stop: bool,
+    show_console_on_launch: bool,
+    show_console_on_error: bool,
+    auto_close_console: bool,
+    record_game_time: bool,
+}
 
 #[derive(Clone, Debug)]
 struct ActiveLaunchSession {
@@ -133,6 +177,9 @@ pub struct Launcher {
     inline_rename: Option<InlineRename>,
     flash: String,
     error: Option<String>,
+    error_title: Option<String>,
+    error_icon: MessageBoxIcon,
+    error_state: MessageBoxState,
     log: VecDeque<String>,
     log_revision: u64,
     log_sink: LogSink,
@@ -150,8 +197,6 @@ pub struct Launcher {
     editor_log_wrap_lines: bool,
     editor_log_color_lines: bool,
     editor_log_search: String,
-    editor_log_filter_cache: LogFilterCache,
-    editor_log_match_cursor: Option<usize>,
     editor_log_scroll_to_match: bool,
     editor_log_scroll_to_bottom: bool,
     editor_log_focus_search: bool,
@@ -161,19 +206,17 @@ pub struct Launcher {
     editor_other_log_wrap_lines: bool,
     editor_other_log_color_lines: bool,
     editor_other_log_search: String,
-    editor_other_log_match_cursor: Option<usize>,
     editor_other_log_scroll_to_match: bool,
     editor_other_log_scroll_to_bottom: bool,
     editor_other_log_focus_search: bool,
-    editor_other_log_confirm_delete_all: bool,
-    editor_other_log_confirm_delete_one: Option<PathBuf>,
+    editor_other_log_confirm_delete_all: Option<(Vec<(PathBuf, String)>, MessageBoxState)>,
+    editor_other_log_confirm_delete_one: Option<(PathBuf, MessageBoxState)>,
     log_upload_in_flight: bool,
     restart_queued: Option<Instance>,
     edit_return: Option<(String, EditPage)>,
     editor_page_state: EditInstanceState,
     io_cache: EditorIoCache,
     last_instance_dirty: Option<Instant>,
-    selected_profiler: Option<String>,
     minecraft_subtab: MinecraftSubTab,
     java_subtab: JavaSubTab,
     selected_additional_inst_dir: Option<usize>,
@@ -186,6 +229,7 @@ pub struct Launcher {
     java_test_status: Option<String>,
     java_test_ok: bool,
     java_test_request: Option<u64>,
+    pub(in crate::ui) pending_settings_modal: Option<SettingsMessageModal>,
     java_discovery: JavaDiscovery,
     #[cfg(all(windows, target_arch = "x86_64"))]
     managed_java_install: ManagedJavaInstall,
@@ -237,6 +281,9 @@ impl Launcher {
             inline_rename: None,
             flash: String::new(),
             error: None,
+            error_title: None,
+            error_icon: MessageBoxIcon::Critical,
+            error_state: MessageBoxState::default(),
             log: VecDeque::new(),
             log_revision: 0,
             log_sink: LogSink::default(),
@@ -254,8 +301,6 @@ impl Launcher {
             editor_log_wrap_lines: true,
             editor_log_color_lines: true,
             editor_log_search: String::new(),
-            editor_log_filter_cache: LogFilterCache::default(),
-            editor_log_match_cursor: None,
             editor_log_scroll_to_match: false,
             editor_log_scroll_to_bottom: false,
             editor_log_focus_search: false,
@@ -265,11 +310,10 @@ impl Launcher {
             editor_other_log_wrap_lines: true,
             editor_other_log_color_lines: true,
             editor_other_log_search: String::new(),
-            editor_other_log_match_cursor: None,
             editor_other_log_scroll_to_match: false,
             editor_other_log_scroll_to_bottom: false,
             editor_other_log_focus_search: false,
-            editor_other_log_confirm_delete_all: false,
+            editor_other_log_confirm_delete_all: None,
             editor_other_log_confirm_delete_one: None,
             log_upload_in_flight: false,
             restart_queued: None,
@@ -277,7 +321,6 @@ impl Launcher {
             editor_page_state: EditInstanceState::default(),
             io_cache: EditorIoCache::default(),
             last_instance_dirty: None,
-            selected_profiler: None,
             minecraft_subtab: MinecraftSubTab::General,
             java_subtab: JavaSubTab::General,
             selected_additional_inst_dir: None,
@@ -290,6 +333,7 @@ impl Launcher {
             java_test_status: None,
             java_test_ok: true,
             java_test_request: None,
+            pending_settings_modal: None,
             java_discovery: JavaDiscovery::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             managed_java_install: ManagedJavaInstall::default(),
@@ -402,6 +446,24 @@ impl Launcher {
         }
     }
 
+    pub(in crate::ui) fn uses_win11_palette(&self) -> bool {
+        !self.preferences.theme_name.eq_ignore_ascii_case("Dark")
+    }
+
+    /// Returns `(selection_bg, selection_fg, checkbox_fill)` for the Edit Instance pages.
+    pub(in crate::ui) fn editor_accent_colors(&self, visuals: &egui::Visuals) -> (Color32, Color32, Color32) {
+        if visuals.dark_mode && self.uses_win11_palette() {
+            (
+                Color32::from_rgb(0, 120, 212),
+                Color32::WHITE,
+                Color32::from_rgb(76, 194, 255),
+            )
+        } else {
+            let (bg, fg) = Self::prism_highlight_colors(visuals);
+            (bg, fg, bg)
+        }
+    }
+
     fn prism_base_colors(visuals: &egui::Visuals) -> (Color32, Color32) {
         if visuals.dark_mode {
             (Color32::from_rgb(34, 34, 34), Color32::from_rgb(42, 42, 42))
@@ -493,7 +555,70 @@ impl Launcher {
     }
 
     fn show_error(&mut self, error: anyhow::Error) {
+        self.error_title = None;
+        self.error_icon = MessageBoxIcon::Critical;
+        self.error_state = MessageBoxState::default();
         self.error = Some(format!("{error:#}"));
+    }
+
+    pub(in crate::ui) fn show_error_box(
+        &mut self,
+        title: impl Into<String>,
+        icon: MessageBoxIcon,
+        message: impl Into<String>,
+    ) {
+        self.error_title = Some(title.into());
+        self.error_icon = icon;
+        self.error_state = MessageBoxState::default();
+        self.error = Some(message.into());
+    }
+
+    pub(in crate::ui) fn clear_error(&mut self) -> bool {
+        if self.error.take().is_some() {
+            self.error_title = None;
+            self.error_icon = MessageBoxIcon::Critical;
+            self.error_state = MessageBoxState::default();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(in crate::ui) fn open_message_box(
+        &mut self,
+        spec: MessageBoxSpec,
+        continuation: MessageContinuation,
+    ) {
+        self.dialog = Some(Dialog::Message(Box::new(QueuedMessageDialog {
+            spec,
+            state: MessageBoxState::default(),
+            continuation,
+        })));
+    }
+
+    fn request_delete_instance(&mut self, instance: Instance) {
+        if self.is_instance_running(&instance) {
+            let spec = MessageBoxSpec::warning(
+                "cannot-delete-running-instance",
+                "Cannot Delete Running Instance",
+                "The selected instance is currently running and cannot be deleted. Please stop the instance before attempting to delete it.",
+            )
+            .with_buttons([MessageButton::ok()])
+            .with_default("ok");
+            self.open_message_box(spec, MessageContinuation::None);
+        } else {
+            let spec = MessageBoxSpec::warning(
+                "delete-instance",
+                "Confirm Deletion",
+                format!(
+                    "You are about to delete \"{}\".\nThis may be permanent and will completely delete the instance.\n\nAre you sure?",
+                    instance.name
+                ),
+            )
+            .with_buttons([MessageButton::yes(), MessageButton::no()])
+            .with_default("no");
+            self.open_message_box(spec, MessageContinuation::DeleteInstance(instance));
+        }
     }
 
     fn save_preferences(&mut self) {
@@ -624,12 +749,9 @@ impl Launcher {
     }
 
     fn clear_editor_state(&mut self) {
-        if let Some(err) = self
-            .editor_page_state
-            .settings_page
-            .flush_pending(&self.store)
-        {
-            self.show_error(err);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self.editor_page_state.settings_page.java_downloader_open {
+            self.managed_java_install.close();
         }
         self.selected_editor = None;
         self.managed_pack = None;
@@ -642,17 +764,14 @@ impl Launcher {
         self.editor_show_mod_downloader = false;
         self.editor_selected_log_file = None;
         self.editor_cached_other_log = None;
-        self.editor_log_filter_cache = LogFilterCache::default();
-        self.editor_log_match_cursor = None;
         self.editor_log_scroll_to_match = false;
         self.editor_log_scroll_to_bottom = false;
         self.editor_log_focus_search = false;
         self.editor_other_log_search.clear();
-        self.editor_other_log_match_cursor = None;
         self.editor_other_log_scroll_to_match = false;
         self.editor_other_log_scroll_to_bottom = false;
         self.editor_other_log_focus_search = false;
-        self.editor_other_log_confirm_delete_all = false;
+        self.editor_other_log_confirm_delete_all = None;
         self.editor_other_log_confirm_delete_one = None;
         self.editor_page_state = EditInstanceState::default();
         self.io_cache = EditorIoCache::default();
@@ -685,6 +804,7 @@ impl Launcher {
         self.java_test_status = None;
         self.java_test_ok = true;
         self.java_test_request = None;
+        self.pending_settings_modal = None;
         self.java_discovery = JavaDiscovery::default();
         #[cfg(all(windows, target_arch = "x86_64"))]
         self.managed_java_install.close();
@@ -754,12 +874,18 @@ impl Launcher {
         self.launch_with_target(ctx, instance, None, None);
     }
 
+    fn is_instance_running(&self, instance: &Instance) -> bool {
+        self.active_launch
+            .as_ref()
+            .is_some_and(|session| session.instance_id == instance.id)
+    }
+
     fn launch_offline(&mut self, ctx: &Context, instance: Instance) {
         self.launch_with_mode(ctx, instance, None, None, LaunchSessionMode::Offline(None));
     }
 
     fn launch_demo(&mut self, instance: Instance) {
-        if self.launcher_cancel.is_none() {
+        if self.launcher_cancel.is_none() && minecraft::supports_demo(&instance.version) {
             self.dialog = Some(Dialog::Demo(instance, DemoNameDraft {
                 name: "Player".into(), allow_invalid: false, focus: true,
             }));
@@ -788,7 +914,7 @@ impl Launcher {
             }));
         }
         let account = self.accounts.iter().find(|account| match profile {
-            Some(profile) => account.username == profile,
+            Some(profile) => account.uuid == profile || account.username == profile,
             None => account.uuid == self.preferences.active_account,
         });
         if let Some(profile) = profile
@@ -813,6 +939,66 @@ impl Launcher {
         }))
     }
 
+    pub(super) fn confirm_kill_minecraft(&mut self) {
+        self.restart_queued = None;
+        if let Some(cancelled) = &self.launcher_cancel {
+            cancelled.store(true, Ordering::Relaxed);
+            self.flash = "Stopping Minecraft…".into();
+        }
+    }
+
+    pub(super) fn perform_instance_folder_rename(&mut self, instance: &Instance, target_id: &str) {
+        match self.store.rename_instance_folder(instance, target_id) {
+            Ok(renamed) => {
+                let old_id = &instance.id;
+                let new_id = &renamed.id;
+                let mut prefs_dirty = false;
+                if self.preferences.last_instance == *old_id {
+                    self.preferences.last_instance.clone_from(new_id);
+                    prefs_dirty = true;
+                }
+                if let Some(cmds) = self.preferences.applied_instance_commands.remove(old_id) {
+                    self.preferences
+                        .applied_instance_commands
+                        .insert(new_id.clone(), cmds);
+                    prefs_dirty = true;
+                }
+                if let Some(backup) = &mut self.settings_backup {
+                    if backup.last_instance == *old_id {
+                        backup.last_instance.clone_from(new_id);
+                    }
+                    if let Some(cmds) = backup.applied_instance_commands.remove(old_id) {
+                        backup.applied_instance_commands.insert(new_id.clone(), cmds);
+                    }
+                }
+                if prefs_dirty {
+                    self.save_preferences();
+                }
+                if let Some(badge) = self.instance_badges.remove(old_id) {
+                    self.instance_badges.insert(new_id.clone(), badge);
+                }
+                if self.log_instance.as_deref() == Some(old_id.as_str()) {
+                    self.log_instance = Some(new_id.clone());
+                }
+                if self.selected_editor.as_deref() == Some(old_id.as_str()) {
+                    self.selected_editor = Some(new_id.clone());
+                }
+                if let Some((ref mut edit_id, _)) = self.edit_return
+                    && edit_id == old_id
+                {
+                    edit_id.clone_from(new_id);
+                }
+                self.reload();
+                self.select(renamed.id);
+            }
+            Err(error) => {
+                self.reload();
+                self.select(instance.id.clone());
+                self.show_error(error);
+            }
+        }
+    }
+
     fn launch_with_mode(
         &mut self,
         ctx: &Context,
@@ -821,7 +1007,7 @@ impl Launcher {
         profile: Option<&str>,
         mode: LaunchSessionMode,
     ) {
-        if self.launcher_cancel.is_some() {
+        if self.launcher_cancel.is_some() || !self.save_edit_page_settings() {
             return;
         }
         let instance_overrides = match instance.launch_overrides() {
@@ -832,9 +1018,35 @@ impl Launcher {
             }
         };
         let effective_profile = profile.or(instance_overrides.account_id.as_deref());
-        let resolved = match self.resolve_launch_account(effective_profile, mode) {
+        let resolved = match self.resolve_launch_account(effective_profile, mode.clone()) {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
+                if mode == LaunchSessionMode::Normal {
+                    let (id, title, prompt_msg, busy_msg) = if self.accounts.is_empty() {
+                        (
+                            "no-accounts-launch",
+                            "No Accounts",
+                            "In order to play Minecraft, you must have at least one Microsoft account which owns Minecraft logged in. Would you like to open the account manager to add an account now?",
+                            "In order to play Minecraft, you must have at least one Microsoft account which owns Minecraft logged in.",
+                        )
+                    } else {
+                        (
+                            "no-default-account-launch",
+                            "No Default Account",
+                            "No default account is selected for launch. Would you like to open the account manager to select an account now?",
+                            "No default account is selected for launch. Select a default account in Settings → Accounts before launching Minecraft.",
+                        )
+                    };
+                    if self.shell_busy() {
+                        self.show_error_box(title, MessageBoxIcon::Information, busy_msg);
+                    } else {
+                        let spec = MessageBoxSpec::information(id, title, prompt_msg)
+                            .with_buttons([MessageButton::yes(), MessageButton::no()])
+                            .with_default("yes");
+                        self.open_message_box(spec, MessageContinuation::OpenAccounts);
+                    }
+                    return;
+                }
                 if self.shell_busy() {
                     self.show_error(anyhow::anyhow!(
                         "Select a default account in Settings → Accounts before launching Minecraft."
@@ -855,13 +1067,23 @@ impl Launcher {
                 return;
             }
         };
-        let (tx, ctx, root) = (
-            self.tx.clone(),
-            ctx.clone(),
-            self.store.root.clone(),
-        );
+        let root = self.store.root.clone();
         let preferences = self.settings_backup.as_ref().unwrap_or(&self.preferences);
         let mut settings = preferences.launch_settings();
+        let profiler_key = match instance.profiler() {
+            Ok(key) => key,
+            Err(error) => {
+                self.show_error(error.context("Read instance profiler"));
+                return;
+            }
+        };
+        match preferences.configured_profiler(&profiler_key) {
+            Ok(profiler) => settings.profiler = profiler,
+            Err(error) => {
+                self.show_error(error.context("Configure instance profiler"));
+                return;
+            }
+        }
         if preferences.autodetect_java || preferences.autodownload_java {
             settings.java_search_root = Some(preferences.java_managed_directory(&root));
         }
@@ -918,6 +1140,9 @@ impl Launcher {
         let record_game_time = overrides
             .record_game_time
             .unwrap_or(preferences.record_time_spent);
+        let warn_enabled = overrides
+            .low_mem_warning
+            .unwrap_or(preferences.warn_low_memory);
         settings.target = target.or(overrides.target);
         let window = overrides.window.unwrap_or_else(|| preferences.game_window());
         let bounds = ctx.input(|input| input.viewport().monitor_size);
@@ -940,6 +1165,63 @@ impl Launcher {
                 .collect();
         }
         settings.demo = matches!(&resolved, ResolvedLaunchAccount::Temporary { demo: true, .. });
+        let allocated_mib = settings.min_mb.max(settings.max_mb);
+        let pending = PendingLaunch {
+            instance,
+            resolved,
+            settings,
+            close_after_launch,
+            quit_after_game_stop,
+            show_console_on_launch,
+            show_console_on_error,
+            auto_close_console,
+            record_game_time,
+        };
+        if let Some(MemoryPressureKind::LowFreeMemory {
+            allocated_mib,
+            free_mib,
+            total_mib,
+        }) = check_memory_pressure(
+            allocated_mib,
+            available_memory_mib(),
+            total_memory_mib(),
+            warn_enabled,
+        ) {
+            let body = format!(
+                "There might not be enough free RAM to launch this instance with the current memory settings.\n\n\
+                 Maximum allocated: {allocated_mib} MiB\n\
+                 Free: {free_mib} MiB (out of {total_mib} MiB total)\n\n\
+                 Launch anyway? This may cause slowdowns in the game and your system."
+            );
+            if self.shell_busy() {
+                self.show_error_box("Low free memory", MessageBoxIcon::Warning, body);
+            } else {
+                let spec = MessageBoxSpec::warning("low-free-memory", "Low free memory", body)
+                    .with_buttons([MessageButton::yes(), MessageButton::no()])
+                    .with_default("no");
+                self.open_message_box(
+                    spec,
+                    MessageContinuation::ProceedLaunch(Box::new(pending)),
+                );
+            }
+            return;
+        }
+        self.spawn_prepared_launch(ctx, pending);
+    }
+
+    pub(super) fn spawn_prepared_launch(&mut self, ctx: &Context, pending: PendingLaunch) {
+        let PendingLaunch {
+            instance,
+            resolved,
+            settings,
+            close_after_launch,
+            quit_after_game_stop,
+            show_console_on_launch,
+            show_console_on_error,
+            auto_close_console,
+            record_game_time,
+        } = pending;
+        let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         let cancelled = Arc::new(AtomicBool::new(false));
         self.launcher_cancel = Some(cancelled.clone());
         self.active_launch = Some(ActiveLaunchSession {
@@ -954,20 +1236,12 @@ impl Launcher {
             minimized_by_launch: false,
         });
         self.instance_badges.remove(&instance.id);
-        let profiler_msg = if let Some(p) = &self.selected_profiler {
-            format!(" with {p}")
-        } else {
-            String::new()
-        };
-        self.flash = format!("Preparing {}{}…", instance.name, profiler_msg);
+        self.flash = format!("Preparing {}…", instance.name);
         self.log.clear();
         self.log_sink.clear();
         self.log_revision = self.log_sink.revision();
         self.log_instance = Some(instance.id.clone());
-        if show_console_on_launch
-            && (self.dialog.is_none()
-                || matches!(&self.dialog, Some(Dialog::Edit(existing, _, _)) if existing.id == instance.id))
-        {
+        if show_console_on_launch && self.dialog.is_none() && self.selected_editor.is_none() {
             self.open_edit_log(instance.clone());
         }
         let sink = self.log_sink.clone();
@@ -1015,6 +1289,7 @@ impl Launcher {
     }
 
     fn open_edit_log(&mut self, instance: Instance) {
+        self.edit_return = None;
         if let Some(Dialog::Edit(existing, page, _)) = &mut self.dialog
             && existing.id == instance.id
         {
@@ -1170,6 +1445,33 @@ impl Launcher {
                         editor.receive(event);
                     }
                 }
+                Event::VersionDepsResolved {
+                    instance_path,
+                    explicit_reload,
+                    result,
+                } => {
+                    self.editor_page_state
+                        .version_page
+                        .finish_deps_sync(&instance_path);
+                    match result {
+                        Ok(changed) => {
+                            if changed || explicit_reload {
+                                self.editor_page_state.version_page.invalidate();
+                                self.io_cache.invalidate();
+                                self.reload();
+                            }
+                            if explicit_reload {
+                                self.flash = "Reloaded instance components.".into();
+                            }
+                        }
+                        Err(err) => {
+                            if explicit_reload {
+                                self.show_error(err);
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
                 Event::ModpackPrepared(result) => self.finish_archive_preparation(ctx, result),
                 Event::ModpackInstalled(result) => self.finish_modpack_install(result),
                 Event::PackExported(result) => self.finish_pack_export(result),
@@ -1185,6 +1487,20 @@ impl Launcher {
                     if self.java_test_request == Some(id) {
                         self.java_test_request = None;
                         self.java_test_ok = ok;
+                        if matches!(self.dialog, Some(Dialog::Settings(_))) {
+                            let (title, icon) = if ok {
+                                ("Java test success", MessageBoxIcon::Information)
+                            } else {
+                                ("Java test failure", MessageBoxIcon::Warning)
+                            };
+                            self.pending_settings_modal = Some(SettingsMessageModal::Notice {
+                                id: "settings-java-test-result",
+                                title: title.to_owned(),
+                                icon,
+                                body: status.clone(),
+                                state: MessageBoxState::default(),
+                            });
+                        }
                         self.java_test_status = Some(status);
                     } else {
                         self.editor_page_state
@@ -1197,8 +1513,17 @@ impl Launcher {
                 Event::ManagedJavaProgress(id, progress) => self.managed_java_install.progress(id, progress),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Event::ManagedJavaFinished(id, result) => {
+                    let instance_runtime = if self.editor_page_state.settings_page.java_downloader_open {
+                        result.as_ref().ok().cloned()
+                    } else {
+                        None
+                    };
                     if self.managed_java_install.finish(id, result) {
                         self.java_discovery = JavaDiscovery::default();
+                        if let Some(runtime) = instance_runtime {
+                            self.editor_page_state.settings_page.select_java_runtime(&runtime);
+                            self.save_edit_page_settings();
+                        }
                     }
                 }
                 Event::LogUploaded {
@@ -1212,15 +1537,14 @@ impl Launcher {
                             ctx.copy_text(url.clone());
                             self.flash = format!("Log uploaded to: {url}");
                             if is_live_log && self.log_instance.as_deref() == Some(instance_id.as_str()) {
-                                self.log.push_back(format!("Log uploaded to: {url}"));
-                                self.log_revision = self.log_revision.wrapping_add(1);
+                                self.append_editor_log_line(format!("Log uploaded to: {url}"));
                             }
-                            ctx.open_url(egui::OpenUrl::new_tab(&url));
+                            self.editor_page_state.log_upload_result =
+                                Some((instance_id, url, MessageBoxState::default()));
                         }
                         Err(error) => {
                             if is_live_log && self.log_instance.as_deref() == Some(instance_id.as_str()) {
-                                self.log.push_back(format!("Log upload failed: {error:#}"));
-                                self.log_revision = self.log_revision.wrapping_add(1);
+                                self.append_editor_log_line(format!("Log upload failed: {error:#}"));
                             }
                             self.show_error(error.context("Uploading log"));
                         }
@@ -1254,7 +1578,13 @@ impl Launcher {
                         None
                     };
                     if let Some(error) = err {
-                        self.show_error(error);
+                        let text = format!("{error:#}");
+                        let title = if text.contains("Invalid skin URL") {
+                            "Invalid url"
+                        } else {
+                            "URL is not a valid skin"
+                        };
+                        self.show_error_box(title, MessageBoxIcon::Critical, text);
                     }
                 }
                 Event::SkinUserImported {
@@ -1272,7 +1602,11 @@ impl Launcher {
                         None
                     };
                     if let Some(error) = err {
-                        self.show_error(error);
+                        self.show_error_box(
+                            "Username not found",
+                            MessageBoxIcon::Critical,
+                            format!("{error:#}"),
+                        );
                     }
                 }
                 Event::GameProcess(instance, state) => match state {
@@ -1488,13 +1822,31 @@ impl Launcher {
                     self.select(instance.id);
                     self.flash = format!("Restored {}.", instance.name);
                 }
-                Err(error) => self.show_error(error),
+                Err(error) => {
+                    if format!("{error:#}") == "There is no deleted instance to restore" {
+                        self.show_error(error);
+                    } else {
+                        let spec = MessageBoxSpec::warning(
+                            "restore-failed",
+                            "Failed to undo trashing instance",
+                            "Some instances and shortcuts could not be restored.\nPlease check your trashbin to manually restore them.",
+                        )
+                        .with_buttons([MessageButton::ok()])
+                        .with_default("ok");
+                        self.open_message_box(spec, MessageContinuation::None);
+                    }
+                }
             },
             Action::Kill => {
-                self.restart_queued = None;
-                if let Some(cancelled) = &self.launcher_cancel {
-                    cancelled.store(true, Ordering::Relaxed);
-                    self.flash = "Stopping Minecraft…".into();
+                if self.launcher_cancel.is_some() {
+                    let spec = MessageBoxSpec::question(
+                        "kill-minecraft",
+                        "Kill Minecraft?",
+                        "This can cause the instance to get corrupted and should only be used if Minecraft is frozen for some reason",
+                    )
+                    .with_buttons([MessageButton::yes(), MessageButton::no()])
+                    .with_default("yes");
+                    self.open_message_box(spec, MessageContinuation::KillMinecraft);
                 }
             }
             action => {
@@ -1504,7 +1856,18 @@ impl Launcher {
                 match action {
                     Action::Launch => self.launch(ctx, instance),
                     Action::Edit => {
-                        self.open_edit_log(instance);
+                        if self.store.can_edit_instance(&instance) {
+                            self.open_edit_log(instance);
+                        } else {
+                            let spec = MessageBoxSpec::critical(
+                                "instance-not-editable",
+                                "Instance not editable",
+                                "This instance is not editable. It may be broken, invalid, or too old. Check logs for details.",
+                            )
+                            .with_buttons([MessageButton::ok()])
+                            .with_default("ok");
+                            self.open_message_box(spec, MessageContinuation::None);
+                        }
                     }
                     Action::Rename => {
                         if let Some(rename) = &mut self.inline_rename
@@ -1537,7 +1900,7 @@ impl Launcher {
                     Action::Copy => {
                         self.dialog = Some(Dialog::Copy(CopyForm::new(instance)));
                     }
-                    Action::Delete => self.dialog = Some(Dialog::Delete(instance)),
+                    Action::Delete => self.request_delete_instance(instance),
                     Action::Shortcut => {
                         let destinations = [
                             ShortcutDestination::Desktop,
@@ -1812,7 +2175,6 @@ impl Launcher {
             }
             Action::Delete => {
                 self.selected_instance().is_some()
-                    && self.launcher_cancel.is_none()
                     && !self
                         .resource_browser
                         .as_ref()
@@ -1992,7 +2354,9 @@ impl Launcher {
         if resp.hovered() {
             ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
         }
-        let text_color = if resp.hovered() {
+        let text_color = if !ui.is_enabled() {
+            ui.visuals().weak_text_color()
+        } else if resp.hovered() {
             ui.visuals().strong_text_color()
         } else {
             ui.visuals().text_color()
@@ -2186,9 +2550,14 @@ impl Launcher {
         }
         if self.menu_action(ui, Some("refresh"), "Clear Metadata Cache").clicked() {
             if self.launcher_cancel.is_some() {
-                self.show_error(anyhow::anyhow!(
-                    "Wait for Minecraft to finish before clearing the metadata cache."
-                ));
+                let spec = MessageBoxSpec::warning(
+                    "clear-metadata-running",
+                    "Error",
+                    "Wait for Minecraft to finish before clearing the metadata cache.",
+                )
+                .with_buttons([MessageButton::ok()])
+                .with_default("ok");
+                self.open_message_box(spec, MessageContinuation::None);
                 ui.close_menu();
                 return;
             }
@@ -2198,8 +2567,10 @@ impl Launcher {
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     self.flash = "Metadata cache is already clear.".into();
                 }
-                Err(error) => self.show_error(
-                    anyhow::Error::from(error).context("Clearing the metadata cache"),
+                Err(error) => self.show_error_box(
+                    "Error",
+                    MessageBoxIcon::Warning,
+                    format!("Clearing the metadata cache failed: {error:#}"),
                 ),
             }
             ui.close_menu();
@@ -2523,37 +2894,29 @@ impl Launcher {
             self.launch_offline(ui.ctx(), instance.clone());
             ui.close_menu();
         }
-        if self.menu_item_with_shortcut(ui, false, "Launch Demo", "Ctrl+Alt+O").clicked() {
+        if ui.add_enabled_ui(minecraft::supports_demo(&instance.version), |ui| {
+            self.menu_item_with_shortcut(ui, false, "Launch Demo", "Ctrl+Alt+O").clicked()
+        }).inner {
             self.launch_demo(instance.clone());
             ui.close_menu();
         }
 
         let mut launch_target_profile = None;
         if self.accounts.len() > 1 {
-            ui.add_space(2.0);
-            ui.separator();
-            ui.add_space(2.0);
-            ui.label(RichText::new("Launch As").small().color(ui.visuals().weak_text_color()));
             let accounts = self.accounts.clone();
             let active = self.preferences.active_account.clone();
             let skins_dir = self.configured_folder(&self.preferences.skins_folder, "skins");
             let ctx = ui.ctx().clone();
-            for account in accounts {
-                let is_active = active == account.uuid;
-                let face_tex = self.artwork.account_face(&ctx, &skins_dir, &account);
-                let resp = self.account_menu_item_with_icon(
-                    ui,
-                    Some("steve"),
-                    face_tex,
-                    is_active,
-                    &account.username,
-                    "",
-                );
-                if resp.clicked() {
-                    launch_target_profile = Some(account.username);
-                    ui.close_menu();
+            ui.menu_button("Launch As", |ui| {
+                for account in accounts {
+                    let is_active = active == account.uuid;
+                    let face_tex = self.artwork.account_face(&ctx, &skins_dir, &account);
+                    if self.account_menu_item_with_icon(ui, Some("steve"), face_tex, is_active, &account.username, "").clicked() {
+                        launch_target_profile = Some(account.uuid);
+                        ui.close_menu();
+                    }
                 }
-            }
+            });
         }
         if let Some(profile) = launch_target_profile {
             self.launch_with_target(ui.ctx(), instance.clone(), None, Some(&profile));
@@ -2562,16 +2925,21 @@ impl Launcher {
         ui.add_space(2.0);
         ui.separator();
         ui.add_space(2.0);
+        ui.label(RichText::new("Profilers").small());
 
-        let profilers = ["No Profiler", "Generic", "JProfiler", "VisualVM"];
-        for profiler in profilers {
-            let is_sel = self.selected_profiler.as_deref().unwrap_or("No Profiler") == profiler;
-            if self.menu_item_with_shortcut(ui, is_sel, profiler, "").clicked() {
-                self.selected_profiler = if profiler == "No Profiler" {
-                    None
-                } else {
-                    Some(profiler.to_string())
-                };
+        let selected_profiler = instance.profiler().unwrap_or_default();
+        for (key, label) in [("", "No Profiler"), ("generic", "Generic"), ("jprofiler", "JProfiler"), ("jvisualvm", "VisualVM")] {
+            let available = self.preferences.configured_profiler(key);
+            let mut response = ui.add_enabled_ui(available.is_ok(), |ui| {
+                self.menu_item_with_shortcut(ui, selected_profiler == key, label, "")
+            }).inner;
+            if let Err(error) = available {
+                response = response.on_disabled_hover_text(error.to_string());
+            }
+            if response.clicked() {
+                if let Err(error) = self.store.set_instance_profiler(&instance, key) {
+                    self.show_error(error);
+                }
                 ui.close_menu();
             }
         }

@@ -170,6 +170,29 @@ impl Store {
         self.write_groups(&groups)
     }
 
+    pub(super) fn rename_group_member(&self, old_id: &str, new_id: &str) -> Result<()> {
+        let mut groups = self.read_groups()?;
+        let mut changed = false;
+        for data in groups.groups.values_mut() {
+            let mut replaced = false;
+            for member in &mut data.instances {
+                if member == old_id {
+                    *member = new_id.to_owned();
+                    replaced = true;
+                }
+            }
+            if replaced {
+                data.instances.sort();
+                data.instances.dedup();
+                changed = true;
+            }
+        }
+        if changed {
+            self.write_groups(&groups)?;
+        }
+        Ok(())
+    }
+
     fn write_groups(&self, groups: &Groups) -> Result<()> {
         write_atomic(&self.root.join(GROUPS), &serde_json::to_vec_pretty(groups)?)
     }

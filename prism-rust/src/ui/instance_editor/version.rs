@@ -1,9 +1,8 @@
 use super::*;
+use crate::services::meta::{MetaClient, MetaVersionEntry};
 use crate::instances::components::{
     ComponentSeverity, ProfileComponent, load_instance_components,
 };
-
-const VERSION_WIDEBAR_W: f32 = 148.0;
 
 #[derive(Default)]
 pub(in crate::ui) struct VersionPageState {
@@ -11,17 +10,32 @@ pub(in crate::ui) struct VersionPageState {
     pub(super) cached_at: Option<Instant>,
     pub(super) cached: Vec<ProfileComponent>,
     pub(super) cache_error: Option<String>,
+    pub(super) deps_sync_attempted: Option<PathBuf>,
+    pub(super) deps_sync_in_flight: Option<PathBuf>,
     pub(super) change_version: Option<ChangeVersionModal>,
     pub(super) install_loader: Option<InstallLoaderModal>,
     pub(super) add_empty: Option<NewComponentModal>,
-    pub(super) confirm_remove: Option<(usize, String)>,
-    pub(super) confirm_revert: Option<(usize, String)>,
+    pub(super) confirm_remove: Option<(usize, String, MessageBoxState)>,
+    pub(super) confirm_revert: Option<(usize, String, MessageBoxState)>,
+    pub(super) warning_popup: Option<(MessageBoxIcon, String, String, MessageBoxState)>,
     pub(in crate::ui) downloading_all: bool,
 }
 
 impl VersionPageState {
-    pub(super) fn invalidate(&mut self) {
+    pub(in crate::ui) fn invalidate(&mut self) {
         self.cached_at = None;
+    }
+
+    pub(in crate::ui) fn invalidate_with_deps(&mut self) {
+        self.cached_at = None;
+        self.deps_sync_attempted = None;
+    }
+
+    pub(in crate::ui) fn finish_deps_sync(&mut self, instance_path: &Path) {
+        if self.deps_sync_in_flight.as_deref() == Some(instance_path) {
+            self.deps_sync_in_flight = None;
+        }
+        self.deps_sync_attempted = Some(instance_path.to_path_buf());
     }
 
     pub(super) fn refresh(&mut self, instance: &Instance) {
@@ -63,6 +77,7 @@ impl VersionPageState {
                 modal.selected = entries
                     .iter()
                     .position(|e| e.version == modal.current_version)
+                    .or_else(|| entries.iter().position(|e| e.kind == "recommended"))
                     .or_else(|| (!entries.is_empty()).then_some(0));
                 modal.versions = entries;
                 modal.error = None;
@@ -123,6 +138,20 @@ pub(in crate::ui) struct ChangeVersionModal {
     error: Option<String>,
 }
 
+pub(in crate::ui) struct LoaderConflictItem {
+    uid: String,
+    version_label: String,
+    can_disable: bool,
+    can_uninstall: bool,
+}
+
+pub(in crate::ui) struct LoaderConflictState {
+    target_uid: String,
+    target_version_label: String,
+    remaining: std::collections::VecDeque<LoaderConflictItem>,
+    msg_state: MessageBoxState,
+}
+
 pub(in crate::ui) struct InstallLoaderModal {
     choice: ModLoaderChoice,
     request_id: u64,
@@ -131,6 +160,7 @@ pub(in crate::ui) struct InstallLoaderModal {
     versions: Vec<minecraft::LoaderVersionInfo>,
     selected_version: String,
     error: Option<String>,
+    conflict: Option<LoaderConflictState>,
 }
 
 pub(in crate::ui) struct NewComponentModal {
@@ -201,16 +231,25 @@ impl Launcher {
     fn spawn_component_version_lookup(
         &mut self,
         ctx: &Context,
-        uid: String,
-        component_name: String,
-        current_version: String,
+        component: &ProfileComponent,
+        components: &[ProfileComponent],
         mc_version: String,
     ) {
+        let uid = component.uid.clone();
+        let recommended = if matches!(uid.as_str(), "org.lwjgl" | "org.lwjgl3") {
+            components
+                .iter()
+                .find(|entry| entry.uid == "net.minecraft")
+                .and_then(|minecraft| minecraft.requires.iter().find(|(dep, _)| dep == &uid))
+                .and_then(|(_, version)| version.clone())
+        } else {
+            None
+        };
         let request_id = self.next_request_id();
         self.editor_page_state.version_page.change_version = Some(ChangeVersionModal {
             uid: uid.clone(),
-            component_name,
-            current_version,
+            component_name: component.name.clone(),
+            current_version: component.version.clone(),
             request_id,
             loading: true,
             filter: String::new(),
@@ -263,25 +302,12 @@ impl Launcher {
                         })
                         .collect())
                 } else {
-                    let index = crate::services::meta::MetaClient::default().fetch_index(&uid)?;
-                    Ok(index
-                        .versions
-                        .into_iter()
-                        .map(|v| ComponentVersionEntry {
-                            version: v.version,
-                            kind: if v.recommended {
-                                "recommended".into()
-                            } else {
-                                v.kind
-                            },
-                            released: v
-                                .release_time
-                                .as_deref()
-                                .and_then(|s| s.split('T').next())
-                                .unwrap_or_default()
-                                .to_owned(),
-                        })
-                        .collect())
+                    let index = MetaClient::default().fetch_index(&uid)?;
+                    Ok(component_version_entries(
+                        index.versions,
+                        &mc_version,
+                        recommended.as_deref(),
+                    ))
                 }
             });
             let _ = tx.send(Event::ComponentVersions(request_id, result));
@@ -306,11 +332,53 @@ impl Launcher {
             versions: Vec::new(),
             selected_version: String::new(),
             error: None,
+            conflict: None,
         });
         let (tx, ctx, mc) = (self.tx.clone(), ctx.clone(), mc_version.to_owned());
         thread::spawn(move || {
             let result = super::run_guarded(|| minecraft::loader_version_details(uid, &mc));
             let _ = tx.send(Event::LoaderVersions(request_id, result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn needs_dependency_resolution(comps: &[ProfileComponent]) -> bool {
+        let has_mc = comps.iter().any(|c| c.uid == "net.minecraft" && c.enabled);
+        let has_lwjgl = comps
+            .iter()
+            .any(|c| matches!(c.uid.as_str(), "org.lwjgl3" | "org.lwjgl") && c.enabled);
+        let has_fabric = comps
+            .iter()
+            .any(|c| c.uid == "net.fabricmc.fabric-loader" && c.enabled);
+        let has_intermediary = comps
+            .iter()
+            .any(|c| c.uid == "net.fabricmc.intermediary" && c.enabled);
+        let has_quilt = comps
+            .iter()
+            .any(|c| c.uid == "org.quiltmc.quilt-loader" && c.enabled);
+        let has_hashed = comps
+            .iter()
+            .any(|c| c.uid == "org.quiltmc.hashed" && c.enabled);
+        (has_mc && !has_lwjgl)
+            || (has_fabric && !has_intermediary)
+            || (has_quilt && !has_hashed)
+    }
+
+    fn spawn_deps_sync(&mut self, ctx: &Context, instance: &Instance, explicit_reload: bool) {
+        if self.editor_page_state.version_page.deps_sync_in_flight.is_some() {
+            return;
+        }
+        self.editor_page_state.version_page.deps_sync_in_flight = Some(instance.path.clone());
+        let (path, tx, ctx) = (instance.path.clone(), self.tx.clone(), ctx.clone());
+        thread::spawn(move || {
+            let result = super::run_guarded(|| {
+                crate::instances::components::resolve_instance_dependencies(&path)
+            });
+            let _ = tx.send(Event::VersionDepsResolved {
+                instance_path: path,
+                explicit_reload,
+                result,
+            });
             ctx.request_repaint();
         });
     }
@@ -325,6 +393,16 @@ impl Launcher {
         self.editor_page_state.version_page.refresh(instance);
         let comps = self.editor_page_state.version_page.cached.clone();
         let cache_error = self.editor_page_state.version_page.cache_error.clone();
+        if self
+            .editor_page_state
+            .version_page
+            .deps_sync_attempted
+            .as_deref()
+            != Some(instance.path.as_path())
+            && Self::needs_dependency_resolution(&comps)
+        {
+            self.spawn_deps_sync(ui.ctx(), instance, false);
+        }
 
         if self
             .editor_selected_component
@@ -387,11 +465,97 @@ impl Launcher {
             DownloadAll,
         }
 
+        let idle = !self.editor_page_state.version_page.downloading_all;
+        let draw_actions = |ui: &mut Ui, width: Option<f32>, selected: Option<usize>, bottom| {
+            // A disabled component action still occupies its normal place in both menus.
+            let index = selected.unwrap_or_default();
+            let component = selected.and_then(|index| comps.get(index));
+            let mut picked = None;
+            let mut item = |ui: &mut Ui, label, tooltip, enabled, action| {
+                let response = match width {
+                    Some(width) => widgets::widebar_button(ui, width, label, enabled),
+                    None => ui.add_enabled(enabled, egui::Button::new(label)),
+                };
+                if response.on_hover_text(tooltip).clicked() {
+                    picked = Some(action);
+                }
+            };
+            if bottom {
+                item(ui, "Reload", "Reload all components.", idle, VersionAction::Reload);
+                item(ui, "Download all", "Download the files needed to launch the instance now.", idle, VersionAction::DownloadAll);
+                return picked;
+            }
+
+            let groups = [
+                &[
+                    ("Change Version", "Change version of the selected component.", idle && component.is_some_and(|component| component.is_version_changeable()), VersionAction::ChangeVersion(index)),
+                    ("Move Up", "Make the selected component apply sooner.", idle && component.is_some_and(|component| component.is_moveable()), VersionAction::MoveUp(index)),
+                    ("Move Down", "Make the selected component apply later.", idle && component.is_some_and(|component| component.is_moveable()), VersionAction::MoveDown(index)),
+                    ("Remove", "Remove selected component from the instance.", idle && component.is_some_and(|component| component.is_removable()), VersionAction::Remove(index)),
+                ][..],
+                &[
+                    ("Customize", "Customize selected component.", idle && component.is_some_and(|component| component.is_customizable()), VersionAction::Customize(index)),
+                    ("Edit", "Edit selected component.", idle && component.is_some_and(|component| component.is_custom), VersionAction::Edit(index)),
+                    ("Revert", "Revert the selected component to default.", idle && component.is_some_and(|component| component.is_revertible()), VersionAction::Revert(index)),
+                ],
+                &[
+                    ("Install Loader", "Install a mod loader.", idle, VersionAction::InstallLoader),
+                    ("Add to Minecraft.jar", "Add a mod into the Minecraft jar file.", idle, VersionAction::AddJarMods),
+                    ("Replace Minecraft.jar", "Replace the Minecraft jar file.", idle, VersionAction::ReplaceMainJar),
+                    ("Add Agents", "Add Java agents.", idle, VersionAction::AddAgents),
+                    ("Add Empty", "Add an empty custom component.", idle, VersionAction::AddEmpty),
+                    ("Import Components", "Import existing component JSON files.", idle, VersionAction::ImportComponents),
+                ],
+                &[
+                    ("Open .minecraft", "Open the instance's .minecraft folder.", true, VersionAction::OpenMinecraft),
+                    ("Open libraries", "Open the instance's local libraries folder.", true, VersionAction::OpenLibraries),
+                ],
+            ];
+            for (index, group) in groups.into_iter().enumerate() {
+                if index > 0 {
+                    if width.is_some() {
+                        widgets::widebar_separator(ui);
+                    } else {
+                        ui.separator();
+                    }
+                }
+                for &(label, tooltip, enabled, action) in group {
+                    item(ui, label, tooltip, enabled, action);
+                }
+            }
+            picked
+        };
+
         let mut pending_action: Option<VersionAction> = None;
 
+        let widebar_w = widgets::widebar_width(
+            ui,
+            &[
+                "Change Version",
+                "Move Up",
+                "Move Down",
+                "Remove",
+                "Customize",
+                "Edit",
+                "Revert",
+                "Install Loader",
+                "Add to Minecraft.jar",
+                "Replace Minecraft.jar",
+                "Add Agents",
+                "Add Empty",
+                "Import Components",
+                "Open .minecraft",
+                "Open libraries",
+                "Reload",
+                "Download all",
+            ],
+            &[],
+            widgets::WIDEBAR_MIN_WIDTH,
+        );
+
         ui.allocate_ui_with_layout(vec2(width, height), Layout::left_to_right(Align::Min), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let left_w = (width - VERSION_WIDEBAR_W - 8.0).max(200.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let left_w = (width - widebar_w - 6.0).max(200.0);
 
             // Left Column: DataTable + Search + collapsible InfoFrame
             ui.allocate_ui_with_layout(
@@ -404,7 +568,7 @@ impl Launcher {
                     ui.set_max_height(height);
                     ui.spacing_mut().item_spacing.y = 4.0;
 
-                    let info_reserved = if info_content.is_empty() { 0.0 } else { 104.0 };
+                    let info_reserved = if info_content.is_empty() { 0.0 } else { 124.0 };
                     let search_h = 26.0;
                     let table_h = (height - search_h - info_reserved - 8.0).max(110.0);
 
@@ -429,7 +593,9 @@ impl Launcher {
                         },
                     ];
 
-                    let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
+                    let (highlight_bg, highlight_fg, cb_fill) =
+                        self.editor_accent_colors(ui.visuals());
+                    let win11_ticks = self.uses_win11_palette() && ui.visuals().dark_mode;
                     let glyphs = &self.artwork.glyphs;
                     let mut no_sort = None;
                     let empty_hint = if comps.is_empty() {
@@ -482,107 +648,49 @@ impl Launcher {
                                 && row_resp
                                     .interact_pointer_pos()
                                     .is_some_and(|p| cb_rect.expand(4.0).contains(p));
-                            if cb_clicked && comp.can_toggle_enabled() {
-                                self.editor_selected_component = Some(comp_idx);
-                                pending_action = Some(VersionAction::Toggle(comp_idx));
-                            } else if row_resp.clicked() {
+                            if row_resp.clicked() || row_resp.secondary_clicked() {
                                 self.editor_selected_component = Some(comp_idx);
                             }
-                            if row_resp.double_clicked() {
-                                self.editor_selected_component = Some(comp_idx);
-                                if comp.is_version_changeable() {
-                                    pending_action = Some(VersionAction::ChangeVersion(comp_idx));
-                                } else if comp.is_custom {
-                                    pending_action = Some(VersionAction::Edit(comp_idx));
-                                }
+                            let toggle = if cb_clicked { !row_resp.double_clicked() } else { row_resp.double_clicked() };
+                            if idle && toggle && comp.can_toggle_enabled() {
+                                pending_action = Some(VersionAction::Toggle(comp_idx));
                             }
                             row_resp.context_menu(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        comp.is_version_changeable(),
-                                        egui::Button::new("Change Version"),
-                                    )
-                                    .clicked()
-                                {
-                                    pending_action = Some(VersionAction::ChangeVersion(comp_idx));
-                                    ui.close_menu();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        comp_idx > 0 && comp.is_moveable(),
-                                        egui::Button::new("Move Up"),
-                                    )
-                                    .clicked()
-                                {
-                                    pending_action = Some(VersionAction::MoveUp(comp_idx));
-                                    ui.close_menu();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        comp_idx + 1 < comps.len() && comp.is_moveable(),
-                                        egui::Button::new("Move Down"),
-                                    )
-                                    .clicked()
-                                {
-                                    pending_action = Some(VersionAction::MoveDown(comp_idx));
-                                    ui.close_menu();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        comp.is_removable(),
-                                        egui::Button::new("Remove"),
-                                    )
-                                    .clicked()
-                                {
-                                    pending_action = Some(VersionAction::Remove(comp_idx));
-                                    ui.close_menu();
-                                }
+                                let action = draw_actions(ui, None, Some(comp_idx), false);
                                 ui.separator();
-                                if ui
-                                    .add_enabled(
-                                        comp.is_customizable(),
-                                        egui::Button::new("Customize"),
-                                    )
-                                    .clicked()
-                                {
-                                    pending_action = Some(VersionAction::Customize(comp_idx));
-                                    ui.close_menu();
-                                }
-                                if ui
-                                    .add_enabled(comp.is_custom, egui::Button::new("Edit"))
-                                    .clicked()
-                                {
-                                    pending_action = Some(VersionAction::Edit(comp_idx));
-                                    ui.close_menu();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        comp.is_revertible(),
-                                        egui::Button::new("Revert"),
-                                    )
-                                    .clicked()
-                                {
-                                    pending_action = Some(VersionAction::Revert(comp_idx));
+                                if let Some(action) = draw_actions(ui, None, Some(comp_idx), true).or(action) {
+                                    pending_action = Some(action);
                                     ui.close_menu();
                                 }
                             });
 
-                            let cb_bg = if !comp.can_toggle_enabled() {
+                            let cb_bg = if comp.enabled {
+                                if comp.can_toggle_enabled() {
+                                    cb_fill
+                                } else {
+                                    cb_fill.gamma_multiply(0.85)
+                                }
+                            } else if !comp.can_toggle_enabled() {
                                 ui.visuals().widgets.noninteractive.bg_fill
-                            } else if comp.enabled {
-                                highlight_bg
                             } else {
                                 ui.visuals().extreme_bg_color
                             };
-                            painter.rect_filled(cb_rect, 2.0, cb_bg);
+                            let cb_stroke_color = if comp.enabled {
+                                cb_bg
+                            } else {
+                                ui.visuals().widgets.inactive.bg_stroke.color
+                            };
+                            painter.rect_filled(cb_rect, 3.0, cb_bg);
                             painter.rect_stroke(
                                 cb_rect,
-                                2.0,
-                                Stroke::new(1.0_f32, ui.visuals().widgets.inactive.bg_stroke.color),
+                                3.0,
+                                Stroke::new(1.0_f32, cb_stroke_color),
                                 egui::StrokeKind::Inside,
                             );
                             if comp.enabled {
-                                let tick_col = if !comp.can_toggle_enabled() {
+                                let tick_col = if win11_ticks {
+                                    Color32::BLACK
+                                } else if !comp.can_toggle_enabled() {
                                     ui.visuals().weak_text_color()
                                 } else {
                                     highlight_fg
@@ -590,15 +698,15 @@ impl Launcher {
                                 let p1 = pos2(cb_rect.left() + 2.5, cb_rect.center().y + 0.5);
                                 let p2 = pos2(cb_rect.left() + 5.5, cb_rect.center().y + 3.2);
                                 let p3 = pos2(cb_rect.right() - 2.5, cb_rect.center().y - 3.0);
-                                painter.line_segment([p1, p2], Stroke::new(1.5_f32, tick_col));
-                                painter.line_segment([p2, p3], Stroke::new(1.5_f32, tick_col));
+                                painter.line_segment([p1, p2], Stroke::new(1.6_f32, tick_col));
+                                painter.line_segment([p2, p3], Stroke::new(1.6_f32, tick_col));
                             }
 
                             let mut name_x = row_rect.left() + 28.0;
                             let status_key = match comp.severity {
                                 ComponentSeverity::Bad => Some("status-bad"),
                                 ComponentSeverity::Yellow => Some("status-yellow"),
-                                ComponentSeverity::Good => None,
+                                ComponentSeverity::Good => Some("status-good"),
                             };
                             if let Some(key) = status_key
                                 && let Some(tex) = glyphs.get(key)
@@ -671,180 +779,20 @@ impl Launcher {
                 },
             );
 
-            // Right WideBar (148px wide, anchored Reload + Download all at bottom)
-            let sel_idx = self.editor_selected_component.filter(|&i| i < comps.len());
-            let sel = sel_idx.and_then(|i| comps.get(i));
-            let idle = !self.editor_page_state.version_page.downloading_all;
+            let selected = self.editor_selected_component;
+            let mut top_action = None;
             let mut bottom_action = None;
-
             widgets::widebar_split_panel(
                 ui,
                 "version_widebar",
-                VERSION_WIDEBAR_W,
+                widebar_w,
                 height,
                 2,
-                |ui, w| {
-                    if widgets::widebar_button(
-                        ui,
-                        w,
-                        "Change Version",
-                        idle && sel.is_some_and(|c| c.is_version_changeable()),
-                    )
-                    .on_hover_text("Change version of the selected component.")
-                    .clicked()
-                        && let Some(idx) = sel_idx
-                    {
-                        pending_action = Some(VersionAction::ChangeVersion(idx));
-                    }
-                    if widgets::widebar_button(
-                        ui,
-                        w,
-                        "Move Up",
-                        idle && sel_idx.is_some_and(|i| i > 0 && comps[i].is_moveable()),
-                    )
-                    .on_hover_text("Make the selected component apply sooner.")
-                    .clicked()
-                        && let Some(idx) = sel_idx
-                    {
-                        pending_action = Some(VersionAction::MoveUp(idx));
-                    }
-                    if widgets::widebar_button(
-                        ui,
-                        w,
-                        "Move Down",
-                        idle
-                            && sel_idx
-                                .is_some_and(|i| i + 1 < comps.len() && comps[i].is_moveable()),
-                    )
-                    .on_hover_text("Make the selected component apply later.")
-                    .clicked()
-                        && let Some(idx) = sel_idx
-                    {
-                        pending_action = Some(VersionAction::MoveDown(idx));
-                    }
-                    if widgets::widebar_button(
-                        ui,
-                        w,
-                        "Remove",
-                        idle && sel.is_some_and(|c| c.is_removable()),
-                    )
-                    .on_hover_text("Remove selected component from the instance.")
-                    .clicked()
-                        && let Some(idx) = sel_idx
-                    {
-                        pending_action = Some(VersionAction::Remove(idx));
-                    }
-
-                    widgets::widebar_separator(ui);
-
-                    if widgets::widebar_button(
-                        ui,
-                        w,
-                        "Customize",
-                        idle && sel.is_some_and(|c| c.is_customizable()),
-                    )
-                    .on_hover_text("Customize selected component.")
-                    .clicked()
-                        && let Some(idx) = sel_idx
-                    {
-                        pending_action = Some(VersionAction::Customize(idx));
-                    }
-                    if widgets::widebar_button(
-                        ui,
-                        w,
-                        "Edit",
-                        sel.is_some_and(|c| c.is_custom),
-                    )
-                    .on_hover_text("Edit selected component.")
-                    .clicked()
-                        && let Some(idx) = sel_idx
-                    {
-                        pending_action = Some(VersionAction::Edit(idx));
-                    }
-                    if widgets::widebar_button(
-                        ui,
-                        w,
-                        "Revert",
-                        idle && sel.is_some_and(|c| c.is_revertible()),
-                    )
-                    .on_hover_text("Revert the selected component to default.")
-                    .clicked()
-                        && let Some(idx) = sel_idx
-                    {
-                        pending_action = Some(VersionAction::Revert(idx));
-                    }
-
-                    widgets::widebar_separator(ui);
-
-                    if widgets::widebar_button(ui, w, "Install Loader", idle)
-                        .on_hover_text("Install a mod loader.")
-                        .clicked()
-                    {
-                        pending_action = Some(VersionAction::InstallLoader);
-                    }
-                    if widgets::widebar_button(ui, w, "Add to Minecraft.jar", idle)
-                        .on_hover_text("Add a mod into the Minecraft jar file.")
-                        .clicked()
-                    {
-                        pending_action = Some(VersionAction::AddJarMods);
-                    }
-                    if widgets::widebar_button(ui, w, "Replace Minecraft.jar", idle)
-                        .clicked()
-                    {
-                        pending_action = Some(VersionAction::ReplaceMainJar);
-                    }
-                    if widgets::widebar_button(ui, w, "Add Agents", idle)
-                        .on_hover_text("Add Java agents.")
-                        .clicked()
-                    {
-                        pending_action = Some(VersionAction::AddAgents);
-                    }
-                    if widgets::widebar_button(ui, w, "Add Empty", idle)
-                        .on_hover_text("Add an empty custom component.")
-                        .clicked()
-                    {
-                        pending_action = Some(VersionAction::AddEmpty);
-                    }
-                    if widgets::widebar_button(ui, w, "Import Components", idle)
-                        .on_hover_text("Import existing component JSON files.")
-                        .clicked()
-                    {
-                        pending_action = Some(VersionAction::ImportComponents);
-                    }
-
-                    widgets::widebar_separator(ui);
-
-                    if widgets::widebar_button(ui, w, "Open .minecraft", true)
-                        .on_hover_text("Open the instance's .minecraft folder.")
-                        .clicked()
-                    {
-                        pending_action = Some(VersionAction::OpenMinecraft);
-                    }
-                    if widgets::widebar_button(ui, w, "Open libraries", true)
-                        .on_hover_text("Open the instance's local libraries folder.")
-                        .clicked()
-                    {
-                        pending_action = Some(VersionAction::OpenLibraries);
-                    }
-                },
-                |ui, w| {
-                    if widgets::widebar_button(ui, w, "Reload", idle)
-                        .on_hover_text("Reload all components.")
-                        .clicked()
-                    {
-                        bottom_action = Some(VersionAction::Reload);
-                    }
-                    if widgets::widebar_button(ui, w, "Download all", idle)
-                        .on_hover_text("Download the files needed to launch the instance now.")
-                        .clicked()
-                    {
-                        bottom_action = Some(VersionAction::DownloadAll);
-                    }
-                },
+                |ui, width| top_action = draw_actions(ui, Some(width), selected, false),
+                |ui, width| bottom_action = draw_actions(ui, Some(width), selected, true),
             );
-            if pending_action.is_none() {
-                pending_action = bottom_action;
-            }
+            pending_action = pending_action.or(top_action).or(bottom_action);
+
         });
 
         if pending_action.is_none()
@@ -870,9 +818,8 @@ impl Launcher {
                 if let Some(c) = comps.get(idx) {
                     self.spawn_component_version_lookup(
                         ui.ctx(),
-                        c.uid.clone(),
-                        c.name.clone(),
-                        c.version.clone(),
+                        c,
+                        &comps,
                         mc_version.clone(),
                     );
                 }
@@ -898,7 +845,7 @@ impl Launcher {
             Some(VersionAction::Remove(idx)) => {
                 if let Some(c) = comps.get(idx) {
                     self.editor_page_state.version_page.confirm_remove =
-                        Some((idx, c.name.clone()));
+                        Some((idx, c.name.clone(), MessageBoxState::default()));
                 }
             }
             Some(VersionAction::Customize(idx)) => {
@@ -918,7 +865,7 @@ impl Launcher {
             Some(VersionAction::Revert(idx)) => {
                 if let Some(c) = comps.get(idx) {
                     self.editor_page_state.version_page.confirm_revert =
-                        Some((idx, c.name.clone()));
+                        Some((idx, c.name.clone(), MessageBoxState::default()));
                 }
             }
             Some(VersionAction::InstallLoader) => {
@@ -1003,34 +950,110 @@ impl Launcher {
                 self.open(&local_libs);
             }
             Some(VersionAction::Reload) => {
-                self.editor_page_state.version_page.invalidate();
+                self.editor_page_state.version_page.invalidate_with_deps();
                 self.io_cache.invalidate();
                 self.reload();
-                self.flash = "Reloaded instance components.".into();
+                self.spawn_deps_sync(ui.ctx(), instance, true);
+                self.flash = "Reloading instance components…".into();
             }
             Some(VersionAction::DownloadAll) => {
-                self.editor_page_state.version_page.downloading_all = true;
-                self.flash = "Downloading instance files…".into();
-                let (root, inst, tx, ctx) = (
-                    self.store.root.clone(),
-                    instance.clone(),
-                    self.tx.clone(),
-                    ui.ctx().clone(),
-                );
-                thread::spawn(move || {
-                    let cancel = AtomicBool::new(false);
-                    let result = super::run_guarded(|| {
-                        minecraft::download_instance_files(&root, &inst, &cancel, |_| {})
+                if self.accounts.is_empty() {
+                    self.editor_page_state.version_page.warning_popup = Some((
+                        MessageBoxIcon::Warning,
+                        "Error".into(),
+                        "Cannot download Minecraft or update instances unless you have at least one account added.\nPlease add a Microsoft account.".into(),
+                        MessageBoxState::default(),
+                    ));
+                } else {
+                    self.editor_page_state.version_page.downloading_all = true;
+                    self.flash = "Downloading instance files…".into();
+                    let (root, inst, tx, ctx) = (
+                        self.store.root.clone(),
+                        instance.clone(),
+                        self.tx.clone(),
+                        ui.ctx().clone(),
+                    );
+                    thread::spawn(move || {
+                        let cancel = AtomicBool::new(false);
+                        let result = super::run_guarded(|| {
+                            minecraft::download_instance_files(&root, &inst, &cancel, |_| {})
+                        });
+                        let _ = tx.send(Event::DownloadAllFinished(result));
+                        ctx.request_repaint();
                     });
-                    let _ = tx.send(Event::DownloadAllFinished(result));
-                    ctx.request_repaint();
-                });
+                }
             }
             None => {}
         }
 
         // Subdialogs
         self.render_version_subdialogs(ui.ctx(), instance, &comps, &mc_version);
+    }
+
+    fn resolve_loader_conflict_action(
+        &mut self,
+        instance: &Instance,
+        uid: &str,
+        action: &str,
+    ) -> bool {
+        if action == "keep" {
+            return true;
+        }
+        let live_comps = match load_instance_components(instance) {
+            Ok(comps) => comps,
+            Err(error) => {
+                self.show_error(error);
+                return false;
+            }
+        };
+        let target = live_comps
+            .iter()
+            .find(|c| c.uid == uid && c.enabled && !c.is_custom);
+        let Some(comp) = target else {
+            return true;
+        };
+        let result = match action {
+            "disable" => self
+                .store
+                .toggle_component_enabled(instance, comp.index)
+                .map(|_| ()),
+            "uninstall" => self.store.remove_component(instance, comp.index),
+            _ => return false,
+        };
+        match result {
+            Ok(()) => {
+                self.editor_page_state.version_page.invalidate();
+                self.io_cache.invalidate();
+                self.reload();
+                true
+            }
+            Err(error) => {
+                self.show_error(error);
+                false
+            }
+        }
+    }
+
+    fn finish_install_loader(
+        &mut self,
+        instance: &Instance,
+        choice: ModLoaderChoice,
+        uid: &str,
+        selected_version: &str,
+    ) {
+        match self.store.install_loader_component_allowing_conflicts(
+            instance,
+            uid,
+            selected_version,
+        ) {
+            Ok(()) => {
+                self.editor_page_state.version_page.invalidate_with_deps();
+                self.io_cache.invalidate();
+                self.reload();
+                self.flash = format!("Installed {} {}.", choice.name(), selected_version);
+            }
+            Err(error) => self.show_error(error),
+        }
     }
 
     pub(super) fn render_version_subdialogs(
@@ -1040,52 +1063,89 @@ impl Launcher {
         comps: &[ProfileComponent],
         mc_version: &str,
     ) {
-        if let Some((idx, name)) = self.editor_page_state.version_page.confirm_remove.clone() {
-            let modal = egui::Modal::new(Id::new("confirm_remove_component")).show(ctx, |ui| {
-                ui.set_width(380.0);
-                ui.heading("Confirm Deletion");
-                ui.separator();
-                ui.label(format!(
-                    "You are about to remove \"{name}\" from this instance.\nThis may break dependent components.\n\nAre you sure?"
-                ));
-                widgets::dialog_buttons(ui, |ui| (ui.button("Yes").clicked(), ui.button("No").clicked()))
-            });
-            if modal.inner.0 {
-                self.editor_page_state.version_page.confirm_remove = None;
-                match self.store.remove_component(instance, idx) {
-                    Ok(()) => {
-                        self.editor_page_state.version_page.invalidate();
-                        self.io_cache.invalidate();
-                        self.reload();
-                    }
-                    Err(error) => self.show_error(error),
+        if let Some((idx, name, mut msg_state)) =
+            self.editor_page_state.version_page.confirm_remove.take()
+        {
+            let body = format!(
+                "You are about to remove \"{name}\" from this instance.\nThis may break dependent components.\n\nAre you sure?"
+            );
+            let spec = MessageBoxSpec::warning("confirm_remove_component", "Confirm Deletion", body)
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("no");
+            match show_embedded_message_modal(
+                ctx,
+                &mut self.artwork,
+                &self.store.root,
+                &spec,
+                &mut msg_state,
+            ) {
+                MessageBoxResult::Pending => {
+                    self.editor_page_state.version_page.confirm_remove =
+                        Some((idx, name, msg_state));
                 }
-            } else if modal.inner.1 || widgets::dialog_escape(ctx, &modal) {
-                self.editor_page_state.version_page.confirm_remove = None;
+                MessageBoxResult::Triggered("yes") => {
+                    match self.store.remove_component(instance, idx) {
+                        Ok(()) => {
+                            self.editor_page_state.version_page.invalidate();
+                            self.io_cache.invalidate();
+                            self.reload();
+                        }
+                        Err(error) => self.show_error(error),
+                    }
+                }
+                MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {}
             }
         }
 
-        if let Some((idx, name)) = self.editor_page_state.version_page.confirm_revert.clone() {
-            let modal = egui::Modal::new(Id::new("confirm_revert_component")).show(ctx, |ui| {
-                ui.set_width(380.0);
-                ui.heading("Confirm Reversion");
-                ui.separator();
-                ui.label(format!(
-                    "You are about to revert \"{name}\".\nThis is permanent and will completely revert your customizations.\n\nAre you sure?"
-                ));
-                widgets::dialog_buttons(ui, |ui| (ui.button("Yes").clicked(), ui.button("No").clicked()))
-            });
-            if modal.inner.0 {
-                self.editor_page_state.version_page.confirm_revert = None;
-                match self.store.revert_component(instance, idx) {
-                    Ok(()) => {
-                        self.editor_page_state.version_page.invalidate();
-                        self.flash = format!("Reverted {name} to default.");
-                    }
-                    Err(error) => self.show_error(error),
+        if let Some((idx, name, mut msg_state)) =
+            self.editor_page_state.version_page.confirm_revert.take()
+        {
+            let body = format!(
+                "You are about to revert \"{name}\".\nThis is permanent and will completely revert your customizations.\n\nAre you sure?"
+            );
+            let spec = MessageBoxSpec::warning("confirm_revert_component", "Confirm Reversion", body)
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("no");
+            match show_embedded_message_modal(
+                ctx,
+                &mut self.artwork,
+                &self.store.root,
+                &spec,
+                &mut msg_state,
+            ) {
+                MessageBoxResult::Pending => {
+                    self.editor_page_state.version_page.confirm_revert =
+                        Some((idx, name, msg_state));
                 }
-            } else if modal.inner.1 || widgets::dialog_escape(ctx, &modal) {
-                self.editor_page_state.version_page.confirm_revert = None;
+                MessageBoxResult::Triggered("yes") => {
+                    match self.store.revert_component(instance, idx) {
+                        Ok(()) => {
+                            self.editor_page_state.version_page.invalidate();
+                            self.flash = format!("Reverted {name} to default.");
+                        }
+                        Err(error) => self.show_error(error),
+                    }
+                }
+                MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {}
+            }
+        }
+
+        if let Some((icon, title, body, mut msg_state)) =
+            self.editor_page_state.version_page.warning_popup.take()
+        {
+            let spec = MessageBoxSpec::new("version_download_no_account", &title, icon, &body)
+                .with_buttons([MessageButton::ok()])
+                .with_default("ok");
+            if show_embedded_message_modal(
+                ctx,
+                &mut self.artwork,
+                &self.store.root,
+                &spec,
+                &mut msg_state,
+            ) == MessageBoxResult::Pending
+            {
+                self.editor_page_state.version_page.warning_popup =
+                    Some((icon, title, body, msg_state));
             }
         }
 
@@ -1145,7 +1205,7 @@ impl Launcher {
             let mut commit_version: Option<String> = None;
             let modal = egui::Modal::new(Id::new("change_component_version_dialog")).show(ctx, |ui| {
                 ui.set_width(480.0);
-                ui.heading(format!("Change Version - {}", modal_state.component_name));
+                ui.heading(format!("Change {} version", modal_state.component_name));
                 ui.separator();
                 ui.add(
                     egui::TextEdit::singleline(&mut modal_state.filter)
@@ -1159,7 +1219,17 @@ impl Launcher {
                         ui.label("Loading versions…");
                     });
                 } else if let Some(err) = &modal_state.error {
+                    if matches!(modal_state.uid.as_str(), "net.fabricmc.intermediary" | "org.quiltmc.hashed") {
+                        ui.label("Couldn't load or download the intermediary mappings version lists!");
+                    }
                     ui.colored_label(ui.visuals().error_fg_color, err);
+                } else if modal_state.versions.is_empty() {
+                    let message = if matches!(modal_state.uid.as_str(), "net.fabricmc.intermediary" | "org.quiltmc.hashed") {
+                        "No intermediary mappings versions are currently available."
+                    } else {
+                        "No versions are currently available."
+                    };
+                    ui.label(message);
                 } else {
                     let q = modal_state.filter.to_ascii_lowercase();
                     let filtered: Vec<(usize, &ComponentVersionEntry)> = modal_state
@@ -1253,12 +1323,14 @@ impl Launcher {
             if let Some(new_ver) = commit_version {
                 match self
                     .store
-                    .set_component_version(instance, &modal_state.uid, &new_ver)
+                    .set_component_version(instance, &modal_state.uid, &new_ver, self.preferences.autodetect_java)
                 {
                     Ok(()) => {
-                        self.editor_page_state.version_page.invalidate();
+                        self.editor_page_state.version_page.invalidate_with_deps();
+                        self.editor_page_state.settings_page.invalidate();
                         self.io_cache.invalidate();
                         self.reload();
+                        self.spawn_deps_sync(ctx, instance, false);
                         self.flash = format!("Changed version to {new_ver}.");
                     }
                     Err(error) => self.show_error(error),
@@ -1269,9 +1341,13 @@ impl Launcher {
         }
 
         if let Some(mut modal_state) = self.editor_page_state.version_page.install_loader.take() {
+            let has_conflict = modal_state.conflict.is_some();
             let mut next_choice: Option<ModLoaderChoice> = None;
             let mut confirm_install = false;
             let modal = egui::Modal::new(Id::new("install_loader_dialog")).show(ctx, |ui| {
+                if has_conflict {
+                    ui.disable();
+                }
                 ui.set_width(480.0);
                 ui.heading("Install Mod Loader");
                 ui.separator();
@@ -1359,35 +1435,453 @@ impl Launcher {
                     (ok, cancel)
                 })
             });
-            if modal.inner.0 {
-                confirm_install = true;
-            }
-            if let Some(choice) = next_choice {
-                self.spawn_install_loader_lookup(ctx, choice, mc_version);
-            } else if confirm_install
-                && let Some(uid) = modal_state.choice.uid()
-                && !modal_state.selected_version.is_empty()
-            {
-                match self.store.install_loader_component(
-                    instance,
-                    uid,
-                    &modal_state.selected_version,
-                ) {
-                    Ok(()) => {
-                        self.editor_page_state.version_page.invalidate();
-                        self.io_cache.invalidate();
-                        self.reload();
-                        self.flash = format!(
-                            "Installed {} {}.",
-                            modal_state.choice.name(),
-                            modal_state.selected_version
-                        );
+
+            if let Some(mut conflict_state) = modal_state.conflict.take() {
+                if let Some(front) = conflict_state.remaining.front() {
+                    let body = format!(
+                        "{} is known to conflict with {}, which is enabled on this instance. Having both enabled at the same time will likely break the instance.\n\nWhat would you like to do with {}?",
+                        conflict_state.target_version_label,
+                        front.version_label,
+                        front.version_label
+                    );
+                    let mut buttons =
+                        vec![MessageButton::custom("keep", "Keep it", MessageButtonRole::Accept)];
+                    if front.can_disable {
+                        buttons.push(MessageButton::custom(
+                            "disable",
+                            "Disable it",
+                            MessageButtonRole::Reject,
+                        ));
                     }
-                    Err(error) => self.show_error(error),
+                    if front.can_uninstall {
+                        buttons.push(MessageButton::custom(
+                            "uninstall",
+                            "Uninstall it",
+                            MessageButtonRole::Destructive,
+                        ));
+                    }
+                    buttons.push(MessageButton::cancel());
+                    let spec = MessageBoxSpec::warning(
+                        "install_loader_conflict",
+                        "Installing a second loader",
+                        body,
+                    )
+                    .with_buttons(buttons)
+                    .with_default("cancel");
+                    match show_embedded_message_modal(
+                        ctx,
+                        &mut self.artwork,
+                        &self.store.root,
+                        &spec,
+                        &mut conflict_state.msg_state,
+                    ) {
+                        MessageBoxResult::Pending => {
+                            modal_state.conflict = Some(conflict_state);
+                            self.editor_page_state.version_page.install_loader = Some(modal_state);
+                        }
+                        MessageBoxResult::Triggered("cancel") | MessageBoxResult::Closed => {
+                            self.editor_page_state.version_page.install_loader = Some(modal_state);
+                        }
+                        MessageBoxResult::Triggered(action) => {
+                            let resolved = conflict_state
+                                .remaining
+                                .pop_front()
+                                .expect("front item was just inspected");
+                            let action_ok = self.resolve_loader_conflict_action(
+                                instance,
+                                &resolved.uid,
+                                action,
+                            );
+                            if !action_ok {
+                                self.editor_page_state.version_page.install_loader =
+                                    Some(modal_state);
+                            } else if !conflict_state.remaining.is_empty() {
+                                conflict_state.msg_state = MessageBoxState::default();
+                                modal_state.conflict = Some(conflict_state);
+                                self.editor_page_state.version_page.install_loader =
+                                    Some(modal_state);
+                                ctx.request_repaint();
+                            } else {
+                                self.finish_install_loader(
+                                    instance,
+                                    modal_state.choice,
+                                    &conflict_state.target_uid,
+                                    &modal_state.selected_version,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    self.finish_install_loader(
+                        instance,
+                        modal_state.choice,
+                        &conflict_state.target_uid,
+                        &modal_state.selected_version,
+                    );
                 }
-            } else if !modal.inner.1 && !widgets::dialog_escape(ctx, &modal) {
-                self.editor_page_state.version_page.install_loader = Some(modal_state);
+            } else {
+                if modal.inner.0 {
+                    confirm_install = true;
+                }
+                if let Some(choice) = next_choice {
+                    self.spawn_install_loader_lookup(ctx, choice, mc_version);
+                } else if confirm_install
+                    && let Some(uid) = modal_state.choice.uid()
+                    && !modal_state.selected_version.is_empty()
+                {
+                    let conflicts = conflicting_enabled_loaders(uid, comps);
+                    if conflicts.is_empty() {
+                        self.finish_install_loader(
+                            instance,
+                            modal_state.choice,
+                            uid,
+                            &modal_state.selected_version,
+                        );
+                    } else {
+                        let target_version_label =
+                            format!("{} {}", modal_state.choice.name(), modal_state.selected_version);
+                        let remaining = conflicts
+                            .into_iter()
+                            .map(|(_, conflict_uid, version_label)| {
+                                let comp = comps.iter().find(|c| c.uid == conflict_uid);
+                                LoaderConflictItem {
+                                    uid: conflict_uid,
+                                    version_label,
+                                    can_disable: comp.is_some_and(|c| c.can_toggle_enabled()),
+                                    can_uninstall: comp.is_some_and(|c| c.is_removable()),
+                                }
+                            })
+                            .collect();
+                        modal_state.conflict = Some(LoaderConflictState {
+                            target_uid: uid.to_owned(),
+                            target_version_label,
+                            remaining,
+                            msg_state: MessageBoxState::default(),
+                        });
+                        self.editor_page_state.version_page.install_loader = Some(modal_state);
+                    }
+                } else if !modal.inner.1 && !widgets::dialog_escape(ctx, &modal) {
+                    self.editor_page_state.version_page.install_loader = Some(modal_state);
+                }
             }
         }
+    }
+}
+
+pub(super) fn conflicting_enabled_loaders(
+    target_uid: &str,
+    comps: &[ProfileComponent],
+) -> Vec<(usize, String, String)> {
+    let conflicts: &[&str] = match target_uid {
+        "net.neoforged" => &[
+            "net.minecraftforge",
+            "net.fabricmc.fabric-loader",
+            "org.quiltmc.quilt-loader",
+        ],
+        "net.minecraftforge" => &[
+            "net.neoforged",
+            "net.fabricmc.fabric-loader",
+            "org.quiltmc.quilt-loader",
+        ],
+        "net.fabricmc.fabric-loader" => &[
+            "net.minecraftforge",
+            "net.neoforged",
+            "org.quiltmc.quilt-loader",
+        ],
+        "org.quiltmc.quilt-loader" => &[
+            "net.minecraftforge",
+            "net.neoforged",
+            "net.fabricmc.fabric-loader",
+        ],
+        _ => &[],
+    };
+    if conflicts.is_empty() {
+        return Vec::new();
+    }
+    comps
+        .iter()
+        .filter(|comp| comp.enabled && !comp.is_custom && conflicts.contains(&comp.uid.as_str()))
+        .map(|comp| {
+            let label = format!("{} {}", comp.name, comp.version).trim().to_owned();
+            (comp.index, comp.uid.clone(), label)
+        })
+        .collect()
+}
+
+
+fn component_version_entries(
+    versions: Vec<MetaVersionEntry>,
+    minecraft: &str,
+    recommended: Option<&str>,
+) -> Vec<ComponentVersionEntry> {
+    versions
+        .into_iter()
+        .filter(|entry| entry.minecraft_parent().is_none_or(|parent| parent == minecraft))
+        .map(|entry| {
+            let kind = if entry.recommended || recommended == Some(entry.version.as_str()) {
+                "recommended".into()
+            } else {
+                entry.kind
+            };
+            ComponentVersionEntry {
+                version: entry.version,
+                kind,
+                released: entry
+                    .release_time
+                    .as_deref()
+                    .and_then(|time| time.split('T').next())
+                    .unwrap_or_default()
+                    .to_owned(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_picker_filters_parent_and_marks_external_recommendation() {
+        let versions = serde_json::from_value(serde_json::json!([
+            {"version": "independent"},
+            {"version": "wrong", "requires": [{"uid": "net.minecraft", "equals": "1.20.1"}]},
+            {"version": "compatible", "requires": [{"uid": "net.minecraft", "equals": "1.21.1"}]}
+        ])).unwrap();
+        let entries = component_version_entries(versions, "1.21.1", Some("compatible"));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].version, "independent");
+        assert_eq!(entries[1].version, "compatible");
+        assert_eq!(entries[1].kind, "recommended");
+    }
+
+    #[test]
+    fn install_loader_detects_conflicting_enabled_loaders() -> Result<()> {
+        let make_comp = |index: usize, uid: &str, name: &str, version: &str, enabled: bool, is_custom: bool| {
+            ProfileComponent {
+                index,
+                uid: uid.to_owned(),
+                name: name.to_owned(),
+                version: version.to_owned(),
+                enabled,
+                important: uid == "net.minecraft",
+                dependency_only: false,
+                is_custom,
+                is_auto_update: false,
+                patch_path: None,
+                notes: String::new(),
+                requires: Vec::new(),
+                severity: ComponentSeverity::Good,
+                problems: Vec::new(),
+                is_local_jarmod: false,
+                is_main_jar: false,
+                is_local_agent: false,
+            }
+        };
+
+        let comps = vec![
+            make_comp(0, "net.minecraft", "Minecraft", "1.21.1", true, false),
+            make_comp(1, "net.fabricmc.fabric-loader", "Fabric Loader", "0.16.10", true, false),
+            make_comp(2, "net.minecraftforge", "Forge", "47.3.0", false, false),
+            make_comp(3, "net.neoforged", "NeoForge", "21.1.0", true, true),
+        ];
+
+        assert_eq!(
+            conflicting_enabled_loaders("org.quiltmc.quilt-loader", &comps),
+            vec![(
+                1,
+                "net.fabricmc.fabric-loader".to_owned(),
+                "Fabric Loader 0.16.10".to_owned()
+            )]
+        );
+        assert_eq!(
+            conflicting_enabled_loaders("net.neoforged", &comps),
+            vec![(
+                1,
+                "net.fabricmc.fabric-loader".to_owned(),
+                "Fabric Loader 0.16.10".to_owned()
+            )]
+        );
+        assert!(conflicting_enabled_loaders("net.fabricmc.fabric-loader", &comps).is_empty());
+        assert!(conflicting_enabled_loaders("com.mumfrey.liteloader", &comps).is_empty());
+
+        let forge_comps = vec![
+            make_comp(0, "net.minecraft", "Minecraft", "1.21.1", true, false),
+            make_comp(1, "net.minecraftforge", "Forge", "52.0.0", true, false),
+        ];
+        assert_eq!(
+            conflicting_enabled_loaders("net.neoforged", &forge_comps),
+            vec![(
+                1,
+                "net.minecraftforge".to_owned(),
+                "Forge 52.0.0".to_owned()
+            )]
+        );
+        assert!(conflicting_enabled_loaders("com.mumfrey.liteloader", &forge_comps).is_empty());
+
+        // UI conflict modal verification with real store instance
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_owned())?;
+        let instance = store.create_with_loader(
+            "Conflict Fixture",
+            "",
+            "1.21.1",
+            "default",
+            Some(("net.fabricmc.fabric-loader", "0.16.10")),
+            None,
+        )?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        launcher.editor_page_state.version_page.install_loader = Some(InstallLoaderModal {
+            choice: ModLoaderChoice::Quilt,
+            request_id: 1,
+            loading: false,
+            filter: String::new(),
+            versions: vec![minecraft::LoaderVersionInfo {
+                version: "0.27.1".into(),
+                recommended: true,
+                kind: String::new(),
+                release_time: String::new(),
+            }],
+            selected_version: "0.27.1".into(),
+            error: None,
+            conflict: None,
+        });
+        let comps_live = load_instance_components(&instance)?;
+        let render = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    launcher.render_version_subdialogs(ctx, &instance, &comps_live, "1.21.1");
+                },
+            )
+        };
+        let _ = render(&mut launcher, vec![]);
+        let out1 = render(&mut launcher, vec![]);
+        let ok_pos = out1
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "OK" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .context("Missing OK button on InstallLoaderDialog")?;
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render(&mut launcher, vec![egui::Event::PointerMoved(ok_pos), click(ok_pos, true)]);
+        let _ = render(&mut launcher, vec![click(ok_pos, false)]);
+        let _ = render(&mut launcher, vec![]);
+        let conflict_out = render(&mut launcher, vec![]);
+        let has_text = |needle: &str| {
+            conflict_out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.job.text == needle,
+                _ => false,
+            })
+        };
+        assert!(has_text(&message_viewport_title("Installing a second loader")));
+        assert!(has_text("Keep it"));
+        assert!(has_text("Disable it"));
+        assert!(has_text("Uninstall it"));
+        assert!(has_text("Cancel"));
+        Ok(())
+    }
+
+    #[test]
+    fn install_loader_conflict_actions_handle_keep_disable_uninstall_and_index_shifts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_owned())?;
+        let instance = store.create("Shift Fixture", "", "1.21.1", "default")?;
+        std::fs::write(
+            instance.path.join("mmc-pack.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "formatVersion": 1,
+                "components": [
+                    {"uid": "net.minecraft", "version": "1.21.1", "important": true},
+                    {"uid": "net.minecraftforge", "version": "52.0.0"},
+                    {"uid": "net.fabricmc.fabric-loader", "version": "0.16.10"}
+                ]
+            }))?,
+        )?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let label_pos = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+        };
+
+        launcher.editor_page_state.version_page.install_loader = Some(InstallLoaderModal {
+            choice: ModLoaderChoice::Quilt,
+            request_id: 1,
+            loading: false,
+            filter: String::new(),
+            versions: vec![minecraft::LoaderVersionInfo {
+                version: "0.27.1".into(),
+                recommended: true,
+                kind: String::new(),
+                release_time: String::new(),
+            }],
+            selected_version: "0.27.1".into(),
+            error: None,
+            conflict: None,
+        });
+
+        let render = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+            let live_comps = load_instance_components(&instance).unwrap();
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| launcher.render_version_subdialogs(ctx, &instance, &live_comps, "1.21.1"),
+            )
+        };
+
+        let _ = render(&mut launcher, vec![]);
+        let out = render(&mut launcher, vec![]);
+        let ok_pos = label_pos(&out, "OK").context("Missing OK")?;
+        let _ = render(&mut launcher, vec![egui::Event::PointerMoved(ok_pos), click(ok_pos, true)]);
+        let _ = render(&mut launcher, vec![click(ok_pos, false)]);
+        let _ = render(&mut launcher, vec![]);
+        let prompt1 = render(&mut launcher, vec![]);
+        let uninstall_pos = label_pos(&prompt1, "Uninstall it").context("Missing Uninstall it")?;
+        let _ = render(&mut launcher, vec![egui::Event::PointerMoved(uninstall_pos), click(uninstall_pos, true)]);
+        let _ = render(&mut launcher, vec![click(uninstall_pos, false)]);
+        let _ = render(&mut launcher, vec![]);
+        let prompt2 = render(&mut launcher, vec![]);
+        let disable_pos = label_pos(&prompt2, "Disable it").context("Missing Disable it")?;
+        let _ = render(&mut launcher, vec![egui::Event::PointerMoved(disable_pos), click(disable_pos, true)]);
+        let _ = render(&mut launcher, vec![click(disable_pos, false)]);
+
+        assert!(launcher.editor_page_state.version_page.install_loader.is_none());
+        let after = load_instance_components(&instance)?;
+        assert!(after.iter().all(|c| c.uid != "net.minecraftforge"));
+        let fabric = after.iter().find(|c| c.uid == "net.fabricmc.fabric-loader").context("Fabric missing")?;
+        assert!(!fabric.enabled);
+        let quilt = after.iter().find(|c| c.uid == "org.quiltmc.quilt-loader").context("Quilt missing")?;
+        assert!(quilt.enabled);
+        assert_eq!(quilt.version, "0.27.1");
+        Ok(())
     }
 }

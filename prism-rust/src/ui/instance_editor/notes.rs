@@ -40,6 +40,7 @@ impl Launcher {
                             vec2((width - 16.0).max(100.0), (height - 16.0).max(80.0)),
                             egui::TextEdit::multiline(&mut notes.text)
                                 .frame(false)
+                                .lock_focus(false)
                                 .desired_width((width - 16.0).max(100.0)),
                         )
                     })

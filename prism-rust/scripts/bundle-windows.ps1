@@ -18,6 +18,7 @@ Push-Location $projectDir
 try {
     $buildProfile = if ($Debug) { "debug" } else { "release" }
     $appName = if ($Debug) { "Prism Launcher (Rust) Debug" } else { "Prism Launcher (Rust)" }
+    $exeName = "PrismLauncher-Rust.exe"
 
     # Locate cargo
     $cargo = Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue |
@@ -54,7 +55,7 @@ try {
     }
 
     $targetDir = Join-Path $projectDir "target\$buildProfile"
-    $exePath = Join-Path $targetDir "prism-rust.exe"
+    $exePath = Join-Path $targetDir $exeName
 
     if (-not (Test-Path $exePath)) {
         Write-Error "Executable not found at $exePath" -ErrorAction Continue
@@ -67,7 +68,8 @@ try {
     }
     New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 
-    Copy-Item $exePath -Destination (Join-Path $bundleDir "prism-rust.exe")
+    $bundledExePath = Join-Path $bundleDir $exeName
+    Copy-Item $exePath -Destination $bundledExePath
     foreach ($noticeFile in @("LICENSE", "UPSTREAM-NOTICES.md")) {
         $noticePath = Join-Path $projectDir $noticeFile
         if (-not (Test-Path $noticePath)) {
@@ -82,7 +84,7 @@ try {
     }
 
     Write-Host "`nSuccessfully created Windows bundle at:" -ForegroundColor Green
-    Write-Host "  $(Join-Path $bundleDir 'prism-rust.exe')" -ForegroundColor Yellow
+    Write-Host "  $bundledExePath" -ForegroundColor Yellow
 } finally {
     Pop-Location
 }

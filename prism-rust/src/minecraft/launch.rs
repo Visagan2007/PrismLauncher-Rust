@@ -827,7 +827,7 @@ pub(super) fn launch_with_java_discovery(
             notify(format!("Launching Minecraft {}…", details.id));
             (command, java, skin_server)
         };
-        run_game(command, log.try_clone()?, cancelled, &notify, &game_state)?;
+        run_game(command, log.try_clone()?, cancelled, &notify, &game_state, settings.profiler.as_ref())?;
         drop(_skin_server);
         let game_hook = CommandContext {
             java: &java,
@@ -1469,10 +1469,14 @@ pub(super) fn run_game(
     cancelled: &AtomicBool,
     notify: &impl Fn(String),
     game_state: &impl Fn(GameProcessState),
+    profiler: Option<&super::profiler::Profiler>,
 ) -> Result<()> {
     const POLL: Duration = Duration::from_millis(100);
     check_cancelled(cancelled)?;
     let mut child = ChildGuard(command.spawn().context("Start Minecraft Java process")?);
+    if let Some(profiler) = profiler {
+        notify(profiler.start(child.0.id())?);
+    }
     game_state(GameProcessState::Started);
     let stdout = child.0.stdout.take().context("Open Minecraft stdout")?;
     let stderr = child.0.stderr.take().context("Open Minecraft stderr")?;

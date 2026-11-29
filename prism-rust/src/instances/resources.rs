@@ -90,6 +90,14 @@ impl ResourceKind {
         matches!(self, Self::ResourcePacks | Self::DataPacks)
     }
 
+    pub fn supports_image(self) -> bool {
+        self != Self::ShaderPacks
+    }
+
+    pub fn column_settings_id(self) -> &'static str {
+        if self.is_mod_like() { "mods" } else { self.id() }
+    }
+
     pub fn extensions(self) -> &'static [&'static str] {
         match self {
             Self::Mods | Self::CoreMods | Self::NilMods => &["jar", "zip", "litemod", "nilmod"],
@@ -135,13 +143,22 @@ impl ResourceKind {
                 ResourceColumn::RequiredBy,
                 ResourceColumn::FileName,
             ],
-            Self::ResourcePacks | Self::DataPacks => &[
+            Self::ResourcePacks => &[
                 ResourceColumn::Active,
                 ResourceColumn::Name,
                 ResourceColumn::Version,
                 ResourceColumn::PackFormat,
                 ResourceColumn::LastModified,
                 ResourceColumn::Provider,
+                ResourceColumn::Size,
+                ResourceColumn::FileName,
+            ],
+            Self::DataPacks => &[
+                ResourceColumn::Active,
+                ResourceColumn::Name,
+                ResourceColumn::Version,
+                ResourceColumn::PackFormat,
+                ResourceColumn::LastModified,
                 ResourceColumn::Size,
                 ResourceColumn::FileName,
             ],
@@ -161,10 +178,10 @@ impl ResourceKind {
         match col {
             ResourceColumn::Active
             | ResourceColumn::Name
-            | ResourceColumn::Version
             | ResourceColumn::PackFormat
             | ResourceColumn::LastModified
-            | ResourceColumn::Provider => false,
+            | ResourceColumn::Provider
+            | ResourceColumn::Version => false,
             ResourceColumn::Size
             | ResourceColumn::Side
             | ResourceColumn::Loaders
@@ -216,10 +233,7 @@ impl ResourceColumn {
     }
 
     pub fn header_label(self) -> &'static str {
-        match self {
-            Self::Active => "",
-            _ => self.key(),
-        }
+        self.key()
     }
 
     pub fn hideable(self) -> bool {
@@ -298,6 +312,7 @@ pub struct ResourceEntry {
     pub size_bytes: u64,
     pub enabled: bool,
     pub is_dir: bool,
+    pub hard_linked: bool,
     pub authors: Vec<String>,
     pub description: String,
     pub homepage: String,
@@ -331,6 +346,107 @@ impl ResourceEntry {
             ""
         }
     }
+
+    pub fn formatted_pack_format(&self, kind: ResourceKind) -> String {
+        let trimmed = self.pack_format.trim();
+        if trimmed.is_empty() {
+            return "Unrecognized".to_owned();
+        }
+        let Ok(id) = trimmed.parse::<i64>() else {
+            return trimmed.to_owned();
+        };
+        if id <= 0 {
+            return "Unrecognized".to_owned();
+        }
+        if let Some((min_v, max_v)) = pack_format_bounds(kind, id) {
+            format!("{id} ({min_v} - {max_v})")
+        } else {
+            id.to_string()
+        }
+    }
+}
+
+fn pack_format_bounds(kind: ResourceKind, id: i64) -> Option<(&'static str, &'static str)> {
+    const RESOURCE_FORMATS: &[(i64, &str, &str)] = &[
+        (1, "1.6.1", "1.8.9"),
+        (2, "1.9", "1.10.2"),
+        (3, "1.11", "1.12.2"),
+        (4, "1.13", "1.14.4"),
+        (5, "1.15", "1.16.1"),
+        (6, "1.16.2", "1.16.5"),
+        (7, "1.17", "1.17.1"),
+        (8, "1.18", "1.18.2"),
+        (9, "1.19", "1.19.2"),
+        (11, "22w42a", "22w44a"),
+        (12, "1.19.3", "1.19.3"),
+        (13, "1.19.4", "1.19.4"),
+        (14, "23w14a", "23w16a"),
+        (15, "1.20", "1.20.1"),
+        (16, "23w31a", "23w31a"),
+        (17, "23w32a", "1.20.2-pre1"),
+        (18, "1.20.2", "1.20.2"),
+        (19, "23w42a", "23w42a"),
+        (20, "23w43a", "23w44a"),
+        (21, "23w45a", "23w46a"),
+        (22, "1.20.3", "1.20.4"),
+        (24, "24w03a", "24w04a"),
+        (25, "24w05a", "24w05b"),
+        (26, "24w06a", "24w07a"),
+        (28, "24w09a", "24w10a"),
+        (29, "24w11a", "24w11a"),
+        (30, "24w12a", "24w12a"),
+        (31, "24w13a", "1.20.5-pre3"),
+        (32, "1.20.5", "1.20.6"),
+        (33, "24w18a", "24w20a"),
+        (34, "1.21", "1.21.1"),
+        (35, "24w33a", "24w33a"),
+        (36, "24w34a", "24w35a"),
+        (37, "24w36a", "24w36a"),
+        (38, "24w37a", "24w37a"),
+        (39, "24w38a", "24w39a"),
+        (40, "24w40a", "24w40a"),
+        (41, "1.21.2-pre1", "1.21.2-pre2"),
+        (42, "1.21.2", "1.21.3"),
+        (43, "24w44a", "24w44a"),
+        (44, "24w45a", "24w45a"),
+        (45, "24w46a", "24w46a"),
+        (46, "1.21.4", "1.21.4"),
+        (55, "1.21.5", "1.21.5"),
+        (63, "1.21.6", "1.21.6"),
+        (64, "1.21.7", "1.21.8"),
+        (69, "1.21.9", "1.21.10"),
+        (75, "1.21.11", "1.21.11"),
+    ];
+    const DATA_FORMATS: &[(i64, &str, &str)] = &[
+        (4, "1.13", "1.14.4"),
+        (5, "1.15", "1.16.1"),
+        (6, "1.16.2", "1.16.5"),
+        (7, "1.17", "1.17.1"),
+        (8, "1.18", "1.18.1"),
+        (9, "1.18.2", "1.18.2"),
+        (10, "1.19", "1.19.3"),
+        (12, "1.19.4", "1.19.4"),
+        (15, "1.20", "1.20.1"),
+        (18, "1.20.2", "1.20.2"),
+        (26, "1.20.3", "1.20.4"),
+        (41, "1.20.5", "1.20.6"),
+        (48, "1.21", "1.21.1"),
+        (57, "1.21.2", "1.21.3"),
+        (61, "1.21.4", "1.21.4"),
+        (71, "1.21.5", "1.21.5"),
+        (80, "1.21.6", "1.21.6"),
+        (81, "1.21.7", "1.21.8"),
+        (88, "1.21.9", "1.21.10"),
+    ];
+    let table = if kind == ResourceKind::DataPacks {
+        DATA_FORMATS
+    } else {
+        RESOURCE_FORMATS
+    };
+    table
+        .iter()
+        .find(|(fmt, _, _)| *fmt == id)
+        .map(|(_, min_v, max_v)| (*min_v, *max_v))
 }
 
 fn unquote_toml_str(s: &str) -> String {
@@ -834,7 +950,11 @@ pub fn scan_resources(folder: &Path, kind: ResourceKind) -> Result<Vec<ResourceE
         };
 
         if let Some(m) = &pw_meta {
-            if !m.name.is_empty() && name == base_name {
+            let base_stem = Path::new(base_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(base_name);
+            if !m.name.is_empty() && (name == base_name || name == base_stem) {
                 name = m.name.clone();
             }
             if version.is_empty() && !m.version_number.is_empty() {
@@ -846,6 +966,7 @@ pub fn scan_resources(folder: &Path, kind: ResourceKind) -> Result<Vec<ResourceE
         }
 
         items.push(ResourceEntry {
+            hard_linked: !is_dir && crate::system::filesystem::has_multiple_hard_links(&path),
             path,
             file_name,
             internal_id,
@@ -942,10 +1063,15 @@ pub fn add_resource_files(folder: &Path, sources: &[PathBuf]) -> Result<usize> {
         ensure!(is_file(source), "Select a regular file at {}", source.display());
         let name = source.file_name().context("File has no filename")?;
         let dest = folder.join(name);
-        if dest.exists() {
-            fs::remove_file(&dest)?;
+        let source_path = source.canonicalize()?;
+        if dest.canonicalize().is_ok_and(|target_path| target_path == source_path) {
+            continue;
         }
-        fs::copy(source, dest)?;
+        let mut input = File::open(source).with_context(|| format!("Open {}", source.display()))?;
+        let mut staged = tempfile::NamedTempFile::new_in(folder)?;
+        std::io::copy(&mut input, staged.as_file_mut())
+            .with_context(|| format!("Copy {}", source.display()))?;
+        staged.persist(&dest).with_context(|| format!("Install {}", dest.display()))?;
         added += 1;
     }
     Ok(added)
@@ -1001,28 +1127,52 @@ pub fn hash_file_sha1(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-pub fn read_column_visibility(
-    instance: &Instance,
-    page_id: &str,
-) -> HashMap<String, bool> {
-    let key = format!("UI/{page_id}_Page/ColumnsVisibility");
+pub fn read_column_visibility(instance: &Instance, kind: ResourceKind) -> Option<HashMap<String, bool>> {
     let Ok(cfg) = read_config(&instance.path) else {
-        return HashMap::new();
+        return None;
     };
-    let Some(raw) = cfg.get(&key) else {
-        return HashMap::new();
-    };
-    serde_json::from_str::<HashMap<String, bool>>(&raw).unwrap_or_default()
+    let prefix = format!("UI/{}_Page", kind.column_settings_id());
+    match cfg.boolean(&format!("{prefix}/ColumnsOverride")) {
+        Some(true) => Some(
+            cfg.get(&format!("{prefix}/ColumnsVisibility"))
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default(),
+        ),
+        Some(false) => None,
+        None => cfg
+            .get(&format!("UI/{}_Page/ColumnsVisibility", kind.id()))
+            .and_then(|raw| serde_json::from_str(&raw).ok()),
+    }
 }
 
 pub fn write_column_visibility(
     instance: &Instance,
-    page_id: &str,
-    visibility: &HashMap<String, bool>,
+    kind: ResourceKind,
+    visibility: Option<&HashMap<String, bool>>,
 ) -> Result<()> {
-    let key = format!("UI/{page_id}_Page/ColumnsVisibility");
-    let json = serde_json::to_string(visibility)?;
-    write_config_value(&instance.path, &key, &json)
+    let prefix = format!("UI/{}_Page", kind.column_settings_id());
+    if let Some(visibility) = visibility {
+        let json = serde_json::to_string(visibility)?;
+        write_config_value(&instance.path, &format!("{prefix}/ColumnsVisibility"), &json)?;
+    }
+    write_config_value(
+        &instance.path,
+        &format!("{prefix}/ColumnsOverride"),
+        if visibility.is_some() { "true" } else { "false" },
+    )
+}
+
+pub fn read_column_sizes(instance: &Instance, kind: ResourceKind) -> HashMap<String, f32> {
+    let key = format!("UI/{}_Page/ColumnSizes", kind.column_settings_id());
+    read_config(&instance.path).ok()
+        .and_then(|config| config.get(&key))
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_column_sizes(instance: &Instance, kind: ResourceKind, sizes: &HashMap<String, f32>) -> Result<()> {
+    let key = format!("UI/{}_Page/ColumnSizes", kind.column_settings_id());
+    write_config_value(&instance.path, &key, &serde_json::to_string(sizes)?)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1258,6 +1408,40 @@ fn csv_cell(s: &str) -> String {
 #[cfg(test)]
 mod resource_tests {
     use super::*;
+
+    #[test]
+    fn adding_a_resource_from_its_destination_preserves_the_original() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let installed = root.path().join("installed");
+        fs::create_dir(&installed)?;
+        let existing = installed.join("mod.jar");
+        fs::write(&existing, b"installed")?;
+
+        assert_eq!(add_resource_files(&installed, std::slice::from_ref(&existing))?, 0);
+        assert_eq!(fs::read(&existing)?, b"installed");
+
+        let source = root.path().join("mod.jar");
+        fs::write(&source, b"replacement")?;
+        assert_eq!(add_resource_files(&installed, &[source])?, 1);
+        assert_eq!(fs::read(&existing)?, b"replacement");
+        Ok(())
+    }
+
+    #[test]
+    fn resource_column_schemas_match_the_upstream_models() {
+        for (kind, expected) in [
+            (ResourceKind::Mods, "Enable,Name,Version,Last Modified,Provider,Size,Side,Loaders,Minecraft Versions,Release Type,Requires,Required By,File Name"),
+            (ResourceKind::ResourcePacks, "Enable,Name,Version,Pack Format,Last Modified,Provider,Size,File Name"),
+            (ResourceKind::DataPacks, "Enable,Name,Version,Pack Format,Last Modified,Size,File Name"),
+            (ResourceKind::TexturePacks, "Enable,Name,Version,Last Modified,Provider,Size,File Name"),
+            (ResourceKind::ShaderPacks, "Enable,Name,Version,Last Modified,Provider,Size,File Name"),
+        ] {
+            let keys = kind.all_columns().iter().map(|column| column.key()).collect::<Vec<_>>();
+            assert_eq!(keys.join(","), expected, "{kind:?}");
+        }
+        assert_eq!(ResourceKind::CoreMods.all_columns(), ResourceKind::Mods.all_columns());
+        assert_eq!(ResourceKind::NilMods.all_columns(), ResourceKind::Mods.all_columns());
+    }
     use std::io::Write;
     use tempfile::tempdir;
     use zip::{ZipWriter, write::SimpleFileOptions};
@@ -1327,8 +1511,15 @@ mod resource_tests {
         let scanned = scan_resources(&packs_dir, ResourceKind::ResourcePacks)?;
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].pack_format, "34");
+        assert_eq!(scanned[0].formatted_pack_format(ResourceKind::ResourcePacks), "34 (1.21 - 1.21.1)");
         assert!(scanned[0].description.contains("§aCrisp"));
         assert!(scanned[0].enabled);
+
+        assert!(ResourceKind::Mods.supports_image());
+        assert!(ResourceKind::ResourcePacks.supports_image());
+        assert!(!ResourceKind::ResourcePacks.default_hidden(ResourceColumn::Version));
+        assert!(!ResourceKind::ShaderPacks.supports_image());
+        assert!(!ResourceKind::ShaderPacks.default_hidden(ResourceColumn::Version));
 
         let disabled = toggle_resource_enabled(&zip_path, false)?;
         assert!(disabled.to_string_lossy().ends_with(".disabled"));
@@ -1343,6 +1534,21 @@ mod resource_tests {
         assert!(export_mod_list(&refs, ExportListFormat::Json, &opts).contains("Faithful"));
         assert!(export_mod_list(&refs, ExportListFormat::Csv, &opts).contains("Name,"));
         assert!(export_mod_list(&refs, ExportListFormat::Custom, &opts).contains("Faithful"));
+
+        write_pw_toml(
+            &packs_dir,
+            &PwTomlMetadata {
+                slug: "faithful-pw".into(),
+                name: "Faithful Custom Name".into(),
+                filename: "Faithful.zip".into(),
+                provider: "modrinth".into(),
+                project_id: "abc".into(),
+                version_id: "def".into(),
+                ..Default::default()
+            },
+        )?;
+        let rescanned = scan_resources(&packs_dir, ResourceKind::ResourcePacks)?;
+        assert_eq!(rescanned[0].name, "Faithful Custom Name");
         Ok(())
     }
 }

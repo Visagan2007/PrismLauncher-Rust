@@ -1,6 +1,7 @@
 pub mod archive_input;
 pub mod auth;
 pub mod commandline;
+pub(crate) mod filesystem;
 pub mod http;
 pub mod local_peer;
 #[cfg(target_os = "macos")]

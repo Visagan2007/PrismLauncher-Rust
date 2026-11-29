@@ -7,10 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{
-    Instance, PACK, Store, is_file, is_instance_id, read_config, read_optional, write_atomic,
-    write_config_value,
-};
+use super::{Instance, PACK, Store, is_file, is_instance_id, read_config, read_optional, write_atomic};
 use crate::services::meta::MetaClient;
 
 const MAX_PATCH_BYTES: u64 = 8 * 1024 * 1024;
@@ -20,6 +17,8 @@ const REVERTIBLE_META_UIDS: &[&str] = &[
     "net.minecraft",
     "org.lwjgl3",
     "org.lwjgl",
+    "net.fabricmc.intermediary",
+    "org.quiltmc.hashed",
     "net.fabricmc.fabric-loader",
     "net.fabricmc.intermediary",
     "org.quiltmc.quilt-loader",
@@ -195,6 +194,244 @@ pub(in crate::instances) fn update_profile_version_and_loader(
     write_atomic(&path, &serde_json::to_vec_pretty(&profile)?)
 }
 
+pub(crate) fn resolve_instance_dependencies(instance_dir: &Path) -> Result<bool> {
+    let client = MetaClient::default();
+    resolve_instance_dependencies_with_fetch(instance_dir, |uid, ver| {
+        client.fetch_component(uid, ver)
+    })
+}
+
+pub(crate) fn resolve_instance_dependencies_with_fetch<F>(
+    instance_dir: &Path,
+    mut fetch_meta: F,
+) -> Result<bool>
+where
+    F: FnMut(&str, &str) -> Result<crate::services::meta::MetaComponent>,
+{
+    let mut pack = read_pack_json(instance_dir)?;
+    let original = pack.clone();
+    let patches_dir = instance_dir.join("patches");
+    let mut fetched_cache: BTreeMap<(String, String), crate::services::meta::MetaComponent> =
+        BTreeMap::new();
+    let mut any_fetch_succeeded = false;
+    let mut first_fetch_err: Option<anyhow::Error> = None;
+
+    for _pass in 0..8 {
+        let Some(arr) = pack["components"].as_array_mut() else {
+            bail!("mmc-pack.json components missing");
+        };
+        let mc_version = arr
+            .iter()
+            .find(|c| c["uid"].as_str() == Some("net.minecraft") && c["disabled"].as_bool() != Some(true))
+            .and_then(|c| c["version"].as_str().or_else(|| c["cachedVersion"].as_str()))
+            .unwrap_or_default()
+            .to_owned();
+
+        // Collect requirements in component order, remembering which component UID first required each target.
+        struct PendingReq {
+            uid: String,
+            equals: Option<String>,
+            suggests: Option<String>,
+            dependee_uid: String,
+        }
+        let mut reqs: Vec<PendingReq> = Vec::new();
+
+        for entry in arr.iter_mut() {
+            let uid = entry["uid"].as_str().unwrap_or_default().to_owned();
+            if uid.is_empty() || entry["disabled"].as_bool() == Some(true) {
+                continue;
+            }
+            let ver = entry["version"]
+                .as_str()
+                .or_else(|| entry["cachedVersion"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let patch = read_patch_value(&patches_dir.join(format!("{uid}.json")));
+            let is_local = super::is_local_jar_mod(&uid) || is_local_agent_uid(&uid);
+
+            let meta_opt = if let Some(patch_val) = &patch {
+                let mut req_list = Vec::new();
+                if let Some(req_arr) = patch_val["requires"].as_array() {
+                    for r in req_arr {
+                        if let Some(req_uid) = r["uid"].as_str() {
+                            req_list.push(crate::services::meta::MetaRequirement {
+                                uid: req_uid.to_owned(),
+                                equals: r["equals"].as_str().map(ToOwned::to_owned),
+                                suggests: r["suggests"].as_str().map(ToOwned::to_owned),
+                            });
+                        }
+                    }
+                }
+                Some(crate::services::meta::MetaComponent {
+                    format_version: 1,
+                    name: patch_val["name"].as_str().unwrap_or_default().to_owned(),
+                    uid: uid.clone(),
+                    version: ver.clone(),
+                    release_time: None,
+                    main_class: None,
+                    minecraft_arguments: None,
+                    order: None,
+                    libraries: Vec::new(),
+                    requires: req_list,
+                })
+            } else if !is_local && !ver.is_empty() {
+                let key = (uid.clone(), ver.clone());
+                if let Some(cached) = fetched_cache.get(&key) {
+                    Some(cached.clone())
+                } else {
+                    match fetch_meta(&uid, &ver) {
+                        Ok(comp) => {
+                            any_fetch_succeeded = true;
+                            fetched_cache.insert(key, comp.clone());
+                            Some(comp)
+                        }
+                        Err(err) => {
+                            if first_fetch_err.is_none() {
+                                first_fetch_err = Some(err);
+                            }
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(meta) = meta_opt {
+                if !meta.name.is_empty() && entry.get("cachedName").and_then(Value::as_str).is_none_or(str::is_empty) {
+                    entry["cachedName"] = json!(meta.name);
+                }
+                if entry.get("cachedVersion").and_then(Value::as_str).is_none_or(str::is_empty) && !ver.is_empty() {
+                    entry["cachedVersion"] = json!(ver);
+                }
+                if !meta.requires.is_empty() {
+                    let cached_reqs: Vec<Value> = meta
+                        .requires
+                        .iter()
+                        .map(|r| {
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("uid".into(), json!(r.uid));
+                            if let Some(eq) = &r.equals {
+                                obj.insert("equals".into(), json!(eq));
+                            }
+                            if let Some(sug) = &r.suggests {
+                                obj.insert("suggests".into(), json!(sug));
+                            }
+                            Value::Object(obj)
+                        })
+                        .collect();
+                    entry["cachedRequires"] = Value::Array(cached_reqs);
+                }
+                for r in meta.requires {
+                    if let Some(existing) = reqs.iter_mut().find(|x| x.uid == r.uid) {
+                        if existing.equals.is_none() {
+                            existing.equals = r.equals;
+                        }
+                        if existing.suggests.is_none() {
+                            existing.suggests = r.suggests;
+                        }
+                    } else {
+                        reqs.push(PendingReq {
+                            uid: r.uid,
+                            equals: r.equals,
+                            suggests: r.suggests,
+                            dependee_uid: uid.clone(),
+                        });
+                    }
+                }
+            } else if let Some(req_arr) = entry["cachedRequires"].as_array() {
+                for r in req_arr {
+                    if let Some(req_uid) = r["uid"].as_str() {
+                        let equals = r["equals"].as_str().map(ToOwned::to_owned);
+                        let suggests = r["suggests"].as_str().map(ToOwned::to_owned);
+                        if !reqs.iter().any(|x| x.uid == req_uid) {
+                            reqs.push(PendingReq {
+                                uid: req_uid.to_owned(),
+                                equals,
+                                suggests,
+                                dependee_uid: uid.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pass_changed = false;
+        if let Some(req_err) = &first_fetch_err
+            && !any_fetch_succeeded
+            && reqs.is_empty()
+        {
+            return Err(anyhow::anyhow!("{req_err:#}"));
+        }
+
+        let req_uids: HashSet<String> = reqs.iter().map(|r| r.uid.clone()).collect();
+        let before_len = arr.len();
+        arr.retain(|c| {
+            c["dependencyOnly"].as_bool() != Some(true)
+                || c["uid"].as_str().is_some_and(|u| req_uids.contains(u))
+        });
+        if arr.len() != before_len {
+            pass_changed = true;
+        }
+
+        for req in reqs {
+            if let Some(existing) = arr.iter_mut().find(|c| c["uid"].as_str() == Some(req.uid.as_str())) {
+                if let Some(eq) = req.equals
+                    && existing["dependencyOnly"].as_bool() == Some(true)
+                    && existing["version"].as_str() != Some(eq.as_str())
+                {
+                    existing["version"] = json!(eq);
+                    existing["cachedVersion"] = json!(eq);
+                    pass_changed = true;
+                }
+                continue;
+            }
+            let chosen_ver = req
+                .equals
+                .filter(|v| !v.is_empty())
+                .or_else(|| req.suggests.filter(|v| !v.is_empty()))
+                .or_else(|| match req.uid.as_str() {
+                    "net.fabricmc.intermediary" | "org.quiltmc.hashed" if !mc_version.is_empty() => {
+                        Some(mc_version.clone())
+                    }
+                    "org.lwjgl3" => Some("3.1.2".to_owned()),
+                    "org.lwjgl" => Some("2.9.1".to_owned()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if chosen_ver.is_empty() {
+                continue;
+            }
+            let insert_idx = arr
+                .iter()
+                .position(|c| c["uid"].as_str() == Some(req.dependee_uid.as_str()))
+                .unwrap_or(arr.len());
+            arr.insert(
+                insert_idx,
+                json!({
+                    "uid": req.uid,
+                    "version": chosen_ver,
+                    "cachedName": friendly_component_name(&req.uid),
+                    "cachedVersion": chosen_ver,
+                    "dependencyOnly": true
+                }),
+            );
+            pass_changed = true;
+        }
+
+        if !pass_changed {
+            break;
+        }
+    }
+
+    if pack == original {
+        return Ok(false);
+    }
+    write_pack_json(instance_dir, &pack)?;
+    Ok(true)
+}
+
 fn read_patch_value(path: &Path) -> Option<Value> {
     if !is_file(path) {
         return None;
@@ -206,6 +443,13 @@ fn read_patch_value(path: &Path) -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&raw).ok()
+}
+
+pub(crate) fn read_component_patch(patches_dir: &Path, uid: &str) -> Option<Value> {
+    if !is_instance_id(uid) {
+        return None;
+    }
+    read_patch_value(&patches_dir.join(format!("{uid}.json")))
 }
 
 pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileComponent>> {
@@ -292,6 +536,7 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
                 if let Some(req_uid) = r["uid"].as_str() {
                     let eq = r["equals"]
                         .as_str()
+                        .filter(|version| !version.is_empty())
                         .or_else(|| r["suggests"].as_str())
                         .map(ToOwned::to_owned);
                     requires.push((req_uid.to_owned(), eq));
@@ -413,11 +658,7 @@ pub(crate) fn resolve_component_patch_overrides(
         let Some(uid) = entry["uid"].as_str() else {
             continue;
         };
-        if !is_instance_id(uid) {
-            continue;
-        }
-        let patch_path = patches_dir.join(format!("{uid}.json"));
-        let Some(patch) = read_patch_value(&patch_path) else {
+        let Some(patch) = read_component_patch(&patches_dir, uid) else {
             continue;
         };
         if let Some(main_class) = patch["mainClass"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -706,6 +947,7 @@ impl Store {
         instance: &Instance,
         uid: &str,
         version: &str,
+        automatic_java_switch: bool,
     ) -> Result<()> {
         let _lock = self.lock()?;
         let dir = self.checked_instance(instance)?;
@@ -737,7 +979,13 @@ impl Store {
         }
         write_pack_json(&dir, &pack)?;
         if uid == "net.minecraft" {
-            let _ = write_config_value(&dir, "UseLatestMinecraftVersion", "false");
+            let mut config = read_config(&dir)?;
+            config.set("UseLatestMinecraftVersion", "false");
+            if automatic_java_switch && config.enabled("AutomaticJava") && config.enabled("OverrideJavaLocation") {
+                config.set("OverrideJavaLocation", "false");
+                config.set("JavaPath", "");
+            }
+            write_atomic(&dir.join("instance.cfg"), (config.lines.join("\n") + "\n").as_bytes())?;
         }
         Ok(())
     }
@@ -749,6 +997,26 @@ impl Store {
         uid: &str,
         version: &str,
     ) -> Result<()> {
+        self.install_loader_component_with_conflicts(instance, uid, version, false)
+    }
+
+    /// Installs or updates a mod loader after any UI conflict resolution has already completed.
+    pub fn install_loader_component_allowing_conflicts(
+        &self,
+        instance: &Instance,
+        uid: &str,
+        version: &str,
+    ) -> Result<()> {
+        self.install_loader_component_with_conflicts(instance, uid, version, true)
+    }
+
+    fn install_loader_component_with_conflicts(
+        &self,
+        instance: &Instance,
+        uid: &str,
+        version: &str,
+        allow_conflicts: bool,
+    ) -> Result<()> {
         ensure!(ALL_LOADER_UIDS.contains(&uid), "Unsupported loader {uid}");
         ensure!(!version.trim().is_empty(), "Specify a loader version");
         let _lock = self.lock()?;
@@ -756,13 +1024,15 @@ impl Store {
         let mut pack = read_pack_json(&dir)?;
         let components = pack["components"].as_array_mut().context("Missing components")?;
 
-        if let Some(conflict) = components.iter().find_map(|c| {
-            let candidate = c["uid"].as_str()?;
-            (ALL_LOADER_UIDS.contains(&candidate)
-                && candidate != uid
-                && c["disabled"].as_bool() != Some(true))
-            .then_some(candidate)
-        }) {
+        if !allow_conflicts
+            && let Some(conflict) = components.iter().find_map(|c| {
+                let candidate = c["uid"].as_str()?;
+                (ALL_LOADER_UIDS.contains(&candidate)
+                    && candidate != uid
+                    && c["disabled"].as_bool() != Some(true))
+                .then_some(candidate)
+            })
+        {
             bail!(
                 "Remove or disable {} before installing {}",
                 friendly_component_name(conflict),
@@ -1036,6 +1306,93 @@ mod component_tests {
         assert_eq!(args.len(), 1);
         assert!(args[0].starts_with("-javaagent:"));
         assert!(args[0].contains(".jar"));
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_lwjgl_and_intermediary_in_upstream_component_order() -> Result<()> {
+        let (_root, store, _) = test_store_with_instance()?;
+        let instance = store.create_with_loader(
+            "Fabric Pack",
+            "",
+            "1.21.4",
+            "",
+            Some(("net.fabricmc.fabric-loader", "0.16.14")),
+            None,
+        )?;
+        let mock_fetch = |uid: &str, ver: &str| {
+            let requires = match (uid, ver) {
+                ("net.minecraft", _) => vec![crate::services::meta::MetaRequirement {
+                    uid: "org.lwjgl3".into(),
+                    equals: None,
+                    suggests: Some("3.4.3".into()),
+                }],
+                ("net.fabricmc.fabric-loader", _) => vec![crate::services::meta::MetaRequirement {
+                    uid: "net.fabricmc.intermediary".into(),
+                    equals: None,
+                    suggests: None,
+                }],
+                _ => Vec::new(),
+            };
+            Ok(crate::services::meta::MetaComponent {
+                format_version: 1,
+                name: friendly_component_name(uid).to_owned(),
+                uid: uid.to_owned(),
+                version: ver.to_owned(),
+                release_time: None,
+                main_class: None,
+                minecraft_arguments: None,
+                order: None,
+                libraries: Vec::new(),
+                requires,
+            })
+        };
+        let comps = resolve_instance_dependencies_with_fetch(&instance.path, mock_fetch)?;
+        assert!(comps);
+
+        let loaded = load_instance_components(&instance)?;
+        let summary: Vec<(&str, String, bool)> = loaded
+            .iter()
+            .map(|c| (c.uid.as_str(), c.version.clone(), c.dependency_only))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("org.lwjgl3", "3.4.3".to_owned(), true),
+                ("net.minecraft", "1.21.4".to_owned(), false),
+                ("net.fabricmc.intermediary", "1.21.4".to_owned(), true),
+                ("net.fabricmc.fabric-loader", "0.16.14".to_owned(), false),
+            ]
+        );
+        // Second pass with identical metadata should be a no-op
+        assert!(!resolve_instance_dependencies_with_fetch(
+            &instance.path,
+            mock_fetch
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn manually_changing_minecraft_disables_auto_update_and_clears_auto_java() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let fixture = store.create("Fixture", "", "1.20.1", "grass")?;
+        for (key, value) in [
+            ("UseLatestMinecraftVersion", "true"),
+            ("AutomaticJava", "true"),
+            ("OverrideJavaLocation", "true"),
+            ("JavaPath", "selected-runtime"),
+        ] {
+            crate::instances::write_config_value(&fixture.path, key, value)?;
+        }
+        let component = load_instance_components(&fixture)?.remove(0);
+        assert_eq!(component.version_display(), "1.20.1 (auto-update)");
+        store.set_component_version(&fixture, "net.minecraft", "1.21.1", true)?;
+        let config = read_config(&fixture.path)?;
+        assert!(!config.enabled("UseLatestMinecraftVersion"));
+        assert!(!config.enabled("OverrideJavaLocation"));
+        assert_eq!(config.get("JavaPath").as_deref(), Some(""));
+        assert_eq!(load_instance_components(&fixture)?.remove(0).version_display(), "1.21.1");
         Ok(())
     }
 }

@@ -88,21 +88,6 @@ fn log_viewer_only_loads_the_tail_of_huge_files() -> Result<()> {
 }
 
 #[test]
-fn log_search_results_are_memoised_per_filter() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("a.log");
-    fs::write(&path, "INFO a\nERROR b\ninfo c\n")?;
-    let mut log = CachedLog::load(&path);
-    log.update_matches("info");
-    assert_eq!(log.matches, vec![0, 2]);
-    log.update_matches("error");
-    assert_eq!(log.matches, vec![1]);
-    log.update_matches("");
-    assert!(log.matches.is_empty());
-    Ok(())
-}
-
-#[test]
 fn a_panicking_worker_becomes_an_error_instead_of_a_hang() {
     let failed: Result<()> = run_guarded(|| panic!("boom"));
     assert!(failed.is_err());
@@ -246,7 +231,7 @@ fn editor_io_cache_prunes_stale_entries_without_dropping_fresh_ones() {
 }
 
 #[test]
-fn log_sink_revision_advances_after_ring_saturation_and_filter_cache_updates() {
+fn log_sink_revision_advances_after_ring_saturation() {
     let sink = LogSink::default();
     let mut log = VecDeque::new();
     let mut log_revision = 0;
@@ -261,11 +246,6 @@ fn log_sink_revision_advances_after_ring_saturation_and_filter_cache_updates() {
     let saturated_rev = sink.revision();
     assert_eq!(log_revision, saturated_rev);
 
-    let mut filter_cache = LogFilterCache::default();
-    assert!(filter_cache.update(&log, log_revision, "ERROR"));
-    assert_eq!(filter_cache.line_count(&log), 0);
-    assert!(!filter_cache.update(&log, log_revision, "ERROR"));
-
     // Push past MAX_LOG_LINES saturation: length stays 2000, revision must advance.
     assert!(sink.push("[ERROR] saturated line".into()));
     let after_saturated_push = sink.revision();
@@ -276,17 +256,7 @@ fn log_sink_revision_advances_after_ring_saturation_and_filter_cache_updates() {
     }
     assert_eq!(log.len(), MAX_LOG_LINES);
     assert_eq!(log_revision, after_saturated_push);
-    assert!(filter_cache.update(&log, log_revision, "ERROR"));
-    assert_eq!(filter_cache.line_count(&log), 1);
-    assert_eq!(
-        filter_cache.line_at(&log, 0).map(String::as_str),
-        Some("[ERROR] saturated line")
-    );
-    assert!(!filter_cache.update(&log, log_revision, "ERROR"));
-
-    // Filter query change triggers recompute at same revision.
-    assert!(filter_cache.update(&log, log_revision, ""));
-    assert_eq!(filter_cache.line_count(&log), MAX_LOG_LINES);
+    assert_eq!(log.back().map(String::as_str), Some("[ERROR] saturated line"));
 
     sink.clear();
     assert!(sink.revision() > after_saturated_push);

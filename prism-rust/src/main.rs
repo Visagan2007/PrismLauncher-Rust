@@ -41,7 +41,7 @@ fn main() -> Result<()> {
         StartupAction::Help => {
             println!(
                 "{APP_TITLE} {}\n\n\
-                 Usage: prism-rust [OPTIONS] [PATH_OR_URL]...\n\n\
+                 Usage: {} [OPTIONS] [PATH_OR_URL]...\n\n\
                  -d, --dir DIRECTORY          Use this launcher data directory\n\
                  -l, --launch INSTANCE_ID     Launch an instance\n\
                  -s, --server ADDRESS         Join a server after launch\n\
@@ -55,7 +55,8 @@ fn main() -> Result<()> {
                      --list-versions          List Minecraft versions\n\
                  -v, --version                Display launcher version\n\
                  -h, --help                   Display help",
-                env!("CARGO_PKG_VERSION")
+                env!("CARGO_PKG_VERSION"),
+                env!("CARGO_BIN_NAME")
             );
             return Ok(());
         }

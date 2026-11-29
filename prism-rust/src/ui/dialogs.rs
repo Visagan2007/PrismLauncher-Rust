@@ -74,6 +74,23 @@ impl CopyForm {
     }
 }
 
+pub(super) enum MessageContinuation {
+    None,
+    ResumeAfterSettings,
+    DeleteInstance(Instance),
+    DeleteGroup(String),
+    KillMinecraft,
+    OpenAccounts,
+    ProceedLaunch(Box<PendingLaunch>),
+    RenameInstanceFolder { instance: Instance, target_id: String },
+}
+
+pub(super) struct QueuedMessageDialog {
+    pub(super) spec: MessageBoxSpec,
+    pub(super) state: MessageBoxState,
+    pub(super) continuation: MessageContinuation,
+}
+
 pub(super) enum Dialog {
     New(Box<NewForm>),
     Settings(SettingPage),
@@ -84,7 +101,7 @@ pub(super) enum Dialog {
     Shortcut(Instance, ShortcutDraft),
     Text(Action, Instance, String, bool),
     Copy(CopyForm),
-    Delete(Instance),
+    Message(Box<QueuedMessageDialog>),
     RenameGroup { group: String, name: String, focus: bool },
     RenameGroupWarning { message: String, focus: bool },
     DeleteGroup { group: String, focus: bool },
@@ -149,6 +166,13 @@ impl Dialog {
             Self::GroupIcon(..) | Self::InstanceIcon(..) => true,
             _ => false,
         }
+    }
+
+    pub(super) fn is_message_box(&self) -> bool {
+        matches!(
+            self,
+            Self::Message(_) | Self::RenameGroupWarning { .. } | Self::DeleteGroup { .. }
+        )
     }
 
     pub(super) fn cancel_nested_icon_picker(&mut self) -> bool {
@@ -240,7 +264,7 @@ impl Launcher {
     }
 
     pub(super) fn request_close_dialog(&mut self, ctx: &Context) -> bool {
-        if self.error.take().is_some() {
+        if self.clear_error() {
             return true;
         }
         if let Some(job) = &self.modpack_install {
@@ -265,6 +289,7 @@ impl Launcher {
                 self.clear_editor_state();
                 true
             }
+            Some(Dialog::Settings(_)) if self.pending_settings_modal.take().is_some() => true,
             Some(_) => {
                 if let Some(dialog) = self.dialog.take() {
                     match dialog {
@@ -272,6 +297,7 @@ impl Launcher {
                             self.restore_settings_backup(ctx);
                             self.resume_after_settings();
                         }
+                        Dialog::Demo(..) => self.resume_edit_instance(),
                         Dialog::Skins(state) => {
                             if state.return_to_settings && self.dialog.is_none() {
                                 self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
@@ -364,26 +390,6 @@ impl Launcher {
                 !cancel && (!(ok || enter) || !self.apply_text(*action, instance, value))
             }
             Dialog::Copy(form) => self.copy_dialog(ui, form, body_height),
-            Dialog::Delete(instance) => {
-                ui.label(format!("Delete the instance ‘{}’?", instance.name));
-                ui.label("You can restore it from the Edit menu.");
-                let (delete, cancel) = dialog_buttons(ui, |ui| {
-                    (ui.button("Delete").clicked(), ui.button("Cancel").clicked())
-                });
-                if delete {
-                    match self.store.delete(instance) {
-                        Ok(()) => {
-                            if self.preferences.applied_instance_commands.remove(&instance.id).is_some() {
-                                self.save_preferences();
-                            }
-                            self.reload();
-                            return false;
-                        }
-                        Err(error) => self.show_error(error),
-                    }
-                }
-                !cancel
-            }
             Dialog::RenameGroup { group, name, focus } => {
                 ui.label("Enter a new group name.");
                 let input = ui.add(egui::TextEdit::singleline(name).desired_width(ui.available_width()));
@@ -412,32 +418,10 @@ impl Launcher {
                 }
                 true
             }
-            Dialog::RenameGroupWarning { message, focus } => {
-                ui.label(message.as_str());
-                let ok = dialog_buttons(ui, |ui| ui.button("OK"));
-                if *focus && !ui.is_sizing_pass() {
-                    ok.request_focus();
-                    *focus = false;
-                }
-                !ok.clicked()
-            }
-            Dialog::DeleteGroup { group, focus } => {
-                ui.label(format!("Are you sure you want to delete the group '{group}'?"));
-                let (yes, no) = group_dialog_buttons(ui, "Yes", "No");
-                if *focus && !ui.is_sizing_pass() {
-                    yes.request_focus();
-                    *focus = false;
-                }
-                if yes.clicked() {
-                    match self.store.delete_group(group) {
-                        Ok(()) => {
-                            self.reload();
-                            return false;
-                        }
-                        Err(error) => self.show_error(error),
-                    }
-                }
-                !no.clicked()
+            Dialog::Message(_)
+            | Dialog::RenameGroupWarning { .. }
+            | Dialog::DeleteGroup { .. } => {
+                unreachable!("message dialogs render through show_message_dialog")
             }
             Dialog::About(tab) => {
                 ui.vertical_centered(|ui| {
@@ -498,7 +482,7 @@ impl Launcher {
                     .as_deref()
                     .and_then(|uuid| self.accounts.iter().find(|a| a.uuid == uuid))
                     .cloned();
-                match state.show(ui, &self.store.root, target_account.as_ref(), body_height) {
+                match state.show(ui, &mut self.artwork, &self.store.root, target_account.as_ref(), body_height) {
                     SkinDialogOutcome::KeepOpen => true,
                     SkinDialogOutcome::Close { changed_accounts } => {
                         if changed_accounts {
@@ -551,8 +535,8 @@ impl Launcher {
                         });
                         true
                     }
-                    SkinDialogOutcome::Error(err) => {
-                        self.show_error(err);
+                    SkinDialogOutcome::Error { title, icon, error } => {
+                        self.show_error_box(title, icon, format!("{error:#}"));
                         true
                     }
                 }
@@ -564,11 +548,22 @@ impl Launcher {
         let Some(mut dialog) = self.dialog.take() else {
             return false;
         };
+        if dialog.is_message_box() {
+            return self.show_message_dialog(ctx, dialog);
+        }
+        if let Dialog::Edit(instance, _, _) = &mut dialog
+            && let Some(current) = self.instances.iter().find(|current| current.id == instance.id)
+        {
+            if current.icon != instance.icon {
+                self.editor_page_state.window_icon = None;
+            }
+            instance.clone_from(current);
+        }
         let (label, id, wide) = match &dialog {
             Dialog::New(_) => ("New Instance".into(), "new-instance", true),
             Dialog::Settings(_) => ("Settings".into(), "settings", true),
             Dialog::Edit(instance, _, _) => (
-                format!("Edit Instance ({})", instance.name),
+                format!("Console window for {}", instance.name),
                 "edit-instance",
                 true,
             ),
@@ -586,10 +581,7 @@ impl Launcher {
             Dialog::Copy(_) => ("Copy Instance".into(), "copy-instance", true),
             Dialog::Shortcut(..) => ("Create Instance Shortcut".into(), "create-shortcut", true),
             Dialog::Demo(..) => ("Choose Demo Player Name".into(), "demo-name", false),
-            Dialog::Delete(_) => ("Delete Instance".into(), "delete-instance", false),
             Dialog::RenameGroup { .. } => ("Rename group".into(), "rename-group", false),
-            Dialog::RenameGroupWarning { .. } => ("Cannot rename group".into(), "rename-group-warning", false),
-            Dialog::DeleteGroup { .. } => ("Delete group".into(), "delete-group", false),
             Dialog::About(_) => ("About Prism Launcher".into(), "about", false),
             Dialog::Skins(_) => ("Skin Upload".into(), "skin-manage", true),
             Dialog::Export(form) => (
@@ -603,6 +595,11 @@ impl Launcher {
                 "export-instance",
                 true,
             ),
+            Dialog::Message(_)
+            | Dialog::RenameGroupWarning { .. }
+            | Dialog::DeleteGroup { .. } => {
+                unreachable!("message dialogs handled before show_dialog chrome")
+            }
         };
         let target_max_width = match &dialog {
             Dialog::GroupIcon(..) | Dialog::InstanceIcon(..) => 636.0,
@@ -610,7 +607,7 @@ impl Launcher {
             Dialog::Shortcut(..) => 410.0,
             Dialog::New(_) => 730.0,
             Dialog::Settings(_) => 640.0,
-            Dialog::Edit(_, _, _) => 880.0,
+            Dialog::Edit(_, _, _) => 1008.0,
             Dialog::About(_) => 460.0,
             Dialog::Skins(_) => 940.0,
             Dialog::Export(form) => match form.format() {
@@ -626,7 +623,7 @@ impl Launcher {
             Dialog::Shortcut(..) => 290.0,
             Dialog::New(_) => 604.0,
             Dialog::Settings(_) => 610.0,
-            Dialog::Edit(_, _, _) => 580.0,
+            Dialog::Edit(_, _, _) => 746.0,
             Dialog::Skins(_) => 680.0,
             Dialog::Export(form) => match form.format() {
                 pack_export::Format::PrismZip => 625.0,
@@ -661,8 +658,11 @@ impl Launcher {
                 Dialog::Edit(_, _, _) => {
                     let max_h = ctx
                         .input(|i| i.viewport().monitor_size)
-                        .map_or(580.0, |m| (m.y - 98.0).clamp(480.0, 620.0));
-                    [880.0, max_h]
+                        .map_or(746.0, |m| (m.y - 60.0).clamp(540.0, 746.0));
+                    let max_w = ctx
+                        .input(|i| i.viewport().monitor_size)
+                        .map_or(1008.0, |m| (m.x - 40.0).clamp(760.0, 1008.0));
+                    [max_w, max_h]
                 }
                 Dialog::Skins(_) => {
                     let max_h = ctx
@@ -677,15 +677,39 @@ impl Launcher {
             } else {
                 [380.0, 260.0]
             };
-            let builder = egui::ViewportBuilder::default()
+            let mut builder = egui::ViewportBuilder::default()
                 .with_title(&label)
                 .with_inner_size(inner_size)
                 .with_min_inner_size(min_size)
                 .with_resizable(true);
+            if let Dialog::Edit(instance, _, _) = &dialog {
+                if let Some(geometry) = self.preferences.console_window_geometry {
+                    if geometry.size.iter().all(|dimension| dimension.is_finite() && *dimension > 0.0) {
+                        builder = builder.with_inner_size(geometry.size);
+                    }
+                    if geometry.position.iter().all(|coordinate| coordinate.is_finite()) {
+                        builder = builder.with_position(geometry.position);
+                    }
+                }
+                if let Some(maximized) = self.preferences.console_window_maximized {
+                    builder = builder.with_maximized(maximized);
+                }
+                if self.editor_page_state.window_icon.is_none() {
+                    self.editor_page_state.window_icon = self.artwork
+                        .instance_window_icon(&self.store.root, &instance.icon)
+                        .map(Arc::new);
+                }
+                if let Some(icon) = &self.editor_page_state.window_icon {
+                    builder = builder.with_icon(icon.clone());
+                }
+            }
 
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+                let gone = matches!(&dialog, Dialog::Edit(instance, _, _) if !instance.path.is_dir());
                 let close_requested = vp_ctx.input(|i| i.viewport().close_requested());
-                if close_requested {
+                if gone {
+                    keep_open = false;
+                } else if close_requested {
                     keep_open = self.handle_detached_dialog_close(vp_ctx, &mut dialog);
                     if keep_open {
                         vp_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -694,7 +718,7 @@ impl Launcher {
                 if keep_open
                     && !close_requested
                     && self.error.is_none()
-                    && !vp_ctx.memory(|memory| memory.any_popup_open())
+                    && !vp_ctx.memory(|memory| memory.any_popup_open() || memory.top_modal_layer().is_some())
                     && vp_ctx.input_mut(|input| {
                         input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
                     })
@@ -717,6 +741,9 @@ impl Launcher {
                     }
                 }
                 if !keep_open {
+                    if matches!(dialog, Dialog::Edit(..)) {
+                        self.save_console_window(vp_ctx);
+                    }
                     vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
@@ -769,11 +796,14 @@ impl Launcher {
                                 self.render_dialog_contents(ui, &mut dialog, body_h)
                             })
                         };
-                        if !still_open {
+                        if !still_open || self.dialog.is_some() {
                             keep_open = false;
                             vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     });
+                if !keep_open && matches!(dialog, Dialog::Edit(..)) {
+                    self.save_console_window(vp_ctx);
+                }
                 if keep_open && self.error.is_some() {
                     error_shown = true;
                     self.show_error_dialog(vp_ctx);
@@ -828,7 +858,7 @@ impl Launcher {
                     if self.error.is_some() {
                         ui.disable();
                     }
-                    if matches!(dialog, Dialog::RenameGroup { .. } | Dialog::RenameGroupWarning { .. } | Dialog::DeleteGroup { .. }) {
+                    if matches!(dialog, Dialog::RenameGroup { .. }) {
                         ui.heading(&label);
                     }
                     let is_multipane = matches!(
@@ -860,18 +890,35 @@ impl Launcher {
             escape_requested = keep_open && self.error.is_none() && dialog_escape(ctx, &modal);
         }
 
-        if keep_open {
+        if keep_open && self.dialog.is_none() {
             self.dialog = Some(dialog);
             if escape_requested {
                 self.request_close_dialog(ctx);
             }
         } else {
             match dialog {
-                Dialog::Edit(..) => self.clear_editor_state(),
+                Dialog::Edit(instance, page, _) => {
+                    if self.edit_return.is_none()
+                        && matches!(
+                            self.dialog,
+                            Some(Dialog::Settings(_) | Dialog::Demo(..) | Dialog::Message(_))
+                        )
+                    {
+                        self.edit_return = Some((instance.id, page));
+                    }
+                    self.clear_editor_state();
+                }
+                Dialog::Demo(..) => {
+                    if self.dialog.is_none() {
+                        self.resume_edit_instance();
+                    }
+                }
                 Dialog::Settings(_) => {
                     if !matches!(self.dialog, Some(Dialog::Skins(_))) {
                         self.clear_settings_ui_state();
-                        self.resume_after_settings();
+                        if self.dialog.is_none() {
+                            self.resume_after_settings();
+                        }
                     }
                 }
                 Dialog::Skins(state) => {
@@ -891,15 +938,49 @@ impl Launcher {
         error_shown
     }
 
+    fn save_console_window(&mut self, ctx: &Context) {
+        let (geometry, maximized) = ctx.input(|input| {
+            let viewport = input.viewport();
+            let geometry = if viewport.maximized == Some(true) || viewport.minimized == Some(true) {
+                None
+            } else {
+                viewport.inner_rect.zip(viewport.outer_rect).map(|(inner, outer)| {
+                    super::preferences::ConsoleWindowGeometry {
+                        size: [inner.width(), inner.height()],
+                        position: [outer.min.x, outer.min.y],
+                    }
+                })
+            };
+            (geometry, viewport.maximized)
+        });
+        if geometry.is_none() && maximized.is_none() {
+            return;
+        }
+        if let Some(geometry) = geometry {
+            self.preferences.console_window_geometry = Some(geometry);
+        }
+        if let Some(maximized) = maximized {
+            self.preferences.console_window_maximized = Some(maximized);
+        }
+        if let Some(backup) = &mut self.settings_backup {
+            backup.console_window_geometry = self.preferences.console_window_geometry;
+            backup.console_window_maximized = self.preferences.console_window_maximized;
+        }
+        self.save_preferences();
+    }
+
     /// Resolves a detached viewport close request while keeping the dialog open for active overlays or dirty state.
     pub(super) fn handle_detached_dialog_close(&mut self, vp_ctx: &Context, dialog: &mut Dialog) -> bool {
-        if self.error.take().is_some() || dialog.cancel_nested_icon_picker() {
+        if self.clear_error() || dialog.cancel_nested_icon_picker() {
             return true;
         }
         match dialog {
             Dialog::Export(form) if form.cancel_if_working() => true,
             Dialog::Edit(instance, _, notes) => !self.finish_edit_instance_close(instance, notes),
             Dialog::Settings(_) => {
+                if self.pending_settings_modal.take().is_some() {
+                    return true;
+                }
                 self.restore_settings_backup(vp_ctx);
                 false
             }
@@ -907,36 +988,232 @@ impl Launcher {
         }
     }
 
+    fn message_dialog_parts(dialog: &Dialog) -> (MessageBoxSpec, MessageBoxState) {
+        match dialog {
+            Dialog::Message(queued) => (queued.spec.clone(), queued.state.clone()),
+            Dialog::RenameGroupWarning { message, focus } => (
+                MessageBoxSpec::warning("rename-group-warning", "Cannot rename group", message.as_str())
+                    .with_buttons([MessageButton::ok()])
+                    .with_default("ok"),
+                MessageBoxState {
+                    focus_applied: !*focus,
+                    ..Default::default()
+                },
+            ),
+            Dialog::DeleteGroup { group, focus } => (
+                MessageBoxSpec::question(
+                    "delete-group",
+                    "Delete group",
+                    format!("Are you sure you want to delete the group '{group}'?"),
+                )
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("yes"),
+                MessageBoxState {
+                    focus_applied: !*focus,
+                    ..Default::default()
+                },
+            ),
+            _ => unreachable!("non-message dialog passed to message_dialog_parts"),
+        }
+    }
+
+    fn show_message_dialog(&mut self, ctx: &Context, mut dialog: Dialog) -> bool {
+        let (spec, mut state) = Self::message_dialog_parts(&dialog);
+        let mut result = MessageBoxResult::Pending;
+        let mut error_shown = false;
+
+        if self.preferences.detach_dialogs {
+            let vp_id = egui::ViewportId::from_hash_of(spec.id);
+            let title = message_viewport_title(&spec.title);
+            let size = detached_message_box_size(ctx, &spec, &state);
+            let mut builder = egui::ViewportBuilder::default()
+                .with_title(&title)
+                .with_inner_size([size.x, size.y])
+                .with_resizable(false);
+            if let Some(icon) = self.artwork.app_window_icon() {
+                builder = builder.with_icon(icon);
+            }
+
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+                let close_requested = vp_ctx.input(|i| i.viewport().close_requested());
+                if close_requested {
+                    if self.clear_error() {
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    } else {
+                        result = escape_result_for_spec(&spec);
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
+                    }
+                }
+
+                let style = vp_ctx.style();
+                let fill = if style.visuals.dark_mode {
+                    Color32::from_rgb(30, 30, 30)
+                } else {
+                    style.visuals.window_fill
+                };
+                let has_error = self.error.is_some();
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(&style)
+                            .fill(fill)
+                            .inner_margin(Margin::symmetric(16, 14)),
+                    )
+                    .show(vp_ctx, |ui| {
+                        if has_error {
+                            ui.disable();
+                        }
+                        result = show_message_box_contents(ui, &spec, &mut state);
+                    });
+                if result != MessageBoxResult::Pending {
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if has_error {
+                    error_shown = true;
+                    self.show_error_dialog(vp_ctx);
+                }
+            });
+        } else {
+            result = show_embedded_message_modal_with_enabled(
+                ctx,
+                &mut self.artwork,
+                &self.store.root,
+                &spec,
+                &mut state,
+                self.error.is_none(),
+            );
+        }
+
+        if result == MessageBoxResult::Pending {
+            match &mut dialog {
+                Dialog::Message(queued) => queued.state = state,
+                Dialog::RenameGroupWarning { focus, .. } | Dialog::DeleteGroup { focus, .. } => {
+                    *focus = !state.focus_applied;
+                }
+                _ => {}
+            }
+            if self.dialog.is_none() {
+                self.dialog = Some(dialog);
+            }
+        } else {
+            let continuation = match dialog {
+                Dialog::Message(queued) => queued.continuation,
+                Dialog::RenameGroupWarning { .. } => MessageContinuation::None,
+                Dialog::DeleteGroup { group, .. } => MessageContinuation::DeleteGroup(group),
+                _ => MessageContinuation::None,
+            };
+            self.handle_message_continuation(ctx, continuation, result, &state);
+            if self.dialog.is_none() && self.error.is_none() {
+                self.resume_edit_instance();
+            }
+        }
+
+        error_shown
+    }
+
+    fn handle_message_continuation(
+        &mut self,
+        ctx: &Context,
+        continuation: MessageContinuation,
+        result: MessageBoxResult,
+        state: &MessageBoxState,
+    ) {
+        match continuation {
+            MessageContinuation::None => {}
+            MessageContinuation::ResumeAfterSettings => self.resume_after_settings(),
+            MessageContinuation::DeleteInstance(instance) => {
+                if result == MessageBoxResult::Triggered("yes") {
+                    match self.store.delete(&instance) {
+                        Ok(()) => {
+                            if self
+                                .preferences
+                                .applied_instance_commands
+                                .remove(&instance.id)
+                                .is_some()
+                            {
+                                self.save_preferences();
+                            }
+                            self.reload();
+                        }
+                        Err(error) => self.show_error(error),
+                    }
+                }
+            }
+            MessageContinuation::DeleteGroup(group) => {
+                if result == MessageBoxResult::Triggered("yes") {
+                    match self.store.delete_group(&group) {
+                        Ok(()) => self.reload(),
+                        Err(error) => self.show_error(error),
+                    }
+                }
+            }
+            MessageContinuation::KillMinecraft => {
+                if result == MessageBoxResult::Triggered("yes") {
+                    self.confirm_kill_minecraft();
+                }
+            }
+            MessageContinuation::OpenAccounts => {
+                if result == MessageBoxResult::Triggered("yes") {
+                    self.settings_backup = Some(self.preferences.clone());
+                    self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
+                }
+            }
+            MessageContinuation::ProceedLaunch(pending) => {
+                if result == MessageBoxResult::Triggered("yes") {
+                    self.spawn_prepared_launch(ctx, *pending);
+                } else {
+                    self.flash = "Launch aborted (low free memory).".into();
+                }
+            }
+            MessageContinuation::RenameInstanceFolder { instance, target_id } => {
+                if state.checked {
+                    match result {
+                        MessageBoxResult::Triggered("yes") => {
+                            self.preferences.instance_renaming =
+                                "Always rename the folder".into();
+                            self.save_preferences();
+                        }
+                        MessageBoxResult::Triggered("no") => {
+                            self.preferences.instance_renaming =
+                                "Never rename the folder".into();
+                            self.save_preferences();
+                        }
+                        MessageBoxResult::Closed
+                        | MessageBoxResult::Pending
+                        | MessageBoxResult::Triggered(_) => {}
+                    }
+                }
+                if result == MessageBoxResult::Triggered("yes") {
+                    self.perform_instance_folder_rename(&instance, &target_id);
+                }
+            }
+        }
+    }
+
     pub(super) fn show_error_dialog(&mut self, ctx: &Context) {
         let Some(error) = &self.error else {
             return;
         };
-        let available = ctx.screen_rect().size();
-        let modal_area = egui::Modal::default_area(Id::new("launch-error"))
-            .constrain(true);
-        let modal = egui::Modal::new(Id::new("launch-error"))
-            .area(modal_area)
-            .show(ctx, |ui| {
-            ui.set_width((available.x - 56.0).clamp(100.0, 410.0));
-            ui.set_max_height((available.y - 40.0).max(100.0));
-            ui.heading("Prism Launcher");
-            ui.separator();
-            dialog_body(ui, (available.y - 126.0).max(100.0), |ui| {
-                ui.label(error);
-            });
-            dialog_buttons(ui, |ui| ui.button("OK").clicked())
-        });
-        if modal.inner || dialog_escape(ctx, &modal) {
-            self.error = None;
+        let title = self.error_title.as_deref().unwrap_or("Error");
+        let spec = MessageBoxSpec::new("launch-error", title, self.error_icon, error)
+            .with_buttons([MessageButton::ok()])
+            .with_default("ok");
+        let result = show_embedded_message_modal(
+            ctx,
+            &mut self.artwork,
+            &self.store.root,
+            &spec,
+            &mut self.error_state,
+        );
+        if result != MessageBoxResult::Pending {
+            self.clear_error();
         }
     }
 
     pub(super) fn apply_text(&mut self, action: Action, instance: &Instance, value: &str) -> bool {
+        if matches!(action, Action::Rename) {
+            return self.apply_instance_rename(instance, value);
+        }
         let result = match action {
-            Action::Rename => self
-                .store
-                .rename(instance, value)
-                .map(|()| instance.id.clone()),
             Action::Group => self
                 .store
                 .set_group(instance, value)
@@ -959,6 +1236,90 @@ impl Launcher {
                 false
             }
         }
+    }
+
+    fn apply_instance_rename(&mut self, instance: &Instance, value: &str) -> bool {
+        let trimmed = value.trim();
+        let old_name = instance.name.clone();
+        if let Err(error) = self.store.rename(instance, trimmed) {
+            self.show_error(error);
+            return false;
+        }
+        if old_name == trimmed || self.preferences.instance_renaming == "Never rename the folder" {
+            self.reload();
+            self.select(instance.id.clone());
+            return true;
+        }
+        let target_id = crate::instances::sanitize_folder_id(trimmed);
+        if target_id == instance.id {
+            self.reload();
+            self.select(instance.id.clone());
+            return true;
+        }
+        let target_path = self.store.instances_dir().join(&target_id);
+        if target_path.exists() {
+            self.reload();
+            self.select(instance.id.clone());
+            let spec = MessageBoxSpec::warning(
+                "cannot-rename-instance",
+                "Cannot rename instance",
+                format!(
+                    "New instance root ({}) already exists.\nOnly the metadata will be renamed.",
+                    target_path.display()
+                ),
+            )
+            .with_buttons([MessageButton::ok()])
+            .with_default("ok");
+            self.open_message_box(spec, MessageContinuation::None);
+            return true;
+        }
+        if self.is_instance_running(instance) {
+            self.reload();
+            self.select(instance.id.clone());
+            let spec = MessageBoxSpec::warning(
+                "cannot-rename-instance-folder",
+                "Cannot rename instance folder",
+                "The instance folder cannot be renamed while the instance is running.\n\nOnly the instance name will be changed. The folder will keep its current name.",
+            )
+            .with_buttons([MessageButton::ok()])
+            .with_default("ok");
+            self.open_message_box(spec, MessageContinuation::None);
+            return true;
+        }
+        if self.preferences.instance_renaming == "Always rename the folder" {
+            self.perform_instance_folder_rename(instance, &target_id);
+            return true;
+        }
+        self.reload();
+        self.select(instance.id.clone());
+        let renamed_instance = self
+            .instances
+            .iter()
+            .find(|item| item.id == instance.id)
+            .cloned()
+            .unwrap_or_else(|| Instance {
+                name: trimmed.to_owned(),
+                ..instance.clone()
+            });
+        let spec = MessageBoxSpec::question(
+            "rename-instance-folder",
+            "Rename instance folder",
+            format!(
+                "Would you also like to rename the instance folder?\n\nOld name: {old_name}\nNew name: {trimmed}"
+            ),
+        )
+        .with_buttons([MessageButton::yes(), MessageButton::no()])
+        .with_default("no")
+        .with_checkbox("Remember my choice")
+        .with_escape_closes(true);
+        self.open_message_box(
+            spec,
+            MessageContinuation::RenameInstanceFolder {
+                instance: renamed_instance,
+                target_id,
+            },
+        );
+        true
     }
 
     pub(super) fn copy_dialog(&mut self, ui: &mut Ui, form: &mut CopyForm, body_height: f32) -> bool {
@@ -1114,10 +1475,20 @@ impl Launcher {
 
     pub(super) fn create_instance_shortcut(&mut self, instance: &Instance, request: ShortcutRequest) -> Result<bool> {
         let Some(path) = request.output_path()? else { return Ok(false) };
+        self.create_instance_shortcut_at(&path, instance, &request)?;
+        Ok(true)
+    }
+
+    pub(super) fn create_instance_shortcut_at(
+        &mut self,
+        path: &Path,
+        instance: &Instance,
+        request: &ShortcutRequest,
+    ) -> Result<()> {
         let icons = self.configured_folder(&self.preferences.icons_folder, "icons");
         let icon = shortcut_dialog::save_icon(&self.store.root, &icons, &request.icon)?;
         shortcut::create_with_options(
-            &path,
+            path,
             &self.store.root,
             &instance.id,
             shortcut::ShortcutOptions {
@@ -1128,7 +1499,15 @@ impl Launcher {
             },
         )?;
         self.flash = format!("Created shortcut for {}.", instance.name);
-        Ok(true)
+        let spec = MessageBoxSpec::information(
+            "shortcut-created",
+            "Create Shortcut",
+            "Shortcut created successfully!",
+        )
+        .with_buttons([MessageButton::ok()])
+        .with_default("ok");
+        self.open_message_box(spec, MessageContinuation::None);
+        Ok(())
     }
 
     pub(super) fn choose_group_icon(&mut self, group: &str) {

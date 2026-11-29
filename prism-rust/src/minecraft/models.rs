@@ -46,6 +46,7 @@ pub struct LaunchSettings {
     pub(crate) use_zink: bool,
     pub(crate) enable_mangohud: bool,
     pub(crate) enable_feral_gamemode: bool,
+    pub(crate) profiler: Option<super::profiler::Profiler>,
 }
 
 impl Default for LaunchSettings {
@@ -74,6 +75,7 @@ impl Default for LaunchSettings {
             use_zink: false,
             enable_mangohud: false,
             enable_feral_gamemode: false,
+            profiler: None,
         }
     }
 }

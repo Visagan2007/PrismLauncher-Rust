@@ -49,7 +49,7 @@ impl JavaDiscovery {
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 pub(super) struct ManagedJavaInstall {
-    open: bool,
+    pub(super) open: bool,
     major: u32,
     job: Option<InstallJob>,
     message: Option<Result<String, String>>,
@@ -303,21 +303,34 @@ impl Launcher {
                     x += w;
                 }
                 if resp.clicked() {
-                    selected = Some(path.clone().into_owned());
+                    selected = Some(runtime.clone());
                 }
                 resp.on_hover_text(path);
             },
         );
-        if let Some(path) = selected {
-            self.preferences.java = path;
+        if let Some(runtime) = selected {
+            self.preferences.java = runtime.path.to_string_lossy().into_owned();
             self.java_test_request = None;
             self.java_test_status = None;
             self.java_subtab = JavaSubTab::General;
+            let max_mb = self
+                .preferences
+                .max_mb
+                .unwrap_or_else(|| self.preferences.launch_settings().max_mb);
+            if !super::runtime_is_64bit(&runtime) && max_mb > 2048 {
+                self.pending_settings_modal = Some(super::SettingsMessageModal::Notice {
+                    id: "settings-java-32bit-confirm",
+                    title: "Confirm Selection".to_owned(),
+                    icon: super::MessageBoxIcon::Warning,
+                    body: "You selected a 32-bit version of Java.\nThis installation does not support more than 2048MiB of RAM.\nPlease make sure that the maximum memory value is lower.".to_owned(),
+                    state: super::MessageBoxState::default(),
+                });
+            }
         }
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
-    fn managed_java_controls(&mut self, ui: &mut Ui) {
+    pub(super) fn managed_java_controls(&mut self, ui: &mut Ui) {
         let panel = &mut self.managed_java_install;
         if !panel.open && panel.job.is_none() {
             return;

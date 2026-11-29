@@ -83,9 +83,17 @@ pub(super) struct LogSinkState {
 }
 
 impl LogSink {
-    pub(super) fn push(&self, mut line: String) -> bool {
+    pub(super) fn push(&self, line: String) -> bool {
+        self.push_line(line, false)
+    }
+
+    pub(super) fn push_launcher_line(&self, line: String) {
+        self.push_line(line, true);
+    }
+
+    fn push_line(&self, mut line: String, launcher_line: bool) -> bool {
         let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.paused {
+        if state.paused && !launcher_line {
             return false;
         }
         if line.len() > MAX_LOG_LINE_BYTES {
@@ -139,65 +147,6 @@ impl LogSink {
         let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.queue.clear();
         state.revision = state.revision.wrapping_add(1);
-    }
-}
-
-/// Memoised matching indices for `Launcher::editor_log_tab` so steady 60fps
-/// frames do not allocate or re-scan `Launcher::log`.
-#[derive(Default)]
-pub(super) struct LogFilterCache {
-    pub(super) revision: Option<u64>,
-    pub(super) raw_query: String,
-    pub(super) query_lower: String,
-    pub(super) indices: Vec<usize>,
-}
-
-impl LogFilterCache {
-    /// Recomputes matching indices only when `revision` or `search` changes.
-    /// Returns `true` when filtering was recomputed.
-    pub(super) fn update(&mut self, log: &VecDeque<String>, revision: u64, search: &str) -> bool {
-        if self.revision == Some(revision) && self.raw_query == search {
-            return false;
-        }
-        self.revision = Some(revision);
-        self.raw_query.clear();
-        self.raw_query.push_str(search);
-        self.indices.clear();
-        if search.is_empty() {
-            self.query_lower.clear();
-        } else {
-            self.query_lower.clear();
-            for ch in search.chars() {
-                self.query_lower.push(ch.to_ascii_lowercase());
-            }
-            self.indices.extend(
-                log.iter()
-                    .enumerate()
-                    .filter(|(_, line)| contains_ignore_ascii_case(line, &self.query_lower))
-                    .map(|(idx, _)| idx),
-            );
-        }
-        true
-    }
-
-    #[cfg(test)]
-    pub(super) fn line_count(&self, log: &VecDeque<String>) -> usize {
-        if self.raw_query.is_empty() {
-            log.len()
-        } else {
-            self.indices.len()
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn line_at<'a>(&self, log: &'a VecDeque<String>, visible_idx: usize) -> Option<&'a String> {
-        if self.raw_query.is_empty() {
-            log.get(visible_idx)
-        } else {
-            self.indices
-                .get(visible_idx)
-                .and_then(|&line_idx| log.get(line_idx))
-        }
     }
 }
 
@@ -271,69 +220,16 @@ impl EditorIoCache {
     }
 }
 
-/// The tail of a log file plus a memoised search result, shown by "Other Logs".
-#[allow(dead_code)]
+/// The currently selected log file.
 pub(super) struct CachedLog {
     pub(super) path: PathBuf,
     pub(super) lines: Vec<String>,
     pub(super) truncated: bool,
     pub(super) error: Option<String>,
-    pub(super) stamp: (u64, Option<std::time::SystemTime>),
-    pub(super) checked: Instant,
-    pub(super) filter: String,
-    pub(super) matches: Vec<usize>,
-    pub(super) matched_lines: usize,
-}
-
-impl CachedLog {
-    #[cfg(test)]
-    pub(super) fn load(path: &Path) -> Self {
-        let stamp = file_stamp(path);
-        let (lines, truncated, error) = match read_log_tail(path) {
-            Ok((lines, truncated)) => (lines, truncated, None),
-            Err(error) => (Vec::new(), false, Some(error.to_string())),
-        };
-        Self {
-            path: path.to_path_buf(),
-            lines,
-            truncated,
-            error,
-            stamp,
-            checked: Instant::now(),
-            filter: String::new(),
-            matches: Vec::new(),
-            matched_lines: 0,
-        }
-    }
-
-    /// Rebuilds the matching line indices only when the filter or the content changed.
-    pub(super) fn update_matches(&mut self, filter: &str) {
-        if self.filter == filter && self.matched_lines == self.lines.len() {
-            return;
-        }
-        self.filter.clear();
-        self.filter.push_str(filter);
-        self.matched_lines = self.lines.len();
-        self.matches.clear();
-        if !filter.is_empty() {
-            self.matches.extend(
-                self.lines
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, line)| contains_ignore_ascii_case(line, filter))
-                    .map(|(index, _)| index),
-            );
-        }
-    }
-}
-
-pub(super) fn file_stamp(path: &Path) -> (u64, Option<std::time::SystemTime>) {
-    fs::metadata(path)
-        .map(|meta| (meta.len(), meta.modified().ok()))
-        .unwrap_or((0, None))
 }
 
 /// Reads at most `MAX_VIEWED_LOG_BYTES` from the end of `path`.
+#[cfg(test)]
 pub(super) fn read_log_tail(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
     use std::io::{Seek, SeekFrom};
     let mut file = fs::File::open(path)?;
@@ -417,9 +313,14 @@ pub(super) enum Event {
     LoaderVersions(u64, Result<Vec<minecraft::LoaderVersionInfo>>),
     ComponentVersions(u64, Result<Vec<ComponentVersionEntry>>),
     DownloadAllFinished(Result<()>),
+    VersionDepsResolved {
+        instance_path: PathBuf,
+        explicit_reload: bool,
+        result: Result<bool>,
+    },
     ResourceBrowser(crate::ui::resource_browser::ResourceBrowserEvent),
     ResourceUpdatesChecked(crate::ui::resource_browser::ResourceUpdateCheckEvent),
-    ResourceUpdateApplied(Result<String>),
+    ResourceUpdateApplied(Result<(String, Vec<String>)>),
     ModpackBrowser(BrowserEvent),
     AtlBrowser(AtlBrowserEvent),
     AtlReview(AtlReviewEvent),

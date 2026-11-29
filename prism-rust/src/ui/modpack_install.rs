@@ -123,7 +123,7 @@ impl Progress {
 
 enum InstallStage {
     InspectingLocal,
-    ConfirmRemote(reqwest::Url),
+    ConfirmRemote(reqwest::Url, super::MessageBoxState),
     Downloading,
     ResolvingCurseForge,
     ReviewingAtLauncher(Box<AtlReview>),
@@ -148,7 +148,7 @@ pub(super) struct PackInstall {
 impl PackInstall {
     pub(super) fn request_close(&self) -> bool {
         match self.stage {
-            InstallStage::ConfirmRemote(_)
+            InstallStage::ConfirmRemote(..)
             | InstallStage::Selecting { .. }
             | InstallStage::ReviewingCurseForge(_) => true,
             InstallStage::AcquiringCurseForge(..)
@@ -1199,6 +1199,21 @@ impl Launcher {
                 if job.target.update.is_some() {
                     self.managed_pack = super::ManagedPackEditor::open(&instance).ok().flatten();
                     self.flash = format!("Updated {}.", instance.name);
+                    let version_name = self
+                        .managed_pack
+                        .as_ref()
+                        .map(|editor| editor.pack_version_name())
+                        .unwrap_or_default();
+                    let body = if version_name.is_empty() {
+                        "The instance updated successfully.".to_owned()
+                    } else {
+                        format!("The instance updated to pack version {version_name} successfully.")
+                    };
+                    self.show_error_box(
+                        "Update Successful",
+                        super::MessageBoxIcon::Information,
+                        body,
+                    );
                 } else {
                     self.flash = format!("Added {}.", instance.name);
                 }
@@ -1217,17 +1232,68 @@ impl Launcher {
         let Some(mut job) = self.modpack_install.take() else {
             return;
         };
+        if let InstallStage::ConfirmRemote(url, msg_state) = &mut job.stage {
+            let spec = super::MessageBoxSpec::question(
+                "confirm_remote_import",
+                &job.target.name,
+                format!(
+                    "Download and import a modpack from {}?",
+                    url.host_str().unwrap_or_default()
+                ),
+            )
+            .with_buttons([
+                super::MessageButton::custom(
+                    "download",
+                    "Download",
+                    super::MessageButtonRole::Accept,
+                ),
+                super::MessageButton::cancel(),
+            ])
+            .with_default("download");
+            match super::show_embedded_message_modal(
+                ctx,
+                &mut self.artwork,
+                &self.store.root,
+                &spec,
+                msg_state,
+            ) {
+                super::MessageBoxResult::Pending => {
+                    self.modpack_install = Some(job);
+                }
+                super::MessageBoxResult::Triggered("download") => {
+                    if let InstallStage::ConfirmRemote(url, _) =
+                        std::mem::replace(&mut job.stage, InstallStage::Installing)
+                    {
+                        self.download_remote_import(ctx, job, url);
+                    }
+                }
+                super::MessageBoxResult::Triggered(_) | super::MessageBoxResult::Closed => {
+                    self.flash = "Modpack installation cancelled.".into();
+                }
+            }
+            return;
+        }
         let modal = egui::Modal::new(egui::Id::new("modpack_install")).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 56.0).clamp(150.0, 440.0));
             ui.heading(&job.target.name);
             match &mut job.stage {
-                InstallStage::ConfirmRemote(url) => {
-                    ui.label(format!("Download and import a modpack from {}?", url.host_str().unwrap_or_default()));
-                    dialog_buttons(ui, |ui| (ui.button("Download").clicked(), ui.button("Cancel").clicked()))
-                }
+                InstallStage::ConfirmRemote(..) => unreachable!("handled above"),
                 InstallStage::Selecting { pack, optional_selected, needs_approval } => {
                     if *needs_approval {
-                        ui.label("This pack contains files from outside the Modrinth CDN or files bundled in its overrides.");
+                        ui.horizontal_top(|ui| {
+                            super::message_box::paint_status_icon(
+                                ui,
+                                super::MessageBoxIcon::Warning,
+                                36.0,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    "This pack contains files from outside the Modrinth CDN or files bundled in its overrides.",
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.add_space(6.0);
                     }
                     egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                         if *needs_approval {
@@ -1295,10 +1361,6 @@ impl Launcher {
             }
         } else if confirm {
             match std::mem::replace(&mut job.stage, InstallStage::Installing) {
-                InstallStage::ConfirmRemote(url) => {
-                    self.download_remote_import(ctx, job, url);
-                    return;
-                }
                 InstallStage::Selecting {
                     pack,
                     optional_selected,
@@ -1355,7 +1417,7 @@ impl Launcher {
             },
             cancelled: Arc::default(),
             progress: Arc::default(),
-            stage: InstallStage::ConfirmRemote(url),
+            stage: InstallStage::ConfirmRemote(url, super::MessageBoxState::default()),
         });
     }
 

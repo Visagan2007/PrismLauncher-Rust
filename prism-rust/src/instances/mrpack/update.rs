@@ -115,6 +115,7 @@ impl Store {
                     None => client.insert(download_client(options.allow_untrusted)?),
                 };
                 download(downloader, &destination, item, options.cancelled)?;
+                let _ = super::write_downloaded_pw_toml(&destination, item);
             }
             if let Some(progress) = options.on_progress {
                 progress(finished + 1, count);

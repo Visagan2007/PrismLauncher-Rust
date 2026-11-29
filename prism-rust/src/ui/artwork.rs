@@ -20,6 +20,7 @@ pub(super) struct Artwork {
     pub(super) failed_account_faces: HashMap<String, String>,
     pub(super) icons_folder: Option<PathBuf>,
     pub(super) icon_library: Option<IconLibrary>,
+    pub(super) app_window_icon_cache: Option<Arc<egui::IconData>>,
 }
 
 impl Artwork {
@@ -122,6 +123,7 @@ impl Artwork {
             ("datapacks", include_bytes!("../../assets/icons/datapacks.svg")),
             ("coremods", include_bytes!("../../assets/icons/coremods.svg")),
             ("status-linked", include_bytes!("../../assets/icons/status-linked.svg")),
+            ("status-locked", include_bytes!("../../assets/icons/status-locked.svg")),
             (
                 "screenshot-placeholder",
                 include_bytes!("../../assets/icons/screenshot-placeholder.svg"),
@@ -185,6 +187,7 @@ impl Artwork {
             failed_account_faces: HashMap::new(),
             icons_folder: None,
             icon_library: None,
+            app_window_icon_cache: None,
         }
     }
 
@@ -334,6 +337,61 @@ impl Artwork {
         }
     }
 
+    fn load_custom_instance_icon(&mut self, root: &Path, key: &str) -> Option<image::RgbaImage> {
+        let legacy_folder = root.join("icons");
+        let folder = self.icons_folder.as_deref().unwrap_or(&legacy_folder);
+        if self.icon_library.is_none() {
+            self.icon_library = IconLibrary::read(folder.to_owned()).ok();
+        }
+        let path = self.icon_library.as_ref().and_then(|library| library.path(key)).map(Path::to_owned)
+            .or_else(|| {
+                if folder == legacy_folder { None } else { custom_icons::find_icon(&legacy_folder, key) }
+            })?;
+        custom_icons::load_image(&path).ok()
+    }
+
+    fn rasterize_icon_data(bytes: &[u8], side: u32) -> Option<egui::IconData> {
+        let pixmap = Self::rasterize_svg(bytes, side)?;
+        let rgba = pixmap
+            .pixels()
+            .iter()
+            .flat_map(|pixel| {
+                let color = pixel.demultiply();
+                [color.red(), color.green(), color.blue(), color.alpha()]
+            })
+            .collect();
+        Some(egui::IconData {
+            width: side,
+            height: side,
+            rgba,
+        })
+    }
+
+    pub(in crate::ui) fn app_window_icon(&mut self) -> Option<Arc<egui::IconData>> {
+        if self.app_window_icon_cache.is_none() {
+            self.app_window_icon_cache =
+                Self::rasterize_icon_data(include_bytes!("../../assets/app-icon.svg"), 64)
+                    .map(Arc::new);
+        }
+        self.app_window_icon_cache.clone()
+    }
+
+    pub(super) fn instance_window_icon(&mut self, root: &Path, key: &str) -> Option<egui::IconData> {
+        let key = if key == "default" || key.is_empty() { "grass" } else { key };
+        if let Some(image) = self.load_custom_instance_icon(root, key) {
+            let image = image::DynamicImage::ImageRgba8(image)
+                .thumbnail(64, 64).into_rgba8();
+            return Some(egui::IconData {
+                width: image.width(),
+                height: image.height(),
+                rgba: image.into_raw(),
+            });
+        }
+        let bytes = Self::glyphs().iter().find(|(name, _)| *name == key)
+            .map_or(include_bytes!("../../assets/icons/grass.svg").as_slice(), |(_, svg)| *svg);
+        Self::rasterize_icon_data(bytes, 64)
+    }
+
     pub(super) fn instance_icon(&mut self, ui: &mut Ui, root: &Path, key: &str, size: f32) {
         let key = if key == "default" || key.is_empty() {
             "grass"
@@ -350,16 +408,7 @@ impl Artwork {
                 self.failed_custom.clear();
             }
 
-            let legacy_folder = root.join("icons");
-            let folder = self.icons_folder.as_deref().unwrap_or(&legacy_folder);
-            if self.icon_library.is_none() {
-                self.icon_library = IconLibrary::read(folder.to_owned()).ok();
-            }
-            let path = self.icon_library.as_ref().and_then(|library| library.path(key)).map(Path::to_owned)
-                .or_else(|| {
-                    if folder == legacy_folder { None } else { custom_icons::find_icon(&legacy_folder, key) }
-                });
-            if let Some(rgba) = path.and_then(|path| custom_icons::load_image(&path).ok()) {
+            if let Some(rgba) = self.load_custom_instance_icon(root, key) {
                 let color = egui::ColorImage::from_rgba_unmultiplied(
                     [rgba.width() as usize, rgba.height() as usize],
                     rgba.as_raw(),

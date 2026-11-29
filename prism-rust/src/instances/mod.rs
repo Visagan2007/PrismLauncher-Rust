@@ -185,6 +185,10 @@ impl Instance {
         Ok(InstanceJavaSettings::from_ini(&read_config(&self.path)?))
     }
 
+    pub(crate) fn profiler(&self) -> Result<String> {
+        Ok(read_config(&self.path)?.get("Profiler").unwrap_or_default())
+    }
+
     pub fn launch_overrides(&self) -> Result<LaunchOverrides> {
         let ini = read_config(&self.path)?;
         let java = InstanceJavaSettings::from_ini(&ini);
@@ -197,6 +201,7 @@ impl Instance {
             if overrides.max_mb.is_none() {
                 overrides.max_mb = ini.memory("MaxMemAlloc", "MaxMemoryAlloc")?;
             }
+            overrides.low_mem_warning = Some(ini.boolean("LowMemWarning").unwrap_or(true));
         }
         if ini.enabled("JoinServerOnLaunch") {
             overrides.target = ini
@@ -306,6 +311,7 @@ pub struct LaunchOverrides {
     pub jvm_args: Option<String>,
     pub min_mb: Option<u32>,
     pub max_mb: Option<u32>,
+    pub low_mem_warning: Option<bool>,
     pub(crate) target: Option<LaunchTarget>,
     pub(crate) commands: Option<LaunchCommands>,
     pub(crate) window: Option<GameWindow>,
@@ -721,6 +727,45 @@ impl Store {
         write_config_value(&self.checked_instance(instance)?, "name", name)
     }
 
+    pub(crate) fn rename_instance_folder(&self, instance: &Instance, target_id: &str) -> Result<Instance> {
+        ensure!(is_instance_id(target_id), "Invalid target instance folder ID");
+        ensure!(target_id != instance.id, "Target folder ID matches current folder");
+        let _lock = self.lock()?;
+        let source = self.checked_instance(instance)?;
+        let target_path = self.instances.join(target_id);
+        match fs::symlink_metadata(&target_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => bail!("Instance folder {} already exists", target_path.display()),
+            Err(error) => return Err(error.into()),
+        }
+        let group = self.read_groups()?.group_for(&instance.id);
+        fs::rename(&source, &target_path)
+            .with_context(|| format!("Rename instance folder to {}", target_path.display()))?;
+        if let Err(error) = self.rename_group_member(&instance.id, target_id) {
+            if let Err(rollback) = fs::rename(&target_path, &source) {
+                return Err(error.context(format!(
+                    "Could not update instance group after renaming folder to {} ({rollback})",
+                    target_path.display()
+                )));
+            }
+            return Err(error);
+        }
+        load_instance(target_id.to_owned(), target_path, group)
+    }
+
+    pub(crate) fn can_edit_instance(&self, instance: &Instance) -> bool {
+        let Ok(directory) = self.checked_instance(instance) else {
+            return false;
+        };
+        read_config(&directory).is_ok() && components::load_instance_components(instance).is_ok()
+    }
+
+    pub(crate) fn set_instance_profiler(&self, instance: &Instance, profiler: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let directory = self.checked_instance(instance)?;
+        write_config_value(&directory, "Profiler", profiler)
+    }
+
     pub fn set_group(&self, instance: &Instance, group: &str) -> Result<()> {
         let _lock = self.lock()?;
         self.checked_instance(instance)?;
@@ -959,7 +1004,7 @@ impl Store {
         Ok(())
     }
 
-    fn checked_instance(&self, instance: &Instance) -> Result<PathBuf> {
+    pub(crate) fn checked_instance(&self, instance: &Instance) -> Result<PathBuf> {
         self.check_instances_dir()?;
         ensure!(is_instance_id(&instance.id), "Invalid instance ID");
         let path = self.instances.join(&instance.id);
@@ -1287,7 +1332,7 @@ pub(super) fn is_instance_id(id: &str) -> bool {
         && !id.starts_with(".prism-rust-")
 }
 
-fn next_id(parent: &Path, name: &str) -> Result<String> {
+pub(crate) fn sanitize_folder_id(name: &str) -> String {
     let base: String = name
         .trim()
         .chars()
@@ -1304,14 +1349,18 @@ fn next_id(parent: &Path, name: &str) -> Result<String> {
         })
         .collect();
     let base = base.trim_end_matches(['.', ' ']);
-    let base = if base.is_empty() || !is_instance_id(base) {
-        "Instance"
+    if base.is_empty() || !is_instance_id(base) {
+        "Instance".to_owned()
     } else {
-        base
-    };
+        base.to_owned()
+    }
+}
+
+fn next_id(parent: &Path, name: &str) -> Result<String> {
+    let base = sanitize_folder_id(name);
     for ordinal in 0..=9000 {
         let id = if ordinal == 0 {
-            base.to_owned()
+            base.clone()
         } else {
             format!("{base}({ordinal})")
         };

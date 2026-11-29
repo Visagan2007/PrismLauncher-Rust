@@ -1,6 +1,15 @@
-use std::collections::VecDeque;
-
 use super::*;
+
+pub(super) const MAX_MCLOGS_LINES: usize = 25_000;
+pub(super) const INITIAL_MCLOGS_LINES: usize = 10_000;
+pub(super) const FINAL_MCLOGS_LINES: usize = 14_900;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::ui) enum LogUploadStage {
+    #[default]
+    ConfirmUpload,
+    ConfirmTruncation { line_count: usize },
+}
 
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct PendingLogUpload {
@@ -8,6 +17,29 @@ pub(in crate::ui) struct PendingLogUpload {
     pub(in crate::ui) text: String,
     pub(in crate::ui) instance_id: String,
     pub(in crate::ui) is_live_log: bool,
+    pub(in crate::ui) stage: LogUploadStage,
+    pub(in crate::ui) msg_state: MessageBoxState,
+}
+
+/// Truncates oversized logs for `mclo.gs` by retaining the first 10,000 lines
+/// and final 14,900 lines around an upstream truncation banner.
+pub(super) fn truncate_log_for_mclogs(log_content: &str) -> String {
+    let lines: Vec<&str> = log_content.split('\n').collect();
+    if lines.len() <= MAX_MCLOGS_LINES {
+        return log_content.to_owned();
+    }
+    let head = lines[..INITIAL_MCLOGS_LINES].join("\n");
+    let tail_start = lines.len().saturating_sub(FINAL_MCLOGS_LINES + 1);
+    let tail = lines[tail_start..].join("\n");
+    format!(
+        "{head}\n\n\n\n\n\n\n\n\n\n\
+         ------------------------------------------------------------\n\
+         ----------------------- Log truncated ----------------------\n\
+         ------------------------------------------------------------\n\
+         ----- Middle portion omitted to fit mclo.gs size limits ----\n\
+         ------------------------------------------------------------\n\
+         \n\n\n\n\n\n\n\n\n\n{tail}"
+    )
 }
 
 pub(super) fn log_level_colors(level: minecraft::LogLevel, visuals: &egui::Visuals) -> (Option<Color32>, Color32) {
@@ -65,88 +97,290 @@ pub(super) fn log_level_colors(level: minecraft::LogLevel, visuals: &egui::Visua
     }
 }
 
-pub(super) fn render_log_line(
+const LOG_FONT_SIZE: f32 = 12.0;
+const LOG_ROW_SPACING: f32 = 1.0;
+
+#[derive(Clone, Copy)]
+pub(super) struct LogLines<'a> {
+    pub(super) first: &'a [String],
+    pub(super) second: &'a [String],
+}
+
+impl<'a> LogLines<'a> {
+    fn get(self, index: usize) -> &'a str {
+        if index < self.first.len() {
+            &self.first[index]
+        } else {
+            &self.second[index - self.first.len()]
+        }
+    }
+
+    fn len(self) -> usize {
+        self.first.len() + self.second.len()
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a str> {
+        self.first.iter().chain(self.second).map(String::as_str)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LogMatch {
+    row: usize,
+    bytes: std::ops::Range<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct LogSearch {
+    revision: Option<u64>,
+    line_count: usize,
+    query: String,
+    matches: Vec<LogMatch>,
+    cursor: Option<usize>,
+}
+
+impl LogSearch {
+    pub(super) fn update(&mut self, lines: LogLines<'_>, revision: u64, query: &str) -> bool {
+        if self.revision == Some(revision) && self.query == query {
+            return false;
+        }
+
+        let previous = if self.query == query {
+            self.active().cloned().and_then(|mut found| {
+                let added = revision.wrapping_sub(self.revision?) as usize;
+                let discarded = self.line_count.saturating_add(added).saturating_sub(lines.len());
+                found.row = found.row.checked_sub(discarded)?;
+                Some(found)
+            })
+        } else {
+            None
+        };
+
+        self.revision = Some(revision);
+        self.line_count = lines.len();
+        self.query.clear();
+        self.query.push_str(query);
+        self.matches.clear();
+        if !query.is_empty()
+            && let Ok(matcher) = regex::RegexBuilder::new(&regex::escape(query)).case_insensitive(true).build()
+        {
+            for (row, line) in lines.iter().enumerate() {
+                self.matches.extend(matcher.find_iter(line).map(|found| LogMatch {
+                    row,
+                    bytes: found.range(),
+                }));
+            }
+        }
+        self.cursor = previous.and_then(|found| self.matches.binary_search_by_key(
+            &(found.row, found.bytes.start), |hit| (hit.row, hit.bytes.start),
+        ).ok());
+        true
+    }
+
+    pub(super) fn active(&self) -> Option<&LogMatch> {
+        self.cursor.and_then(|index| self.matches.get(index))
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.matches.len()
+    }
+
+    pub(super) fn find(&mut self, reverse: bool) -> bool {
+        step_find_cursor(&mut self.cursor, self.matches.len(), reverse).is_some()
+    }
+
+    pub(super) fn reset_cursor(&mut self) {
+        self.cursor = None;
+    }
+}
+
+pub(super) struct LogViewOptions<'a> {
+    pub(super) height: f32,
+    pub(super) wrap: bool,
+    pub(super) color: bool,
+    pub(super) follow: bool,
+    pub(super) bottom: bool,
+    pub(super) active_match: Option<&'a LogMatch>,
+    pub(super) jump_to_match: bool,
+}
+
+#[derive(Default)]
+pub(super) struct LogViewLayout {
+    layout_key: Option<(u64, f32, f32)>,
+    pub(super) search: LogSearch,
+    row_tops: Vec<f32>,
+    levels: Vec<minecraft::LogLevel>,
+    row_widths: Vec<f32>,
+    widest: f32,
+}
+
+impl LogViewLayout {
+    fn measure(&mut self, ui: &Ui, lines: LogLines<'_>, revision: u64, wrap_width: f32) {
+        let key = (revision, wrap_width, ui.ctx().pixels_per_point());
+        if self.layout_key == Some(key) {
+            return;
+        }
+        let retained = self.layout_key.and_then(|(prior_revision, prior_width, prior_scale)| {
+            if prior_width != wrap_width || prior_scale != key.2 {
+                return None;
+            }
+            let added = revision.wrapping_sub(prior_revision) as usize;
+            let retained = lines.len().checked_sub(added)?;
+            (retained <= self.levels.len()).then_some(retained)
+        }).unwrap_or(0);
+        self.layout_key = Some(key);
+        if retained == 0 {
+            self.row_tops.clear();
+            self.levels.clear();
+            self.row_widths.clear();
+        } else {
+            let discarded = self.levels.len() - retained;
+            let shift = self.row_tops[discarded];
+            self.levels.drain(..discarded);
+            self.row_widths.drain(..discarded);
+            self.row_tops.drain(..discarded);
+            if shift > 0.0 {
+                for top in &mut self.row_tops {
+                    *top -= shift;
+                }
+            }
+        }
+        self.widest = self.row_widths.iter().copied().fold(0.0, f32::max);
+        let mut bottom = self.row_tops.pop().unwrap_or_default();
+        let mut previous = self.levels.last().copied().unwrap_or_default();
+        ui.fonts(|fonts| {
+            let mut fonts = fonts.lock();
+            for line in lines.iter().skip(retained) {
+                self.row_tops.push(bottom);
+                let job = egui::text::LayoutJob::simple(
+                    line.to_owned(), FontId::monospace(LOG_FONT_SIZE), Color32::WHITE, wrap_width,
+                );
+                // Measure without retaining an offscreen galley for every line in a disk log.
+                let size = egui::epaint::text::layout(&mut fonts.fonts, Arc::new(job)).size();
+                self.widest = self.widest.max(size.x);
+                self.row_widths.push(size.x);
+                bottom += size.y + LOG_ROW_SPACING;
+                previous = minecraft::LogLevel::guess(line, previous);
+                self.levels.push(previous);
+            }
+        });
+        self.row_tops.push(bottom);
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        id: impl std::hash::Hash,
+        lines: LogLines<'_>,
+        revision: u64,
+        options: LogViewOptions<'_>,
+    ) -> egui::scroll_area::ScrollAreaOutput<()> {
+        let scrollbar = ui.spacing().scroll.allocated_width();
+        let wrap_width = if options.wrap {
+            (ui.available_width() - scrollbar).floor().max(1.0)
+        } else {
+            f32::INFINITY
+        };
+        self.measure(ui, lines, revision, wrap_width);
+
+        let height = self.row_tops.last().copied().unwrap_or_default();
+        let mut scroll = if options.wrap {
+            egui::ScrollArea::vertical()
+        } else {
+            egui::ScrollArea::both()
+        }
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .max_height(options.height)
+        .stick_to_bottom(options.follow);
+
+        if options.jump_to_match
+            && let Some(found) = options.active_match
+            && let Some(&top) = self.row_tops.get(found.row)
+        {
+            let line = lines.get(found.row);
+            let galley = ui.fonts(|fonts| {
+                fonts.layout(line.to_owned(), FontId::monospace(LOG_FONT_SIZE), Color32::WHITE, wrap_width)
+            });
+            let cursor = egui::text::CCursor::new(line[..found.bytes.start].chars().count());
+            let hit = galley.pos_from_cursor(&galley.from_ccursor(cursor));
+            scroll = scroll.scroll_offset(vec2(
+                (hit.min.x - ui.available_width() * 0.3).max(0.0),
+                (top + hit.min.y - options.height * 0.35).max(0.0),
+            ));
+        } else if options.bottom {
+            let viewport_height = if !options.wrap && self.widest > ui.available_width() - scrollbar {
+                options.height - scrollbar
+            } else {
+                options.height
+            };
+            scroll = scroll.vertical_scroll_offset((height - viewport_height).max(0.0));
+        }
+
+        scroll.show_viewport(ui, |ui, viewport| {
+            let count = self.levels.len();
+            let start = self.row_tops.partition_point(|top| *top < viewport.min.y)
+                .saturating_sub(1).min(count);
+            let end = self.row_tops.partition_point(|top| *top <= viewport.max.y).min(count);
+            ui.set_min_height(height);
+            if !options.wrap {
+                ui.set_min_width(self.widest);
+            }
+            let rect = egui::Rect::from_x_y_ranges(
+                ui.max_rect().x_range(),
+                (ui.max_rect().top() + self.row_tops[start])..=(ui.max_rect().top() + self.row_tops[end]),
+            );
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.skip_ahead_auto_ids(start);
+                ui.spacing_mut().item_spacing.y = LOG_ROW_SPACING;
+                ui.style_mut().interaction.multi_widget_text_select = true;
+                for row in start..end {
+                    render_log_line(
+                        ui, lines.get(row), self.levels[row], options.color, wrap_width,
+                        options.active_match.filter(|found| found.row == row).map(|found| found.bytes.clone()),
+                    );
+                }
+            });
+        })
+    }
+}
+
+fn render_log_line(
     ui: &mut Ui,
     line: &str,
     level: minecraft::LogLevel,
     color_lines: bool,
-    wrap_lines: bool,
-    highlight_query: &str,
-    is_active_match: bool,
+    wrap_width: f32,
+    match_range: Option<std::ops::Range<usize>>,
 ) {
     let (bg, fg) = if color_lines {
         log_level_colors(level, ui.visuals())
     } else {
         (None, ui.visuals().text_color())
     };
-    let row_bg = if is_active_match {
-        Some(ui.visuals().selection.bg_fill.gamma_multiply(0.35))
-    } else {
-        bg
-    };
-
     let mut job = egui::text::LayoutJob::default();
-    if wrap_lines {
-        job.wrap.max_width = ui.available_width();
-    } else {
-        job.wrap.max_width = f32::INFINITY;
-    }
-
-    let font_id = FontId::monospace(12.0);
+    job.wrap.max_width = wrap_width;
     let normal_fmt = egui::TextFormat {
-        font_id: font_id.clone(),
+        font_id: FontId::monospace(LOG_FONT_SIZE),
         color: fg,
-        background: row_bg.unwrap_or(Color32::TRANSPARENT),
+        background: bg.unwrap_or(Color32::TRANSPARENT),
         ..Default::default()
     };
-
-    if highlight_query.is_empty() {
+    if let Some(hit) = match_range {
+        job.append(&line[..hit.start], 0.0, normal_fmt.clone());
+        let highlight = egui::TextFormat {
+            color: ui.visuals().selection.stroke.color,
+            background: ui.visuals().selection.bg_fill,
+            ..normal_fmt.clone()
+        };
+        job.append(&line[hit.clone()], 0.0, highlight);
+        job.append(&line[hit.end..], 0.0, normal_fmt);
+    } else {
         job.append(line, 0.0, normal_fmt);
-    } else {
-        let lower_line = line.to_ascii_lowercase();
-        let lower_query = highlight_query.to_ascii_lowercase();
-        let match_bg = if is_active_match {
-            Color32::from_rgb(190, 140, 30)
-        } else {
-            Color32::from_rgb(95, 85, 35)
-        };
-        let match_fmt = egui::TextFormat {
-            font_id,
-            color: if is_active_match { Color32::BLACK } else { fg },
-            background: match_bg,
-            ..Default::default()
-        };
-        let mut cursor = 0;
-        while cursor < lower_line.len() {
-            let Some(rel) = lower_line[cursor..].find(&lower_query) else {
-                job.append(&line[cursor..], 0.0, normal_fmt.clone());
-                cursor = line.len();
-                break;
-            };
-            let start = cursor + rel;
-            let end = (start + lower_query.len()).min(line.len());
-            if start > cursor && line.is_char_boundary(start) {
-                job.append(&line[cursor..start], 0.0, normal_fmt.clone());
-            }
-            if line.is_char_boundary(start) && line.is_char_boundary(end) {
-                job.append(&line[start..end], 0.0, match_fmt.clone());
-            } else {
-                job.append(&line[cursor..], 0.0, normal_fmt.clone());
-                cursor = line.len();
-                break;
-            }
-            cursor = end;
-        }
-        if cursor < line.len() {
-            job.append(&line[cursor..], 0.0, normal_fmt);
-        }
     }
 
-    if wrap_lines {
-        ui.add(egui::Label::new(job));
-    } else {
-        ui.add(egui::Label::new(job).extend());
-    }
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    ui.add(egui::Label::new(galley).selectable(true));
 }
 
 pub(super) fn step_find_cursor(
@@ -174,6 +408,117 @@ pub(super) fn step_find_cursor(
     Some(next)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_finds_each_occurrence_and_preserves_selection_when_the_live_buffer_rolls() {
+        let first = ["other".to_owned(), "Ä[ Ä[".to_owned(), "Ä[".to_owned()];
+        let mut search = LogSearch::default();
+        let lines = LogLines { first: &first[..2], second: &first[2..] };
+        assert!(search.update(lines, 3, "ä["));
+        assert!(!search.update(lines, 3, "ä["));
+        assert_eq!(search.count(), 3);
+
+        assert!(search.find(false));
+        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
+        assert!(search.find(false));
+        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 4..7 }));
+
+        let later = ["new message".to_owned()];
+        assert!(search.update(LogLines { first: &first[1..], second: &later }, 4, "ä["));
+        assert_eq!(search.active(), Some(&LogMatch { row: 0, bytes: 4..7 }));
+        assert!(search.find(false));
+        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
+        assert!(search.find(false));
+        assert_eq!(search.active(), Some(&LogMatch { row: 0, bytes: 0..3 }));
+        assert!(search.find(true));
+        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
+        assert!(search.update(LogLines { first: &first[1..], second: &later }, 4, "message"));
+        assert_eq!(search.count(), 1);
+        assert!(search.active().is_none());
+    }
+
+    #[test]
+    fn wrapped_search_scrolls_to_the_match_inside_a_tall_line() {
+        let ctx = Context::default();
+        let text = [format!("{} needle {}", "prefix ".repeat(150), "suffix ".repeat(150))];
+        let lines = LogLines { first: &text, second: &[] };
+        let mut view = LogViewLayout::default();
+        view.search.update(lines, 1, "needle");
+        assert!(view.search.find(false));
+        let hit = view.search.active().cloned();
+        let mut measured = Vec2::ZERO;
+        let mut offset = Vec2::ZERO;
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 220.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rendered = view.show(ui, "wrapped_search", lines, 1, LogViewOptions {
+                    height: 110.0, wrap: true, color: true, follow: false, bottom: false,
+                    active_match: hit.as_ref(), jump_to_match: true,
+                });
+                measured = rendered.content_size;
+                offset = rendered.state.offset;
+            });
+        });
+
+        assert!(measured.y > 220.0);
+        assert!(offset.y > 110.0);
+        assert!(offset.y + 110.0 < measured.y);
+        assert_eq!(offset.x, 0.0);
+    }
+
+    #[test]
+    fn next_and_previous_wrap_without_leaving_the_match_set() {
+        let mut cursor = None;
+        assert_eq!(step_find_cursor(&mut cursor, 3, true), Some(2));
+        assert_eq!(step_find_cursor(&mut cursor, 3, false), Some(0));
+        assert_eq!(step_find_cursor(&mut cursor, 3, false), Some(1));
+        assert_eq!(step_find_cursor(&mut cursor, 3, true), Some(0));
+        assert_eq!(step_find_cursor(&mut cursor, 3, true), Some(2));
+        assert_eq!(step_find_cursor(&mut cursor, 0, true), None);
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn mclogs_truncation_keeps_head_and_tail_at_25000_limit() {
+        let within_limit = (0..25_000)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(MAX_MCLOGS_LINES, 25_000);
+        assert_eq!(INITIAL_MCLOGS_LINES, 10_000);
+        assert_eq!(FINAL_MCLOGS_LINES, 14_900);
+        assert_eq!(truncate_log_for_mclogs(&within_limit), within_limit);
+
+        let oversized = (0..26_000)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let truncated = truncate_log_for_mclogs(&oversized);
+        let expected_banner = concat!(
+            "\n\n\n\n\n\n\n\n\n\n",
+            "------------------------------------------------------------\n",
+            "----------------------- Log truncated ----------------------\n",
+            "------------------------------------------------------------\n",
+            "----- Middle portion omitted to fit mclo.gs size limits ----\n",
+            "------------------------------------------------------------\n",
+            "\n\n\n\n\n\n\n\n\n\n",
+        );
+        assert!(truncated.contains(expected_banner));
+        let lines: Vec<&str> = truncated.split('\n').collect();
+        assert_eq!(lines[0], "line-0");
+        assert_eq!(lines[9_999], "line-9999");
+        assert!(!lines.contains(&"line-10000"));
+        assert!(!lines.contains(&"line-11098"));
+        assert!(lines.contains(&"line-11100"));
+        assert_eq!(lines.last().copied(), Some("line-25999"));
+    }
+}
+
 pub(super) fn render_search_footer(
     ui: &mut Ui,
     width: f32,
@@ -191,13 +536,11 @@ pub(super) fn render_search_footer(
     if ctrl_f {
         *focus_search = true;
     }
-    let f3 = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3));
     let shift_f3 = ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3));
-    if f3 {
-        find_forward = true;
-    }
     if shift_f3 {
         find_backward = true;
+    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
+        find_forward = true;
     }
 
     ui.allocate_ui_with_layout(
@@ -209,21 +552,27 @@ pub(super) fn render_search_footer(
             ui.spacing_mut().item_spacing.x = 6.0;
             let trailing_w = 56.0 + 6.0 + 9.0 + 6.0 + 64.0 + 4.0;
             let search_w = (width - trailing_w).max(120.0);
-            let search_resp = ui.add(
-                egui::TextEdit::singleline(search_text)
-                    .id(Id::new((id_prefix, "search")))
-                    .hint_text("Search")
-                    .desired_width(search_w),
-            );
+            let search_id = Id::new((id_prefix, "search"));
+            let mut search = egui::TextEdit::singleline(search_text)
+                .id(search_id)
+                .hint_text("Search")
+                .return_key(None)
+                .desired_width(search_w)
+                .show(ui);
             if *focus_search {
-                search_resp.request_focus();
+                search.response.request_focus();
+                search.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(search_text.chars().count()),
+                )));
+                search.state.store(ui.ctx(), search_id);
                 *focus_search = false;
             }
-            if search_resp.has_focus()
+            if search.response.has_focus()
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter))
             {
                 find_backward = true;
-            } else if search_resp.has_focus()
+            } else if search.response.has_focus()
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
             {
                 find_forward = true;
@@ -268,44 +617,24 @@ pub(super) fn join_log_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> St
     out
 }
 
-pub(super) fn compute_log_levels(lines: &VecDeque<String>) -> Vec<minecraft::LogLevel> {
-    let mut levels = Vec::with_capacity(lines.len());
-    let mut prev = minecraft::LogLevel::Unknown;
-    for line in lines {
-        let lvl = minecraft::LogLevel::guess(line, prev);
-        levels.push(lvl);
-        prev = lvl;
-    }
-    levels
-}
-
-pub(super) fn compute_log_levels_slice(lines: &[String]) -> Vec<minecraft::LogLevel> {
-    let mut levels = Vec::with_capacity(lines.len());
-    let mut prev = minecraft::LogLevel::Unknown;
-    for line in lines {
-        let lvl = minecraft::LogLevel::guess(line, prev);
-        levels.push(lvl);
-        prev = lvl;
-    }
-    levels
-}
-
 impl Launcher {
+    pub(in crate::ui) fn append_editor_log_line(&mut self, line: String) {
+        self.log_sink.push_launcher_line(line);
+        self.drain_log();
+    }
+
     pub(super) fn start_log_upload(&mut self, ctx: &Context, pending: PendingLogUpload) {
         if self.log_upload_in_flight {
             return;
         }
         self.log_upload_in_flight = true;
-        if pending.is_live_log {
-            self.log
-                .push_back("Log upload triggered...".to_string());
-            self.log_revision = self.log_revision.wrapping_add(1);
-        }
-        self.flash = "Uploading log to mclo.gs...".into();
+        let service = self.preferences.pastebin_service.clone();
+        let base = self.preferences.pastebin_base_url.clone();
+        self.flash = format!("Uploading log to {service}…");
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = crate::services::mclogs::upload_log(&pending.text);
+            let result = crate::services::mclogs::upload_paste(&service, &base, &pending.text);
             let _ = tx.send(Event::LogUploaded {
                 instance_id: pending.instance_id,
                 is_live_log: pending.is_live_log,
@@ -321,22 +650,33 @@ impl Launcher {
         let (base_bg, _) = Self::prism_base_colors(ui.visuals());
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
 
+        let (_, _, cb_fill) = self.editor_accent_colors(ui.visuals());
         ui.allocate_ui_with_layout(vec2(width, 26.0), Layout::left_to_right(Align::Center), |ui| {
             ui.set_width(width);
             ui.set_max_width(width);
-            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.spacing_mut().item_spacing.x = 12.0;
             let mut updating = !self.log_sink.paused();
             if ui
-                .add_enabled(
-                    owns_log || self.log_instance.is_none(),
-                    egui::Checkbox::new(&mut updating, "Keep updating"),
-                )
+                .add_enabled_ui(owns_log || self.log_instance.is_none(), |ui| {
+                    widgets::prism_checkbox_with_accent(ui, &mut updating, "Keep updating", cb_fill)
+                })
+                .inner
                 .changed()
             {
                 self.log_sink.set_paused(!updating);
             }
-            ui.checkbox(&mut self.editor_log_wrap_lines, "Wrap lines");
-            ui.checkbox(&mut self.editor_log_color_lines, "Color lines");
+            widgets::prism_checkbox_with_accent(
+                ui,
+                &mut self.editor_log_wrap_lines,
+                "Wrap lines",
+                cb_fill,
+            );
+            widgets::prism_checkbox_with_accent(
+                ui,
+                &mut self.editor_log_color_lines,
+                "Color lines",
+                cb_fill,
+            );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -348,7 +688,8 @@ impl Launcher {
                     self.log_sink.clear();
                     self.log.clear();
                     self.log_revision = self.log_sink.revision();
-                    self.editor_log_match_cursor = None;
+                    self.editor_page_state.live_log_layout.search.reset_cursor();
+                    self.editor_log_scroll_to_match = false;
                 }
                 if ui
                     .add_enabled(
@@ -358,12 +699,15 @@ impl Launcher {
                     .on_hover_text("Upload the log to the paste service configured in preferences")
                     .clicked()
                 {
+                    self.append_editor_log_line(format!("Log upload triggered at: {}", chrono::Local::now().to_rfc2822()));
                     let text = join_log_lines(self.log.iter().map(String::as_str));
                     self.editor_page_state.confirm_log_upload = Some(PendingLogUpload {
                         title: "Minecraft Log".into(),
                         text,
                         instance_id: instance.id.clone(),
                         is_live_log: true,
+                        stage: LogUploadStage::ConfirmUpload,
+                        msg_state: MessageBoxState::default(),
                     });
                 }
                 if ui
@@ -371,8 +715,9 @@ impl Launcher {
                     .on_hover_text("Copy the whole log into the clipboard")
                     .clicked()
                 {
+                    self.append_editor_log_line(format!("Clipboard copy at: {}", chrono::Local::now().to_rfc2822()));
                     let text = join_log_lines(self.log.iter().map(String::as_str));
-                    ui.ctx().copy_text(text);
+                    ui.ctx().copy_text(crate::services::mclogs::anonymize_log(&text));
                     self.flash = "Log copied to clipboard.".into();
                 }
             });
@@ -381,30 +726,15 @@ impl Launcher {
         ui.add_space(6.0);
         let log_h = (height - 26.0 - 6.0 - 6.0 - 26.0).max(80.0);
 
-        if self.editor_log_filter_cache.update(
-            &self.log,
-            self.log_revision,
-            &self.editor_log_search,
-        ) {
-            self.editor_log_match_cursor = None;
-        }
-        let match_count = if self.editor_log_search.is_empty() {
-            0
-        } else {
-            self.editor_log_filter_cache.indices.len()
+        let (first, second) = self.log.as_slices();
+        let lines = LogLines {
+            first: if has_log_lines { first } else { &[] },
+            second: if has_log_lines { second } else { &[] },
         };
-        let active_match_line = self
-            .editor_log_match_cursor
-            .and_then(|c| self.editor_log_filter_cache.indices.get(c).copied());
-
-        let levels = if self.editor_log_color_lines && has_log_lines {
-            compute_log_levels(&self.log)
-        } else {
-            Vec::new()
-        };
-
-        let scroll_id = ui.make_persistent_id(("editor_log_view", &instance.id));
-        let mut tracked_scroll = None;
+        let log_view = &mut self.editor_page_state.live_log_layout;
+        log_view.search.update(lines, self.log_revision, &self.editor_log_search);
+        let match_count = log_view.search.count();
+        let active_match = log_view.search.active().cloned();
 
         egui::Frame::new()
             .fill(base_bg)
@@ -423,54 +753,24 @@ impl Launcher {
                         );
                     });
                 } else {
-                    let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(16.0);
-                    let target_scroll_row = if self.editor_log_scroll_to_match {
-                        self.editor_log_scroll_to_match = false;
-                        active_match_line
-                    } else {
-                        None
-                    };
-                    let mut scroll_area = egui::ScrollArea::both()
-                        .id_salt(("editor_log_view_scroll", &instance.id))
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(!self.log_sink.paused() && active_match_line.is_none())
-                        .max_height((log_h - 14.0).max(40.0));
-                    if let Some(target_row) = target_scroll_row {
-                        let target_y = (target_row as f32 * row_h - (log_h - 14.0) * 0.35).max(0.0);
-                        scroll_area = scroll_area.vertical_scroll_offset(target_y);
-                    } else if self.editor_log_scroll_to_bottom {
-                        self.editor_log_scroll_to_bottom = false;
-                        let total_h = self.log.len() as f32 * row_h;
-                        scroll_area = scroll_area
-                            .vertical_scroll_offset((total_h - (log_h - 14.0)).max(0.0));
-                    }
-
-                    let out = scroll_area.show_rows(ui, row_h, self.log.len(), |ui, row_range| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        for idx in row_range {
-                            let Some(line) = self.log.get(idx) else {
-                                continue;
-                            };
-                            let lvl = levels
-                                .get(idx)
-                                .copied()
-                                .unwrap_or(minecraft::LogLevel::Unknown);
-                            render_log_line(
-                                ui,
-                                line,
-                                lvl,
-                                self.editor_log_color_lines,
-                                self.editor_log_wrap_lines,
-                                &self.editor_log_search,
-                                active_match_line == Some(idx),
-                            );
-                        }
-                    });
-                    tracked_scroll = Some((out.id, out.state, out.content_size, out.inner_rect));
+                    log_view.show(
+                        ui,
+                        ("editor_log_view_scroll", &instance.id),
+                        lines,
+                        self.log_revision,
+                        LogViewOptions {
+                            height: (log_h - 14.0).max(40.0),
+                            wrap: self.editor_log_wrap_lines,
+                            color: self.editor_log_color_lines,
+                            follow: !self.log_sink.paused() && active_match.is_none(),
+                            bottom: std::mem::take(&mut self.editor_log_scroll_to_bottom),
+                            active_match: active_match.as_ref(),
+                            jump_to_match: std::mem::take(&mut self.editor_log_scroll_to_match),
+                        },
+                    );
                 }
             });
 
-        let _ = scroll_id;
         ui.add_space(6.0);
         let (find_fwd, find_back, scroll_bottom) = render_search_footer(
             ui,
@@ -482,18 +782,16 @@ impl Launcher {
             match_count,
         );
         if find_fwd || find_back {
-            if step_find_cursor(&mut self.editor_log_match_cursor, match_count, find_back).is_some()
-            {
+            log_view.search.update(lines, self.log_revision, &self.editor_log_search);
+            if log_view.search.find(find_back) {
                 self.editor_log_scroll_to_match = true;
+                ui.ctx().request_repaint();
             }
         }
         if scroll_bottom {
-            self.editor_log_match_cursor = None;
-            if let Some((id, mut state, content_size, inner_rect)) = tracked_scroll {
-                state.offset.y = (content_size.y - inner_rect.height()).max(0.0);
-                state.store(ui.ctx(), id);
-            }
+            log_view.search.reset_cursor();
             self.editor_log_scroll_to_bottom = true;
+            ui.ctx().request_repaint();
         }
     }
 }

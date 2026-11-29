@@ -94,6 +94,7 @@ pub(super) struct NewForm {
     pub(super) loaders_loading: bool,
     pub(super) loader_request_id: u64,
     pub(super) selected_inst_dir: String,
+    pub(super) dir_unavailable_modal: Option<(String, MessageBoxState)>,
 
     // Import tab:
     pub(super) archive: Option<ArchiveInput>,
@@ -139,6 +140,7 @@ impl Default for NewForm {
             loaders_loading: false,
             loader_request_id: 0,
             selected_inst_dir: String::new(),
+            dir_unavailable_modal: None,
             archive: None,
             import_location: String::new(),
             import_error: None,
@@ -393,6 +395,10 @@ impl Launcher {
             visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, highlight_bg);
             visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
             visuals.widgets.active.corner_radius = CornerRadius::same(2);
+        }
+        let modal_open = form.dir_unavailable_modal.is_some();
+        if modal_open {
+            ui.disable();
         }
         let dialog_top = ui.cursor().top();
         let show_location = !self.preferences.additional_instance_dirs.is_empty();
@@ -675,7 +681,7 @@ impl Launcher {
                                     }
                                 }
                                 NewInstanceTab::FtbLegacy => {
-                                    form.ftb_legacy.show(ui, &self.tx, &self.store.root, &mut form.platform_search, body_height);
+                                    form.ftb_legacy.show(ui, &mut self.artwork, &self.tx, &self.store.root, &mut form.platform_search, body_height);
                                     if !form.name_customized {
                                         form.name = form.ftb_legacy.install_selection()
                                             .map(|(pack, _)| pack.name.clone()).unwrap_or_default();
@@ -795,159 +801,186 @@ impl Launcher {
         if cancel {
             return false;
         }
-        if !(ok || ready && enter) {
-            return true;
-        }
-        let mut prefs_dirty = false;
-        if self.preferences.last_new_instance_group != form.group {
-            self.preferences.last_new_instance_group.clone_from(&form.group);
-            prefs_dirty = true;
-        }
-        if self.preferences.last_used_inst_dir != form.selected_inst_dir {
-            self.preferences.last_used_inst_dir.clone_from(&form.selected_inst_dir);
-            prefs_dirty = true;
-        }
-        if prefs_dirty {
-            self.save_preferences();
-        }
-
-        if form.tab == NewInstanceTab::Import {
-            let Some(input) = form.archive.take() else {
-                return true;
-            };
-            let name = form.name.trim().to_owned();
-            let group = form.group.clone();
-            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
-            match input {
-                ArchiveInput::Local(path) => self.start_local_import(ui.ctx(), path, name, group, icon),
-                ArchiveInput::Remote(url) => self.confirm_remote_import(url, name, group, icon),
-                ArchiveInput::CurseForge { project_id, file_id } => {
-                    let name = if form.name_customized { name } else { String::new() };
-                    self.import_curseforge_link(ui.ctx(), project_id, file_id, name, group, icon);
+        let mut keep_open = true;
+        if !modal_open && (ok || ready && enter) && !ui.is_sizing_pass() {
+            let custom_dir = form.selected_inst_dir.trim();
+            if !custom_dir.is_empty() && !Path::new(custom_dir).is_dir() {
+                form.dir_unavailable_modal =
+                    Some((custom_dir.to_owned(), MessageBoxState::default()));
+            } else {
+                let mut prefs_dirty = false;
+                if self.preferences.last_new_instance_group != form.group {
+                    self.preferences.last_new_instance_group.clone_from(&form.group);
+                    prefs_dirty = true;
                 }
-                ArchiveInput::Modrinth(_) => {
-                    form.set_archive_input(input);
-                    return true;
+                if self.preferences.last_used_inst_dir != form.selected_inst_dir {
+                    self.preferences.last_used_inst_dir.clone_from(&form.selected_inst_dir);
+                    prefs_dirty = true;
+                }
+                if prefs_dirty {
+                    self.save_preferences();
+                }
+
+                if form.tab == NewInstanceTab::Import {
+                    let Some(input) = form.archive.take() else {
+                        return true;
+                    };
+                    let name = form.name.trim().to_owned();
+                    let group = form.group.clone();
+                    let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+                    match input {
+                        ArchiveInput::Local(path) => self.start_local_import(ui.ctx(), path, name, group, icon),
+                        ArchiveInput::Remote(url) => self.confirm_remote_import(url, name, group, icon),
+                        ArchiveInput::CurseForge { project_id, file_id } => {
+                            let name = if form.name_customized { name } else { String::new() };
+                            self.import_curseforge_link(ui.ctx(), project_id, file_id, name, group, icon);
+                        }
+                        ArchiveInput::Modrinth(_) => {
+                            form.set_archive_input(input);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
+                if form.tab == NewInstanceTab::Modrinth {
+                    let Some((project, version)) = form.modrinth.selection() else { return true };
+                    let name = if form.name.trim().is_empty() {
+                        project.title.clone()
+                    } else {
+                        form.name.trim().to_owned()
+                    };
+                    let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+                    let cached_icon = form.suggested_icon_image();
+                    self.start_modrinth_install(
+                        ui.ctx(), name, form.group.clone(), icon, project, version, cached_icon,
+                    );
+                    return false;
+                }
+                if form.tab == NewInstanceTab::CurseForge {
+                    let Some((project, version)) = form.flame.as_ref().ok().and_then(FlameBrowser::selected_pack) else {
+                        return true;
+                    };
+                    let name = if form.name.trim().is_empty() {
+                        project.name.clone()
+                    } else {
+                        form.name.trim().to_owned()
+                    };
+                    let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+                    let cached_icon = form.suggested_icon_image();
+                    self.start_curseforge_install(
+                        ui.ctx(), name, form.group.clone(), icon, project, version, cached_icon,
+                    );
+                    return false;
+                }
+                if form.tab == NewInstanceTab::AtLauncher {
+                    let Some((pack, release, source)) = form.atl.install_selection() else { return true };
+                    let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
+                    let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+                    let suggested_icon = form.suggested_icon_image();
+                    self.start_atlauncher_install(
+                        ui.ctx(),
+                        modpack_install::AtLauncherInstallRequest {
+                            name,
+                            group: form.group.clone(),
+                            icon,
+                            pack: pack.clone(),
+                            release: release.clone(),
+                            source: source.clone(),
+                            suggested_icon,
+                        },
+                    );
+                    return false;
+                }
+                if form.tab == NewInstanceTab::FtbAppImport {
+                    let Some(pack) = form.ftb_app.selection() else { return true };
+                    let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
+                    let icon = form.icon_customized.then(|| form.icon.clone());
+                    self.start_ftb_app_import(ui.ctx(), pack.clone(), name, form.group.clone(), icon);
+                    return false;
+                }
+                if form.tab == NewInstanceTab::Ftb {
+                    let Some((pack, release)) = form.ftb.selection() else { return true };
+                    let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
+                    let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+                    let cached_icon = form.suggested_icon_image();
+                    self.start_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), release.clone(), cached_icon);
+                    return false;
+                }
+                if form.tab == NewInstanceTab::FtbLegacy {
+                    let Some((pack, version)) = form.ftb_legacy.install_selection() else { return true };
+                    let name = if form.name.trim().is_empty() {
+                        pack.name.clone()
+                    } else {
+                        form.name.trim().to_owned()
+                    };
+                    let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+                    let cached_icon = form.suggested_icon_image();
+                    self.start_legacy_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), version.to_owned(), cached_icon);
+                    return false;
+                }
+                if form.tab == NewInstanceTab::Technic {
+                    let Some((pack, version)) = form.technic.install_selection() else { return true };
+                    let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
+                    let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
+                    let cached_icon = form.suggested_icon_image();
+                    self.start_technic_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), version.to_owned(), cached_icon);
+                    return false;
+                }
+
+                let loader = form
+                    .mod_loader
+                    .uid()
+                    .filter(|_| !form.loader_version.trim().is_empty())
+                    .map(|uid| (uid, form.loader_version.trim()));
+                let template = template.as_deref().filter(|_| form.use_instance_template);
+                let result = if custom_dir.is_empty() {
+                    self.store.create_with_loader(
+                        form.name.trim(), &form.group, form.version.trim(), &form.icon, loader, template,
+                    )
+                } else {
+                    Store::with_instances_dir(self.store.root.clone(), PathBuf::from(custom_dir)).and_then(|target_store| {
+                        target_store.create_with_loader(
+                            form.name.trim(), &form.group, form.version.trim(), &form.icon, loader, template,
+                        )
+                    })
+                };
+                match result {
+                    Ok(instance) => {
+                        self.reload();
+                        self.select(instance.id);
+                        self.flash = format!("Added {}.", instance.name);
+                        keep_open = false;
+                    }
+                    Err(error) => {
+                        self.show_error(error);
+                    }
                 }
             }
-            return false;
         }
 
-        if form.tab == NewInstanceTab::Modrinth {
-            let Some((project, version)) = form.modrinth.selection() else { return true };
-            let name = if form.name.trim().is_empty() {
-                project.title.clone()
-            } else {
-                form.name.trim().to_owned()
-            };
-            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
-            let cached_icon = form.suggested_icon_image();
-            self.start_modrinth_install(
-                ui.ctx(), name, form.group.clone(), icon, project, version, cached_icon,
-            );
-            return false;
-        }
-        if form.tab == NewInstanceTab::CurseForge {
-            let Some((project, version)) = form.flame.as_ref().ok().and_then(FlameBrowser::selected_pack) else {
-                return true;
-            };
-            let name = if form.name.trim().is_empty() {
-                project.name.clone()
-            } else {
-                form.name.trim().to_owned()
-            };
-            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
-            let cached_icon = form.suggested_icon_image();
-            self.start_curseforge_install(
-                ui.ctx(), name, form.group.clone(), icon, project, version, cached_icon,
-            );
-            return false;
-        }
-        if form.tab == NewInstanceTab::AtLauncher {
-            let Some((pack, release, source)) = form.atl.install_selection() else { return true };
-            let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
-            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
-            let suggested_icon = form.suggested_icon_image();
-            self.start_atlauncher_install(
-                ui.ctx(),
-                modpack_install::AtLauncherInstallRequest {
-                    name,
-                    group: form.group.clone(),
-                    icon,
-                    pack: pack.clone(),
-                    release: release.clone(),
-                    source: source.clone(),
-                    suggested_icon,
-                },
-            );
-            return false;
-        }
-        if form.tab == NewInstanceTab::FtbAppImport {
-            let Some(pack) = form.ftb_app.selection() else { return true };
-            let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
-            let icon = form.icon_customized.then(|| form.icon.clone());
-            self.start_ftb_app_import(ui.ctx(), pack.clone(), name, form.group.clone(), icon);
-            return false;
-        }
-        if form.tab == NewInstanceTab::Ftb {
-            let Some((pack, release)) = form.ftb.selection() else { return true };
-            let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
-            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
-            let cached_icon = form.suggested_icon_image();
-            self.start_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), release.clone(), cached_icon);
-            return false;
-        }
-        if form.tab == NewInstanceTab::FtbLegacy {
-            let Some((pack, version)) = form.ftb_legacy.install_selection() else { return true };
-            let name = if form.name.trim().is_empty() {
-                pack.name.clone()
-            } else {
-                form.name.trim().to_owned()
-            };
-            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
-            let cached_icon = form.suggested_icon_image();
-            self.start_legacy_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), version.to_owned(), cached_icon);
-            return false;
-        }
-        if form.tab == NewInstanceTab::Technic {
-            let Some((pack, version)) = form.technic.install_selection() else { return true };
-            let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
-            let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
-            let cached_icon = form.suggested_icon_image();
-            self.start_technic_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), version.to_owned(), cached_icon);
-            return false;
-        }
-
-        let loader = form
-            .mod_loader
-            .uid()
-            .filter(|_| !form.loader_version.trim().is_empty())
-            .map(|uid| (uid, form.loader_version.trim()));
-        let template = template.as_deref().filter(|_| form.use_instance_template);
-        let result = if form.selected_inst_dir.trim().is_empty() {
-            self.store.create_with_loader(
-                form.name.trim(), &form.group, form.version.trim(), &form.icon, loader, template,
+        if let Some((dir, mut msg_state)) = form.dir_unavailable_modal.take() {
+            let spec = MessageBoxSpec::warning(
+                "new-instance-directory-unavailable",
+                "Directory unavailable",
+                format!(
+                    "The instance directory \"{dir}\" is no longer accessible. Please choose another location."
+                ),
             )
-        } else {
-            let custom_dir = PathBuf::from(form.selected_inst_dir.trim());
-            Store::with_instances_dir(self.store.root.clone(), custom_dir).and_then(|target_store| {
-                target_store.create_with_loader(
-                    form.name.trim(), &form.group, form.version.trim(), &form.icon, loader, template,
-                )
-            })
-        };
-        match result {
-            Ok(instance) => {
-                self.reload();
-                self.select(instance.id);
-                self.flash = format!("Added {}.", instance.name);
-                false
-            }
-            Err(error) => {
-                self.show_error(error);
-                true
+            .with_buttons([MessageButton::ok()])
+            .with_default("ok");
+            if show_embedded_message_modal(
+                ui.ctx(),
+                &mut self.artwork,
+                &self.store.root,
+                &spec,
+                &mut msg_state,
+            ) == MessageBoxResult::Pending
+            {
+                form.dir_unavailable_modal = Some((dir, msg_state));
             }
         }
+        keep_open
     }
 
     pub(super) fn render_custom_tab(&mut self, ui: &mut Ui, form: &mut NewForm, body_height: f32) -> bool {

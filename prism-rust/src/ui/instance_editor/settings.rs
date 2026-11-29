@@ -8,7 +8,10 @@ use super::widgets::{
     settings_scroll_frame, settings_spinbox, settings_tab_bar, settings_tab_pane,
     settings_table_frame,
 };
-use super::{Dialog, EditPage, Launcher, SettingPage, spawn_request};
+use super::{
+    Dialog, EditPage, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState, MessageButton,
+    SettingPage, show_embedded_message_modal, spawn_request,
+};
 use crate::instances::Instance;
 use crate::instances::config_overrides::{
     InstanceAllSettings, MOD_LOADER_OPTIONS, instance_default_loaders, instance_world_folders,
@@ -39,10 +42,30 @@ pub(in crate::ui) struct SettingsPageState {
     env_selected: Option<usize>,
     java_test_request: Option<u64>,
     java_test_result: Option<(bool, String)>,
+    java_picker_open: bool,
+    java_32_bit_warning: Option<MessageBoxState>,
+    java_jvm_args_warning: Option<(String, String, MessageBoxState)>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(in crate::ui) java_downloader_open: bool,
     commands_unapproved: bool,
 }
 
 impl SettingsPageState {
+    pub(in crate::ui) fn select_java_runtime(&mut self, runtime: &crate::java_detector::JavaRuntime) {
+        self.draft.java.java_path = Some(runtime.path.to_string_lossy().into_owned());
+        self.draft.java.override_location = true;
+        self.java_test_request = None;
+        self.java_test_result = None;
+        self.java_32_bit_warning = (!super::runtime_is_64bit(runtime)
+            && self.draft.java.max_mb.unwrap_or(0) > 2048)
+            .then(MessageBoxState::default);
+        self.dirty_since = Some(Instant::now());
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.loaded_instance_id = None;
+    }
+
     pub(in crate::ui) fn receive_java_test(&mut self, id: u64, ok: bool, message: String) {
         if self.java_test_request == Some(id) {
             self.java_test_request = None;
@@ -51,9 +74,18 @@ impl SettingsPageState {
     }
 
     pub(in crate::ui) fn flush_pending(&mut self, store: &crate::instances::Store) -> Option<anyhow::Error> {
-        self.dirty_since.take()?;
+        self.dirty_since?;
         let inst = self.loaded_instance.as_ref()?;
-        self.draft.write_to_instance(store, inst).err()
+        match self.draft.write_to_instance(store, inst) {
+            Ok(()) => {
+                self.dirty_since = None;
+                None
+            }
+            Err(error) => {
+                self.dirty_since = Some(Instant::now());
+                Some(error)
+            }
+        }
     }
 
     fn ensure_loaded(&mut self, instance: &Instance, store: &crate::instances::Store, prefs: &super::Preferences) {
@@ -234,9 +266,11 @@ impl Launcher {
         let mut test_java_clicked = false;
         let mut save_commands_action = false;
         let mut open_java_detect = false;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let mut open_java_downloader = false;
 
         ui.spacing_mut().item_spacing.y = 0.0;
-        let tabs_h = (height - cmd_link_h - 4.0).max(120.0);
+        let tabs_h = (height - cmd_link_h - 8.0).max(120.0);
         settings_tab_bar(
             ui,
             &mut self.editor_page_state.settings_page.subtab,
@@ -251,6 +285,11 @@ impl Launcher {
         );
         let pane_h = (tabs_h - 25.0).max(100.0);
         let accounts = self.accounts.clone();
+        let skins_dir = self.configured_folder(&prefs_snapshot.skins_folder, "skins");
+        let account_faces: Vec<_> = accounts.iter().map(|account| {
+            self.artwork.account_face(ui.ctx(), &skins_dir, account)
+                .or_else(|| self.artwork.glyphs.get("steve").map(|icon| icon.id()))
+        }).collect();
         let active_account_id = prefs_snapshot.active_account.clone();
         let is_legacy_mc = is_legacy_instance(instance);
         let default_loaders = instance_default_loaders(instance);
@@ -464,17 +503,17 @@ impl Launcher {
                                         .selected_text(current_label)
                                         .width(200.0)
                                         .show_ui(ui, |ui| {
-                                            for acc in &accounts {
-                                                if ui
-                                                    .selectable_value(
+                                            for (account, face) in accounts.iter().zip(&account_faces) {
+                                                ui.horizontal(|ui| {
+                                                    if let Some(face) = face {
+                                                        ui.image((*face, vec2(16.0, 16.0)));
+                                                    }
+                                                    changed |= ui.selectable_value(
                                                         &mut state.draft.instance_account_id,
-                                                        acc.uuid.clone(),
-                                                        &acc.username,
-                                                    )
-                                                    .changed()
-                                                {
-                                                    changed = true;
-                                                }
+                                                        account.uuid.clone(),
+                                                        &account.username,
+                                                    ).changed();
+                                                });
                                             }
                                         });
                                 });
@@ -704,6 +743,10 @@ impl Launcher {
                                     {
                                         test_clicked = true;
                                     }
+                                    #[cfg(all(windows, target_arch = "x86_64"))]
+                                    if ui.button("Open Java Downloader").clicked() {
+                                        open_java_downloader = true;
+                                    }
                                 });
                                 if state.java_test_request.is_some() {
                                     ui.horizontal(|ui| {
@@ -792,15 +835,16 @@ impl Launcher {
                                     "Warn when there is not enough free memory",
                                 )
                                 .changed();
-                                if max < min {
+                                let (warning, exceeds) = memory_warning(min, max, total_memory_mib());
+                                if let Some(warning) = warning {
                                     let warn = if ui.visuals().dark_mode {
                                         Color32::from_rgb(245, 194, 17)
                                     } else {
                                         Color32::from_rgb(166, 108, 0)
                                     };
                                     ui.colored_label(
-                                        warn,
-                                        "Your maximum memory allocation is below the minimum memory allocation.",
+                                        if exceeds { ui.visuals().error_fg_color } else { warn },
+                                        warning,
                                     );
                                 }
                                 c
@@ -1216,34 +1260,242 @@ impl Launcher {
                     .java
                     .launch_overrides(),
             );
-            let id = self.start_java_test(ui.ctx(), effective);
-            self.editor_page_state.settings_page.java_test_request = Some(id);
-            self.editor_page_state.settings_page.java_test_result = None;
+            if let Some((title, msg)) = super::check_jvm_args_warning(&effective.jvm_args) {
+                self.editor_page_state.settings_page.java_jvm_args_warning = Some((
+                    title.to_owned(),
+                    msg.to_owned(),
+                    MessageBoxState::default(),
+                ));
+            } else {
+                let id = self.start_java_test(ui.ctx(), effective);
+                self.editor_page_state.settings_page.java_test_request = Some(id);
+                self.editor_page_state.settings_page.java_test_result = None;
+            }
         }
 
-        if open_global || open_java_detect {
-            if let Some(err) = self
-                .editor_page_state
-                .settings_page
-                .flush_pending(&self.store)
-            {
-                self.show_error(err);
+        if open_java_detect && !ui.is_sizing_pass() {
+            self.start_java_discovery(ui.ctx());
+            self.editor_page_state.settings_page.java_picker_open = true;
+        }
+        if self.editor_page_state.settings_page.java_picker_open {
+            let modal = egui::Modal::new(egui::Id::new("instance_java_picker")).show(ui.ctx(), |ui| {
+                ui.set_width(530.0);
+                ui.heading("Select a Java version");
+                ui.separator();
+                let mut selected = None;
+                match &self.java_discovery {
+                    super::JavaDiscovery::Finished(Ok(runtimes)) if runtimes.is_empty() => {
+                        ui.label("No Java installations were detected on this system.");
+                    }
+                    super::JavaDiscovery::Finished(Ok(runtimes)) => {
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            for runtime in runtimes {
+                                let label = format!("{} ({}) — {}", runtime.version, runtime.arch, runtime.path.display());
+                                if ui.button(label).clicked() {
+                                    selected = Some(runtime.clone());
+                                }
+                            }
+                        });
+                    }
+                    super::JavaDiscovery::Finished(Err(error)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    _ => {
+                        ui.spinner();
+                        ui.label("Detecting Java installations…");
+                    }
+                }
+                let cancel = super::widgets::dialog_buttons(ui, |ui| ui.button("Cancel").clicked());
+                (selected, cancel)
+            });
+            if let Some(runtime) = modal.inner.0 {
+                self.editor_page_state.settings_page.select_java_runtime(&runtime);
+                self.editor_page_state.settings_page.java_picker_open = false;
+                self.save_edit_page_settings();
+            } else if modal.inner.1 || super::widgets::dialog_escape(ui.ctx(), &modal) {
+                self.editor_page_state.settings_page.java_picker_open = false;
+                self.java_discovery = super::JavaDiscovery::default();
             }
-            let target_page = if open_java_detect
-                || self.editor_page_state.settings_page.subtab == SettingsSubTab::Java
+        }
+
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            if open_java_downloader && !ui.is_sizing_pass() {
+                self.editor_page_state.settings_page.java_downloader_open = true;
+                self.managed_java_install.open = true;
+            }
+            if self.editor_page_state.settings_page.java_downloader_open {
+                let modal = egui::Modal::new(egui::Id::new("instance_java_downloader")).show(ui.ctx(), |ui| {
+                    ui.set_width(400.0);
+                    self.managed_java_controls(ui);
+                });
+                if !self.managed_java_install.open || super::widgets::dialog_escape(ui.ctx(), &modal) {
+                    self.managed_java_install.close();
+                    self.editor_page_state.settings_page.java_downloader_open = false;
+                }
+            }
+        }
+
+        if let Some((title, body, mut msg_state)) =
+            self.editor_page_state.settings_page.java_jvm_args_warning.take()
+        {
+            let spec = MessageBoxSpec::warning("instance_jvm_args_warning", &title, &body)
+                .with_buttons([MessageButton::ok()])
+                .with_default("ok");
+            if show_embedded_message_modal(
+                ui.ctx(),
+                &mut self.artwork,
+                &self.store.root,
+                &spec,
+                &mut msg_state,
+            ) == MessageBoxResult::Pending
             {
+                self.editor_page_state.settings_page.java_jvm_args_warning =
+                    Some((title, body, msg_state));
+            }
+        }
+
+        if let Some(mut msg_state) = self.editor_page_state.settings_page.java_32_bit_warning.take()
+        {
+            let spec = MessageBoxSpec::warning(
+                "instance_java_bitness",
+                "Confirm Selection",
+                "You selected a 32-bit version of Java.\nThis installation does not support more than 2048MiB of RAM.\nPlease make sure that the maximum memory value is lower.",
+            )
+            .with_buttons([MessageButton::ok()])
+            .with_default("ok");
+            if show_embedded_message_modal(
+                ui.ctx(),
+                &mut self.artwork,
+                &self.store.root,
+                &spec,
+                &mut msg_state,
+            ) == MessageBoxResult::Pending
+            {
+                self.editor_page_state.settings_page.java_32_bit_warning = Some(msg_state);
+            }
+        }
+
+        if open_global && self.save_edit_page_settings() {
+            let target_page = if self.editor_page_state.settings_page.subtab == SettingsSubTab::Java {
                 SettingPage::Java
             } else {
                 SettingPage::Minecraft
             };
-            if open_java_detect {
-                self.start_java_discovery(ui.ctx());
-                self.java_subtab = super::JavaSubTab::Installations;
-            }
             self.edit_return = Some((instance.id.clone(), EditPage::Settings));
             self.settings_backup = Some(self.preferences.clone());
             self.dialog = Some(Dialog::Settings(target_page));
         }
+    }
+}
+
+fn memory_warning(minimum: u32, maximum: u32, system_mib: Option<u64>) -> (Option<&'static str>, bool) {
+    let maximum_mib = u64::from(maximum);
+    if system_mib.is_some_and(|system| maximum_mib >= system) {
+        (Some("Your maximum memory allocation exceeds your system memory capacity."), true)
+    } else if system_mib.is_some_and(|system| maximum_mib * 10 > system.saturating_mul(9)) {
+        (Some("Your maximum memory allocation is close to your system memory capacity."), false)
+    } else if maximum < minimum {
+        (Some("Your maximum memory allocation is below the minimum memory allocation."), false)
+    } else {
+        (None, false)
+    }
+}
+
+#[cfg(windows)]
+fn windows_memory_status() -> Option<windows::Win32::System::SystemInformation::MEMORYSTATUSEX> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe { GlobalMemoryStatusEx(&mut memory) }.ok()?;
+    Some(memory)
+}
+
+#[cfg(target_os = "linux")]
+fn read_meminfo_kib(key: &str) -> Option<u64> {
+    let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
+    contents
+        .lines()
+        .find_map(|line| line.strip_prefix(key))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()
+}
+
+#[cfg(target_os = "macos")]
+fn parse_vm_stat_available_mib(stdout: &str) -> Option<u64> {
+    let page_size = stdout
+        .lines()
+        .find_map(|line| {
+            let rest = line.split_once("page size of ")?.1;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })?;
+    let parse_pages = |prefix: &str| -> Option<u64> {
+        stdout.lines().find_map(|line| {
+            line.strip_prefix(prefix)?
+                .trim()
+                .trim_end_matches('.')
+                .parse::<u64>()
+                .ok()
+        })
+    };
+    let free = parse_pages("Pages free:");
+    let inactive = parse_pages("Pages inactive:");
+    if free.is_none() && inactive.is_none() {
+        return None;
+    }
+    let speculative = parse_pages("Pages speculative:").unwrap_or(0);
+    let total_pages = free.unwrap_or(0) + inactive.unwrap_or(0) + speculative;
+    Some(total_pages.saturating_mul(page_size) / (1024 * 1024))
+}
+
+pub(in crate::ui) fn total_memory_mib() -> Option<u64> {
+    static TOTAL_MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    TOTAL_MEMORY.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            Some(windows_memory_status()?.ullTotalPhys / (1024 * 1024))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            read_meminfo_kib("MemTotal:").map(|kib| kib / 1024)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let output = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+            let bytes = std::str::from_utf8(&output.stdout).ok()?.trim().parse::<u64>().ok()?;
+            Some(bytes / (1024 * 1024))
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            None
+        }
+    }).filter(|memory| *memory > 0)
+}
+
+pub(in crate::ui) fn available_memory_mib() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        Some(windows_memory_status()?.ullAvailPhys / (1024 * 1024))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        read_meminfo_kib("MemAvailable:")
+            .or_else(|| read_meminfo_kib("MemFree:"))
+            .map(|kib| kib / 1024)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/bin/vm_stat").output().ok()?;
+        let stdout = std::str::from_utf8(&output.stdout).ok()?;
+        parse_vm_stat_available_mib(stdout)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
     }
 }
 
@@ -1302,6 +1554,14 @@ fn path_relative_to(path: &std::path::Path, base: &std::path::Path) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_warnings_prioritize_system_capacity_and_use_strict_ninety_percent() {
+        assert_eq!(memory_warning(512, 1000, Some(1000)).1, true);
+        assert!(memory_warning(512, 901, Some(1000)).0.unwrap().contains("close"));
+        assert!(memory_warning(512, 900, Some(1000)).0.is_none());
+        assert!(memory_warning(800, 700, None).0.unwrap().contains("below"));
+    }
 
     #[test]
     fn computes_relative_datapack_path_within_instance() {

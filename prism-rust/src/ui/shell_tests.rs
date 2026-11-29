@@ -219,7 +219,7 @@ fn group_rename_selects_the_previous_name_and_validates_the_submitted_name() -> 
                 group_dialog_frame(&ctx, &mut launcher, vec![])
             };
             group_dialog_label(&output, expected)?;
-            group_dialog_label(&output, "Cannot rename group")?;
+            group_dialog_label(&output, &message_viewport_title("Cannot rename group"))?;
             group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
             assert!(launcher.dialog.is_none());
             group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
@@ -1956,6 +1956,8 @@ fn inline_instance_rename_edits_in_grid_without_opening_modal() -> Result<()> {
     launcher.select(instance.id.clone());
     launcher.preferences.lock_toolbars = true;
     launcher.preferences.hide_status = true;
+    // Default "Ask what to do" opens the "Rename instance folder" confirmation matching InstanceDirUpdate.cpp:80.
+    launcher.preferences.instance_renaming = "Never rename the folder".into();
 
     let mut frame = eframe::Frame::_new_kittest();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
@@ -2596,6 +2598,1848 @@ fn skin_manager_long_cape_name_truncates_inside_left_column_without_shifting_gri
     assert!(
         builder_rect.left() < 430.0,
         "Right skin grid was pushed too far right: {builder_rect:?}"
+    );
+    Ok(())
+}
+
+fn find_shape_recursive<'a, T>(
+    output: &'a egui::FullOutput,
+    matcher: &mut impl FnMut(&'a egui::Shape) -> Option<T>,
+) -> Option<T> {
+    fn visit<'a, T>(
+        shape: &'a egui::Shape,
+        matcher: &mut impl FnMut(&'a egui::Shape) -> Option<T>,
+    ) -> Option<T> {
+        if let Some(found) = matcher(shape) {
+            return Some(found);
+        }
+        if let egui::Shape::Vec(children) = shape {
+            for child in children {
+                if let Some(found) = visit(child, matcher) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    output.shapes.iter().find_map(|item| visit(&item.shape, matcher))
+}
+
+#[test]
+fn instance_delete_defaults_to_no_and_shows_warning_chrome() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Dawn 1.21.11", "", "1.21.11", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.select(instance.id);
+
+    launcher.act(&ctx, Action::Delete);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let output = group_dialog_frame(&ctx, &mut launcher, vec![]);
+
+    let caption = message_viewport_title("Confirm Deletion");
+    group_dialog_label(&output, &caption)?;
+    let expected_body = "You are about to delete \"Dawn 1.21.11\".\nThis may be permanent and will completely delete the instance.\n\nAre you sure?";
+    let body_pos = group_dialog_label(&output, expected_body)?;
+    let yes = group_dialog_label(&output, "Yes")?;
+    let no = group_dialog_label(&output, "No")?;
+    assert_eq!(yes.x > no.x, cfg!(target_os = "macos"));
+
+    let warning_fill = Color32::from_rgb(0xFF, 0xC8, 0x00);
+    let icon_rect = find_shape_recursive(&output, &mut |shape| match shape {
+        egui::Shape::Path(path) if path.fill == warning_fill => {
+            Some(path.visual_bounding_rect())
+        }
+        _ => None,
+    })
+    .context("Missing warning triangle icon")?;
+    assert!(icon_rect.right() < body_pos.x);
+
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    assert!(launcher.dialog.is_none());
+    assert_eq!(launcher.store.list()?.len(), 1);
+
+    launcher.act(&ctx, Action::Delete);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let output = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let yes = group_dialog_label(&output, "Yes")?;
+    let click = |pressed| egui::Event::PointerButton {
+        pos: yes,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(yes), click(true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(false)]);
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.store.list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn instance_delete_while_running_shows_cannot_delete_running_instance_warning() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Dawn 1.21.11", "", "1.21.11", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.select(instance.id.clone());
+    launcher.launcher_cancel = Some(Arc::new(AtomicBool::new(false)));
+    launcher.active_launch = Some(ActiveLaunchSession {
+        instance_id: instance.id,
+        started_at: None,
+        close_after_launch: false,
+        quit_after_game_stop: false,
+        show_console_on_launch: false,
+        show_console_on_error: false,
+        auto_close_console: false,
+        record_game_time: false,
+        minimized_by_launch: false,
+    });
+
+    assert!(launcher.enabled(Action::Delete));
+    launcher.act(&ctx, Action::Delete);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let output = group_dialog_frame(&ctx, &mut launcher, vec![]);
+
+    group_dialog_label(&output, &message_viewport_title("Cannot Delete Running Instance"))?;
+    group_dialog_label(
+        &output,
+        "The selected instance is currently running and cannot be deleted. Please stop the instance before attempting to delete it.",
+    )?;
+    group_dialog_label(&output, "OK")?;
+    assert!(group_dialog_label(&output, "Yes").is_err());
+
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    assert!(launcher.dialog.is_none());
+    assert_eq!(launcher.store.list()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn detached_message_dialog_formats_title_and_uses_app_icon() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+
+    assert_eq!(
+        message_viewport_title("Confirm Deletion"),
+        format!("Confirm Deletion - Prism Launcher {}", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(launcher.artwork.app_window_icon().is_some());
+
+    let spec = MessageBoxSpec::warning(
+        "delete-instance",
+        "Confirm Deletion",
+        "You are about to delete \"Dawn 1.21.11\".\nThis may be permanent and will completely delete the instance.\n\nAre you sure?",
+    )
+    .with_buttons([MessageButton::yes(), MessageButton::no()])
+    .with_default("no")
+    .with_details("Line 1\nLine 2");
+    let mut state = MessageBoxState::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let compact = detached_message_box_size(ctx, &spec, &state);
+        assert_eq!(compact.x, 430.0);
+        assert!(
+            compact.y >= 140.0 && compact.y <= 220.0,
+            "Unexpected compact height: {compact:?}"
+        );
+        state.details_expanded = true;
+        let expanded = detached_message_box_size(ctx, &spec, &state);
+        assert!(expanded.y > compact.y + 100.0);
+    });
+    Ok(())
+}
+
+#[test]
+fn error_dialog_renders_critical_icon_and_selectable_text() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+
+    launcher.show_error(anyhow::anyhow!("Failed to launch"));
+    let render = |launcher: &mut Launcher, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| launcher.show_error_dialog(ctx),
+        )
+    };
+    let _ = render(&mut launcher, vec![]);
+    let output = render(&mut launcher, vec![]);
+
+    group_dialog_label(&output, &message_viewport_title("Error"))?;
+    let body_pos = group_dialog_label(&output, "Failed to launch")?;
+    let ok_pos = group_dialog_label(&output, "OK")?;
+    assert!(group_dialog_label(&output, "Prism Launcher").is_err());
+
+    let critical_fill = Color32::from_rgb(0xE8, 0x11, 0x23);
+    assert!(
+        find_shape_recursive(&output, &mut |shape| match shape {
+            egui::Shape::Circle(circle)
+                if circle.fill == critical_fill && circle.radius >= 12.0 =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .is_some(),
+        "Missing critical error icon circle"
+    );
+
+    let hover_out = render(&mut launcher, vec![egui::Event::PointerMoved(body_pos)]);
+    assert_eq!(hover_out.platform_output.cursor_icon, egui::CursorIcon::Text);
+
+    let click = |pressed| egui::Event::PointerButton {
+        pos: ok_pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = render(&mut launcher, vec![egui::Event::PointerMoved(ok_pos), click(true)]);
+    let _ = render(&mut launcher, vec![click(false)]);
+    assert!(launcher.error.is_none());
+    assert!(launcher.error_title.is_none());
+    assert_eq!(launcher.error_icon, MessageBoxIcon::Critical);
+    assert_eq!(launcher.error_state, MessageBoxState::default());
+
+    launcher.show_error_box("Custom Warning", MessageBoxIcon::Warning, "Check settings");
+    let _ = render(&mut launcher, vec![]);
+    let custom_out = render(&mut launcher, vec![]);
+    group_dialog_label(&custom_out, &message_viewport_title("Custom Warning"))?;
+    group_dialog_label(&custom_out, "Check settings")?;
+    launcher.show_error(anyhow::anyhow!("Critical override"));
+    assert!(launcher.error_title.is_none());
+    assert_eq!(launcher.error_icon, MessageBoxIcon::Critical);
+    assert!(launcher.clear_error());
+    assert!(launcher.error.is_none());
+    Ok(())
+}
+
+#[test]
+fn download_all_without_account_shows_error_message_box() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Dawn 1.21.1", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    assert!(launcher.accounts.is_empty());
+
+    let mut page = EditPage::Version;
+    let mut notes = NotesDraft::load(&launcher.store, &instance);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0));
+    let mut render = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        assert!(launcher.edit(ui, &instance, &mut page, &mut notes, 746.0));
+                    });
+            },
+        )
+    };
+
+    let _ = render(&mut launcher, vec![]);
+    let out = render(&mut launcher, vec![]);
+    let download_all_pos = group_dialog_label(&out, "Download all")?;
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = render(
+        &mut launcher,
+        vec![
+            egui::Event::PointerMoved(download_all_pos),
+            click(download_all_pos, true),
+        ],
+    );
+    let _ = render(&mut launcher, vec![click(download_all_pos, false)]);
+    let _ = render(&mut launcher, vec![]);
+    let warning_out = render(&mut launcher, vec![]);
+
+    assert!(
+        !launcher.editor_page_state.version_page.downloading_all,
+        "DownloadAll must not launch background download when accounts is empty"
+    );
+    group_dialog_label(&warning_out, &message_viewport_title("Error"))?;
+    let body_pos = group_dialog_label(
+        &warning_out,
+        "Cannot download Minecraft or update instances unless you have at least one account added.\nPlease add a Microsoft account.",
+    )?;
+    group_dialog_label(&warning_out, "OK")?;
+    let warning_fill = Color32::from_rgb(0xFF, 0xC8, 0x00);
+    let icon_rect = find_shape_recursive(&warning_out, &mut |shape| match shape {
+        egui::Shape::Path(path) if path.fill == warning_fill => {
+            Some(path.visual_bounding_rect())
+        }
+        _ => None,
+    })
+    .context("Missing warning triangle icon")?;
+    assert!(icon_rect.right() < body_pos.x);
+
+    let _ = render(&mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    let after_ok = render(&mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    assert!(
+        group_dialog_label(
+            &after_ok,
+            "Cannot download Minecraft or update instances unless you have at least one account added.\nPlease add a Microsoft account.",
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+fn find_label_recursive(output: &egui::FullOutput, label: &str) -> Result<Pos2> {
+    find_shape_recursive(output, &mut |shape| match shape {
+        egui::Shape::Text(text) if text.galley.job.text == label => {
+            Some(text.pos + text.galley.rect.center().to_vec2())
+        }
+        _ => None,
+    })
+    .with_context(|| format!("Missing {label}"))
+}
+
+#[test]
+fn removing_account_in_settings_requires_confirmation_and_defaults_to_no() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let acc = auth::add_offline(root.path(), "Steve")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    assert_eq!(launcher.accounts.len(), 1);
+    launcher.selected_account_idx = Some(0);
+    launcher.settings_backup = Some(launcher.preferences.clone());
+    launcher.dialog = Some(Dialog::Settings(SettingPage::Accounts));
+
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let remove_pos = find_label_recursive(&out, "Remove")?;
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(remove_pos), click(remove_pos, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(remove_pos, false)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let confirm_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+
+    assert_eq!(launcher.accounts.len(), 1, "Account must not be removed before confirmation");
+    find_label_recursive(&confirm_out, &message_viewport_title("Remove account?"))?;
+    find_label_recursive(&confirm_out, "Do you really want to delete this account?")?;
+    let yes_pos = find_label_recursive(&confirm_out, "Yes")?;
+    let no_pos = find_label_recursive(&confirm_out, "No")?;
+    assert_eq!(yes_pos.x > no_pos.x, cfg!(target_os = "macos"));
+
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    let after_enter = group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    assert_eq!(launcher.accounts.len(), 1, "Enter must trigger safe No default");
+    assert!(find_label_recursive(&after_enter, "Do you really want to delete this account?").is_err());
+
+    launcher.selected_account_idx = Some(0);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let remove_pos = find_label_recursive(&out, "Remove")?;
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(remove_pos), click(remove_pos, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(remove_pos, false)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let confirm_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let yes_pos = find_label_recursive(&confirm_out, "Yes")?;
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(yes_pos), click(yes_pos, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(yes_pos, false)]);
+
+    assert!(launcher.accounts.is_empty(), "Confirming Yes must delete account");
+    assert!(launcher.preferences.active_account.is_empty());
+    let _ = acc;
+    Ok(())
+}
+
+#[test]
+fn running_instance_prompts_before_mod_update_or_version_change() -> Result<()> {
+    use std::io::Write;
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Modded Run", "", "1.21.1", "default")?;
+    fs::write(
+        instance.path.join("mmc-pack.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "formatVersion": 1,
+            "components": [
+                { "uid": "net.minecraft", "version": "1.21.1" },
+                { "uid": "net.fabricmc.fabric-loader", "version": "0.16.10" }
+            ]
+        }))?,
+    )?;
+    let mods_dir = instance.game_dir().join("mods");
+    fs::create_dir_all(mods_dir.join(".index"))?;
+    let mod_path = mods_dir.join("sodium.jar");
+    {
+        let mut jar = zip::ZipWriter::new(fs::File::create(&mod_path)?);
+        jar.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+        jar.write_all(br#"{"schemaVersion":1,"id":"sodium","name":"Sodium","version":"0.6.0"}"#)?;
+        jar.finish()?;
+    }
+    fs::write(
+        mods_dir.join(".index/sodium.pw.toml"),
+        "filename = \"sodium.jar\"\nname = \"Sodium\"\nside = \"both\"\n\n[download]\nhash-format = \"sha512\"\nhash = \"abc\"\nmode = \"url\"\nurl = \"https://example.invalid/sodium.jar\"\n\n[update.modrinth]\nmod-id = \"AANobbMI\"\nversion = \"ver1\"\n",
+    )?;
+
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.launcher_cancel = Some(Arc::new(AtomicBool::new(false)));
+    launcher.active_launch = Some(ActiveLaunchSession {
+        instance_id: instance.id.clone(),
+        started_at: None,
+        close_after_launch: false,
+        quit_after_game_stop: false,
+        show_console_on_launch: false,
+        show_console_on_error: false,
+        auto_close_console: false,
+        record_game_time: false,
+        minimized_by_launch: false,
+    });
+
+    let mut page = EditPage::Mods;
+    let mut notes = NotesDraft::load(&launcher.store, &instance);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0));
+    let mut sim_time = 1.0_f64;
+    let mut render = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        sim_time += if events.is_empty() { 1.0 } else { 0.02 };
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(sim_time),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        assert!(launcher.edit(ui, &instance, &mut page, &mut notes, 746.0));
+                    });
+            },
+        )
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    let log_out = render(&mut launcher, vec![]);
+    let mods_tab_pos = find_label_recursive(&log_out, "Mods")?;
+    let _ = render(&mut launcher, vec![egui::Event::PointerMoved(mods_tab_pos), click(mods_tab_pos, true)]);
+    let _ = render(&mut launcher, vec![click(mods_tab_pos, false)]);
+    let out = render(&mut launcher, vec![]);
+    let sodium_pos = find_label_recursive(&out, "Sodium")?;
+    let _ = render(&mut launcher, vec![egui::Event::PointerMoved(sodium_pos), click(sodium_pos, true)]);
+    let _ = render(&mut launcher, vec![click(sodium_pos, false)]);
+    let out = render(&mut launcher, vec![]);
+
+    // 1. Check for Updates while running
+    let check_pos = find_label_recursive(&out, "Check for Updates")?;
+    let _ = render(&mut launcher, vec![egui::Event::PointerMoved(check_pos), click(check_pos, true)]);
+    let _ = render(&mut launcher, vec![click(check_pos, false)]);
+    let _ = render(&mut launcher, vec![]);
+    let upd_warn = render(&mut launcher, vec![]);
+
+    assert!(launcher.editor_page_state.resource_page.update_check_request.is_none());
+    find_label_recursive(&upd_warn, &message_viewport_title("Confirm Update"))?;
+    find_label_recursive(
+        &upd_warn,
+        "Updating mods while the game is running may cause mod duplication and game crashes.\nThe old files may not be deleted as they are in use.\nAre you sure you want to do this?",
+    )?;
+    let _ = render(&mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    let after_upd_enter = render(&mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    assert!(launcher.editor_page_state.resource_page.update_check_request.is_none());
+    assert!(find_label_recursive(&after_upd_enter, &message_viewport_title("Confirm Update")).is_err());
+
+    // 2. Change Version while running
+    let change_pos = find_label_recursive(&after_upd_enter, "Change Version")?;
+    let _ = render(&mut launcher, vec![egui::Event::PointerMoved(change_pos), click(change_pos, true)]);
+    let _ = render(&mut launcher, vec![click(change_pos, false)]);
+    let _ = render(&mut launcher, vec![]);
+    let chg_warn = render(&mut launcher, vec![]);
+
+    assert!(launcher.resource_browser.is_none());
+    find_label_recursive(&chg_warn, &message_viewport_title("Confirm Change Version"))?;
+    find_label_recursive(
+        &chg_warn,
+        "Changing version of mods while the game is running may cause mod duplication and game crashes.\nThe old files may not be deleted as they are in use.\nAre you sure you want to do this?",
+    )?;
+    let _ = render(&mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    let after_chg_enter = render(&mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    assert!(launcher.resource_browser.is_none());
+    assert!(find_label_recursive(&after_chg_enter, &message_viewport_title("Confirm Change Version")).is_err());
+    Ok(())
+}
+
+#[test]
+fn skin_delete_in_use_shows_delete_error_modal() -> Result<()> {
+    use image::{ImageFormat, Rgba, RgbaImage};
+
+    let temp = tempfile::tempdir()?;
+    let store = Store::new(temp.path().to_owned())?;
+    let account = auth::add_offline(temp.path(), "SkinPlayer")?;
+    let skins_dir = temp.path().join("skins");
+    fs::create_dir_all(&skins_dir)?;
+    let mut skin_buf = std::io::Cursor::new(Vec::new());
+    RgbaImage::from_pixel(64, 64, Rgba([80, 140, 200, 255]))
+        .write_to(&mut skin_buf, ImageFormat::Png)?;
+    fs::write(skins_dir.join("ActiveSkin.png"), skin_buf.into_inner())?;
+
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.preferences.detach_dialogs = false;
+    launcher.accounts = auth::accounts(temp.path())?;
+    launcher.open_skin_manager(Some(account.uuid), false);
+    if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
+        state.active_skin_key = Some("ActiveSkin".into());
+        state.selected_key = Some("ActiveSkin".into());
+    }
+
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    // Press Delete while ActiveSkin is selected and active
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Delete, true)]);
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Delete, false)]);
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+
+    assert!(launcher.error.is_none(), "In-use delete guard must render embedded Delete error modal");
+    find_label_recursive(&out, &message_viewport_title("Delete error"))?;
+    find_label_recursive(&out, "Can not delete skin that is in use.")?;
+    find_label_recursive(&out, "OK")?;
+    Ok(())
+}
+
+#[test]
+fn resource_browser_confirm_close_defaults_to_no_and_yes_closes() -> Result<()> {
+    use super::resource_browser::{
+        BrowserAction, ResourceBrowserModal, SelectedDownload, UnifiedProject, UnifiedVersion,
+    };
+
+    let root = tempfile::tempdir()?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut artwork = Artwork::new(&ctx);
+    let (tx, _rx) = mpsc::channel();
+    let mut browser = ResourceBrowserModal::new_download(
+        crate::instances::resources::ResourceKind::Mods,
+        root.path().join("mods"),
+        "1.21.1".into(),
+        vec!["fabric".into()],
+        HashSet::new(),
+        false,
+        None,
+    );
+    browser.search_request = Request::Ready(());
+    browser.mr_categories = Request::Ready(Vec::new());
+    browser.selected_downloads.push(SelectedDownload {
+        provider: super::resource_browser::ProviderTab::Modrinth,
+        project: UnifiedProject {
+            provider: super::resource_browser::ProviderTab::Modrinth,
+            id: "mod1".into(),
+            slug: "mod1".into(),
+            title: "Test Mod".into(),
+            description: String::new(),
+            author: String::new(),
+            icon_url: None,
+            website_url: None,
+        },
+        version: UnifiedVersion {
+            id: "ver1".into(),
+            project_id: "mod1".into(),
+            name: "1.0.0".into(),
+            version_number: "1.0.0".into(),
+            version_type: "release".into(),
+            game_versions: vec!["1.21.1".into()],
+            loaders: vec!["fabric".into()],
+            changelog: None,
+            filename: "test.jar".into(),
+            size: 128,
+            download_url: None,
+            browser_download_url: None,
+            sha1: None,
+            sha512: None,
+            md5: None,
+            curseforge_file_id: None,
+            dependencies: Vec::new(),
+        },
+        target_folder: root.path().join("mods"),
+        kind: crate::instances::resources::ResourceKind::Mods,
+        enabled: true,
+    });
+
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 720.0));
+    let mut override_loaders = false;
+    let mut sim_time = 1.0_f64;
+    let mut render = |browser: &mut ResourceBrowserModal, events: Vec<egui::Event>| {
+        sim_time += if events.is_empty() { 1.0 } else { 0.02 };
+        let mut action = BrowserAction::KeepOpen;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(sim_time),
+                ..Default::default()
+            },
+            |ctx| {
+                action =
+                    browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+            },
+        );
+        (output, action)
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    let _ = render(&mut browser, vec![]);
+    let (out, _) = render(&mut browser, vec![]);
+    let cancel_pos = find_label_recursive(&out, "Cancel")?;
+    let _ = render(
+        &mut browser,
+        vec![egui::Event::PointerMoved(cancel_pos), click(cancel_pos, true)],
+    );
+    let _ = render(&mut browser, vec![click(cancel_pos, false)]);
+    let _ = render(&mut browser, vec![]);
+    let (confirm, action) = render(&mut browser, vec![]);
+    assert!(matches!(action, BrowserAction::KeepOpen));
+    find_label_recursive(&confirm, &message_viewport_title("Confirmation Needed"))?;
+    find_label_recursive(
+        &confirm,
+        "You have 1 selected resources.\nAre you sure you want to close this dialog?",
+    )?;
+    find_label_recursive(&confirm, "Yes")?;
+    find_label_recursive(&confirm, "No")?;
+
+    // Enter triggers default ("no"): dismisses confirmation while keeping browser open
+    let _ = render(&mut browser, vec![group_dialog_key(egui::Key::Enter, true)]);
+    let _ = render(&mut browser, vec![group_dialog_key(egui::Key::Enter, false)]);
+    let (after_enter, action) = render(&mut browser, vec![]);
+    assert!(matches!(action, BrowserAction::KeepOpen));
+    assert!(find_label_recursive(&after_enter, &message_viewport_title("Confirmation Needed")).is_err());
+
+    // Cancel again, then click Yes -> BrowserAction::Close
+    let cancel_pos = find_label_recursive(&after_enter, "Cancel")?;
+    let _ = render(
+        &mut browser,
+        vec![egui::Event::PointerMoved(cancel_pos), click(cancel_pos, true)],
+    );
+    let _ = render(&mut browser, vec![click(cancel_pos, false)]);
+    let _ = render(&mut browser, vec![]);
+    let (confirm, _) = render(&mut browser, vec![]);
+    let yes_pos = find_label_recursive(&confirm, "Yes")?;
+    let _ = render(
+        &mut browser,
+        vec![egui::Event::PointerMoved(yes_pos), click(yes_pos, true)],
+    );
+    let (_, action) = render(&mut browser, vec![click(yes_pos, false)]);
+    assert!(matches!(action, BrowserAction::Close));
+    Ok(())
+}
+
+#[test]
+fn modpack_install_confirm_remote_and_selecting_warning_and_update_successful() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.preferences.detach_dialogs = false;
+
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 680.0));
+    let render = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                launcher.show_modpack_install(ctx);
+                launcher.show_error_dialog(ctx);
+            },
+        )
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    // 1. ConfirmRemote uses standard message modal ("Download" / "Cancel")
+    launcher.confirm_remote_import(
+        "https://example.invalid/pack.mrpack".parse()?,
+        "Remote Pack".into(),
+        String::new(),
+        String::new(),
+    );
+    let _ = render(&mut launcher, vec![]);
+    let remote_out = render(&mut launcher, vec![]);
+    find_label_recursive(&remote_out, &message_viewport_title("Remote Pack"))?;
+    find_label_recursive(&remote_out, "Download and import a modpack from example.invalid?")?;
+    find_label_recursive(&remote_out, "Download")?;
+    let cancel_pos = find_label_recursive(&remote_out, "Cancel")?;
+    let _ = render(
+        &mut launcher,
+        vec![egui::Event::PointerMoved(cancel_pos), click(cancel_pos, true)],
+    );
+    let _ = render(&mut launcher, vec![click(cancel_pos, false)]);
+    assert!(launcher.modpack_install.is_none());
+    assert_eq!(launcher.flash, "Modpack installation cancelled.");
+
+    // 2. Selecting with untrusted overrides paints warning icon (36x36)
+    let mut mrpack_buf = std::io::Cursor::new(Vec::new());
+    {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(&mut mrpack_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("modrinth.index.json", opts)?;
+        zip.write_all(br#"{"formatVersion":1,"game":"minecraft","versionId":"1.0","name":"Untrusted Pack","dependencies":{"minecraft":"1.21.1"},"files":[]}"#)?;
+        zip.start_file("overrides/mods/bundled.jar", opts)?;
+        zip.write_all(b"override")?;
+        zip.finish()?;
+    }
+    let mrpack_path = root.path().join("untrusted.mrpack");
+    fs::write(&mrpack_path, mrpack_buf.into_inner())?;
+    let inst = launcher.store.create("Updated Pack", "", "1.21.1", "default")?;
+    launcher.start_modrinth_update(
+        &ctx,
+        super::modpack_install::ModrinthUpdate {
+            instance: inst.clone(),
+            project_id: "proj".into(),
+            source: super::modpack_install::ModrinthUpdateSource::File(mrpack_path),
+            keep_saves: true,
+            allow_missing_index: true,
+        },
+    );
+    let mut select_out = render(&mut launcher, vec![]);
+    for _ in 0..100 {
+        launcher.events(&ctx);
+        select_out = render(&mut launcher, vec![]);
+        if find_label_recursive(&select_out, "Trust and install").is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    find_label_recursive(&select_out, "Trust and install")?;
+    let warning_fill = Color32::from_rgb(0xFF, 0xC8, 0x00);
+    let icon_rect = find_shape_recursive(&select_out, &mut |shape| match shape {
+        egui::Shape::Path(path) if path.fill == warning_fill => Some(path.visual_bounding_rect()),
+        _ => None,
+    })
+    .context("Missing warning triangle on untrusted modpack selection")?;
+    assert!(icon_rect.width() >= 24.0 && icon_rect.height() >= 24.0);
+
+    // 3. Updating finishes with Information "Update Successful" error box
+    launcher.finish_modpack_install(Ok(inst));
+    let _ = render(&mut launcher, vec![]);
+    let ok_out = render(&mut launcher, vec![]);
+    find_label_recursive(&ok_out, &message_viewport_title("Update Successful"))?;
+    find_label_recursive(&ok_out, "The instance updated successfully.")?;
+    let info_fill = Color32::from_rgb(0x00, 0x78, 0xD4);
+    assert!(
+        find_shape_recursive(&ok_out, &mut |shape| match shape {
+            egui::Shape::Circle(c) if c.fill == info_fill => Some(()),
+            _ => None,
+        })
+        .is_some(),
+        "Update Successful must display Information icon"
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_java_test_results_profiler_check_and_pinned_java_modals() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.preferences.detach_dialogs = false;
+    launcher.settings_backup = Some(launcher.preferences.clone());
+    launcher.dialog = Some(Dialog::Settings(SettingPage::Java));
+
+    // 1. JavaTestFinished success & failure show notice modal while Settings is active
+    launcher.java_test_request = Some(77);
+    let _ = launcher.tx.send(Event::JavaTestFinished(77, true, "Java 21 OK".into()));
+    launcher.events(&ctx);
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let ok_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&ok_out, &message_viewport_title("Java test success"))?;
+    find_label_recursive(&ok_out, "Java 21 OK")?;
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+
+    launcher.java_test_request = Some(78);
+    let _ = launcher.tx.send(Event::JavaTestFinished(78, false, "Exited 1".into()));
+    launcher.events(&ctx);
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let fail_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&fail_out, &message_viewport_title("Java test failure"))?;
+    find_label_recursive(&fail_out, "Exited 1")?;
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+
+    // 2. Profiler setup check error modal
+    launcher.preferences.jprofiler_path = root.path().join("missing-jprofiler").to_string_lossy().into();
+    launcher.check_profiler_setup("JProfiler");
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let prof_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&prof_out, &message_viewport_title("Error"))?;
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+
+    // 3. Settings OK with unresolvable pinned Java paths opens Pinned Java Installations modal
+    launcher
+        .preferences
+        .pinned_java_paths
+        .insert("21".into(), root.path().join("no-such-java").to_string_lossy().into());
+    let settings_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let ok_btn = find_label_recursive(&settings_out, "OK")?;
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = group_dialog_frame(
+        &ctx,
+        &mut launcher,
+        vec![egui::Event::PointerMoved(ok_btn), click(ok_btn, true)],
+    );
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![click(ok_btn, false)]);
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let pinned_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&pinned_out, &message_viewport_title("Pinned Java Installations"))?;
+    Ok(())
+}
+
+#[test]
+fn managed_pack_invalid_url_shows_critical_error_box() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Managed Fixture", "", "1.21.1", "default")?;
+    let cfg_path = instance.path.join("instance.cfg");
+    let mut cfg = fs::read_to_string(&cfg_path)?;
+    cfg.push_str("\nManagedPack=true\nManagedPackType=modrinth\nManagedPackID=fixture\n");
+    fs::write(cfg_path, cfg)?;
+
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.preferences.detach_dialogs = false;
+    launcher.managed_pack = super::ManagedPackEditor::open(&instance)?;
+
+    let mut page = EditPage::ManagedPack;
+    let mut notes = NotesDraft::load(&launcher.store, &instance);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0));
+    let mut sim_time = 1.0_f64;
+    let mut render = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        sim_time += if events.is_empty() { 1.0 } else { 0.02 };
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(sim_time),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        assert!(launcher.edit(ui, &instance, &mut page, &mut notes, 746.0));
+                    });
+                launcher.show_error_dialog(ctx);
+            },
+        )
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    let _ = render(&mut launcher, vec![]);
+    let out = render(&mut launcher, vec![]);
+    let url_btn = find_label_recursive(&out, "Update From URL")?;
+    let _ = render(&mut launcher, vec![egui::Event::PointerMoved(url_btn), click(url_btn, true)]);
+    let _ = render(&mut launcher, vec![click(url_btn, false)]);
+    let url_out = render(&mut launcher, vec![]);
+    let hint_pos = find_label_recursive(&url_out, "https://…")?;
+    let _ = render(&mut launcher, vec![egui::Event::PointerMoved(hint_pos), click(hint_pos, true)]);
+    let _ = render(
+        &mut launcher,
+        vec![
+            click(hint_pos, false),
+            egui::Event::Text("not-a-valid-url".into()),
+        ],
+    );
+    let filled_out = render(&mut launcher, vec![]);
+    let cont_pos = find_label_recursive(&filled_out, "Continue")?;
+    let _ = render(&mut launcher, vec![egui::Event::PointerMoved(cont_pos), click(cont_pos, true)]);
+    let _ = render(&mut launcher, vec![click(cont_pos, false)]);
+    let _ = render(&mut launcher, vec![]);
+    let err_out = render(&mut launcher, vec![]);
+
+    find_label_recursive(&err_out, &message_viewport_title("Invalid URL"))?;
+    find_label_recursive(&err_out, "Please enter a valid HTTP(S) URL.")?;
+    let crit_fill = Color32::from_rgb(0xE8, 0x11, 0x23);
+    assert!(
+        find_shape_recursive(&err_out, &mut |shape| match shape {
+            egui::Shape::Circle(c) if c.fill == crit_fill => Some(()),
+            _ => None,
+        })
+        .is_some(),
+        "Invalid URL must use Critical icon"
+    );
+    Ok(())
+}
+
+#[test]
+fn kill_action_prompts_before_cancelling_launch() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let _instance = store.create("Running Pack", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let cancel = Arc::new(AtomicBool::new(false));
+    launcher.launcher_cancel = Some(cancel.clone());
+
+    launcher.act(&ctx, Action::Kill);
+    assert!(
+        !cancel.load(Ordering::Relaxed),
+        "Action::Kill must prompt before cancelling the launch"
+    );
+
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&out, &message_viewport_title("Kill Minecraft?"))?;
+    find_label_recursive(
+        &out,
+        "This can cause the instance to get corrupted and should only be used if Minecraft is frozen for some reason",
+    )?;
+    let yes_pos = find_label_recursive(&out, "Yes")?;
+    let no_pos = find_label_recursive(&out, "No")?;
+    assert_eq!(yes_pos.x > no_pos.x, cfg!(target_os = "macos"));
+
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(no_pos), click(no_pos, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(no_pos, false)]);
+    assert!(launcher.dialog.is_none());
+    assert!(!cancel.load(Ordering::Relaxed), "Clicking No must not cancel");
+
+    launcher.act(&ctx, Action::Kill);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    assert!(launcher.dialog.is_none());
+    assert!(cancel.load(Ordering::Relaxed), "Default Yes on Enter must cancel");
+    assert_eq!(launcher.flash, "Stopping Minecraft…");
+    Ok(())
+}
+
+#[test]
+fn launch_without_accounts_shows_no_accounts_prompt() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("No Account Pack", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    assert!(launcher.accounts.is_empty());
+
+    launcher.launch(&ctx, instance.clone());
+    assert!(!launcher.test_launch_started());
+
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&out, &message_viewport_title("No Accounts"))?;
+    find_label_recursive(
+        &out,
+        "In order to play Minecraft, you must have at least one Microsoft account which owns Minecraft logged in. Would you like to open the account manager to add an account now?",
+    )?;
+    let info_fill = Color32::from_rgb(0x00, 0x78, 0xD4);
+    assert!(
+        find_shape_recursive(&out, &mut |shape| match shape {
+            egui::Shape::Circle(c) if c.fill == info_fill => Some(()),
+            _ => None,
+        })
+        .is_some(),
+        "No Accounts prompt must display Information icon"
+    );
+    let no_pos = find_label_recursive(&out, "No")?;
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(no_pos), click(no_pos, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(no_pos, false)]);
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.settings_backup.is_none());
+    assert!(!launcher.test_launch_started());
+
+    launcher.launch(&ctx, instance);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    assert!(matches!(launcher.dialog, Some(Dialog::Settings(SettingPage::Accounts))));
+    assert!(launcher.settings_backup.is_some());
+    assert!(!launcher.test_launch_started());
+    Ok(())
+}
+
+#[test]
+fn rename_instance_folder_ask_what_to_do_updates_preference_when_remember_checked() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Old Name", "GroupA", "1.21.1", "default")?;
+    store.set_group_icon("GroupA", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.select(instance.id.clone());
+    launcher.preferences.applied_instance_commands.insert(
+        instance.id.clone(),
+        LaunchCommands {
+            pre_launch: "echo ok".into(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(launcher.preferences.instance_renaming, "Ask what to do");
+
+    assert!(launcher.apply_text(Action::Rename, &instance, "New Name"));
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&out, &message_viewport_title("Rename instance folder"))?;
+    find_label_recursive(
+        &out,
+        "Would you also like to rename the instance folder?\n\nOld name: Old Name\nNew name: New Name",
+    )?;
+    let remember_pos = find_label_recursive(&out, "Remember my choice")?;
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    group_dialog_frame(
+        &ctx,
+        &mut launcher,
+        vec![egui::Event::PointerMoved(remember_pos), click(remember_pos, true)],
+    );
+    let after_check = group_dialog_frame(&ctx, &mut launcher, vec![click(remember_pos, false)]);
+    let yes_pos = find_label_recursive(&after_check, "Yes")?;
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(yes_pos), click(yes_pos, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(yes_pos, false)]);
+
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.store.instances_dir().join("New Name").is_dir());
+    assert!(!launcher.store.instances_dir().join("Old Name").exists());
+    assert_eq!(launcher.preferences.instance_renaming, "Always rename the folder");
+    assert_eq!(launcher.selected.as_deref(), Some("New Name"));
+    assert_eq!(
+        launcher.instances.iter().find(|i| i.id == "New Name").map(|i| i.group.as_str()),
+        Some("GroupA")
+    );
+    assert_eq!(launcher.group_icons.get("GroupA").map(String::as_str), Some("grass"));
+    assert!(launcher.preferences.applied_instance_commands.contains_key("New Name"));
+    assert!(!launcher.preferences.applied_instance_commands.contains_key("Old Name"));
+    Ok(())
+}
+
+#[test]
+fn broken_instance_edit_shows_instance_not_editable_critical_dialog() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Broken Pack", "", "1.21.1", "default")?;
+    // An instance missing mmc-pack.json loads in the grid ("too old" / incomplete)
+    // and must be rejected as non-editable when Action::Edit is triggered.
+    fs::remove_file(instance.path.join("mmc-pack.json"))?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.select(instance.id.clone());
+
+    launcher.act(&ctx, Action::Edit);
+    assert!(!matches!(launcher.dialog, Some(Dialog::Edit(..))));
+
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&out, &message_viewport_title("Instance not editable"))?;
+    find_label_recursive(
+        &out,
+        "This instance is not editable. It may be broken, invalid, or too old. Check logs for details.",
+    )?;
+    let crit_fill = Color32::from_rgb(0xE8, 0x11, 0x23);
+    assert!(
+        find_shape_recursive(&out, &mut |shape| match shape {
+            egui::Shape::Circle(c) if c.fill == crit_fill => Some(()),
+            _ => None,
+        })
+        .is_some(),
+        "Instance not editable must display Critical icon"
+    );
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    assert!(launcher.dialog.is_none());
+
+    // Corrupting mmc-pack.json after startup also blocks editing cleanly.
+    fs::write(instance.path.join("mmc-pack.json"), "{broken json")?;
+    launcher.act(&ctx, Action::Edit);
+    assert!(matches!(launcher.dialog, Some(Dialog::Message(_))));
+    Ok(())
+}
+
+#[test]
+fn clear_metadata_cache_while_running_shows_warning() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let meta_dir = store.root.join("meta");
+    fs::create_dir_all(&meta_dir)?;
+    let marker = meta_dir.join("marker.txt");
+    fs::write(&marker, "keep")?;
+
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.preferences.show_menu_bar = false;
+    launcher.launcher_cancel = Some(Arc::new(AtomicBool::new(false)));
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+    let mut render = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| launcher.update(ctx, &mut frame),
+        )
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    let _ = render(&mut launcher, vec![]);
+    let out = render(&mut launcher, vec![]);
+    let help_pos = find_label_recursive(&out, "Help")?;
+    let _ = render(&mut launcher, vec![egui::Event::PointerMoved(help_pos), click(help_pos, true)]);
+    let _ = render(&mut launcher, vec![click(help_pos, false)]);
+    let menu_out = render(&mut launcher, vec![]);
+    let clear_pos = find_label_recursive(&menu_out, "Clear Metadata Cache")?;
+    let _ = render(&mut launcher, vec![egui::Event::PointerMoved(clear_pos), click(clear_pos, true)]);
+    let _ = render(&mut launcher, vec![click(clear_pos, false)]);
+    let _ = render(&mut launcher, vec![]);
+    let warn_out = render(&mut launcher, vec![]);
+
+    assert!(marker.is_file(), "Metadata cache must not be deleted while running");
+    assert!(launcher.error.is_none(), "Running warning must use Dialog::Message, not error field");
+    find_label_recursive(&warn_out, &message_viewport_title("Error"))?;
+    find_label_recursive(
+        &warn_out,
+        "Wait for Minecraft to finish before clearing the metadata cache.",
+    )?;
+    let warning_fill = Color32::from_rgb(0xFF, 0xC8, 0x00);
+    assert!(
+        find_shape_recursive(&warn_out, &mut |shape| match shape {
+            egui::Shape::Path(path) if path.fill == warning_fill => Some(()),
+            _ => None,
+        })
+        .is_some(),
+        "Clear Metadata Cache running guard must display Warning icon"
+    );
+    Ok(())
+}
+
+#[test]
+fn new_instance_unavailable_directory_shows_directory_unavailable_warning() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let missing_dir = root.path().join("removed-inst-dir");
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+
+    let mut form = NewForm {
+        version: "1.21.1".into(),
+        name: "Custom Dir Test".into(),
+        name_customized: true,
+        selected_inst_dir: missing_dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 650.0));
+    let render = |launcher: &mut Launcher, form: &mut NewForm, events: Vec<egui::Event>| {
+        let mut keep_open = true;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    keep_open = launcher.new_instance(ui, form, 555.0);
+                });
+            },
+        );
+        (output, keep_open)
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    let _ = render(&mut launcher, &mut form, vec![]);
+    let (out, keep_open) = render(&mut launcher, &mut form, vec![]);
+    assert!(keep_open);
+    let ok_pos = find_label_recursive(&out, "OK")?;
+    let _ = render(
+        &mut launcher,
+        &mut form,
+        vec![egui::Event::PointerMoved(ok_pos), click(ok_pos, true)],
+    );
+    let (_, keep_open) = render(&mut launcher, &mut form, vec![click(ok_pos, false)]);
+    assert!(keep_open, "NewInstance dialog must remain open on unavailable directory");
+    let _ = render(&mut launcher, &mut form, vec![]);
+    let (warn_out, _) = render(&mut launcher, &mut form, vec![]);
+
+    find_label_recursive(&warn_out, &message_viewport_title("Directory unavailable"))?;
+    let expected = format!(
+        "The instance directory \"{}\" is no longer accessible. Please choose another location.",
+        missing_dir.display()
+    );
+    find_label_recursive(&warn_out, &expected)?;
+    Ok(())
+}
+
+#[test]
+fn restore_failure_shows_failed_to_undo_trashing_instance_warning() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Trashed Pack", "", "1.21.1", "default")?;
+    store.delete(&instance)?;
+    let trash_root = store.instances_dir().join(".prism-rust-trash");
+    for entry in fs::read_dir(&trash_root)? {
+        let cfg = entry?.path().join("instance").join("instance.cfg");
+        if cfg.exists() {
+            fs::remove_file(cfg)?;
+        }
+    }
+
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+
+    launcher.act(&ctx, Action::Restore);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&out, &message_viewport_title("Failed to undo trashing instance"))?;
+    find_label_recursive(
+        &out,
+        "Some instances and shortcuts could not be restored.\nPlease check your trashbin to manually restore them.",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn low_free_memory_launch_warning_respects_preference_and_choice() -> Result<()> {
+    assert!(matches!(
+        check_memory_pressure(4096, Some(2000), Some(16384), true),
+        Some(MemoryPressureKind::LowFreeMemory {
+            allocated_mib: 4096,
+            free_mib: 2000,
+            total_mib: 16384,
+        })
+    ));
+    assert!(check_memory_pressure(4096, Some(2000), Some(16384), false).is_none());
+    assert!(check_memory_pressure(4096, Some(0), Some(16384), true).is_none());
+    assert!(check_memory_pressure(4096, None, Some(16384), true).is_none());
+    assert!(check_memory_pressure(2000, Some(2000), Some(16384), true).is_none());
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Memory Test", "", "1.21.1", "default")?;
+    let acc = auth::add_offline(root.path(), "Steve")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.load_accounts();
+    launcher.preferences.active_account = acc.uuid;
+    launcher.preferences.max_mb = Some(1_048_576);
+    launcher.preferences.min_mb = Some(512);
+    launcher.preferences.warn_low_memory = true;
+    launcher.preferences.custom_commands_enabled = true;
+    launcher.preferences.pre_load_cmd = "missing-test-hook".into();
+
+    launcher.launch(&ctx, instance.clone());
+    assert!(!launcher.test_launch_started());
+
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&out, &message_viewport_title("Low free memory"))?;
+    let warning_fill = Color32::from_rgb(0xFF, 0xC8, 0x00);
+    assert!(
+        find_shape_recursive(&out, &mut |shape| match shape {
+            egui::Shape::Path(path) if path.fill == warning_fill => Some(()),
+            _ => None,
+        })
+        .is_some(),
+        "Low free memory must display Warning icon"
+    );
+    assert!(
+        find_shape_recursive(&out, &mut |shape| match shape {
+            egui::Shape::Text(text)
+                if text.galley.job.text.contains("Maximum allocated: 1048576 MiB")
+                    && text
+                        .galley
+                        .job
+                        .text
+                        .contains("Launch anyway? This may cause slowdowns in the game and your system.") =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .is_some(),
+        "Missing Low free memory body text"
+    );
+
+    // Enter triggers default ("no") and aborts launch cleanly without spawning thread
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    assert!(launcher.dialog.is_none());
+    assert!(!launcher.test_launch_started());
+
+    // Re-launch and click Yes -> proceeds to spawn prepared launch
+    launcher.launch(&ctx, instance.clone());
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let yes_pos = find_label_recursive(&out, "Yes")?;
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(yes_pos), click(yes_pos, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(yes_pos, false)]);
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.test_launch_started());
+    launcher.test_cancel_and_wait_launch();
+
+    // Per-instance LowMemWarning=false override suppresses warning even when global warn_low_memory=true
+    let cfg_path = instance.path.join("instance.cfg");
+    let mut cfg = fs::read_to_string(&cfg_path)?;
+    cfg.push_str("OverrideMemory=true\nMaxMemAlloc=1048576\nLowMemWarning=false\n");
+    fs::write(&cfg_path, cfg)?;
+    launcher.launch(&ctx, instance);
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.test_launch_started());
+    launcher.test_cancel_and_wait_launch();
+    Ok(())
+}
+
+#[test]
+fn shortcut_creation_shows_create_shortcut_information_dialog() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shortcut_dir = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Shortcut Pack", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+
+    let request = ShortcutRequest {
+        name: "Shortcut Pack".into(),
+        icon: "default".into(),
+        destination: ShortcutDestination::Other,
+        target: None,
+        profile: None,
+    };
+    let dest = shortcut_dir.path().join(shortcut::file_name(&request.name));
+    launcher.create_instance_shortcut_at(&dest, &instance, &request)?;
+    assert!(dest.exists());
+
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&out, &message_viewport_title("Create Shortcut"))?;
+    find_label_recursive(&out, "Shortcut created successfully!")?;
+    let info_fill = Color32::from_rgb(0x00, 0x78, 0xD4);
+    assert!(
+        find_shape_recursive(&out, &mut |shape| match shape {
+            egui::Shape::Circle(c) if c.fill == info_fill => Some(()),
+            _ => None,
+        })
+        .is_some(),
+        "Create Shortcut confirmation must display Information icon"
+    );
+    Ok(())
+}
+
+#[test]
+fn rename_instance_folder_guards_conflict_and_running_and_remember_no() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let first = store.create("First", "", "1.21.1", "default")?;
+    let _existing = store.create("Taken", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+
+    // 1. Folder conflict -> "Cannot rename instance"
+    assert!(launcher.apply_text(Action::Rename, &first, "Taken"));
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let conflict_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&conflict_out, &message_viewport_title("Cannot rename instance"))?;
+    assert!(launcher.store.instances_dir().join(&first.id).is_dir());
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+
+    // 2. Running -> "Cannot rename instance folder"
+    let renamed_first = launcher.instances.iter().find(|i| i.id == first.id).unwrap().clone();
+    launcher.launcher_cancel = Some(Arc::new(AtomicBool::new(false)));
+    launcher.active_launch = Some(ActiveLaunchSession {
+        instance_id: renamed_first.id.clone(),
+        started_at: None,
+        close_after_launch: false,
+        quit_after_game_stop: false,
+        show_console_on_launch: false,
+        show_console_on_error: false,
+        auto_close_console: false,
+        record_game_time: false,
+        minimized_by_launch: false,
+    });
+    assert!(launcher.apply_text(Action::Rename, &renamed_first, "Running Rename"));
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let running_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&running_out, &message_viewport_title("Cannot rename instance folder"))?;
+    find_label_recursive(
+        &running_out,
+        "The instance folder cannot be renamed while the instance is running.\n\nOnly the instance name will be changed. The folder will keep its current name.",
+    )?;
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+
+    // 3. Stopped + Ask what to do + Remember my choice + No -> "Never rename the folder"
+    launcher.active_launch = None;
+    launcher.launcher_cancel = None;
+    let renamed_first = launcher.instances.iter().find(|i| i.id == first.id).unwrap().clone();
+    assert!(launcher.apply_text(Action::Rename, &renamed_first, "Final Name"));
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let ask_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let remember_pos = find_label_recursive(&ask_out, "Remember my choice")?;
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(remember_pos), click(remember_pos, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(remember_pos, false)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+
+    assert_eq!(launcher.preferences.instance_renaming, "Never rename the folder");
+    assert!(launcher.store.instances_dir().join(&first.id).is_dir());
+    assert!(!launcher.store.instances_dir().join("Final Name").exists());
+    Ok(())
+}
+
+#[test]
+fn rename_instance_folder_escape_and_close_do_not_save_remember_choice() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Original", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    assert_eq!(launcher.preferences.instance_renaming, "Ask what to do");
+
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    // 1. Check "Remember my choice" + press Escape -> preference stays "Ask what to do", folder untouched
+    assert!(launcher.apply_text(Action::Rename, &instance, "Escaped Name"));
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let ask_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let remember_pos = find_label_recursive(&ask_out, "Remember my choice")?;
+    group_dialog_frame(
+        &ctx,
+        &mut launcher,
+        vec![egui::Event::PointerMoved(remember_pos), click(remember_pos, true)],
+    );
+    group_dialog_frame(&ctx, &mut launcher, vec![click(remember_pos, false)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Escape, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Escape, false)]);
+
+    assert!(launcher.dialog.is_none());
+    assert_eq!(
+        launcher.preferences.instance_renaming,
+        "Ask what to do",
+        "Escape must not save 'Never rename the folder'"
+    );
+    assert!(launcher.store.instances_dir().join(&instance.id).is_dir());
+    assert!(!launcher.store.instances_dir().join("Escaped Name").exists());
+
+    // 2. Check "Remember my choice" + click embedded caption [×] -> preference stays "Ask what to do", folder untouched
+    let updated_instance = launcher.instances.iter().find(|i| i.id == instance.id).unwrap().clone();
+    assert!(launcher.apply_text(Action::Rename, &updated_instance, "Closed Name"));
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let ask_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let remember_pos = find_label_recursive(&ask_out, "Remember my choice")?;
+    group_dialog_frame(
+        &ctx,
+        &mut launcher,
+        vec![egui::Event::PointerMoved(remember_pos), click(remember_pos, true)],
+    );
+    let after_check = group_dialog_frame(&ctx, &mut launcher, vec![click(remember_pos, false)]);
+    let modal_rect = find_shape_recursive(&after_check, &mut |shape| match shape {
+        egui::Shape::Rect(rect)
+            if rect.rect.width() >= 400.0
+                && rect.rect.height() >= 100.0
+                && rect.corner_radius == CornerRadius::same(8) =>
+        {
+            Some(rect.rect)
+        }
+        _ => None,
+    })
+    .context("Missing embedded message modal rect")?;
+    let close_pos = pos2(modal_rect.right() - 18.0, modal_rect.top() + 16.0);
+    let hover_out = group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(close_pos)]);
+    let hover_red = Color32::from_rgb(0xE8, 0x11, 0x23);
+    assert!(
+        find_shape_recursive(&hover_out, &mut |shape| match shape {
+            egui::Shape::Rect(rect) if rect.fill == hover_red && rect.rect.contains(close_pos) => Some(()),
+            _ => None,
+        })
+        .is_some(),
+        "Expected caption close button hover fill at {close_pos:?}"
+    );
+    group_dialog_frame(&ctx, &mut launcher, vec![click(close_pos, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(close_pos, false)]);
+
+    assert!(launcher.dialog.is_none());
+    assert_eq!(
+        launcher.preferences.instance_renaming,
+        "Ask what to do",
+        "Clicking caption close must not save 'Never rename the folder'"
+    );
+    assert!(launcher.store.instances_dir().join(&instance.id).is_dir());
+    assert!(!launcher.store.instances_dir().join("Closed Name").exists());
+    Ok(())
+}
+
+#[test]
+fn launch_with_no_default_account_shows_no_default_account_prompt() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("No Default Account Pack", "", "1.21.1", "default")?;
+    let _acc = auth::add_offline(root.path(), "Steve")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    assert!(!launcher.accounts.is_empty());
+    launcher.set_active_account(String::new());
+    assert!(launcher.preferences.active_account.is_empty());
+
+    launcher.launch(&ctx, instance.clone());
+    assert!(!launcher.test_launch_started());
+
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&out, &message_viewport_title("No Default Account"))?;
+    assert!(
+        find_label_recursive(&out, &message_viewport_title("No Accounts")).is_err(),
+        "Logged-in account with No Default Account must not report No Accounts"
+    );
+    find_label_recursive(
+        &out,
+        "No default account is selected for launch. Would you like to open the account manager to select an account now?",
+    )?;
+    let info_fill = Color32::from_rgb(0x00, 0x78, 0xD4);
+    assert!(
+        find_shape_recursive(&out, &mut |shape| match shape {
+            egui::Shape::Circle(c) if c.fill == info_fill => Some(()),
+            _ => None,
+        })
+        .is_some(),
+        "No Default Account prompt must display Information icon"
+    );
+
+    let no_pos = find_label_recursive(&out, "No")?;
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(no_pos), click(no_pos, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(no_pos, false)]);
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.settings_backup.is_none());
+    assert!(!launcher.test_launch_started());
+
+    launcher.launch(&ctx, instance);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    assert!(matches!(launcher.dialog, Some(Dialog::Settings(SettingPage::Accounts))));
+    assert!(launcher.settings_backup.is_some());
+    assert!(!launcher.test_launch_started());
+    Ok(())
+}
+
+#[test]
+fn kill_from_edit_dialog_persists_unsaved_settings_edits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Edit Kill Fixture", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.select(instance.id.clone());
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    launcher.launcher_cancel = Some(cancel.clone());
+    launcher.active_launch = Some(ActiveLaunchSession {
+        instance_id: instance.id.clone(),
+        started_at: None,
+        close_after_launch: false,
+        quit_after_game_stop: false,
+        show_console_on_launch: false,
+        show_console_on_error: false,
+        auto_close_console: false,
+        record_game_time: false,
+        minimized_by_launch: false,
+    });
+    launcher.selected_editor = Some(instance.id.clone());
+    launcher.dialog = Some(Dialog::Edit(
+        instance.clone(),
+        EditPage::Log,
+        NotesDraft::load(&launcher.store, &instance),
+    ));
+
+    let render_edit_frame = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                launcher.show_dialog(ctx);
+            },
+        )
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let click_label = |launcher: &mut Launcher, out: &egui::FullOutput, label: &str| -> Result<egui::FullOutput> {
+        let pos = find_label_recursive(out, label)?;
+        let hover_out = render_edit_frame(launcher, vec![egui::Event::PointerMoved(pos)]);
+        let pos = find_label_recursive(&hover_out, label).unwrap_or(pos);
+        let _ = render_edit_frame(launcher, vec![click(pos, true)]);
+        let _ = render_edit_frame(launcher, vec![click(pos, false)]);
+        Ok(render_edit_frame(launcher, vec![]))
+    };
+
+    let _ = render_edit_frame(&mut launcher, vec![]);
+    let out = render_edit_frame(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &out, "Settings")?;
+    let settings_out = render_edit_frame(&mut launcher, vec![]);
+
+    // Enable Global Data Packs and type a debounced Folder Path edit that hasn't flushed yet.
+    let dp_out = click_label(&mut launcher, &settings_out, "Global Data Packs")?;
+    let cfg_enabled = fs::read_to_string(instance.path.join("instance.cfg"))?;
+    assert!(
+        cfg_enabled.contains("GlobalDataPacksEnabled=true"),
+        "Clicking Global Data Packs header must enable override, got:\n{cfg_enabled}"
+    );
+    let _ = click_label(&mut launcher, &dp_out, "datapacks")?;
+    let edited_out = render_edit_frame(&mut launcher, vec![egui::Event::Text("unsaved_packs".into())]);
+
+    let cfg_before = fs::read_to_string(instance.path.join("instance.cfg"))?;
+    assert!(
+        !cfg_before.contains("GlobalDataPacksPath=unsaved_packs"),
+        "Debounced edit should still be pending before Kill"
+    );
+
+    // 1. Click footer Kill button -> cancel with No -> setting must be saved to disk and preserved.
+    let _ = click_label(&mut launcher, &edited_out, "Kill")?;
+    let kill_out = render_edit_frame(&mut launcher, vec![]);
+    find_label_recursive(&kill_out, &message_viewport_title("Kill Minecraft?"))?;
+    let resumed_out = click_label(&mut launcher, &kill_out, "No")?;
+
+    assert!(!cancel.load(Ordering::Relaxed));
+    let cfg_after_cancel = fs::read_to_string(instance.path.join("instance.cfg"))?;
+    assert!(
+        cfg_after_cancel.contains("GlobalDataPacksPath=unsaved_packs"),
+        "Cancelling Kill from Dialog::Edit must preserve unsaved settings edits, got:\n{cfg_after_cancel}"
+    );
+    assert!(matches!(launcher.dialog, Some(Dialog::Edit(..))));
+
+    // 2. Re-open Settings tab (confirming persisted text reloads), edit again, and press Ctrl+K -> confirm Yes.
+    let _ = click_label(&mut launcher, &resumed_out, "Settings")?;
+    let settings_again_out = render_edit_frame(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &settings_again_out, "unsaved_packs")?;
+    let _ = render_edit_frame(&mut launcher, vec![egui::Event::Text("replaced_packs".into())]);
+    let cfg_before_ctrl_k = fs::read_to_string(instance.path.join("instance.cfg"))?;
+    assert!(
+        !cfg_before_ctrl_k.contains("GlobalDataPacksPath=replaced_packs"),
+        "Second debounced edit should still be pending before Ctrl+K"
+    );
+    let _ = render_edit_frame(
+        &mut launcher,
+        vec![
+            egui::Event::Key {
+                key: egui::Key::K,
+                physical_key: Some(egui::Key::K),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+            egui::Event::Key {
+                key: egui::Key::K,
+                physical_key: Some(egui::Key::K),
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+        ],
+    );
+    let _ = render_edit_frame(&mut launcher, vec![]);
+    let kill2_out = render_edit_frame(&mut launcher, vec![]);
+    find_label_recursive(&kill2_out, &message_viewport_title("Kill Minecraft?"))?;
+    render_edit_frame(&mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    render_edit_frame(&mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+
+    assert!(cancel.load(Ordering::Relaxed));
+    let cfg_after_confirm = fs::read_to_string(instance.path.join("instance.cfg"))?;
+    assert!(
+        cfg_after_confirm.contains("GlobalDataPacksPath=replaced_packs"),
+        "Confirming Ctrl+K Kill from Dialog::Edit must preserve unsaved settings edits, got:\n{cfg_after_confirm}"
+    );
+    Ok(())
+}
+
+#[test]
+fn launch_from_edit_low_memory_yes_clears_edit_return() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("LowMem Edit Launch", "", "1.21.1", "default")?;
+    let acc = auth::add_offline(root.path(), "Steve")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.load_accounts();
+    launcher.preferences.active_account = acc.uuid;
+    launcher.preferences.max_mb = Some(1_048_576);
+    launcher.preferences.min_mb = Some(512);
+    launcher.preferences.warn_low_memory = true;
+    launcher.preferences.show_console_on_launch = true;
+    launcher.preferences.custom_commands_enabled = true;
+    launcher.preferences.pre_load_cmd = "missing-test-hook".into();
+
+    launcher.selected_editor = Some(instance.id.clone());
+    launcher.dialog = Some(Dialog::Edit(
+        instance.clone(),
+        EditPage::Settings,
+        NotesDraft::load(&launcher.store, &instance),
+    ));
+
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let edit_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let launch_pos = find_label_recursive(&edit_out, "Launch")?;
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(launch_pos), click(launch_pos, true)]);
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![click(launch_pos, false)]);
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let warn_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&warn_out, &message_viewport_title("Low free memory"))?;
+
+    let yes_pos = find_label_recursive(&warn_out, "Yes")?;
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(yes_pos), click(yes_pos, true)]);
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![click(yes_pos, false)]);
+
+    assert!(launcher.test_launch_started());
+    assert!(matches!(launcher.dialog, Some(Dialog::Edit(_, EditPage::Log, _))));
+    assert!(
+        launcher.edit_return.is_none(),
+        "open_edit_log must clear stale edit_return so closing another dialog later does not reopen old editor page"
+    );
+    launcher.test_cancel_and_wait_launch();
+
+    assert!(launcher.request_close_dialog(&ctx));
+    assert!(launcher.dialog.is_none());
+
+    launcher.settings_backup = Some(launcher.preferences.clone());
+    launcher.dialog = Some(Dialog::Settings(SettingPage::Minecraft));
+    assert!(launcher.request_close_dialog(&ctx));
+    assert!(
+        launcher.dialog.is_none(),
+        "Closing Settings after LowMem->Yes->Log must not reopen old EditPage::Settings"
     );
     Ok(())
 }

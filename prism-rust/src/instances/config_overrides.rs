@@ -431,6 +431,9 @@ impl InstanceAllSettings {
         if self.java.override_location {
             let path = self.java.java_path.as_deref().unwrap_or("");
             ensure!(!path.contains('\0'), "Invalid NUL in JavaPath");
+            if ini.get("JavaPath").as_deref().unwrap_or_default() != path {
+                ini.set("AutomaticJava", "false");
+            }
             ini.set("JavaPath", path);
             ini.set(
                 "IgnoreJavaCompatibility",

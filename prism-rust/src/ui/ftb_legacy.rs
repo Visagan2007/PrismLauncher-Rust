@@ -8,7 +8,10 @@ use crate::ftb_legacy::{self, LegacyFtbKind, LegacyFtbLists, LegacyFtbPack, Lega
 use super::browser_ui::{CachedIcon, IconCache, insert_icon_request};
 use super::managed_pack::plain_html;
 use super::modpack_browser::{Request, spawn_request};
-use super::{Event, Result, Ui, egui, mpsc};
+use super::{
+    Artwork, Event, MessageBoxResult, MessageBoxSpec, MessageBoxState, MessageButton, Result, Ui,
+    egui, mpsc, show_embedded_message_modal,
+};
 
 pub(super) enum LegacyFtbBrowserEvent {
     Catalog(u64, Result<LegacyFtbLists>),
@@ -43,6 +46,7 @@ enum PrivateDialog {
     Remove {
         code: String,
         pack_name: Option<String>,
+        msg_state: MessageBoxState,
     },
 }
 
@@ -118,6 +122,7 @@ impl LegacyFtbBrowser {
                             self.private_dialog = Some(PrivateDialog::Remove {
                                 code: code.clone(),
                                 pack_name: None,
+                                msg_state: MessageBoxState::default(),
                             });
                         }
                     }
@@ -138,6 +143,7 @@ impl LegacyFtbBrowser {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
+        artwork: &mut Artwork,
         tx: &mpsc::Sender<Event>,
         root: &Path,
         query: &mut String,
@@ -196,7 +202,7 @@ impl LegacyFtbBrowser {
             self.selected = None;
             self.release = 0;
         }
-        let mut artwork = Vec::new();
+        let mut pending_icons = Vec::new();
         let mut retry_catalog = false;
         let panes = super::browser_ui::split_pane_layout(ui, false);
         let selected = &mut self.selected;
@@ -260,7 +266,7 @@ impl LegacyFtbBrowser {
                         }
                         if ui.is_rect_visible(row.rect) && !pack.logo.is_empty() {
                             if !self.icons.contains_key(&pack.logo) {
-                                artwork.push((*pack).clone());
+                                pending_icons.push((*pack).clone());
                             } else {
                                 let _ = self.icons.get(&pack.logo);
                             }
@@ -353,11 +359,11 @@ impl LegacyFtbBrowser {
                 .values()
                 .filter(|request| matches!(request, Request::Loading(_)))
                 .count();
-            for pack in artwork.into_iter().take(4_usize.saturating_sub(active)) {
+            for pack in pending_icons.into_iter().take(4_usize.saturating_sub(active)) {
                 self.load_icon(ui.ctx(), tx, pack);
             }
         }
-        self.show_private_dialog(ui, tx, root);
+        self.show_private_dialog(ui, artwork, tx, root);
     }
 
     fn load_icon(&mut self, ctx: &egui::Context, tx: &mpsc::Sender<Event>, pack: LegacyFtbPack) {
@@ -439,6 +445,7 @@ impl LegacyFtbBrowser {
                 self.private_dialog = Some(PrivateDialog::Remove {
                     code,
                     pack_name: Some(pack_name),
+                    msg_state: MessageBoxState::default(),
                 });
             }
             if self
@@ -471,6 +478,7 @@ impl LegacyFtbBrowser {
                         self.private_dialog = Some(PrivateDialog::Remove {
                             code,
                             pack_name: None,
+                            msg_state: MessageBoxState::default(),
                         });
                     }
                 })
@@ -478,67 +486,88 @@ impl LegacyFtbBrowser {
         }
     }
 
-    fn show_private_dialog(&mut self, ui: &mut Ui, tx: &mpsc::Sender<Event>, root: &Path) {
+    fn show_private_dialog(
+        &mut self,
+        ui: &mut Ui,
+        artwork: &mut Artwork,
+        tx: &mpsc::Sender<Event>,
+        root: &Path,
+    ) {
         let Some(mut dialog) = self.private_dialog.take() else {
             return;
         };
-        let modal =
-            egui::Modal::new(egui::Id::new("legacy_ftb_private_code")).show(ui.ctx(), |ui| {
-                let (can_accept, enter) = match &mut dialog {
-                    PrivateDialog::Add(code) => {
+        match &mut dialog {
+            PrivateDialog::Remove {
+                code,
+                pack_name,
+                msg_state,
+            } => {
+                let question = match pack_name {
+                    Some(name) => format!("Are you sure you want to remove pack {name}?"),
+                    None => {
+                        "Remove this saved code for the private pack that failed to load?".into()
+                    }
+                };
+                let spec = MessageBoxSpec::question(
+                    "legacy_ftb_private_code",
+                    "Remove pack",
+                    question,
+                )
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("no");
+                match show_embedded_message_modal(ui.ctx(), artwork, root, &spec, msg_state) {
+                    MessageBoxResult::Pending => {
+                        self.private_dialog = Some(dialog);
+                    }
+                    MessageBoxResult::Triggered("yes") => {
+                        let code = code.clone();
+                        self.private_action_error =
+                            self.remove_code(root, &code).err().map(|e| format!("{e:#}"));
+                    }
+                    MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {
+                        self.private_action_error = None;
+                    }
+                }
+            }
+            PrivateDialog::Add(code) => {
+                let modal = egui::Modal::new(egui::Id::new("legacy_ftb_private_code")).show(
+                    ui.ctx(),
+                    |ui| {
                         ui.heading("Add FTB pack");
                         ui.label("Enter pack code:");
                         let response = ui.add(egui::TextEdit::singleline(code).password(true));
-                        (
-                            !code.trim().is_empty(),
-                            response.lost_focus()
-                                && ui.input(|input| input.key_pressed(egui::Key::Enter)),
-                        )
-                    }
-                    PrivateDialog::Remove { pack_name, .. } => {
-                        ui.heading("Remove pack");
-                        let question = match pack_name {
-                            Some(name) => format!("Are you sure you want to remove pack {name}?"),
-                            None => {
-                                "Remove this saved code for the private pack that failed to load?"
-                                    .into()
-                            }
-                        };
-                        ui.label(question);
-                        (true, false)
-                    }
-                };
-                if let Some(error) = &self.private_action_error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-                super::dialog_buttons(ui, |ui| {
-                    let button = if matches!(dialog, PrivateDialog::Add(_)) {
-                        "OK"
-                    } else {
-                        "Remove"
+                        let can_accept = !code.trim().is_empty();
+                        let enter = response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if let Some(error) = &self.private_action_error {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
+                        }
+                        super::dialog_buttons(ui, |ui| {
+                            (
+                                ui.add_enabled(can_accept, egui::Button::new("OK"))
+                                    .clicked()
+                                    || (can_accept && enter),
+                                ui.button("Cancel").clicked(),
+                            )
+                        })
+                    },
+                );
+                let (accept, cancel) = modal.inner;
+                if accept {
+                    let result = match &dialog {
+                        PrivateDialog::Add(code) => self.add_code(ui.ctx(), tx, root, code.trim()),
+                        PrivateDialog::Remove { .. } => unreachable!(),
                     };
-                    (
-                        ui.add_enabled(can_accept, egui::Button::new(button))
-                            .clicked()
-                            || (can_accept && enter),
-                        ui.button("Cancel").clicked(),
-                    )
-                })
-            });
-        let (accept, cancel) = modal.inner;
-        if accept {
-            let result = match &dialog {
-                PrivateDialog::Add(code) => self.add_code(ui.ctx(), tx, root, code.trim()),
-                PrivateDialog::Remove { code, .. } => self.remove_code(root, code),
-            };
-            self.private_action_error = result.err().map(|error| format!("{error:#}"));
-            if self.private_action_error.is_some() {
-                self.private_dialog = Some(dialog);
+                    self.private_action_error = result.err().map(|error| format!("{error:#}"));
+                    if self.private_action_error.is_some() {
+                        self.private_dialog = Some(dialog);
+                    }
+                } else if !cancel && !modal.should_close() {
+                    self.private_dialog = Some(dialog);
+                } else {
+                    self.private_action_error = None;
+                }
             }
-        } else if !cancel && !modal.should_close() {
-            self.private_dialog = Some(dialog);
-        } else {
-            self.private_action_error = None;
         }
     }
 
@@ -720,6 +749,115 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn remove_pack_modal_defaults_to_no_and_yes_deletes_saved_code() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        ftb_legacy::write_private_codes(root.path(), &BTreeSet::from(["secret-code".into()]))?;
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut artwork = Artwork::new(&ctx);
+        let (tx, _rx) = mpsc::channel();
+        let pack = fixture_pack("secret-code");
+        let mut browser = LegacyFtbBrowser {
+            catalog: Request::Ready(ftb_legacy::LegacyFtbLists {
+                public: Vec::new(),
+                third_party: Vec::new(),
+            }),
+            active: LegacyFtbKind::Private,
+            saved_codes_loaded: true,
+            selected: Some(SelectedPack::new(&pack)),
+            private_packs: vec![pack],
+            ..LegacyFtbBrowser::default()
+        };
+        browser
+            .private_requests
+            .insert("secret-code".into(), Request::Ready(()));
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut sim_time = 1.0_f64;
+        let mut render = |browser: &mut LegacyFtbBrowser, events: Vec<egui::Event>| {
+            sim_time += if events.is_empty() { 1.0 } else { 0.02 };
+            let mut query = String::new();
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    time: Some(sim_time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        browser.show(ui, &mut artwork, &tx, root.path(), &mut query, 520.0);
+                    });
+                },
+            )
+        };
+        let label_pos = |out: &egui::FullOutput, needle: &str| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+        };
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let key = |k, pressed| egui::Event::Key {
+            key: k,
+            physical_key: Some(k),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let _ = render(&mut browser, vec![]);
+        let out = render(&mut browser, vec![]);
+        let remove_pos = label_pos(&out, "Remove Pack").expect("Missing Remove Pack button");
+        let _ = render(
+            &mut browser,
+            vec![egui::Event::PointerMoved(remove_pos), click(remove_pos, true)],
+        );
+        let _ = render(&mut browser, vec![click(remove_pos, false)]);
+        let _ = render(&mut browser, vec![]);
+        let confirm = render(&mut browser, vec![]);
+        assert!(label_pos(&confirm, "Are you sure you want to remove pack Fixture pack?").is_some());
+        assert!(label_pos(&confirm, "Yes").is_some());
+        assert!(label_pos(&confirm, "No").is_some());
+
+        // Default button is No: Enter dismisses modal without deleting saved code
+        let _ = render(&mut browser, vec![key(egui::Key::Enter, true)]);
+        let _ = render(&mut browser, vec![key(egui::Key::Enter, false)]);
+        let after_enter = render(&mut browser, vec![]);
+        assert!(label_pos(&after_enter, "Are you sure you want to remove pack Fixture pack?").is_none());
+        assert_eq!(
+            ftb_legacy::read_private_codes(root.path())?,
+            BTreeSet::from(["secret-code".into()])
+        );
+
+        // Clicking Remove Pack then Yes deletes saved code
+        let remove_pos = label_pos(&after_enter, "Remove Pack").expect("Missing Remove Pack button");
+        let _ = render(
+            &mut browser,
+            vec![egui::Event::PointerMoved(remove_pos), click(remove_pos, true)],
+        );
+        let _ = render(&mut browser, vec![click(remove_pos, false)]);
+        let _ = render(&mut browser, vec![]);
+        let confirm = render(&mut browser, vec![]);
+        let yes_pos = label_pos(&confirm, "Yes").expect("Missing Yes button");
+        let _ = render(
+            &mut browser,
+            vec![egui::Event::PointerMoved(yes_pos), click(yes_pos, true)],
+        );
+        let _ = render(&mut browser, vec![click(yes_pos, false)]);
+        assert!(ftb_legacy::read_private_codes(root.path())?.is_empty());
+        assert!(browser.private_packs.is_empty());
+        Ok(())
     }
 
     fn fixture_pack(code: &str) -> LegacyFtbPack {

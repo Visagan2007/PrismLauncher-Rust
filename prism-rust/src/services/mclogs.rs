@@ -55,54 +55,114 @@ pub fn anonymize_log(log: &str) -> String {
 
 /// Uploads log text to mclo.gs, returning the shareable URL
 pub fn upload_log(log_text: &str) -> Result<String> {
+    upload_paste("mclo.gs", "", log_text)
+}
+
+pub(crate) fn upload_paste(service: &str, base_url: &str, log_text: &str) -> Result<String> {
     if log_text.trim().is_empty() {
         bail!("Cannot upload an empty log.");
     }
 
-    let api_url = crate::build_config::endpoints::mclogs_api();
-    let parsed = Url::parse(&api_url).context("Invalid mclo.gs API URL")?;
-    validate_mclogs_url(&parsed)?;
+    let (default_base, path) = match service {
+        "0x0.st" | "nullpointer" => ("https://0x0.st", ""),
+        "hastebin" => ("https://hst.sh", "/documents"),
+        "paste.gg" => ("https://paste.gg", "/api/v1/pastes"),
+        "mclo.gs" => ("https://api.mclo.gs", "/1/log"),
+        _ => bail!("Unknown paste service: {service}"),
+    };
+    let configured_base = base_url.trim().trim_end_matches('/');
+    let base = if configured_base.is_empty() { default_base } else { configured_base };
+    let endpoint = match service {
+        "mclo.gs" if base == default_base => crate::build_config::endpoints::mclogs_api(),
+        "paste.gg" if base == default_base => "https://api.paste.gg/v1/pastes".to_owned(),
+        _ => format!("{base}{path}"),
+    };
+    let endpoint = Url::parse(&endpoint).context("Invalid paste service URL")?;
+    validate_paste_url(&endpoint)?;
 
-    let sanitized = anonymize_log(log_text);
-    let client = crate::system::http::api_client()?;
-
-    let resp = client
-        .post(parsed)
-        .form(&[("content", &sanitized)])
-        .send()
-        .context("Failed to send log to mclo.gs API")?;
-
-    if !resp.status().is_success() {
-        bail!("mclo.gs API returned HTTP status {}", resp.status());
+    let log = anonymize_log(log_text);
+    let request = crate::system::http::api_client()?.post(endpoint);
+    let request = match service {
+        "0x0.st" | "nullpointer" => request.multipart(
+            reqwest::blocking::multipart::Form::new().part(
+                "file",
+                reqwest::blocking::multipart::Part::text(log)
+                    .file_name("log.txt")
+                    .mime_str("text/plain")?,
+            ),
+        ),
+        "hastebin" => request.header(reqwest::header::CONTENT_TYPE, "text/plain").body(log),
+        "paste.gg" => request.json(&serde_json::json!({
+            "expires": (chrono::Utc::now() + chrono::Days::new(100)).to_rfc3339(),
+            "files": [{"name": "log.txt", "content": {"format": "text", "value": log}}],
+        })),
+        _ => request.form(&[("content", log)]),
+    };
+    let response = request.send().with_context(|| format!("Upload log to {service}"))?;
+    if !response.status().is_success() {
+        bail!("{service} returned HTTP status {}", response.status());
     }
-
-    let body = crate::system::http::read_limited_bytes(resp, MCLOGS_RESPONSE_LIMIT, None)
-        .context("Failed to read mclo.gs response body")?;
-    let result: McLogsResponse =
-        serde_json::from_slice(&body).context("Failed to parse mclo.gs JSON response")?;
-
-    if !result.success {
-        let err = result.error.unwrap_or_else(|| "Unknown error".into());
-        bail!("mclo.gs upload rejected: {err}");
-    }
-
-    result.url.context("mclo.gs response did not include a URL")
+    let body = crate::system::http::read_limited_bytes(response, MCLOGS_RESPONSE_LIMIT, None)
+        .with_context(|| format!("Read response from {service}"))?;
+    parse_paste_response(service, base, &body)
 }
 
-fn validate_mclogs_url(url: &Url) -> Result<()> {
+fn parse_paste_response(service: &str, base: &str, body: &[u8]) -> Result<String> {
+    let link = match service {
+        "0x0.st" | "nullpointer" => std::str::from_utf8(body)?.trim().to_owned(),
+        "hastebin" => {
+            let payload: serde_json::Value = serde_json::from_slice(body)?;
+            let key = payload["key"].as_str().filter(|key| !key.is_empty()).context("Missing paste key")?;
+            format!("{base}/{key}")
+        }
+        "paste.gg" => {
+            let payload: serde_json::Value = serde_json::from_slice(body)?;
+            ensure!(payload["status"] == "success", "paste.gg upload rejected: {}", payload["message"]);
+            let id = payload["result"]["id"].as_str().filter(|id| !id.is_empty()).context("Missing paste ID")?;
+            format!("{base}/p/anonymous/{id}")
+        }
+        _ => {
+            let result: McLogsResponse = serde_json::from_slice(body).context("Invalid mclo.gs response")?;
+            ensure!(result.success, "mclo.gs upload rejected: {}", result.error.as_deref().unwrap_or("Unknown error"));
+            result.url.context("mclo.gs response did not include a URL")?
+        }
+    };
+    let parsed = Url::parse(&link).context("Invalid paste URL returned by service")?;
+    validate_paste_url(&parsed)?;
+    Ok(link)
+}
+
+fn validate_paste_url(url: &Url) -> Result<()> {
     let is_https = url.scheme() == "https";
     #[cfg(test)]
     let is_loopback = url.scheme() == "http"
         && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     #[cfg(not(test))]
     let is_loopback = false;
-    ensure!(is_https || is_loopback, "mclo.gs API URL must use HTTPS");
+    ensure!(is_https || is_loopback, "Paste service URL must use HTTPS");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_paste_urls_for_each_provider() -> Result<()> {
+        assert_eq!(parse_paste_response("0x0.st", "https://0x0.st", b"https://0x0.st/log\n")?, "https://0x0.st/log");
+        assert_eq!(parse_paste_response("hastebin", "https://paste.example", br#"{"key":"sample"}"#)?, "https://paste.example/sample");
+        assert_eq!(
+            parse_paste_response("paste.gg", "https://paste.gg", br#"{"status":"success","result":{"id":"abc"}}"#)?,
+            "https://paste.gg/p/anonymous/abc",
+        );
+        assert_eq!(
+            parse_paste_response("mclo.gs", "https://api.mclo.gs", br#"{"success":true,"url":"https://mclo.gs/abc"}"#)?,
+            "https://mclo.gs/abc",
+        );
+        assert!(parse_paste_response("mclo.gs", "https://api.mclo.gs", br#"{"success":false,"error":"Denied"}"#).is_err());
+        assert!(parse_paste_response("0x0.st", "https://0x0.st", b"file:///tmp/log").is_err());
+        Ok(())
+    }
 
     #[test]
     fn anonymizes_sensitive_paths_and_tokens() {

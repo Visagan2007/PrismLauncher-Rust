@@ -8,6 +8,11 @@ mod launch;
 mod legacy_applet;
 mod legacy_lwjgl;
 mod library_order;
+pub(crate) mod profiler;
+
+pub(crate) fn supports_demo(version: &str) -> bool {
+    library_order::compare_versions(version, "1.3.1").is_ge()
+}
 mod loaders;
 mod log_format;
 pub(crate) mod models;

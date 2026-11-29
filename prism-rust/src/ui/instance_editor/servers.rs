@@ -1,12 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant, SystemTime};
 
-use eframe::egui::{self, Align, Color32, Context, Id, Layout, Sense, Ui, pos2, vec2};
+use eframe::egui::{self, Align, Color32, Context, Layout, Sense, Ui, pos2, vec2};
 
 use super::widgets;
-use super::{Event, IO_CACHE_TTL, Launcher};
+use super::{
+    Event, IO_CACHE_TTL, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
+    MessageButton, show_embedded_message_modal,
+};
 use crate::instances::{
     Instance,
     servers_dat::{AcceptTextures, ServerEntry, ServersFile, decode_server_icon, load_servers_dat, save_servers_dat},
@@ -30,29 +36,98 @@ pub(in crate::ui) struct ServersPageState {
     last_mtime: Option<SystemTime>,
     file: ServersFile,
     load_error: Option<String>,
-    selected_row: Option<usize>,
+    selected_rows: BTreeSet<usize>,
+    selection_anchor: Option<usize>,
+    current_row: Option<usize>,
     dirty_since: Option<Instant>,
     icon_cache: HashMap<String, Option<egui::TextureHandle>>,
     ping_request_id: u64,
+    ping_cancel: Option<ServerPingBatch>,
+    address_changed: bool,
     pings: HashMap<usize, PingState>,
-    confirm_remove: Option<(usize, String)>,
+    confirm_remove: Option<(Vec<usize>, String, MessageBoxState)>,
+    save_error: Option<String>,
 }
 
-impl Drop for ServersPageState {
+#[derive(Clone, Copy)]
+enum ServerAction {
+    Add,
+    Remove,
+    Move(isize),
+    Join,
+    Refresh,
+}
+
+struct ServerPingBatch(Arc<AtomicBool>);
+
+impl Drop for ServerPingBatch {
     fn drop(&mut self) {
-        self.flush_pending();
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
 impl ServersPageState {
-    pub(in crate::ui) fn flush_pending(&mut self) {
-        if self.dirty_since.take().is_some()
-            && let Some(path) = &self.loaded_path
-        {
-            if save_servers_dat(path, &self.file).is_ok() {
+    pub(in crate::ui) fn flush_pending(&mut self) -> bool {
+        if self.dirty_since.is_none() {
+            return true;
+        }
+        let Some(path) = &self.loaded_path else {
+            return true;
+        };
+        match save_servers_dat(path, &self.file) {
+            Ok(()) => {
+                self.dirty_since = None;
+                self.save_error = None;
                 self.last_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                true
+            }
+            Err(error) => {
+                self.dirty_since = Some(Instant::now());
+                self.save_error = Some(format!("{error:#}"));
+                false
             }
         }
+    }
+
+    pub(in crate::ui) fn save_error(&self) -> Option<&str> {
+        self.save_error.as_deref()
+    }
+
+    fn single_selection(&self) -> Option<usize> {
+        if self.selected_rows.len() == 1 {
+            self.selected_rows.first().copied()
+        } else {
+            None
+        }
+    }
+
+    fn select(&mut self, row: usize, modifiers: egui::Modifiers) {
+        let toggle = modifiers.command || modifiers.ctrl;
+        self.current_row = Some(row);
+        if modifiers.shift && let Some(anchor) = self.selection_anchor {
+            if !toggle {
+                self.selected_rows.clear();
+            }
+            self.selected_rows.extend(anchor.min(row)..=anchor.max(row));
+        } else {
+            self.selection_anchor = Some(row);
+            if !toggle {
+                self.selected_rows.clear();
+            }
+            if !toggle || !self.selected_rows.remove(&row) {
+                self.selected_rows.insert(row);
+            }
+        }
+    }
+
+    fn remove_selected(&mut self, rows: &[usize]) {
+        for &row in rows.iter().rev() {
+            self.file.servers.remove(row);
+        }
+        self.selected_rows.clear();
+        self.current_row = None;
+        self.selection_anchor = None;
+        self.dirty_since = Some(Instant::now());
     }
 
     pub(in crate::ui) fn apply_ping_result(
@@ -79,12 +154,18 @@ impl ServersPageState {
     fn ensure_loaded(&mut self, instance_id: &str, servers_path: &Path) -> bool {
         let same_path = self.loaded_path.as_deref() == Some(servers_path);
         if !same_path {
-            self.flush_pending();
+            if !self.flush_pending() {
+                return false;
+            }
             self.loaded_instance_id = Some(instance_id.to_owned());
             self.loaded_path = Some(servers_path.to_path_buf());
-            self.selected_row = None;
+            self.selected_rows.clear();
+            self.current_row = None;
+            self.selection_anchor = None;
             self.icon_cache.clear();
             self.pings.clear();
+            self.ping_cancel = None;
+            self.address_changed = false;
             self.reload_from_disk(servers_path);
             return true;
         }
@@ -101,18 +182,22 @@ impl ServersPageState {
 
     fn reload_from_disk(&mut self, servers_path: &Path) {
         self.last_mtime = std::fs::metadata(servers_path).and_then(|m| m.modified()).ok();
+        self.confirm_remove = None;
         match load_servers_dat(servers_path) {
             Ok(file) => {
+                if self.file != file {
+                    self.selected_rows.clear();
+                    self.current_row = None;
+                    self.selection_anchor = None;
+                }
                 self.file = file;
                 self.load_error = None;
-                if let Some(sel) = self.selected_row
-                    && sel >= self.file.servers.len()
-                {
-                    self.selected_row = self.file.servers.len().checked_sub(1);
-                }
             }
             Err(err) => {
                 self.file = ServersFile::default();
+                self.selected_rows.clear();
+                self.current_row = None;
+                self.selection_anchor = None;
                 self.load_error = Some(format!("{err:#}"));
             }
         }
@@ -126,6 +211,7 @@ impl Launcher {
         instance: &Instance,
         width: f32,
         height: f32,
+        opened: bool,
     ) {
         let game_dir = match instance.checked_game_dir() {
             Ok(dir) => dir,
@@ -135,23 +221,26 @@ impl Launcher {
             }
         };
         let servers_path = game_dir.join("servers.dat");
-        let is_locked = self.launcher_cancel.is_some();
-
+        let running = self.is_instance_running(instance);
         ui.ctx().request_repaint_after(IO_CACHE_TTL);
-        let initial_load = self
-            .editor_page_state
-            .servers_page
-            .ensure_loaded(&instance.id, &servers_path);
-
-        if is_locked {
-            self.editor_page_state.servers_page.flush_pending();
-        } else if let Some(since) = self.editor_page_state.servers_page.dirty_since
-            && since.elapsed() >= SAVE_DEBOUNCE
-        {
-            self.editor_page_state.servers_page.flush_pending();
+        let state = &mut self.editor_page_state.servers_page;
+        let initial_load = state.ensure_loaded(&instance.id, &servers_path);
+        let save_due = state.dirty_since.is_some_and(|since| running || since.elapsed() >= SAVE_DEBOUNCE);
+        let saved_address = save_due && state.flush_pending() && std::mem::take(&mut state.address_changed);
+        if state.loaded_path.as_deref() != Some(servers_path.as_path()) {
+            if let Some(error) = state.save_error() {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            return;
         }
+        let is_locked = running || state.load_error.is_some();
 
-        let widebar_w = 142.0_f32;
+        let widebar_w = widgets::widebar_width(
+            ui,
+            &["Add", "Remove", "Move Up", "Move Down", "Join", "Refresh"],
+            &[],
+            widgets::WIDEBAR_MIN_WIDTH,
+        );
         let left_w = (width - widebar_w - 6.0).max(200.0);
         let form_h = 84.0_f32;
         let table_h = (height - form_h - 6.0).max(80.0);
@@ -208,28 +297,21 @@ impl Launcher {
             }
         }
 
-        let count = self.editor_page_state.servers_page.file.servers.len();
-        let selected_row = self
-            .editor_page_state
-            .servers_page
-            .selected_row
-            .filter(|&i| i < count);
+        let state = &self.editor_page_state.servers_page;
+        let count = state.file.servers.len();
+        let selected_row = state.single_selection();
         let can_edit_row = selected_row.is_some() && !is_locked;
-        let can_move_up = selected_row.is_some_and(|i| i > 0) && !is_locked;
-        let can_move_down = selected_row.is_some_and(|i| i + 1 < count) && !is_locked;
-        let selected_ip = selected_row
-            .map(|i| self.editor_page_state.servers_page.file.servers[i].ip.trim().to_owned())
-            .unwrap_or_default();
-        let can_join = selected_row.is_some() && !is_locked && !selected_ip.is_empty();
-
-        let mut clicked_row: Option<usize> = None;
-        let mut double_clicked_row: Option<usize> = None;
-        let mut do_add = false;
-        let mut do_remove: Option<usize> = None;
-        let mut do_move: Option<isize> = None;
-        let mut do_join: Option<String> = None;
-        let mut do_refresh = initial_load;
-        let mut dummy_sort: Option<(usize, bool)> = None;
+        let actions = [
+            ("Add", !is_locked, ServerAction::Add),
+            ("Remove", !state.selected_rows.is_empty() && !is_locked, ServerAction::Remove),
+            ("Move Up", can_edit_row, ServerAction::Move(-1)),
+            ("Move Down", can_edit_row, ServerAction::Move(1)),
+            ("Join", can_edit_row, ServerAction::Join),
+        ];
+        let mut clicked_row = None;
+        let mut action = None;
+        let mut refresh = opened || initial_load || saved_address;
+        let mut dummy_sort = None;
 
         let (hi_bg, hi_fg) = Self::prism_highlight_colors(ui.visuals());
         let dark = ui.visuals().dark_mode;
@@ -239,6 +321,9 @@ impl Launcher {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.allocate_ui_with_layout(vec2(left_w, height), Layout::top_down(Align::Min), |ui| {
                 if let Some(err) = &self.editor_page_state.servers_page.load_error {
+                    ui.colored_label(ui.visuals().error_fg_color, err);
+                }
+                if let Some(err) = self.editor_page_state.servers_page.save_error() {
                     ui.colored_label(ui.visuals().error_fg_color, err);
                 }
                 let row_h = 70.0_f32;
@@ -255,7 +340,7 @@ impl Launcher {
                     None,
                     |ui, idx, col_widths, row_w| {
                         let server = &state.file.servers[idx];
-                        let is_sel = selected_row == Some(idx);
+                        let is_sel = state.selected_rows.contains(&idx);
                         let (row_rect, row_resp) = ui.allocate_exact_size(
                             vec2(row_w.max(left_w - 8.0), row_h),
                             Sense::click(),
@@ -276,11 +361,26 @@ impl Launcher {
                         if let Some(bg_col) = bg {
                             ui.painter().rect_filled(row_rect, 0.0, bg_col);
                         }
-                        if row_resp.double_clicked() && !is_locked && !server.ip.trim().is_empty() {
-                            double_clicked_row = Some(idx);
-                        } else if row_resp.clicked() || (row_resp.secondary_clicked() && !is_sel) {
-                            clicked_row = Some(idx);
+                        if row_resp.double_clicked() && can_edit_row && selected_row == Some(idx) {
+                            action = Some(ServerAction::Join);
+                        } else if row_resp.clicked() {
+                            clicked_row = Some((idx, ui.input(|input| input.modifiers)));
+                        } else if row_resp.secondary_clicked() && !is_sel {
+                            clicked_row = Some((idx, egui::Modifiers::NONE));
                         }
+                        row_resp.context_menu(|ui| {
+                            for &(label, enabled, entry) in &actions {
+                                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                                    action = Some(entry);
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Refresh").clicked() {
+                                action = Some(ServerAction::Refresh);
+                                ui.close_menu();
+                            }
+                        });
 
                         let fg = if is_sel {
                             hi_fg
@@ -353,6 +453,7 @@ impl Launcher {
                         &mut dummy
                     };
                     let mut dirty = false;
+                    let mut address_changed = false;
                     let field_w = (left_w - 88.0).max(120.0);
                     egui::Grid::new("server_details_grid")
                         .num_columns(2)
@@ -373,6 +474,7 @@ impl Launcher {
                             );
                             if r2.changed() {
                                 dirty = true;
+                                address_changed = true;
                             }
                             ui.end_row();
 
@@ -401,215 +503,160 @@ impl Launcher {
                             ui.end_row();
                         });
                     if dirty && selected_row.is_some() {
-                        self.editor_page_state.servers_page.dirty_since = Some(Instant::now());
+                        let state = &mut self.editor_page_state.servers_page;
+                        state.dirty_since = Some(Instant::now());
+                        if address_changed {
+                            state.address_changed = true;
+                            if let Some(selected) = selected_row {
+                                state.pings.remove(&selected);
+                            }
+                            state.ping_cancel = None;
+                            state.ping_request_id = 0;
+                        }
                     }
                 });
             });
-
-            widgets::vertical_separator(ui, height);
 
             widgets::widebar_split_panel(
                 ui,
                 "servers_widebar_scroll",
                 widebar_w,
                 height,
-                1,
+                0,
                 |ui, w| {
-                    if widgets::widebar_button(ui, w, "Add", !is_locked).clicked() {
-                        do_add = true;
-                    }
-                    if widgets::widebar_button(
-                        ui,
-                        w,
-                        "Remove",
-                        selected_row.is_some() && !is_locked,
-                    )
-                    .clicked()
-                    {
-                        do_remove = selected_row;
-                    }
-                    if widgets::widebar_button(ui, w, "Move Up", can_move_up).clicked() {
-                        do_move = Some(-1);
-                    }
-                    if widgets::widebar_button(ui, w, "Move Down", can_move_down).clicked() {
-                        do_move = Some(1);
-                    }
-                    if widgets::widebar_button(ui, w, "Join", can_join).clicked() {
-                        do_join = Some(selected_ip.clone());
+                    for &(label, enabled, entry) in &actions {
+                        if widgets::widebar_button(ui, w, label, enabled).clicked() {
+                            action = Some(entry);
+                        }
                     }
                     widgets::widebar_separator(ui);
-                },
-                |ui, w| {
                     if widgets::widebar_button(ui, w, "Refresh", true).clicked() {
-                        self.editor_page_state.servers_page.flush_pending();
-                        self.editor_page_state.servers_page.reload_from_disk(&servers_path);
-                        do_refresh = true;
+                        refresh = true;
                     }
                 },
+                |_, _| {},
             );
         });
 
-        if let Some(row) = clicked_row {
-            self.editor_page_state.servers_page.flush_pending();
-            self.editor_page_state.servers_page.selected_row = Some(row);
+        let state = &mut self.editor_page_state.servers_page;
+        if let Some((row, modifiers)) = clicked_row {
+            state.select(row, modifiers);
         }
-        if let Some(row) = double_clicked_row
-            && let Some(server) = self
-                .editor_page_state
-                .servers_page
-                .file
-                .servers
-                .get(row)
-        {
-            let addr = server.ip.trim().to_owned();
-            if !addr.is_empty() {
-                do_join = Some(addr);
+
+        let mut join = None;
+        match action {
+            Some(ServerAction::Add) => {
+                let row = state.current_row.map_or(0, |row| row + 1);
+                state.file.servers.insert(row, ServerEntry::new("Minecraft Server", ""));
+                state.select(row, egui::Modifiers::NONE);
+                state.dirty_since = Some(Instant::now());
+                refresh = true;
             }
-        }
-
-        if do_add && !is_locked {
-            self.editor_page_state.servers_page.flush_pending();
-            let state = &mut self.editor_page_state.servers_page;
-            let insert_at = state
-                .selected_row
-                .map_or(state.file.servers.len(), |i| (i + 1).min(state.file.servers.len()));
-            state.file.servers.insert(
-                insert_at,
-                ServerEntry::new("Minecraft Server", ""),
-            );
-            state.selected_row = Some(insert_at);
-            state.pings.clear();
-            if let Err(err) = save_servers_dat(&servers_path, &state.file) {
-                self.show_error(err);
-            } else {
-                state.last_mtime = std::fs::metadata(&servers_path).and_then(|m| m.modified()).ok();
+            Some(ServerAction::Remove) => {
+                let rows: Vec<_> = state.selected_rows.iter().copied().collect();
+                let target = match rows.as_slice() {
+                    [row] => format!("\"{}\"", state.file.servers[*row].name),
+                    _ => format!("the {} selected servers", rows.len()),
+                };
+                state.confirm_remove = Some((rows, target, MessageBoxState::default()));
             }
-        }
-
-        if let Some(row) = do_remove
-            && !is_locked
-            && let Some(entry) = self
-                .editor_page_state
-                .servers_page
-                .file
-                .servers
-                .get(row)
-        {
-            self.editor_page_state.servers_page.confirm_remove = Some((row, entry.name.clone()));
-        }
-
-        if let Some(delta) = do_move
-            && let Some(idx) = selected_row
-            && !is_locked
-        {
-            self.editor_page_state.servers_page.flush_pending();
-            let state = &mut self.editor_page_state.servers_page;
-            let next = (idx as isize + delta) as usize;
-            if next < state.file.servers.len() {
-                state.file.servers.swap(idx, next);
-                state.selected_row = Some(next);
-                let p_idx = state.pings.get(&idx).copied().unwrap_or_default();
-                let p_next = state.pings.get(&next).copied().unwrap_or_default();
-                state.pings.insert(idx, p_next);
-                state.pings.insert(next, p_idx);
-                if let Err(err) = save_servers_dat(&servers_path, &state.file) {
-                    self.show_error(err);
-                } else {
-                    state.last_mtime = std::fs::metadata(&servers_path).and_then(|m| m.modified()).ok();
+            Some(ServerAction::Move(delta)) => {
+                if let Some(row) = state.single_selection()
+                    && let Some(next) = row.checked_add_signed(delta)
+                    && next < state.file.servers.len()
+                {
+                    state.file.servers.swap(row, next);
+                    state.select(next, egui::Modifiers::NONE);
+                    state.dirty_since = Some(Instant::now());
+                    refresh = true;
                 }
             }
+            Some(ServerAction::Join) => {
+                if let Some(row) = state.single_selection() {
+                    if state.flush_pending() {
+                        join = Some(state.file.servers[row].ip.trim().to_owned());
+                    }
+                }
+            }
+            Some(ServerAction::Refresh) => refresh = true,
+            None => {}
         }
 
-        if let Some(addr) = do_join {
-            self.editor_page_state.servers_page.flush_pending();
-            if self
-                .accounts
-                .iter()
-                .any(|account| account.uuid == self.preferences.active_account)
-            {
-                self.launch_with_target(
-                    ui.ctx(),
-                    instance.clone(),
-                    Some(LaunchTarget::Server(addr)),
-                    None,
-                );
-            } else {
-                self.show_error(anyhow::anyhow!(
-                    "Select a default account in Settings -> Accounts before joining a server."
-                ));
+        if let Some((rows, target, mut msg_state)) = state.confirm_remove.take() {
+            let body = format!(
+                "You are about to remove {target}.\nThis is permanent and the server will be gone from your list forever (A LONG TIME).\n\nAre you sure?"
+            );
+            let spec = MessageBoxSpec::warning("servers_confirm_remove", "Confirm Removal", body)
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("no");
+            match show_embedded_message_modal(
+                ui.ctx(),
+                &mut self.artwork,
+                &self.store.root,
+                &spec,
+                &mut msg_state,
+            ) {
+                MessageBoxResult::Pending => {
+                    state.confirm_remove = Some((rows, target, msg_state));
+                }
+                MessageBoxResult::Triggered("yes") if !is_locked => {
+                    state.remove_selected(&rows);
+                    refresh = true;
+                }
+                MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {}
             }
         }
 
-        if do_refresh {
+        if state.dirty_since.is_some() {
+            ui.ctx().request_repaint_after(SAVE_DEBOUNCE);
+        }
+        if refresh {
             self.trigger_server_pings(ui.ctx(), &instance.id);
         }
-
-        // Remove confirmation modal
-        if let Some((row, name)) = self.editor_page_state.servers_page.confirm_remove.clone() {
-            let mut keep = true;
-            let resp = egui::Modal::new(Id::new("servers_confirm_remove")).show(ui.ctx(), |ui| {
-                ui.set_width(390.0);
-                ui.heading("Confirm Removal");
-                ui.separator();
-                ui.label(format!(
-                    "You are about to remove \"{name}\".\nThis is permanent and the server will be gone from your list forever (A LONG TIME).\n\nAre you sure?"
-                ));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Yes").clicked() {
-                        let state = &mut self.editor_page_state.servers_page;
-                        if row < state.file.servers.len() {
-                            state.file.servers.remove(row);
-                            state.pings.clear();
-                            if state.file.servers.is_empty() {
-                                state.selected_row = None;
-                            } else {
-                                state.selected_row = Some(row.min(state.file.servers.len() - 1));
-                            }
-                            if let Err(err) = save_servers_dat(&servers_path, &state.file) {
-                                self.show_error(err);
-                            } else {
-                                state.last_mtime =
-                                    std::fs::metadata(&servers_path).and_then(|m| m.modified()).ok();
-                            }
-                        }
-                        keep = false;
-                    }
-                    if ui.button("No").clicked() {
-                        keep = false;
-                    }
-                });
-            });
-            if widgets::dialog_escape(ui.ctx(), &resp) || !keep {
-                self.editor_page_state.servers_page.confirm_remove = None;
-            }
+        if let Some(address) = join {
+            self.launch_with_target(ui.ctx(), instance.clone(), Some(LaunchTarget::Server(address)), None);
         }
     }
 
     fn trigger_server_pings(&mut self, ctx: &Context, instance_id: &str) {
+        let req_id = self.next_request_id();
         let state = &mut self.editor_page_state.servers_page;
-        state.ping_request_id = state.ping_request_id.wrapping_add(1);
-        let req_id = state.ping_request_id;
+        state.ping_request_id = req_id;
         state.pings.clear();
-        for (idx, server) in state.file.servers.iter().enumerate() {
-            let ip = server.ip.trim().to_owned();
-            if ip.is_empty() {
-                continue;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.ping_cancel = Some(ServerPingBatch(cancelled.clone()));
+        let mut jobs = std::collections::VecDeque::new();
+        for (row, server) in state.file.servers.iter().enumerate() {
+            let address = server.ip.trim();
+            if !address.is_empty() {
+                state.pings.insert(row, PingState::Pinging);
+                jobs.push_back((row, address.to_owned()));
             }
-            state.pings.insert(idx, PingState::Pinging);
+        }
+        let workers = jobs.len().min(8);
+        let jobs = Arc::new(Mutex::new(jobs));
+        for _ in 0..workers {
+            let jobs = jobs.clone();
+            let cancelled = cancelled.clone();
             let tx = self.tx.clone();
-            let repaint_ctx = ctx.clone();
-            let inst_id = instance_id.to_owned();
+            let repaint = ctx.clone();
+            let instance_id = instance_id.to_owned();
             std::thread::spawn(move || {
-                let cancelled = AtomicBool::new(false);
-                let online = minecraft::ping_server(&ip, &cancelled).ok().flatten();
-                let _ = tx.send(Event::ServersPinged {
-                    instance_id: inst_id,
-                    request_id: req_id,
-                    row: idx,
-                    online,
-                });
-                repaint_ctx.request_repaint();
+                while !cancelled.load(Ordering::Relaxed) {
+                    let Some((row, address)) = jobs.lock().unwrap_or_else(|err| err.into_inner()).pop_front() else {
+                        break;
+                    };
+                    let online = minecraft::ping_server(&address, &cancelled).ok().flatten();
+                    if !cancelled.load(Ordering::Relaxed) {
+                        let _ = tx.send(Event::ServersPinged {
+                            instance_id: instance_id.clone(),
+                            request_id: req_id,
+                            row,
+                            online,
+                        });
+                        repaint.request_repaint();
+                    }
+                }
             });
         }
     }
@@ -633,4 +680,70 @@ fn quick_hash(s: &str) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_ranges_and_toggle_preserve_other_rows() {
+        let mut state = ServersPageState::default();
+        state.select(1, egui::Modifiers::NONE);
+        assert_eq!(state.single_selection(), Some(1));
+        state.select(3, egui::Modifiers::SHIFT);
+        assert_eq!(state.selected_rows, BTreeSet::from([1, 2, 3]));
+        assert_eq!(state.single_selection(), None);
+        state.select(2, egui::Modifiers::CTRL);
+        assert_eq!(state.selected_rows, BTreeSet::from([1, 3]));
+        state.select(0, egui::Modifiers::NONE);
+        assert_eq!(state.single_selection(), Some(0));
+    }
+
+    #[test]
+    fn multi_row_removal_preserves_remaining_nbt_and_rejects_old_pings() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("servers.dat");
+        let mut file = ServersFile::default();
+        file.servers = (0..4).map(|index| ServerEntry::new(index.to_string(), "localhost")).collect();
+        file.servers[1].icon = Some("aWNvbg==".to_owned());
+        file.servers[3].accept_textures = AcceptTextures::Never;
+        save_servers_dat(&path, &file)?;
+        let mut state = ServersPageState::default();
+        assert!(state.ensure_loaded("fixture", &path));
+        state.select(0, egui::Modifiers::NONE);
+        state.select(2, egui::Modifiers::CTRL);
+        state.remove_selected(&[0, 2]);
+        assert!(state.flush_pending());
+        assert_eq!(load_servers_dat(&path)?.servers, vec![file.servers[1].clone(), file.servers[3].clone()]);
+        assert!(state.selected_rows.is_empty());
+        state.ping_request_id = 2;
+        state.apply_ping_result("fixture", 1, 0, Some(10));
+        assert!(state.pings.is_empty());
+        state.apply_ping_result("fixture", 2, 0, Some(10));
+        assert_eq!(state.pings.get(&0), Some(&PingState::Online(10)));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_server_write_keeps_pending_edits_for_retry() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = directory.path().join("game");
+        std::fs::write(&parent, "not a directory")?;
+        let path = parent.join("servers.dat");
+        let mut state = ServersPageState {
+            loaded_path: Some(path.clone()),
+            dirty_since: Some(Instant::now()),
+            ..Default::default()
+        };
+        state.file.servers.push(ServerEntry::new("Fixture", "localhost"));
+        assert!(!state.flush_pending());
+        assert!(state.save_error().is_some());
+        assert!(state.dirty_since.is_some());
+        std::fs::remove_file(&parent)?;
+        assert!(state.flush_pending());
+        assert_eq!(load_servers_dat(&path)?, state.file);
+        assert!(state.save_error().is_none());
+        Ok(())
+    }
 }

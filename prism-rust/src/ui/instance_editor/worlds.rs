@@ -7,7 +7,10 @@ use std::time::Instant;
 use eframe::egui::{self, Align, Color32, Context, Id, Layout, Sense, Ui, pos2, vec2};
 
 use super::widgets;
-use super::{Dialog, EditPage, IO_CACHE_TTL, Launcher, SettingPage, spawn_request};
+use super::{
+    Dialog, EditPage, IO_CACHE_TTL, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
+    MessageButton, SettingPage, show_embedded_message_modal, spawn_request,
+};
 use crate::instances::{Instance, resources::ResourceKind};
 use crate::minecraft::{self, LaunchTarget};
 use crate::worlds::{
@@ -87,6 +90,7 @@ enum WorldsModal {
     ConfirmRunning {
         title: String,
         action: PendingWorldAction,
+        msg_state: MessageBoxState,
     },
     InputName {
         title: String,
@@ -98,6 +102,7 @@ enum WorldsModal {
     },
     ConfirmDelete {
         worlds: Vec<WorldInfo>,
+        msg_state: MessageBoxState,
     },
 }
 
@@ -136,7 +141,7 @@ impl Launcher {
             .and_then(|req| req.ready())
             .copied()
             .unwrap_or(false);
-        let is_running = self.launcher_cancel.is_some();
+        let is_running = self.is_instance_running(instance);
 
         ui.ctx().request_repaint_after(IO_CACHE_TTL);
         self.editor_page_state.worlds_page.ensure_loaded(&saves_dir);
@@ -214,6 +219,7 @@ impl Launcher {
         let mut triggered_reset_icon = false;
         let mut triggered_copy_seed = false;
         let mut triggered_refresh = false;
+        let mut triggered_open_folder = false;
         let mut triggered_open_tools_settings = false;
 
         if self.editor_page_state.worlds_page.modal.is_none()
@@ -234,7 +240,12 @@ impl Launcher {
             }
         }
 
-        let widebar_w = 142.0_f32;
+        let widebar_w = widgets::widebar_width(
+            ui,
+            &["Data Packs", "Reset Icon", "Copy Seed", "Refresh", "View Folder"],
+            &["Tools"],
+            widgets::WIDEBAR_MIN_WIDTH,
+        );
         let left_w = (width - widebar_w - 6.0).max(200.0);
         let cols = [
             widgets::DataTableColumn {
@@ -247,7 +258,7 @@ impl Launcher {
             widgets::DataTableColumn {
                 id: "gamemode",
                 title: "Game Mode",
-                sizing: widgets::ColumnSizing::Interactive(120.0),
+                sizing: widgets::ColumnSizing::Interactive(110.0),
                 sortable: true,
                 tooltip: None,
             },
@@ -261,7 +272,7 @@ impl Launcher {
             widgets::DataTableColumn {
                 id: "size",
                 title: "Size",
-                sizing: widgets::ColumnSizing::Fixed(84.0),
+                sizing: widgets::ColumnSizing::Fixed(80.0),
                 sortable: true,
                 tooltip: None,
             },
@@ -283,7 +294,7 @@ impl Launcher {
             }
         }
 
-        let (hi_bg, hi_fg) = Self::prism_highlight_colors(ui.visuals());
+        let (hi_bg, hi_fg, _) = self.editor_accent_colors(ui.visuals());
         let dark = ui.visuals().dark_mode;
         let fallback_icon = self.artwork.glyphs.get("unknown_server").cloned();
         let linked_badge = self.artwork.glyphs.get("status-linked").cloned();
@@ -432,16 +443,12 @@ impl Launcher {
 
                         // Col 1: Game Mode
                         let w1 = col_widths[1];
-                        let mode_str = if world.hardcore && world.cheats {
-                            "Hardcore (Cheats)".to_owned()
-                        } else if world.hardcore {
-                            "Hardcore".to_owned()
-                        } else if world.cheats {
-                            format!("{} (Cheats)", world.game_mode)
+                        let mode_str = if world.hardcore {
+                            "Hardcore"
                         } else {
-                            world.game_mode.clone()
+                            world.game_mode.as_str()
                         };
-                        paint_world_cell(ui, pos2(x, row_rect.top()), w1, row_h, &mode_str, fg);
+                        paint_world_cell(ui, pos2(x, row_rect.top()), w1, row_h, mode_str, fg);
                         x += w1;
 
                         // Col 2: Last Played
@@ -456,13 +463,21 @@ impl Launcher {
                         paint_world_cell(ui, pos2(x, row_rect.top()), w3, row_h, &size_str, fg);
 
                         // Tooltip & context menu
-                        let resp_tip = if is_linked {
-                            row_resp.on_hover_text(
-                                "Can't follow symlinks, this may be due to external symbolic links or hard links",
-                            )
-                        } else {
-                            row_resp
-                        };
+                        let resp_tip = row_resp.on_hover_ui(|tip| {
+                            if !tip.ctx().pointer_hover_pos().is_some_and(|pos| name_cell.contains(pos)) {
+                                tip.label(&world.folder_name);
+                            } else if is_linked {
+                                let canonical = world.path.canonicalize().unwrap_or_else(|_| world.path.clone());
+                                tip.label(format!(
+                                    "This world is symbolically linked from elsewhere. Editing it will also change the original.\nCanonical Path: {}",
+                                    canonical.display(),
+                                ));
+                            } else if crate::system::filesystem::has_multiple_hard_links(&world.path.join("level.dat")) {
+                                tip.label("This world is hard linked elsewhere. Editing it will also change the original.");
+                            } else {
+                                tip.label(&world.folder_name);
+                            }
+                        });
                         resp_tip.context_menu(|menu_ui| {
                             if menu_ui.button("Add").clicked() {
                                 triggered_add = true;
@@ -554,12 +569,19 @@ impl Launcher {
                                 triggered_copy_seed = true;
                                 menu_ui.close_menu();
                             }
+                            menu_ui.separator();
+                            if menu_ui.button("Refresh").clicked() {
+                                triggered_refresh = true;
+                                menu_ui.close_menu();
+                            }
+                            if menu_ui.button("View Folder").clicked() {
+                                triggered_open_folder = true;
+                                menu_ui.close_menu();
+                            }
                         });
                     },
                 );
             });
-
-            widgets::vertical_separator(ui, height);
 
             widgets::widebar_split_panel(
                 ui,
@@ -666,15 +688,19 @@ impl Launcher {
                         triggered_refresh = true;
                     }
                     if widgets::widebar_button(ui, w, "View Folder", true).clicked() {
-                        if let Err(error) = fs::create_dir_all(&saves_dir) {
-                            self.show_error(error.into());
-                        } else {
-                            self.open(&saves_dir);
-                        }
+                        triggered_open_folder = true;
                     }
                 },
             );
         });
+
+        if triggered_open_folder {
+            if let Err(error) = fs::create_dir_all(&saves_dir) {
+                self.show_error(error.into());
+            } else {
+                self.open(&saves_dir);
+            }
+        }
 
         // Apply row selection updates
         if let Some((vis_pos, folder)) = clicked_row {
@@ -784,6 +810,7 @@ impl Launcher {
                 self.editor_page_state.worlds_page.modal = Some(WorldsModal::ConfirmRunning {
                     title,
                     action,
+                    msg_state: MessageBoxState::default(),
                 });
             } else {
                 self.start_world_action(action);
@@ -820,7 +847,10 @@ impl Launcher {
                 });
             }
             PendingWorldAction::Delete(worlds) => {
-                self.editor_page_state.worlds_page.modal = Some(WorldsModal::ConfirmDelete { worlds });
+                self.editor_page_state.worlds_page.modal = Some(WorldsModal::ConfirmDelete {
+                    worlds,
+                    msg_state: MessageBoxState::default(),
+                });
             }
             PendingWorldAction::DataPacks(world) => {
                 let folder = world.path.join("datapacks");
@@ -847,28 +877,29 @@ impl Launcher {
         };
         let mut keep = true;
         match &mut modal {
-            WorldsModal::ConfirmRunning { title, action } => {
-                let resp = egui::Modal::new(Id::new("worlds_safety_nag"))
-                    .show(ctx, |ui| {
-                        ui.set_width(390.0);
-                        ui.heading(title.as_str());
-                        ui.separator();
-                        ui.label(
-                            "Changing a world while Minecraft is running is potentially unsafe.\nDo you wish to proceed?",
-                        );
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Yes").clicked() {
-                                next_action = Some(action.clone());
-                                keep = false;
-                            }
-                            if ui.button("No").clicked() {
-                                keep = false;
-                            }
-                        });
-                    });
-                if widgets::dialog_escape(ctx, &resp) {
-                    keep = false;
+            WorldsModal::ConfirmRunning { title, action, msg_state } => {
+                let spec = MessageBoxSpec::warning(
+                    "worlds_safety_nag",
+                    title.as_str(),
+                    "Changing a world while Minecraft is running is potentially unsafe.\nDo you wish to proceed?",
+                )
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("no");
+                match show_embedded_message_modal(
+                    ctx,
+                    &mut self.artwork,
+                    &self.store.root,
+                    &spec,
+                    msg_state,
+                ) {
+                    MessageBoxResult::Pending => {}
+                    MessageBoxResult::Triggered("yes") => {
+                        next_action = Some(action.clone());
+                        keep = false;
+                    }
+                    MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {
+                        keep = false;
+                    }
                 }
             }
             WorldsModal::InputName {
@@ -922,7 +953,7 @@ impl Launcher {
                     keep = false;
                 }
             }
-            WorldsModal::ConfirmDelete { worlds } => {
+            WorldsModal::ConfirmDelete { worlds, msg_state } => {
                 let text = if worlds.len() == 1 {
                     format!(
                         "You are about to delete \"{}\".\nThe world may be gone forever (A LONG TIME).\n\nAre you sure?",
@@ -934,30 +965,29 @@ impl Launcher {
                         worlds.len()
                     )
                 };
-                let resp = egui::Modal::new(Id::new("worlds_confirm_delete"))
-                    .show(ctx, |ui| {
-                        ui.set_width(400.0);
-                        ui.heading("Confirm Deletion");
-                        ui.separator();
-                        ui.label(text);
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Yes").clicked() {
-                                for w in worlds.iter() {
-                                    if let Err(err) = delete_world(&w.path) {
-                                        self.show_error(err);
-                                    }
-                                }
-                                self.editor_page_state.worlds_page.invalidate();
-                                keep = false;
+                let spec = MessageBoxSpec::warning("worlds_confirm_delete", "Confirm Deletion", text)
+                    .with_buttons([MessageButton::yes(), MessageButton::no()])
+                    .with_default("no");
+                match show_embedded_message_modal(
+                    ctx,
+                    &mut self.artwork,
+                    &self.store.root,
+                    &spec,
+                    msg_state,
+                ) {
+                    MessageBoxResult::Pending => {}
+                    MessageBoxResult::Triggered("yes") => {
+                        for w in worlds.iter() {
+                            if let Err(err) = delete_world(&w.path) {
+                                self.show_error(err);
                             }
-                            if ui.button("No").clicked() {
-                                keep = false;
-                            }
-                        });
-                    });
-                if widgets::dialog_escape(ctx, &resp) {
-                    keep = false;
+                        }
+                        self.editor_page_state.worlds_page.invalidate();
+                        keep = false;
+                    }
+                    MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {
+                        keep = false;
+                    }
                 }
             }
         }
@@ -1059,10 +1089,10 @@ fn paint_world_cell(ui: &Ui, min: egui::Pos2, w: f32, h: f32, text: &str, color:
 
 fn launch_world_tool(world_path: &Path, command_template: &str) -> anyhow::Result<()> {
     let world_str = world_path.to_string_lossy();
-    let expanded = command_template
-        .replace("${WORLD_PATH}", &world_str)
-        .replace("$WORLD_PATH", &world_str);
-    let args = split_command_args(expanded.trim());
+    let args: Vec<_> = split_command_args(command_template)
+        .into_iter()
+        .map(|argument| argument.replace("${WORLD_PATH}", &world_str).replace("$WORLD_PATH", &world_str))
+        .collect();
     anyhow::ensure!(!args.is_empty(), "The tool command is empty.");
     let mut cmd = Command::new(&args[0]);
     if args.len() > 1 {

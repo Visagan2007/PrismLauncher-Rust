@@ -451,7 +451,9 @@ impl Store {
         if count > 0 {
             let client = download_client(options.allow_untrusted)?;
             for (index, (item, path)) in pack.downloads.iter().zip(paths).enumerate() {
-                download(&client, &minecraft.join(path), item, options.cancelled)?;
+                let target = minecraft.join(&path);
+                download(&client, &target, item, options.cancelled)?;
+                let _ = write_downloaded_pw_toml(&target, item);
                 if let Some(progress) = options.on_progress {
                     progress(index + 1, count);
                 }
@@ -1000,6 +1002,96 @@ fn download_client(allow_untrusted: bool) -> Result<Client> {
         }
     }))
     .build()?)
+}
+
+fn write_downloaded_pw_toml(destination: &Path, item: &Download) -> Result<()> {
+    let rel = item.path.replace('\\', "/");
+    let mut parts = rel.split('/');
+    let Some(folder_name) = parts.next() else {
+        return Ok(());
+    };
+    let Some(base_file) = parts.next() else {
+        return Ok(());
+    };
+    if parts.next().is_some()
+        || !matches!(
+            folder_name,
+            "mods" | "resourcepacks" | "shaderpacks" | "datapacks" | "texturepacks"
+        )
+    {
+        return Ok(());
+    }
+    let Some(url) = item.urls.iter().find(|u| is_modrinth_cdn(u)) else {
+        return Ok(());
+    };
+    let segs: Vec<&str> = url
+        .path_segments()
+        .map(|s| s.collect())
+        .unwrap_or_default();
+    if segs.len() < 4 || segs[0] != "data" || segs[2] != "versions" {
+        return Ok(());
+    }
+    let project_id = segs[1];
+    let version_id = segs[3];
+    if project_id.is_empty() || version_id.is_empty() {
+        return Ok(());
+    }
+    let Some(folder) = destination.parent() else {
+        return Ok(());
+    };
+    let base_no_disabled = base_file.strip_suffix(".disabled").unwrap_or(base_file);
+    let raw_stem = Path::new(base_no_disabled)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(base_no_disabled);
+    let slug: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug_trimmed = slug.trim_matches(['-', '_', '.']);
+    let slug = if slug_trimmed.is_empty() {
+        project_id.to_owned()
+    } else {
+        slug_trimmed.to_owned()
+    };
+    let mut display_name = String::with_capacity(raw_stem.len());
+    let mut chars = raw_stem.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '§' {
+            let _ = chars.next();
+        } else {
+            display_name.push(c);
+        }
+    }
+    let filename = destination
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(base_no_disabled)
+        .strip_suffix(".disabled")
+        .unwrap_or(base_no_disabled)
+        .to_owned();
+    let meta = super::resources::PwTomlMetadata {
+        slug,
+        name: display_name,
+        filename,
+        side: "both".to_owned(),
+        download_mode: "url".to_owned(),
+        download_url: url.to_string(),
+        hash_format: "sha512".to_owned(),
+        hash: item.sha512.clone(),
+        provider: "modrinth".to_owned(),
+        project_id: project_id.to_owned(),
+        version_id: version_id.to_owned(),
+        ..Default::default()
+    };
+    super::resources::write_pw_toml(folder, &meta)?;
+    Ok(())
 }
 
 fn download(
@@ -1831,6 +1923,42 @@ mod tests {
         assert_eq!(
             fs::read(icons_dir.join("Modrinth_Minecraft Folder Icon_Icon.png"))?,
             dot_mc_png
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn writes_pw_toml_metadata_for_downloaded_modrinth_cdn_resources() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rp_dir = dir.path().join("resourcepacks");
+        fs::create_dir_all(&rp_dir)?;
+        let dest = rp_dir.join("§aChests§8-1.0.zip");
+        fs::write(&dest, b"PK\x05\x06")?;
+
+        let dl = Download {
+            path: "resourcepacks/§aChests§8-1.0.zip".into(),
+            optional: false,
+            sha512: "a".repeat(128),
+            size: Some(4),
+            urls: vec![Url::parse(
+                "https://cdn.modrinth.com/data/chests123/versions/ver999/%C2%A7aChests%C2%A78-1.0.zip",
+            )?],
+        };
+        write_downloaded_pw_toml(&dest, &dl)?;
+
+        let scanned = super::super::resources::scan_resources(
+            &rp_dir,
+            super::super::resources::ResourceKind::ResourcePacks,
+        )?;
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].name, "Chests-1.0");
+        assert_eq!(
+            scanned[0].meta.as_ref().map(|m| m.provider_display()),
+            Some("Modrinth")
+        );
+        assert_eq!(
+            scanned[0].meta.as_ref().map(|m| m.project_id.as_str()),
+            Some("chests123")
         );
         Ok(())
     }

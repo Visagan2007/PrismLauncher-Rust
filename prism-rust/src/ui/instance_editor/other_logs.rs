@@ -1,6 +1,6 @@
 use super::log::{
-    PendingLogUpload, compute_log_levels_slice, join_log_lines, render_log_line,
-    render_search_footer, step_find_cursor,
+    LogLines, LogUploadStage, LogViewLayout, LogViewOptions, PendingLogUpload, join_log_lines,
+    render_search_footer,
 };
 use super::*;
 
@@ -12,9 +12,12 @@ struct LogFileOption {
 }
 
 fn collect_instance_log_files(instance: &Instance) -> Vec<LogFileOption> {
-    let game_dir = instance.game_dir();
+    let Ok(game_dir) = instance.checked_game_dir() else {
+        return Vec::new();
+    };
     let mut items = Vec::new();
-    for folder_rel in ["logs", "crash-reports"] {
+    for folder_rel in ["crash-reports", "logs", ""] {
+        let mut folder_items = Vec::new();
         let dir = game_dir.join(folder_rel);
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -29,28 +32,26 @@ fn collect_instance_log_files(instance: &Instance) -> Vec<LogFileOption> {
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let lower = name.to_ascii_lowercase();
-            let eligible = if folder_rel == "crash-reports" {
-                lower.ends_with(".txt") || lower.ends_with(".log")
-            } else {
-                lower.ends_with(".log") || lower.ends_with(".log.gz") || lower.ends_with(".txt")
-            };
-            if !eligible {
+            if !(lower.ends_with(".log") || lower.ends_with(".log.gz")
+                || (!folder_rel.is_empty() && lower.ends_with(".txt")))
+            {
                 continue;
             }
-            let display = if folder_rel == "logs" {
+            let display = if folder_rel.is_empty() {
                 name
             } else {
                 format!("{folder_rel}/{name}")
             };
             let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-            items.push(LogFileOption {
+            folder_items.push(LogFileOption {
                 path,
                 display,
                 modified,
             });
         }
+        folder_items.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.display.cmp(&b.display)));
+        items.extend(folder_items);
     }
-    items.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.display.cmp(&b.display)));
     items
 }
 
@@ -59,25 +60,26 @@ pub(super) fn read_other_log_file(path: &Path) -> std::io::Result<(Vec<String>, 
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
-    if !is_gz {
-        return read_log_tail(path);
-    }
-
-    use flate2::read::GzDecoder;
     use std::io::Read;
 
     let file = fs::File::open(path)?;
-    let mut decoder = GzDecoder::new(file);
-    let mut limited = (&mut decoder).take(MAX_VIEWED_LOG_BYTES + 1);
+    if file.metadata()?.len() > MAX_VIEWED_LOG_BYTES {
+        return Ok((Vec::new(), true));
+    }
     let mut bytes = Vec::new();
-    limited.read_to_end(&mut bytes)?;
-    let truncated = (bytes.len() as u64) > MAX_VIEWED_LOG_BYTES;
-    if truncated {
-        bytes.truncate(MAX_VIEWED_LOG_BYTES as usize);
+    if is_gz {
+        flate2::read::MultiGzDecoder::new(file)
+            .take(MAX_VIEWED_LOG_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+    } else {
+        file.take(MAX_VIEWED_LOG_BYTES + 1).read_to_end(&mut bytes)?;
+    }
+    if bytes.len() as u64 > MAX_VIEWED_LOG_BYTES {
+        return Ok((Vec::new(), true));
     }
     let text = String::from_utf8_lossy(&bytes);
-    let lines = text.lines().map(String::from).collect();
-    Ok((lines, truncated))
+    let lines = text.lines().filter(|line| !line.is_empty()).map(String::from).collect();
+    Ok((lines, false))
 }
 
 impl Launcher {
@@ -90,7 +92,6 @@ impl Launcher {
         if !should_load {
             return;
         }
-        let stamp = file_stamp(path);
         let (lines, truncated, error) = match read_other_log_file(path) {
             Ok((lines, truncated)) => (lines, truncated, None),
             Err(error) => (Vec::new(), false, Some(error.to_string())),
@@ -100,13 +101,9 @@ impl Launcher {
             lines,
             truncated,
             error,
-            stamp,
-            checked: Instant::now(),
-            filter: String::new(),
-            matches: Vec::new(),
-            matched_lines: 0,
         });
-        self.editor_other_log_match_cursor = None;
+        self.editor_other_log_scroll_to_bottom = true;
+        self.editor_page_state.other_log_layout = LogViewLayout::default();
     }
 
     pub(super) fn editor_other_logs_tab(
@@ -120,6 +117,7 @@ impl Launcher {
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
         let files = collect_instance_log_files(instance);
         let has_logs = !files.is_empty();
+        ui.ctx().request_repaint_after(IO_CACHE_TTL);
 
         if self
             .editor_selected_item
@@ -138,8 +136,8 @@ impl Launcher {
         }
 
         let mut force_reload = false;
-        let mut delete_one_confirmed = false;
-        let mut delete_all_confirmed = false;
+        let mut delete_one_confirmed = None;
+        let mut delete_all_confirmed = None;
 
         ui.allocate_ui_with_layout(vec2(width, 26.0), Layout::left_to_right(Align::Center), |ui| {
             ui.set_width(width);
@@ -165,7 +163,7 @@ impl Launcher {
                         if ui.selectable_label(is_sel, &file.display).clicked() {
                             self.editor_selected_item = Some(file.path.clone());
                             self.editor_selected_log_file = Some(file.display.clone());
-                            self.editor_other_log_match_cursor = None;
+
                         }
                     }
                 });
@@ -177,7 +175,10 @@ impl Launcher {
                     .on_hover_text("Delete all the logs")
                     .clicked()
                 {
-                    self.editor_other_log_confirm_delete_all = true;
+                    self.editor_other_log_confirm_delete_all = Some((
+                        files.iter().map(|file| (file.path.clone(), file.display.clone())).collect(),
+                        MessageBoxState::default(),
+                    ));
                 }
                 if ui
                     .add_enabled(
@@ -186,20 +187,38 @@ impl Launcher {
                     )
                     .on_hover_text("Delete the selected log")
                     .clicked()
+                    && let Some(path) = self.editor_selected_item.clone()
                 {
-                    self.editor_other_log_confirm_delete_one = self.editor_selected_item.clone();
+                    self.editor_other_log_confirm_delete_one = Some((path, MessageBoxState::default()));
                 }
             });
         });
 
+        if let Some(path) = self.editor_selected_item.clone() {
+            self.refresh_selected_other_log(&path, false);
+        } else {
+            self.editor_cached_other_log = None;
+        }
+
         ui.add_space(4.0);
         // Upstream OtherLogsPage hides "Keep updating" (`trackLogCheckbox->hide()`) and has no Open Folder button.
+        let (_, _, cb_fill) = self.editor_accent_colors(ui.visuals());
         ui.allocate_ui_with_layout(vec2(width, 26.0), Layout::left_to_right(Align::Center), |ui| {
             ui.set_width(width);
             ui.set_max_width(width);
-            ui.spacing_mut().item_spacing.x = 10.0;
-            ui.checkbox(&mut self.editor_other_log_wrap_lines, "Wrap lines");
-            ui.checkbox(&mut self.editor_other_log_color_lines, "Color lines");
+            ui.spacing_mut().item_spacing.x = 12.0;
+            widgets::prism_checkbox_with_accent(
+                ui,
+                &mut self.editor_other_log_wrap_lines,
+                "Wrap lines",
+                cb_fill,
+            );
+            widgets::prism_checkbox_with_accent(
+                ui,
+                &mut self.editor_other_log_color_lines,
+                "Color lines",
+                cb_fill,
+            );
 
             let has_loaded_lines = self
                 .editor_cached_other_log
@@ -236,6 +255,8 @@ impl Launcher {
                         text,
                         instance_id: instance.id.clone(),
                         is_live_log: false,
+                        stage: LogUploadStage::ConfirmUpload,
+                        msg_state: MessageBoxState::default(),
                     });
                 }
                 if ui
@@ -245,38 +266,26 @@ impl Launcher {
                     && let Some(cached) = &self.editor_cached_other_log
                 {
                     let text = join_log_lines(cached.lines.iter().map(String::as_str));
-                    ui.ctx().copy_text(text);
+                    ui.ctx().copy_text(crate::services::mclogs::anonymize_log(&text));
                     self.flash = "Log copied to clipboard.".into();
                 }
             });
         });
 
-        if let Some(path) = self.editor_selected_item.clone() {
-            self.refresh_selected_other_log(&path, force_reload);
-        } else {
-            self.editor_cached_other_log = None;
+        if force_reload && let Some(path) = self.editor_selected_item.clone() {
+            self.refresh_selected_other_log(&path, true);
         }
 
         ui.add_space(6.0);
         let log_h = (height - 26.0 - 4.0 - 26.0 - 6.0 - 6.0 - 26.0).max(80.0);
-        let mut tracked_scroll = None;
-        let mut match_count = 0;
-
-        let search_query = self.editor_other_log_search.clone();
-        let search_lower = search_query.to_ascii_lowercase();
-        if let Some(cached) = &mut self.editor_cached_other_log
-            && cached.error.is_none()
-        {
-            cached.update_matches(&search_lower);
-            if !search_lower.is_empty() {
-                match_count = cached.matches.len();
-            }
-        }
-        let active_match_line = self.editor_other_log_match_cursor.and_then(|c| {
-            self.editor_cached_other_log
-                .as_ref()
-                .and_then(|cached| cached.matches.get(c).copied())
-        });
+        let lines = LogLines {
+            first: self.editor_cached_other_log.as_ref().map_or(&[], |cached| cached.lines.as_slice()),
+            second: &[],
+        };
+        let log_view = &mut self.editor_page_state.other_log_layout;
+        log_view.search.update(lines, 0, &self.editor_other_log_search);
+        let match_count = log_view.search.count();
+        let active_match = log_view.search.active().cloned();
 
         let color_lines = self.editor_other_log_color_lines;
         let wrap_lines = self.editor_other_log_wrap_lines;
@@ -284,16 +293,6 @@ impl Launcher {
         self.editor_other_log_scroll_to_match = false;
         let scroll_to_bottom_once = self.editor_other_log_scroll_to_bottom;
         self.editor_other_log_scroll_to_bottom = false;
-
-        let levels = if color_lines {
-            self.editor_cached_other_log
-                .as_ref()
-                .filter(|c| c.error.is_none())
-                .map(|c| compute_log_levels_slice(&c.lines))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
 
         let cached_has_lines = self
             .editor_cached_other_log
@@ -330,50 +329,28 @@ impl Launcher {
                         );
                     }
                     Some(cached) => {
-                        let notice_h = if cached.truncated { 20.0 } else { 0.0 };
                         if cached.truncated {
-                            ui.label(
-                                RichText::new("Only the last 12 MiB of this file is shown.")
-                                    .small()
-                                    .weak(),
-                            );
+                            ui.label(format!(
+                                "The file ({}) is too big. You may want to open it in a viewer optimized for large files.",
+                                cached.path.display(),
+                            ));
+                            return;
                         }
-                        let inner_h = (log_h - 14.0 - notice_h).max(40.0);
-                        let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(16.0);
-                        let mut scroll_area = egui::ScrollArea::both()
-                            .id_salt(("other_log_view_scroll", &cached.path))
-                            .auto_shrink([false, false])
-                            .max_height(inner_h);
-                        if scroll_to_match && let Some(target_row) = active_match_line {
-                            let target_y = (target_row as f32 * row_h - inner_h * 0.35).max(0.0);
-                            scroll_area = scroll_area.vertical_scroll_offset(target_y);
-                        } else if scroll_to_bottom_once {
-                            let total_h = cached.lines.len() as f32 * row_h;
-                            scroll_area =
-                                scroll_area.vertical_scroll_offset((total_h - inner_h).max(0.0));
-                        }
-                        let out = scroll_area.show_rows(ui, row_h, cached.lines.len(), |ui, range| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            for idx in range {
-                                let Some(line) = cached.lines.get(idx) else {
-                                    continue;
-                                };
-                                let lvl = levels
-                                    .get(idx)
-                                    .copied()
-                                    .unwrap_or(minecraft::LogLevel::Unknown);
-                                render_log_line(
-                                    ui,
-                                    line,
-                                    lvl,
-                                    color_lines,
-                                    wrap_lines,
-                                    &search_query,
-                                    active_match_line == Some(idx),
-                                );
-                            }
-                        });
-                        tracked_scroll = Some((out.id, out.state, out.content_size, out.inner_rect));
+                        log_view.show(
+                            ui,
+                            ("other_log_view_scroll", &cached.path),
+                            lines,
+                            0,
+                            LogViewOptions {
+                                height: (log_h - 14.0).max(40.0),
+                                wrap: wrap_lines,
+                                color: color_lines,
+                                follow: false,
+                                bottom: scroll_to_bottom_once,
+                                active_match: active_match.as_ref(),
+                                jump_to_match: scroll_to_match,
+                            },
+                        );
                     }
                 }
             });
@@ -389,70 +366,88 @@ impl Launcher {
             match_count,
         );
         if find_fwd || find_back {
-            if step_find_cursor(&mut self.editor_other_log_match_cursor, match_count, find_back)
-                .is_some()
-            {
+            log_view.search.update(lines, 0, &self.editor_other_log_search);
+            if log_view.search.find(find_back) {
                 self.editor_other_log_scroll_to_match = true;
+                ui.ctx().request_repaint();
             }
         }
         if scroll_bottom {
-            self.editor_other_log_match_cursor = None;
-            if let Some((id, mut state, content_size, inner_rect)) = tracked_scroll {
-                state.offset.y = (content_size.y - inner_rect.height()).max(0.0);
-                state.store(ui.ctx(), id);
-            }
+            log_view.search.reset_cursor();
             self.editor_other_log_scroll_to_bottom = true;
+            ui.ctx().request_repaint();
         }
 
-        if let Some(target) = self.editor_other_log_confirm_delete_one.clone() {
+        if let Some((target, mut msg_state)) = self.editor_other_log_confirm_delete_one.take() {
             let name = target
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let modal = egui::Modal::new(Id::new("confirm_delete_one_log")).show(ui.ctx(), |ui| {
-                ui.set_width(360.0);
-                ui.heading("Confirm Deletion");
-                ui.separator();
-                ui.label(format!(
-                    "You are about to delete \"{name}\".\nThis may be permanent and it will be gone forever.\n\nAre you sure?"
-                ));
-                let decision = widgets::dialog_buttons(ui, |ui| {
-                    let yes = ui.button("Yes").clicked();
-                    let no = ui.button("No").clicked();
-                    (yes, no)
-                });
-                decision
-            });
-            if modal.inner.0 {
-                delete_one_confirmed = true;
-                self.editor_other_log_confirm_delete_one = None;
-            } else if modal.inner.1 || widgets::dialog_escape(ui.ctx(), &modal) {
-                self.editor_other_log_confirm_delete_one = None;
+            let body = format!(
+                "You are about to delete \"{name}\".\nThis log will be sent to your {} and might be gone forever.\n\nAre you sure?",
+                trash_display_name()
+            );
+            let spec = MessageBoxSpec::question("confirm_delete_one_log", "Confirm Deletion", body)
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("no");
+            match show_embedded_message_modal(
+                ui.ctx(),
+                &mut self.artwork,
+                &self.store.root,
+                &spec,
+                &mut msg_state,
+            ) {
+                MessageBoxResult::Pending => {
+                    self.editor_other_log_confirm_delete_one = Some((target, msg_state));
+                }
+                MessageBoxResult::Triggered("yes") => {
+                    delete_one_confirmed = Some(target);
+                }
+                MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {}
             }
         }
 
-        if self.editor_other_log_confirm_delete_all {
-            let modal = egui::Modal::new(Id::new("confirm_delete_all_logs")).show(ui.ctx(), |ui| {
-                ui.set_width(380.0);
-                ui.heading("Confirm Cleanup");
-                ui.separator();
-                ui.label("Are you sure you want to delete all log files?");
-                let decision = widgets::dialog_buttons(ui, |ui| {
-                    let yes = ui.button("Yes").clicked();
-                    let no = ui.button("No").clicked();
-                    (yes, no)
-                });
-                decision
-            });
-            if modal.inner.0 {
-                delete_all_confirmed = true;
-                self.editor_other_log_confirm_delete_all = false;
-            } else if modal.inner.1 || widgets::dialog_escape(ui.ctx(), &modal) {
-                self.editor_other_log_confirm_delete_all = false;
+        if let Some((targets, mut msg_state)) = self.editor_other_log_confirm_delete_all.take() {
+            let list = targets
+                .iter()
+                .map(|(_, display)| display.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut spec = if targets.len() > 5 {
+                MessageBoxSpec::question(
+                    "confirm_delete_all_logs",
+                    "Confirm Cleanup",
+                    "Are you sure you want to delete all log files?",
+                )
+                .with_details(list)
+            } else {
+                MessageBoxSpec::question(
+                    "confirm_delete_all_logs",
+                    "Confirm Cleanup",
+                    format!("Are you sure you want to delete all these files?\n{list}"),
+                )
+            };
+            spec = spec
+                .with_buttons([MessageButton::ok(), MessageButton::cancel()])
+                .with_default("ok");
+            match show_embedded_message_modal(
+                ui.ctx(),
+                &mut self.artwork,
+                &self.store.root,
+                &spec,
+                &mut msg_state,
+            ) {
+                MessageBoxResult::Pending => {
+                    self.editor_other_log_confirm_delete_all = Some((targets, msg_state));
+                }
+                MessageBoxResult::Triggered("ok") => {
+                    delete_all_confirmed = Some(targets);
+                }
+                MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {}
             }
         }
 
-        if delete_one_confirmed && let Some(path) = self.editor_selected_item.take() {
+        if let Some(path) = delete_one_confirmed {
             let res = trash::delete(&path).or_else(|_| fs::remove_file(&path).map_err(anyhow::Error::from));
             if let Err(error) = res {
                 self.editor_selected_item = Some(path);
@@ -464,13 +459,13 @@ impl Launcher {
             }
         }
 
-        if delete_all_confirmed {
+        if let Some(targets) = delete_all_confirmed {
             let mut failures = Vec::new();
-            for entry in &files {
-                let res = trash::delete(&entry.path)
-                    .or_else(|_| fs::remove_file(&entry.path).map_err(anyhow::Error::from));
-                if let Err(error) = res {
-                    failures.push(format!("{}: {error}", entry.display));
+            for (path, display) in targets {
+                let result = trash::delete(&path)
+                    .or_else(|_| fs::remove_file(&path).map_err(anyhow::Error::from));
+                if let Err(error) = result {
+                    failures.push(format!("{display}: {error}"));
                 }
             }
             self.editor_selected_item = None;

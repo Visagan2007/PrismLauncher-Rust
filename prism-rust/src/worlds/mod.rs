@@ -49,11 +49,18 @@ impl WorldInfo {
     }
 
     pub fn formatted_size(&self) -> String {
-        let mb = self.size_bytes as f64 / (1024.0 * 1024.0);
-        if mb >= 1024.0 {
-            format!("{:.2} GB", mb / 1024.0)
+        const KIB: f64 = 1024.0;
+        const MIB: f64 = KIB * 1024.0;
+        const GIB: f64 = MIB * 1024.0;
+        let bytes = self.size_bytes as f64;
+        if bytes >= GIB {
+            format!("{:.2} GiB", bytes / GIB)
+        } else if bytes >= MIB {
+            format!("{:.2} MiB", bytes / MIB)
+        } else if bytes >= KIB {
+            format!("{:.2} KiB", bytes / KIB)
         } else {
-            format!("{:.1} MB", mb)
+            format!("{} B", self.size_bytes)
         }
     }
 }
@@ -1084,7 +1091,10 @@ mod tests {
         }
         let installed = install_world_zip(&saves, &zip_path)?;
         assert_eq!(installed.file_name().and_then(|s| s.to_str()), Some("PackedWorld"));
-        assert_eq!(parse_world(&installed)?.seed, 42);
+        let mut parsed_installed = parse_world(&installed)?;
+        assert_eq!(parsed_installed.seed, 42);
+        parsed_installed.size_bytes = 9_762_242;
+        assert_eq!(parsed_installed.formatted_size(), "9.31 MiB");
         Ok(())
     }
 }

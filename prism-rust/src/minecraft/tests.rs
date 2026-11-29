@@ -690,6 +690,7 @@ fn relays_both_child_streams_without_redacting_offline_tokens() {
         &AtomicBool::new(false),
         &|line| received.borrow_mut().push(line),
         &|state| states.borrow_mut().push(state),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -894,7 +895,7 @@ fn game_that_leaves_a_pipe_holder_behind_does_not_hang_the_launcher() {
         .stderr(Stdio::piped());
     let log = NamedTempFile::new().unwrap().reopen().unwrap();
     let started = Instant::now();
-    run_game(command, log, &AtomicBool::new(false), &|_| {}, &|_| {}).unwrap();
+    run_game(command, log, &AtomicBool::new(false), &|_| {}, &|_| {}, None).unwrap();
     assert!(
         started.elapsed() < Duration::from_secs(6),
         "run_game waited for the stray process: {:?}",
@@ -918,7 +919,7 @@ fn cancelling_stops_and_reaps_the_game() {
             thread::sleep(Duration::from_millis(300));
             cancelled.store(true, Ordering::Relaxed);
         });
-        run_game(command, log, &cancelled, &|_| {}, &|_| {}).unwrap_err()
+        run_game(command, log, &cancelled, &|_| {}, &|_| {}, None).unwrap_err()
     });
     assert_eq!(error.to_string(), "Launch was canceled");
     assert!(started.elapsed() < Duration::from_secs(10));
@@ -945,6 +946,7 @@ fn failing_game_reports_its_exit_status_and_flushes_the_log() {
         &AtomicBool::new(false),
         &|_| {},
         &|state| states.borrow_mut().push(state),
+        None,
     )
     .unwrap_err();
     assert_eq!(

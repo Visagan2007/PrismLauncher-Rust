@@ -25,6 +25,12 @@ pub(super) enum PackUpdateDispatch {
     CurseForge(FlameUpdate),
 }
 
+pub(super) enum ManagedPackAction {
+    None,
+    Dispatch(PackUpdateDispatch),
+    InvalidUrl,
+}
+
 enum PendingSource {
     Modrinth(ModrinthUpdateSource),
     CurseForge(FlameUpdateSource),
@@ -49,6 +55,10 @@ pub(super) struct ManagedPackEditor {
 impl ManagedPackEditor {
     pub(super) fn provider(&self) -> &str {
         &self.pack.provider
+    }
+
+    pub(super) fn pack_version_name(&self) -> &str {
+        &self.pack.version_name
     }
 
     pub(super) fn open(instance: &Instance) -> Result<Option<Self>> {
@@ -83,12 +93,13 @@ impl ManagedPackEditor {
         width: f32,
         height: f32,
         ready_to_update: bool,
-    ) -> Result<Option<PackUpdateDispatch>> {
+    ) -> Result<ManagedPackAction> {
         let is_modrinth = self.pack.provider == "modrinth";
         let is_local = self.pack.project_id.is_empty();
         let provider_label = if is_modrinth { "Modrinth" } else { "CurseForge" };
         let mut trigger_reload = matches!(self.versions, Request::Idle) && !is_local;
         let mut picked: Option<PendingSource> = None;
+        let mut invalid_url = false;
 
         let top_y = ui.cursor().top();
         // 1. Upstream "Pack Information" QGroupBox (exact 2-col metadata grid)
@@ -188,17 +199,20 @@ impl ManagedPackEditor {
                 let valid_url = update_url(&self.url);
                 if ui
                     .add_enabled(
-                        ready_to_update && valid_url.is_some(),
+                        ready_to_update && !self.url.trim().is_empty(),
                         egui::Button::new("Update Pack").min_size(vec2(update_btn_w, 24.0)),
                     )
                     .clicked()
-                    && let Some(u) = valid_url
                 {
-                    picked = Some(if is_modrinth {
-                        PendingSource::Modrinth(ModrinthUpdateSource::Url(u))
+                    if let Some(u) = valid_url {
+                        picked = Some(if is_modrinth {
+                            PendingSource::Modrinth(ModrinthUpdateSource::Url(u))
+                        } else {
+                            PendingSource::CurseForge(FlameUpdateSource::Url(u))
+                        });
                     } else {
-                        PendingSource::CurseForge(FlameUpdateSource::Url(u))
-                    });
+                        invalid_url = true;
+                    }
                 }
             } else {
                 let label_for = |version: &ManagedRelease| {
@@ -354,16 +368,19 @@ impl ManagedPackEditor {
                 );
                 let parsed = update_url(draft);
                 if ui
-                    .add_enabled(parsed.is_some(), egui::Button::new("Continue"))
+                    .add_enabled(!draft.trim().is_empty(), egui::Button::new("Continue"))
                     .clicked()
-                    && let Some(u) = parsed
                 {
-                    picked = Some(if is_modrinth {
-                        PendingSource::Modrinth(ModrinthUpdateSource::Url(u))
+                    if let Some(u) = parsed {
+                        picked = Some(if is_modrinth {
+                            PendingSource::Modrinth(ModrinthUpdateSource::Url(u))
+                        } else {
+                            PendingSource::CurseForge(FlameUpdateSource::Url(u))
+                        });
+                        close_draft = true;
                     } else {
-                        PendingSource::CurseForge(FlameUpdateSource::Url(u))
-                    });
-                    close_draft = true;
+                        invalid_url = true;
+                    }
                 }
                 if ui.button("Cancel").clicked() {
                     close_draft = true;
@@ -388,28 +405,34 @@ impl ManagedPackEditor {
         if let Some(review) = &mut self.pending_update {
             ui.add_space(4.0);
             widgets::settings_group_box(ui, "Confirm Modpack Update", |ui| {
-                ui.checkbox(&mut review.keep_saves, "Keep existing saves");
-                let missing_index = is_modrinth
-                    && !instance.path.join("mrpack/modrinth.index.json").is_file();
-                if missing_index {
-                    ui.checkbox(
-                        &mut review.allow_missing_index,
-                        "Continue without the previous Modrinth index",
-                    );
-                }
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !missing_index || review.allow_missing_index,
-                            egui::Button::new("Apply Update"),
-                        )
-                        .clicked()
-                    {
-                        confirm_action = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        confirm_action = Some(false);
-                    }
+                ui.horizontal_top(|ui| {
+                    super::message_box::paint_status_icon(ui, super::MessageBoxIcon::Warning, 24.0);
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut review.keep_saves, "Keep existing saves");
+                        let missing_index = is_modrinth
+                            && !instance.path.join("mrpack/modrinth.index.json").is_file();
+                        if missing_index {
+                            ui.label("No index file: we couldn't find a suitable index file for the older version. This may cause some of the files to be duplicated.");
+                            ui.checkbox(
+                                &mut review.allow_missing_index,
+                                "Continue without the previous Modrinth index",
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !missing_index || review.allow_missing_index,
+                                    egui::Button::new("Apply Update"),
+                                )
+                                .clicked()
+                            {
+                                confirm_action = Some(true);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                confirm_action = Some(false);
+                            }
+                        });
+                    });
                 });
             });
         }
@@ -564,7 +587,13 @@ impl ManagedPackEditor {
         if trigger_reload && !ui.is_sizing_pass() {
             self.load_versions(ui.ctx(), tx, (!is_modrinth).then(client));
         }
-        Ok(dispatched)
+        Ok(if let Some(dispatch) = dispatched {
+            ManagedPackAction::Dispatch(dispatch)
+        } else if invalid_url {
+            ManagedPackAction::InvalidUrl
+        } else {
+            ManagedPackAction::None
+        })
     }
 
     fn load_versions(
@@ -635,13 +664,20 @@ impl Launcher {
         );
         self.managed_pack = Some(editor);
         match result {
-            Ok(Some(PackUpdateDispatch::Modrinth(update))) => {
+            Ok(ManagedPackAction::Dispatch(PackUpdateDispatch::Modrinth(update))) => {
                 self.start_modrinth_update(ui.ctx(), update);
             }
-            Ok(Some(PackUpdateDispatch::CurseForge(update))) => {
+            Ok(ManagedPackAction::Dispatch(PackUpdateDispatch::CurseForge(update))) => {
                 self.start_flame_update(ui.ctx(), update);
             }
-            Ok(None) => {}
+            Ok(ManagedPackAction::InvalidUrl) => {
+                self.show_error_box(
+                    "Invalid URL",
+                    super::MessageBoxIcon::Critical,
+                    "Please enter a valid HTTP(S) URL.",
+                );
+            }
+            Ok(ManagedPackAction::None) => {}
             Err(error) => self.show_error(error),
         }
     }

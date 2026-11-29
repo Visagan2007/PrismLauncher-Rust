@@ -10,9 +10,14 @@ mod settings;
 mod version;
 mod worlds;
 
+pub(super) use settings::{available_memory_mib, total_memory_mib};
+
 #[derive(Default)]
 pub(super) struct EditInstanceState {
     pub(super) confirm_log_upload: Option<log::PendingLogUpload>,
+    pub(super) log_upload_result: Option<(String, String, MessageBoxState)>,
+    live_log_layout: log::LogViewLayout,
+    other_log_layout: log::LogViewLayout,
     pub(super) screenshots_upload_active: bool,
     pub(super) version_page: version::VersionPageState,
     pub(super) resource_page: resources::ResourcesPageState,
@@ -20,6 +25,9 @@ pub(super) struct EditInstanceState {
     pub(super) servers_page: servers::ServersPageState,
     pub(super) screenshots_page: screenshots::ScreenshotsPageState,
     pub(super) settings_page: settings::SettingsPageState,
+    pub(super) window_icon: Option<Arc<egui::IconData>>,
+    was_running: bool,
+    last_page: Option<EditPage>,
 }
 
 pub(super) struct NotesDraft {
@@ -72,6 +80,7 @@ struct InstancePageTraits {
     has_nilmods_dir: bool,
     global_data_packs: bool,
     has_texturepacks_trait: bool,
+    has_no_texturepacks_trait: bool,
 }
 
 impl InstancePageTraits {
@@ -79,45 +88,50 @@ impl InstancePageTraits {
         let mut has_forge = false;
         let mut mc_pre_1_6 = false;
         let mut has_texturepacks_trait = false;
+        let mut has_no_texturepacks_trait = false;
+        let patches_dir = instance.path.join("patches");
         if let Ok(raw) = fs::read_to_string(instance.path.join("mmc-pack.json"))
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
             && let Some(components) = val.get("components").and_then(|v| v.as_array())
         {
             for comp in components {
-                let uid = comp.get("uid").and_then(|v| v.as_str()).unwrap_or_default();
-                let ver = comp.get("version").and_then(|v| v.as_str()).unwrap_or_default();
-                if uid == "net.minecraftforge" {
-                    has_forge = true;
+                let Some(uid) = comp["uid"].as_str() else {
+                    continue;
+                };
+                has_forge |= uid == "net.minecraftforge";
+                if comp["disabled"].as_bool() == Some(true) {
+                    continue;
                 }
+                let patch = crate::instances::components::read_component_patch(&patches_dir, uid);
                 if uid == "net.minecraft" {
-                    mc_pre_1_6 = is_legacy_pre_1_6_mc(ver);
+                    let version = comp["version"]
+                        .as_str()
+                        .or_else(|| comp["cachedVersion"].as_str())
+                        .unwrap_or_default();
+                    let release = patch
+                        .as_ref()
+                        .and_then(|patch| patch["releaseTime"].as_str())
+                        .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok());
+                    // Upstream legacyCutoffDate: 2013-06-25 15:08:56 +02:00.
+                    mc_pre_1_6 = release.map_or_else(
+                        || is_legacy_pre_1_6_mc(version),
+                        |release| release.timestamp() < 1_372_165_736,
+                    );
+                }
+                for source in std::iter::once(comp).chain(patch.as_ref()) {
+                    if let Some(traits) = source["+traits"].as_array() {
+                        for name in traits.iter().filter_map(|entry| entry.as_str()) {
+                            has_texturepacks_trait |= name.trim() == "texturepacks";
+                            has_no_texturepacks_trait |= name.trim() == "no-texturepacks";
+                        }
+                    }
                 }
             }
         }
-        let mc_patch_path = instance.path.join("patches/net.minecraft.json");
-        if let Ok(raw) = fs::read_to_string(&mc_patch_path)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        {
-            if let Some(release_time) = val.get("releaseTime").and_then(|v| v.as_str())
-                && release_time < "2013-07-01"
-            {
-                mc_pre_1_6 = true;
-            }
-            if let Some(traits) = val.get("+traits").and_then(|v| v.as_array())
-                && traits.iter().any(|t| t.as_str() == Some("texturepacks"))
-            {
-                has_texturepacks_trait = true;
-            }
-        }
-        if mc_pre_1_6 {
-            has_texturepacks_trait = true;
-        }
-        let global_data_packs = fs::read_to_string(instance.path.join("instance.cfg"))
-            .ok()
-            .is_some_and(|cfg| {
-                cfg.lines()
-                    .any(|line| line.trim() == "GlobalDataPacksEnabled=true")
-            });
+        has_texturepacks_trait |= mc_pre_1_6;
+        let global_data_packs =
+            crate::instances::config_overrides::InstanceAllSettings::read_from_instance(instance)
+                .is_ok_and(|settings| settings.global_datapacks_enabled);
         let has_nilmods_dir = instance.game_dir().join("nilmods").is_dir();
 
         Self {
@@ -126,6 +140,7 @@ impl InstancePageTraits {
             has_nilmods_dir,
             global_data_packs,
             has_texturepacks_trait,
+            has_no_texturepacks_trait,
         }
     }
 }
@@ -211,7 +226,8 @@ impl EditPage {
             EditPage::Version => "Instance-Version",
             EditPage::ManagedPack => match managed.map(|m| m.provider()) {
                 Some("flame") => "curseforge-managed-pack",
-                _ => "modrinth-managed-pack",
+                Some("modrinth") => "modrinth-managed-pack",
+                _ => "",
             },
             EditPage::Mods => "Loader-mods",
             EditPage::CoreMods => "Core-mods",
@@ -236,6 +252,7 @@ impl EditPage {
             EditPage::NilMods => traits.has_nilmods_dir,
             EditPage::DataPacks => traits.global_data_packs,
             EditPage::TexturePacks => traits.has_texturepacks_trait,
+            EditPage::ResourcePacks => !traits.has_texturepacks_trait && !traits.has_no_texturepacks_trait,
             _ => true,
         }
     }
@@ -254,16 +271,30 @@ impl Launcher {
             self.flash = "Wait for the screenshot upload to finish before closing.".into();
             return false;
         }
-        if notes.dirty() && !self.save_notes(instance, notes) {
+        (!notes.dirty() || self.save_notes(instance, notes)) && self.save_edit_page_settings()
+    }
+
+    fn trigger_edit_kill(&mut self, ctx: &Context, instance: &Instance, notes: &mut NotesDraft) {
+        if notes.dirty() {
+            let _ = self.save_notes(instance, notes);
+        }
+        let _ = self.save_edit_page_settings();
+        self.act(ctx, Action::Kill);
+    }
+
+    pub(super) fn save_edit_page_settings(&mut self) -> bool {
+        if !self.editor_page_state.servers_page.flush_pending() {
+            let message = self.editor_page_state.servers_page.save_error().unwrap_or("Could not save servers.dat.");
+            self.show_error(anyhow::anyhow!("{message}"));
             return false;
         }
-        self.editor_page_state.servers_page.flush_pending();
         if let Some(err) = self
             .editor_page_state
             .settings_page
             .flush_pending(&self.store)
         {
             self.show_error(err);
+            return false;
         }
         true
     }
@@ -276,9 +307,20 @@ impl Launcher {
         notes: &mut NotesDraft,
         body_height: f32,
     ) -> bool {
+        if !instance.path.is_dir() {
+            return false;
+        }
+        ui.ctx().request_repaint_after(IO_CACHE_TTL);
         if !self.io_cache.is_empty() {
             self.io_cache.prune_stale(Instant::now());
         }
+        let running = self.is_instance_running(instance);
+        if running && !self.editor_page_state.was_running
+            && (!notes.dirty() || self.save_notes(instance, notes))
+        {
+            *page = EditPage::Log;
+        }
+        self.editor_page_state.was_running = running;
         let traits = InstancePageTraits::inspect(instance);
         let has_managed = self.managed_pack.is_some();
         if !page.should_display(&traits, has_managed) {
@@ -287,7 +329,17 @@ impl Launcher {
 
         let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
         let (base_bg, _) = Self::prism_base_colors(ui.visuals());
-        let frame_border = ui.visuals().widgets.noninteractive.bg_stroke;
+        let win11_sidebar = ui.visuals().dark_mode && self.uses_win11_palette();
+        let sidebar_bg = if win11_sidebar {
+            ui.visuals().panel_fill
+        } else {
+            base_bg
+        };
+        let divider_color = if ui.visuals().dark_mode {
+            Color32::from_gray(52)
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke.color
+        };
         let container_height = body_height.max(364.0);
         let mut close_dialog = false;
 
@@ -295,108 +347,152 @@ impl Launcher {
             vec2(ui.available_width(), container_height),
             Layout::left_to_right(Align::Min),
             |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                const PAGE_LIST_WIDTH: f32 = 132.0;
-                const PAGE_ROW_HEIGHT: f32 = 32.0;
+                ui.spacing_mut().item_spacing.x = 0.0;
+                const PAGE_LIST_WIDTH: f32 = 138.0;
+                const PAGE_ROW_HEIGHT: f32 = 38.0;
 
-                egui::Frame::new()
-                    .fill(base_bg)
-                    .stroke(frame_border)
-                    .corner_radius(0.0)
-                    .inner_margin(Margin::same(1))
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            let inner_w = PAGE_LIST_WIDTH - 4.0;
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.set_width(inner_w);
-                            ui.set_max_width(inner_w);
-                            ui.set_min_height((container_height - 4.0).max(360.0));
+                let sidebar_resp = ui.allocate_ui_with_layout(
+                    vec2(PAGE_LIST_WIDTH, container_height),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(PAGE_LIST_WIDTH);
+                        ui.set_max_width(PAGE_LIST_WIDTH);
+                        ui.set_min_height(container_height);
+                        ui.set_max_height(container_height);
+                        let bg_rect = egui::Rect::from_min_size(
+                            ui.cursor().min,
+                            vec2(PAGE_LIST_WIDTH, container_height),
+                        );
+                        ui.painter().rect_filled(bg_rect, 0.0, sidebar_bg);
+                        ui.painter().vline(
+                            bg_rect.right() - 0.5,
+                            bg_rect.top()..=bg_rect.bottom(),
+                            Stroke::new(1.0_f32, divider_color),
+                        );
+                        ui.add_space(4.0);
 
-                            egui::ScrollArea::vertical()
-                                .id_salt("editor_sidebar_scroll")
-                                .auto_shrink([false, false])
-                                .max_height((container_height - 4.0).max(360.0))
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    for section in EditPage::ALL {
-                                        if !section.should_display(&traits, has_managed) {
-                                            continue;
-                                        }
-                                        let is_selected = *page == section;
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            vec2(inner_w, PAGE_ROW_HEIGHT),
-                                            Sense::click(),
-                                        );
-                                        let painter = ui.painter().with_clip_rect(rect);
+                        egui::ScrollArea::vertical()
+                            .id_salt("editor_sidebar_scroll")
+                            .auto_shrink([false, false])
+                            .max_height((container_height - 8.0).max(356.0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                for section in EditPage::ALL {
+                                    if !section.should_display(&traits, has_managed) {
+                                        continue;
+                                    }
+                                    let is_selected = *page == section;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        vec2(PAGE_LIST_WIDTH - 2.0, PAGE_ROW_HEIGHT),
+                                        Sense::click(),
+                                    );
+                                    let pill = rect.shrink2(vec2(5.0, 2.0));
+                                    let painter = ui.painter().with_clip_rect(rect);
+                                    if win11_sidebar {
                                         if is_selected {
-                                            painter.rect_filled(rect, 0.0, highlight_bg);
+                                            painter.rect_filled(
+                                                pill,
+                                                4.0,
+                                                Color32::from_gray(57),
+                                            );
+                                            let bar = egui::Rect::from_center_size(
+                                                pos2(pill.left() + 1.5, pill.center().y),
+                                                vec2(3.0, 18.0),
+                                            );
+                                            painter.rect_filled(
+                                                bar,
+                                                1.5,
+                                                Color32::from_rgb(76, 194, 255),
+                                            );
                                         } else if resp.hovered() {
                                             painter.rect_filled(
-                                                rect,
-                                                0.0,
-                                                ui.visuals().widgets.hovered.bg_fill,
+                                                pill,
+                                                4.0,
+                                                Color32::from_gray(47),
                                             );
                                         }
-                                        let icon_rect = egui::Rect::from_min_size(
-                                            pos2(rect.left() + 4.0, rect.center().y - 12.0),
-                                            vec2(24.0, 24.0),
+                                    } else if is_selected {
+                                        painter.rect_filled(pill, 4.0, highlight_bg);
+                                    } else if resp.hovered() {
+                                        painter.rect_filled(
+                                            pill,
+                                            4.0,
+                                            ui.visuals().widgets.hovered.bg_fill,
                                         );
-                                        if section == EditPage::Version {
-                                            ui.allocate_new_ui(
-                                                egui::UiBuilder::new().max_rect(icon_rect),
-                                                |ui| {
-                                                    self.artwork.instance_icon(
-                                                        ui,
-                                                        &self.store.root,
-                                                        &instance.icon,
-                                                        24.0,
-                                                    );
-                                                },
-                                            );
-                                        } else if let Some(texture) =
-                                            self.artwork.glyphs.get(section.icon_key(self.managed_pack.as_ref()))
-                                        {
-                                            painter.image(
-                                                texture.id(),
-                                                icon_rect,
-                                                egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                                                Color32::WHITE,
-                                            );
-                                        }
-                                        let text_color = if is_selected {
-                                            highlight_fg
-                                        } else {
-                                            ui.visuals().text_color()
-                                        };
-                                        painter.text(
-                                            pos2(rect.left() + 32.0, rect.center().y),
-                                            Align2::LEFT_CENTER,
-                                            section.display_name(self.managed_pack.as_ref()),
-                                            FontId::proportional(12.5),
-                                            text_color,
-                                        );
-                                        if resp.clicked() && *page != section {
-                                            if *page == EditPage::Notes && notes.dirty() {
-                                                let _ = self.save_notes(instance, notes);
-                                            }
-                                            *page = section;
-                                        }
                                     }
-                                });
-                        });
-                    });
+                                    let icon_size = 22.0;
+                                    let icon_rect = egui::Rect::from_min_size(
+                                        pos2(
+                                            pill.left() + 8.0,
+                                            pill.center().y - icon_size * 0.5,
+                                        ),
+                                        vec2(icon_size, icon_size),
+                                    );
+                                    if section == EditPage::Version {
+                                        let mut child = ui.new_child(
+                                            egui::UiBuilder::new().max_rect(icon_rect),
+                                        );
+                                        child.set_clip_rect(ui.clip_rect().intersect(icon_rect));
+                                        self.artwork.instance_icon(
+                                            &mut child,
+                                            &self.store.root,
+                                            &instance.icon,
+                                            icon_size,
+                                        );
+                                    } else if let Some(texture) = self
+                                        .artwork
+                                        .glyphs
+                                        .get(section.icon_key(self.managed_pack.as_ref()))
+                                    {
+                                        painter.image(
+                                            texture.id(),
+                                            icon_rect,
+                                            egui::Rect::from_min_max(
+                                                Pos2::ZERO,
+                                                pos2(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                    let text_color = if is_selected && !win11_sidebar {
+                                        highlight_fg
+                                    } else if is_selected {
+                                        Color32::from_gray(244)
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    painter.text(
+                                        pos2(pill.left() + 36.0, pill.center().y),
+                                        Align2::LEFT_CENTER,
+                                        section.display_name(self.managed_pack.as_ref()),
+                                        FontId::proportional(12.5),
+                                        text_color,
+                                    );
+                                    if resp.clicked() && *page != section
+                                        && (!notes.dirty() || self.save_notes(instance, notes))
+                                        && self.save_edit_page_settings()
+                                    {
+                                        *page = section;
+                                    }
+                                }
+                            });
+                    },
+                );
+                let _ = sidebar_resp;
 
-                let right_width = (ui.available_width() - 8.0).max(240.0);
-                let content_w = (right_width - 8.0).max(220.0);
+                ui.add_space(8.0);
+                let right_width = (ui.available_width() - 6.0).max(240.0);
+                let content_w = right_width;
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.set_width(right_width);
                     ui.set_max_width(right_width);
                     let right_top = ui.cursor().top();
                     ui.add_space(6.0);
+                    let heading_title = page.display_name(self.managed_pack.as_ref());
                     ui.label(
-                        RichText::new(page.display_name(self.managed_pack.as_ref()))
-                            .size(15.5)
+                        RichText::new(heading_title)
+                            .size(15.0)
                             .strong(),
                     );
                     ui.add_space(6.0);
@@ -413,6 +509,7 @@ impl Launcher {
                             ui.set_width(content_w);
                             ui.set_max_width(content_w);
                             ui.spacing_mut().item_spacing.y = 4.0;
+                            let opened = self.editor_page_state.last_page.replace(*page) != Some(*page);
                             match page {
                                 EditPage::Log => {
                                     self.editor_log_tab(ui, instance, content_w, page_height);
@@ -503,7 +600,7 @@ impl Launcher {
                                     self.editor_worlds_tab(ui, instance, content_w, page_height);
                                 }
                                 EditPage::Servers => {
-                                    self.editor_servers_tab(ui, instance, content_w, page_height);
+                                    self.editor_servers_tab(ui, instance, content_w, page_height, opened);
                                 }
                                 EditPage::Screenshots => {
                                     self.editor_screenshots_tab(ui, instance, content_w, page_height);
@@ -516,31 +613,59 @@ impl Launcher {
                     );
 
                     ui.add_space(6.0);
-                    let is_running = self.launcher_cancel.is_some();
+                    let is_running = self.is_instance_running(instance);
                     if is_running
                         && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
                     {
-                        self.act(ui.ctx(), Action::Kill);
+                        self.trigger_edit_kill(ui.ctx(), instance, notes);
+                    }
+                    if !is_running && self.launcher_cancel.is_none()
+                        && !ui.ctx().memory(|memory| memory.any_popup_open())
+                    {
+                        let launch_mode = ui.input_mut(|input| {
+                            if input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::O) {
+                                Some(2)
+                            } else if input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::O) {
+                                Some(1)
+                            } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::O) {
+                                Some(0)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(mode) = launch_mode
+                            && (!notes.dirty() || self.save_notes(instance, notes))
+                        {
+                            match mode {
+                                2 => self.launch_demo(instance.clone()),
+                                1 => self.launch_offline(ui.ctx(), instance.clone()),
+                                _ => self.launch(ui.ctx(), instance.clone()),
+                            }
+                        }
                     }
                     ui.allocate_ui_with_layout(
-                        vec2(content_w, 24.0),
+                        vec2(content_w, 26.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.set_width(content_w);
                             ui.set_max_width(content_w);
                             ui.spacing_mut().button_padding = vec2(10.0, 3.0);
-                            if ui.add(egui::Button::new("Help").min_size(vec2(74.0, 24.0))).clicked() {
+                            ui.spacing_mut().interact_size.y = 24.0;
+                            if ui.add(egui::Button::new("Help").min_size(vec2(75.0, 24.0))).clicked() {
                                 let slug = page.help_page(self.managed_pack.as_ref());
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
-                                    "https://prismlauncher.org/wiki/help-pages/{slug}/"
-                                )));
+                                if !slug.is_empty() {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                                        "https://prismlauncher.org/wiki/help-pages/{slug}"
+                                    )));
+                                }
                             }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.spacing_mut().button_padding = vec2(10.0, 3.0);
+                                ui.spacing_mut().interact_size.y = 24.0;
                                 if ui
-                                    .add(egui::Button::new("Close").min_size(vec2(74.0, 24.0)))
+                                    .add(egui::Button::new("Close").min_size(vec2(75.0, 24.0)))
                                     .clicked()
                                 {
                                     close_dialog = self.finish_edit_instance_close(instance, notes);
@@ -548,17 +673,17 @@ impl Launcher {
                                 if ui
                                     .add_enabled(
                                         is_running,
-                                        egui::Button::new("Kill").min_size(vec2(74.0, 24.0)),
+                                        egui::Button::new("Kill").min_size(vec2(75.0, 24.0)),
                                     )
                                     .on_hover_text("Kill the running instance (Ctrl+K)")
                                     .clicked()
                                 {
-                                    self.act(ui.ctx(), Action::Kill);
+                                    self.trigger_edit_kill(ui.ctx(), instance, notes);
                                 }
                                 if is_running
                                     && ui
-                                        .add(egui::Button::new("Restart").min_size(vec2(74.0, 24.0)))
-                                        .on_hover_text("Stop and immediately relaunch this instance")
+                                        .add_enabled(self.restart_queued.is_none(), egui::Button::new("Restart").min_size(vec2(75.0, 24.0)))
+                                        .on_hover_text("Restart the running instance")
                                         .clicked()
                                 {
                                     self.restart_queued = Some(instance.clone());
@@ -567,20 +692,20 @@ impl Launcher {
                                         self.flash = "Restarting Minecraft…".into();
                                     }
                                 }
-                                let launch_id = format!("instance_window_launch_{}", instance.id);
-                                let launch_clicked = widgets::menu_split_button(
+                                if !is_running && widgets::menu_split_button(
                                     ui,
-                                    &launch_id,
+                                    "instance_window_launch",
                                     "Launch",
-                                    86.0,
+                                    80.0,
                                     24.0,
-                                    !is_running,
+                                    self.launcher_cancel.is_none(),
                                     true,
                                     |ui| {
-                                        self.launch_menu(ui, instance.clone());
+                                        if !notes.dirty() || self.save_notes(instance, notes) {
+                                            self.launch_menu(ui, instance.clone());
+                                        }
                                     },
-                                );
-                                if launch_clicked {
+                                ) && (!notes.dirty() || self.save_notes(instance, notes)) {
                                     self.launch(ui.ctx(), instance.clone());
                                 }
                             });
@@ -591,27 +716,129 @@ impl Launcher {
             },
         );
 
-        if let Some(pending) = self.editor_page_state.confirm_log_upload.clone() {
-            let decision = egui::Modal::new(Id::new("confirm_log_upload_modal"))
-                .show(ui.ctx(), |ui| {
-                    ui.set_width(380.0);
-                    ui.heading("Confirm Upload");
-                    ui.separator();
-                    ui.label(format!(
-                        "You are about to upload \"{}\" to mclo.gs.\nThis link will be public; anyone with the link will be able to read it.\n\nAre you sure?",
+        if let Some(mut pending) = self.editor_page_state.confirm_log_upload.take() {
+            match pending.stage {
+                log::LogUploadStage::ConfirmUpload => {
+                    let host = paste_display_host(
+                        &self.preferences.pastebin_service,
+                        &self.preferences.pastebin_base_url,
+                    );
+                    let body = format!(
+                        "You are about to upload \"{}\" to {host}.\nYou should double-check for personal information.\n\nAre you sure?",
                         pending.title
-                    ));
-                    widgets::dialog_buttons(ui, |ui| {
-                        let yes = ui.button("Yes").clicked();
-                        let no = ui.button("No").clicked();
-                        (yes, no)
-                    })
-                });
-            if decision.inner.0 {
-                self.editor_page_state.confirm_log_upload = None;
-                self.start_log_upload(ui.ctx(), pending);
-            } else if decision.inner.1 || widgets::dialog_escape(ui.ctx(), &decision) {
-                self.editor_page_state.confirm_log_upload = None;
+                    );
+                    let spec = MessageBoxSpec::warning(
+                        "confirm_log_upload_modal",
+                        "Confirm Upload",
+                        body,
+                    )
+                    .with_buttons([MessageButton::yes(), MessageButton::no()])
+                    .with_default("no");
+                    match show_embedded_message_modal(
+                        ui.ctx(),
+                        &mut self.artwork,
+                        &self.store.root,
+                        &spec,
+                        &mut pending.msg_state,
+                    ) {
+                        MessageBoxResult::Pending => {
+                            self.editor_page_state.confirm_log_upload = Some(pending);
+                        }
+                        MessageBoxResult::Triggered("yes") => {
+                            let line_count = pending.text.matches('\n').count();
+                            if self.preferences.pastebin_service == "mclo.gs"
+                                && line_count > log::MAX_MCLOGS_LINES
+                            {
+                                pending.stage = log::LogUploadStage::ConfirmTruncation { line_count };
+                                pending.msg_state = MessageBoxState::default();
+                                self.editor_page_state.confirm_log_upload = Some(pending);
+                            } else {
+                                self.start_log_upload(ui.ctx(), pending);
+                            }
+                        }
+                        MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {
+                            if pending.is_live_log
+                                && self.log_instance.as_ref() == Some(&pending.instance_id)
+                            {
+                                self.append_editor_log_line("Log upload canceled".into());
+                            }
+                        }
+                    }
+                }
+                log::LogUploadStage::ConfirmTruncation { line_count } => {
+                    let body = format!(
+                        "The log has {line_count} lines, exceeding mclo.gs' limit of {}.\nThe launcher can keep the first {} and last {} lines, trimming the middle.\n\nIf you choose 'No', mclo.gs will only keep the first {} lines, cutting off potentially useful info like crashes at the end.\n\nProceed with truncation?",
+                        log::MAX_MCLOGS_LINES,
+                        log::INITIAL_MCLOGS_LINES,
+                        log::FINAL_MCLOGS_LINES,
+                        log::MAX_MCLOGS_LINES
+                    );
+                    let spec = MessageBoxSpec::warning(
+                        "confirm_log_truncation_modal",
+                        "Confirm Truncation",
+                        body,
+                    )
+                    .with_buttons([
+                        MessageButton::yes(),
+                        MessageButton::no(),
+                        MessageButton::cancel(),
+                    ])
+                    .with_default("no");
+                    match show_embedded_message_modal(
+                        ui.ctx(),
+                        &mut self.artwork,
+                        &self.store.root,
+                        &spec,
+                        &mut pending.msg_state,
+                    ) {
+                        MessageBoxResult::Pending => {
+                            self.editor_page_state.confirm_log_upload = Some(pending);
+                        }
+                        MessageBoxResult::Triggered("yes") => {
+                            pending.text = log::truncate_log_for_mclogs(&pending.text);
+                            self.start_log_upload(ui.ctx(), pending);
+                        }
+                        MessageBoxResult::Triggered("no") => {
+                            self.start_log_upload(ui.ctx(), pending);
+                        }
+                        MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {
+                            if pending.is_live_log
+                                && self.log_instance.as_ref() == Some(&pending.instance_id)
+                            {
+                                self.append_editor_log_line("Log upload canceled".into());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self
+            .editor_page_state
+            .log_upload_result
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == instance.id)
+            && let Some((id, url, mut state)) = self.editor_page_state.log_upload_result.take()
+        {
+            let spec = MessageBoxSpec::information("log_upload_result", "Upload finished", "")
+                .with_segments([
+                    MessageSegment::Text("The ".into()),
+                    MessageSegment::Link {
+                        label: "link to the uploaded log".into(),
+                        url: url.clone(),
+                    },
+                    MessageSegment::Text(" has been placed in your clipboard.".into()),
+                ])
+                .with_buttons([MessageButton::ok()])
+                .with_default("ok");
+            if show_embedded_message_modal(
+                ui.ctx(),
+                &mut self.artwork,
+                &self.store.root,
+                &spec,
+                &mut state,
+            ) == MessageBoxResult::Pending
+            {
+                self.editor_page_state.log_upload_result = Some((id, url, state));
             }
         }
 
@@ -630,6 +857,29 @@ impl Launcher {
                 false
             }
         }
+    }
+}
+
+fn paste_display_host<'a>(service: &'a str, base_url: &'a str) -> std::borrow::Cow<'a, str> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let default_base = match service {
+        "0x0.st" | "nullpointer" => "https://0x0.st",
+        "hastebin" => "https://hst.sh",
+        "paste.gg" => "https://paste.gg",
+        "mclo.gs" => "https://api.mclo.gs",
+        _ => "",
+    };
+    if !trimmed.is_empty()
+        && trimmed != default_base
+        && let Ok(url) = reqwest::Url::parse(trimmed)
+        && let Some(host) = url.host_str()
+    {
+        return std::borrow::Cow::Owned(host.to_owned());
+    }
+    if service == "mclo.gs" {
+        std::borrow::Cow::Borrowed("mclo.gs")
+    } else {
+        std::borrow::Cow::Borrowed(service)
     }
 }
 
@@ -676,7 +926,7 @@ mod edit_instance_shell_tests {
             ]
         );
         for page in EditPage::ALL {
-            assert!(!page.help_page(None).is_empty());
+            assert_eq!(page.help_page(None).is_empty(), page == EditPage::ManagedPack);
         }
     }
 
@@ -714,8 +964,125 @@ mod edit_instance_shell_tests {
         assert!(EditPage::NilMods.should_display(&traits, false));
         assert!(EditPage::DataPacks.should_display(&traits, false));
         assert!(EditPage::TexturePacks.should_display(&traits, false));
+        assert!(!EditPage::ResourcePacks.should_display(&traits, false));
         assert!(!EditPage::ManagedPack.should_display(&traits, false));
         assert!(EditPage::ManagedPack.should_display(&traits, true));
+        fs::remove_dir(mc_dir.join("nilmods")).unwrap();
+        fs::write(inst.path.join("instance.cfg"), "name=Test\nGlobalDataPacksEnabled=false\n").unwrap();
+        fs::write(
+            inst.path.join("mmc-pack.json"),
+            r#"{"components":[{"uid":"net.minecraft","version":"1.5.2"}]}"#,
+        ).unwrap();
+        let refreshed = InstancePageTraits::inspect(&inst);
+        assert!(!EditPage::CoreMods.should_display(&refreshed, false));
+        assert!(!EditPage::NilMods.should_display(&refreshed, false));
+        assert!(!EditPage::DataPacks.should_display(&refreshed, false));
+        assert!(EditPage::TexturePacks.should_display(&refreshed, false));
+    }
+
+    #[test]
+    fn texture_pack_visibility_includes_traits_from_enabled_custom_components() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let fixture = store.create("Fixture", "", "1.21.1", "grass")?;
+        fs::create_dir_all(fixture.path.join("patches"))?;
+        for (trait_name, enabled, texture_packs, resource_packs) in [
+            ("texturepacks", true, true, false),
+            ("texturepacks", false, false, true),
+            ("no-texturepacks", true, false, false),
+        ] {
+            fs::write(
+                fixture.path.join("patches/local.textures.json"),
+                serde_json::to_vec(&serde_json::json!({"uid": "local.textures", "+traits": [trait_name]}))?,
+            )?;
+            fs::write(fixture.path.join("mmc-pack.json"), serde_json::to_vec(&serde_json::json!({
+                "components": [
+                    {"uid": "net.minecraft", "version": "1.21.1"},
+                    {"uid": "local.textures", "version": "1", "disabled": !enabled},
+                ],
+            }))?)?;
+            let traits = InstancePageTraits::inspect(&fixture);
+            assert_eq!(EditPage::TexturePacks.should_display(&traits, false), texture_packs);
+            assert_eq!(EditPage::ResourcePacks.should_display(&traits, false), resource_packs);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn editor_close_guards_notes_until_screenshot_upload_finishes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let fixture = store.create("Fixture", "", "1.21.1", "grass")?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let mut notes = NotesDraft::load(&launcher.store, &fixture);
+        notes.text = "New notes".into();
+        launcher.editor_page_state.screenshots_upload_active = true;
+        assert!(!launcher.finish_edit_instance_close(&fixture, &mut notes));
+        assert!(launcher.store.notes(&fixture)?.is_empty());
+        launcher.editor_page_state.screenshots_upload_active = false;
+        assert!(launcher.finish_edit_instance_close(&fixture, &mut notes));
+        assert_eq!(launcher.store.notes(&fixture)?, "New notes");
+        assert!(!notes.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn compatible_profiles_render_all_sixteen_page_views() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let fixture = store.create("Editor fixture", "", "1.5.2", "grass")?;
+        let modern = store.create("Modern editor fixture", "", "1.21.1", "grass")?;
+        let config_path = fixture.path.join("instance.cfg");
+        let mut config = fs::read_to_string(&config_path)?;
+        config.push_str("\nManagedPack=true\nManagedPackType=modrinth\nGlobalDataPacksEnabled=true\n");
+        fs::write(config_path, config)?;
+        fs::write(
+            fixture.path.join("mmc-pack.json"),
+            r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.5.2","important":true},{"uid":"net.minecraftforge","version":"7.8.1.738"}]}"#,
+        )?;
+        fs::create_dir_all(fixture.game_dir().join("nilmods"))?;
+        store.set_notes(&fixture, "Fixture notes")?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.world_join_support.insert(fixture.version.clone(), Request::Ready(false));
+        launcher.managed_pack = ManagedPackEditor::open(&fixture)?;
+        let mut notes = NotesDraft::load(&launcher.store, &fixture);
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0));
+        for (mut page, control) in [
+            (EditPage::Log, "Keep updating"),
+            (EditPage::Version, "Install Loader"),
+            (EditPage::ManagedPack, "Update From File"),
+            (EditPage::Mods, "Lock Updates"),
+            (EditPage::CoreMods, "Download Mods"),
+            (EditPage::NilMods, "Unlock Updates"),
+            (EditPage::ResourcePacks, "Pack Format"),
+            (EditPage::DataPacks, "Pack Format"),
+            (EditPage::TexturePacks, "Download Packs"),
+            (EditPage::ShaderPacks, "Download Packs"),
+            (EditPage::Notes, "Fixture notes"),
+            (EditPage::Worlds, "Last Played"),
+            (EditPage::Servers, "Online"),
+            (EditPage::Screenshots, "Copy Image"),
+            (EditPage::Settings, "Open Global Settings"),
+            (EditPage::OtherLogs, "Delete Selected"),
+        ] {
+            let profile = if page == EditPage::ResourcePacks { &modern } else { &fixture };
+            let label = page.display_name(launcher.managed_pack.as_ref());
+            let output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    assert!(launcher.edit(ui, profile, &mut page, &mut notes, 746.0));
+                });
+            });
+            let found = |expected| output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.pos.x > 140.0 && text.galley.job.text.trim() == expected)
+            });
+            assert!(found(label), "Missing heading for {page:?}");
+            assert!(found(control), "Missing {control} on {page:?}");
+            assert!(found("Close"), "Missing Close on {page:?}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -736,5 +1103,346 @@ mod edit_instance_shell_tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("Hello compressed log"));
         assert!(lines[1].contains("Watch out"));
+
+        let plain_path = dir.path().join("debug.log");
+        fs::write(&plain_path, b"one\n\ntwo\n").unwrap();
+        assert_eq!(other_logs::read_other_log_file(&plain_path).unwrap(), (vec!["one".into(), "two".into()], false));
+        fs::File::options().write(true).open(&plain_path).unwrap().set_len(MAX_VIEWED_LOG_BYTES + 1).unwrap();
+        assert_eq!(other_logs::read_other_log_file(&plain_path).unwrap(), (Vec::new(), true));
+    }
+
+    #[test]
+    fn edit_instance_sidebar_tabs_do_not_overlap() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let fixture = store.create("Sidebar fixture", "", "1.21.1", "grass")?;
+        let config_path = fixture.path.join("instance.cfg");
+        let mut config = fs::read_to_string(&config_path)?;
+        config.push_str("\nManagedPack=true\nManagedPackType=modrinth\n");
+        fs::write(config_path, config)?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.managed_pack = ManagedPackEditor::open(&fixture)?;
+        let mut notes = NotesDraft::load(&launcher.store, &fixture);
+        let mut page = EditPage::Version;
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0));
+
+        let label_y = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.pos.x < 140.0 && text.galley.job.text.trim() == label =>
+                    {
+                        Some(text.pos.y)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing sidebar label {label}"))
+        };
+
+        let first = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, 746.0));
+            });
+        });
+        let version_y = label_y(&first.shapes, "Version");
+        let modrinth_y = label_y(&first.shapes, "Modrinth");
+        let mods_y = label_y(&first.shapes, "Mods");
+
+        let second = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(egui::pos2(60.0, modrinth_y + 4.0))],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, 746.0));
+                });
+            },
+        );
+        let gap_version_to_modrinth = modrinth_y - version_y;
+        let gap_modrinth_to_mods = mods_y - modrinth_y;
+        assert!(
+            gap_version_to_modrinth >= 36.0
+                && (gap_version_to_modrinth - gap_modrinth_to_mods).abs() < 1.0,
+            "Sidebar tab pitch compressed after Version: version->modrinth={gap_version_to_modrinth}, modrinth->mods={gap_modrinth_to_mods}"
+        );
+
+        let mut pills: Vec<egui::Rect> = second
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect_shape)
+                    if rect_shape.rect.left() < 20.0
+                        && rect_shape.rect.width() > 90.0
+                        && rect_shape.rect.width() < 160.0
+                        && (rect_shape.rect.height() - 34.0).abs() < 2.0 =>
+                {
+                    Some(rect_shape.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        pills.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        assert!(pills.len() >= 2, "Expected selected Version and hovered Modrinth pills, got {pills:?}");
+        for pair in pills.windows(2) {
+            assert!(
+                pair[1].min.y > pair[0].max.y + 1.0,
+                "Sidebar tab pills overlap or touch: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn widebar_toolbars_and_footer_match_upstream_parity() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let fixture = store.create("Toolbar Parity Fixture", "", "1.21.1", "grass")?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.world_join_support.insert(fixture.version.clone(), Request::Ready(true));
+        let mut notes = NotesDraft::load(&launcher.store, &fixture);
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0));
+
+        let mut render = |launcher: &mut Launcher, mut page: EditPage| {
+            ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, 746.0));
+                });
+            })
+        };
+        let find_text = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.pos.x > 140.0 && text.galley.job.text.trim() == label =>
+                    {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing label {label}"))
+        };
+        let pane_right = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.left() > 140.0 && r.rect.width() > 400.0 && r.rect.height() > 200.0 =>
+                    {
+                        Some(r.rect.right())
+                    }
+                    _ => None,
+                })
+                .max_by(|a, b| a.total_cmp(b))
+                .expect("Missing left content pane rect")
+        };
+
+        // 1. Version toolbar compact width, spacing, bottom placement, and footer alignment
+        let ver = render(&mut launcher, EditPage::Version);
+        let ver_bar_w = (screen.right() - 6.0) - (pane_right(&ver.shapes) + 6.0);
+        assert!(
+            (96.0..=112.0).contains(&ver_bar_w),
+            "Version WideBar width should be trimmed to 96..=112px, got {ver_bar_w}"
+        );
+        let change_ver = find_text(&ver.shapes, "Change Version");
+        let move_up = find_text(&ver.shapes, "Move Up");
+        let move_down = find_text(&ver.shapes, "Move Down");
+        let replace_jar = find_text(&ver.shapes, "Replace Minecraft.jar");
+        let reload = find_text(&ver.shapes, "Reload");
+        let download_all = find_text(&ver.shapes, "Download all");
+        assert!(
+            ((move_down.top() - move_up.top()) - widgets::WIDEBAR_BUTTON_HEIGHT - widgets::WIDEBAR_SPACING_Y).abs() < 1.0
+                && move_up.top() > change_ver.bottom(),
+            "Unexpected Version WideBar button pitch"
+        );
+        assert!(
+            replace_jar.left() >= screen.right() - 6.0 - ver_bar_w + 2.0
+                && replace_jar.right() <= screen.right() - 8.0,
+            "Replace Minecraft.jar clipped outside narrow toolbar: {replace_jar:?} (bar_w={ver_bar_w})"
+        );
+        assert!(
+            reload.top() > replace_jar.bottom() + 60.0 && download_all.bottom() > screen.bottom() - 60.0,
+            "Reload/Download all should be pinned at bottom of Version toolbar"
+        );
+
+        let help_txt = find_text(&ver.shapes, "Help");
+        let launch_txt = find_text(&ver.shapes, "Launch");
+        let kill_txt = find_text(&ver.shapes, "Kill");
+        let close_txt = find_text(&ver.shapes, "Close");
+        assert!(
+            help_txt.right() < launch_txt.left()
+                && launch_txt.right() < kill_txt.left()
+                && kill_txt.right() < close_txt.left(),
+            "Footer button order mismatch: help={help_txt:?} launch={launch_txt:?} kill={kill_txt:?} close={close_txt:?}"
+        );
+        for other in [help_txt, launch_txt, kill_txt] {
+            assert!(
+                (other.center().y - close_txt.center().y).abs() < 1.0,
+                "Footer labels misaligned vertically: {other:?} vs {close_txt:?}"
+            );
+        }
+        assert!(
+            screen.right() - close_txt.right() <= 45.0,
+            "Close label should sit inside right-aligned footer button: {close_txt:?}"
+        );
+
+        // 2. Resources toolbars (Mods, ResourcePacks, ShaderPacks): Check for Updates + Lock/Unlock Updates
+        for page in [EditPage::Mods, EditPage::ResourcePacks, EditPage::ShaderPacks] {
+            let out = render(&mut launcher, page);
+            let res_bar_w = (screen.right() - 6.0) - (pane_right(&out.shapes) + 6.0);
+            assert!(
+                (96.0..=112.0).contains(&res_bar_w),
+                "Resources WideBar width should be trimmed to 96..=112px on {page:?}, got {res_bar_w}"
+            );
+            let check_upd = find_text(&out.shapes, "Check for Updates");
+            let lock_upd = find_text(&out.shapes, "Lock Updates");
+            let unlock_upd = find_text(&out.shapes, "Unlock Updates");
+            let view_folder = find_text(&out.shapes, "View Folder");
+            assert!(lock_upd.top() < unlock_upd.top());
+            assert!(
+                check_upd.left() >= screen.right() - 6.0 - res_bar_w + 2.0
+                    && check_upd.right() <= screen.right() - 6.0 - 14.0 - 2.0,
+                "Check for Updates text crowds dropdown arrow on {page:?}: {check_upd:?}"
+            );
+            assert!(
+                view_folder.top() > unlock_upd.bottom() + 100.0,
+                "View Folder should be pinned to bottom on {page:?}"
+            );
+        }
+
+        // 3. Worlds toolbar: Tools dropdown (no MCEdit), bottom Refresh/View Folder
+        let worlds = render(&mut launcher, EditPage::Worlds);
+        let worlds_bar_w = (screen.right() - 6.0) - (pane_right(&worlds.shapes) + 6.0);
+        assert!(
+            (96.0..=112.0).contains(&worlds_bar_w),
+            "Worlds WideBar width should be trimmed to 96..=112px, got {worlds_bar_w}"
+        );
+        let tools = find_text(&worlds.shapes, "Tools");
+        let copy_seed = find_text(&worlds.shapes, "Copy Seed");
+        let w_refresh = find_text(&worlds.shapes, "Refresh");
+        let w_folder = find_text(&worlds.shapes, "View Folder");
+        assert!(
+            !worlds.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.trim() == "MCEdit")),
+            "Worlds toolbar must use Tools instead of MCEdit"
+        );
+        assert!(tools.top() < copy_seed.top());
+        assert!(w_refresh.top() > copy_seed.bottom() + 80.0 && w_folder.top() > w_refresh.top());
+
+        // 4. Servers toolbar: Refresh sits immediately below Join + separator (upstream ServersPage.ui), NOT at bottom
+        let servers = render(&mut launcher, EditPage::Servers);
+        let servers_bar_w = (screen.right() - 6.0) - (pane_right(&servers.shapes) + 6.0);
+        assert!(
+            (96.0..=112.0).contains(&servers_bar_w),
+            "Servers WideBar width should be trimmed to 96..=112px, got {servers_bar_w}"
+        );
+        let join = find_text(&servers.shapes, "Join");
+        let s_refresh = find_text(&servers.shapes, "Refresh");
+        assert!(
+            s_refresh.top() > join.bottom() && (s_refresh.top() - join.bottom()) < 40.0,
+            "Servers Refresh must sit immediately below separator after Join: join={join:?}, refresh={s_refresh:?}"
+        );
+
+        // 5. Screenshots toolbar: View Folder pinned at bottom
+        let shots = render(&mut launcher, EditPage::Screenshots);
+        let shots_bar_w = (screen.right() - 6.0) - (pane_right(&shots.shapes) + 6.0);
+        assert!(
+            (96.0..=112.0).contains(&shots_bar_w),
+            "Screenshots WideBar width should be trimmed to 96..=112px, got {shots_bar_w}"
+        );
+        let rename = find_text(&shots.shapes, "Rename");
+        let s_folder = find_text(&shots.shapes, "View Folder");
+        assert!(
+            s_folder.top() > rename.bottom() + 100.0,
+            "Screenshots View Folder must stay pinned at bottom"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_mclogs_upload_transitions_to_confirm_truncation_modal() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let fixture = store.create("Upload Fixture", "", "1.21.1", "grass")?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+
+        let oversized = (0..25_010)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        launcher.editor_page_state.confirm_log_upload = Some(log::PendingLogUpload {
+            title: "Minecraft Log".into(),
+            text: oversized,
+            instance_id: fixture.id.clone(),
+            is_live_log: true,
+            stage: log::LogUploadStage::ConfirmUpload,
+            msg_state: MessageBoxState::default(),
+        });
+
+        let mut page = EditPage::Log;
+        let mut notes = NotesDraft::load(&launcher.store, &fixture);
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0));
+        let mut render = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                        assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, 746.0));
+                    });
+                },
+            )
+        };
+        let label_pos = |out: &egui::FullOutput, needle: &str| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+        };
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let _ = render(&mut launcher, vec![]);
+        let confirm_out = render(&mut launcher, vec![]);
+        label_pos(&confirm_out, &message_viewport_title("Confirm Upload"))
+            .context("Missing Confirm Upload title")?;
+        label_pos(
+            &confirm_out,
+            "You are about to upload \"Minecraft Log\" to mclo.gs.\nYou should double-check for personal information.\n\nAre you sure?",
+        )
+        .context("Missing Confirm Upload body")?;
+
+        let yes_pos = label_pos(&confirm_out, "Yes").context("Missing Yes button")?;
+        let _ = render(&mut launcher, vec![egui::Event::PointerMoved(yes_pos), click(yes_pos, true)]);
+        let _ = render(&mut launcher, vec![click(yes_pos, false)]);
+        let _ = render(&mut launcher, vec![]);
+        let trunc_out = render(&mut launcher, vec![]);
+
+        label_pos(&trunc_out, &message_viewport_title("Confirm Truncation"))
+            .context("Missing Confirm Truncation title")?;
+        label_pos(&trunc_out, "Cancel").context("Missing Cancel button on truncation modal")?;
+        assert!(!launcher.log_upload_in_flight);
+
+        let cancel_pos = label_pos(&trunc_out, "Cancel").context("Missing Cancel button")?;
+        let _ = render(&mut launcher, vec![egui::Event::PointerMoved(cancel_pos), click(cancel_pos, true)]);
+        let _ = render(&mut launcher, vec![click(cancel_pos, false)]);
+        assert!(launcher.editor_page_state.confirm_log_upload.is_none());
+        assert!(!launcher.log_upload_in_flight);
+        Ok(())
     }
 }

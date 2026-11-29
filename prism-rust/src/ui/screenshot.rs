@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::{Cursor, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -20,6 +20,71 @@ pub(super) fn is_png(path: &Path) -> bool {
 pub(super) fn copy_image(ctx: &egui::Context, path: &Path) -> Result<()> {
     ctx.copy_image(decode_image(path)?);
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub(super) fn copy_files(ctx: &egui::Context, paths: &[PathBuf]) -> Result<()> {
+    let uris = paths.iter().map(|path| {
+        reqwest::Url::from_file_path(path).map(|url| url.to_string())
+            .map_err(|_| anyhow::anyhow!("Invalid clipboard file path: {}", path.display()))
+    }).collect::<Result<Vec<_>>>()?;
+    ctx.copy_text(uris.join("\r\n"));
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn copy_files(_ctx: &egui::Context, paths: &[PathBuf]) -> Result<()> {
+    use windows::Win32::{
+        Foundation::{GlobalFree, HANDLE},
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock},
+        },
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
+    const CF_HDROP: u32 = 15;
+    let payload = file_drop_payload(paths);
+    // Clipboard takes ownership of the allocation only after SetClipboardData succeeds.
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut owner = 0;
+        GetWindowThreadProcessId(window, Some(&mut owner));
+        ensure!(owner == std::process::id(), "Prism Launcher must have focus to copy files.");
+        let memory = GlobalAlloc(GHND, payload.len())?;
+        let pointer = GlobalLock(memory).cast::<u8>();
+        if pointer.is_null() {
+            let _ = GlobalFree(memory);
+            anyhow::bail!("Could not allocate a clipboard file list.");
+        }
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), pointer, payload.len());
+        let _ = GlobalUnlock(memory);
+        let result = OpenClipboard(window).and_then(|()| {
+            let result = EmptyClipboard().and_then(|()| SetClipboardData(CF_HDROP, HANDLE(memory.0)));
+            let _ = CloseClipboard();
+            result
+        });
+        if let Err(error) = result {
+            let _ = GlobalFree(memory);
+            return Err(error).context("Write files to the Windows clipboard");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn file_drop_payload(paths: &[PathBuf]) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    // DROPFILES header, with the UTF-16 file list starting after its 20 bytes.
+    let mut bytes = vec![0; 20];
+    bytes[0] = 20;
+    bytes[16] = 1;
+    for path in paths {
+        for code_unit in path.as_os_str().encode_wide().chain([0]) {
+            bytes.extend_from_slice(&code_unit.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(&[0, 0]);
+    bytes
 }
 
 /// Decodes a screenshot PNG and scales it down to fit within `max_side x max_side` straight RGBA bytes.
@@ -107,6 +172,17 @@ fn decode_image(path: &Path) -> Result<egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_clipboard_payload_has_a_unicode_file_drop_list() {
+        let paths = [PathBuf::from(r"C:\Fixture\My World.png"), PathBuf::from(r"C:\Fixture\家.png")];
+        let bytes = file_drop_payload(&paths);
+        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1);
+        let tail = bytes[20..].chunks_exact(2).map(|pair| u16::from_le_bytes(pair.try_into().unwrap())).collect::<Vec<_>>();
+        assert_eq!(String::from_utf16(&tail).unwrap(), "C:\\Fixture\\My World.png\0C:\\Fixture\\家.png\0\0");
+    }
     use image::{Rgba, RgbaImage};
 
     #[test]
