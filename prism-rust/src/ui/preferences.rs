@@ -55,6 +55,119 @@ pub(super) fn parse_update_interval_hours(value: &str) -> u32 {
     }
 }
 
+pub(super) const DEFAULT_LANGUAGE: &str = "American English";
+const DEFAULT_ICON_THEME: &str = "Simple (Colored)";
+pub(super) const VALID_THEME_NAMES: &[&str] = &["Windows 11", "Dark", "Light", "System"];
+pub(super) const VALID_ICON_THEMES: &[&str] = &[
+    DEFAULT_ICON_THEME, "Breeze Dark", "Breeze Light", "Flat", "Flat White",
+    "pe_blue", "pe_colored", "pe_dark", "pe_light",
+];
+
+pub(super) fn default_max_jvm_mem(total_ram_mib: Option<u64>) -> u32 {
+    match total_ram_mib {
+        Some(total) if total < 6144 => ((total * 2 / 3) as u32).max(512),
+        _ => 4096,
+    }
+}
+
+fn application_theme(name: &str) -> Option<(Theme, &'static str)> {
+    Some(match name {
+        "Windows 11" | "windows11" => (Theme::Dark, "Windows 11"),
+        "Dark" | "dark" => (Theme::Dark, "Dark"),
+        "Light" | "bright" => (Theme::Light, "Light"),
+        "System" | "system" => (Theme::System, "System"),
+        _ => return None,
+    })
+}
+
+fn normalized_icon_theme(name: &str) -> Option<&str> {
+    match name {
+        "flat" | "Material (Black)" => Some("Flat"),
+        "flat_white" | "Material (White)" => Some("Flat White"),
+        "breeze_dark" => Some("Breeze Dark"),
+        "breeze_light" => Some("Breeze Light"),
+        name if VALID_ICON_THEMES.contains(&name) => Some(name),
+        _ => None,
+    }
+}
+
+pub(super) fn is_valid_theme_name(name: &str) -> bool {
+    application_theme(name).is_some()
+}
+
+pub(super) fn is_valid_icon_theme_name(name: &str) -> bool {
+    normalized_icon_theme(name).is_some()
+}
+
+pub(super) fn default_appearance_for_color_scheme(dark_mode: bool) -> (Theme, &'static str, &'static str) {
+    if dark_mode {
+        (Theme::Dark, "Windows 11", DEFAULT_ICON_THEME)
+    } else {
+        (Theme::Light, "Light", DEFAULT_ICON_THEME)
+    }
+}
+
+pub(super) fn current_hostname() -> String {
+    let name = std::env::var(if cfg!(windows) { "COMPUTERNAME" } else { "HOSTNAME" })
+        .unwrap_or_default();
+    if !name.trim().is_empty() {
+        return name.trim().to_owned();
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(name) = fs::read_to_string("/etc/hostname")
+            && !name.trim().is_empty()
+        {
+            return name.trim().to_owned();
+        }
+        if let Ok(output) = Command::new("/bin/hostname").output()
+            && output.status.success()
+        {
+            return String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        }
+    }
+    String::new()
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct SetupWizardTrigger {
+    pub(super) language: bool,
+    pub(super) java: bool,
+    pub(super) appearance: bool,
+    pub(super) account: bool,
+}
+
+impl SetupWizardTrigger {
+    pub(super) fn any(self) -> bool {
+        self.language || self.java || self.appearance || self.account
+    }
+}
+
+pub(super) fn evaluate_setup_wizard(
+    prefs: &Preferences,
+    host: &str,
+    java_downloader_enabled: bool,
+    has_accounts: bool,
+    java_resolvable: impl FnOnce(&str) -> bool,
+) -> SetupWizardTrigger {
+    let first_run = !prefs.setup_completed;
+    let manual_java = !(java_downloader_enabled && prefs.autodownload_java);
+    let java_path = prefs.java.trim();
+    SetupWizardTrigger {
+        language: first_run || prefs.language.trim().is_empty(),
+        java: !prefs.skip_java_wizard
+            && (first_run
+                || (manual_java
+                    && (prefs.last_hostname != host
+                        || (prefs.setup_accepted_missing_java.as_deref() != Some(java_path)
+                            && !java_resolvable(java_path))))),
+        appearance: first_run
+            || !is_valid_theme_name(&prefs.theme_name)
+            || !is_valid_icon_theme_name(&prefs.icon_theme),
+        account: first_run && !has_accounts,
+    }
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 pub(super) struct ConsoleWindowGeometry {
     pub(super) size: [f32; 2],
@@ -64,6 +177,12 @@ pub(super) struct ConsoleWindowGeometry {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct Preferences {
+    #[serde(default = "default_true", alias = "SetupCompleted")]
+    pub(super) setup_completed: bool,
+    #[serde(default, alias = "LastHostname")]
+    pub(super) last_hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) setup_accepted_missing_java: Option<String>,
     pub(super) java: String,
     pub(super) min_mb: Option<u32>,
     pub(super) max_mb: Option<u32>,
@@ -236,9 +355,12 @@ pub(super) struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            setup_completed: false,
+            last_hostname: String::new(),
+            setup_accepted_missing_java: None,
             java: String::new(),
-            min_mb: Some(1096),
-            max_mb: Some(10096),
+            min_mb: Some(512),
+            max_mb: Some(default_max_jvm_mem(total_memory_mib())),
             jvm_args: "-XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=32M".into(),
             active_account: String::new(),
             account_order: Vec::new(),
@@ -288,10 +410,10 @@ impl Default for Preferences {
             concurrent_downloads: default_concurrent_downloads(),
             network_retry_limit: default_retry_limit(),
             request_timeout_secs: default_http_timeout(),
-            language: "American English".into(),
+            language: DEFAULT_LANGUAGE.into(),
             use_system_locale: true,
             theme_name: "Windows 11".into(),
-            icon_theme: "Flat White".into(),
+            icon_theme: DEFAULT_ICON_THEME.into(),
             console_font: "Courier New".into(),
             console_font_size: 10,
             start_maximized: false,
@@ -434,6 +556,22 @@ impl Preferences {
         Ok(())
     }
 
+    pub(super) fn normalize_appearance(&mut self) {
+        if let Some((theme, name)) = application_theme(&self.theme_name) {
+            if self.theme_name != name {
+                self.theme = theme;
+                self.theme_name = name.into();
+            } else {
+                self.sync_theme_name();
+            }
+        }
+        if let Some(name) = normalized_icon_theme(&self.icon_theme)
+            && name != self.icon_theme
+        {
+            self.icon_theme = name.into();
+        }
+    }
+
     pub(super) fn sync_theme_name(&mut self) {
         match self.theme {
             Theme::Light => self.theme_name = "Light".into(),
@@ -511,3 +649,79 @@ impl Preferences {
     }
 }
 
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_completed_defaults_false_for_missing_file_and_true_for_existing_json() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("prism-rust.json");
+        assert!(!Preferences::read(root.path())?.setup_completed);
+
+        fs::write(&path, r#"{"language":"Deutsch"}"#)?;
+        let legacy = Preferences::read(root.path())?;
+        assert!(legacy.setup_completed);
+        assert_eq!(legacy.language, "Deutsch");
+
+        fs::write(path, r#"{"SetupCompleted":false,"LastHostname":"WORKSTATION"}"#)?;
+        let reset = Preferences::read(root.path())?;
+        assert!(!reset.setup_completed);
+        assert_eq!(reset.last_hostname, "WORKSTATION");
+        Ok(())
+    }
+
+    #[test]
+    fn default_max_jvm_mem_matches_upstream_sysinfo_formula() {
+        for (total, expected) in [
+            (None, 4096), (Some(512), 512), (Some(3000), 2000),
+            (Some(6143), 4095), (Some(6144), 4096), (Some(16384), 4096),
+        ] {
+            assert_eq!(default_max_jvm_mem(total), expected);
+        }
+    }
+
+    #[test]
+    fn evaluate_setup_wizard_covers_fresh_returning_broken_theme_broken_java_and_accounts() {
+        let host = "WORKSTATION";
+        let evaluate = |prefs: &Preferences, downloader, has_accounts| {
+            evaluate_setup_wizard(prefs, host, downloader, has_accounts, |_| false)
+        };
+        let fresh = Preferences::default();
+        let mut pages = SetupWizardTrigger { language: true, java: true, appearance: true, account: true };
+        assert_eq!(evaluate(&fresh, true, false), pages);
+        pages.account = false;
+        assert_eq!(evaluate(&fresh, true, true), pages);
+
+        let mut prefs = Preferences {
+            setup_completed: true,
+            last_hostname: host.into(),
+            ..fresh
+        };
+        assert!(!evaluate(&prefs, true, false).any());
+        prefs.autodownload_java = false;
+        prefs.java = "/missing/java".into();
+        assert_eq!(evaluate(&prefs, true, false), SetupWizardTrigger { java: true, ..Default::default() });
+        prefs.setup_accepted_missing_java = Some(prefs.java.clone());
+        assert!(!evaluate(&prefs, true, false).any());
+        assert!(evaluate_setup_wizard(&prefs, "OTHER-PC", true, false, |_| true).java);
+        prefs.skip_java_wizard = true;
+        assert!(!evaluate_setup_wizard(&prefs, "OTHER-PC", false, false, |_| false).any());
+
+        prefs.theme_name = String::new();
+        prefs.icon_theme = "unknown_pack".into();
+        prefs.language.clear();
+        assert_eq!(evaluate(&prefs, true, true), SetupWizardTrigger {
+            language: true, appearance: true, ..Default::default()
+        });
+        prefs.theme_name = "bright".into();
+        prefs.icon_theme = "flat_white".into();
+        assert!(!evaluate(&prefs, true, true).appearance);
+        prefs.normalize_appearance();
+        assert!(prefs.theme == Theme::Light);
+        assert_eq!(prefs.theme_name, "Light");
+        assert_eq!(prefs.icon_theme, "Flat White");
+    }
+}

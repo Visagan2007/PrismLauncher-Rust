@@ -59,6 +59,7 @@ mod resource_browser;
 pub(super) mod rich_text;
 mod screenshot;
 mod settings_dialog;
+mod setup_wizard;
 #[cfg(test)]
 mod shell_tests;
 mod shortcut_dialog;
@@ -93,6 +94,7 @@ pub(in crate::ui) use pack_export::PackExportForm;
 pub(in crate::ui) use preferences::*;
 pub(crate) use project_item::ProjectItem;
 pub(in crate::ui) use settings_dialog::*;
+use setup_wizard::{SetupWizardState, WizardOutcome};
 pub(in crate::ui) use shortcut_dialog::{ShortcutDestination, ShortcutDialogAction, ShortcutDraft, ShortcutRequest};
 pub(in crate::ui) use skin_dialog::*;
 pub(in crate::ui) use state::*;
@@ -171,6 +173,8 @@ pub struct Launcher {
     world_join_support: HashMap<String, Request<bool>>,
     modpack_install: Option<PackInstall>,
     queued_imports: VecDeque<ArchiveInput>,
+    setup_wizard: Option<SetupWizardState>,
+    pending_startup_launch: Option<commandline::LaunchIntent>,
     pending_instance_editor: Option<String>,
     version_error: Option<String>,
     dialog: Option<Dialog>,
@@ -275,6 +279,8 @@ impl Launcher {
             world_join_support: HashMap::new(),
             modpack_install: None,
             queued_imports: VecDeque::new(),
+            setup_wizard: None,
+            pending_startup_launch: None,
             pending_instance_editor: None,
             version_error: None,
             dialog: None,
@@ -350,7 +356,7 @@ impl Launcher {
         };
         match Preferences::read(&launcher.store.root) {
             Ok(mut preferences) => {
-                preferences.sync_theme_name();
+                preferences.normalize_appearance();
                 launcher.preferences = preferences;
             }
             Err(error) => launcher.show_error(error),
@@ -1508,21 +1514,24 @@ impl Launcher {
                             .receive_java_test(id, ok, status);
                     }
                 }
+                Event::WizardJavaProbeFinished(id, result, is_32bit) => {
+                    self.receive_wizard_java_probe(id, result, is_32bit);
+                }
                 Event::JavaDiscovered(id, result) => self.java_discovery.finish(id, result),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Event::ManagedJavaProgress(id, progress) => self.managed_java_install.progress(id, progress),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Event::ManagedJavaFinished(id, result) => {
-                    let instance_runtime = if self.editor_page_state.settings_page.java_downloader_open {
-                        result.as_ref().ok().cloned()
-                    } else {
-                        None
-                    };
+                    let installed_runtime = result.as_ref().ok().cloned();
                     if self.managed_java_install.finish(id, result) {
                         self.java_discovery = JavaDiscovery::default();
-                        if let Some(runtime) = instance_runtime {
-                            self.editor_page_state.settings_page.select_java_runtime(&runtime);
-                            self.save_edit_page_settings();
+                        if let Some(runtime) = installed_runtime {
+                            if self.setup_wizard.is_some() {
+                                self.select_wizard_installed_java(ctx, &runtime);
+                            } else if self.editor_page_state.settings_page.java_downloader_open {
+                                self.editor_page_state.settings_page.select_java_runtime(&runtime);
+                                self.save_edit_page_settings();
+                            }
                         }
                     }
                 }
@@ -2154,7 +2163,10 @@ impl Launcher {
     }
 
     fn shell_busy(&self) -> bool {
-        self.dialog.is_some() || self.error.is_some() || self.modpack_install.is_some()
+        self.setup_wizard.is_some()
+            || self.dialog.is_some()
+            || self.error.is_some()
+            || self.modpack_install.is_some()
     }
 
     fn disable_shell_input(&self, ui: &mut Ui) {
@@ -3459,21 +3471,29 @@ impl Launcher {
         });
     }
 
-    pub(crate) fn launch_on_startup(
+    pub(crate) fn dispatch_startup_launch(
         &mut self,
         ctx: &Context,
-        id: String,
-        target: Option<LaunchTarget>,
-        profile: Option<&str>,
-        offline_name: Option<String>,
+        launch: commandline::LaunchIntent,
+        show_window: bool,
     ) {
+        if show_window && self.setup_wizard.is_some() {
+            self.pending_startup_launch = Some(launch);
+            return;
+        }
+        let commandline::LaunchIntent {
+            instance_id: id,
+            target,
+            profile,
+            offline_name,
+        } = launch;
         if let Some(instance) = self.instances.iter().find(|item| item.id == id).cloned() {
             self.select(instance.id.clone());
             let mode = match offline_name {
                 Some(name) => LaunchSessionMode::Offline(Some(name)),
                 None => LaunchSessionMode::Normal,
             };
-            self.launch_with_mode(ctx, instance, target, profile, mode);
+            self.launch_with_mode(ctx, instance, target, profile.as_deref(), mode);
         } else {
             self.show_error(anyhow::anyhow!(
                 "Instance {id} was not found in this launcher data directory."
@@ -3648,8 +3668,22 @@ impl Launcher {
 
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.update_shell(ctx);
+    }
+}
+
+impl Launcher {
+    fn update_shell(&mut self, ctx: &Context) {
         self.process_forwarded_startup(ctx);
         self.events(ctx);
+        if self.setup_wizard.is_some() {
+            match self.show_setup_wizard(ctx) {
+                WizardOutcome::Active => self.show_error_dialog(ctx),
+                WizardOutcome::Completed => self.finish_setup_wizard(ctx, true),
+                WizardOutcome::Dismissed => self.finish_setup_wizard(ctx, false),
+            }
+            return;
+        }
         self.flush_pending_saves(ctx, false);
         if !self.shell_busy() && let Some(id) = self.pending_instance_editor.take() {
             self.show_instance_on_startup(ctx, id);

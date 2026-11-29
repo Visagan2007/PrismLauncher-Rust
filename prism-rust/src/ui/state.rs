@@ -337,6 +337,11 @@ pub(super) enum Event {
     PackExported(Result<()>),
     NewsLoaded(Result<Option<crate::news::NewsItem>>),
     JavaTestFinished(u64, bool, String),
+    WizardJavaProbeFinished(
+        u64,
+        std::result::Result<crate::java_detector::JavaProbeResult, crate::java_detector::JavaProbeFailure>,
+        bool,
+    ),
     JavaDiscovered(u64, DiscoveryResult),
     #[cfg(all(windows, target_arch = "x86_64"))]
     ManagedJavaProgress(u64, crate::managed_java::InstallProgress),

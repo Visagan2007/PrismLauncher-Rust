@@ -323,6 +323,100 @@ fn check_settings(
     ))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JavaProbeResult {
+    pub path: PathBuf,
+    pub version: String,
+    pub major_version: u32,
+    pub arch: String,
+    pub vendor: String,
+    pub is_64bit: bool,
+    pub error_log: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JavaProbeFailure {
+    DoesNotExist,
+    DoesNotStart(String),
+    ReturnedInvalidData(String),
+}
+
+pub fn probe_java_runtime(
+    path: &str,
+    min_mb: Option<u32>,
+    max_mb: Option<u32>,
+) -> std::result::Result<JavaProbeResult, JavaProbeFailure> {
+    probe_java_runtime_with_cancellation(path, min_mb, max_mb, None)
+}
+
+pub(crate) fn probe_java_runtime_with_cancellation(
+    path: &str,
+    min_mb: Option<u32>,
+    max_mb: Option<u32>,
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<JavaProbeResult, JavaProbeFailure> {
+    let executable = resolve_test_executable(path).ok_or(JavaProbeFailure::DoesNotExist)?;
+    let (min_mb, max_mb) = match (min_mb, max_mb) {
+        (Some(min), Some(max)) => (Some(min.min(max)), Some(min.max(max))),
+        pair => pair,
+    };
+    let mut arguments = Vec::new();
+    if let Some(min) = min_mb {
+        arguments.push(format!("-Xms{min}m"));
+    }
+    if let Some(max) = max_mb {
+        arguments.push(format!("-Xmx{max}m"));
+    }
+    let (stdout, stderr) = probe_output(&executable, &arguments, cancelled)
+        .map_err(|error| JavaProbeFailure::DoesNotStart(format!("{error:#}")))?;
+    let properties = JavaProperties::parse(&stdout, &stderr).map_err(|error| {
+        let stdout = String::from_utf8_lossy(&stdout);
+        let stderr = String::from_utf8_lossy(&stderr);
+        JavaProbeFailure::ReturnedInvalidData(format!(
+            "{error:#}\n{}\n{}",
+            stderr.trim(),
+            stdout.trim()
+        ).trim().to_owned())
+    })?;
+    Ok(JavaProbeResult {
+        path: executable,
+        version: properties.version,
+        major_version: properties.major_version,
+        is_64bit: properties.bits.map_or_else(|| properties.arch.contains("64"), |bits| bits == 64),
+        arch: properties.arch,
+        vendor: properties.vendor,
+        error_log: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+pub(crate) fn resolve_test_executable(path: &str) -> Option<PathBuf> {
+    if path.trim().is_empty() {
+        return None;
+    }
+    let executable = test_executable(path).ok()?;
+    if executable.is_file() {
+        return Some(executable);
+    }
+    if executable.components().count() != 1 {
+        return None;
+    }
+    let search_path = env::var_os("PATH")?;
+    for directory in env::split_paths(&search_path) {
+        let candidate = directory.join(&executable);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            let candidate = candidate.with_extension("exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 pub fn test_executable(java_path: &str) -> Result<PathBuf> {
     test_executable_with_path(java_path, env::var_os("PATH").as_deref())
 }
@@ -510,6 +604,15 @@ fn probe(
     arguments: &[String],
     cancelled: Option<&AtomicBool>,
 ) -> Result<JavaProperties> {
+    let (stdout, stderr) = probe_output(executable, arguments, cancelled)?;
+    JavaProperties::parse(&stdout, &stderr)
+}
+
+fn probe_output(
+    executable: &Path,
+    arguments: &[String],
+    cancelled: Option<&AtomicBool>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     const TIMEOUT: Duration = Duration::from_secs(15);
     check_probe_cancelled(cancelled)?;
     let deadline = Instant::now() + TIMEOUT;
@@ -552,7 +655,7 @@ fn probe(
         let output = format!("{}\n{}", stderr.trim(), stdout.trim());
         bail!("Java exited with {status}\n{}", output.trim());
     }
-    JavaProperties::parse(&stdout, &stderr)
+    Ok((stdout, stderr))
 }
 
 fn drain_output(mut stream: impl Read + Send + 'static) -> Receiver<io::Result<Vec<u8>>> {
@@ -611,6 +714,54 @@ fn read_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_java_runtime_classifies_missing_and_invalid_executables() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let missing = root.path().join("missing-java");
+        let invalid = root.path().join(if cfg!(windows) { "java.exe" } else { "java" });
+        fs::write(&invalid, "Invalid executable")?;
+
+        for path in [" ", missing.to_str().unwrap()] {
+            assert_eq!(
+                probe_java_runtime(path, Some(512), Some(4096)),
+                Err(JavaProbeFailure::DoesNotExist)
+            );
+        }
+        assert!(matches!(
+            probe_java_runtime(invalid.to_str().unwrap(), Some(512), Some(4096)),
+            Err(JavaProbeFailure::DoesNotStart(_))
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_java_runtime_checks_normalized_heap_and_parses_properties() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let java = root.path().join("java");
+        fs::write(
+            &java,
+            "#!/bin/sh\n[ \"$1\" = -Xms512m ] && [ \"$2\" = -Xmx1024m ] || exit 1\n\
+             printf 'java.version = 21.0.2\\njava.vendor = Fixture\\nos.arch = aarch64\\n' >&2\n",
+        )?;
+        fs::set_permissions(&java, fs::Permissions::from_mode(0o700))?;
+        let probe = || probe_java_runtime(java.to_str().unwrap(), Some(1024), Some(512));
+        let report = probe().expect("valid properties");
+        assert_eq!(report.major_version, 21);
+        assert!(report.is_64bit);
+        assert_eq!(report.vendor, "Fixture");
+
+        fs::write(&java, "#!/bin/sh\nprintf 'unexpected output\\n'\n")?;
+        assert!(matches!(
+            probe(),
+            Err(JavaProbeFailure::ReturnedInvalidData(log)) if log.contains("unexpected output")
+        ));
+        Ok(())
+    }
+
 
     fn fixture_executable(bin: &Path, version: &str) -> Result<PathBuf> {
         let filename = if cfg!(windows) { "java.exe" } else { "java" };

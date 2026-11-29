@@ -4443,3 +4443,257 @@ fn launch_from_edit_low_memory_yes_clears_edit_return() -> Result<()> {
     );
     Ok(())
 }
+
+
+fn setup_frame(
+    ctx: &Context,
+    launcher: &mut Launcher,
+    size: Vec2,
+    events: Vec<egui::Event>,
+    close: bool,
+) -> egui::FullOutput {
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+        system_theme: Some(egui::Theme::Dark),
+        events,
+        ..Default::default()
+    };
+    if close {
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+    }
+    ctx.run(input, |ctx| launcher.update_shell(ctx))
+}
+
+fn setup_label(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+    let mut position = None;
+    find_shape_recursive(output, &mut |shape| {
+        if let egui::Shape::Text(text) = shape
+            && text.galley.job.text == label
+        {
+            let center = text.pos + text.galley.size() * 0.5;
+            if position.is_none_or(|previous: Pos2| center.y > previous.y) {
+                position = Some(center);
+            }
+        }
+        None::<()>
+    });
+    position
+}
+
+fn setup_click_release(ctx: &Context, launcher: &mut Launcher, label: &str) -> egui::FullOutput {
+    let frame = |launcher: &mut Launcher, events| {
+        setup_frame(ctx, launcher, vec2(620.0, 660.0), events, false)
+    };
+    let output = frame(launcher, vec![]);
+    let pos = setup_label(&output, label).unwrap_or_else(|| panic!("Missing setup control {label:?}"));
+    let click = |pressed| vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    frame(launcher, click(true));
+    frame(launcher, click(false))
+}
+
+fn setup_click(ctx: &Context, launcher: &mut Launcher, label: &str) -> egui::FullOutput {
+    setup_click_release(ctx, launcher, label);
+    setup_frame(ctx, launcher, vec2(620.0, 660.0), vec![], false)
+}
+
+#[test]
+fn setup_wizard_runs_once_on_fresh_profile_and_skips_after_finish() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    launcher.news_checked = true;
+    launcher.init_setup_wizard_for_startup(&ctx);
+
+    let output = setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![], false);
+    let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(commands.contains(&egui::ViewportCommand::Title("Prism Launcher Quick Setup".into())));
+    assert!(commands.contains(&egui::ViewportCommand::InnerSize(vec2(620.0, 660.0))));
+    assert!(commands.contains(&egui::ViewportCommand::MinInnerSize(vec2(300.0, 400.0))));
+    for label in ["Language", "Select the language to use in Prism Launcher", "Refresh", "< Back", "Next >"] {
+        assert!(setup_label(&output, label).is_some(), "{label}");
+    }
+    for label in ["Cancel", "Finish", "Add Instance"] {
+        assert!(setup_label(&output, label).is_none(), "{label}");
+    }
+
+    setup_click(&ctx, &mut launcher, "< Back");
+    let output = setup_click(&ctx, &mut launcher, "Refresh");
+    assert!(setup_label(&output, "Language list is up to date.").is_some());
+    setup_click(&ctx, &mut launcher, "Deutsch");
+    let output = setup_click(&ctx, &mut launcher, "Next >");
+    for label in ["Java", "Memory", "Autodetect Java", "Refresh", "< Back"] {
+        assert!(setup_label(&output, label).is_some(), "{label}");
+    }
+    let mut output = setup_click(&ctx, &mut launcher, "Next >");
+    if setup_label(&output, &message_viewport_title("No Java version selected")).is_some() {
+        output = setup_click(&ctx, &mut launcher, "Yes");
+    }
+    for label in ["Appearance", "Theme:", "Icons:", "Open Folder", "Reload All", "Preview", "Example instance"] {
+        assert!(setup_label(&output, label).is_some(), "{label}");
+    }
+    for label in ["Refresh", "Console Font:"] {
+        assert!(setup_label(&output, label).is_none(), "{label}");
+    }
+
+    let default_preview_icon = launcher.artwork.glyph_for("new", true).unwrap().id();
+    setup_click(&ctx, &mut launcher, "Windows 11");
+    setup_click(&ctx, &mut launcher, "Light");
+    assert!(!ctx.style().visuals.dark_mode);
+    setup_click(&ctx, &mut launcher, "Simple (Colored)");
+    let preview = setup_click(&ctx, &mut launcher, "Flat");
+    let light_preview_icon = launcher.artwork.glyph_for("new", true).unwrap().id();
+    assert_ne!(default_preview_icon, light_preview_icon);
+    assert!(find_shape_recursive(&preview, &mut |shape| match shape {
+        egui::Shape::Rect(rect) if rect.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == light_preview_icon) => Some(()),
+        _ => None,
+    }).is_some());
+    let output = setup_click(&ctx, &mut launcher, "Next >");
+    for label in ["Account", "Add Offline account", "Finish", "< Back"] {
+        assert!(setup_label(&output, label).is_some(), "{label}");
+    }
+    for label in ["Refresh", "Microsoft"] {
+        assert!(setup_label(&output, label).is_none(), "{label}");
+    }
+
+    let output = setup_click(&ctx, &mut launcher, "Add Offline account");
+    assert!(setup_label(&output, "Username:").is_some());
+    setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![egui::Event::Text("  FirstPlayer  ".into())], false);
+    assert!(!profile.path().join("prism-rust.json").exists());
+    assert!(!profile.path().join("accounts.json").exists());
+
+    let output = setup_click(&ctx, &mut launcher, "Add");
+    assert!(launcher.setup_wizard.is_none());
+    assert!(setup_label(&output, "Add Instance").is_some());
+    assert!(setup_label(&output, "FirstPlayer").is_some());
+    let saved = Preferences::read(profile.path())?;
+    let accounts = auth::accounts(profile.path())?;
+    assert!(saved.setup_completed);
+    assert_eq!(saved.last_hostname, current_hostname());
+    assert_eq!(saved.language, "Deutsch");
+    assert!(saved.theme == Theme::Light);
+    assert_eq!(saved.icon_theme, "Flat");
+    assert_eq!(saved.active_account, accounts[0].uuid);
+    assert_eq!(accounts[0].username, "FirstPlayer");
+
+    let ctx = Context::default();
+    let mut reopened = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    reopened.init_setup_wizard_for_startup(&ctx);
+    assert!(reopened.setup_wizard.is_none());
+    Ok(())
+}
+
+#[test]
+fn setup_wizard_close_button_transitions_to_main_window() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    launcher.news_checked = true;
+    launcher.init_setup_wizard_for_startup(&ctx);
+    setup_click(&ctx, &mut launcher, "Deutsch");
+    assert_eq!(launcher.preferences.language, "Deutsch");
+
+    let output = setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![], true);
+    let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(commands.contains(&egui::ViewportCommand::Title(crate::APP_TITLE.into())));
+    assert!(commands.contains(&egui::ViewportCommand::InnerSize(vec2(800.0, 600.0))));
+    assert!(commands.contains(&egui::ViewportCommand::MinInnerSize(vec2(620.0, 430.0))));
+    assert!(launcher.setup_wizard.is_none());
+    assert!(!launcher.preferences.setup_completed);
+    assert_eq!(launcher.preferences.language, "American English");
+    assert!(!profile.path().join("prism-rust.json").exists());
+
+    let output = setup_frame(&ctx, &mut launcher, vec2(800.0, 600.0), vec![], false);
+    assert!(setup_label(&output, "Add Instance").is_some());
+    let output = setup_frame(&ctx, &mut launcher, vec2(800.0, 600.0), vec![], true);
+    assert!(!output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
+    Ok(())
+}
+
+#[test]
+fn headless_cli_launch_bypasses_setup_wizard() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let store = Store::new(profile.path().into())?;
+    let instance = store.create("Offline Fixture", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    assert!(!launcher.preferences.setup_completed);
+    let command = commandline::parse(["--launch", &instance.id, "--offline", "Player"].map(std::ffi::OsString::from))?;
+    crate::apply_initial_startup(&mut launcher, &ctx, command, Vec::new());
+    let started = launcher.test_launch_started();
+    launcher.test_cancel_and_wait_launch();
+    assert!(launcher.setup_wizard.is_none());
+    assert!(started);
+    Ok(())
+}
+
+
+#[test]
+fn setup_wizard_account_page_skips_and_keeps_footer_visible_at_minimum_size() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    launcher.news_checked = true;
+    launcher.setup_wizard = SetupWizardState::from_trigger(
+        SetupWizardTrigger { account: true, ..Default::default() },
+        &launcher.preferences,
+    );
+
+    let output = setup_frame(&ctx, &mut launcher, vec2(300.0, 400.0), vec![], false);
+    let finish = setup_label(&output, "Finish").context("Missing Finish")?;
+    assert!(finish.x < 300.0 && (360.0..400.0).contains(&finish.y), "{finish:?}");
+    assert!(setup_label(&output, "Cancel").is_none());
+    assert!(setup_label(&output, "Refresh").is_none());
+    setup_click(&ctx, &mut launcher, "Finish");
+    assert!(launcher.setup_wizard.is_none());
+    assert!(Preferences::read(profile.path())?.setup_completed);
+    assert!(auth::accounts(profile.path())?.is_empty());
+    assert!(!profile.path().join("accounts.json").exists());
+    Ok(())
+}
+
+#[test]
+fn setup_wizard_manual_java_confirmation_allows_no_help_and_yes() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    launcher.news_checked = true;
+    launcher.preferences.setup_completed = true;
+    launcher.preferences.autodownload_java = false;
+    launcher.preferences.min_mb = Some(1024);
+    launcher.preferences.max_mb = Some(512);
+    launcher.init_setup_wizard_for_startup(&ctx);
+    launcher.java_discovery = JavaDiscovery::Finished(Ok(vec![]));
+
+    let output = setup_click(&ctx, &mut launcher, "Finish");
+    let title = message_viewport_title("No Java version selected");
+    for label in [title.as_str(), "Yes", "No", "Help"] {
+        assert!(setup_label(&output, label).is_some(), "{label}");
+    }
+    let output = setup_click(&ctx, &mut launcher, "No");
+    assert!(setup_label(&output, &title).is_none());
+    assert!(setup_label(&output, "Download Java").is_some());
+    let browse = setup_label(&output, "Browse").context("Missing Browse")?;
+    let finish = setup_label(&output, "Finish").context("Missing Finish")?;
+    assert!(browse.y < finish.y - 28.0, "Browse should be above the footer: {browse:?}");
+
+    setup_click(&ctx, &mut launcher, "Finish");
+    let output = setup_click_release(&ctx, &mut launcher, "Help");
+    assert!(output.platform_output.commands.iter().any(|command| matches!(
+        command, egui::OutputCommand::OpenUrl(url) if url.url == "https://prismlauncher.org/wiki/help-pages/java-wizard"
+    )));
+    assert!(launcher.setup_wizard.is_some());
+    setup_click(&ctx, &mut launcher, "Finish");
+    setup_click(&ctx, &mut launcher, "Yes");
+    assert!(launcher.setup_wizard.is_none());
+    let saved = Preferences::read(profile.path())?;
+    assert_eq!((saved.min_mb, saved.max_mb), (Some(512), Some(1024)));
+    assert!(saved.java.is_empty());
+    assert!(!saved.autodownload_java);
+    Ok(())
+}

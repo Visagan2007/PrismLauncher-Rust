@@ -182,32 +182,33 @@ mod tests {
     }
 
     #[test]
-    fn fresh_profiles_use_flat_white_and_cancel_restores_saved_icons() -> anyhow::Result<()> {
+    fn fresh_profiles_use_colored_icons_and_cancel_restores_saved_icons() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let ctx = Context::default();
         let launcher = Launcher::new_with_context(&ctx, Store::new(root.path().to_owned())?);
-        assert_eq!(launcher.preferences.icon_theme, "Flat White");
-        assert_eq!(launcher.artwork.icon_theme, IconTheme::FlatWhite);
+        assert_eq!(launcher.preferences.icon_theme, "Simple (Colored)");
+        assert_eq!(launcher.artwork.icon_theme, IconTheme::Colored);
 
         let root = tempfile::tempdir()?;
         Preferences {
-            icon_theme: "Simple (Colored)".into(),
+            setup_completed: true,
+            icon_theme: "Flat White".into(),
             ..Preferences::default()
         }
         .write(root.path())?;
         let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().to_owned())?);
-        assert_eq!(launcher.artwork.icon_theme, IconTheme::Colored);
+        assert_eq!(launcher.artwork.icon_theme, IconTheme::FlatWhite);
         launcher.settings_backup = Some(launcher.preferences.clone());
         launcher.preferences.icon_theme = "Flat".into();
         launcher.apply_theme(&ctx);
         assert_eq!(launcher.artwork.icon_theme, IconTheme::Flat);
 
         launcher.restore_settings_backup(&ctx);
-        assert_eq!(launcher.preferences.icon_theme, "Simple (Colored)");
-        assert_eq!(launcher.artwork.icon_theme, IconTheme::Colored);
+        assert_eq!(launcher.preferences.icon_theme, "Flat White");
+        assert_eq!(launcher.artwork.icon_theme, IconTheme::FlatWhite);
         assert_eq!(
             Preferences::read(root.path())?.icon_theme,
-            "Simple (Colored)"
+            "Flat White"
         );
         Ok(())
     }

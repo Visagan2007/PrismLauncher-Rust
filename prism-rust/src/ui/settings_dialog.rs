@@ -615,6 +615,10 @@ impl Launcher {
     }
 
     pub(super) fn language_settings(&mut self, ui: &mut Ui, width: f32, height: f32) {
+        self.render_language_selector(ui, width, height);
+    }
+
+    pub(super) fn render_language_selector(&mut self, ui: &mut Ui, width: f32, height: f32) {
         let table_h = (height - 54.0).max(140.0);
         let col_comp = 108.0_f32;
         let col_lang = (width - col_comp - 8.0).max(120.0);
@@ -669,7 +673,7 @@ impl Launcher {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label("Don't see your language or the quality is poor?");
-            let _ = ui.hyperlink_to("Help us with translations!", "https://crowdin.com/project/prismlauncher");
+            let _ = ui.hyperlink_to("Help us with translations!", "https://hosted.weblate.org/projects/prismlauncher/launcher/");
         });
         ui.add_space(4.0);
         prism_checkbox(
@@ -679,12 +683,12 @@ impl Launcher {
         );
     }
 
-    pub(super) fn appearance_settings(&mut self, ui: &mut Ui) {
+    pub(super) fn render_theme_and_icon_selectors(&mut self, ui: &mut Ui) {
         settings_group_box(ui, "", |ui| {
             let inner_w = ui.available_width();
             let label_w = 52.0_f32;
             let btn_w = 92.0_f32;
-            let combo_w = (inner_w - label_w - btn_w - 16.0).max(140.0);
+            let combo_w = (inner_w - label_w - btn_w - 16.0).max(70.0);
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -693,7 +697,7 @@ impl Launcher {
                     .selected_text(&self.preferences.theme_name)
                     .width(combo_w)
                     .show_ui(ui, |ui| {
-                        for opt in &["Windows 11", "Dark", "Light", "System"] {
+                        for opt in VALID_THEME_NAMES {
                             if ui
                                 .selectable_value(&mut self.preferences.theme_name, (*opt).into(), *opt)
                                 .clicked()
@@ -719,17 +723,7 @@ impl Launcher {
                     .selected_text(&self.preferences.icon_theme)
                     .width(combo_w)
                     .show_ui(ui, |ui| {
-                        for opt in &[
-                            "Simple (Colored)",
-                            "Breeze Dark",
-                            "Breeze Light",
-                            "Flat",
-                            "Flat White",
-                            "pe_blue",
-                            "pe_colored",
-                            "pe_dark",
-                            "pe_light",
-                        ] {
+                        for opt in VALID_ICON_THEMES {
                             icons_changed |= ui
                                 .selectable_value(&mut self.preferences.icon_theme, (*opt).into(), *opt)
                                 .changed();
@@ -751,6 +745,10 @@ impl Launcher {
                 }
             });
         });
+    }
+
+    pub(super) fn appearance_settings(&mut self, ui: &mut Ui) {
+        self.render_theme_and_icon_selectors(ui);
         ui.add_space(8.0);
         settings_group_box(ui, "", |ui| {
             ui.horizontal(|ui| {
@@ -2199,28 +2197,8 @@ pub(in crate::ui) fn validate_additional_instance_dir(
     Ok(cooked)
 }
 
-fn is_resolvable_java_path(trimmed: &str) -> bool {
-    let Ok(resolved) = crate::java_detector::test_executable(trimmed) else {
-        return false;
-    };
-    if resolved.is_file() {
-        return true;
-    }
-    if resolved.components().count() == 1
-        && let Some(path_env) = std::env::var_os("PATH")
-    {
-        for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join(&resolved);
-            if candidate.is_file() {
-                return true;
-            }
-            #[cfg(windows)]
-            if candidate.extension().is_none() && dir.join(format!("{}.exe", resolved.to_string_lossy())).is_file() {
-                return true;
-            }
-        }
-    }
-    false
+pub(in crate::ui) fn is_resolvable_java_path(trimmed: &str) -> bool {
+    crate::java_detector::resolve_test_executable(trimmed).is_some()
 }
 
 pub(in crate::ui) fn unresolvable_pinned_java_paths(

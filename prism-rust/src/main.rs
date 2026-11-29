@@ -99,7 +99,7 @@ fn main() -> Result<()> {
         Box::new(move |cc| {
             let mut launcher = ui::Launcher::new(cc, store);
             launcher.attach_local_peer(peer, &cc.egui_ctx);
-            apply_startup(&mut launcher, &cc.egui_ctx, command, imports);
+            apply_initial_startup(&mut launcher, &cc.egui_ctx, command, imports);
             Ok(Box::new(launcher))
         }),
     )
@@ -113,6 +113,18 @@ fn startup_imports(command: &mut CommandLine, working_dir: &Path) -> Result<Vec<
         .collect()
 }
 
+fn apply_initial_startup(
+    launcher: &mut ui::Launcher,
+    ctx: &egui::Context,
+    command: CommandLine,
+    imports: Vec<ArchiveInput>,
+) {
+    if command.launch.is_none() || command.show_window {
+        launcher.init_setup_wizard_for_startup(ctx);
+    }
+    apply_startup(launcher, ctx, command, imports);
+}
+
 fn apply_startup(
     launcher: &mut ui::Launcher,
     ctx: &egui::Context,
@@ -121,13 +133,7 @@ fn apply_startup(
 ) {
     launcher.queue_imports(imports);
     if let Some(launch) = command.launch {
-        launcher.launch_on_startup(
-            ctx,
-            launch.instance_id,
-            launch.target,
-            launch.profile.as_deref(),
-            launch.offline_name,
-        );
+        launcher.dispatch_startup_launch(ctx, launch, command.show_window);
         if !command.show_window {
             return;
         }

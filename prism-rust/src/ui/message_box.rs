@@ -69,7 +69,6 @@ impl MessageButton {
         }
     }
 
-    #[cfg(test)]
     pub(in crate::ui) fn help() -> Self {
         Self {
             id: "help",
