@@ -1,3 +1,9 @@
+## Launcher artwork
+
+The Prism Launcher Contributors' [Prism Launcher instance icon](https://github.com/PrismLauncher/PrismLauncher/blob/15125f168cb414384e540d6f6370f4868579145a/launcher/resources/multimc/scalable/instances/prismlauncher.svg) is used under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), as described in the [upstream licensing policy](https://github.com/PrismLauncher/PrismLauncher/blob/develop/README.md#license).
+
+In November 2026, the Rust project added a scaled Rust gear to the icon for use in `assets/app-icon.svg`, `assets/app-icon.ico`, and `assets/icons/prismlauncher.svg`. This adaptation is distributed under CC BY-SA 4.0. The [Rust logo](https://rust-lang.org/policies/media-guide/#art-license) belongs to the Rust Foundation and is available under the Creative Commons Attribution license. The gear is used here to identify the implementation language.
+
 ## Prism Launcher
 
      Prism Launcher - Minecraft Launcher

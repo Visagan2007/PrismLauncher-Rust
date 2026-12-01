@@ -1248,15 +1248,20 @@ impl Launcher {
                     .filter_map(|e| e.meta.as_ref().map(|m| m.project_id.clone()))
                     .filter(|s| !s.is_empty())
                     .collect();
-                self.resource_browser = Some(ResourceBrowserModal::new_download(
-                    kind,
-                    folder.to_path_buf(),
-                    instance.version.clone(),
-                    loaders,
-                    installed,
-                    self.preferences.override_mod_download_loaders,
-                    flame_client,
-                ));
+                self.resource_browser = Some(
+                    ResourceBrowserModal::new_download(
+                        kind,
+                        folder.to_path_buf(),
+                        instance.version.clone(),
+                        loaders,
+                        installed,
+                        self.preferences.override_mod_download_loaders,
+                        flame_client,
+                    )
+                    .with_update_channel(UpdateChannel::from_preference(
+                        &self.preferences.mod_update_channel,
+                    )),
+                );
             }
             ResourceAction::CheckUpdates(channel_opt, include_deps) => {
                 let channel = channel_opt
@@ -1680,17 +1685,22 @@ impl Launcher {
                 .then(|| meta.hash.clone()),
             enabled: entry.enabled,
         };
-        self.resource_browser = Some(ResourceBrowserModal::new_change_version(
-            ctx,
-            &self.tx,
-            kind,
-            folder.to_path_buf(),
-            instance.version.clone(),
-            loaders,
-            changing,
-            self.preferences.override_mod_download_loaders,
-            flame_client,
-        ));
+        self.resource_browser = Some(
+            ResourceBrowserModal::new_change_version(
+                ctx,
+                &self.tx,
+                kind,
+                folder.to_path_buf(),
+                instance.version.clone(),
+                loaders,
+                changing,
+                self.preferences.override_mod_download_loaders,
+                flame_client,
+            )
+            .with_update_channel(UpdateChannel::from_preference(
+                &self.preferences.mod_update_channel,
+            )),
+        );
     }
 
     fn render_resource_modals(

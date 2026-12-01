@@ -9,8 +9,53 @@ pub fn render(ui: &mut Ui, input: &str) {
 }
 
 pub fn render_blocks(ui: &mut Ui, blocks: &[Block]) {
-    for block in blocks {
-        render_block(ui, block);
+    let avail_w = (ui.available_width() - 8.0).max(60.0);
+    let mut idx = 0;
+    while idx < blocks.len() {
+        if let Block::Image { centered, .. } = &blocks[idx] {
+            let run_centered = *centered;
+            let mut end = idx + 1;
+            while end < blocks.len()
+                && matches!(&blocks[end], Block::Image { centered: c, .. } if *c == run_centered)
+            {
+                end += 1;
+            }
+            let run = &blocks[idx..end];
+            let all_compact = run.len() > 1
+                && run.iter().all(|b| {
+                    let Block::Image { url, .. } = b else {
+                        return false;
+                    };
+                    match get_or_load_image(ui.ctx(), url) {
+                        ImageStatus::Ready(tex) => {
+                            let sz = tex.size_vec2();
+                            sz.y <= 56.0 && sz.x <= avail_w * 0.75
+                        }
+                        ImageStatus::Loading | ImageStatus::Failed => true,
+                    }
+                });
+            if all_compact {
+                let paint = |ui: &mut Ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        for b in run {
+                            if let Block::Image { url, alt, link_url, .. } = b {
+                                render_image(ui, url, alt, link_url.as_deref(), false);
+                            }
+                        }
+                    });
+                };
+                if run_centered {
+                    ui.vertical_centered(paint);
+                } else {
+                    paint(ui);
+                }
+                idx = end;
+                continue;
+            }
+        }
+        render_block(ui, &blocks[idx]);
+        idx += 1;
     }
 }
 
@@ -30,7 +75,8 @@ pub fn render_block(ui: &mut Ui, block: &Block) {
                         InlineSpan::Link { text, url } => {
                             let text = RichText::new(text)
                                 .size(heading_size(*level))
-                                .strong();
+                                .strong()
+                                .color(ui.visuals().hyperlink_color);
                             ui.hyperlink_to(text, url);
                         }
                         _ => {

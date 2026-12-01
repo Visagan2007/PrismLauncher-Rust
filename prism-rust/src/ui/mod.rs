@@ -33,6 +33,7 @@ mod atl_install;
 mod browser_ui;
 mod custom_commands;
 mod custom_icons;
+mod update_dialog;
 mod dialogs;
 mod flame_browser;
 mod flame_install;
@@ -243,6 +244,7 @@ pub struct Launcher {
     news_failed: bool,
     news_loading: bool,
     news_checked: bool,
+    updater: update_dialog::LauncherUpdater,
     request_id: u64,
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
@@ -349,6 +351,7 @@ impl Launcher {
             news_failed: false,
             news_loading: false,
             news_checked: false,
+            updater: update_dialog::LauncherUpdater::new(&store.root),
             request_id: 0,
             store,
             tx,
@@ -1013,7 +1016,9 @@ impl Launcher {
         profile: Option<&str>,
         mode: LaunchSessionMode,
     ) {
-        if self.launcher_cancel.is_some() || !self.save_edit_page_settings() {
+        if self.launcher_cancel.is_some() || self.updater.download.is_some()
+            || self.updater.exiting || !self.save_edit_page_settings()
+        {
             return;
         }
         let instance_overrides = match instance.launch_overrides() {
@@ -1216,6 +1221,9 @@ impl Launcher {
     }
 
     pub(super) fn spawn_prepared_launch(&mut self, ctx: &Context, pending: PendingLaunch) {
+        if self.updater.download.is_some() || self.updater.exiting {
+            return;
+        }
         let PendingLaunch {
             instance,
             resolved,
@@ -1489,6 +1497,8 @@ impl Launcher {
                     }
                     ctx.request_repaint();
                 }
+                Event::UpdateChecked(result) => self.finish_update_check(result),
+                Event::UpdateDownloaded(result) => self.finish_update_download(ctx, result),
                 Event::JavaTestFinished(id, ok, status) => {
                     if self.java_test_request == Some(id) {
                         self.java_test_request = None;
@@ -2167,6 +2177,8 @@ impl Launcher {
             || self.dialog.is_some()
             || self.error.is_some()
             || self.modpack_install.is_some()
+            || self.updater.download.is_some()
+            || self.updater.exiting
     }
 
     fn disable_shell_input(&self, ui: &mut Ui) {
@@ -2550,14 +2562,16 @@ impl Launcher {
                 "Reddit",
                 "More News...",
                 "Prism Launcher Wiki",
-                "About Prism Launcher",
+                "About Prism Launcher (Rust)",
             ],
         );
         ui.set_width(width);
         ui.set_max_width(width);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        if self.menu_action(ui, Some("checkupdate"), "Check for Updates…").clicked() {
-            self.show_update_status();
+        if ui.add_enabled_ui(self.updater.can_check(), |ui| {
+            self.menu_action(ui, Some("checkupdate"), "Check for Updates…")
+        }).inner.clicked() {
+            self.trigger_manual_update_check(ui.ctx());
             ui.close_menu();
         }
         if self.menu_action(ui, Some("refresh"), "Clear Metadata Cache").clicked() {
@@ -2618,17 +2632,10 @@ impl Launcher {
             ui.close_menu();
         }
         menu_separator(ui);
-        if self.menu_action(ui, Some("about"), "About Prism Launcher").clicked() {
+        if self.menu_action(ui, Some("about"), "About Prism Launcher (Rust)").clicked() {
             self.dialog = Some(Dialog::About(AboutTab::About));
             ui.close_menu();
         }
-    }
-
-    fn show_update_status(&mut self) {
-        self.show_error(anyhow::anyhow!(
-            "Update status is unavailable for this build. Installed version: {}.",
-            env!("CARGO_PKG_VERSION")
-        ));
     }
 
     fn toolbar_context_menu(&mut self, ui: &mut Ui) {
@@ -2709,10 +2716,12 @@ impl Launcher {
                 let help = top_dropdown_button(ui, &self.artwork, "help", "Help");
                 help.context_menu(|ui| self.toolbar_context_menu(ui));
                 toolbar_menu(ui, "toolbar-help", &help, |ui| self.help_menu(ui));
-                let update_btn = top_button(ui, &self.artwork, "checkupdate", "Update");
+                let update_btn = ui.add_enabled_ui(self.updater.can_check(), |ui| {
+                    top_button(ui, &self.artwork, "checkupdate", "Update")
+                }).inner;
                 update_btn.context_menu(|ui| self.toolbar_context_menu(ui));
                 if update_btn.clicked() {
-                    self.show_update_status();
+                    self.trigger_manual_update_check(ui.ctx());
                 }
 
                 ui.allocate_ui_with_layout(
@@ -3532,6 +3541,9 @@ impl Launcher {
             let result = (|| {
                 let mut command = commandline::parse(request.argv().iter().cloned())?;
                 ensure!(command.action == StartupAction::Run, "Invalid forwarded startup action");
+                if command.launch.is_some() && self.updater.download.is_some() {
+                    return Ok(1);
+                }
                 let imports = crate::startup_imports(&mut command, request.working_dir())?;
                 let show_window = command.show_window || command.launch.is_none();
                 crate::apply_startup(self, ctx, command, imports);
@@ -3539,10 +3551,10 @@ impl Launcher {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, anyhow::Error>(0)
             })();
             match result {
-                Ok(()) => request.reply(0),
+                Ok(status) => request.reply(status),
                 Err(error) => {
                     self.show_error(error);
                     request.reply(1);
@@ -3577,6 +3589,7 @@ impl Launcher {
             return;
         };
         let blocked = self.shell_busy();
+        menu.set_update_check_enabled(!blocked && self.updater.can_check());
         menu.set_instance_actions(
             !blocked && self.selected_instance().is_some(),
             self.enabled(Action::Launch),
@@ -3593,6 +3606,10 @@ impl Launcher {
                 continue;
             }
             let action = match id.as_str() {
+                "check-launcher-update" => {
+                    self.trigger_manual_update_check(ctx);
+                    None
+                }
                 "new" => Some(Action::New),
                 "launch" => Some(Action::Launch),
                 "kill" => Some(Action::Kill),
@@ -3674,8 +3691,14 @@ impl eframe::App for Launcher {
 
 impl Launcher {
     fn update_shell(&mut self, ctx: &Context) {
+        if self.updater.exiting {
+            return;
+        }
         self.process_forwarded_startup(ctx);
         self.events(ctx);
+        if self.updater.exiting {
+            return;
+        }
         if self.setup_wizard.is_some() {
             match self.show_setup_wizard(ctx) {
                 WizardOutcome::Active => self.show_error_dialog(ctx),
@@ -3754,6 +3777,9 @@ impl Launcher {
         self.show_modpack_install(ctx);
         if !error_shown {
             self.show_error_dialog(ctx);
+        }
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            self.tick_updater(ctx);
         }
         if !self.shell_busy()
             && (!self.queued_imports.is_empty() || self.pending_instance_editor.is_some())

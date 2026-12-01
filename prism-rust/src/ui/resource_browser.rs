@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::{self, Align, Context, Id, Layout, Margin, RichText, Ui, Vec2, vec2};
+use eframe::egui::{self, Align, Context, Id, Layout, Margin, Rect, RichText, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 use super::browser_ui::{IconCache, insert_icon_request};
 use super::modpack_browser::{Request, SEARCH_DELAY, spawn_request};
@@ -24,7 +24,10 @@ use crate::curseforge::{
 use crate::instances::resources::{
     PwTomlDependency, PwTomlMetadata, ResourceEntry, ResourceKind, hash_file_sha512, write_pw_toml,
 };
-use crate::modrinth::{self, PackFilters, PackProject, PackSort, PackVersion};
+use crate::modrinth::{
+    self, ModSideFilter, PackFilters, PackProject, PackSort, PackVersion, modrinth_game_version,
+};
+use crate::services::meta::MetaClient;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui) enum UpdateChannel {
@@ -65,7 +68,7 @@ pub(in crate::ui) fn normalize_release_type(raw: &str) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::ui) enum ProviderTab {
     Modrinth,
     CurseForge,
@@ -274,6 +277,7 @@ impl UnifiedProject {
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct UnifiedSearchPage {
     pub(in crate::ui) projects: Vec<UnifiedProject>,
+    pub(in crate::ui) sides: Vec<(Option<String>, Option<String>)>,
     pub(in crate::ui) next_offset: Option<usize>,
     pub(in crate::ui) total: usize,
     pub(in crate::ui) direct_match: bool,
@@ -282,13 +286,14 @@ pub(in crate::ui) struct UnifiedSearchPage {
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct UnifiedDetails {
     pub(in crate::ui) title: String,
-    pub(in crate::ui) author: String,
+    pub(in crate::ui) authors: Vec<(String, Option<String>)>,
     pub(in crate::ui) body: String,
     pub(in crate::ui) website_url: Option<String>,
     pub(in crate::ui) issues_url: Option<String>,
     pub(in crate::ui) wiki_url: Option<String>,
     pub(in crate::ui) source_url: Option<String>,
     pub(in crate::ui) discord_url: Option<String>,
+    pub(in crate::ui) donations: Vec<(String, String)>,
     pub(in crate::ui) archived: bool,
 }
 
@@ -299,39 +304,60 @@ impl UnifiedDetails {
             .body
             .filter(|b| !b.trim().is_empty())
             .unwrap_or(p.description);
+        let authors = p
+            .author
+            .filter(|a| !a.trim().is_empty())
+            .map(|a| vec![(a.clone(), Some(format!("https://modrinth.com/user/{a}")))])
+            .unwrap_or_default();
+        let donations = p
+            .donation_urls
+            .into_iter()
+            .filter(|d| !d.url.trim().is_empty() && !d.platform.trim().is_empty())
+            .map(|d| (d.platform, d.url))
+            .collect();
+        let trim_slash = |opt: Option<String>| {
+            opt.map(|s| s.trim_end_matches('/').to_owned())
+                .filter(|s| !s.is_empty())
+        };
         Self {
             title: p.title,
-            author: p.author.unwrap_or_default(),
+            authors,
             body,
             website_url: Some(format!("https://modrinth.com/{project_type}/{slug}")),
-            issues_url: p.issues_url,
-            wiki_url: p.wiki_url,
-            source_url: p.source_url,
-            discord_url: p.discord_url,
+            issues_url: trim_slash(p.issues_url),
+            wiki_url: trim_slash(p.wiki_url),
+            source_url: trim_slash(p.source_url),
+            discord_url: trim_slash(p.discord_url),
+            donations,
             archived: p.status.as_deref() == Some("archived"),
         }
     }
 
     fn from_curseforge(p: FlameSearchItem) -> Self {
-        let author = p
+        let authors = p
             .authors
-            .iter()
-            .map(|a| a.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .into_iter()
+            .filter(|a| !a.name.trim().is_empty())
+            .map(|a| (a.name, a.url.filter(|u| !u.trim().is_empty())))
+            .collect();
         let body = p
             .description
             .filter(|b| !b.trim().is_empty())
             .unwrap_or(p.summary);
+        let trim_slash = |opt: Option<String>| {
+            opt.map(|s| s.trim_end_matches('/').to_owned())
+                .filter(|s| !s.is_empty())
+        };
         Self {
             title: p.name,
-            author,
+            authors,
             body,
-            website_url: p.links.website_url,
-            issues_url: p.links.issues_url,
-            wiki_url: p.links.wiki_url,
-            source_url: p.links.source_url,
+            website_url: p.links.website_url.filter(|s| !s.is_empty()),
+            issues_url: trim_slash(p.links.issues_url),
+            wiki_url: trim_slash(p.links.wiki_url),
+            source_url: trim_slash(p.links.source_url),
             discord_url: None,
+            donations: Vec::new(),
             archived: false,
         }
     }
@@ -344,11 +370,38 @@ pub(in crate::ui) struct DownloadReport {
     pub(in crate::ui) blocked: Vec<(String, String, Option<String>)>,
 }
 
+#[derive(Clone, Debug)]
+pub(in crate::ui) struct ReviewItem {
+    pub(in crate::ui) download: SelectedDownload,
+    pub(in crate::ui) required_by: Vec<String>,
+    pub(in crate::ui) maybe_installed: bool,
+    pub(in crate::ui) expanded: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+enum ReviewModalState {
+    #[default]
+    Closed,
+    ResolvingDeps {
+        req_id: u64,
+        base_items: Vec<SelectedDownload>,
+        cancel: Arc<AtomicBool>,
+    },
+    Confirming {
+        items: Vec<ReviewItem>,
+        warnings: Vec<String>,
+        roots_expanded: bool,
+        show_deps: bool,
+    },
+}
+
 pub(in crate::ui) enum ResourceBrowserEvent {
     Search(u64, ProviderTab, Result<UnifiedSearchPage>),
     Versions(u64, ProviderTab, String, Result<Vec<UnifiedVersion>>),
     Details(u64, ProviderTab, String, Result<UnifiedDetails>),
     Categories(u64, ProviderTab, Result<Vec<(String, String)>>),
+    MinecraftVersions(u64, Result<Vec<(String, bool)>>),
+    DependenciesResolved(u64, Vec<ReviewItem>, Vec<String>),
     Icon(String, u64, Result<image::RgbaImage>),
     DownloadFinished(u64, Result<DownloadReport>),
 }
@@ -391,6 +444,9 @@ pub(in crate::ui) struct ResourceBrowserFilters {
     pub(in crate::ui) loaders: Vec<String>,
     pub(in crate::ui) release_types: Vec<String>,
     pub(in crate::ui) categories: Vec<String>,
+    pub(in crate::ui) cf_categories: Vec<String>,
+    pub(in crate::ui) side: Option<ModSideFilter>,
+    pub(in crate::ui) exclude_disclosures: Vec<String>,
     pub(in crate::ui) open_source: bool,
     pub(in crate::ui) hide_installed: bool,
     pub(in crate::ui) override_loaders: bool,
@@ -419,6 +475,9 @@ impl ResourceBrowserFilters {
             loaders,
             release_types: Vec::new(),
             categories: Vec::new(),
+            cf_categories: Vec::new(),
+            side: None,
+            exclude_disclosures: Vec::new(),
             open_source: false,
             hide_installed: false,
             override_loaders,
@@ -432,19 +491,27 @@ impl ResourceBrowserFilters {
             categories: self.categories.clone(),
             release_types: self.release_types.clone(),
             open_source: self.open_source,
-            exclude_disclosures: Vec::new(),
+            exclude_disclosures: self.exclude_disclosures.clone(),
+            side: self.side,
         }
     }
 
     fn to_curseforge(&self) -> FlameFilters {
+        let cats: Vec<u32> = if !self.cf_categories.is_empty() {
+            self.cf_categories
+                .iter()
+                .filter_map(|c| c.parse::<u32>().ok())
+                .collect()
+        } else {
+            self.categories
+                .iter()
+                .filter_map(|c| c.parse::<u32>().ok())
+                .collect()
+        };
         FlameFilters {
             loaders: self.loaders.clone(),
             minecraft_version: self.mc_versions.first().cloned(),
-            categories: self
-                .categories
-                .iter()
-                .filter_map(|c| c.parse::<u32>().ok())
-                .collect(),
+            categories: cats,
             release_types: self.release_types.clone(),
         }
     }
@@ -475,7 +542,7 @@ struct ActiveSelection {
     project: UnifiedProject,
     details: Request<UnifiedDetails>,
     versions: Request<Vec<UnifiedVersion>>,
-    version_index: usize,
+    version_index: Option<usize>,
 }
 
 pub(in crate::ui) struct ResourceBrowserModal {
@@ -495,15 +562,23 @@ pub(in crate::ui) struct ResourceBrowserModal {
     pub(in crate::ui) cf_sort: FlameSort,
     pub(in crate::ui) mr_categories: Request<Vec<(String, String)>>,
     pub(in crate::ui) cf_categories: Request<Vec<(String, String)>>,
+    mc_version_catalog: Request<Vec<(String, bool)>>,
+    show_all_mc_versions: bool,
+    loaders_expanded: bool,
+    preferred_channel: UpdateChannel,
     pub(in crate::ui) search_request: Request<()>,
     pub(in crate::ui) projects: Vec<UnifiedProject>,
+    project_sides: HashMap<(ProviderTab, String), (Option<String>, Option<String>)>,
     pub(in crate::ui) search_offset: usize,
     pub(in crate::ui) next_offset: Option<usize>,
     selection: Option<ActiveSelection>,
+    pending_toggle: Option<(ProviderTab, String)>,
     pub(in crate::ui) icons: IconCache<String, Request<egui::TextureHandle>>,
     pub(in crate::ui) selected_downloads: Vec<SelectedDownload>,
     pub(in crate::ui) changing: Option<ChangingResource>,
     pub(in crate::ui) review_step: bool,
+    review_state: ReviewModalState,
+    dep_req_id: u64,
     pub(in crate::ui) confirm_close: bool,
     pub(in crate::ui) confirm_close_state: MessageBoxState,
     pub(in crate::ui) downloading: bool,
@@ -544,20 +619,33 @@ impl ResourceBrowserModal {
             cf_sort: FlameSort::Featured,
             mr_categories: Request::Idle,
             cf_categories: Request::Idle,
+            mc_version_catalog: Request::Idle,
+            show_all_mc_versions: false,
+            loaders_expanded: false,
+            preferred_channel: UpdateChannel::AllReleases,
             search_request: Request::Idle,
             projects: Vec::new(),
+            project_sides: HashMap::new(),
             search_offset: 0,
             next_offset: None,
             selection: None,
+            pending_toggle: None,
             icons: IconCache::default(),
             selected_downloads: Vec::new(),
             changing: None,
             review_step: false,
+            review_state: ReviewModalState::Closed,
+            dep_req_id: 0,
             confirm_close: false,
             confirm_close_state: MessageBoxState::default(),
             downloading: false,
             download_request_id: 0,
         }
+    }
+
+    pub(in crate::ui) fn with_update_channel(mut self, channel: UpdateChannel) -> Self {
+        self.preferred_channel = channel;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -597,11 +685,27 @@ impl ResourceBrowserModal {
         modal
     }
 
+    fn singular_name(&self) -> String {
+        match self.kind {
+            ResourceKind::Mods => "mod".into(),
+            ResourceKind::CoreMods => "core mod".into(),
+            ResourceKind::NilMods => "nilmod".into(),
+            ResourceKind::ResourcePacks => "resource pack".into(),
+            ResourceKind::DataPacks => "data pack".into(),
+            ResourceKind::TexturePacks => "texture pack".into(),
+            ResourceKind::ShaderPacks => "shader pack".into(),
+        }
+    }
+
+    fn plural_name(&self) -> String {
+        self.kind.display_name().to_lowercase()
+    }
+
     pub(in crate::ui) fn title(&self) -> String {
         if let Some(ch) = &self.changing {
             return format!("Change {} version", ch.name);
         }
-        format!("Download {}", self.kind.display_name().to_lowercase())
+        format!("Download {}", self.plural_name())
     }
 
     pub(in crate::ui) fn receive(
@@ -616,12 +720,23 @@ impl ResourceBrowserModal {
                     return None;
                 }
                 let mapped = result.map(|page| {
-                    for project in page.projects {
+                    let prev_len = self.projects.len();
+                    for (project, side) in page
+                        .projects
+                        .into_iter()
+                        .zip(page.sides.into_iter().chain(std::iter::repeat((None, None))))
+                    {
+                        self.project_sides
+                            .insert((project.provider, project.id.clone()), side);
                         if !self.projects.iter().any(|p| p.id == project.id) {
                             self.projects.push(project);
                         }
                     }
-                    self.next_offset = page.next_offset.filter(|_| self.projects.len() < page.total);
+                    self.next_offset = page.next_offset.filter(|&off| {
+                        off > self.search_offset
+                            && self.projects.len() < page.total
+                            && self.projects.len() > prev_len
+                    });
                     if page.direct_match && self.projects.len() == 1 {
                         let first = self.projects[0].clone();
                         self.select_project(ctx, tx, first);
@@ -631,11 +746,23 @@ impl ResourceBrowserModal {
                 None
             }
             ResourceBrowserEvent::Versions(id, provider, project_id, result) => {
+                let mut ready_toggle = false;
                 if let Some(sel) = &mut self.selection
                     && sel.project.provider == provider
                     && sel.project.id == project_id
                 {
                     sel.versions.receive(id, result);
+                    if sel.versions.ready().is_some() {
+                        ready_toggle = self
+                            .pending_toggle
+                            .as_ref()
+                            .is_some_and(|(p, pid)| *p == provider && pid == &project_id);
+                    }
+                }
+                self.sync_selection_version_index();
+                if ready_toggle {
+                    self.pending_toggle = None;
+                    self.toggle_current_selection();
                 }
                 None
             }
@@ -652,6 +779,24 @@ impl ResourceBrowserModal {
                 match provider {
                     ProviderTab::Modrinth => self.mr_categories.receive(id, result),
                     ProviderTab::CurseForge => self.cf_categories.receive(id, result),
+                }
+                None
+            }
+            ResourceBrowserEvent::MinecraftVersions(id, result) => {
+                self.mc_version_catalog.receive(id, result);
+                None
+            }
+            ResourceBrowserEvent::DependenciesResolved(req_id, items, warnings) => {
+                if let ReviewModalState::ResolvingDeps { req_id: active, .. } = &self.review_state
+                    && *active == req_id
+                {
+                    self.review_state = ReviewModalState::Confirming {
+                        items,
+                        warnings,
+                        roots_expanded: true,
+                        show_deps: true,
+                    };
+                    self.review_step = true;
                 }
                 None
             }
@@ -679,6 +824,142 @@ impl ResourceBrowserModal {
                 }
                 None
             }
+        }
+    }
+
+    fn version_matches_filters(&self, ver: &UnifiedVersion) -> bool {
+        if self.kind.is_mod_like() && !self.filters.loaders.is_empty() {
+            let known: Vec<&str> = ver
+                .loaders
+                .iter()
+                .map(String::as_str)
+                .filter(|l| {
+                    matches!(
+                        l.to_ascii_lowercase().as_str(),
+                        "neoforge"
+                            | "forge"
+                            | "cauldron"
+                            | "liteloader"
+                            | "fabric"
+                            | "quilt"
+                            | "babric"
+                            | "bta-babric"
+                            | "legacy-fabric"
+                            | "ornithe"
+                            | "rift"
+                    )
+                })
+                .collect();
+            if !known.is_empty()
+                && !known.iter().any(|l| {
+                    self.filters
+                        .loaders
+                        .iter()
+                        .any(|want| want.eq_ignore_ascii_case(l))
+                })
+            {
+                return false;
+            }
+        }
+        if !self.filters.release_types.is_empty()
+            && !self
+                .filters
+                .release_types
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&ver.version_type))
+        {
+            return false;
+        }
+        if !self.filters.mc_versions.is_empty() && !ver.game_versions.is_empty() {
+            let matches_mc = self.filters.mc_versions.iter().any(|want| {
+                let mapped = modrinth_game_version(want);
+                ver.game_versions
+                    .iter()
+                    .any(|gv| gv == want || gv == &mapped)
+            });
+            if !matches_mc {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn sync_selection_version_index(&mut self) {
+        let queued_ver_id = self.selection.as_ref().and_then(|sel| {
+            self.selected_downloads
+                .iter()
+                .find(|d| d.project.id == sel.project.id && d.provider == sel.project.provider)
+                .map(|d| d.version.id.clone())
+        });
+        let filtered_indices: Vec<usize> = {
+            let Some(sel) = &self.selection else {
+                return;
+            };
+            let Some(vs) = sel.versions.ready() else {
+                return;
+            };
+            vs.iter()
+                .enumerate()
+                .filter(|(_, v)| self.version_matches_filters(v))
+                .map(|(idx, _)| idx)
+                .collect()
+        };
+        if filtered_indices.is_empty() {
+            if let Some(sel) = &mut self.selection {
+                sel.version_index = None;
+            }
+            return;
+        }
+        let Some(sel) = &self.selection else {
+            return;
+        };
+        let Some(vs) = sel.versions.ready() else {
+            return;
+        };
+        let mut chosen = None;
+        if let Some(qid) = &queued_ver_id {
+            chosen = filtered_indices.iter().copied().find(|&i| vs[i].id == *qid);
+        }
+        if chosen.is_none()
+            && let Some(curr) = sel.version_index
+            && filtered_indices.contains(&curr)
+        {
+            chosen = Some(curr);
+        }
+        if chosen.is_none() {
+            chosen = filtered_indices
+                .iter()
+                .copied()
+                .find(|&i| self.preferred_channel.matches(&vs[i].version_type))
+                .or_else(|| filtered_indices.first().copied());
+        }
+        if let Some(sel) = &mut self.selection {
+            sel.version_index = chosen;
+        }
+    }
+
+    fn toggle_current_selection(&mut self) {
+        let Some((proj, ver)) = self
+            .current_selected_version()
+            .map(|(p, v)| (p.clone(), v.clone()))
+        else {
+            return;
+        };
+        if let Some(idx) = self
+            .selected_downloads
+            .iter()
+            .position(|d| d.project.id == proj.id && d.provider == proj.provider)
+        {
+            self.selected_downloads.remove(idx);
+        } else {
+            self.selected_downloads.push(SelectedDownload {
+                provider: proj.provider,
+                project: proj,
+                version: ver,
+                target_folder: self.target_folder.clone(),
+                kind: self.kind,
+                enabled: true,
+            });
         }
     }
 
@@ -762,7 +1043,7 @@ impl ResourceBrowserModal {
             project,
             details,
             versions,
-            version_index: 0,
+            version_index: None,
         });
     }
 
@@ -771,6 +1052,7 @@ impl ResourceBrowserModal {
             self.projects.clear();
             self.icons.clear();
             self.selection = None;
+            self.pending_toggle = None;
             self.next_offset = None;
         }
         self.search_deadline = None;
@@ -785,15 +1067,20 @@ impl ResourceBrowserModal {
                 let mr_filters = filters.to_modrinth();
                 self.search_request = spawn_request(ctx, tx, move |id| {
                     let res = modrinth::search_resources(&pt, &query, sort, &mr_filters, offset).map(
-                        |page| UnifiedSearchPage {
-                            projects: page
-                                .packs
-                                .into_iter()
-                                .map(|p| UnifiedProject::from_modrinth(p, &pt))
-                                .collect(),
-                            next_offset: page.next_offset,
-                            total: page.total,
-                            direct_match: page.direct_match,
+                        |page| {
+                            let mut sides = Vec::with_capacity(page.packs.len());
+                            let mut projects = Vec::with_capacity(page.packs.len());
+                            for p in page.packs {
+                                sides.push((p.client_side.clone(), p.server_side.clone()));
+                                projects.push(UnifiedProject::from_modrinth(p, &pt));
+                            }
+                            UnifiedSearchPage {
+                                projects,
+                                sides,
+                                next_offset: page.next_offset,
+                                total: page.total,
+                                direct_match: page.direct_match,
+                            }
                         },
                     );
                     super::Event::ResourceBrowser(ResourceBrowserEvent::Search(
@@ -818,6 +1105,7 @@ impl ResourceBrowserModal {
                     let res = client
                         .search_by_class(class_id, &query, sort, &cf_filters, offset)
                         .map(|page| UnifiedSearchPage {
+                            sides: vec![(None, None); page.packs.len()],
                             projects: page
                                 .packs
                                 .into_iter()
@@ -846,17 +1134,23 @@ impl ResourceBrowserModal {
         override_loaders_pref: &mut bool,
         mod_dependencies_disabled: bool,
     ) -> BrowserAction {
+        let _ = override_loaders_pref;
         let mut action = BrowserAction::KeepOpen;
         let screen = ctx.screen_rect().size();
-        let dlg_w = (screen.x * 0.85).clamp(620.0, 980.0);
-        let dlg_h = (screen.y * 0.82).clamp(440.0, 700.0);
+        let dlg_w = (screen.x * 0.88).clamp(760.0, 1080.0);
+        let dlg_h = (screen.y * 0.84).clamp(480.0, 740.0);
 
         let title = self.title();
         let modal_id = Id::new("resource_download_modal");
         let modal = egui::Modal::new(modal_id).show(ctx, |ui| {
             ui.set_width(dlg_w);
             ui.set_height(dlg_h);
-            ui.heading(&title);
+
+            // Compact window title strip
+            ui.horizontal(|ui| {
+                ui.set_height(22.0);
+                ui.label(RichText::new(&title).size(13.5).strong());
+            });
             ui.separator();
 
             if self.downloading {
@@ -868,12 +1162,7 @@ impl ResourceBrowserModal {
                 return;
             }
 
-            if self.review_step {
-                action = self.show_review_step(ui, ctx, tx, mod_dependencies_disabled);
-                return;
-            }
-
-            let body_h = (dlg_h - 68.0).max(260.0);
+            let body_h = (dlg_h - 38.0).max(280.0);
             if self.changing.is_some() {
                 ui.allocate_ui_with_layout(
                     vec2(dlg_w, body_h),
@@ -883,138 +1172,84 @@ impl ResourceBrowserModal {
                     },
                 );
             } else {
+                // PageContainer 1:1 grid:
+                // Left column: full-height vertical QListView sidebar (Modrinth, CurseForge)
+                // Right column: Page title header + stacked ResourcePage + bottom dialog buttons
                 ui.allocate_ui_with_layout(
                     vec2(dlg_w, body_h),
                     Layout::left_to_right(Align::Min),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let sidebar_w = 128.0_f32;
-                        let (base_bg, _) = super::Launcher::prism_base_colors(ui.visuals());
-                        let (hi_bg, hi_fg) = super::Launcher::prism_highlight_colors(ui.visuals());
-                        let border = ui.visuals().widgets.noninteractive.bg_stroke;
-                        egui::Frame::new()
-                            .fill(base_bg)
-                            .stroke(border)
-                            .corner_radius(0.0)
-                            .inner_margin(Margin::same(1))
-                            .show(ui, |ui| {
-                                ui.set_width(sidebar_w);
-                                ui.set_height((body_h - 2.0).max(160.0));
-                                for provider in ProviderTab::ALL {
-                                    let selected = self.active_provider == provider;
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        vec2(sidebar_w, 32.0),
-                                        egui::Sense::click(),
-                                    );
-                                    if selected {
-                                        ui.painter().rect_filled(rect, 0.0, hi_bg);
-                                    } else if resp.hovered() {
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            0.0,
-                                            ui.visuals().widgets.hovered.bg_fill,
-                                        );
-                                    }
-                                    if let Some(tex) = artwork.glyphs.get(provider.icon_key()) {
-                                        egui::Image::new(tex).paint_at(
-                                            ui,
-                                            egui::Rect::from_min_size(
-                                                egui::pos2(rect.left() + 8.0, rect.center().y - 9.0),
-                                                Vec2::splat(18.0),
-                                            ),
-                                        );
-                                    }
-                                    let fg = if selected {
-                                        hi_fg
-                                    } else {
-                                        ui.visuals().text_color()
-                                    };
-                                    ui.painter().text(
-                                        egui::pos2(rect.left() + 32.0, rect.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        provider.label(),
-                                        egui::FontId::proportional(12.5),
-                                        fg,
-                                    );
-                                    if resp.clicked() && self.active_provider != provider {
-                                        self.active_provider = provider;
-                                        self.projects.clear();
-                                        self.icons.clear();
-                                        self.selection = None;
-                                        self.next_offset = None;
-                                        self.search_request = Request::Idle;
-                                        self.submitted_query = None;
-                                    }
-                                }
-                            });
+                        let sidebar_w = 152.0_f32;
+                        ui.push_id("res_page_sidebar", |ui| {
+                            self.render_page_sidebar(ui, ctx, artwork, sidebar_w, body_h);
+                        });
 
-                        let right_w = (dlg_w - sidebar_w - 14.0).max(320.0);
+                        let right_w = (dlg_w - sidebar_w - 8.0).max(340.0);
                         ui.allocate_ui_with_layout(
                             vec2(right_w, body_h),
                             Layout::top_down(Align::Min),
                             |ui| {
                                 ui.set_width(right_w);
-                                self.show_browser_pane(
-                                    ui,
-                                    ctx,
-                                    tx,
-                                    right_w,
-                                    body_h,
-                                    override_loaders_pref,
-                                );
+                                ui.set_height(body_h);
+
+                                // PageContainer headerHLayout (bold pointSize + 2)
+                                ui.push_id("res_page_header", |ui| {
+                                    ui.label(
+                                        RichText::new(self.active_provider.label())
+                                            .size(15.0)
+                                            .strong(),
+                                    );
+                                    ui.add_space(4.0);
+                                });
+
+                                let footer_h = 28.0_f32;
+                                let page_h = (ui.available_height() - footer_h - 6.0).max(160.0);
+                                ui.push_id("res_page_body", |ui| {
+                                    self.show_browser_pane(
+                                        ui,
+                                        ctx,
+                                        tx,
+                                        artwork,
+                                        right_w,
+                                        page_h,
+                                    );
+                                });
+
+                                ui.add_space(2.0);
+                                ui.push_id("res_dialog_footer", |ui| {
+                                    self.render_dialog_footer(
+                                        ui,
+                                        ctx,
+                                        tx,
+                                        artwork,
+                                        right_w,
+                                        footer_h,
+                                        mod_dependencies_disabled,
+                                        &mut action,
+                                    );
+                                });
                             },
                         );
                     },
                 );
             }
-
-            if self.changing.is_none() {
-                ui.add_space(4.0);
-                ui.allocate_ui_with_layout(vec2(dlg_w, 26.0), Layout::left_to_right(Align::Center), |ui| {
-                    if ui.button("Help").clicked() {
-                        let slug = match self.kind {
-                            ResourceKind::Mods | ResourceKind::CoreMods | ResourceKind::NilMods => "Download-mods",
-                            ResourceKind::ResourcePacks | ResourceKind::TexturePacks => "Download-resource-packs",
-                            ResourceKind::DataPacks => "Download-data-packs",
-                            ResourceKind::ShaderPacks => "Download-shader-packs",
-                        };
-                        ctx.open_url(egui::OpenUrl::new_tab(format!(
-                            "https://prismlauncher.org/wiki/help-pages/{slug}/"
-                        )));
-                    }
-                    let count = self.selected_downloads.len();
-                    if count > 0 {
-                        ui.label(RichText::new(format!("{count} selected")).weak());
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
-                            if self.selected_downloads.is_empty() {
-                                action = BrowserAction::Close;
-                            } else {
-                                self.confirm_close = true;
-                                self.confirm_close_state = MessageBoxState::default();
-                            }
-                        }
-                        let review_resp = ui
-                            .add_enabled(
-                                count > 0,
-                                egui::Button::new("Review and confirm"),
-                            )
-                            .on_hover_text(
-                                "Opens a new popup to review your selected resources and confirm your selection. Shortcut: Ctrl+Return",
-                            );
-                        let ctrl_enter = count > 0
-                            && !self.confirm_close
-                            && ui.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
-                            });
-                        if review_resp.clicked() || ctrl_enter {
-                            self.review_step = true;
-                        }
-                    });
-                });
-            }
         });
+
+        let has_overlay = !matches!(self.review_state, ReviewModalState::Closed);
+        match self.review_state.clone() {
+            ReviewModalState::Closed => {}
+            ReviewModalState::ResolvingDeps {
+                base_items,
+                cancel,
+                ..
+            } => {
+                self.show_dep_resolve_modal(ctx, &base_items, &cancel);
+            }
+            ReviewModalState::Confirming { .. } => {
+                self.show_review_modal(ctx, tx);
+            }
+        }
 
         if self.confirm_close {
             let spec = MessageBoxSpec::question(
@@ -1043,18 +1278,201 @@ impl ResourceBrowserModal {
                     self.confirm_close = false;
                 }
             }
-        } else if widgets::dialog_escape(ctx, &modal) && !self.downloading {
-            if self.review_step {
-                self.review_step = false;
-            } else if self.selected_downloads.is_empty() {
+        } else if !has_overlay && widgets::dialog_escape(ctx, &modal) && !self.downloading {
+            if self.selected_downloads.is_empty() {
                 return BrowserAction::Close;
-            } else {
-                self.confirm_close = true;
-                self.confirm_close_state = MessageBoxState::default();
             }
+            self.confirm_close = true;
+            self.confirm_close_state = MessageBoxState::default();
         }
 
         action
+    }
+
+    fn render_page_sidebar(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        artwork: &super::Artwork,
+        sidebar_w: f32,
+        body_h: f32,
+    ) {
+        let (base_bg, _) = super::Launcher::prism_base_colors(ui.visuals());
+        let (hi_bg, hi_fg) = super::Launcher::prism_highlight_colors(ui.visuals());
+        let border = ui.visuals().widgets.noninteractive.bg_stroke;
+        egui::Frame::new()
+            .fill(base_bg)
+            .stroke(border)
+            .corner_radius(0.0)
+            .inner_margin(Margin::same(1))
+            .show(ui, |ui| {
+                // CRITICAL: ui.vertical prevents inherited horizontal layout from stacking tabs side-by-side
+                ui.vertical(|ui| {
+                    ui.set_width((sidebar_w - 2.0).max(100.0));
+                    ui.set_min_height((body_h - 4.0).max(200.0));
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    for provider in ProviderTab::ALL {
+                        let selected = self.active_provider == provider;
+                        let (rect, resp) = ui.allocate_exact_size(
+                            vec2((sidebar_w - 2.0).max(100.0), 40.0),
+                            egui::Sense::click(),
+                        );
+                        if selected {
+                            ui.painter().rect_filled(rect, 0.0, hi_bg);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                0.0,
+                                ui.visuals().widgets.hovered.bg_fill,
+                            );
+                        }
+                        let icon_rect = Rect::from_min_size(
+                            pos2(rect.left() + 10.0, rect.center().y - 12.0),
+                            Vec2::splat(24.0),
+                        );
+                        if let Some(tex) = artwork.glyphs.get(provider.icon_key()) {
+                            egui::Image::new(tex).paint_at(ui, icon_rect);
+                        }
+                        let fg = if selected {
+                            hi_fg
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        ui.painter().text(
+                            pos2(icon_rect.max.x + 8.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            provider.label(),
+                            egui::FontId::proportional(13.0),
+                            fg,
+                        );
+                        if resp.clicked() && self.active_provider != provider {
+                            self.active_provider = provider;
+                            self.projects.clear();
+                            self.project_sides.clear();
+                            self.icons.clear();
+                            self.selection = None;
+                            self.pending_toggle = None;
+                            self.next_offset = None;
+                            self.search_request = Request::Idle;
+                            // ResourceDownloadDialog::selectedPageChanged copies search term and triggers search
+                            self.submitted_query = None;
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_dialog_footer(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        tx: &mpsc::Sender<super::Event>,
+        artwork: &super::Artwork,
+        width: f32,
+        footer_h: f32,
+        mod_dependencies_disabled: bool,
+        action: &mut BrowserAction,
+    ) {
+        ui.allocate_ui_with_layout(vec2(width, footer_h), Layout::left_to_right(Align::Center), |ui| {
+            let help_clicked = if let Some(help_tex) = artwork.glyphs.get("help") {
+                ui.add(egui::Button::image_and_text(
+                    (help_tex.id(), vec2(14.0, 14.0)),
+                    "Help",
+                ))
+                .clicked()
+            } else {
+                ui.button("Help").clicked()
+            };
+            if help_clicked {
+                let slug = match self.kind {
+                    ResourceKind::Mods | ResourceKind::CoreMods | ResourceKind::NilMods => "Download-mods",
+                    ResourceKind::ResourcePacks | ResourceKind::TexturePacks => "Download-resource-packs",
+                    ResourceKind::DataPacks => "Download-data-packs",
+                    ResourceKind::ShaderPacks => "Download-shader-packs",
+                };
+                ctx.open_url(egui::OpenUrl::new_tab(format!(
+                    "https://prismlauncher.org/wiki/help-pages/{slug}/"
+                )));
+            }
+
+            let count = self.selected_downloads.len();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Cancel").clicked() {
+                    if self.selected_downloads.is_empty() {
+                        *action = BrowserAction::Close;
+                    } else {
+                        self.confirm_close = true;
+                        self.confirm_close_state = MessageBoxState::default();
+                    }
+                }
+                let review_resp = ui
+                    .add_enabled(count > 0, egui::Button::new("Review and confirm"))
+                    .on_hover_text(
+                        "Opens a new popup to review your selected resources and confirm your selection. Shortcut: Ctrl+Return",
+                    );
+                let ctrl_enter = count > 0
+                    && !self.confirm_close
+                    && matches!(self.review_state, ReviewModalState::Closed)
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+                if review_resp.clicked() || ctrl_enter {
+                    self.begin_review(ctx, tx, mod_dependencies_disabled);
+                }
+            });
+        });
+    }
+
+    fn begin_review(
+        &mut self,
+        ctx: &Context,
+        tx: &mpsc::Sender<super::Event>,
+        mod_dependencies_disabled: bool,
+    ) {
+        let base_items = self.selected_downloads.clone();
+        let has_unresolved_deps = !mod_dependencies_disabled
+            && self.kind.is_mod_like()
+            && base_items.iter().any(|item| {
+                item.provider == ProviderTab::Modrinth
+                    && item.version.dependencies.iter().any(|d| {
+                        d.dep_type == "required"
+                            && d.project_id.as_deref().is_some_and(|pid| {
+                                !self.installed_ids.contains(pid)
+                                    && !base_items.iter().any(|b| b.project.id == pid)
+                            })
+                    })
+            });
+
+        if !has_unresolved_deps {
+            let items = build_review_items(&base_items, Vec::new());
+            self.review_state = ReviewModalState::Confirming {
+                items,
+                warnings: Vec::new(),
+                roots_expanded: true,
+                show_deps: true,
+            };
+            self.review_step = true;
+            return;
+        }
+
+        let req_id = self.dep_req_id.wrapping_add(1);
+        self.dep_req_id = req_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.review_state = ReviewModalState::ResolvingDeps {
+            req_id,
+            base_items: base_items.clone(),
+            cancel: Arc::clone(&cancel),
+        };
+        spawn_resolve_review_dependencies(
+            ctx,
+            tx,
+            req_id,
+            base_items,
+            self.instance_mc_version.clone(),
+            self.instance_loaders.clone(),
+            self.installed_ids.clone(),
+            cancel,
+        );
     }
 
     fn show_browser_pane(
@@ -1062,84 +1480,104 @@ impl ResourceBrowserModal {
         ui: &mut Ui,
         ctx: &Context,
         tx: &mpsc::Sender<super::Event>,
+        artwork: &super::Artwork,
         pane_w: f32,
         pane_h: f32,
-        override_loaders_pref: &mut bool,
     ) {
-        if self.active_provider == ProviderTab::CurseForge {
-            super::browser_ui::centered_italic_note(
-                ui,
-                "Note: CurseForge allows creators to block access to third-party tools like Prism Launcher. As such, you may need to manually download some mods.",
-            );
-            ui.add_space(2.0);
+        let supports_filtering = self.kind.is_mod_like();
+        if !supports_filtering {
+            self.filters_open = false;
         }
 
         let old_filters = self.filters.clone();
         let old_mr_sort = self.mr_sort;
         let old_cf_sort = self.cf_sort;
         let mut submit_query = false;
+        let mut search_has_focus = false;
 
+        let pane_top_y = ui.cursor().min.y;
+        let search_hint = format!("Search for {}...", self.plural_name());
         ui.horizontal(|ui| {
-            let filter_btn_w = 92.0;
-            if ui
-                .add_sized([filter_btn_w, 22.0], egui::Button::new("Filter options"))
-                .clicked()
-            {
-                self.filters_open = !self.filters_open;
+            let filter_btn_w = if supports_filtering { 94.0 } else { 0.0 };
+            if supports_filtering {
+                let btn = egui::Button::new("Filter options").selected(self.filters_open);
+                if ui.add_sized([filter_btn_w, 22.0], btn).clicked() {
+                    self.filters_open = !self.filters_open;
+                }
             }
-            let search_w = (pane_w - filter_btn_w - 8.0).max(80.0);
+            let search_w = if supports_filtering {
+                (pane_w - filter_btn_w - 6.0).max(80.0)
+            } else {
+                pane_w.max(80.0)
+            };
             let resp = super::browser_ui::search_input(
                 ui,
                 &mut self.search_query,
                 search_w,
-                &format!("Search for {}...", self.kind.display_name().to_lowercase()),
+                &search_hint,
             );
+            search_has_focus = resp.has_focus();
             submit_query = pressed_enter(ui, &resp);
         });
-        ui.add_space(4.0);
 
-        let split_h = (pane_h - 92.0).max(150.0);
-        let filter_w = if self.filters_open { 172.0 } else { 0.0 };
-        let rem_w = (pane_w - if self.filters_open { filter_w + 6.0 } else { 0.0 }).max(180.0);
-        let list_w = (rem_w * 0.44).max(130.0);
-        let desc_w = (rem_w - list_w - 6.0).max(110.0);
+        let is_loading = matches!(self.search_request, Request::Loading(_));
+        if is_loading {
+            ui.add_space(3.0);
+            paint_indeterminate_progress(ui, ctx, pane_w, 5.0);
+            ui.add_space(3.0);
+        } else {
+            ui.add_space(4.0);
+        }
+
+        let filters_visible = supports_filtering && self.filters_open;
+        let used_top = (ui.cursor().min.y - pane_top_y).max(0.0);
+        let split_h = (pane_h - used_top - 58.0).max(120.0);
+        let filter_w = if filters_visible {
+            (pane_w * 0.29).clamp(205.0, 270.0)
+        } else {
+            0.0
+        };
+        let rem_w = (pane_w - if filters_visible { filter_w + 6.0 } else { 0.0 }).max(180.0);
+        let list_w = (rem_w * 0.48).max(140.0);
+        let desc_w = (rem_w - list_w - 6.0).max(120.0);
 
         let mut picked_project: Option<UnifiedProject> = None;
+        let mut toggled_project: Option<UnifiedProject> = None;
         let mut fetch_next = false;
         let mut visible_icons: Vec<String> = Vec::new();
         let query_changed = self.submitted_query.as_deref() != Some(self.search_query.as_str());
+        let mut visible_projects: Vec<UnifiedProject> = Vec::new();
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if self.filters_open {
+            if filters_visible {
                 super::browser_ui::single_pane_frame(
                     ui,
                     "res_browser_filters",
                     filter_w,
                     split_h,
-                    Margin::same(6),
+                    Margin::same(4),
                     |ui| {
-                        self.render_filter_panel(ui, override_loaders_pref);
+                        self.render_filter_panel(ui);
                     },
                 );
             }
 
+            let placeholder_tex = artwork.glyphs.get("screenshot-placeholder");
             super::browser_ui::single_pane_frame(
                 ui,
                 "res_browser_list",
                 list_w,
                 split_h,
-                Margin::same(2),
+                Margin::same(1),
                 |ui| {
                     if !query_changed {
                         let projects_snapshot = self.projects.clone();
-                        for proj in &projects_snapshot {
-                            if self.filters.hide_installed
-                                && (self.installed_ids.contains(&proj.id)
-                                    || self.installed_ids.contains(&proj.slug))
-                            {
+                        for proj in projects_snapshot {
+                            if !self.project_passes_local_filters(&proj) {
                                 continue;
                             }
+                            visible_projects.push(proj.clone());
                             let selected = self
                                 .selection
                                 .as_ref()
@@ -1148,37 +1586,38 @@ impl ResourceBrowserModal {
                                 .selected_downloads
                                 .iter()
                                 .any(|d| d.project.id == proj.id && d.provider == proj.provider);
+                            let installed = self.is_project_installed(&proj);
                             let icon = proj
                                 .icon_url
                                 .as_ref()
                                 .and_then(|url| self.icons.get(url))
                                 .and_then(Request::ready);
-                            let title = if queued {
-                                format!("[Selected] {}", proj.title)
-                            } else {
-                                proj.title.clone()
-                            };
-                            let desc = if !proj.author.is_empty() {
-                                format!("by {} — {}", proj.author, proj.description)
-                            } else {
-                                proj.description.clone()
-                            };
-                            let row = ui
+                            let item_resp = ui
                                 .push_id((proj.provider as u8, &proj.id), |ui| {
                                     super::ProjectItem::new(
-                                        &title,
-                                        &desc,
+                                        &proj.title,
+                                        &proj.description,
                                         icon,
-                                        vec2(48.0, 48.0),
+                                        vec2(40.0, 40.0),
                                         selected,
                                     )
-                                    .show(ui)
+                                    .with_placeholder(placeholder_tex)
+                                    .with_checkbox(queued)
+                                    .with_installed(installed)
+                                    .with_multiline_description(true)
+                                    .with_sharp_selection(true)
+                                    .show_interactive(ui)
                                 })
                                 .inner;
-                            if row.clicked() && !selected {
+                            if item_resp.checkbox_clicked
+                                || item_resp.row.double_clicked()
+                                || item_resp.row.middle_clicked()
+                            {
+                                toggled_project = Some(proj.clone());
+                            } else if item_resp.row.clicked() && !selected {
                                 picked_project = Some(proj.clone());
                             }
-                            if ui.is_rect_visible(row.rect)
+                            if ui.is_rect_visible(item_resp.row.rect)
                                 && let Some(url) = &proj.icon_url
                                 && !self.icons.contains_key(url)
                             {
@@ -1188,7 +1627,8 @@ impl ResourceBrowserModal {
                     }
 
                     match &self.search_request {
-                        Request::Loading(_) => {
+                        Request::Loading(_) if self.projects.is_empty() => {
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(format!("Searching {}…", self.active_provider.label()));
@@ -1203,8 +1643,12 @@ impl ResourceBrowserModal {
                         Request::Ready(()) if self.projects.is_empty() => {
                             ui.label("No matching resources found.");
                         }
-                        Request::Ready(()) if self.next_offset.is_some() => {
-                            if ui.button("Load more").clicked() {
+                        Request::Ready(()) if !query_changed && self.next_offset.is_some() => {
+                            let (sentinel_rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 1.0),
+                                egui::Sense::hover(),
+                            );
+                            if !ui.is_sizing_pass() && ui.is_rect_visible(sentinel_rect) {
                                 fetch_next = true;
                             }
                         }
@@ -1223,80 +1667,79 @@ impl ResourceBrowserModal {
             );
         });
 
-        ui.add_space(4.0);
-        ui.allocate_ui_with_layout(vec2(pane_w, 50.0), Layout::top_down(Align::Min), |ui| {
-            ui.horizontal(|ui| {
-                match self.active_provider {
-                    ProviderTab::Modrinth => {
-                        egui::ComboBox::from_id_salt("res_mr_sort")
-                            .selected_text(self.mr_sort.label())
-                            .width(175.0)
-                            .truncate()
-                            .icon(super::browser_ui::combo_chevron_icon)
-                            .show_ui(ui, |ui| {
-                                for sort in PackSort::ALL {
-                                    ui.selectable_value(&mut self.mr_sort, sort, sort.label());
-                                }
-                            });
-                    }
-                    ProviderTab::CurseForge => {
-                        egui::ComboBox::from_id_salt("res_cf_sort")
-                            .selected_text(self.cf_sort.label())
-                            .width(175.0)
-                            .truncate()
-                            .icon(super::browser_ui::combo_chevron_icon)
-                            .show_ui(ui, |ui| {
-                                for sort in FlameSort::ALL {
-                                    ui.selectable_value(&mut self.cf_sort, sort, sort.label());
-                                }
-                            });
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let combo_w = (pane_w - 290.0).max(160.0);
-                    self.render_version_combo(ui, combo_w);
-                    ui.label("Version selected:");
-                });
-            });
+        // Keyboard navigation in pack list when search box does not have focus
+        if !search_has_focus
+            && matches!(self.review_state, ReviewModalState::Closed)
+            && !self.confirm_close
+            && !visible_projects.is_empty()
+        {
+            let cur_idx = self
+                .selection
+                .as_ref()
+                .and_then(|s| visible_projects.iter().position(|p| p.id == s.project.id));
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                let next = cur_idx.map_or(0, |idx| (idx + 1).min(visible_projects.len() - 1));
+                picked_project = Some(visible_projects[next].clone());
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                let prev = cur_idx.map_or(0, |idx| idx.saturating_sub(1));
+                picked_project = Some(visible_projects[prev].clone());
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                && let Some(sel) = &self.selection
+            {
+                toggled_project = Some(sel.project.clone());
+            }
+        }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let toggle_info = self.current_selected_version().map(|(proj, ver)| {
-                    let already = self
-                        .selected_downloads
-                        .iter()
-                        .position(|d| d.project.id == proj.id && d.provider == proj.provider);
-                    (proj.clone(), ver.clone(), already)
-                });
-                let singular = self.kind.display_name().trim_end_matches('s').to_ascii_lowercase();
-                match toggle_info {
-                    Some((proj, ver, existing_idx)) => {
-                        let label = if existing_idx.is_some() {
-                            format!("Deselect {singular} for download")
-                        } else {
-                            format!("Select {singular} for download")
-                        };
-                        if ui.button(label).clicked() {
-                            if let Some(idx) = existing_idx {
-                                self.selected_downloads.remove(idx);
-                            } else {
-                                self.selected_downloads.push(SelectedDownload {
-                                    provider: proj.provider,
-                                    project: proj,
-                                    version: ver,
-                                    target_folder: self.target_folder.clone(),
-                                    kind: self.kind,
-                                    enabled: true,
+        // Bottom ResourcePage gridLayout_4:
+        // Row 0: [sortByBox]  ...  "Version selected:" [versionSelectionBox]
+        // Row 1:                                       [resourceSelectionButton (matching width)]
+        ui.add_space(4.0);
+        let sort_w = 175.0_f32;
+        let label_w = 104.0_f32;
+        let combo_w = (pane_w - sort_w - label_w - 14.0).max(150.0);
+        ui.push_id("res_bottom_controls", |ui| {
+            ui.allocate_ui_with_layout(vec2(pane_w, 50.0), Layout::top_down(Align::Min), |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(22.0);
+                    match self.active_provider {
+                        ProviderTab::Modrinth => {
+                            egui::ComboBox::from_id_salt("res_mr_sort")
+                                .selected_text(self.mr_sort.label())
+                                .width(sort_w)
+                                .truncate()
+                                .icon(super::browser_ui::combo_chevron_icon)
+                                .show_ui(ui, |ui| {
+                                    for sort in PackSort::ALL {
+                                        ui.selectable_value(&mut self.mr_sort, sort, sort.label());
+                                    }
                                 });
-                            }
+                        }
+                        ProviderTab::CurseForge => {
+                            egui::ComboBox::from_id_salt("res_cf_sort")
+                                .selected_text(self.cf_sort.label())
+                                .width(sort_w)
+                                .truncate()
+                                .icon(super::browser_ui::combo_chevron_icon)
+                                .show_ui(ui, |ui| {
+                                    for sort in FlameSort::ALL {
+                                        ui.selectable_value(&mut self.cf_sort, sort, sort.label());
+                                    }
+                                });
                         }
                     }
-                    None => {
-                        ui.add_enabled(
-                            false,
-                            egui::Button::new(format!("Select {singular} for download")),
-                        );
-                    }
-                }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.render_version_combo(ui, combo_w);
+                        ui.label("Version selected:");
+                    });
+                });
+
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.set_height(22.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.render_selection_action_button(ui, combo_w);
+                    });
+                });
             });
         });
 
@@ -1324,13 +1767,13 @@ impl ResourceBrowserModal {
             });
         }
 
-        if self.filters_open {
+        if filters_visible {
             match self.active_provider {
                 ProviderTab::Modrinth if matches!(self.mr_categories, Request::Idle) => {
                     let pt = self.kind.modrinth_project_type().to_owned();
                     self.mr_categories = spawn_request(ctx, tx, move |id| {
                         let cats = modrinth::resource_categories(&pt)
-                            .map(|cs| cs.into_iter().map(|c| (c.clone(), c)).collect());
+                            .map(|cs| cs.into_iter().map(|c| (c.clone(), format_category_label(&c))).collect());
                         super::Event::ResourceBrowser(ResourceBrowserEvent::Categories(
                             id,
                             ProviderTab::Modrinth,
@@ -1355,24 +1798,42 @@ impl ResourceBrowserModal {
                 }
                 _ => {}
             }
+            if matches!(self.mc_version_catalog, Request::Idle) {
+                self.mc_version_catalog = spawn_request(ctx, tx, move |id| {
+                    let res = MetaClient::default().fetch_index("net.minecraft").map(|index| {
+                        index
+                            .versions
+                            .into_iter()
+                            .map(|v| (v.version, v.kind == "release"))
+                            .collect()
+                    });
+                    super::Event::ResourceBrowser(ResourceBrowserEvent::MinecraftVersions(id, res))
+                });
+            }
+        }
+
+        if old_filters != self.filters {
+            self.sync_selection_version_index();
         }
 
         let initial = self.submitted_query.is_none();
         if query_changed
-            || old_filters != self.filters
+            || old_filters.needs_remote_requery(&self.filters)
             || old_mr_sort != self.mr_sort
             || old_cf_sort != self.cf_sort
         {
             self.submitted_query = Some(self.search_query.clone());
             self.projects.clear();
+            self.project_sides.clear();
             self.icons.clear();
             self.selection = None;
+            self.pending_toggle = None;
             self.next_offset = None;
             self.search_request = Request::Idle;
             self.search_deadline = Some(
                 Instant::now()
                     + if initial
-                        || old_filters != self.filters
+                        || old_filters.needs_remote_requery(&self.filters)
                         || old_mr_sort != self.mr_sort
                         || old_cf_sort != self.cf_sort
                     {
@@ -1390,8 +1851,136 @@ impl ResourceBrowserModal {
         } else if fetch_next {
             let off = self.next_offset.unwrap_or(self.search_offset);
             self.start_search(ctx, tx, off);
+        } else if let Some(proj) = toggled_project {
+            self.handle_project_toggle(ctx, tx, proj);
         } else if let Some(proj) = picked_project {
             self.select_project(ctx, tx, proj);
+        }
+    }
+
+    fn is_project_installed(&self, proj: &UnifiedProject) -> bool {
+        self.installed_ids.contains(&proj.id) || self.installed_ids.contains(&proj.slug)
+    }
+
+    fn project_passes_local_filters(&self, proj: &UnifiedProject) -> bool {
+        if self.filters.hide_installed && self.is_project_installed(proj) {
+            return false;
+        }
+        if proj.provider == ProviderTab::Modrinth
+            && let Some(side_filter) = self.filters.side
+            && let Some((client_side, server_side)) =
+                self.project_sides.get(&(proj.provider, proj.id.clone()))
+        {
+            let client_ok = matches!(client_side.as_deref(), Some("required" | "optional"));
+            let server_ok = matches!(server_side.as_deref(), Some("required" | "optional"));
+            let matches_side = match side_filter {
+                ModSideFilter::ClientSide => client_ok || (!client_ok && !server_ok),
+                ModSideFilter::ServerSide => server_ok || (!client_ok && !server_ok),
+                ModSideFilter::UniversalSide => true,
+            };
+            if !matches_side {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn handle_project_toggle(
+        &mut self,
+        ctx: &Context,
+        tx: &mpsc::Sender<super::Event>,
+        proj: UnifiedProject,
+    ) {
+        if let Some(idx) = self
+            .selected_downloads
+            .iter()
+            .position(|d| d.project.id == proj.id && d.provider == proj.provider)
+        {
+            self.selected_downloads.remove(idx);
+            self.pending_toggle = None;
+            if self.selection.as_ref().is_none_or(|s| s.project.id != proj.id) {
+                self.select_project(ctx, tx, proj);
+            }
+            return;
+        }
+        let already_selected_with_versions = self.selection.as_ref().is_some_and(|s| {
+            s.project.id == proj.id && s.project.provider == proj.provider && s.versions.ready().is_some()
+        });
+        if already_selected_with_versions {
+            self.toggle_current_selection();
+        } else {
+            self.pending_toggle = Some((proj.provider, proj.id.clone()));
+            if self.selection.as_ref().is_none_or(|s| s.project.id != proj.id) {
+                self.select_project(ctx, tx, proj);
+            }
+        }
+    }
+
+    fn render_selection_action_button(&mut self, ui: &mut Ui, btn_w: f32) {
+        let singular = self.singular_name();
+        let state = match &self.selection {
+            None => SelectionButtonState::Disabled(format!("Select {singular} for download")),
+            Some(sel) => match &sel.versions {
+                Request::Idle | Request::Loading(_) => {
+                    SelectionButtonState::Disabled("Loading versions...".into())
+                }
+                Request::Failed(_) => {
+                    SelectionButtonState::Disabled("Cannot select invalid version :(".into())
+                }
+                Request::Ready(_) => {
+                    if let Some((proj, ver)) = self.current_selected_version() {
+                        let existing_idx = self
+                            .selected_downloads
+                            .iter()
+                            .position(|d| d.project.id == proj.id && d.provider == proj.provider);
+                        let label = if existing_idx.is_some() {
+                            format!("Deselect {singular} for download")
+                        } else {
+                            format!("Select {singular} for download")
+                        };
+                        SelectionButtonState::Ready {
+                            label,
+                            proj: proj.clone(),
+                            ver: ver.clone(),
+                            existing_idx,
+                        }
+                    } else {
+                        SelectionButtonState::Disabled("Cannot select invalid version :(".into())
+                    }
+                }
+            },
+        };
+        match state {
+            SelectionButtonState::Disabled(label) => {
+                ui.add_enabled(
+                    false,
+                    egui::Button::new(label).min_size(vec2(btn_w, 22.0)),
+                );
+            }
+            SelectionButtonState::Ready {
+                label,
+                proj,
+                ver,
+                existing_idx,
+            } => {
+                if ui
+                    .add_sized([btn_w, 22.0], egui::Button::new(label))
+                    .clicked()
+                {
+                    if let Some(idx) = existing_idx {
+                        self.selected_downloads.remove(idx);
+                    } else {
+                        self.selected_downloads.push(SelectedDownload {
+                            provider: proj.provider,
+                            project: proj,
+                            version: ver,
+                            target_folder: self.target_folder.clone(),
+                            kind: self.kind,
+                            enabled: true,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1457,91 +2046,229 @@ impl ResourceBrowserModal {
         action
     }
 
-    fn render_filter_panel(&mut self, ui: &mut Ui, override_loaders_pref: &mut bool) {
-        ui.label("Minecraft version");
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut self.filters.mc_version_input)
-                .hint_text("Any version")
-                .desired_width(ui.available_width()),
-        );
-        if resp.lost_focus() {
-            self.filters.mc_versions = self
-                .filters
-                .mc_version_input
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect();
-        }
-        if self.kind.is_mod_like() {
-            ui.separator();
-            if ui
-                .checkbox(&mut self.filters.override_loaders, "Override Mod Loaders")
-                .changed()
-            {
-                *override_loaders_pref = self.filters.override_loaders;
-                if !self.filters.override_loaders {
-                    self.filters.loaders = self.instance_loaders.clone();
+    fn render_filter_panel(&mut self, ui: &mut Ui) {
+        let is_mr = self.active_provider == ProviderTab::Modrinth;
+
+        // 1. Categories
+        super::widgets::settings_group_box(ui, "Categories", |ui| {
+            let cat_req = match self.active_provider {
+                ProviderTab::Modrinth => &self.mr_categories,
+                ProviderTab::CurseForge => &self.cf_categories,
+            };
+            match cat_req {
+                Request::Idle => {
+                    ui.label("Loading categories…");
+                }
+                Request::Loading(_) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading…");
+                    });
+                }
+                Request::Failed(err) => {
+                    ui.label(err);
+                }
+                Request::Ready(cats) => {
+                    let cats = cats.clone();
+                    let target = if is_mr {
+                        &mut self.filters.categories
+                    } else {
+                        &mut self.filters.cf_categories
+                    };
+                    for (key, name) in cats {
+                        toggle_prism_filter(ui, target, &name, &key);
+                    }
                 }
             }
-            ui.add_enabled_ui(self.filters.override_loaders || self.instance_loaders.is_empty(), |ui| {
-                for (label, key) in [
-                    ("Fabric", "fabric"),
-                    ("Forge", "forge"),
-                    ("NeoForge", "neoforge"),
-                    ("Quilt", "quilt"),
-                ] {
-                    super::modpack_browser::toggle_filter(
+        });
+
+        ui.add_space(4.0);
+
+        // 2. Loaders
+        super::widgets::settings_group_box(ui, "Loaders", |ui| {
+            for (label, key) in [
+                ("NeoForge", "neoforge"),
+                ("Forge", "forge"),
+                ("Fabric", "fabric"),
+                ("Quilt", "quilt"),
+            ] {
+                toggle_prism_filter(ui, &mut self.filters.loaders, label, key);
+            }
+            if is_mr {
+                if !self.loaders_expanded {
+                    if ui
+                        .add_sized([ui.available_width(), 22.0], egui::Button::new("Show More"))
+                        .clicked()
+                    {
+                        self.loaders_expanded = true;
+                    }
+                } else {
+                    for (label, key) in [
+                        ("LiteLoader", "liteloader"),
+                        ("Babric", "babric"),
+                        ("BTA (Babric)", "bta-babric"),
+                        ("Legacy Fabric", "legacy-fabric"),
+                        ("Ornithe", "ornithe"),
+                        ("Rift", "rift"),
+                    ] {
+                        toggle_prism_filter(ui, &mut self.filters.loaders, label, key);
+                    }
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // 3. Versions
+        super::widgets::settings_group_box(ui, "Versions", |ui| {
+            let mut version_choices: Vec<String> = match &self.mc_version_catalog {
+                Request::Ready(list) => list
+                    .iter()
+                    .filter(|(_, is_rel)| self.show_all_mc_versions || !is_mr || *is_rel)
+                    .map(|(v, _)| v.clone())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if !self.instance_mc_version.is_empty()
+                && !version_choices.iter().any(|v| v == &self.instance_mc_version)
+            {
+                version_choices.insert(0, self.instance_mc_version.clone());
+            }
+
+            if is_mr {
+                super::widgets::prism_checkbox(
+                    ui,
+                    &mut self.show_all_mc_versions,
+                    "Show all versions",
+                );
+                let combo_label = if self.filters.mc_versions.is_empty() {
+                    "All Versions".to_owned()
+                } else {
+                    self.filters.mc_versions.join(", ")
+                };
+                egui::ComboBox::from_id_salt("mod_filter_mr_versions")
+                    .selected_text(combo_label)
+                    .width(ui.available_width())
+                    .truncate()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .icon(super::browser_ui::combo_chevron_icon)
+                    .show_ui(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            if version_choices.is_empty() {
+                                ui.label("Loading versions…");
+                            } else {
+                                for ver in &version_choices {
+                                    let mut checked =
+                                        self.filters.mc_versions.iter().any(|v| v == ver);
+                                    if super::widgets::prism_checkbox(ui, &mut checked, ver).changed()
+                                    {
+                                        if checked {
+                                            if !self.filters.mc_versions.contains(ver) {
+                                                self.filters.mc_versions.push(ver.clone());
+                                            }
+                                        } else {
+                                            self.filters.mc_versions.retain(|v| v != ver);
+                                        }
+                                        self.filters.mc_version_input =
+                                            self.filters.mc_versions.join(" ");
+                                    }
+                                }
+                            }
+                        });
+                    });
+            } else {
+                let current = self
+                    .filters
+                    .mc_versions
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "All Versions".to_owned());
+                egui::ComboBox::from_id_salt("mod_filter_cf_version")
+                    .selected_text(current)
+                    .width(ui.available_width())
+                    .truncate()
+                    .icon(super::browser_ui::combo_chevron_icon)
+                    .show_ui(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            if ui
+                                .selectable_label(self.filters.mc_versions.is_empty(), "All Versions")
+                                .clicked()
+                            {
+                                self.filters.mc_versions.clear();
+                                self.filters.mc_version_input.clear();
+                            }
+                            for ver in &version_choices {
+                                let is_cur =
+                                    self.filters.mc_versions.first().is_some_and(|v| v == ver);
+                                if ui.selectable_label(is_cur, ver).clicked() {
+                                    self.filters.mc_versions = vec![ver.clone()];
+                                    self.filters.mc_version_input = ver.clone();
+                                }
+                            }
+                        });
+                    });
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // 4. Environments (Modrinth only)
+        if is_mr {
+            super::widgets::settings_group_box(ui, "Environments", |ui| {
+                let mut client = matches!(
+                    self.filters.side,
+                    Some(ModSideFilter::ClientSide | ModSideFilter::UniversalSide)
+                );
+                let mut server = matches!(
+                    self.filters.side,
+                    Some(ModSideFilter::ServerSide | ModSideFilter::UniversalSide)
+                );
+                let c_changed = super::widgets::prism_checkbox(ui, &mut client, "Client").changed();
+                let s_changed = super::widgets::prism_checkbox(ui, &mut server, "Server").changed();
+                if c_changed || s_changed {
+                    self.filters.side = match (client, server) {
+                        (true, false) => Some(ModSideFilter::ClientSide),
+                        (false, true) => Some(ModSideFilter::ServerSide),
+                        (true, true) => Some(ModSideFilter::UniversalSide),
+                        (false, false) => None,
+                    };
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        // 5. Hide installed & Open source
+        super::widgets::prism_checkbox(ui, &mut self.filters.hide_installed, "Hide installed items");
+        if is_mr {
+            super::widgets::prism_checkbox(ui, &mut self.filters.open_source, "Open source only");
+        }
+        ui.add_space(4.0);
+
+        // 6. Release type
+        super::widgets::settings_group_box(ui, "Release type", |ui| {
+            for (label, key) in [
+                ("Release", "Release"),
+                ("Beta", "Beta"),
+                ("Alpha", "Alpha"),
+                ("Unknown", "Unknown"),
+            ] {
+                toggle_prism_filter(ui, &mut self.filters.release_types, label, key);
+            }
+        });
+
+        // 7. Advanced exclusions (Modrinth disclosures)
+        if is_mr {
+            ui.add_space(4.0);
+            super::widgets::settings_group_box(ui, "Advanced exclusions", |ui| {
+                for (label, key) in MODRINTH_DISCLOSURES {
+                    toggle_prism_filter(
                         ui,
-                        &mut self.filters.loaders,
+                        &mut self.filters.exclude_disclosures,
                         label,
                         key,
                     );
                 }
             });
-        }
-        ui.separator();
-        ui.label("Release type");
-        for (label, key) in [
-            ("Release", "Release"),
-            ("Beta", "Beta"),
-            ("Alpha", "Alpha"),
-        ] {
-            super::modpack_browser::toggle_filter(ui, &mut self.filters.release_types, label, key);
-        }
-        ui.separator();
-        ui.checkbox(&mut self.filters.hide_installed, "Hide already installed");
-        if self.active_provider == ProviderTab::Modrinth {
-            ui.checkbox(&mut self.filters.open_source, "Open source only");
-        }
-        ui.separator();
-        ui.label("Categories");
-        let cat_req = match self.active_provider {
-            ProviderTab::Modrinth => &self.mr_categories,
-            ProviderTab::CurseForge => &self.cf_categories,
-        };
-        match cat_req {
-            Request::Idle => {
-                ui.label("Opening categories…");
-            }
-            Request::Loading(_) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Loading…");
-                });
-            }
-            Request::Failed(err) => {
-                ui.label(err);
-            }
-            Request::Ready(cats) => {
-                for (key, name) in cats {
-                    super::modpack_browser::toggle_filter(
-                        ui,
-                        &mut self.filters.categories,
-                        name,
-                        key,
-                    );
-                }
-            }
         }
     }
 
@@ -1550,7 +2277,10 @@ impl ResourceBrowserModal {
             return;
         };
         if let Request::Failed(err) = &sel.details {
-            ui.colored_label(ui.visuals().error_fg_color, format!("Failed to load details: {err}"));
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Failed to load details: {err}"),
+            );
             ui.separator();
         }
         if let Some(details) = sel.details.ready() {
@@ -1559,27 +2289,73 @@ impl ResourceBrowserModal {
             } else {
                 ui.strong(&details.title);
             }
-            if !details.author.is_empty() {
-                ui.label(format!("by {}", details.author));
+            let fallback_authors;
+            let authors: &[(String, Option<String>)] =
+                if details.authors.is_empty() && !sel.project.author.is_empty() {
+                    let url = (sel.project.provider == ProviderTab::Modrinth)
+                        .then(|| format!("https://modrinth.com/user/{}", sel.project.author));
+                    fallback_authors = vec![(sel.project.author.clone(), url)];
+                    &fallback_authors
+                } else {
+                    &details.authors
+                };
+            if !authors.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label("by ");
+                    for (idx, (name, url)) in authors.iter().enumerate() {
+                        if idx > 0 {
+                            ui.label(", ");
+                        }
+                        if let Some(url) = url {
+                            ui.hyperlink_to(name, url);
+                        } else {
+                            ui.label(name);
+                        }
+                    }
+                });
             }
             if details.archived {
-                ui.label(RichText::new("This project has been archived.").strong());
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "This project has been archived. It will not receive any further updates unless the author decides to unarchive the project.",
+                    )
+                    .strong(),
+                );
             }
-            let links: Vec<(&str, &String)> = [
+            if !details.donations.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label("Donate information: ");
+                    for (idx, (platform, url)) in details.donations.iter().enumerate() {
+                        if idx > 0 {
+                            ui.label(", ");
+                        }
+                        ui.hyperlink_to(platform, url);
+                    }
+                });
+            }
+            let ext_links: Vec<(&str, &String)> = [
                 ("Issues", &details.issues_url),
                 ("Wiki", &details.wiki_url),
-                ("Source", &details.source_url),
+                ("Source code", &details.source_url),
                 ("Discord", &details.discord_url),
             ]
             .into_iter()
             .filter_map(|(k, v)| v.as_ref().map(|u| (k, u)))
             .collect();
-            if !links.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    for (label, url) in links {
-                        ui.hyperlink_to(label, url);
-                    }
-                });
+            if !ext_links.is_empty() {
+                ui.add_space(4.0);
+                ui.label("External links:");
+                for (label, url) in ext_links {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.label(format!("- {label}: "));
+                        ui.hyperlink_to(url, url);
+                    });
+                }
             }
             ui.separator();
             super::rich_text::render(ui, &details.body);
@@ -1590,7 +2366,18 @@ impl ResourceBrowserModal {
                 ui.strong(&sel.project.title);
             }
             if !sel.project.author.is_empty() {
-                ui.label(format!("by {}", sel.project.author));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label("by ");
+                    if sel.project.provider == ProviderTab::Modrinth {
+                        ui.hyperlink_to(
+                            &sel.project.author,
+                            format!("https://modrinth.com/user/{}", sel.project.author),
+                        );
+                    } else {
+                        ui.label(&sel.project.author);
+                    }
+                });
             }
             ui.separator();
             ui.label(&sel.project.description);
@@ -1612,8 +2399,22 @@ impl ResourceBrowserModal {
                 .find(|d| d.project.id == sel.project.id && d.provider == sel.project.provider)
                 .map(|d| d.version.id.clone())
         });
+        let filtered_indices: Vec<usize> = match &self.selection {
+            Some(sel) => match &sel.versions {
+                Request::Ready(vs) => vs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| self.version_matches_filters(v))
+                    .map(|(idx, _)| idx)
+                    .collect(),
+                _ => Vec::new(),
+            },
+            None => {
+                super::browser_ui::disabled_version_combo(ui, "res_versions_empty", "", combo_w);
+                return;
+            }
+        };
         let Some(sel) = &mut self.selection else {
-            super::browser_ui::disabled_version_combo(ui, "res_versions_empty", "", combo_w);
             return;
         };
         let label = match &sel.versions {
@@ -1635,179 +2436,531 @@ impl ResourceBrowserModal {
                 return;
             }
             Request::Ready(vs) => {
-                if let Some(v) = vs.get(sel.version_index) {
+                if let Some(idx) = sel.version_index
+                    && let Some(v) = vs.get(idx)
+                {
                     let is_inst = changing_id.as_deref() == Some(v.id.as_str())
                         || (changing_sha512.is_some() && v.sha512 == changing_sha512);
                     let is_sel = queued_ver_id.as_deref() == Some(v.id.as_str());
                     v.display_label(is_inst, is_sel)
                 } else {
-                    "No matching versions".into()
+                    "No valid version found.".into()
                 }
             }
         };
+        let prev_idx = sel.version_index;
+        let mut updated_selected: Option<(ProviderTab, String, UnifiedVersion)> = None;
         if let Request::Ready(vs) = &sel.versions {
-            egui::ComboBox::from_id_salt("res_versions_combo")
-                .selected_text(label)
-                .width(combo_w)
-                .truncate()
-                .icon(super::browser_ui::combo_chevron_icon)
-                .show_ui(ui, |ui| {
-                    for (idx, v) in vs.iter().enumerate() {
-                        let is_inst = changing_id.as_deref() == Some(v.id.as_str())
-                            || (changing_sha512.is_some() && v.sha512 == changing_sha512);
-                        let is_sel = queued_ver_id.as_deref() == Some(v.id.as_str());
-                        ui.selectable_value(
-                            &mut sel.version_index,
-                            idx,
-                            v.display_label(is_inst, is_sel),
-                        );
-                    }
-                });
+            if filtered_indices.is_empty() {
+                super::browser_ui::disabled_version_combo(
+                    ui,
+                    "res_versions_none",
+                    "No valid version found.",
+                    combo_w,
+                );
+            } else {
+                egui::ComboBox::from_id_salt("res_versions_combo")
+                    .selected_text(label)
+                    .width(combo_w)
+                    .truncate()
+                    .icon(super::browser_ui::combo_chevron_icon)
+                    .show_ui(ui, |ui| {
+                        for &idx in &filtered_indices {
+                            let v = &vs[idx];
+                            let is_inst = changing_id.as_deref() == Some(v.id.as_str())
+                                || (changing_sha512.is_some() && v.sha512 == changing_sha512);
+                            let is_sel = queued_ver_id.as_deref() == Some(v.id.as_str());
+                            ui.selectable_value(
+                                &mut sel.version_index,
+                                Some(idx),
+                                v.display_label(is_inst, is_sel),
+                            );
+                        }
+                    });
+                if sel.version_index != prev_idx
+                    && let Some(new_idx) = sel.version_index
+                    && let Some(ver) = vs.get(new_idx)
+                {
+                    updated_selected =
+                        Some((sel.project.provider, sel.project.id.clone(), ver.clone()));
+                }
+            }
+        }
+        if let Some((provider, project_id, new_ver)) = updated_selected
+            && let Some(queued) = self
+                .selected_downloads
+                .iter_mut()
+                .find(|d| d.project.provider == provider && d.project.id == project_id)
+        {
+            queued.version = new_ver;
         }
     }
 
     fn current_selected_version(&self) -> Option<(&UnifiedProject, &UnifiedVersion)> {
         let sel = self.selection.as_ref()?;
-        let ver = sel.versions.ready()?.get(sel.version_index)?;
+        let idx = sel.version_index?;
+        let ver = sel.versions.ready()?.get(idx)?;
         Some((&sel.project, ver))
     }
 
-    fn show_review_step(
+    fn show_dep_resolve_modal(
         &mut self,
-        ui: &mut Ui,
         ctx: &Context,
-        tx: &mpsc::Sender<super::Event>,
-        mod_dependencies_disabled: bool,
-    ) -> BrowserAction {
-        let kind_name = self.kind.display_name().to_lowercase();
-        ui.label(format!("You're about to download the following {kind_name}:"));
-        ui.add_space(4.0);
-
-        let cols = [
-            widgets::DataTableColumn {
-                id: "sel",
-                title: "",
-                sizing: widgets::ColumnSizing::Fixed(26.0),
-                sortable: false,
-                tooltip: None,
-            },
-            widgets::DataTableColumn {
-                id: "name",
-                title: "Name",
-                sizing: widgets::ColumnSizing::Stretch { min: 140.0 },
-                sortable: false,
-                tooltip: None,
-            },
-            widgets::DataTableColumn {
-                id: "file",
-                title: "Filename",
-                sizing: widgets::ColumnSizing::Stretch { min: 120.0 },
-                sortable: false,
-                tooltip: None,
-            },
-            widgets::DataTableColumn {
-                id: "prov",
-                title: "Provider",
-                sizing: widgets::ColumnSizing::Fixed(84.0),
-                sortable: false,
-                tooltip: None,
-            },
-            widgets::DataTableColumn {
-                id: "type",
-                title: "Type",
-                sizing: widgets::ColumnSizing::Fixed(64.0),
-                sortable: false,
-                tooltip: None,
-            },
-            widgets::DataTableColumn {
-                id: "ver",
-                title: "Version",
-                sizing: widgets::ColumnSizing::Fixed(90.0),
-                sortable: false,
-                tooltip: None,
-            },
-        ];
-        let mut dummy_sort = None;
-        let rows = &mut self.selected_downloads;
-        widgets::data_table_frame(
-            ui,
-            "res_review_download_table",
-            ui.available_width(),
-            (ui.available_height() - 62.0).max(120.0),
-            &cols,
-            &mut dummy_sort,
-            Some("No resources selected."),
-            rows.len(),
-            None,
-            |ui, row_idx, widths, _row_w| {
-                let Some(item) = rows.get_mut(row_idx) else {
-                    return;
-                };
-                let row_h = 22.0;
-                ui.allocate_ui_with_layout(vec2(ui.available_width(), row_h), Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.allocate_ui_with_layout(vec2(widths[0], row_h), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                        ui.checkbox(&mut item.enabled, "");
-                    });
-                    ui.allocate_ui_with_layout(vec2(widths[1], row_h), Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(&item.project.title).truncate());
-                    });
-                    ui.allocate_ui_with_layout(vec2(widths[2], row_h), Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(&item.version.filename).truncate());
-                    });
-                    ui.allocate_ui_with_layout(vec2(widths[3], row_h), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(item.provider.label());
-                    });
-                    ui.allocate_ui_with_layout(vec2(widths[4], row_h), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(&item.version.version_type);
-                    });
-                    ui.allocate_ui_with_layout(vec2(widths[5], row_h), Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(&item.version.version_number).truncate());
-                    });
-                });
-            },
-        );
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Only resources with a check will be downloaded!").weak());
+        base_items: &[SelectedDownload],
+        cancel: &Arc<AtomicBool>,
+    ) {
+        let mut skip = false;
+        let mut abort = false;
+        let modal = egui::Modal::new(Id::new("resource_dep_resolve_modal")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.label(RichText::new("Download dependencies").strong());
+            ui.separator();
+            ui.label("Searching for dependencies...");
+            ui.add_space(6.0);
+            paint_indeterminate_progress(ui, ctx, 356.0, 6.0);
+            ui.add_space(8.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Cancel").clicked() {
-                    self.review_step = false;
+                    abort = true;
                 }
-                let checked_count = self.selected_downloads.iter().filter(|d| d.enabled).count();
-                if ui
-                    .add_enabled(checked_count > 0, egui::Button::new("OK"))
-                    .clicked()
-                {
-                    let req_id = self.download_request_id.wrapping_add(1);
-                    self.download_request_id = req_id;
-                    self.downloading = true;
-                    let selected: Vec<SelectedDownload> = self
-                        .selected_downloads
-                        .iter()
-                        .filter(|d| d.enabled)
-                        .cloned()
-                        .collect();
-                    let mc_ver = self.instance_mc_version.clone();
-                    let loaders = self.instance_loaders.clone();
-                    let resolve_deps = !mod_dependencies_disabled && self.kind.is_mod_like();
-                    spawn_download_batch(
-                        ctx,
-                        tx,
-                        req_id,
-                        selected,
-                        mc_ver,
-                        loaders,
-                        resolve_deps,
-                        self.installed_ids.clone(),
-                        self.flame_client.clone(),
-                    );
+                if ui.button("Skip").clicked() {
+                    skip = true;
                 }
             });
         });
-        BrowserAction::KeepOpen
+        if skip {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.review_state = ReviewModalState::Confirming {
+                items: build_review_items(base_items, Vec::new()),
+                warnings: Vec::new(),
+                roots_expanded: true,
+                show_deps: true,
+            };
+            self.review_step = true;
+        } else if abort || widgets::dialog_escape(ctx, &modal) {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.review_state = ReviewModalState::Closed;
+            self.review_step = false;
+        }
     }
+
+    fn show_review_modal(&mut self, ctx: &Context, tx: &mpsc::Sender<super::Event>) {
+        let ReviewModalState::Confirming {
+            mut items,
+            warnings,
+            mut roots_expanded,
+            mut show_deps,
+        } = std::mem::take(&mut self.review_state)
+        else {
+            return;
+        };
+
+        let plural = self.plural_name();
+        let screen = ctx.screen_rect().size();
+        let dlg_w = (screen.x * 0.72).clamp(520.0, 780.0);
+        let dlg_h = (screen.y * 0.72).clamp(380.0, 560.0);
+
+        let mut close_review = false;
+        let mut confirm_ok = false;
+
+        let modal = egui::Modal::new(Id::new("resource_review_modal")).show(ctx, |ui| {
+            ui.set_width(dlg_w);
+            ui.set_height(dlg_h);
+            ui.horizontal(|ui| {
+                ui.set_height(22.0);
+                ui.label(
+                    RichText::new(format!("Confirm {plural} to download"))
+                        .size(13.5)
+                        .strong(),
+                );
+            });
+            ui.separator();
+            ui.label(format!("You're about to download the following {plural}:"));
+            ui.add_space(4.0);
+
+            if !warnings.is_empty() {
+                egui::Frame::new()
+                    .fill(ui.visuals().faint_bg_color)
+                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        for w in &warnings {
+                            ui.colored_label(ui.visuals().warn_fg_color, w);
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+
+            let has_deps = items.iter().any(|i| !i.required_by.is_empty());
+            let tree_h = (dlg_h - 118.0 - if warnings.is_empty() { 0.0 } else { 42.0 }).max(160.0);
+            let (base_bg, _) = super::Launcher::prism_base_colors(ui.visuals());
+            egui::Frame::new()
+                .fill(base_bg)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(0.0)
+                .inner_margin(Margin::same(4))
+                .show(ui, |ui| {
+                    ui.set_min_width(dlg_w - 10.0);
+                    ui.set_min_height(tree_h);
+                    egui::ScrollArea::vertical()
+                        .id_salt("review_msg_tree_scroll")
+                        .max_height(tree_h)
+                        .show(ui, |ui| {
+                            let root_arrow = if roots_expanded { "▼" } else { "▶" };
+                            if ui
+                                .selectable_label(false, RichText::new(format!("{root_arrow} Resources")).strong())
+                                .clicked()
+                            {
+                                roots_expanded = !roots_expanded;
+                            }
+                            if roots_expanded {
+                                ui.indent("review_tree_root", |ui| {
+                                    for (idx, item) in items.iter_mut().enumerate() {
+                                        if !item.required_by.is_empty() && !show_deps {
+                                            continue;
+                                        }
+                                        ui.push_id(idx, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let arrow = if item.expanded { "▼" } else { "▶" };
+                                                if ui.small_button(arrow).clicked() {
+                                                    item.expanded = !item.expanded;
+                                                }
+                                                let cb = super::widgets::prism_checkbox(
+                                                    ui,
+                                                    &mut item.download.enabled,
+                                                    &item.download.project.title,
+                                                );
+                                                if item.maybe_installed {
+                                                    let warn_lbl = ui.label(
+                                                        RichText::new("⚠")
+                                                            .color(ui.visuals().warn_fg_color),
+                                                    );
+                                                    let tip = "Mod was disabled as it may be already installed.";
+                                                    cb.on_hover_text(tip);
+                                                    warn_lbl.on_hover_text(tip);
+                                                }
+                                            });
+                                            if item.expanded {
+                                                ui.indent(("review_item_children", idx), |ui| {
+                                                    ui.label(format!(
+                                                        "Filename: {}",
+                                                        item.download.version.filename
+                                                    ));
+                                                    ui.label(format!(
+                                                        "Provider: {}",
+                                                        item.download.provider.label()
+                                                    ));
+                                                    if !item.required_by.is_empty() {
+                                                        ui.label(format!(
+                                                            "Required by: {}",
+                                                            item.required_by.join(", ")
+                                                        ));
+                                                    }
+                                                    ui.label(format!(
+                                                        "Version Type: {}",
+                                                        item.download.version.version_type
+                                                    ));
+                                                });
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if has_deps && ui.button("Toggle Dependencies").clicked() {
+                    show_deps = !show_deps;
+                    for item in &mut items {
+                        if !item.required_by.is_empty() {
+                            item.download.enabled = show_deps;
+                        }
+                    }
+                }
+                ui.label(RichText::new(format!("Only {plural} with a check will be downloaded!")).weak());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        close_review = true;
+                    }
+                    let checked_count = items.iter().filter(|d| d.download.enabled).count();
+                    if ui
+                        .add_enabled(checked_count > 0, egui::Button::new("OK"))
+                        .clicked()
+                    {
+                        confirm_ok = true;
+                    }
+                });
+            });
+        });
+
+        if close_review || widgets::dialog_escape(ctx, &modal) {
+            self.review_state = ReviewModalState::Closed;
+            self.review_step = false;
+            return;
+        }
+
+        if confirm_ok {
+            let req_id = self.download_request_id.wrapping_add(1);
+            self.download_request_id = req_id;
+            self.downloading = true;
+            self.review_state = ReviewModalState::Closed;
+            self.review_step = false;
+            let selected: Vec<SelectedDownload> = items
+                .into_iter()
+                .filter(|d| d.download.enabled)
+                .map(|d| d.download)
+                .collect();
+            spawn_download_batch(
+                ctx,
+                tx,
+                req_id,
+                selected,
+                self.instance_mc_version.clone(),
+                self.instance_loaders.clone(),
+                false,
+                self.installed_ids.clone(),
+                self.flame_client.clone(),
+            );
+            return;
+        }
+
+        self.review_state = ReviewModalState::Confirming {
+            items,
+            warnings,
+            roots_expanded,
+            show_deps,
+        };
+    }
+}
+
+enum SelectionButtonState {
+    Disabled(String),
+    Ready {
+        label: String,
+        proj: UnifiedProject,
+        ver: UnifiedVersion,
+        existing_idx: Option<usize>,
+    },
+}
+
+const MODRINTH_DISCLOSURES: &[(&str, &str)] = &[
+    ("AI content", "ai_content"),
+    ("AI content (code)", "ai_content_code"),
+    ("AI content (assets)", "ai_content_assets"),
+    ("AI content (text)", "ai_content_text"),
+    ("AI content (functionality)", "ai_content_functionality"),
+    ("Advertisements", "advertisements"),
+    ("Epilepsy triggers", "epilepsy_triggers"),
+    ("System interactions", "system_interactions"),
+    ("Telemetry", "telemetry"),
+    ("Telemetry (opt-in)", "telemetry_opt_in"),
+    ("Telemetry (opt-out)", "telemetry_opt_out"),
+    ("Telemetry (always active)", "telemetry_always_active"),
+    ("Derivative work", "derivative_work"),
+    ("Paid features", "paid_features"),
+    ("Archived", "archived"),
+];
+
+impl ResourceBrowserFilters {
+    fn needs_remote_requery(&self, other: &Self) -> bool {
+        self.mc_versions != other.mc_versions
+            || self.loaders != other.loaders
+            || self.categories != other.categories
+            || self.cf_categories != other.cf_categories
+            || self.side != other.side
+            || self.exclude_disclosures != other.exclude_disclosures
+            || self.open_source != other.open_source
+    }
+}
+
+fn format_category_label(raw: &str) -> String {
+    raw.split(['-', '_'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut s = first.to_uppercase().to_string();
+                    s.push_str(chars.as_str());
+                    s
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn toggle_prism_filter(ui: &mut Ui, list: &mut Vec<String>, label: &str, key: &str) {
+    let mut checked = list.iter().any(|entry| entry.eq_ignore_ascii_case(key));
+    if super::widgets::prism_checkbox(ui, &mut checked, label).changed() {
+        if checked {
+            if !list.iter().any(|entry| entry.eq_ignore_ascii_case(key)) {
+                list.push(key.to_owned());
+            }
+        } else {
+            list.retain(|entry| !entry.eq_ignore_ascii_case(key));
+        }
+    }
+}
+
+fn paint_indeterminate_progress(ui: &mut Ui, ctx: &Context, width: f32, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width.max(40.0), height), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let (hi_bg, _) = super::Launcher::prism_highlight_colors(ui.visuals());
+        painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+        let t = (ctx.input(|i| i.time) % 1.4) as f32 / 1.4;
+        let pill_w = (rect.width() * 0.28).clamp(32.0, 120.0);
+        let x0 = rect.min.x - pill_w + (rect.width() + pill_w) * t;
+        let pill = Rect::from_min_max(
+            pos2(x0.max(rect.min.x), rect.min.y),
+            pos2((x0 + pill_w).min(rect.max.x), rect.max.y),
+        );
+        if pill.width() > 1.0 {
+            painter.rect_filled(pill, 2.0, hi_bg);
+        }
+        painter.rect_stroke(
+            rect,
+            2.0,
+            Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
+            StrokeKind::Inside,
+        );
+        ctx.request_repaint();
+    }
+}
+
+fn build_review_items(
+    base_items: &[SelectedDownload],
+    deps: Vec<ReviewItem>,
+) -> Vec<ReviewItem> {
+    let mut out: Vec<ReviewItem> = base_items
+        .iter()
+        .cloned()
+        .map(|download| ReviewItem {
+            download,
+            required_by: Vec::new(),
+            maybe_installed: false,
+            expanded: true,
+        })
+        .collect();
+    out.extend(deps);
+    out.sort_by(|a, b| {
+        a.download
+            .project
+            .title
+            .to_lowercase()
+            .cmp(&b.download.project.title.to_lowercase())
+    });
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_resolve_review_dependencies(
+    ctx: &Context,
+    tx: &mpsc::Sender<super::Event>,
+    req_id: u64,
+    base_items: Vec<SelectedDownload>,
+    mc_version: String,
+    loaders: Vec<String>,
+    installed_ids: HashSet<String>,
+    cancel: Arc<AtomicBool>,
+) {
+    let (ctx, tx) = (ctx.clone(), tx.clone());
+    thread::spawn(move || {
+        let mut seen: HashSet<String> = installed_ids.clone();
+        for item in &base_items {
+            seen.insert(item.project.id.clone());
+        }
+        let filters = PackFilters {
+            loaders,
+            minecraft_versions: if mc_version.is_empty() {
+                Vec::new()
+            } else {
+                vec![mc_version.clone()]
+            },
+            ..Default::default()
+        };
+        let Some(first_folder) = base_items.first().map(|i| i.target_folder.clone()) else {
+            return;
+        };
+        let first_kind = base_items.first().map(|i| i.kind).unwrap_or(ResourceKind::Mods);
+
+        let mut needed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for item in &base_items {
+            if item.provider != ProviderTab::Modrinth {
+                continue;
+            }
+            for dep in &item.version.dependencies {
+                if dep.dep_type != "required" {
+                    continue;
+                }
+                if let Some(pid) = dep.project_id.as_deref()
+                    && !seen.contains(pid)
+                {
+                    needed
+                        .entry(pid.to_owned())
+                        .or_default()
+                        .push(item.project.title.clone());
+                }
+            }
+        }
+
+        let mut deps = Vec::new();
+        let mut warnings = Vec::new();
+        for (dep_pid, req_by) in needed {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            if !seen.insert(dep_pid.clone()) {
+                continue;
+            }
+            let proj = match modrinth::pack_details(&dep_pid) {
+                Ok(p) => UnifiedProject::from_modrinth(p, first_kind.modrinth_project_type()),
+                Err(err) => {
+                    warnings.push(format!(
+                        "Dependency {dep_pid} (required by {}): {err:#}",
+                        req_by.join(", ")
+                    ));
+                    continue;
+                }
+            };
+            match modrinth::pack_versions(&dep_pid, &filters) {
+                Ok(vs) if !vs.is_empty() => {
+                    let maybe_installed =
+                        installed_ids.contains(&proj.id) || installed_ids.contains(&proj.slug);
+                    deps.push(ReviewItem {
+                        download: SelectedDownload {
+                            provider: ProviderTab::Modrinth,
+                            project: proj,
+                            version: UnifiedVersion::from_modrinth(vs.into_iter().next().unwrap()),
+                            target_folder: first_folder.clone(),
+                            kind: first_kind,
+                            enabled: !maybe_installed,
+                        },
+                        required_by: req_by,
+                        maybe_installed,
+                        expanded: true,
+                    });
+                }
+                _ => warnings.push(format!(
+                    "Could not find compatible dependency {} for Minecraft {}",
+                    proj.title, mc_version
+                )),
+            }
+        }
+
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let items = build_review_items(&base_items, deps);
+        let _ = tx.send(super::Event::ResourceBrowser(
+            ResourceBrowserEvent::DependenciesResolved(req_id, items, warnings),
+        ));
+        ctx.request_repaint();
+    });
 }
 
 pub(in crate::ui) enum BrowserAction {

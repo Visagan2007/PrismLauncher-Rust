@@ -1,4 +1,5 @@
 use super::*;
+use crate::build_config::{APP_DISPLAY_NAME, PROJECT_REPOSITORY};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum AboutTab {
@@ -82,6 +83,7 @@ pub(super) enum MessageContinuation {
     KillMinecraft,
     OpenAccounts,
     ProceedLaunch(Box<PendingLaunch>),
+    OpenUpdateRelease(String),
     RenameInstanceFolder { instance: Instance, target_id: String },
 }
 
@@ -108,6 +110,9 @@ pub(super) enum Dialog {
     About(AboutTab),
     Export(PackExportForm),
     Skins(Box<SkinManageState>),
+    UpdateAvailable(Box<crate::services::updater::AvailableUpdate>),
+    UpdateCheck,
+    UpdateProgress,
 }
 
 pub(super) struct IconPickerDraft {
@@ -189,6 +194,9 @@ pub(super) struct DemoNameDraft {
 
 impl Launcher {
     pub(super) fn protect_dialog_on_close(&mut self, ctx: &Context) {
+        if self.updater.exiting {
+            return;
+        }
         if ctx.input(|input| input.viewport().close_requested()) {
             self.flush_pending_saves(ctx, true);
         }
@@ -277,6 +285,10 @@ impl Launcher {
             return true;
         }
         match &mut self.dialog {
+            Some(Dialog::UpdateProgress) => {
+                self.updater.cancel_download();
+                true
+            }
             Some(Dialog::Export(form)) if form.cancel_if_working() => true,
             Some(Dialog::Edit(..)) => {
                 let Some(Dialog::Edit(instance, page, mut notes)) = self.dialog.take() else {
@@ -321,6 +333,15 @@ impl Launcher {
         body_height: f32,
     ) -> bool {
         match dialog {
+            Dialog::UpdateAvailable(update) => self.render_update_available(ui, update, body_height),
+            Dialog::UpdateCheck => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking for updates...");
+                });
+                true
+            }
+            Dialog::UpdateProgress => self.render_update_progress(ui),
             Dialog::New(form) => self.new_instance(ui, form, body_height),
             Dialog::Export(form) => self.pack_export_dialog(ui, form, body_height),
             Dialog::Demo(instance, draft) => {
@@ -428,7 +449,7 @@ impl Launcher {
                     self.artwork
                         .instance_icon(ui, &self.store.root, "prismlauncher", 64.0);
                     ui.add_space(4.0);
-                    ui.heading("Prism Launcher");
+                    ui.heading(APP_DISPLAY_NAME);
                     ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).weak());
                 });
                 ui.add_space(6.0);
@@ -441,17 +462,17 @@ impl Launcher {
                 match tab {
                     AboutTab::About => {
                         ui.label(
-                            "A custom launcher that makes managing Minecraft easier by allowing \
-                            you to have multiple instances of Minecraft at once.",
+                            "An independent Rust reimplementation of Prism Launcher for managing Minecraft instances. \
+                            This project has no affiliation with or endorsement from the upstream Prism Launcher project.",
                         );
                         ui.add_space(6.0);
                         ui.label(RichText::new(format!("Platform: {} / {}", std::env::consts::OS, std::env::consts::ARCH)).small());
                         ui.add_space(6.0);
+                        ui.hyperlink_to("Prism Launcher (Rust) on GitHub", PROJECT_REPOSITORY);
                         ui.hyperlink_to("Upstream Prism Launcher", "https://prismlauncher.org/");
-                        ui.hyperlink_to("Prism Launcher Wiki", WIKI);
-                        ui.hyperlink_to("Prism Launcher News", NEWS);
-                        ui.hyperlink_to("Discord", "https://discord.gg/prismlauncher");
-                        ui.hyperlink_to("GitHub Repository", "https://github.com/PrismLauncher/PrismLauncher");
+                        ui.hyperlink_to("Upstream wiki", WIKI);
+                        ui.hyperlink_to("Upstream news", NEWS);
+                        ui.hyperlink_to("Upstream Discord", "https://discord.gg/prismlauncher");
                     }
                     AboutTab::Credits => {
                         egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
@@ -469,8 +490,14 @@ impl Launcher {
                         egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                             ui.label(RichText::new("GNU General Public License v3.0 (GPL-3.0-only)").strong());
                             ui.add_space(4.0);
-                            ui.label("This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3.");
-                            ui.hyperlink_to("View License Online", "https://www.gnu.org/licenses/gpl-3.0.html");
+                            ui.label("You may redistribute and modify this program under GPL-3.0-only. It is provided without warranty.");
+                            ui.hyperlink_to("Source code and release downloads", format!("{PROJECT_REPOSITORY}/releases"));
+                            ui.collapsing("Full GPL license", |ui| {
+                                ui.label(include_str!("../../LICENSE"));
+                            });
+                            ui.collapsing("Upstream licenses and artwork credits", |ui| {
+                                ui.label(include_str!("../../UPSTREAM-NOTICES.md"));
+                            });
                         });
                     }
                 }
@@ -560,6 +587,9 @@ impl Launcher {
             instance.clone_from(current);
         }
         let (label, id, wide) = match &dialog {
+            Dialog::UpdateAvailable(_) => ("Update Available".into(), "update-available", true),
+            Dialog::UpdateCheck => ("Check for Updates".into(), "update-check", false),
+            Dialog::UpdateProgress => ("Install Update".into(), "update-progress", false),
             Dialog::New(_) => ("New Instance".into(), "new-instance", true),
             Dialog::Settings(_) => ("Settings".into(), "settings", true),
             Dialog::Edit(instance, _, _) => (
@@ -582,7 +612,7 @@ impl Launcher {
             Dialog::Shortcut(..) => ("Create Instance Shortcut".into(), "create-shortcut", true),
             Dialog::Demo(..) => ("Choose Demo Player Name".into(), "demo-name", false),
             Dialog::RenameGroup { .. } => ("Rename group".into(), "rename-group", false),
-            Dialog::About(_) => ("About Prism Launcher".into(), "about", false),
+            Dialog::About(_) => (format!("About {APP_DISPLAY_NAME}"), "about", false),
             Dialog::Skins(_) => ("Skin Upload".into(), "skin-manage", true),
             Dialog::Export(form) => (
                 match form.format() {
@@ -602,6 +632,7 @@ impl Launcher {
             }
         };
         let target_max_width = match &dialog {
+            Dialog::UpdateAvailable(_) => 604.0,
             Dialog::GroupIcon(..) | Dialog::InstanceIcon(..) => 636.0,
             Dialog::Copy(_) => 535.0,
             Dialog::Shortcut(..) => 410.0,
@@ -618,6 +649,9 @@ impl Launcher {
             _ => 360.0,
         };
         let target_body_height = match &dialog {
+            Dialog::UpdateAvailable(_) => 300.0,
+            Dialog::UpdateCheck => 42.0,
+            Dialog::UpdateProgress => 110.0,
             Dialog::GroupIcon(..) | Dialog::InstanceIcon(..) => 475.0,
             Dialog::Copy(_) => 312.0,
             Dialog::Shortcut(..) => 290.0,
@@ -643,6 +677,9 @@ impl Launcher {
         if detach_dialog {
             let vp_id = egui::ViewportId::from_hash_of(id);
             let inner_size = match &dialog {
+                Dialog::UpdateAvailable(_) => [636.0, 352.0],
+                Dialog::UpdateCheck => [392.0, 105.0],
+                Dialog::UpdateProgress => [392.0, 160.0],
                 Dialog::New(_) => {
                     let max_h = ctx
                         .input(|i| i.viewport().monitor_size)
@@ -674,6 +711,8 @@ impl Launcher {
             };
             let min_size = if matches!(dialog, Dialog::Edit(..)) {
                 [680.0, 480.0]
+            } else if matches!(dialog, Dialog::UpdateCheck | Dialog::UpdateProgress) {
+                [320.0, 100.0]
             } else {
                 [380.0, 260.0]
             };
@@ -725,6 +764,7 @@ impl Launcher {
                     && !dialog.cancel_nested_icon_picker()
                 {
                     match &mut dialog {
+                        Dialog::UpdateProgress => self.updater.cancel_download(),
                         Dialog::Export(form) if form.cancel_if_working() => {}
                         Dialog::Edit(instance, _, notes) => {
                             if self.finish_edit_instance_close(instance, notes) {
@@ -786,6 +826,7 @@ impl Launcher {
                                 | Dialog::InstanceIcon(..)
                                 | Dialog::About(..)
                                 | Dialog::Skins(..)
+                                | Dialog::UpdateAvailable(..)
                         );
                         let still_open = if is_multipane {
                             let avail_h = ui.available_height();
@@ -873,6 +914,7 @@ impl Launcher {
                             | Dialog::InstanceIcon(..)
                             | Dialog::About(..)
                             | Dialog::Skins(..)
+                            | Dialog::UpdateAvailable(..)
                     );
                     let k = if is_multipane {
                         self.render_dialog_contents(ui, &mut dialog, body_height)
@@ -975,6 +1017,10 @@ impl Launcher {
             return true;
         }
         match dialog {
+            Dialog::UpdateProgress => {
+                self.updater.cancel_download();
+                true
+            }
             Dialog::Export(form) if form.cancel_if_working() => true,
             Dialog::Edit(instance, _, notes) => !self.finish_edit_instance_close(instance, notes),
             Dialog::Settings(_) => {
@@ -1119,6 +1165,11 @@ impl Launcher {
     ) {
         match continuation {
             MessageContinuation::None => {}
+            MessageContinuation::OpenUpdateRelease(url) => {
+                if result == MessageBoxResult::Triggered("open-releases") {
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
             MessageContinuation::ResumeAfterSettings => self.resume_after_settings(),
             MessageContinuation::DeleteInstance(instance) => {
                 if result == MessageBoxResult::Triggered("yes") {

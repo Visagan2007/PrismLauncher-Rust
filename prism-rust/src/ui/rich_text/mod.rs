@@ -6,7 +6,7 @@ mod tests;
 pub use renderer::render;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use eframe::egui;
@@ -225,29 +225,61 @@ fn fetch_and_decode_image(ctx: &egui::Context, url: &str) -> Option<egui::Textur
     }
 
     // 2. Try SVG with resvg
-    if bytes.starts_with(b"<svg") || bytes.windows(5).any(|w| w == b"<svg") {
-        let svg_options = resvg::usvg::Options::default();
-        if let Ok(tree) = resvg::usvg::Tree::from_data(&bytes, &svg_options) {
-            let size = tree.size();
-            let (w, h) = (size.width().max(1.0) as u32, size.height().max(1.0) as u32);
-            let (target_w, target_h) = if w > 1200 {
-                (1200, ((h as f32 * 1200.0) / w as f32).max(1.0) as u32)
-            } else {
-                (w, h)
-            };
-            if let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(target_w, target_h) {
-                let sx = target_w as f32 / size.width();
-                let sy = target_h as f32 / size.height();
-                resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(sx, sy), &mut pixmap.as_mut());
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                    [pixmap.width() as usize, pixmap.height() as usize],
-                    pixmap.data(),
-                );
-                return Some(ctx.load_texture(url, color_image, egui::TextureOptions::LINEAR));
-            }
-        }
+    if (bytes.starts_with(b"<svg") || bytes.windows(5).any(|w| w == b"<svg"))
+        && let Some(color_image) = rasterize_svg_image(&bytes)
+    {
+        return Some(ctx.load_texture(url, color_image, egui::TextureOptions::LINEAR));
     }
 
     None
+}
+
+fn rasterize_svg_image(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let mut svg_options = resvg::usvg::Options::default();
+    svg_options.font_family = "sans-serif".to_owned();
+    svg_options.fontdb = svg_fontdb();
+    let tree = resvg::usvg::Tree::from_data(bytes, &svg_options).ok()?;
+    let size = tree.size();
+    let (w, h) = (size.width().max(1.0) as u32, size.height().max(1.0) as u32);
+    let (target_w, target_h) = if w > 1200 {
+        (1200, ((h as f32 * 1200.0) / w as f32).max(1.0) as u32)
+    } else {
+        (w, h)
+    };
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(target_w, target_h)?;
+    let sx = target_w as f32 / size.width();
+    let sy = target_h as f32 / size.height();
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(sx, sy),
+        &mut pixmap.as_mut(),
+    );
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [pixmap.width() as usize, pixmap.height() as usize],
+        pixmap.data(),
+    ))
+}
+
+fn svg_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
+    static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    Arc::clone(FONTDB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        for family in [
+            "Verdana",
+            "Segoe UI",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Arial",
+            "Helvetica",
+            "Noto Sans",
+        ] {
+            if db.faces().any(|f| f.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(family))) {
+                db.set_sans_serif_family(family);
+                break;
+            }
+        }
+        Arc::new(db)
+    }))
 }
 

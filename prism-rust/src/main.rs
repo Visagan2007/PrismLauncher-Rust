@@ -32,7 +32,7 @@ use instances::{Store, default_root};
 use resvg::{tiny_skia, usvg};
 use sha1::{Digest, Sha1};
 
-const APP_TITLE: &str = "Prism Launcher (Rust)";
+use build_config::APP_DISPLAY_NAME as APP_TITLE;
 
 fn main() -> Result<()> {
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
@@ -119,6 +119,7 @@ fn apply_initial_startup(
     command: CommandLine,
     imports: Vec<ArchiveInput>,
 ) {
+    launcher.init_updater(command.launch.is_none() || command.show_window);
     if command.launch.is_none() || command.show_window {
         launcher.init_setup_wizard_for_startup(ctx);
     }

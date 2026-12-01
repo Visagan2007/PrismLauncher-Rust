@@ -1298,8 +1298,24 @@ mod edit_instance_shell_tests {
             let out = render(&mut launcher, page);
             let res_bar_w = (screen.right() - 6.0) - (pane_right(&out.shapes) + 6.0);
             assert!(
-                (96.0..=112.0).contains(&res_bar_w),
-                "Resources WideBar width should be trimmed to 96..=112px on {page:?}, got {res_bar_w}"
+                (112.0..=140.0).contains(&res_bar_w),
+                "Resources WideBar width should fit Check for Updates cleanly in 112..=140px on {page:?}, got {res_bar_w}"
+            );
+            let check_upd_rows = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.pos.x > 140.0 && text.galley.job.text.trim() == "Check for Updates" =>
+                    {
+                        Some(text.galley.rows.len())
+                    }
+                    _ => None,
+                })
+                .expect("Missing Check for Updates galley");
+            assert_eq!(
+                check_upd_rows, 1,
+                "Check for Updates must render on a single line on {page:?}"
             );
             let check_upd = find_text(&out.shapes, "Check for Updates");
             let lock_upd = find_text(&out.shapes, "Lock Updates");

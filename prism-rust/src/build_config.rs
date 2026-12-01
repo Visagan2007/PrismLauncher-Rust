@@ -7,6 +7,9 @@
 use std::sync::OnceLock;
 
 static USER_AGENT: OnceLock<String> = OnceLock::new();
+pub const APP_DISPLAY_NAME: &str = "Prism Launcher (Rust)";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PROJECT_REPOSITORY: &str = "https://github.com/Visagan2007/PrismLauncher-Rust";
 
 /// Returns the standardized application User-Agent for all outgoing HTTP requests.
 pub fn user_agent() -> &'static str {
@@ -20,49 +23,48 @@ pub fn user_agent() -> &'static str {
     })
 }
 
-/// Upstream Prism Launcher's built-in CurseForge API key (`Launcher_CURSEFORGE_API_KEY`
-/// in `PrismLauncher/CMakeLists.txt`).
-///
-/// NOTE: CurseForge's third-party API terms require derivative distributors to supply
-/// their own key via `PRISM_CURSEFORGE_BUILD_API_KEY`, the runtime
-/// `PRISM_CURSEFORGE_API_KEY` environment variable, or `Settings -> Services -> CurseForge`.
-const DEFAULT_CURSEFORGE_API_KEY: &str =
-    "$2a$10$wuAJuNZuted3NORVmpgUC.m8sI.pv1tOPKZyBgLFGjxFp/br0lZCC";
-
-/// Resolves the CurseForge API key fallback when no runtime override is active.
-///
-/// Checks the compile-time `PRISM_CURSEFORGE_BUILD_API_KEY` override first and falls
-/// back to [`DEFAULT_CURSEFORGE_API_KEY`] so CurseForge works out of the box while
-/// avoiding baking a developer's runtime `PRISM_CURSEFORGE_API_KEY` into builds.
+/// Returns an explicitly configured build-time CurseForge key.
 pub fn curseforge_api_key() -> Option<&'static str> {
-    select_curseforge_api_key(
-        option_env!("PRISM_CURSEFORGE_BUILD_API_KEY"),
-        Some(DEFAULT_CURSEFORGE_API_KEY),
-    )
+    non_empty(option_env!("PRISM_CURSEFORGE_BUILD_API_KEY"))
 }
 
-fn select_curseforge_api_key<'a>(
-    build_key: Option<&'a str>,
-    fallback_key: Option<&'a str>,
-) -> Option<&'a str> {
-    let non_empty = |value: Option<&'a str>| value.map(str::trim).filter(|key| !key.is_empty());
-    non_empty(build_key).or_else(|| non_empty(fallback_key))
+/// Returns the configured Imgur application ID for screenshot uploads.
+pub fn imgur_client_id() -> Option<String> {
+    let runtime = std::env::var("PRISM_IMGUR_CLIENT_ID").ok();
+    non_empty(runtime.as_deref())
+        .or_else(|| non_empty(option_env!("PRISM_IMGUR_BUILD_CLIENT_ID")))
+        .map(str::to_owned)
 }
 
-/// Upstream Prism Launcher's anonymous Imgur upload Client-ID (`Launcher_IMGUR_CLIENT_ID`
-/// in `PrismLauncher/CMakeLists.txt`).
-const DEFAULT_IMGUR_CLIENT_ID: &str = "5b97b0713fba4a3";
-
-/// Resolves the Imgur client ID used for anonymous screenshot uploads.
-pub fn imgur_client_id() -> &'static str {
-    select_curseforge_api_key(
-        option_env!("PRISM_IMGUR_BUILD_CLIENT_ID"),
-        Some(DEFAULT_IMGUR_CLIENT_ID),
-    )
-    .unwrap_or(DEFAULT_IMGUR_CLIENT_ID)
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 pub mod endpoints {
+    pub fn updater_repo() -> String {
+        std::env::var("PRISM_UPDATER_REPO")
+            .unwrap_or_else(|_| super::PROJECT_REPOSITORY.into())
+    }
+
+    pub fn updater_releases_api() -> anyhow::Result<String> {
+        if let Ok(url) = std::env::var("PRISM_UPDATER_RELEASES_API_URL") {
+            return Ok(url);
+        }
+        let repo = reqwest::Url::parse(&updater_repo())?;
+        let path = repo.path().trim_end_matches('/');
+        let path = path.strip_suffix(".git").unwrap_or(path);
+        let mut parts = path.trim_start_matches('/').split('/');
+        anyhow::ensure!(
+            repo.scheme() == "https"
+                && repo.host_str() == Some("github.com")
+                && parts.next().is_some_and(|part| !part.is_empty())
+                && parts.next().is_some_and(|part| !part.is_empty())
+                && parts.next().is_none(),
+            "PRISM_UPDATER_REPO must be a GitHub repository URL"
+        );
+        Ok(format!("https://api.github.com/repos{path}/releases"))
+    }
+
     pub fn modrinth_api() -> String {
         std::env::var("PRISM_MODRINTH_API_URL")
             .unwrap_or_else(|_| "https://api.modrinth.com/v2".to_string())
@@ -222,13 +224,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_curseforge_key_filters_empty_and_whitespace() {
-        assert_eq!(select_curseforge_api_key(Some(""), Some("fallback-key")), Some("fallback-key"));
-        assert_eq!(select_curseforge_api_key(Some("   \t"), Some("  fallback-key  ")), Some("fallback-key"));
-        assert_eq!(select_curseforge_api_key(Some("build-key"), Some("fallback-key")), Some("build-key"));
-        assert_eq!(select_curseforge_api_key(Some("  "), Some("")), None);
-        assert_eq!(select_curseforge_api_key(None, Some(" \n ")), None);
-        assert!(curseforge_api_key().is_some_and(|key| !key.trim().is_empty()));
+    fn service_credentials_require_explicit_configuration() {
+        assert_eq!(non_empty(Some("  configured-id  ")), Some("configured-id"));
+        assert_eq!(non_empty(Some(" \n ")), None);
+        assert_eq!(non_empty(None), None);
+        assert_eq!(
+            curseforge_api_key(),
+            non_empty(option_env!("PRISM_CURSEFORGE_BUILD_API_KEY"))
+        );
+
+        let _env = EnvVarGuard::remove("PRISM_IMGUR_CLIENT_ID");
+        assert_eq!(
+            imgur_client_id().as_deref(),
+            non_empty(option_env!("PRISM_IMGUR_BUILD_CLIENT_ID"))
+        );
     }
 
     #[test]

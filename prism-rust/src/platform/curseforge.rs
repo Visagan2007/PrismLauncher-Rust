@@ -180,16 +180,20 @@ pub enum FlameSort {
     Name = 4,
     Author = 5,
     Downloads = 6,
+    Category = 7,
+    GameVersion = 8,
 }
 
 impl FlameSort {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Featured,
         Self::Popularity,
         Self::LastUpdated,
         Self::Name,
         Self::Author,
         Self::Downloads,
+        Self::Category,
+        Self::GameVersion,
     ];
 
     /// Text sorts read naturally A-Z; everything else is biggest/newest first.
@@ -208,6 +212,8 @@ impl FlameSort {
             Self::Name => "Sort by Name",
             Self::Author => "Sort by Author",
             Self::Downloads => "Sort by Total Downloads",
+            Self::Category => "Sort by Category",
+            Self::GameVersion => "Sort by Game Version",
         }
     }
 }
@@ -1821,11 +1827,18 @@ mod tests {
     }
 
     #[test]
-    fn from_config_uses_default_fallback_and_respects_runtime_override() -> Result<()> {
+    fn from_config_requires_a_key_and_respects_runtime_override() -> Result<()> {
         let _guard = crate::build_config::tests::EnvVarGuard::remove("PRISM_CURSEFORGE_API_KEY");
-        let default_client = CurseForgeClient::from_config()?;
-        let expected_default = crate::build_config::curseforge_api_key().unwrap();
-        assert_eq!(default_client.api_key.to_str()?, expected_default);
+        match crate::build_config::curseforge_api_key() {
+            Some(key) => assert_eq!(CurseForgeClient::from_config()?.api_key.to_str()?, key),
+            None => {
+                let error = CurseForgeClient::from_config().err().unwrap();
+                assert_eq!(
+                    error.downcast_ref::<FlameApiError>(),
+                    Some(&FlameApiError::MissingCredential)
+                );
+            }
+        }
 
         unsafe { std::env::set_var("PRISM_CURSEFORGE_API_KEY", "  custom-runtime-key  ") };
         let runtime_client = CurseForgeClient::from_config()?;

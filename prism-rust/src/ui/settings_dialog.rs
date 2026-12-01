@@ -1719,12 +1719,16 @@ impl Launcher {
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.flame_key_override)
                     .password(true)
-                    .hint_text("Use Default")
+                    .hint_text("Enter your CurseForge API key")
                     .desired_width(ui.available_width()),
             );
             ui.label(
-                RichText::new("Note: you probably don't need to set this if CurseForge already works.")
+                RichText::new("CurseForge browsing and downloads require an approved API key.")
                     .color(ui.visuals().weak_text_color()),
+            );
+            ui.hyperlink_to(
+                "How to apply for a CurseForge API key",
+                "https://support.curseforge.com/support/solutions/articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key",
             );
             prism_checkbox(
                 ui,

@@ -123,6 +123,47 @@ impl PackSort {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModSideFilter {
+    ClientSide,
+    ServerSide,
+    UniversalSide,
+}
+
+impl ModSideFilter {
+    fn search_facet(self) -> Vec<String> {
+        match self {
+            Self::ClientSide => [
+                "environment:client_only",
+                "environment:client_only_server_optional",
+                "environment:singleplayer_only",
+                "environment:client_or_server",
+                "environment:client_or_server_prefers_both",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            Self::ServerSide => [
+                "environment:server_only",
+                "environment:server_only_client_optional",
+                "environment:dedicated_server_only",
+                "environment:client_or_server",
+                "environment:client_or_server_prefers_both",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            Self::UniversalSide => [
+                "environment:client_and_server",
+                "environment:client_or_server_prefers_both",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PackFilters {
     pub loaders: Vec<String>,
@@ -131,6 +172,7 @@ pub struct PackFilters {
     pub release_types: Vec<String>,
     pub open_source: bool,
     pub exclude_disclosures: Vec<String>,
+    pub side: Option<ModSideFilter>,
 }
 
 impl PackFilters {
@@ -151,6 +193,12 @@ impl PackFilters {
                     .map(|version| format!("versions:{}", modrinth_game_version(version)))
                     .collect(),
             );
+        }
+        if let Some(side) = self.side {
+            let side_facets = side.search_facet();
+            if !side_facets.is_empty() {
+                facets.push(side_facets);
+            }
         }
         for category in &self.categories {
             facets.push(vec![format!("categories:{category}")]);
@@ -173,7 +221,17 @@ impl PackFilters {
             .filter(|loader| {
                 matches!(
                     loader.as_str(),
-                    "neoforge" | "forge" | "cauldron" | "liteloader" | "fabric" | "quilt"
+                    "neoforge"
+                        | "forge"
+                        | "cauldron"
+                        | "liteloader"
+                        | "fabric"
+                        | "quilt"
+                        | "babric"
+                        | "bta-babric"
+                        | "legacy-fabric"
+                        | "ornithe"
+                        | "rift"
                 )
             })
             .peekable();
@@ -210,6 +268,10 @@ pub struct PackProject {
     pub source_url: Option<String>,
     pub wiki_url: Option<String>,
     pub discord_url: Option<String>,
+    #[serde(default)]
+    pub client_side: Option<String>,
+    #[serde(default)]
+    pub server_side: Option<String>,
     #[serde(default, deserialize_with = "deserialize_donations")]
     pub donation_urls: Vec<PackDonation>,
 }
@@ -350,7 +412,7 @@ fn select_pack_archive<'de, D: serde::Deserializer<'de>>(
     })
 }
 
-fn modrinth_game_version(version: &str) -> String {
+pub fn modrinth_game_version(version: &str) -> String {
     version.replace(" Pre-Release ", "-pre").replace(' ', "-")
 }
 
@@ -1308,6 +1370,7 @@ mod tests {
             release_types: vec!["beta".to_owned()],
             open_source: true,
             exclude_disclosures: vec!["telemetry".to_owned()],
+            ..Default::default()
         };
         let search = "tech & adventure + 日本語";
         let first =

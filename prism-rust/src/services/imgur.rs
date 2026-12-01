@@ -38,15 +38,20 @@ struct ImgurAlbumData {
 /// Multiple screenshots are uploaded individually and grouped into a hidden Imgur album,
 /// matching upstream `ImgurAlbumCreation` + `Screenshot::upload`.
 pub(crate) fn upload_screenshots(paths: &[PathBuf]) -> Result<String> {
+    upload_screenshots_to(paths, &build_config::endpoints::imgur_api())
+}
+
+fn upload_screenshots_to(paths: &[PathBuf], base: &str) -> Result<String> {
     ensure!(!paths.is_empty(), "No screenshots selected to upload");
+    let client_id = build_config::imgur_client_id()
+        .context("Imgur uploads require a client ID. Set PRISM_IMGUR_CLIENT_ID before starting the launcher.")?;
     let client = reqwest::blocking::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .user_agent(build_config::user_agent())
         .build()
         .context("Build HTTP client")?;
-    let base = build_config::endpoints::imgur_api();
     let base = base.trim_end_matches('/');
-    let auth = format!("Client-ID {}", build_config::imgur_client_id());
+    let auth = format!("Client-ID {client_id}");
 
     let mut uploaded = Vec::with_capacity(paths.len());
     for path in paths {
@@ -180,7 +185,7 @@ mod tests {
                         if k.eq_ignore_ascii_case("Content-Length") {
                             content_len = v.trim().parse().unwrap_or(0);
                         } else if k.eq_ignore_ascii_case("Authorization") {
-                            has_auth = v.trim() == "Client-ID 5b97b0713fba4a3";
+                            has_auth = v.trim() == "Client-ID test-client-id";
                         }
                     }
                 }
@@ -217,13 +222,8 @@ mod tests {
             Ok(())
         });
 
-        let _env = build_config::tests::EnvVarGuard::set(
-            "PRISM_IMGUR_API_URL",
-            &format!("http://127.0.0.1:{port}/"),
-        );
-        // Test multi-screenshot upload (consumes image1, image2, album requests).
-        // Let's test 2 screenshots directly:
-        let album_url = upload_screenshots(&[shot1, shot2])?;
+        let _env = build_config::tests::EnvVarGuard::set("PRISM_IMGUR_CLIENT_ID", "  test-client-id  ");
+        let album_url = upload_screenshots_to(&[shot1, shot2], &format!("http://127.0.0.1:{port}/"))?;
         server.join().unwrap()?;
         assert_eq!(album_url, "https://imgur.com/a/alb9");
         Ok(())

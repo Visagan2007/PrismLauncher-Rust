@@ -336,6 +336,8 @@ pub(super) enum Event {
     ModpackInstalled(Result<Instance>),
     PackExported(Result<()>),
     NewsLoaded(Result<Option<crate::news::NewsItem>>),
+    UpdateChecked(Result<Option<crate::services::updater::AvailableUpdate>>),
+    UpdateDownloaded(Result<crate::system::self_update::UpdateInstall>),
     JavaTestFinished(u64, bool, String),
     WizardJavaProbeFinished(
         u64,

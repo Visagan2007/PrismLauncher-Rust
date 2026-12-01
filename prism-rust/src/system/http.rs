@@ -296,6 +296,7 @@ impl HttpPool {
         let timeout = Duration::from_secs(self.config.timeout_secs.max(MIN_TIMEOUT_SECS));
         let client = self
             .client_builder(timeout)?
+            .redirect(no_https_downgrade())
             .build()
             .context("Initialize pooled API HTTP client")?;
         #[cfg(test)]
@@ -349,6 +350,19 @@ impl HttpPool {
 
         Ok(builder)
     }
+}
+
+fn no_https_downgrade() -> reqwest::redirect::Policy {
+    let default = reqwest::redirect::Policy::default();
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.url().scheme() != "https"
+            && attempt.previous().last().is_some_and(|url| url.scheme() == "https")
+        {
+            attempt.error("HTTPS redirect to an insecure URL")
+        } else {
+            default.redirect(attempt)
+        }
+    })
 }
 
 fn build_http_proxy(config: &HttpConfig) -> Result<reqwest::Proxy> {

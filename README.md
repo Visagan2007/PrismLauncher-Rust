@@ -5,7 +5,9 @@
 
 <br>
 
-**A native, blazingly fast, and memory-safe Rust implementation of the [Prism Launcher](https://prismlauncher.org/) Minecraft instance manager.**
+**Prism Launcher (Rust) is an independent Rust implementation of the [Prism Launcher](https://prismlauncher.org/) Minecraft instance manager.**
+
+This project has no affiliation with or endorsement from the upstream Prism Launcher project.
 
 *Engineered for pure performance, zero bloat, and strict 1:1 visual and functional parity with upstream Prism Launcher.*
 
@@ -44,9 +46,7 @@
 
 <img align="right" src="prism-rust/assets/app-icon.svg" alt="Prism Launcher (Rust) icon" width="128" height="128">
 
-**Prism Launcher (Rust)** is an independent, pure Rust implementation of the popular [Prism Launcher](https://prismlauncher.org/) Minecraft instance manager.
-
-Built with [`egui`](https://github.com/emilk/egui) and [`eframe`](https://docs.rs/eframe), it keeps the battle-tested workflows, layout hierarchies, component metadata models, and visual design of upstream Prism Launcher, while eliminating C++/Qt dependencies, cutting startup times to milliseconds, and delivering rock-solid memory safety.
+Built with [`egui`](https://github.com/emilk/egui) and [`eframe`](https://docs.rs/eframe), the Rust launcher follows upstream Prism Launcher’s workflows, layout, and component metadata formats.
 
 <br clear="right">
 
@@ -75,14 +75,30 @@ cargo check --manifest-path prism-rust/Cargo.toml --all-targets
 # Run the launcher in debug mode
 cargo run --manifest-path prism-rust/Cargo.toml
 
-# Build an optimized release executable
-cargo build --manifest-path prism-rust/Cargo.toml --release
+# Build an optimized release executable using the locked dependencies
+cargo build --manifest-path prism-rust/Cargo.toml --release --locked
 ```
 
 On Windows, the release executable is `prism-rust/target/release/PrismLauncher-Rust.exe`.
 
 > [!TIP]
 > Want a distributable package? The [platform guides](#platforms) include one-command bundle scripts for Windows and macOS.
+
+### Rebuild the embedded Java helper
+
+The Rust build embeds `legacy-applet.jar`. To regenerate it from the [included Java source](prism-rust/src/minecraft/legacy_java), run these commands from the repository root with JDK 21 and a Bash shell.
+
+```bash
+source_dir=prism-rust/src/minecraft/legacy_java
+classes_dir=$(mktemp -d)
+javac --release 8 -g:none -d "$classes_dir" "$source_dir/Launcher.java" "$source_dir/LegacyApplet.java"
+jar --create --file "$source_dir/legacy-applet.jar" --date=2022-01-01T00:00:00Z -C "$classes_dir" .
+```
+
+### Optional service credentials
+
+- **CurseForge** requires an approved API key. Enter it under **Settings → Services → CurseForge** or set `PRISM_CURSEFORGE_API_KEY` before starting the launcher. [How to apply for a key](https://support.curseforge.com/support/solutions/articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key)
+- **Imgur** screenshot uploads require your own app’s client ID. Set `PRISM_IMGUR_CLIENT_ID` before starting the launcher.
 
 ## <a id="features"></a>✨ Features
 
@@ -415,8 +431,9 @@ cargo test --manifest-path prism-rust/Cargo.toml -- --ignored
 
 ## <a id="license"></a>📜 License, Assets & Attribution
 
-- **License**: Distributed under the **GNU General Public License v3.0** ([`LICENSE`](LICENSE) / [`prism-rust/LICENSE`](prism-rust/LICENSE)).
-- **Upstream Project & Notices**: Built around the UI specifications, workflows, and third-party license notices of [Prism Launcher](https://prismlauncher.org/). See [`prism-rust/UPSTREAM-NOTICES.md`](prism-rust/UPSTREAM-NOTICES.md).
+- **Launcher code** is licensed under [GNU GPL v3.0 only](LICENSE). The [upstream notices](prism-rust/UPSTREAM-NOTICES.md) credit Prism Launcher, PolyMC, MultiMC, and other contributors whose material is included.
+- **Corresponding source** for each [GitHub Release](https://github.com/Visagan2007/PrismLauncher-Rust/releases) is linked in its release notes, together with the build configuration for that release.
+- **Launcher and About artwork** adapts the [Prism Launcher instance icon](https://github.com/PrismLauncher/PrismLauncher/blob/15125f168cb414384e540d6f6370f4868579145a/launcher/resources/multimc/scalable/instances/prismlauncher.svg) by adding a scaled Rust gear. The Prism artwork and this adaptation are distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). See the [artwork credits](prism-rust/UPSTREAM-NOTICES.md#launcher-artwork) for the Rust logo credit.
 - **Bundled Icon Themes & Artwork Attribution**:
   - The SVGs in `prism-rust/assets/icon-themes/flat/` and `prism-rust/assets/icon-themes/flat_white/` are byte-for-byte copies of the matching `scalable/` entries in the upstream Prism Launcher Qt resource lists at commit `15125f168cb414384e540d6f6370f4868579145a`.
   - `noaccount.png` and `status-running.png` are copied from the same commit's `launcher/resources/multimc/24x24/` fallback theme.

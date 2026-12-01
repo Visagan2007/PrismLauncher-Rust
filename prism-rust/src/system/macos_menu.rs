@@ -11,6 +11,7 @@ pub struct NativeMenu {
     launch: MenuItem,
     kill: MenuItem,
     delete: MenuItem,
+    check_update: MenuItem,
     instance_actions: [MenuItem; 7],
     enabled: Cell<(bool, bool, bool)>,
 }
@@ -107,10 +108,12 @@ impl NativeMenu {
             true,
             &[&action("accounts", "Manage Accounts…", true, None)],
         )?;
+        let check_update = action("check-launcher-update", "Check for Updates…", true, None);
         let help = Submenu::with_items(
             "Help",
             true,
             &[
+                &check_update,
                 &action("news", "More News…", true, None),
                 &action("wiki", "Prism Launcher Wiki", true, None),
             ],
@@ -141,6 +144,7 @@ impl NativeMenu {
             launch,
             kill,
             delete,
+            check_update,
             instance_actions: [edit, rename, group, folder, export, copy, shortcut],
             enabled: Cell::new((false, false, false)),
         })
@@ -148,6 +152,12 @@ impl NativeMenu {
 
     pub fn events(&self) -> Vec<String> {
         self.events.try_iter().collect()
+    }
+
+    pub fn set_update_check_enabled(&self, enabled: bool) {
+        if self.check_update.is_enabled() != enabled {
+            self.check_update.set_enabled(enabled);
+        }
     }
 
     pub fn set_instance_actions(&self, selected: bool, can_launch: bool, can_kill: bool) {

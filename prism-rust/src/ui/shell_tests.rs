@@ -1445,6 +1445,8 @@ fn new_instance_all_tabs_render_headers_pinned_footer_and_framed_panes() -> Resu
                 source_url: None,
                 wiki_url: None,
                 discord_url: None,
+                client_side: None,
+                server_side: None,
                 donation_urls: Vec::new(),
             },
             modrinth::PackProject {
@@ -1460,6 +1462,8 @@ fn new_instance_all_tabs_render_headers_pinned_footer_and_framed_panes() -> Resu
                 source_url: None,
                 wiki_url: None,
                 discord_url: None,
+                client_side: None,
+                server_side: None,
                 donation_urls: Vec::new(),
             },
         ],
@@ -1558,18 +1562,19 @@ fn new_instance_all_tabs_render_headers_pinned_footer_and_framed_panes() -> Resu
 }
 
 #[test]
-fn curseforge_opens_working_by_default_and_renders_cleanly() -> Result<()> {
+fn curseforge_uses_configured_key_and_renders_cleanly() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.flame_key_override = "fixture-cf-key".into();
     launcher.open_new_instance(&ctx, String::new());
     let Some(Dialog::New(mut form)) = launcher.dialog.take() else {
         anyhow::bail!("Expected Dialog::New to open");
     };
     assert!(
         form.flame.is_ok(),
-        "New Instance -> CurseForge must initialize cleanly without manual API key setup: {:?}",
+        "New Instance -> CurseForge must initialize with the configured key: {:?}",
         form.flame.as_ref().err()
     );
     form.tab = NewInstanceTab::CurseForge;
@@ -3265,6 +3270,666 @@ fn resource_browser_confirm_close_defaults_to_no_and_yes_closes() -> Result<()> 
     );
     let (_, action) = render(&mut browser, vec![click(yes_pos, false)]);
     assert!(matches!(action, BrowserAction::Close));
+    Ok(())
+}
+
+#[test]
+fn resource_browser_page_container_project_item_filter_and_review_parity() -> Result<()> {
+    use super::resource_browser::{
+        ProviderTab, ResourceBrowserModal, SelectedDownload, UnifiedProject, UnifiedVersion,
+        UpdateChannel,
+    };
+
+    let root = tempfile::tempdir()?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut artwork = Artwork::new(&ctx);
+    let (tx, _rx) = mpsc::channel();
+
+    let mut installed = HashSet::new();
+    installed.insert("AANobbMI".to_owned());
+
+    let mut browser = ResourceBrowserModal::new_download(
+        crate::instances::resources::ResourceKind::Mods,
+        root.path().join("mods"),
+        "1.21.1".into(),
+        vec!["fabric".into()],
+        installed,
+        false,
+        None,
+    )
+    .with_update_channel(UpdateChannel::ReleasesOnly);
+    browser.search_request = Request::Ready(());
+    browser.submitted_query = Some(String::new());
+    browser.mr_categories = Request::Ready(vec![
+        ("optimization".into(), "Optimization".into()),
+        ("library".into(), "Library".into()),
+    ]);
+    browser.projects = vec![
+        UnifiedProject {
+            provider: ProviderTab::Modrinth,
+            id: "AANobbMI".into(),
+            slug: "sodium".into(),
+            title: "Sodium".into(),
+            description: "Modern rendering engine and client-side optimization mod for Minecraft."
+                .into(),
+            author: "jellysquid3".into(),
+            icon_url: None,
+            website_url: Some("https://modrinth.com/mod/sodium".into()),
+        },
+        UnifiedProject {
+            provider: ProviderTab::Modrinth,
+            id: "P7dR8mSH".into(),
+            slug: "fabric-api".into(),
+            title: "Fabric API".into(),
+            description: "Essential hooks for Fabric mods.".into(),
+            author: "modmuss50".into(),
+            icon_url: None,
+            website_url: Some("https://modrinth.com/mod/fabric-api".into()),
+        },
+    ];
+    browser.selected_downloads.push(SelectedDownload {
+        provider: ProviderTab::Modrinth,
+        project: browser.projects[1].clone(),
+        version: UnifiedVersion {
+            id: "fapi-1".into(),
+            project_id: "P7dR8mSH".into(),
+            name: "Fabric API 0.100.0".into(),
+            version_number: "0.100.0".into(),
+            version_type: "Release".into(),
+            game_versions: vec!["1.21.1".into()],
+            loaders: vec!["fabric".into()],
+            changelog: None,
+            filename: "fabric-api-0.100.0.jar".into(),
+            size: 1024,
+            download_url: Some("https://cdn.modrinth.com/fapi.jar".into()),
+            browser_download_url: None,
+            sha1: None,
+            sha512: None,
+            md5: None,
+            curseforge_file_id: None,
+            dependencies: Vec::new(),
+        },
+        target_folder: root.path().join("mods"),
+        kind: crate::instances::resources::ResourceKind::Mods,
+        enabled: true,
+    });
+
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 740.0));
+    let mut override_loaders = false;
+    let mut sim_time = 1.0_f64;
+    let mut render = |browser: &mut ResourceBrowserModal, events: Vec<egui::Event>| {
+        sim_time += if events.is_empty() { 1.0 } else { 0.02 };
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(sim_time),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+            },
+        )
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    let _ = render(&mut browser, vec![]);
+    let out = render(&mut browser, vec![]);
+
+    fn collect_text_rects(output: &egui::FullOutput, label: &str) -> Vec<egui::Rect> {
+        fn visit(shape: &egui::Shape, label: &str, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    out.push(text.galley.rect.translate(text.pos.to_vec2()));
+                }
+                egui::Shape::Vec(items) => {
+                    for item in items {
+                        visit(item, label, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            visit(&clipped.shape, label, &mut rects);
+        }
+        rects
+    }
+
+    // 1. PageContainer vertical sidebar: Modrinth above CurseForge (x aligned, y strictly below)
+    let mr_rects = collect_text_rects(&out, "Modrinth");
+    assert!(mr_rects.len() >= 2, "expected sidebar + header 'Modrinth'");
+    let sidebar_mr = mr_rects
+        .iter()
+        .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .copied()
+        .unwrap();
+    let header_mr = mr_rects
+        .iter()
+        .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .copied()
+        .unwrap();
+    let cf_rect = collect_text_rects(&out, "CurseForge")[0];
+    assert!(
+        (cf_rect.min.x - sidebar_mr.min.x).abs() < 4.0,
+        "sidebar providers must align vertically: mr={sidebar_mr:?}, cf={cf_rect:?}"
+    );
+    assert!(
+        cf_rect.min.y > sidebar_mr.max.y,
+        "CurseForge must sit vertically below Modrinth: mr={sidebar_mr:?}, cf={cf_rect:?}"
+    );
+    assert!(
+        header_mr.min.x > sidebar_mr.max.x + 20.0,
+        "Right header must sit in right column beside sidebar"
+    );
+
+    // Help / Sort / Version selected controls
+    find_label_recursive(&out, "Help")?;
+    find_label_recursive(&out, "Sort by Relevance")?;
+    find_label_recursive(&out, "Version selected:")?;
+
+    // 2. ProjectItemDelegate parity: [installed] suffix, no [Selected] prefix, no "by author — "
+    find_label_recursive(&out, "Sodium [installed]")?;
+    find_label_recursive(&out, "Fabric API")?;
+    assert!(find_label_recursive(&out, "[Selected] Fabric API").is_err());
+    assert!(find_label_recursive(&out, "by modmuss50 —").is_err());
+    assert!(find_label_recursive(&out, "Select mod for download").is_ok());
+
+    // 3. ModFilterWidget parity: toggle Filter options, Show More, Hide installed items
+    let filter_btn = find_label_recursive(&out, "Filter options")?;
+    let _ = render(&mut browser, vec![egui::Event::PointerMoved(filter_btn), click(filter_btn, true)]);
+    let _ = render(&mut browser, vec![click(filter_btn, false)]);
+    let f_out = render(&mut browser, vec![]);
+    for expected in [
+        "Categories",
+        "Optimization",
+        "Loaders",
+        "NeoForge",
+        "Forge",
+        "Fabric",
+        "Quilt",
+        "Show More",
+        "Versions",
+        "Show all versions",
+        "Environments",
+        "Client",
+        "Server",
+        "Hide installed items",
+        "Open source only",
+        "Release type",
+        "Release",
+        "Beta",
+        "Alpha",
+        "Unknown",
+        "Advanced exclusions",
+        "AI content",
+        "Archived",
+    ] {
+        find_label_recursive(&f_out, expected)?;
+    }
+
+    let show_more_pos = find_label_recursive(&f_out, "Show More")?;
+    let _ = render(&mut browser, vec![egui::Event::PointerMoved(show_more_pos), click(show_more_pos, true)]);
+    let _ = render(&mut browser, vec![click(show_more_pos, false)]);
+    let _ = render(&mut browser, vec![]);
+
+    // Scroll filter panel down so "Hide installed items" is comfortably inside ScrollArea clip rect
+    for _ in 0..4 {
+        let _ = render(
+            &mut browser,
+            vec![
+                egui::Event::PointerMoved(show_more_pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -80.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    let f_more = render(&mut browser, vec![]);
+    for extra_loader in ["LiteLoader", "Babric", "BTA (Babric)", "Legacy Fabric", "Ornithe", "Rift"] {
+        find_label_recursive(&f_more, extra_loader)?;
+    }
+
+    let hide_inst_pos = find_label_recursive(&f_more, "Hide installed items")?;
+    let _ = render(&mut browser, vec![egui::Event::PointerMoved(hide_inst_pos), click(hide_inst_pos, true)]);
+    let _ = render(&mut browser, vec![click(hide_inst_pos, false)]);
+    let hidden_out = render(&mut browser, vec![]);
+    assert!(
+        find_label_recursive(&hidden_out, "Sodium [installed]").is_err(),
+        "Hide installed items should filter out Sodium"
+    );
+    find_label_recursive(&hidden_out, "Fabric API")?;
+
+    // 4. ReviewMessageBox parity: Review and confirm opens Confirm mods to download tree
+    let review_pos = find_label_recursive(&hidden_out, "Review and confirm")?;
+    let _ = render(&mut browser, vec![egui::Event::PointerMoved(review_pos), click(review_pos, true)]);
+    let _ = render(&mut browser, vec![click(review_pos, false)]);
+    let _ = render(&mut browser, vec![]);
+    let rev_out = render(&mut browser, vec![]);
+    find_label_recursive(&rev_out, "Confirm mods to download")?;
+    find_label_recursive(&rev_out, "You're about to download the following mods:")?;
+    find_label_recursive(&rev_out, "Filename: fabric-api-0.100.0.jar")?;
+    find_label_recursive(&rev_out, "Provider: Modrinth")?;
+    find_label_recursive(&rev_out, "Version Type: Release")?;
+    find_label_recursive(&rev_out, "Only mods with a check will be downloaded!")?;
+
+    // Test DependenciesResolved event -> Toggle Dependencies in ReviewMessageBox
+    let dep_item = super::resource_browser::ReviewItem {
+        download: SelectedDownload {
+            provider: ProviderTab::Modrinth,
+            project: UnifiedProject {
+                provider: ProviderTab::Modrinth,
+                id: "dep1".into(),
+                slug: "dep1".into(),
+                title: "Cloth Config".into(),
+                description: "Config library".into(),
+                author: "shedaniel".into(),
+                icon_url: None,
+                website_url: None,
+            },
+            version: UnifiedVersion {
+                id: "dep-v1".into(),
+                project_id: "dep1".into(),
+                name: "15.0.0".into(),
+                version_number: "15.0.0".into(),
+                version_type: "Release".into(),
+                game_versions: vec!["1.21.1".into()],
+                loaders: vec!["fabric".into()],
+                changelog: None,
+                filename: "cloth-config-15.0.0.jar".into(),
+                size: 512,
+                download_url: Some("https://cdn.modrinth.com/cloth.jar".into()),
+                browser_download_url: None,
+                sha1: None,
+                sha512: None,
+                md5: None,
+                curseforge_file_id: None,
+                dependencies: Vec::new(),
+            },
+            target_folder: root.path().join("mods"),
+            kind: crate::instances::resources::ResourceKind::Mods,
+            enabled: true,
+        },
+        required_by: vec!["Fabric API".into()],
+        maybe_installed: false,
+        expanded: true,
+    };
+    let rev_cancel = collect_text_rects(&rev_out, "Cancel")
+        .last()
+        .map(|r| r.center())
+        .context("Missing review Cancel")?;
+    let _ = render(&mut browser, vec![egui::Event::PointerMoved(rev_cancel), click(rev_cancel, true)]);
+    let _ = render(&mut browser, vec![click(rev_cancel, false)]);
+    let _ = render(&mut browser, vec![]);
+    let back_out = render(&mut browser, vec![]);
+    assert!(find_label_recursive(&back_out, "Confirm mods to download").is_err());
+
+    // Simulate dependency resolution finishing via Receive
+    browser.selected_downloads[0].version.dependencies.push(
+        super::resource_browser::UnifiedDependency {
+            project_id: Some("dep1".into()),
+            version_id: None,
+            dep_type: "required".into(),
+        },
+    );
+    let rev_pos2 = find_label_recursive(&back_out, "Review and confirm")?;
+    let _ = render(&mut browser, vec![egui::Event::PointerMoved(rev_pos2), click(rev_pos2, true)]);
+    let _ = render(&mut browser, vec![click(rev_pos2, false)]);
+    let _ = render(&mut browser, vec![]);
+    let dep_wait_out = render(&mut browser, vec![]);
+    find_label_recursive(&dep_wait_out, "Download dependencies")?;
+    find_label_recursive(&dep_wait_out, "Searching for dependencies...")?;
+    find_label_recursive(&dep_wait_out, "Skip")?;
+
+    // Deliver DependenciesResolved(req_id = 1)
+    let base_item = super::resource_browser::ReviewItem {
+        download: browser.selected_downloads[0].clone(),
+        required_by: Vec::new(),
+        maybe_installed: false,
+        expanded: true,
+    };
+    let _ = browser.receive(
+        super::resource_browser::ResourceBrowserEvent::DependenciesResolved(
+            1,
+            vec![base_item, dep_item],
+            Vec::new(),
+        ),
+        &ctx,
+        &tx,
+    );
+    let _ = render(&mut browser, vec![]);
+    let rev_with_deps = render(&mut browser, vec![]);
+    find_label_recursive(&rev_with_deps, "Confirm mods to download")?;
+    find_label_recursive(&rev_with_deps, "Cloth Config")?;
+    find_label_recursive(&rev_with_deps, "Required by: Fabric API")?;
+    let toggle_deps_pos = find_label_recursive(&rev_with_deps, "Toggle Dependencies")?;
+    let _ = render(
+        &mut browser,
+        vec![egui::Event::PointerMoved(toggle_deps_pos), click(toggle_deps_pos, true)],
+    );
+    let _ = render(&mut browser, vec![click(toggle_deps_pos, false)]);
+    let deps_toggled_out = render(&mut browser, vec![]);
+    assert!(
+        find_label_recursive(&deps_toggled_out, "Required by: Fabric API").is_err(),
+        "Toggle Dependencies should hide/uncheck dependency rows"
+    );
+
+    // 5. Provider switching keeps search term & CurseForge shows compact filter set
+    let rev_cancel2 = collect_text_rects(&deps_toggled_out, "Cancel")
+        .last()
+        .map(|r| r.center())
+        .context("Missing second review Cancel")?;
+    let _ = render(&mut browser, vec![egui::Event::PointerMoved(rev_cancel2), click(rev_cancel2, true)]);
+    let _ = render(&mut browser, vec![click(rev_cancel2, false)]);
+    let _ = render(&mut browser, vec![]);
+    let main_out = render(&mut browser, vec![]);
+    browser.search_query = "sodium".into();
+    let cf_tab = find_label_recursive(&main_out, "CurseForge")?;
+    let _ = render(&mut browser, vec![egui::Event::PointerMoved(cf_tab), click(cf_tab, true)]);
+    let _ = render(&mut browser, vec![click(cf_tab, false)]);
+    let cf_out = render(&mut browser, vec![]);
+    assert_eq!(browser.search_query, "sodium");
+    assert_eq!(browser.active_provider, ProviderTab::CurseForge);
+    // CurseForge omits Modrinth-only Extended Loaders / Environments / Open source / Advanced exclusions
+    assert!(find_label_recursive(&cf_out, "Show More").is_err());
+    assert!(find_label_recursive(&cf_out, "Environments").is_err());
+    assert!(find_label_recursive(&cf_out, "Open source only").is_err());
+    assert!(find_label_recursive(&cf_out, "Advanced exclusions").is_err());
+
+    // 6. Standalone ProjectItem checkbox geometry & non-mod supportsFiltering == false
+    let cb_ctx = Context::default();
+    let mut item_cb_center = None;
+    let _ = cb_ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let r = super::ProjectItem::new(
+                    "Fabric API",
+                    "Essential hooks",
+                    None,
+                    vec2(40.0, 40.0),
+                    true,
+                )
+                .with_checkbox(true)
+                .with_installed(false)
+                .with_multiline_description(true)
+                .with_sharp_selection(true)
+                .show_interactive(ui);
+                item_cb_center = r.checkbox_rect.map(|cb| cb.center());
+            });
+        },
+    );
+    assert!(item_cb_center.is_some());
+
+    let rp_ctx = Context::default();
+    rp_ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut rp_artwork = Artwork::new(&rp_ctx);
+    let mut rp_browser = ResourceBrowserModal::new_download(
+        crate::instances::resources::ResourceKind::ResourcePacks,
+        root.path().join("resourcepacks"),
+        "1.21.1".into(),
+        Vec::new(),
+        HashSet::new(),
+        false,
+        None,
+    );
+    rp_browser.search_request = Request::Ready(());
+    rp_browser.submitted_query = Some(String::new());
+    for _ in 0..2 {
+        let rp_out = rp_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = rp_browser.show(
+                    ctx,
+                    &tx,
+                    &mut rp_artwork,
+                    root.path(),
+                    &mut override_loaders,
+                    false,
+                );
+            },
+        );
+        if rp_out
+            .shapes
+            .iter()
+            .any(|s| format!("{:?}", s.shape).contains("Download resource packs"))
+        {
+            find_label_recursive(&rp_out, "Download resource packs")?;
+            assert!(find_label_recursive(&rp_out, "Filter options").is_err());
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn resource_browser_auto_fetches_next_page_at_list_end() -> Result<()> {
+    use super::resource_browser::{ProviderTab, ResourceBrowserModal, UnifiedProject};
+
+    let root = tempfile::tempdir()?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut artwork = Artwork::new(&ctx);
+    let (tx, _rx) = mpsc::channel();
+
+    let mut browser = ResourceBrowserModal::new_download(
+        crate::instances::resources::ResourceKind::Mods,
+        root.path().join("mods"),
+        "1.21.1".into(),
+        vec!["fabric".into()],
+        HashSet::new(),
+        false,
+        None,
+    );
+    browser.search_request = Request::Ready(());
+    browser.submitted_query = Some(String::new());
+    browser.next_offset = Some(20);
+    browser.projects = (0..12)
+        .map(|i| UnifiedProject {
+            provider: ProviderTab::Modrinth,
+            id: format!("mod-{i}"),
+            slug: format!("mod-{i}"),
+            title: format!("Mod Item {i}"),
+            description: format!("Description for mod {i}"),
+            author: "tester".into(),
+            icon_url: None,
+            website_url: None,
+        })
+        .collect();
+
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 720.0));
+    let mut override_loaders = false;
+    let mut sim_time = 1.0_f64;
+    let mut render = |browser: &mut ResourceBrowserModal, events: Vec<egui::Event>| {
+        sim_time += 0.05;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(sim_time),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+            },
+        )
+    };
+
+    let _ = render(&mut browser, vec![]);
+    let out = render(&mut browser, vec![]);
+
+    // 1. No "Load more" button rendered, and not fetched yet while scrolled at top
+    assert!(find_label_recursive(&out, "Load more").is_err());
+    assert!(matches!(browser.search_request, super::modpack_browser::Request::Ready(())));
+    assert_eq!(browser.search_offset, 0);
+
+    // 2. Scroll to bottom of list -> automatically fetches page at offset 20
+    let list_pos = find_label_recursive(&out, "Mod Item 0")?;
+    for _ in 0..8 {
+        let _ = render(
+            &mut browser,
+            vec![
+                egui::Event::PointerMoved(list_pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -120.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    let _ = render(&mut browser, vec![]);
+
+    assert!(
+        matches!(browser.search_request, super::modpack_browser::Request::Loading(_)),
+        "reaching the end of the list must automatically trigger fetching the next page"
+    );
+    assert_eq!(browser.search_offset, 20);
+
+    // 3. Details pane preserves search-hit author ("opekope2") when Modrinth /project/{id} omits author
+    //    and renders project title with blue hyperlink color.
+    let mut details_browser = ResourceBrowserModal::new_download(
+        crate::instances::resources::ResourceKind::Mods,
+        root.path().join("mods"),
+        "1.21.1".into(),
+        vec!["fabric".into()],
+        HashSet::new(),
+        false,
+        None,
+    );
+    details_browser.search_request = Request::Ready(());
+    details_browser.submitted_query = Some(String::new());
+    let proj = UnifiedProject {
+        provider: ProviderTab::Modrinth,
+        id: "optigui".into(),
+        slug: "optigui".into(),
+        title: "OptiGUI".into(),
+        description: "OptiGUI is a client-side mod".into(),
+        author: "opekope2".into(),
+        icon_url: None,
+        website_url: Some("https://modrinth.com/mod/optigui".into()),
+    };
+    details_browser.projects = vec![proj.clone()];
+    details_browser.active_provider = ProviderTab::Modrinth;
+
+    let d_ctx = Context::default();
+    d_ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut d_artwork = Artwork::new(&d_ctx);
+    let _ = d_ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), &mut override_loaders, false);
+        },
+    );
+    let list_out = d_ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), &mut override_loaders, false);
+        },
+    );
+    let opti_pos = find_label_recursive(&list_out, "OptiGUI")?;
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = d_ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(opti_pos), click(opti_pos, true)],
+            ..Default::default()
+        },
+        |ctx| {
+            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), &mut override_loaders, false);
+        },
+    );
+    let _ = d_ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![click(opti_pos, false)],
+            ..Default::default()
+        },
+        |ctx| {
+            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), &mut override_loaders, false);
+        },
+    );
+    let _ = details_browser.receive(
+        super::resource_browser::ResourceBrowserEvent::Details(
+            1,
+            ProviderTab::Modrinth,
+            "optigui".into(),
+            Ok(super::resource_browser::UnifiedDetails {
+                title: "OptiGUI".into(),
+                authors: Vec::new(),
+                body: "Body text".into(),
+                website_url: Some("https://modrinth.com/mod/optigui".into()),
+                issues_url: None,
+                wiki_url: None,
+                source_url: None,
+                discord_url: None,
+                donations: Vec::new(),
+                archived: false,
+            }),
+        ),
+        &d_ctx,
+        &tx,
+    );
+    let details_out = d_ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), &mut override_loaders, false);
+        },
+    );
+    find_label_recursive(&details_out, "opekope2")?;
+    find_label_recursive(&details_out, "by ")?;
+
+    // Verify details title hyperlink uses hyperlink_color (not strong white override)
+    let expected_link = d_ctx.style().visuals.hyperlink_color;
+    let mut found_blue_title = false;
+    let _ = find_shape_recursive(&details_out, &mut |shape| {
+        if let egui::Shape::Text(t) = shape
+            && t.galley.job.text == "OptiGUI"
+            && t.pos.x > 400.0
+            && (t.override_text_color == Some(expected_link)
+                || t.fallback_color == expected_link
+                || t.galley
+                    .job
+                    .sections
+                    .iter()
+                    .any(|s| s.format.color == expected_link))
+        {
+            found_blue_title = true;
+            return Some(());
+        }
+        None
+    });
+    assert!(found_blue_title, "details header 'OptiGUI' should render in hyperlink color");
+
     Ok(())
 }
 

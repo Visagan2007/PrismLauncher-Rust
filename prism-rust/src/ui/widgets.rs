@@ -1606,20 +1606,24 @@ pub(super) const WIDEBAR_MIN_WIDTH: f32 = 100.0;
 pub(super) const WIDEBAR_MAX_WIDTH: f32 = 108.0;
 
 /// Computes a compact right-hand `WideBar` width clamped to `[min_w, WIDEBAR_MAX_WIDTH]`
-/// so the action bar stays trim while long labels wrap cleanly instead of clipping.
+/// for plain buttons while giving split menu buttons enough width to stay on one line.
 pub(super) fn widebar_width(ui: &Ui, buttons: &[&str], menus: &[&str], min_w: f32) -> f32 {
     let font = FontId::proportional(12.0);
     let fg = ui.visuals().text_color();
-    let mut max_w = min_w;
+    let mut button_w = min_w;
     for label in buttons {
         let w = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), fg).size().x + 14.0;
-        max_w = max_w.max(w);
+        button_w = button_w.max(w);
     }
+    let mut menu_w = min_w;
     for label in menus {
         let w = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), fg).size().x + 28.0;
-        max_w = max_w.max(w);
+        menu_w = menu_w.max(w);
     }
-    max_w.min(WIDEBAR_MAX_WIDTH.max(min_w)).ceil()
+    button_w
+        .min(WIDEBAR_MAX_WIDTH.max(min_w))
+        .max(menu_w)
+        .ceil()
 }
 
 /// Simpler two-region `WideBar` that renders top items cleanly at the top and optional bottom items flush at bottom,

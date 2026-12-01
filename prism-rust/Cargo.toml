@@ -19,12 +19,13 @@ md-5 = "0.10"
 rand = "0.10"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls-native-roots"] }
-resvg = { version = "0.45", default-features = false }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 roxmltree = "0.20"
 rfd = "0.15"
 rsa = { version = "0.9", features = ["sha1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 sha1 = "0.10"
 sha2 = "0.10"
 shlex = "1.3"

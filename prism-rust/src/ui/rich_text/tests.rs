@@ -368,3 +368,95 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
         drop(replacement);
         drop(guards);
     }
+
+    #[test]
+    fn svg_badge_text_rasterizes_with_system_fonts() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="24">
+            <rect width="120" height="24" fill="#555555"/>
+            <text x="60" y="16" fill="#ffffff" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="12" text-anchor="middle">Modrinth</text>
+        </svg>"##;
+        let img = rasterize_svg_image(svg).expect("SVG badge should rasterize");
+        assert_eq!(img.size, [120, 24]);
+        let white_ish = img
+            .pixels
+            .iter()
+            .filter(|px| px.r() > 200 && px.g() > 200 && px.b() > 200)
+            .count();
+        assert!(
+            white_ish > 20,
+            "SVG text glyphs should paint bright pixels over the dark background (got {white_ish})"
+        );
+    }
+
+    #[test]
+    fn consecutive_badge_images_wrap_horizontally_in_rich_text() {
+        let url_a = "https://example.invalid/test-badge-a.svg";
+        let url_b = "https://example.invalid/test-badge-b.svg";
+        let md = format!("[![One]({url_a})](https://example.invalid/1)\n\
+                          [![Two]({url_b})](https://example.invalid/2)");
+        let blocks = parse(&md);
+        assert_eq!(blocks.len(), 2);
+
+        let ctx = egui::Context::default();
+        let img = egui::ColorImage::new([100, 20], egui::Color32::from_rgb(80, 140, 200));
+        let tex_a = ctx.load_texture(url_a, img.clone(), egui::TextureOptions::LINEAR);
+        let tex_b = ctx.load_texture(url_b, img, egui::TextureOptions::LINEAR);
+        {
+            let mut cache = image_cache().lock().unwrap();
+            cache.insert(url_a.to_owned(), ImageStatus::Ready(tex_a.clone()));
+            cache.insert(url_b.to_owned(), ImageStatus::Ready(tex_b.clone()));
+        }
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render(ui, &md);
+                });
+            },
+        );
+        let mut badge_rects = Vec::new();
+        for clipped in &out.shapes {
+            fn visit(
+                shape: &egui::Shape,
+                ids: (egui::TextureId, egui::TextureId),
+                rects: &mut Vec<egui::Rect>,
+            ) {
+                match shape {
+                    egui::Shape::Rect(r)
+                        if r.fill_texture_id() == ids.0 || r.fill_texture_id() == ids.1 =>
+                    {
+                        rects.push(r.rect);
+                    }
+                    egui::Shape::Mesh(m)
+                        if m.texture_id == ids.0 || m.texture_id == ids.1 =>
+                    {
+                        if let Some(xs) = m.vertices.iter().map(|v| v.pos.x).reduce(f32::min)
+                            && let Some(ys) = m.vertices.iter().map(|v| v.pos.y).reduce(f32::min)
+                            && let Some(xe) = m.vertices.iter().map(|v| v.pos.x).reduce(f32::max)
+                            && let Some(ye) = m.vertices.iter().map(|v| v.pos.y).reduce(f32::max)
+                        {
+                            rects.push(egui::Rect::from_min_max(egui::pos2(xs, ys), egui::pos2(xe, ye)));
+                        }
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| visit(s, ids, rects)),
+                    _ => {}
+                }
+            }
+            visit(&clipped.shape, (tex_a.id(), tex_b.id()), &mut badge_rects);
+        }
+        {
+            let mut cache = image_cache().lock().unwrap();
+            cache.remove(url_a);
+            cache.remove(url_b);
+        }
+        assert!(badge_rects.len() >= 2, "expected 2 rendered badge meshes, got {badge_rects:?}");
+        assert!(
+            (badge_rects[0].min.y - badge_rects[1].min.y).abs() < 2.0
+                && badge_rects[1].min.x > badge_rects[0].max.x,
+            "consecutive badges should sit side-by-side on the same horizontal row, got {badge_rects:?}"
+        );
+    }
