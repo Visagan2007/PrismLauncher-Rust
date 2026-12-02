@@ -298,28 +298,38 @@ pub(crate) fn install_icon_bytes(
 
     ensure_directory(icons_dir)?;
     let folded_key = key.to_lowercase();
-    if let Ok(entries) = fs::read_dir(icons_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(existing_key) = icon_key(&path) else {
-                continue;
-            };
-            if existing_key.to_lowercase() != folded_key {
-                continue;
-            }
-            if !replace {
-                return Ok(existing_key.to_owned());
-            }
-            if let Ok(meta) = fs::symlink_metadata(&path)
-                && meta.is_file()
-                && plain_copy_entry(&meta)
-            {
-                let _ = fs::remove_file(&path);
-            }
+    let mut existing = Vec::new();
+    for entry in fs::read_dir(icons_dir)?.flatten() {
+        let path = entry.path();
+        let Some(existing_key) = icon_key(&path) else {
+            continue;
+        };
+        if existing_key.to_lowercase() != folded_key
+            || !entry.metadata().is_ok_and(|meta| meta.is_file() && plain_copy_entry(&meta))
+        {
+            continue;
         }
+        if !replace {
+            return Ok(existing_key.to_owned());
+        }
+        existing.push(path);
     }
 
-    let target = icons_dir.join(format!("{key}.{extension}"));
+    let requested_path = icons_dir.join(format!("{key}.{extension}"));
+    // Replace the same-format icon at its existing path, even if its casing differs.
+    let target = existing
+        .iter()
+        .find(|path| **path == requested_path)
+        .or_else(|| {
+            existing.iter().find(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .and_then(supported_extension)
+                    .is_some_and(|existing| existing == extension)
+            })
+        })
+        .cloned()
+        .unwrap_or(requested_path);
     let mut temp = tempfile::NamedTempFile::new_in(icons_dir)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
@@ -327,17 +337,25 @@ pub(crate) fn install_icon_bytes(
         temp.persist(&target)
             .map_err(|error| error.error)
             .with_context(|| format!("Save icon to {}", target.display()))?;
+        for old in existing {
+            if old != target {
+                let _ = fs::remove_file(old);
+            }
+        }
     } else {
         match temp.persist_noclobber(&target) {
             Ok(_) => {}
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error)
+                if error.error.kind() == io::ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(&target)
+                        .is_ok_and(|meta| meta.is_file() && plain_copy_entry(&meta)) => {}
             Err(error) => {
                 return Err(error.error)
                     .with_context(|| format!("Save icon to {}", target.display()));
             }
         }
     }
-    Ok(key.to_owned())
+    Ok(icon_key(&target).unwrap_or(key).to_owned())
 }
 
 pub(crate) fn install_icon_image(
@@ -537,6 +555,36 @@ pub(crate) fn install_bundled_icon_from_zip<R: Read + Seek>(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    const SAMPLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><rect width="12" height="12"/></svg>"#;
+
+    #[test]
+    fn failed_icon_replacement_preserves_the_previous_format() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        install_icon_bytes(dir.path(), "fixture", "svg", SAMPLE_SVG, true)?;
+        let png = RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let target = dir.path().join("fixture.png");
+        fs::create_dir(&target)?;
+
+        assert!(install_icon_image(dir.path(), "fixture", &png, true).is_err());
+        assert_eq!(fs::read(dir.path().join("fixture.svg"))?, SAMPLE_SVG);
+
+        fs::remove_dir(&target)?;
+        install_icon_image(dir.path(), "fixture", &png, true)?;
+        assert!(!dir.path().join("fixture.svg").exists());
+        assert!(target.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn icon_reuse_ignores_same_stem_directories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("fixture.png"))?;
+
+        install_icon_bytes(dir.path(), "fixture", "svg", SAMPLE_SVG, false)?;
+        assert_eq!(fs::read(dir.path().join("fixture.svg"))?, SAMPLE_SVG);
+        Ok(())
+    }
 
     #[test]
     fn bundled_zip_icon_normalizes_dot_slash_and_backslashes_and_pack_fallback() -> Result<()> {

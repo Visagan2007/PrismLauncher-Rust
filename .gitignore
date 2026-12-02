@@ -1,72 +1,108 @@
-# Rust build artifacts
-/target/
+# Rust build, debug, and packaging artifacts
 target/
-**/target/
-**/*.rs.bk
+*.rs.bk
 *.pdb
 *.exe
 *.dll
 *.so
 *.dylib
 *.dSYM/
+*.ilk
+*.exp
+*.app/
+*.class
+/release-assets/
 
 # C++ and CMake build artifacts (upstream reference)
 build/
-**/build/
 build-*/
 cmake-build-*/
 CMakeFiles/
 CMakeCache.txt
+CMakeUserPresets.json
+CMakeSettings.json
 compile_commands.json
 *.pro.user
 CMakeLists.txt.user*
 
-# Local instance and cache data
+# Local instance, runtime, and cache data
 instances/
-**/instances/
 !/prism-rust/src/instances/
 backups/
-**/backups/
-*.zip.tmp
-*.mrpack.tmp
+*.tmp
+.prism-rust-local-peer.lock
+.prism-rust-local-peer.json
+.prism-rust-lock
+live.check
 
-# Testing and coverage
+# Testing, coverage, and profiling
 coverage/
 *.lcov
+lcov.info
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+*.gcov
+tarpaulin-report.html
+cobertura.xml
+perf.data
+perf.data.old
 
-# IDE and editor files
+# IDE, editor, and language server files
 .idea/
+*.iml
 .vscode/
 .vs/
+.zed/
+.helix/
+.fleet/
+.cache/
+.project
+.settings/
+*.kdev4
+*.code-workspace
 *.swp
 *.swo
+*.swn
 *~
-*.code-workspace
-.fleet/
 
 # Operating system files
 .DS_Store
-*/.DS_Store
-**/.DS_Store
+.AppleDouble
+.LSOverride
+._*
 Thumbs.db
+Thumbs.db:encryptable
 ehthumbs.db
+ehthumbs_vista.db
 desktop.ini
 $RECYCLE.BIN/
+*.stackdump
+.directory
+.Trash-*
+.fuse_hidden*
+.nfs*
 
-# Logs and environment
+# Logs, environment, and secrets
 *.log
 logs/
 crash-reports/
 .env
 .env.*
+!.env.example
+!.env.template
+.envrc.local
+.direnv/
 
-# Superpowers and AI agent scratch / artifacts
+# AI agents, worktrees, and local planning artifacts
 .superpowers/
-**/.superpowers/
 superpowers/
-**/superpowers/
 .antigravity/
-**/.antigravity/
+.worktrees/
+graphify-out/
+.claude/settings.local.json
+.claude/worktrees/
 
 # Upstream C++ reference source (not part of the Rust build)
 PrismLauncher/

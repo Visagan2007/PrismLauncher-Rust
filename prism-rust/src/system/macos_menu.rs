@@ -82,9 +82,13 @@ impl NativeMenu {
             "Theme",
             true,
             &[
-                &action("system-theme", "System", true, None),
-                &action("light-theme", "Light", true, None),
-                &action("dark-theme", "Dark", true, None),
+                &action("theme:system", "System", true, None),
+                &action("theme:dark", "Dark", true, None),
+                &action("theme:bright", "Bright", true, None),
+                &action("theme:windows11", "Windows 11", true, None),
+                &action("theme:windowsvista", "Windows Vista", true, None),
+                &action("theme:windows", "Windows 9x", true, None),
+                &action("theme:fusion", "Fusion", true, None),
             ],
         )?;
         let view = Submenu::with_items(

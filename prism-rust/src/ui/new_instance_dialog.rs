@@ -355,25 +355,11 @@ impl Launcher {
             return true;
         }
 
-        let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
-        let (base_bg, _) = Self::prism_base_colors(ui.visuals());
-        let dark = ui.visuals().dark_mode;
-        let frame_border = Stroke::new(
-            1.0_f32,
-            if dark {
-                Color32::from_rgb(76, 76, 76)
-            } else {
-                Color32::from_rgb(197, 197, 197)
-            },
-        );
-        let control_border = Stroke::new(
-            1.0_f32,
-            if dark {
-                Color32::from_rgb(92, 92, 92)
-            } else {
-                Color32::from_rgb(165, 165, 165)
-            },
-        );
+        let theme = &self.active_theme;
+        let (highlight_bg, highlight_fg) = theme.highlight_colors();
+        let (base_bg, _) = theme.base_colors();
+        let frame_border = Stroke::new(1.0_f32, theme.border_color());
+        let control_border = Stroke::new(1.0_f32, theme.control_border_color());
         {
             let style = ui.style_mut();
             style
@@ -385,11 +371,7 @@ impl Launcher {
             let visuals = &mut style.visuals;
             visuals.selection.bg_fill = highlight_bg;
             visuals.widgets.noninteractive.bg_stroke = frame_border;
-            visuals.widgets.inactive.bg_fill = if dark {
-                Color32::from_rgb(56, 56, 56)
-            } else {
-                Color32::from_rgb(245, 245, 245)
-            };
+            visuals.widgets.inactive.bg_fill = theme.active.button;
             visuals.widgets.inactive.bg_stroke = control_border;
             visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
             visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, highlight_bg);
@@ -853,7 +835,10 @@ impl Launcher {
                     let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
                     let cached_icon = form.suggested_icon_image();
                     self.start_modrinth_install(
-                        ui.ctx(), name, form.group.clone(), icon, project, version, cached_icon,
+                        ui.ctx(),
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon },
+                        project,
+                        version,
                     );
                     return false;
                 }
@@ -869,7 +854,10 @@ impl Launcher {
                     let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
                     let cached_icon = form.suggested_icon_image();
                     self.start_curseforge_install(
-                        ui.ctx(), name, form.group.clone(), icon, project, version, cached_icon,
+                        ui.ctx(),
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon },
+                        project,
+                        version,
                     );
                     return false;
                 }
@@ -904,7 +892,12 @@ impl Launcher {
                     let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
                     let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
                     let cached_icon = form.suggested_icon_image();
-                    self.start_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), release.clone(), cached_icon);
+                    self.start_ftb_install(
+                        ui.ctx(),
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon },
+                        pack.clone(),
+                        release.clone(),
+                    );
                     return false;
                 }
                 if form.tab == NewInstanceTab::FtbLegacy {
@@ -916,7 +909,12 @@ impl Launcher {
                     };
                     let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
                     let cached_icon = form.suggested_icon_image();
-                    self.start_legacy_ftb_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), version.to_owned(), cached_icon);
+                    self.start_legacy_ftb_install(
+                        ui.ctx(),
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon },
+                        pack.clone(),
+                        version.to_owned(),
+                    );
                     return false;
                 }
                 if form.tab == NewInstanceTab::Technic {
@@ -924,7 +922,12 @@ impl Launcher {
                     let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
                     let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
                     let cached_icon = form.suggested_icon_image();
-                    self.start_technic_install(ui.ctx(), name, form.group.clone(), icon, pack.clone(), version.to_owned(), cached_icon);
+                    self.start_technic_install(
+                        ui.ctx(),
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon },
+                        pack.clone(),
+                        version.to_owned(),
+                    );
                     return false;
                 }
 
@@ -1254,11 +1257,7 @@ impl Launcher {
         let (base_bg, alt_bg) = Self::prism_base_colors(ui.visuals());
         let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
-        let header_bg = if ui.visuals().dark_mode {
-            Color32::from_rgb(58, 58, 58)
-        } else {
-            Color32::from_rgb(240, 240, 240)
-        };
+        let header_bg = super::theme::ResolvedTheme::from_ctx(ui.ctx()).table_header_fill();
         let table_height = (section_height - SEARCH_H - 7.0).max(106.0);
 
         ui.vertical(|ui| {

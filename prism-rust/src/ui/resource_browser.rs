@@ -1940,8 +1940,8 @@ impl ResourceBrowserModal {
                         };
                         SelectionButtonState::Ready {
                             label,
-                            proj: proj.clone(),
-                            ver: ver.clone(),
+                            proj,
+                            ver,
                             existing_idx,
                         }
                     } else {
@@ -1970,14 +1970,15 @@ impl ResourceBrowserModal {
                     if let Some(idx) = existing_idx {
                         self.selected_downloads.remove(idx);
                     } else {
-                        self.selected_downloads.push(SelectedDownload {
+                        let download = SelectedDownload {
                             provider: proj.provider,
-                            project: proj,
-                            version: ver,
+                            project: proj.clone(),
+                            version: ver.clone(),
                             target_folder: self.target_folder.clone(),
                             kind: self.kind,
                             enabled: true,
-                        });
+                        };
+                        self.selected_downloads.push(download);
                     }
                 }
             }
@@ -2735,12 +2736,12 @@ impl ResourceBrowserModal {
     }
 }
 
-enum SelectionButtonState {
+enum SelectionButtonState<'a> {
     Disabled(String),
     Ready {
         label: String,
-        proj: UnifiedProject,
-        ver: UnifiedVersion,
+        proj: &'a UnifiedProject,
+        ver: &'a UnifiedVersion,
         existing_idx: Option<usize>,
     },
 }
@@ -3723,9 +3724,11 @@ fn check_updates_blocking(
             .collect();
         let filters = PackFilters {
             loaders: inst_loaders.to_vec(),
-            minecraft_versions: (!mc_version.is_empty())
-                .then(|| vec![mc_version.to_owned()])
-                .unwrap_or_default(),
+            minecraft_versions: if mc_version.is_empty() {
+                Vec::new()
+            } else {
+                vec![mc_version.to_owned()]
+            },
             ..Default::default()
         };
         let mut needed: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -3781,7 +3784,7 @@ fn check_updates_blocking(
         }
     }
 
-    report.updates.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    report.updates.sort_by_cached_key(|update| update.name.to_lowercase());
     report
 }
 

@@ -4,13 +4,13 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use reqwest::redirect::Policy;
 
 use crate::java_detector::{JavaRuntime, launch_java_properties};
 use crate::minecraft::verified_download;
+use crate::system::http::{self, DynamicClientCache};
 
 mod catalog;
 mod manifest;
@@ -61,15 +61,16 @@ fn install_runtime(
     let release = catalog::discover(major, component, cancelled)?;
     let body = catalog::read_manifest(&release, cancelled)?;
     let plan = manifest::parse_windows_manifest(&body)?;
-    let client = crate::system::http::client_builder(
-        crate::system::http::configured_timeout().max(Duration::from_secs(300)),
-    )?
-    .https_only(true)
-    .redirect(Policy::custom(|attempt| {
-        attempt.error("Unexpected managed Java download redirect")
-    }))
-    .build()
-    .context("Connect to Mojang runtime downloads")?;
+    static CLIENT: DynamicClientCache = DynamicClientCache::new();
+    let client = CLIENT.get_or_init(|| {
+        http::client_builder(http::configured_timeout())?
+            .https_only(true)
+            .redirect(Policy::custom(|attempt| {
+                attempt.error("Unexpected managed Java download redirect")
+            }))
+            .build()
+            .context("Connect to Mojang runtime downloads")
+    })?;
 
     install_plan(
         &managed_root.join(&release.name),

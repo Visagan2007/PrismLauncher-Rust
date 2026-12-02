@@ -28,7 +28,7 @@ use super::loaders::{read_loader_profile, version_details};
 use super::log_format::{LogItem, LogParser};
 use super::models::{
     Argument, ArgumentValue, Arguments, Components, LaunchComponents, LaunchSettings, LaunchTarget,
-    Loader, Platform, ResolvedLaunchTarget, Session, VersionDetails,
+    MinecraftLoader, Platform, ResolvedLaunchTarget, Session, VersionDetails,
 };
 use super::{DEFAULT_MINECRAFT_PORT, MAX_LOG_LINE, METADATA_LIMIT, OUTPUT_DRAIN_GRACE};
 use super::{legacy_applet, legacy_lwjgl, server_lookup};
@@ -43,7 +43,7 @@ pub(super) fn is_legacy_applet(details: &VersionDetails, components: &LaunchComp
     let pre_1_6 = details.id == "1.5.2" || details.asset_index.id == "pre-1.6";
     let compatible_loader = match &components.loader {
         None => true,
-        Some((Loader::Forge, _)) => details.id == "1.5.2",
+        Some((MinecraftLoader::Forge, _)) => details.id == "1.5.2",
         Some(_) => false,
     };
     pre_1_6 && no_tweaker && compatible_loader
@@ -243,7 +243,7 @@ pub(crate) fn download_instance_files(
                 &base_jar,
                 cancelled,
             )?);
-        } else if matches!(loader, Loader::LiteLoader) {
+        } else if matches!(loader, MinecraftLoader::LiteLoader) {
             loader_profile = Some(super::loaders::read_liteloader_profile(
                 &client,
                 &root,
@@ -262,7 +262,7 @@ pub(crate) fn download_instance_files(
             )?);
         }
     } else if legacy_applet
-        && let Some((Loader::Forge, version)) = &components.loader
+        && let Some((MinecraftLoader::Forge, version)) = &components.loader
     {
         let prepared = prepare_legacy_fml(version, &details.id, &libraries, &game_dir, cancelled)?;
         jar_mods.insert(0, prepared.jar_mod);
@@ -440,10 +440,7 @@ pub(super) fn launch_with_java_discovery(
         // preparation scope below.
         let natives = TempDir::new_in(&instance_dir).context("Create native library directory")?;
         let natives_dir = strip_windows_verbatim(natives.path().to_path_buf());
-        // Everything only needed to prepare the launch (the HTTP client with its
-        // runtime thread, connection pool and TLS state, the parsed version
-        // metadata and the argument tables) is dropped when this block ends,
-        // instead of being held for as long as the game keeps running.
+        // The parsed metadata and argument tables are dropped before the game starts.
         let (command, java, _skin_server) = {
             let client = download_client()?;
 
@@ -473,11 +470,13 @@ pub(super) fn launch_with_java_discovery(
                 platform,
                 major_version,
                 bits,
-            } = select_launch_java_for_majors(
-                &configured_java,
-                required_java,
-                &compat_majors,
-                settings,
+            } = select_launch_java_with(
+                JavaSelection {
+                    configured: &configured_java,
+                    required: required_java,
+                    compatible_majors: &compat_majors,
+                    settings,
+                },
                 cancelled,
                 &notify,
                 discover_java,
@@ -491,6 +490,7 @@ pub(super) fn launch_with_java_discovery(
                         &notify,
                     )
                 },
+                inspect_java,
             )?;
             let java = strip_windows_verbatim(java);
             let configured_java_clean = strip_windows_verbatim(configured_java);
@@ -544,7 +544,7 @@ pub(super) fn launch_with_java_discovery(
                 .context("Install Minecraft client")?;
             let mut jar_mods = components.jar_mods;
             if legacy_applet
-                && let Some((Loader::Forge, version)) = &components.loader
+                && let Some((MinecraftLoader::Forge, version)) = &components.loader
             {
                 notify(format!("Checking Forge {version} legacy FML libraries…"));
                 let prepared =
@@ -581,7 +581,7 @@ pub(super) fn launch_with_java_discovery(
                         &client_jar,
                         cancelled,
                     )?);
-                } else if matches!(loader, Loader::LiteLoader) {
+                } else if matches!(loader, MinecraftLoader::LiteLoader) {
                     loader_profile = Some(super::loaders::read_liteloader_profile(
                         &client,
                         &root,
@@ -863,7 +863,7 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
             "net.fabricmc.intermediary" | "org.quiltmc.hashed" => mappings_present = true,
             uid if is_local_jar_mod(uid) => jar_mods.push(component.uid),
             uid => {
-                let Some(loader) = Loader::from_uid(uid) else {
+                let Some(loader) = MinecraftLoader::from_uid(uid) else {
                     if crate::instances::components::is_local_agent_uid(uid)
                         || is_custom_optional_uid(uid, &instance.path)
                     {
@@ -1024,34 +1024,13 @@ pub(super) fn select_launch_java(
     discover: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
     install: impl FnOnce(&Path, &AtomicBool) -> Result<Option<JavaRuntime>>,
 ) -> Result<LaunchJava> {
-    select_launch_java_for_majors(
-        configured,
-        required,
-        &compatible_java_majors(required, &[]),
-        settings,
-        cancelled,
-        notify,
-        discover,
-        install,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn select_launch_java_for_majors(
-    configured: &Path,
-    required: u32,
-    compatible_majors: &[u32],
-    settings: &LaunchSettings,
-    cancelled: &AtomicBool,
-    notify: &impl Fn(String),
-    discover: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
-    install: impl FnOnce(&Path, &AtomicBool) -> Result<Option<JavaRuntime>>,
-) -> Result<LaunchJava> {
-    select_launch_java_for_majors_with(
-        configured,
-        required,
-        compatible_majors,
-        settings,
+    select_launch_java_with(
+        JavaSelection {
+            configured,
+            required,
+            compatible_majors: &compatible_java_majors(required, &[]),
+            settings,
+        },
         cancelled,
         notify,
         discover,
@@ -1060,79 +1039,69 @@ pub(super) fn select_launch_java_for_majors(
     )
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn select_launch_java_with(
-    configured: &Path,
-    required: u32,
-    settings: &LaunchSettings,
-    cancelled: &AtomicBool,
-    notify: &impl Fn(String),
-    discover: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
-    install: impl FnOnce(&Path, &AtomicBool) -> Result<Option<JavaRuntime>>,
-    inspect: impl Fn(&Path, u32, &AtomicBool) -> Result<LaunchJava>,
-) -> Result<LaunchJava> {
-    select_launch_java_for_majors_with(
-        configured,
-        required,
-        &compatible_java_majors(required, &[]),
-        settings,
-        cancelled,
-        notify,
-        discover,
-        install,
-        inspect,
-    )
+pub(super) struct JavaSelection<'a> {
+    pub(super) configured: &'a Path,
+    pub(super) required: u32,
+    pub(super) compatible_majors: &'a [u32],
+    pub(super) settings: &'a LaunchSettings,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn select_launch_java_for_majors_with(
-    configured: &Path,
-    required: u32,
-    compatible_majors: &[u32],
-    settings: &LaunchSettings,
+pub(super) fn select_launch_java_with(
+    selection: JavaSelection<'_>,
     cancelled: &AtomicBool,
     notify: &impl Fn(String),
     discover: impl FnOnce(&Path, &AtomicBool) -> Vec<JavaRuntime>,
     install: impl FnOnce(&Path, &AtomicBool) -> Result<Option<JavaRuntime>>,
     inspect: impl Fn(&Path, u32, &AtomicBool) -> Result<LaunchJava>,
 ) -> Result<LaunchJava> {
-    let checked = inspect(configured, required, cancelled);
-    check_cancelled(cancelled)?;
-    let needs_compatible_runtime = !checked.as_ref().is_ok_and(|java| {
+    let JavaSelection {
+        configured,
+        required,
+        compatible_majors,
+        settings,
+    } = selection;
+    let can_use = |java: &LaunchJava| {
         is_compatible_java(java.major_version, compatible_majors, required)
             || settings.ignore_java_compatibility
-    });
-    if needs_compatible_runtime {
-        for &major in compatible_majors {
-            if let Some(pinned) = settings.pinned_java_paths.get(&major)
-                && let Ok(pinned_exec) = java_executable(pinned)
-                && let Ok(java) = inspect(&pinned_exec, required, cancelled)
-                && (is_compatible_java(java.major_version, compatible_majors, required)
-                    || settings.ignore_java_compatibility)
-            {
-                return Ok(java);
+    };
+    let checked = inspect(configured, required, cancelled);
+    check_cancelled(cancelled)?;
+    if checked.as_ref().is_ok_and(can_use) {
+        return checked;
+    }
+    for &major in compatible_majors {
+        if let Some(pinned) = settings.pinned_java_paths.get(&major)
+            && let Ok(pinned_exec) = java_executable(pinned)
+        {
+            let inspected = inspect(&pinned_exec, required, cancelled);
+            check_cancelled(cancelled)?;
+            if inspected.as_ref().is_ok_and(can_use) {
+                return inspected;
             }
         }
-        if let Some(root) = &settings.java_search_root {
-            if settings.autodiscover_java {
-                notify(format!("Looking for a local Java {required} installation…"));
-                let installations = discover(root, cancelled);
+    }
+    if let Some(root) = &settings.java_search_root {
+        if settings.autodiscover_java {
+            notify(format!("Looking for a local Java {required} installation…"));
+            let installations = discover(root, cancelled);
+            check_cancelled(cancelled)?;
+            for runtime in installations.into_iter().filter(|runtime| {
+                is_compatible_java(runtime.major_version, compatible_majors, required)
+            }) {
+                let executable = graphical_java_executable(runtime.path);
+                let inspected = inspect(&executable, required, cancelled);
                 check_cancelled(cancelled)?;
-                if let Some(runtime) = installations.into_iter().find(|runtime| {
-                    is_compatible_java(runtime.major_version, compatible_majors, required)
-                }) {
-                    let executable = graphical_java_executable(runtime.path);
-                    return inspect(&executable, required, cancelled);
+                if inspected.as_ref().is_ok_and(can_use) {
+                    return inspected;
                 }
             }
-            if settings.autodownload_java
-                && let Some(runtime) = install(root, cancelled)?
-            {
-                check_cancelled(cancelled)?;
-                let executable = graphical_java_executable(runtime.path);
-                return inspect(&executable, required, cancelled);
-            }
+        }
+        if settings.autodownload_java
+            && let Some(runtime) = install(root, cancelled)?
+        {
+            check_cancelled(cancelled)?;
+            let executable = graphical_java_executable(runtime.path);
+            return inspect(&executable, required, cancelled);
         }
     }
     checked
@@ -1213,7 +1182,7 @@ fn inspect_java(java: &Path, required: u32, cancelled: &AtomicBool) -> Result<La
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn java_compatibility_warning(
     installed: u32,
     required: u32,

@@ -199,7 +199,9 @@ fn clean_xml(raw: &str) -> String {
 fn decode_entity(input: &str) -> Option<(char, usize)> {
     let after_amp = input.strip_prefix('&')?;
     let search_len = after_amp.len().min(16);
-    let semi = after_amp[..search_len].find(';')?;
+    let semi = after_amp.as_bytes()[..search_len]
+        .iter()
+        .position(|&byte| byte == b';')?;
     let entity = &after_amp[..semi];
     let ch = match entity {
         "amp" => '&',
@@ -268,6 +270,12 @@ mod tests {
             "&lt;script&gt; 'hi' 'hex' \u{2019} &unknown;"
         );
         assert_eq!(clean_xml("<![CDATA[Literal & <tag>]]>"), "Literal & <tag>");
+    }
+
+    #[test]
+    fn clean_xml_preserves_unicode_after_an_unknown_entity() {
+        let title = "Release &unrecognizedX🙂 notes";
+        assert_eq!(clean_xml(title), title);
     }
 
     #[test]

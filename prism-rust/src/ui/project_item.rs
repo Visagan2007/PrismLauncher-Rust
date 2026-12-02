@@ -170,11 +170,12 @@ impl<'a> ProjectItem<'a> {
                 }
             } else {
                 // Placeholder rectangle while loading
+                let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
                 painter.rect(
                     icon_rect,
                     3.0,
-                    Color32::from_rgb(30, 31, 33).gamma_multiply(alpha),
-                    Stroke::new(1.0_f32, Color32::from_rgb(52, 54, 58).gamma_multiply(alpha)),
+                    theme.active.alternate_base.gamma_multiply(alpha),
+                    Stroke::new(1.0_f32, theme.border_color().gamma_multiply(alpha)),
                     StrokeKind::Inside,
                 );
             }

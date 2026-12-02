@@ -246,7 +246,7 @@ where
                 .or_else(|| entry["cachedVersion"].as_str())
                 .unwrap_or_default()
                 .to_owned();
-            let patch = read_patch_value(&patches_dir.join(format!("{uid}.json")));
+            let patch = read_component_patch(&patches_dir, &uid);
             let is_local = super::is_local_jar_mod(&uid) || is_local_agent_uid(&uid);
 
             let meta_opt = if let Some(patch_val) = &patch {
@@ -446,10 +446,11 @@ fn read_patch_value(path: &Path) -> Option<Value> {
 }
 
 pub(crate) fn read_component_patch(patches_dir: &Path, uid: &str) -> Option<Value> {
-    if !is_instance_id(uid) {
-        return None;
-    }
-    read_patch_value(&patches_dir.join(format!("{uid}.json")))
+    read_patch_value(&component_patch_path(patches_dir, uid)?)
+}
+
+fn component_patch_path(patches_dir: &Path, uid: &str) -> Option<PathBuf> {
+    is_instance_id(uid).then(|| patches_dir.join(format!("{uid}.json")))
 }
 
 pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileComponent>> {
@@ -489,9 +490,9 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
         if uid.is_empty() {
             continue;
         }
-        let patch_candidate = patches_dir.join(format!("{uid}.json"));
-        let patch_value = read_patch_value(&patch_candidate);
-        let patch_path = patch_value.as_ref().map(|_| patch_candidate);
+        let patch_candidate = component_patch_path(&patches_dir, &uid);
+        let patch_value = patch_candidate.as_deref().and_then(read_patch_value);
+        let patch_path = patch_candidate.filter(|_| patch_value.is_some());
         let is_custom = patch_path.is_some();
 
         let version = patch_value
@@ -1287,9 +1288,38 @@ mod component_tests {
             &valid_json,
             r#"{"formatVersion":1,"uid":"org.test.imported","name":"Imported","version":"2.0"}"#,
         )?;
-        let count = store.import_component_files(&instance, &[valid_json.clone()])?;
+        let count = store.import_component_files(&instance, std::slice::from_ref(&valid_json))?;
         assert_eq!(count, 1);
         assert!(store.import_component_files(&instance, &[valid_json]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn listed_components_only_load_flat_patch_filenames() -> Result<()> {
+        let (_root, store, instance) = test_store_with_instance()?;
+        store.add_empty_component(&instance, "org.example.valid", "Recognized Patch")?;
+        let mut profile = read_pack_json(&instance.path)?;
+        profile["components"]
+            .as_array_mut()
+            .context("Missing components")?
+            .push(json!({"uid": "category/example", "cachedName": "Listed Only"}));
+        write_pack_json(&instance.path, &profile)?;
+        let folder = instance.path.join("patches/category");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("example.json"), br#"{"name":"Nested Patch"}"#)?;
+
+        let components = load_instance_components(&instance)?;
+        let flat = components
+            .iter()
+            .find(|entry| entry.uid == "org.example.valid")
+            .context("Missing flat component")?;
+        assert!(flat.is_custom);
+        let nested = components
+            .iter()
+            .find(|entry| entry.uid == "category/example")
+            .context("Missing displayed nested component")?;
+        assert_eq!(nested.name, "Listed Only");
+        assert!(nested.patch_path.is_none());
         Ok(())
     }
 

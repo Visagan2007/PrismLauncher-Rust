@@ -361,9 +361,15 @@ pub fn composite_pixel(dst: &mut RgbaImage, dx: u32, dy: u32, src: Rgba<u8>) {
     );
 }
 
-fn blit_region(dst: &mut RgbaImage, dx: u32, dy: u32, src: &RgbaImage, sx: u32, sy: u32, w: u32, h: u32) {
-    for py in 0..h {
-        for px in 0..w {
+fn blit_region(
+    dst: &mut RgbaImage,
+    [dx, dy]: [u32; 2],
+    src: &RgbaImage,
+    [sx, sy]: [u32; 2],
+    [width, height]: [u32; 2],
+) {
+    for py in 0..height {
+        for px in 0..width {
             if sx + px < src.width() && sy + py < src.height() {
                 composite_pixel(dst, dx + px, dy + py, *src.get_pixel(sx + px, sy + py));
             }
@@ -379,32 +385,32 @@ pub fn generate_preview(texture: &RgbaImage, model: SkinArmModel) -> RgbaImage {
     let arm_x = if slim { 1 } else { 0 };
 
     // Front view
-    blit_region(&mut preview, 4, 2, texture, 8, 8, 8, 8);
-    blit_region(&mut preview, 4, 2, texture, 40, 8, 8, 8);
-    blit_region(&mut preview, 4, 10, texture, 20, 20, 8, 12);
-    blit_region(&mut preview, 4, 10, texture, 20, 36, 8, 12);
-    blit_region(&mut preview, 4, 22, texture, 4, 20, 4, 12);
-    blit_region(&mut preview, 4, 22, texture, 4, 36, 4, 12);
-    blit_region(&mut preview, 8, 22, texture, 20, 52, 4, 12);
-    blit_region(&mut preview, 8, 22, texture, 4, 52, 4, 12);
-    blit_region(&mut preview, arm_x, 10, texture, 44, 20, arm_w, 12);
-    blit_region(&mut preview, arm_x, 10, texture, 44, 36, arm_w, 12);
-    blit_region(&mut preview, 12, 10, texture, 36, 52, arm_w, 12);
-    blit_region(&mut preview, 12, 10, texture, 52, 52, arm_w, 12);
+    blit_region(&mut preview, [4, 2], texture, [8, 8], [8, 8]);
+    blit_region(&mut preview, [4, 2], texture, [40, 8], [8, 8]);
+    blit_region(&mut preview, [4, 10], texture, [20, 20], [8, 12]);
+    blit_region(&mut preview, [4, 10], texture, [20, 36], [8, 12]);
+    blit_region(&mut preview, [4, 22], texture, [4, 20], [4, 12]);
+    blit_region(&mut preview, [4, 22], texture, [4, 36], [4, 12]);
+    blit_region(&mut preview, [8, 22], texture, [20, 52], [4, 12]);
+    blit_region(&mut preview, [8, 22], texture, [4, 52], [4, 12]);
+    blit_region(&mut preview, [arm_x, 10], texture, [44, 20], [arm_w, 12]);
+    blit_region(&mut preview, [arm_x, 10], texture, [44, 36], [arm_w, 12]);
+    blit_region(&mut preview, [12, 10], texture, [36, 52], [arm_w, 12]);
+    blit_region(&mut preview, [12, 10], texture, [52, 52], [arm_w, 12]);
 
     // Back view
-    blit_region(&mut preview, 24, 2, texture, 24, 8, 8, 8);
-    blit_region(&mut preview, 24, 2, texture, 56, 8, 8, 8);
-    blit_region(&mut preview, 24, 10, texture, 32, 20, 8, 12);
-    blit_region(&mut preview, 24, 10, texture, 32, 36, 8, 12);
-    blit_region(&mut preview, 24, 22, texture, 12, 20, 4, 12);
-    blit_region(&mut preview, 24, 22, texture, 12, 36, 4, 12);
-    blit_region(&mut preview, 28, 22, texture, 28, 52, 4, 12);
-    blit_region(&mut preview, 28, 22, texture, 12, 52, 4, 12);
-    blit_region(&mut preview, arm_x + 20, 10, texture, 48 + arm_w, 20, arm_w, 12);
-    blit_region(&mut preview, arm_x + 20, 10, texture, 48 + arm_w, 36, arm_w, 12);
-    blit_region(&mut preview, 32, 10, texture, 40 + arm_w, 52, arm_w, 12);
-    blit_region(&mut preview, 32, 10, texture, 56 + arm_w, 52, arm_w, 12);
+    blit_region(&mut preview, [24, 2], texture, [24, 8], [8, 8]);
+    blit_region(&mut preview, [24, 2], texture, [56, 8], [8, 8]);
+    blit_region(&mut preview, [24, 10], texture, [32, 20], [8, 12]);
+    blit_region(&mut preview, [24, 10], texture, [32, 36], [8, 12]);
+    blit_region(&mut preview, [24, 22], texture, [12, 20], [4, 12]);
+    blit_region(&mut preview, [24, 22], texture, [12, 36], [4, 12]);
+    blit_region(&mut preview, [28, 22], texture, [28, 52], [4, 12]);
+    blit_region(&mut preview, [28, 22], texture, [12, 52], [4, 12]);
+    blit_region(&mut preview, [arm_x + 20, 10], texture, [48 + arm_w, 20], [arm_w, 12]);
+    blit_region(&mut preview, [arm_x + 20, 10], texture, [48 + arm_w, 36], [arm_w, 12]);
+    blit_region(&mut preview, [32, 10], texture, [40 + arm_w, 52], [arm_w, 12]);
+    blit_region(&mut preview, [32, 10], texture, [56 + arm_w, 52], [arm_w, 12]);
 
     preview
 }
@@ -412,8 +418,8 @@ pub fn generate_preview(texture: &RgbaImage, model: SkinArmModel) -> RgbaImage {
 /// Generates the 8x8 front head + hat overlay icon matching `MinecraftAccount::getFace`.
 pub fn generate_face(texture: &RgbaImage) -> RgbaImage {
     let mut face = RgbaImage::from_pixel(8, 8, Rgba([0, 0, 0, 0]));
-    blit_region(&mut face, 0, 0, texture, 8, 8, 8, 8);
-    blit_region(&mut face, 0, 0, texture, 40, 8, 8, 8);
+    blit_region(&mut face, [0, 0], texture, [8, 8], [8, 8]);
+    blit_region(&mut face, [0, 0], texture, [40, 8], [8, 8]);
     face
 }
 
@@ -430,7 +436,7 @@ pub fn generate_cape_preview(cape: &RgbaImage, elytra: bool) -> RgbaImage {
             return RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
         }
         let mut out = RgbaImage::from_pixel(wing_w * 2 + sx, wing_h + 14 * sy, Rgba([0, 0, 0, 0]));
-        blit_region(&mut out, 0, 7 * sy, cape, wing_x, wing_y, wing_w, wing_h);
+        blit_region(&mut out, [0, 7 * sy], cape, [wing_x, wing_y], [wing_w, wing_h]);
         for py in 0..wing_h {
             for px in 0..wing_w {
                 let pixel = *cape.get_pixel(wing_x + (wing_w - 1 - px), wing_y + py);
@@ -445,7 +451,7 @@ pub fn generate_cape_preview(cape: &RgbaImage, elytra: bool) -> RgbaImage {
             return RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
         }
         let mut out = RgbaImage::from_pixel(crop_w, crop_h, Rgba([0, 0, 0, 0]));
-        blit_region(&mut out, 0, 0, cape, sx, sy, crop_w, crop_h);
+        blit_region(&mut out, [0, 0], cape, [sx, sy], [crop_w, crop_h]);
         out
     }
 }

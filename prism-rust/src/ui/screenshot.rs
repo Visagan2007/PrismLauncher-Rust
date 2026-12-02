@@ -180,7 +180,9 @@ mod tests {
         let bytes = file_drop_payload(&paths);
         assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 20);
         assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1);
-        let tail = bytes[20..].chunks_exact(2).map(|pair| u16::from_le_bytes(pair.try_into().unwrap())).collect::<Vec<_>>();
+        let (pairs, remainder) = bytes[20..].as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let tail = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect::<Vec<_>>();
         assert_eq!(String::from_utf16(&tail).unwrap(), "C:\\Fixture\\My World.png\0C:\\Fixture\\家.png\0\0");
     }
     use image::{Rgba, RgbaImage};

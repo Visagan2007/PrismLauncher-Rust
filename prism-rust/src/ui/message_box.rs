@@ -435,7 +435,7 @@ fn render_inline_line(ui: &mut Ui, segments: &[MessageSegment]) {
             match segment {
                 MessageSegment::Text(text) => {
                     let starts_punct_or_space = text.starts_with(char::is_whitespace)
-                        || text.starts_with(|c: char| matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | ')'));
+                        || text.starts_with(['.', ',', '!', '?', ':', ';', ')']);
                     if !prev_ended_with_space && !starts_punct_or_space {
                         ui.add_space(4.0);
                     }
@@ -632,8 +632,19 @@ fn render_body_row(
     });
 }
 
-fn win11_focus_color(dark_mode: bool) -> Color32 {
-    if dark_mode {
+fn win11_focus_color(ctx: &Context, dark_mode: bool) -> Color32 {
+    if let Some(theme) = ctx.data(|data| {
+        data.get_temp::<super::theme::ResolvedTheme>(Id::new("prism_resolved_theme"))
+    }) {
+        if matches!(theme.id.as_str(), "windows11" | "system")
+            && cfg!(target_os = "windows")
+            && dark_mode
+        {
+            Color32::from_rgb(76, 194, 255)
+        } else {
+            theme.active.highlight
+        }
+    } else if dark_mode {
         Color32::from_rgb(76, 194, 255)
     } else {
         Color32::from_rgb(0, 120, 212)
@@ -719,7 +730,7 @@ fn render_footer_buttons(
     let focused_button = rendered
         .iter()
         .find_map(|(id, resp)| resp.has_focus().then_some(*id));
-    let focus_color = win11_focus_color(ui.visuals().dark_mode);
+    let focus_color = win11_focus_color(ui.ctx(), ui.visuals().dark_mode);
     for &(id, ref resp) in &rendered {
         if resp.has_focus()
             || (allow_enter && focused_button.is_none() && spec.default_button == Some(id))
@@ -872,26 +883,15 @@ pub(in crate::ui) fn show_embedded_message_modal_with_enabled(
         .max(100.0)
         .min((available.x - 40.0).max(160.0));
     let dark = style.visuals.dark_mode;
-    let modal_fill = if dark {
-        Color32::from_rgb(30, 30, 30)
-    } else {
-        style.visuals.window_fill
-    };
-    let modal_stroke = if dark {
-        Stroke::new(1.0_f32, Color32::from_rgb(55, 55, 55))
-    } else {
-        style.visuals.widgets.noninteractive.bg_stroke
-    };
+    let theme = super::theme::ResolvedTheme::from_ctx(ctx);
+    let modal_fill = style.visuals.window_fill;
+    let modal_stroke = style.visuals.window_stroke;
     let backdrop = if dark {
         Color32::from_black_alpha(180)
     } else {
         Color32::from_black_alpha(110)
     };
-    let titlebar_fill = if dark {
-        Color32::from_rgb(37, 37, 37)
-    } else {
-        Color32::from_rgb(248, 248, 248)
-    };
+    let titlebar_fill = theme.active.alternate_base;
 
     let modal_frame = egui::Frame::new()
         .fill(modal_fill)
@@ -978,7 +978,7 @@ pub(in crate::ui) fn show_embedded_message_modal_with_enabled(
                                             sw: 0,
                                             se: 0,
                                         },
-                                        Stroke::new(1.5_f32, win11_focus_color(dark)),
+                                        Stroke::new(1.5_f32, win11_focus_color(ui.ctx(), dark)),
                                         egui::StrokeKind::Inside,
                                     );
                                 }

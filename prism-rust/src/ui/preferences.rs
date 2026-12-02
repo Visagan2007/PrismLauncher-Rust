@@ -10,6 +10,90 @@ pub(super) fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ToolbarArea {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl ToolbarArea {
+    pub(super) fn is_horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DockToolbar {
+    Main,
+    Instance,
+    News,
+}
+
+impl DockToolbar {
+    pub(super) const ALL: [Self; 3] = [Self::Main, Self::Instance, Self::News];
+
+    pub(super) fn default_area(self) -> ToolbarArea {
+        match self {
+            Self::Main => ToolbarArea::Top,
+            Self::Instance => ToolbarArea::Right,
+            Self::News => ToolbarArea::Bottom,
+        }
+    }
+
+    pub(super) fn allowed_areas(self) -> &'static [ToolbarArea] {
+        match self {
+            Self::Main | Self::News => &[ToolbarArea::Top, ToolbarArea::Bottom],
+            Self::Instance => &[
+                ToolbarArea::Top,
+                ToolbarArea::Bottom,
+                ToolbarArea::Left,
+                ToolbarArea::Right,
+            ],
+        }
+    }
+
+    pub(super) fn allows(self, area: ToolbarArea) -> bool {
+        self.allowed_areas().contains(&area)
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Main => "Main Toolbar",
+            Self::Instance => "Instance Toolbar",
+            Self::News => "News Toolbar",
+        }
+    }
+
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::Main => 0,
+            Self::Instance => 1,
+            Self::News => 2,
+        }
+    }
+}
+
+fn default_main_toolbar_area() -> ToolbarArea {
+    DockToolbar::Main.default_area()
+}
+
+fn default_news_toolbar_area() -> ToolbarArea {
+    DockToolbar::News.default_area()
+}
+
+fn default_instance_toolbar_area() -> ToolbarArea {
+    DockToolbar::Instance.default_area()
+}
+
+fn default_toolbar_order() -> Vec<DockToolbar> {
+    DockToolbar::ALL.to_vec()
+}
+
 pub(super) fn default_mod_update_channel() -> String {
     "All (Release, Beta, Alpha)".into()
 }
@@ -57,10 +141,27 @@ pub(super) fn parse_update_interval_hours(value: &str) -> u32 {
 
 pub(super) const DEFAULT_LANGUAGE: &str = "American English";
 const DEFAULT_ICON_THEME: &str = "Simple (Colored)";
-pub(super) const VALID_THEME_NAMES: &[&str] = &["Windows 11", "Dark", "Light", "System"];
+#[cfg(test)]
+pub(super) const VALID_THEME_NAMES: &[&str] = &[
+    "System",
+    "Dark",
+    "Bright",
+    "Windows 11",
+    "Windows Vista",
+    "Windows 9x",
+    "Fusion",
+];
+#[cfg(test)]
 pub(super) const VALID_ICON_THEMES: &[&str] = &[
-    DEFAULT_ICON_THEME, "Breeze Dark", "Breeze Light", "Flat", "Flat White",
-    "pe_blue", "pe_colored", "pe_dark", "pe_light",
+    "Simple (Colored)",
+    "Simple (White)",
+    "Simple (Black)",
+    "Simple (Blue)",
+    "Breeze (Black)",
+    "Breeze (White)",
+    "Material (Black)",
+    "Material (White)",
+    "Legacy",
 ];
 
 pub(super) fn default_max_jvm_mem(total_ram_mib: Option<u64>) -> u32 {
@@ -70,24 +171,69 @@ pub(super) fn default_max_jvm_mem(total_ram_mib: Option<u64>) -> u32 {
     }
 }
 
-fn application_theme(name: &str) -> Option<(Theme, &'static str)> {
-    Some(match name {
-        "Windows 11" | "windows11" => (Theme::Dark, "Windows 11"),
-        "Dark" | "dark" => (Theme::Dark, "Dark"),
-        "Light" | "bright" => (Theme::Light, "Light"),
-        "System" | "system" => (Theme::System, "System"),
-        _ => return None,
-    })
+pub(super) fn application_theme(name: &str) -> Option<(Theme, &'static str)> {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("System") {
+        Some((Theme::System, "System"))
+    } else if trimmed.eq_ignore_ascii_case("Dark") {
+        Some((Theme::Dark, "Dark"))
+    } else if trimmed.eq_ignore_ascii_case("Bright") || trimmed.eq_ignore_ascii_case("Light") {
+        Some((Theme::Light, "Bright"))
+    } else if trimmed.eq_ignore_ascii_case("Windows 11") || trimmed.eq_ignore_ascii_case("windows11") {
+        Some((Theme::System, "Windows 11"))
+    } else if trimmed.eq_ignore_ascii_case("Windows Vista")
+        || trimmed.eq_ignore_ascii_case("windowsvista")
+    {
+        Some((Theme::Light, "Windows Vista"))
+    } else if trimmed.eq_ignore_ascii_case("Windows 9x") || trimmed.eq_ignore_ascii_case("windows") {
+        Some((Theme::Light, "Windows 9x"))
+    } else if trimmed.eq_ignore_ascii_case("Fusion") {
+        Some((Theme::System, "Fusion"))
+    } else {
+        None
+    }
 }
 
-fn normalized_icon_theme(name: &str) -> Option<&str> {
-    match name {
-        "flat" | "Material (Black)" => Some("Flat"),
-        "flat_white" | "Material (White)" => Some("Flat White"),
-        "breeze_dark" => Some("Breeze Dark"),
-        "breeze_light" => Some("Breeze Light"),
-        name if VALID_ICON_THEMES.contains(&name) => Some(name),
-        _ => None,
+pub(super) fn normalized_icon_theme(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("pe_colored") || trimmed.eq_ignore_ascii_case("Simple (Colored)") {
+        Some("Simple (Colored)")
+    } else if trimmed.eq_ignore_ascii_case("pe_light")
+        || trimmed.eq_ignore_ascii_case("Simple (White)")
+    {
+        Some("Simple (White)")
+    } else if trimmed.eq_ignore_ascii_case("pe_dark")
+        || trimmed.eq_ignore_ascii_case("Simple (Black)")
+    {
+        Some("Simple (Black)")
+    } else if trimmed.eq_ignore_ascii_case("pe_blue")
+        || trimmed.eq_ignore_ascii_case("Simple (Blue)")
+    {
+        Some("Simple (Blue)")
+    } else if trimmed.eq_ignore_ascii_case("breeze_light")
+        || trimmed.eq_ignore_ascii_case("Breeze (Black)")
+        || trimmed.eq_ignore_ascii_case("Breeze Light")
+    {
+        Some("Breeze (Black)")
+    } else if trimmed.eq_ignore_ascii_case("breeze_dark")
+        || trimmed.eq_ignore_ascii_case("Breeze (White)")
+        || trimmed.eq_ignore_ascii_case("Breeze Dark")
+    {
+        Some("Breeze (White)")
+    } else if trimmed.eq_ignore_ascii_case("flat")
+        || trimmed.eq_ignore_ascii_case("Material (Black)")
+        || trimmed.eq_ignore_ascii_case("Flat")
+    {
+        Some("Material (Black)")
+    } else if trimmed.eq_ignore_ascii_case("flat_white")
+        || trimmed.eq_ignore_ascii_case("Material (White)")
+        || trimmed.eq_ignore_ascii_case("Flat White")
+    {
+        Some("Material (White)")
+    } else if trimmed.eq_ignore_ascii_case("multimc") || trimmed.eq_ignore_ascii_case("Legacy") {
+        Some("Legacy")
+    } else {
+        None
     }
 }
 
@@ -101,9 +247,9 @@ pub(super) fn is_valid_icon_theme_name(name: &str) -> bool {
 
 pub(super) fn default_appearance_for_color_scheme(dark_mode: bool) -> (Theme, &'static str, &'static str) {
     if dark_mode {
-        (Theme::Dark, "Windows 11", DEFAULT_ICON_THEME)
+        (Theme::Dark, "Dark", DEFAULT_ICON_THEME)
     } else {
-        (Theme::Light, "Light", DEFAULT_ICON_THEME)
+        (Theme::Light, "Bright", DEFAULT_ICON_THEME)
     }
 }
 
@@ -197,6 +343,14 @@ pub(super) struct Preferences {
     pub(super) show_news_toolbar: bool,
     #[serde(default)]
     pub(super) hide_instance_toolbar: bool,
+    #[serde(default = "default_main_toolbar_area")]
+    pub(super) main_toolbar_area: ToolbarArea,
+    #[serde(default = "default_news_toolbar_area")]
+    pub(super) news_toolbar_area: ToolbarArea,
+    #[serde(default = "default_instance_toolbar_area")]
+    pub(super) instance_toolbar_area: ToolbarArea,
+    #[serde(default = "default_toolbar_order")]
+    pub(super) toolbar_order: Vec<DockToolbar>,
     #[serde(default = "default_detach_dialogs", alias = "DetachDialogs")]
     pub detach_dialogs: bool,
     #[serde(rename = "ConsoleWindowGeometry", skip_serializing_if = "Option::is_none")]
@@ -364,12 +518,16 @@ impl Default for Preferences {
             jvm_args: "-XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=32M".into(),
             active_account: String::new(),
             account_order: Vec::new(),
-            theme: Theme::Dark,
+            theme: Theme::System,
             hide_status: false,
             show_menu_bar: false,
             lock_toolbars: false,
             show_news_toolbar: true,
             hide_instance_toolbar: false,
+            main_toolbar_area: default_main_toolbar_area(),
+            news_toolbar_area: default_news_toolbar_area(),
+            instance_toolbar_area: default_instance_toolbar_area(),
+            toolbar_order: default_toolbar_order(),
             detach_dialogs: default_detach_dialogs(),
             console_window_geometry: None,
             console_window_maximized: None,
@@ -412,7 +570,7 @@ impl Default for Preferences {
             request_timeout_secs: default_http_timeout(),
             language: DEFAULT_LANGUAGE.into(),
             use_system_locale: true,
-            theme_name: "Windows 11".into(),
+            theme_name: "System".into(),
             icon_theme: DEFAULT_ICON_THEME.into(),
             console_font: "Courier New".into(),
             console_font_size: 10,
@@ -479,6 +637,65 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub(super) fn toolbar_area(&self, toolbar: DockToolbar) -> ToolbarArea {
+        let area = match toolbar {
+            DockToolbar::Main => self.main_toolbar_area,
+            DockToolbar::News => self.news_toolbar_area,
+            DockToolbar::Instance => self.instance_toolbar_area,
+        };
+        if toolbar.allows(area) {
+            area
+        } else {
+            toolbar.default_area()
+        }
+    }
+
+    pub(super) fn normalized_toolbar_order(&self) -> [DockToolbar; 3] {
+        let mut out = Vec::with_capacity(3);
+        for &tb in &self.toolbar_order {
+            if !out.contains(&tb) {
+                out.push(tb);
+            }
+        }
+        for tb in DockToolbar::ALL {
+            if !out.contains(&tb) {
+                out.push(tb);
+            }
+        }
+        [out[0], out[1], out[2]]
+    }
+
+    pub(super) fn move_toolbar(
+        &mut self,
+        toolbar: DockToolbar,
+        area: ToolbarArea,
+        anchor: Option<(DockToolbar, bool)>,
+    ) -> bool {
+        if !toolbar.allows(area) {
+            return false;
+        }
+        match toolbar {
+            DockToolbar::Main => self.main_toolbar_area = area,
+            DockToolbar::News => self.news_toolbar_area = area,
+            DockToolbar::Instance => self.instance_toolbar_area = area,
+        }
+        let mut order: Vec<DockToolbar> = self
+            .normalized_toolbar_order()
+            .into_iter()
+            .filter(|&item| item != toolbar)
+            .collect();
+        if let Some((anchor_tb, place_before)) = anchor
+            && let Some(idx) = order.iter().position(|&item| item == anchor_tb)
+        {
+            let insert_at = if place_before { idx } else { idx + 1 };
+            order.insert(insert_at, toolbar);
+        } else {
+            order.push(toolbar);
+        }
+        self.toolbar_order = order;
+        true
+    }
+
     pub(super) fn configured_profiler(&self, key: &str) -> Result<Option<crate::minecraft::profiler::Profiler>> {
         crate::minecraft::profiler::Profiler::configured(
             key,
@@ -558,12 +775,10 @@ impl Preferences {
 
     pub(super) fn normalize_appearance(&mut self) {
         if let Some((theme, name)) = application_theme(&self.theme_name) {
-            if self.theme_name != name {
-                self.theme = theme;
-                self.theme_name = name.into();
-            } else {
-                self.sync_theme_name();
-            }
+            self.theme = theme;
+            self.theme_name = name.into();
+        } else if self.theme_name.trim().is_empty() {
+            self.sync_theme_name();
         }
         if let Some(name) = normalized_icon_theme(&self.icon_theme)
             && name != self.icon_theme
@@ -574,10 +789,24 @@ impl Preferences {
 
     pub(super) fn sync_theme_name(&mut self) {
         match self.theme {
-            Theme::Light => self.theme_name = "Light".into(),
-            Theme::System => self.theme_name = "System".into(),
+            Theme::Light => {
+                if !matches!(
+                    self.theme_name.as_str(),
+                    "Bright" | "Windows Vista" | "Windows 9x"
+                ) {
+                    self.theme_name = "Bright".into();
+                }
+            }
+            Theme::System => {
+                if !matches!(
+                    self.theme_name.as_str(),
+                    "System" | "Windows 11" | "Fusion"
+                ) {
+                    self.theme_name = "System".into();
+                }
+            }
             Theme::Dark => {
-                if self.theme_name != "Windows 11" && self.theme_name != "Dark" {
+                if self.theme_name != "Dark" && self.theme_name != "Windows 11" {
                     self.theme_name = "Dark".into();
                 }
             }
@@ -721,7 +950,92 @@ mod tests {
         assert!(!evaluate(&prefs, true, true).appearance);
         prefs.normalize_appearance();
         assert!(prefs.theme == Theme::Light);
-        assert_eq!(prefs.theme_name, "Light");
-        assert_eq!(prefs.icon_theme, "Flat White");
+        assert_eq!(prefs.theme_name, "Bright");
+        assert_eq!(prefs.icon_theme, "Material (White)");
+    }
+
+    #[test]
+    fn toolbar_area_and_order_validate_reorder_and_persist() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("prism-rust.json");
+        fs::write(&path, r#"{"main_toolbar_area":"left","news_toolbar_area":"right"}"#)?;
+        let mut prefs = Preferences::read(root.path())?;
+        assert_eq!(prefs.toolbar_area(DockToolbar::Main), ToolbarArea::Top);
+        assert_eq!(prefs.toolbar_area(DockToolbar::News), ToolbarArea::Bottom);
+        assert_eq!(prefs.toolbar_area(DockToolbar::Instance), ToolbarArea::Right);
+        assert!(!prefs.move_toolbar(DockToolbar::Main, ToolbarArea::Left, None));
+
+        assert!(prefs.move_toolbar(DockToolbar::News, ToolbarArea::Top, Some((DockToolbar::Main, true))));
+        assert!(prefs.move_toolbar(
+            DockToolbar::Instance,
+            ToolbarArea::Top,
+            Some((DockToolbar::Main, false)),
+        ));
+        assert_eq!(
+            prefs.normalized_toolbar_order(),
+            [DockToolbar::News, DockToolbar::Main, DockToolbar::Instance]
+        );
+        prefs.write(root.path())?;
+
+        let reloaded = Preferences::read(root.path())?;
+        assert_eq!(reloaded.toolbar_area(DockToolbar::News), ToolbarArea::Top);
+        assert_eq!(reloaded.toolbar_area(DockToolbar::Instance), ToolbarArea::Top);
+        assert_eq!(
+            reloaded.normalized_toolbar_order(),
+            [DockToolbar::News, DockToolbar::Main, DockToolbar::Instance]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn normalizes_all_upstream_widget_and_icon_themes() {
+        let mut prefs = Preferences::default();
+
+        for (input, expected_theme, expected_name) in [
+            ("system", Theme::System, "System"),
+            ("dark", Theme::Dark, "Dark"),
+            ("bright", Theme::Light, "Bright"),
+            ("Light", Theme::Light, "Bright"),
+            ("windows11", Theme::System, "Windows 11"),
+            ("Windows 11", Theme::System, "Windows 11"),
+            ("windowsvista", Theme::Light, "Windows Vista"),
+            ("windows", Theme::Light, "Windows 9x"),
+            ("fusion", Theme::System, "Fusion"),
+        ] {
+            prefs.theme = Theme::System;
+            prefs.theme_name = input.into();
+            prefs.normalize_appearance();
+            assert!(prefs.theme == expected_theme, "input theme {input}");
+            assert_eq!(prefs.theme_name, expected_name, "input theme {input}");
+        }
+
+        for (input, expected_icon) in [
+            ("pe_colored", "Simple (Colored)"),
+            ("pe_light", "Simple (White)"),
+            ("pe_dark", "Simple (Black)"),
+            ("pe_blue", "Simple (Blue)"),
+            ("breeze_light", "Breeze (Black)"),
+            ("Breeze Light", "Breeze (Black)"),
+            ("breeze_dark", "Breeze (White)"),
+            ("Breeze Dark", "Breeze (White)"),
+            ("flat", "Material (Black)"),
+            ("Flat", "Material (Black)"),
+            ("flat_white", "Material (White)"),
+            ("Flat White", "Material (White)"),
+            ("multimc", "Legacy"),
+        ] {
+            prefs.icon_theme = input.into();
+            prefs.normalize_appearance();
+            assert_eq!(prefs.icon_theme, expected_icon, "input icon {input}");
+        }
+
+        assert!(is_valid_theme_name("Bright"));
+        assert!(is_valid_theme_name("Windows Vista"));
+        assert!(is_valid_theme_name("Windows 9x"));
+        assert!(is_valid_theme_name("Fusion"));
+        assert!(VALID_THEME_NAMES.contains(&"Bright"));
+        assert!(VALID_ICON_THEMES.contains(&"Legacy"));
+        assert!(is_valid_icon_theme_name("Legacy"));
+        assert!(is_valid_icon_theme_name("Simple (White)"));
     }
 }

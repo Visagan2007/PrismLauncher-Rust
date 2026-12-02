@@ -104,6 +104,9 @@ impl LogSink {
             line.truncate(end);
             line.push('…');
         }
+        if line.capacity() > MAX_LOG_LINE_BYTES + '…'.len_utf8() {
+            line = line.into_boxed_str().into_string();
+        }
         while state.queue.len() >= MAX_LOG_LINES {
             state.queue.pop_front();
         }

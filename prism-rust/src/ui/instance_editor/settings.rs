@@ -1,7 +1,7 @@
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Color32, Layout, Margin, Sense, Ui, vec2};
+use eframe::egui::{self, Align, Layout, Margin, Sense, Ui, vec2};
 
 use super::widgets::{
     SpinboxSpec, TableFrameSpec, checkable_settings_group_box, prism_checkbox, prism_radio,
@@ -38,6 +38,7 @@ pub(in crate::ui) struct SettingsPageState {
     draft: InstanceAllSettings,
     load_error: Option<String>,
     worlds: Vec<String>,
+    is_legacy_mc: bool,
     dirty_since: Option<Instant>,
     env_selected: Option<usize>,
     java_test_request: Option<u64>,
@@ -95,6 +96,7 @@ impl SettingsPageState {
         let _ = self.flush_pending(store);
         self.loaded_instance_id = Some(instance.id.clone());
         self.loaded_instance = Some(instance.clone());
+        self.is_legacy_mc = is_legacy_instance(instance);
         self.dirty_since = None;
         self.env_selected = None;
         self.java_test_request = None;
@@ -291,8 +293,6 @@ impl Launcher {
                 .or_else(|| self.artwork.glyphs.get("steve").map(|icon| icon.id()))
         }).collect();
         let active_account_id = prefs_snapshot.active_account.clone();
-        let is_legacy_mc = is_legacy_instance(instance);
-        let default_loaders = instance_default_loaders(instance);
 
         settings_tab_pane(ui, width, pane_h, |ui| {
             ui.spacing_mut().item_spacing.y = 5.0;
@@ -315,14 +315,9 @@ impl Launcher {
                                     "Start Minecraft maximized",
                                 )
                                 .changed();
-                                if state.draft.launch_maximized && !is_legacy_mc {
-                                    let warn = if ui.visuals().dark_mode {
-                                        Color32::from_rgb(245, 194, 17)
-                                    } else {
-                                        Color32::from_rgb(166, 108, 0)
-                                    };
+                                if state.draft.launch_maximized && !state.is_legacy_mc {
                                     ui.colored_label(
-                                        warn,
+                                        ui.visuals().warn_fg_color,
                                         "Warning: The maximized option is not fully supported on this Minecraft version.",
                                     );
                                 }
@@ -643,10 +638,10 @@ impl Launcher {
                                 c
                             },
                         );
-                        if !state.draft.override_mod_loaders {
-                            state.draft.mod_download_loaders = default_loaders.clone();
-                        } else if ldr_toggled && state.draft.mod_download_loaders.is_empty() {
-                            state.draft.mod_download_loaders = default_loaders.clone();
+                        if ldr_toggled
+                            && (!state.draft.override_mod_loaders || state.draft.mod_download_loaders.is_empty())
+                        {
+                            state.draft.mod_download_loaders = instance_default_loaders(instance);
                         }
                         immediate_save |= ldr_toggled || ldr_inner;
 
@@ -755,11 +750,7 @@ impl Launcher {
                                     });
                                 } else if let Some((ok, msg)) = &state.java_test_result {
                                     let col = if *ok {
-                                        if ui.visuals().dark_mode {
-                                            Color32::from_rgb(120, 210, 120)
-                                        } else {
-                                            Color32::from_rgb(24, 128, 56)
-                                        }
+                                        self.active_theme.status_ok_color()
                                     } else {
                                         ui.visuals().error_fg_color
                                     };
@@ -837,13 +828,12 @@ impl Launcher {
                                 .changed();
                                 let (warning, exceeds) = memory_warning(min, max, total_memory_mib());
                                 if let Some(warning) = warning {
-                                    let warn = if ui.visuals().dark_mode {
-                                        Color32::from_rgb(245, 194, 17)
-                                    } else {
-                                        Color32::from_rgb(166, 108, 0)
-                                    };
                                     ui.colored_label(
-                                        if exceeds { ui.visuals().error_fg_color } else { warn },
+                                        if exceeds {
+                                            ui.visuals().error_fg_color
+                                        } else {
+                                            ui.visuals().warn_fg_color
+                                        },
                                         warning,
                                     );
                                 }
@@ -1510,13 +1500,13 @@ fn is_legacy_instance(instance: &Instance) -> bool {
     false
 }
 
-fn relative_datapacks_path(instance: &Instance, selected: &PathBuf) -> String {
+fn relative_datapacks_path(instance: &Instance, selected: &Path) -> String {
     let inst_root = instance.path.canonicalize().unwrap_or_else(|_| instance.path.clone());
     let game_dir = instance
         .game_dir()
         .canonicalize()
         .unwrap_or_else(|_| instance.game_dir());
-    let chosen = selected.canonicalize().unwrap_or_else(|_| selected.clone());
+    let chosen = selected.canonicalize().unwrap_or_else(|_| selected.to_path_buf());
     if chosen.starts_with(&inst_root)
         && let Some(rel) = path_relative_to(&chosen, &game_dir)
     {
@@ -1557,7 +1547,7 @@ mod tests {
 
     #[test]
     fn memory_warnings_prioritize_system_capacity_and_use_strict_ninety_percent() {
-        assert_eq!(memory_warning(512, 1000, Some(1000)).1, true);
+        assert!(memory_warning(512, 1000, Some(1000)).1);
         assert!(memory_warning(512, 901, Some(1000)).0.unwrap().contains("close"));
         assert!(memory_warning(512, 900, Some(1000)).0.is_none());
         assert!(memory_warning(800, 700, None).0.unwrap().contains("below"));

@@ -8,11 +8,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use reqwest::blocking::{Client, Response, multipart::{Form, Part}};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::build_config;
+use crate::system::http;
 
 const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
@@ -38,49 +42,39 @@ struct ImgurAlbumData {
 /// Multiple screenshots are uploaded individually and grouped into a hidden Imgur album,
 /// matching upstream `ImgurAlbumCreation` + `Screenshot::upload`.
 pub(crate) fn upload_screenshots(paths: &[PathBuf]) -> Result<String> {
-    upload_screenshots_to(paths, &build_config::endpoints::imgur_api())
-}
-
-fn upload_screenshots_to(paths: &[PathBuf], base: &str) -> Result<String> {
     ensure!(!paths.is_empty(), "No screenshots selected to upload");
     let client_id = build_config::imgur_client_id()
         .context("Imgur uploads require a client ID. Set PRISM_IMGUR_CLIENT_ID before starting the launcher.")?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .user_agent(build_config::user_agent())
-        .build()
-        .context("Build HTTP client")?;
+    upload_screenshots_with(&http::api_client()?, paths, &build_config::endpoints::imgur_api(), &client_id)
+}
+
+fn upload_screenshots_with(client: &Client, paths: &[PathBuf], base: &str, client_id: &str) -> Result<String> {
     let base = base.trim_end_matches('/');
     let auth = format!("Client-ID {client_id}");
 
-    let mut uploaded = Vec::with_capacity(paths.len());
-    for path in paths {
-        uploaded.push(upload_single_image(&client, base, &auth, path)?);
-    }
-
-    if uploaded.len() == 1 {
-        let item = uploaded.into_iter().next().unwrap();
+    if let [path] = paths {
+        let item = upload_single_image(client, base, &auth, path)?;
         return Ok(item
             .link
             .filter(|l| !l.trim().is_empty())
             .unwrap_or_else(|| format!("https://imgur.com/{}", item.id)));
     }
 
-    let deletehashes: String = uploaded
-        .iter()
-        .map(|u| u.deletehash.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
+    let mut deletehashes = Vec::with_capacity(paths.len());
+    for path in paths {
+        deletehashes.push(upload_single_image(client, base, &auth, path)?.deletehash);
+    }
     let response = client
         .post(format!("{base}/album"))
+        .timeout(REQUEST_TIMEOUT.max(http::configured_timeout()))
         .header("Authorization", &auth)
-        .form(&[("deletehashes", deletehashes.as_str()), ("privacy", "hidden")])
+        .form(&[("deletehashes", deletehashes.join(",")), ("privacy", "hidden".to_owned())])
         .send()
         .context("Create Imgur album")?
         .error_for_status()
         .context("Imgur album request failed")?;
     let parsed: ImgurResponse<ImgurAlbumData> =
-        response.json().context("Decode Imgur album response")?;
+        decode_response(response).context("Decode Imgur album response")?;
     Ok(parsed
         .data
         .link
@@ -89,7 +83,7 @@ fn upload_screenshots_to(paths: &[PathBuf], base: &str) -> Result<String> {
 }
 
 fn upload_single_image(
-    client: &reqwest::blocking::Client,
+    client: &Client,
     base: &str,
     auth: &str,
     path: &Path,
@@ -97,55 +91,32 @@ fn upload_single_image(
     let meta = fs::symlink_metadata(path).with_context(|| format!("Stat {}", path.display()))?;
     ensure!(meta.is_file(), "Screenshot is not a regular file");
     ensure!(meta.len() <= MAX_UPLOAD_BYTES, "Screenshot exceeds 64 MiB limit");
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    File::open(path)?
-        .take(MAX_UPLOAD_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_UPLOAD_BYTES, "Screenshot exceeds 64 MiB limit");
-
-    let boundary = format!(
-        "----PrismRustBoundary{:016x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(1)
-    );
+    let file = File::open(path)?;
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("screenshot.png");
-    let body = build_multipart_image_body(&boundary, file_name, &bytes);
+        .unwrap_or("screenshot.png")
+        .to_owned();
+    let image = Part::reader_with_length(file.take(meta.len()), meta.len())
+        .file_name(file_name)
+        .mime_str("image/png")?;
     let response = client
         .post(format!("{base}/image"))
+        .timeout(REQUEST_TIMEOUT.max(http::configured_timeout()))
         .header("Authorization", auth)
-        .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
-        .body(body)
+        .multipart(Form::new().part("image", image))
         .send()
         .with_context(|| format!("Upload {} to Imgur", path.display()))?
         .error_for_status()
         .context("Imgur image upload failed")?;
     let parsed: ImgurResponse<ImgurImageData> =
-        response.json().context("Decode Imgur image response")?;
+        decode_response(response).context("Decode Imgur image response")?;
     Ok(parsed.data)
 }
 
-fn build_multipart_image_body(boundary: &str, filename: &str, bytes: &[u8]) -> Vec<u8> {
-    let safe_name: String = filename
-        .chars()
-        .map(|c| match c {
-            '"' | '\r' | '\n' => '_',
-            c => c,
-        })
-        .collect();
-    let header = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{safe_name}\"\r\nContent-Type: image/png\r\n\r\n"
-    );
-    let footer = format!("\r\n--{boundary}--\r\n");
-    let mut out = Vec::with_capacity(header.len() + bytes.len() + footer.len());
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(bytes);
-    out.extend_from_slice(footer.as_bytes());
-    out
+fn decode_response<T: DeserializeOwned>(response: Response) -> Result<T> {
+    let body = http::read_limited_bytes(response, MAX_RESPONSE_BYTES, None)?;
+    Ok(serde_json::from_slice(&body)?)
 }
 
 #[cfg(test)]
@@ -167,7 +138,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let server = std::thread::spawn(move || -> Result<()> {
-            for idx in 0..3_usize {
+            for idx in 0..4_usize {
                 let (mut stream, _) = listener.accept()?;
                 let mut reader = BufReader::new(stream.try_clone()?);
                 let mut request_line = String::new();
@@ -194,12 +165,12 @@ mod tests {
                 reader.read_exact(&mut body)?;
 
                 let resp_json = match idx {
-                    0 => {
+                    0 | 1 => {
                         assert!(request_line.starts_with("POST /image "));
                         assert!(body.windows(5).any(|w| w == b"png-1"));
                         r#"{"data":{"id":"img1","link":"https://i.imgur.com/img1.png","deletehash":"dh1"}}"#
                     }
-                    1 => {
+                    2 => {
                         assert!(request_line.starts_with("POST /image "));
                         assert!(body.windows(5).any(|w| w == b"png-2"));
                         r#"{"data":{"id":"img2","link":"https://i.imgur.com/img2.png","deletehash":"dh2"}}"#
@@ -214,7 +185,7 @@ mod tests {
                 };
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     resp_json.len(),
                     resp_json
                 )?;
@@ -222,8 +193,11 @@ mod tests {
             Ok(())
         });
 
-        let _env = build_config::tests::EnvVarGuard::set("PRISM_IMGUR_CLIENT_ID", "  test-client-id  ");
-        let album_url = upload_screenshots_to(&[shot1, shot2], &format!("http://127.0.0.1:{port}/"))?;
+        let client = http::direct_test_client(Duration::from_secs(5));
+        let base = format!("http://127.0.0.1:{port}/");
+        let image_url = upload_screenshots_with(&client, std::slice::from_ref(&shot1), &base, "test-client-id")?;
+        assert_eq!(image_url, "https://i.imgur.com/img1.png");
+        let album_url = upload_screenshots_with(&client, &[shot1, shot2], &base, "test-client-id")?;
         server.join().unwrap()?;
         assert_eq!(album_url, "https://imgur.com/a/alb9");
         Ok(())

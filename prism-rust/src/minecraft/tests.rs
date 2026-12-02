@@ -24,7 +24,8 @@ use super::assets_libs::{
 };
 use super::custom_commands::LaunchCommands;
 use super::launch::{
-    DISCORD_DETECTION_ARG, GameProcessState, append_target_arguments, discord_detection_jvm_arg,
+    DISCORD_DETECTION_ARG, GameProcessState, JavaSelection, append_target_arguments,
+    discord_detection_jvm_arg,
     expand_values, graphical_java_executable, java_compatibility_warning,
     java_executable_with_path, launch, read_game_output, resolve_launch_target, run_game,
     select_launch_java_with, server_address,
@@ -37,8 +38,8 @@ use super::loaders::{
     sort_loader_version_entries, version_details,
 };
 use super::models::{
-    Arguments, AssetObject, Components, LaunchSettings, LaunchTarget, LiteLoaderManifest, Loader,
-    LoaderVersion, LoaderVersionEntry, LoaderVersionInfo, MavenCoordinate, Platform,
+    Arguments, AssetObject, Components, LaunchSettings, LaunchTarget, LiteLoaderManifest,
+    LoaderVersion, LoaderVersionEntry, LoaderVersionInfo, MavenCoordinate, MinecraftLoader, Platform,
     ResolvedLaunchTarget, Rule, Session,
 };
 use super::{DEFAULT_MINECRAFT_PORT, MANIFEST_FRESHNESS, MAX_LOG_LINE};
@@ -107,7 +108,7 @@ fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
     let profile = store
         .root
         .join("loader-profiles")
-        .join(Loader::Fabric.uid())
+        .join(MinecraftLoader::Fabric.uid())
         .join(game_version)
         .join(format!("{fabric_version}.json"));
     fs::create_dir_all(profile.parent().unwrap())?;
@@ -117,7 +118,7 @@ fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
             "inheritsFrom":game_version, "mainClass":"fixture.Minecraft", "libraries":overlay
         }))?,
     )?;
-    store.set_loader(&instance, Some((Loader::Fabric.uid(), fabric_version)))?;
+    store.set_loader(&instance, Some((MinecraftLoader::Fabric.uid(), fabric_version)))?;
     let mut index_download = artifact(asset_index, "fixture-index.json");
     index_download["id"] = "fixture-assets".into();
     let metadata = serde_json::to_vec(&serde_json::json!({
@@ -553,6 +554,59 @@ fn java_major_mismatch_requires_an_explicit_override() -> Result<()> {
 }
 
 #[test]
+fn java_autodiscovery_tries_the_next_compatible_runtime_after_reinspection() -> Result<()> {
+    let settings = LaunchSettings {
+        java_search_root: Some(PathBuf::from("managed-runtime-fixture")),
+        ..Default::default()
+    };
+    let names = ["disappeared", "unexpected-major", "compatible"];
+    let selected = select_launch_java_with(
+        JavaSelection {
+            configured: Path::new("invalid-configured-runtime"),
+            required: 21,
+            compatible_majors: &[21],
+            settings: &settings,
+        },
+        &AtomicBool::new(false),
+        &|_| {},
+        |_, _| {
+            names
+                .into_iter()
+                .map(|name| crate::java_detector::JavaRuntime {
+                    path: PathBuf::from(name),
+                    version: "21.0.5".into(),
+                    major_version: 21,
+                    vendor: "Fixture".into(),
+                    arch: "amd64".into(),
+                })
+                .collect()
+        },
+        |_, _| panic!("a compatible local runtime is available"),
+        |path, _, _| {
+            let major_version = if path == Path::new(names[1]) {
+                17
+            } else if path == Path::new(names[2]) {
+                21
+            } else {
+                bail!("runtime is unavailable");
+            };
+            Ok(super::launch::LaunchJava {
+                executable: path.to_path_buf(),
+                platform: Platform {
+                    name: "windows",
+                    arch: "amd64".into(),
+                    version: "11".into(),
+                },
+                major_version,
+                bits: Some(64),
+            })
+        },
+    )?;
+    assert_eq!(selected.executable, Path::new(names[2]));
+    Ok(())
+}
+
+#[test]
 fn launch_accepts_offline_identity_without_online_credentials() {
     let instance = Instance {
         id: "test".into(),
@@ -739,8 +793,8 @@ fn installs_verified_libraries_from_fabric_and_quilt_profiles() {
     let cancelled = AtomicBool::new(false);
     let game = "1.21.1";
     for (loader, uid) in [
-        (Loader::Fabric, "net.fabricmc.fabric-loader"),
-        (Loader::Quilt, "org.quiltmc.quilt-loader"),
+        (MinecraftLoader::Fabric, "net.fabricmc.fabric-loader"),
+        (MinecraftLoader::Quilt, "org.quiltmc.quilt-loader"),
     ] {
         let available = loader_versions(uid, game).unwrap();
         let cache = TempDir::new().unwrap();
@@ -1313,9 +1367,12 @@ fn select_launch_java_upgrades_discovered_java_to_sibling_javaw() -> Result<()> 
     };
     let cancelled = AtomicBool::new(false);
     let selected = select_launch_java_with(
-        Path::new(&settings.java),
-        21,
-        &settings,
+        JavaSelection {
+            configured: Path::new(&settings.java),
+            required: 21,
+            compatible_majors: &[21],
+            settings: &settings,
+        },
         &cancelled,
         &|_| {},
         |_, _| {
@@ -1472,11 +1529,13 @@ fn java_compatibility_supports_multiple_majors_pinned_paths_and_autodownload_wit
         ..Default::default()
     };
 
-    let selected_pinned = super::launch::select_launch_java_for_majors_with(
-        Path::new(&settings.java),
-        21,
-        &[21],
-        &settings,
+    let selected_pinned = select_launch_java_with(
+        JavaSelection {
+            configured: Path::new(&settings.java),
+            required: 21,
+            compatible_majors: &[21],
+            settings: &settings,
+        },
         &AtomicBool::new(false),
         &|_| {},
         |_, _| panic!("discovery must not run when autodiscover_java is false"),
@@ -1504,11 +1563,13 @@ fn java_compatibility_supports_multiple_majors_pinned_paths_and_autodownload_wit
     let downloaded_bin = root.path().join("managed-java-21");
     fs::write(&downloaded_bin, b"stub")?;
     let mut download_ran = false;
-    let selected_downloaded = super::launch::select_launch_java_for_majors_with(
-        Path::new(&settings.java),
-        21,
-        &[21],
-        &settings,
+    let selected_downloaded = select_launch_java_with(
+        JavaSelection {
+            configured: Path::new(&settings.java),
+            required: 21,
+            compatible_majors: &[21],
+            settings: &settings,
+        },
         &AtomicBool::new(false),
         &|_| {},
         |_, _| panic!("discovery must not run when autodiscover_java is false"),
@@ -1594,7 +1655,7 @@ fn detects_pre_1_6_applets_and_parses_liteloader_and_patch_overrides() -> Result
         &empty_components
     ));
     let liteloader_components = super::models::LaunchComponents {
-        loader: Some((super::models::Loader::LiteLoader, "1.12.2-SNAPSHOT".into())),
+        loader: Some((MinecraftLoader::LiteLoader, "1.12.2-SNAPSHOT".into())),
         ..empty_components
     };
     assert!(!super::launch::is_legacy_applet(
@@ -1603,8 +1664,8 @@ fn detects_pre_1_6_applets_and_parses_liteloader_and_patch_overrides() -> Result
     ));
 
     assert!(matches!(
-        super::models::Loader::from_uid("com.mumfrey.liteloader"),
-        Some(super::models::Loader::LiteLoader)
+        MinecraftLoader::from_uid("com.mumfrey.liteloader"),
+        Some(MinecraftLoader::LiteLoader)
     ));
     let raw_liteloader = serde_json::json!({
         "formatVersion": 1,
@@ -1618,14 +1679,16 @@ fn detects_pre_1_6_applets_and_parses_liteloader_and_patch_overrides() -> Result
             {"name": "net.minecraft:launchwrapper:1.12"}
         ]
     });
+    let checksum = "65e5d1733e1a2e5ab5050db466aae4da";
     let profile = super::loaders::build_liteloader_profile(
-        &super::assets_libs::download_client()?,
         "1.12.2",
         "1.12.2-SNAPSHOT",
         &raw_liteloader,
+        || Some(checksum.to_owned()),
     )?;
     assert_eq!(profile.main_class, "net.minecraft.launchwrapper.Launch");
     assert_eq!(profile.libraries.len(), 2);
+    assert_eq!(profile.libraries[0].md5.as_deref(), Some(checksum));
     assert_eq!(
         profile.libraries[0].url,
         "https://dl.liteloader.com/versions/"

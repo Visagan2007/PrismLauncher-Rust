@@ -339,9 +339,9 @@ impl Launcher {
 
                                         if cell_resp.double_clicked() && !is_renaming {
                                             double_clicked_path = Some(item.path.clone());
-                                        } else if cell_resp.clicked() && !is_renaming {
-                                            clicked_cell = Some((idx, item.path.clone()));
-                                        } else if cell_resp.secondary_clicked() && !is_sel {
+                                        } else if (cell_resp.clicked() && !is_renaming)
+                                            || (cell_resp.secondary_clicked() && !is_sel)
+                                        {
                                             clicked_cell = Some((idx, item.path.clone()));
                                         }
 

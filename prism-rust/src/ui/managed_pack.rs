@@ -27,7 +27,7 @@ pub(super) enum PackUpdateDispatch {
 
 pub(super) enum ManagedPackAction {
     None,
-    Dispatch(PackUpdateDispatch),
+    Dispatch(Box<PackUpdateDispatch>),
     InvalidUrl,
 }
 
@@ -40,6 +40,11 @@ struct UpdateReview {
     source: PendingSource,
     keep_saves: bool,
     allow_missing_index: bool,
+}
+
+struct ManagedPageLayout {
+    size: egui::Vec2,
+    ready_to_update: bool,
 }
 
 pub(super) struct ManagedPackEditor {
@@ -90,10 +95,10 @@ impl ManagedPackEditor {
         store: &Store,
         tx: &mpsc::Sender<Event>,
         client: impl Fn() -> Result<CurseForgeClient>,
-        width: f32,
-        height: f32,
-        ready_to_update: bool,
+        layout: ManagedPageLayout,
     ) -> Result<ManagedPackAction> {
+        let ManagedPageLayout { size, ready_to_update } = layout;
+        let (width, height) = (size.x, size.y);
         let is_modrinth = self.pack.provider == "modrinth";
         let is_local = self.pack.project_id.is_empty();
         let provider_label = if is_modrinth { "Modrinth" } else { "CurseForge" };
@@ -515,17 +520,17 @@ impl ManagedPackEditor {
                                 }
                             } else {
                                 let cur_id = versions[sel_idx].id.clone();
-                                if !ui.is_sizing_pass() && matches!(self.changelog, Request::Idle) {
-                                    if let (Ok(pid), Ok(fid)) = (
+                                if !ui.is_sizing_pass() && matches!(self.changelog, Request::Idle)
+                                    && let (Ok(pid), Ok(fid)) = (
                                         self.pack.project_id.parse::<u32>(),
                                         cur_id.parse::<u32>(),
-                                    ) {
-                                        let c = client();
-                                        self.changelog = spawn_request(ui.ctx(), tx, move |id| {
-                                            let res = c.and_then(|cl| cl.pack_changelog(pid, fid));
-                                            Event::ManagedPack(ManagedPackEvent::Changelog(id, res))
-                                        });
-                                    }
+                                    )
+                                {
+                                    let c = client();
+                                    self.changelog = spawn_request(ui.ctx(), tx, move |id| {
+                                        let res = c.and_then(|cl| cl.pack_changelog(pid, fid));
+                                        Event::ManagedPack(ManagedPackEvent::Changelog(id, res))
+                                    });
                                 }
                                 match &self.changelog {
                                     Request::Ready(changelog) if !changelog.trim().is_empty() => {
@@ -588,7 +593,7 @@ impl ManagedPackEditor {
             self.load_versions(ui.ctx(), tx, (!is_modrinth).then(client));
         }
         Ok(if let Some(dispatch) = dispatched {
-            ManagedPackAction::Dispatch(dispatch)
+            ManagedPackAction::Dispatch(Box::new(dispatch))
         } else if invalid_url {
             ManagedPackAction::InvalidUrl
         } else {
@@ -658,18 +663,14 @@ impl Launcher {
             &self.store,
             &self.tx,
             || self.curseforge_client(),
-            width,
-            height,
-            ready,
+            ManagedPageLayout { size: vec2(width, height), ready_to_update: ready },
         );
         self.managed_pack = Some(editor);
         match result {
-            Ok(ManagedPackAction::Dispatch(PackUpdateDispatch::Modrinth(update))) => {
-                self.start_modrinth_update(ui.ctx(), update);
-            }
-            Ok(ManagedPackAction::Dispatch(PackUpdateDispatch::CurseForge(update))) => {
-                self.start_flame_update(ui.ctx(), update);
-            }
+            Ok(ManagedPackAction::Dispatch(update)) => match *update {
+                PackUpdateDispatch::Modrinth(update) => self.start_modrinth_update(ui.ctx(), update),
+                PackUpdateDispatch::CurseForge(update) => self.start_flame_update(ui.ctx(), update),
+            },
             Ok(ManagedPackAction::InvalidUrl) => {
                 self.show_error_box(
                     "Invalid URL",

@@ -412,12 +412,13 @@ fn try_parse_image_line(line: &str) -> Option<Block> {
 
     // 1. Check for <a ...><img ...></a>
     if let Some(a_pos) = find_tag_pos(&lower, "a")
-        && let Some(close_a) = lower.find("</a>")
+        && let Some(open_a_end) = lower[a_pos..].find('>')
+        && let Some(close_a_offset) = lower[a_pos + open_a_end + 1..].find("</a>")
     {
+        let close_a = a_pos + open_a_end + 1 + close_a_offset;
         let a_tag = &trimmed[a_pos..close_a + 4];
         let a_lower = &lower[a_pos..close_a + 4];
         if a_lower.contains("<img") {
-            let open_a_end = a_tag.find('>')?;
             let href = extract_clean_url(extract_html_attribute(&a_tag[..open_a_end + 1], "href")?)?;
             let img_snippet = &a_tag[open_a_end + 1..];
             let img_lower = &a_lower[open_a_end + 1..];
@@ -1084,8 +1085,9 @@ fn parse_html_a_tag(s: &str) -> Option<(InlineSpan, usize)> {
     let open_tag = &s[..open_end + 1];
     let href = extract_clean_url(extract_html_attribute(open_tag, "href")?)?;
     let close_tag = "</a>";
-    let body_end = lower.find(close_tag)?;
-    let body = &s[open_end + 1..body_end];
+    let body_start = open_end + 1;
+    let body_end = body_start + lower[body_start..].find(close_tag)?;
+    let body = &s[body_start..body_end];
     let total_len = body_end + close_tag.len();
 
     // Check if body is an <img>

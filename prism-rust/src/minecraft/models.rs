@@ -287,7 +287,7 @@ pub(super) struct Component {
 }
 
 pub(super) struct LaunchComponents {
-    pub(super) loader: Option<(Loader, String)>,
+    pub(super) loader: Option<(MinecraftLoader, String)>,
     pub(super) lwjgl2_version: Option<String>,
     pub(super) main_jar: Option<PathBuf>,
     pub(super) jar_mods: Vec<PathBuf>,
@@ -296,7 +296,7 @@ pub(super) struct LaunchComponents {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Loader {
+pub(super) enum MinecraftLoader {
     Fabric,
     Quilt,
     Forge,
@@ -304,7 +304,7 @@ pub(super) enum Loader {
     LiteLoader,
 }
 
-impl Loader {
+impl MinecraftLoader {
     pub(super) fn from_uid(uid: &str) -> Option<Self> {
         match uid {
             "net.fabricmc.fabric-loader" => Some(Self::Fabric),

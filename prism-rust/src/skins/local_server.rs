@@ -1,11 +1,11 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rsa::RsaPrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::EncodePublicKey;
@@ -19,6 +19,7 @@ use crate::system::{auth, http};
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+const MAX_CONNECTION_WORKERS: usize = 8;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const RSA_KEY_BITS: usize = 2048;
 const MOJANG_PUBLIC_KEYS_URL: &str = "https://api.minecraftservices.com/publickeys";
@@ -57,7 +58,6 @@ fn process_rsa_signer() -> Result<&'static EphemeralRsaSigner> {
     Ok(SIGNER.get_or_init(|| created))
 }
 
-#[derive(Clone)]
 struct ServerState {
     origin: String,
     username: String,
@@ -71,7 +71,7 @@ struct ServerState {
     public_key_spki_b64: String,
     signing_key: SigningKey<Sha1>,
     proxy_upstream: bool,
-    mojang_public_keys: Arc<RwLock<Option<Option<Value>>>>,
+    mojang_public_keys: RwLock<Option<Option<Value>>>,
 }
 
 pub(crate) struct LocalSkinServer {
@@ -128,15 +128,14 @@ impl LocalSkinServer {
             public_key_spki_b64: signer.public_key_spki_b64.clone(),
             signing_key: signer.signing_key.clone(),
             proxy_upstream,
-            mojang_public_keys: Arc::new(RwLock::new(None)),
+            mojang_public_keys: RwLock::new(None),
         };
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&shutdown);
-        let thread_state = state.clone();
         let handle = thread::Builder::new()
             .name("prism-local-skin-server".to_owned())
-            .spawn(move || accept_loop(listener, thread_state, stop_flag))
+            .spawn(move || accept_loop(listener, Arc::new(state), stop_flag))
             .context("Spawn local skin server thread")?;
 
         Ok(Self {
@@ -183,7 +182,8 @@ impl Drop for LocalSkinServer {
     }
 }
 
-fn accept_loop(listener: TcpListener, state: ServerState, shutdown: Arc<AtomicBool>) {
+fn accept_loop(listener: TcpListener, state: Arc<ServerState>, shutdown: Arc<AtomicBool>) {
+    let mut workers = Vec::with_capacity(MAX_CONNECTION_WORKERS);
     for incoming in listener.incoming() {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -194,16 +194,28 @@ fn accept_loop(listener: TcpListener, state: ServerState, shutdown: Arc<AtomicBo
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let req_state = state.clone();
-        thread::spawn(move || handle_connection(stream, &req_state));
+        workers.retain(|worker: &JoinHandle<()>| !worker.is_finished());
+        if workers.len() == MAX_CONNECTION_WORKERS {
+            continue;
+        }
+        let request_state = Arc::clone(&state);
+        if let Ok(worker) = thread::Builder::new()
+            .name("prism-skin-request".into())
+            .spawn(move || handle_connection(stream, &request_state))
+        {
+            workers.push(worker);
+        }
     }
 }
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) {
-    let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
 
-    let Ok((method, target)) = read_http_request_head(&mut stream) else {
+    let reader = RequestReader {
+        stream: &mut stream,
+        deadline: Instant::now() + SOCKET_IO_TIMEOUT,
+    };
+    let Ok((method, target)) = read_http_request_head(reader) else {
         let _ = write_response(&mut stream, 400, "text/plain", b"Bad Request");
         return;
     };
@@ -534,47 +546,65 @@ fn discovery_json(origin: &str) -> Value {
     })
 }
 
-fn read_http_request_head(stream: &mut TcpStream) -> Result<(String, String)> {
-    let mut reader = BufReader::new(stream);
-    let mut header_bytes = 0usize;
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
-    if n == 0 {
-        anyhow::bail!("EOF");
+struct RequestReader<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Read for RequestReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+        self.stream.read(buffer)
     }
-    header_bytes += n;
-    let mut parts = request_line.split_whitespace();
+}
+
+fn read_header_line(reader: &mut impl BufRead, line: &mut String, remaining: &mut usize) -> Result<()> {
+    line.clear();
+    let count = reader.take(*remaining as u64).read_line(line)?;
+    *remaining -= count;
+    ensure!(line.ends_with('\n'), "Incomplete or oversized HTTP header");
+    Ok(())
+}
+
+fn read_http_request_head(stream: impl Read) -> Result<(String, String)> {
+    let mut reader = BufReader::new(stream);
+    let mut remaining = MAX_HTTP_HEADER_BYTES;
+    let mut line = String::new();
+    read_header_line(&mut reader, &mut line, &mut remaining)?;
+    let mut parts = line.split_whitespace();
     let method = parts.next().context("Missing method")?.to_owned();
     let target = parts.next().context("Missing target")?.to_owned();
+    ensure!(
+        target.starts_with('/')
+            && matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+            && parts.next().is_none(),
+        "Invalid HTTP request line"
+    );
 
-    let mut content_length = 0usize;
+    let mut content_length = None;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
-        header_bytes += n;
-        if header_bytes > MAX_HTTP_HEADER_BYTES {
-            anyhow::bail!("Header too large");
-        }
+        read_header_line(&mut reader, &mut line, &mut remaining)?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
-        if let Some((k, v)) = trimmed.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-            && let Ok(len) = v.trim().parse::<usize>()
-        {
-            content_length = len;
+        let (key, value) = trimmed.split_once(':').context("Invalid HTTP header")?;
+        let key = key.trim();
+        ensure!(!key.eq_ignore_ascii_case("transfer-encoding"), "Unsupported HTTP transfer encoding");
+        if key.eq_ignore_ascii_case("content-length") {
+            ensure!(content_length.is_none(), "Duplicate HTTP content length");
+            content_length = Some(value.trim().parse::<usize>().context("Invalid HTTP content length")?);
         }
     }
-    if content_length > MAX_HTTP_BODY_BYTES {
-        anyhow::bail!("Body too large");
-    }
+    let content_length = content_length.unwrap_or(0);
+    ensure!(content_length <= MAX_HTTP_BODY_BYTES, "HTTP body too large");
     if content_length > 0 {
-        let mut discard = vec![0u8; content_length];
-        reader.read_exact(&mut discard)?;
+        let length = content_length as u64;
+        ensure!(io::copy(&mut reader.take(length), &mut io::sink())? == length, "Incomplete HTTP body");
     }
     Ok((method, target))
 }
@@ -653,11 +683,23 @@ mod tests {
     use rsa::signature::Verifier;
     use sha2::{Digest, Sha256};
 
+    #[test]
+    fn request_head_requires_complete_http_headers() -> Result<()> {
+        let complete = b"GET /discovery HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        assert_eq!(
+            read_http_request_head(complete.as_slice())?,
+            ("GET".to_owned(), "/discovery".to_owned()),
+        );
+        let incomplete = b"GET /discovery HTTP/1.1\r\nHost: localhost\r\n";
+        assert!(read_http_request_head(incomplete.as_slice()).is_err());
+        Ok(())
+    }
+
     fn http_get(url: &str) -> Result<(u16, Vec<u8>)> {
-        let client = reqwest::blocking::Client::new();
+        let client = http::direct_test_client(SOCKET_IO_TIMEOUT);
         let resp = client.get(url).send()?;
         let status = resp.status().as_u16();
-        let bytes = resp.bytes()?.to_vec();
+        let bytes = http::read_limited_bytes(resp, 1024 * 1024, None)?;
         Ok((status, bytes))
     }
 

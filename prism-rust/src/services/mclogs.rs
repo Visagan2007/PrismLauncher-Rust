@@ -21,6 +21,15 @@ static SESSION_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SESSION_ID_LOG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\(Session ID is [^)\r\n]+\)").unwrap());
+static PROXY_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\bproxy-authorization[ \t]*:[ \t]*)[^\r\n]+").unwrap()
+});
+static PROXY_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(\bproxy[_-]?pass(?:word)?["']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)"#).unwrap()
+});
+static URL_CREDENTIALS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)((?:https?|socks5h?)://)[^/\s?#@]+@").unwrap()
+});
 
 #[derive(Debug, Deserialize)]
 pub struct McLogsResponse {
@@ -49,6 +58,9 @@ pub fn anonymize_log(log: &str) -> String {
     // 4. Mask UUIDs and Minecraft session ID lines
     let res = SESSION_RE.replace_all(&res, "session:<redacted>");
     let res = SESSION_ID_LOG_RE.replace_all(&res, "(Session ID is <redacted>)");
+    let res = PROXY_HEADER_RE.replace_all(&res, "${1}<redacted>");
+    let res = PROXY_PASSWORD_RE.replace_all(&res, "${1}<redacted>");
+    let res = URL_CREDENTIALS_RE.replace_all(&res, "${1}<redacted>@");
 
     res.into_owned()
 }
@@ -172,6 +184,19 @@ mod tests {
         assert!(!clean.contains("somerandomtokenhere"));
         assert!(clean.contains("<user>"));
         assert!(clean.contains("<redacted>"));
+    }
+
+    #[test]
+    fn anonymizes_proxy_settings_and_urls_without_removing_the_host() {
+        let input = concat!(
+            "Proxy endpoint http://demo-user:sample-secret@proxy.example:3128\n",
+            "-Dhttps.proxyPassword=sample-setting\n",
+            "Proxy-Authorization: Basic sample-header\n",
+        );
+        let cleaned = anonymize_log(input);
+        assert!(!cleaned.contains("demo-user"));
+        assert!(!cleaned.contains("sample-"));
+        assert!(cleaned.contains("proxy.example:3128"));
     }
 
     #[test]

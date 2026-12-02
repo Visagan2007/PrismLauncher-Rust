@@ -42,59 +42,8 @@ pub(super) fn truncate_log_for_mclogs(log_content: &str) -> String {
     )
 }
 
-pub(super) fn log_level_colors(level: minecraft::LogLevel, visuals: &egui::Visuals) -> (Option<Color32>, Color32) {
-    use minecraft::LogLevel;
-    let dark = visuals.dark_mode;
-    match level {
-        LogLevel::Fatal => {
-            if dark {
-                (Some(Color32::from_rgb(0, 0, 0)), Color32::from_rgb(255, 85, 85))
-            } else {
-                (Some(Color32::from_rgb(25, 25, 25)), Color32::from_rgb(255, 85, 85))
-            }
-        }
-        LogLevel::Error => (
-            None,
-            if dark {
-                Color32::from_rgb(255, 85, 85)
-            } else {
-                Color32::from_rgb(195, 28, 28)
-            },
-        ),
-        LogLevel::Warning => (
-            None,
-            if dark {
-                Color32::from_rgb(255, 170, 0)
-            } else {
-                Color32::from_rgb(185, 100, 0)
-            },
-        ),
-        LogLevel::Debug => (
-            None,
-            if dark {
-                Color32::from_rgb(85, 210, 120)
-            } else {
-                Color32::from_rgb(20, 130, 55)
-            },
-        ),
-        LogLevel::Trace => (
-            None,
-            if dark {
-                Color32::from_rgb(155, 155, 155)
-            } else {
-                Color32::from_rgb(110, 110, 110)
-            },
-        ),
-        LogLevel::Launcher => (
-            None,
-            if dark {
-                Color32::from_rgb(200, 130, 255)
-            } else {
-                Color32::from_rgb(125, 40, 185)
-            },
-        ),
-        LogLevel::Info | LogLevel::Message | LogLevel::Unknown => (None, visuals.text_color()),
-    }
+pub(super) fn log_level_colors(level: minecraft::LogLevel, ui: &Ui) -> (Option<Color32>, Color32) {
+    crate::ui::theme::ResolvedTheme::from_ctx(ui.ctx()).log_level_colors(level)
 }
 
 const LOG_FONT_SIZE: f32 = 12.0;
@@ -334,9 +283,10 @@ impl LogViewLayout {
                 ui.skip_ahead_auto_ids(start);
                 ui.spacing_mut().item_spacing.y = LOG_ROW_SPACING;
                 ui.style_mut().interaction.multi_widget_text_select = true;
-                for row in start..end {
+                for (offset, &level) in self.levels[start..end].iter().enumerate() {
+                    let row = start + offset;
                     render_log_line(
-                        ui, lines.get(row), self.levels[row], options.color, wrap_width,
+                        ui, lines.get(row), level, options.color, wrap_width,
                         options.active_match.filter(|found| found.row == row).map(|found| found.bytes.clone()),
                     );
                 }
@@ -354,7 +304,7 @@ fn render_log_line(
     match_range: Option<std::ops::Range<usize>>,
 ) {
     let (bg, fg) = if color_lines {
-        log_level_colors(level, ui.visuals())
+        log_level_colors(level, ui)
     } else {
         (None, ui.visuals().text_color())
     };
@@ -406,117 +356,6 @@ pub(super) fn step_find_cursor(
     };
     *cursor = Some(next);
     Some(next)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn search_finds_each_occurrence_and_preserves_selection_when_the_live_buffer_rolls() {
-        let first = ["other".to_owned(), "Ä[ Ä[".to_owned(), "Ä[".to_owned()];
-        let mut search = LogSearch::default();
-        let lines = LogLines { first: &first[..2], second: &first[2..] };
-        assert!(search.update(lines, 3, "ä["));
-        assert!(!search.update(lines, 3, "ä["));
-        assert_eq!(search.count(), 3);
-
-        assert!(search.find(false));
-        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
-        assert!(search.find(false));
-        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 4..7 }));
-
-        let later = ["new message".to_owned()];
-        assert!(search.update(LogLines { first: &first[1..], second: &later }, 4, "ä["));
-        assert_eq!(search.active(), Some(&LogMatch { row: 0, bytes: 4..7 }));
-        assert!(search.find(false));
-        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
-        assert!(search.find(false));
-        assert_eq!(search.active(), Some(&LogMatch { row: 0, bytes: 0..3 }));
-        assert!(search.find(true));
-        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
-        assert!(search.update(LogLines { first: &first[1..], second: &later }, 4, "message"));
-        assert_eq!(search.count(), 1);
-        assert!(search.active().is_none());
-    }
-
-    #[test]
-    fn wrapped_search_scrolls_to_the_match_inside_a_tall_line() {
-        let ctx = Context::default();
-        let text = [format!("{} needle {}", "prefix ".repeat(150), "suffix ".repeat(150))];
-        let lines = LogLines { first: &text, second: &[] };
-        let mut view = LogViewLayout::default();
-        view.search.update(lines, 1, "needle");
-        assert!(view.search.find(false));
-        let hit = view.search.active().cloned();
-        let mut measured = Vec2::ZERO;
-        let mut offset = Vec2::ZERO;
-        let _ = ctx.run(egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 220.0))),
-            ..Default::default()
-        }, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let rendered = view.show(ui, "wrapped_search", lines, 1, LogViewOptions {
-                    height: 110.0, wrap: true, color: true, follow: false, bottom: false,
-                    active_match: hit.as_ref(), jump_to_match: true,
-                });
-                measured = rendered.content_size;
-                offset = rendered.state.offset;
-            });
-        });
-
-        assert!(measured.y > 220.0);
-        assert!(offset.y > 110.0);
-        assert!(offset.y + 110.0 < measured.y);
-        assert_eq!(offset.x, 0.0);
-    }
-
-    #[test]
-    fn next_and_previous_wrap_without_leaving_the_match_set() {
-        let mut cursor = None;
-        assert_eq!(step_find_cursor(&mut cursor, 3, true), Some(2));
-        assert_eq!(step_find_cursor(&mut cursor, 3, false), Some(0));
-        assert_eq!(step_find_cursor(&mut cursor, 3, false), Some(1));
-        assert_eq!(step_find_cursor(&mut cursor, 3, true), Some(0));
-        assert_eq!(step_find_cursor(&mut cursor, 3, true), Some(2));
-        assert_eq!(step_find_cursor(&mut cursor, 0, true), None);
-        assert_eq!(cursor, None);
-    }
-
-    #[test]
-    fn mclogs_truncation_keeps_head_and_tail_at_25000_limit() {
-        let within_limit = (0..25_000)
-            .map(|i| format!("line-{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(MAX_MCLOGS_LINES, 25_000);
-        assert_eq!(INITIAL_MCLOGS_LINES, 10_000);
-        assert_eq!(FINAL_MCLOGS_LINES, 14_900);
-        assert_eq!(truncate_log_for_mclogs(&within_limit), within_limit);
-
-        let oversized = (0..26_000)
-            .map(|i| format!("line-{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let truncated = truncate_log_for_mclogs(&oversized);
-        let expected_banner = concat!(
-            "\n\n\n\n\n\n\n\n\n\n",
-            "------------------------------------------------------------\n",
-            "----------------------- Log truncated ----------------------\n",
-            "------------------------------------------------------------\n",
-            "----- Middle portion omitted to fit mclo.gs size limits ----\n",
-            "------------------------------------------------------------\n",
-            "\n\n\n\n\n\n\n\n\n\n",
-        );
-        assert!(truncated.contains(expected_banner));
-        let lines: Vec<&str> = truncated.split('\n').collect();
-        assert_eq!(lines[0], "line-0");
-        assert_eq!(lines[9_999], "line-9999");
-        assert!(!lines.contains(&"line-10000"));
-        assert!(!lines.contains(&"line-11098"));
-        assert!(lines.contains(&"line-11100"));
-        assert_eq!(lines.last().copied(), Some("line-25999"));
-    }
 }
 
 pub(super) fn render_search_footer(
@@ -793,5 +632,116 @@ impl Launcher {
             self.editor_log_scroll_to_bottom = true;
             ui.ctx().request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_finds_each_occurrence_and_preserves_selection_when_the_live_buffer_rolls() {
+        let first = ["other".to_owned(), "Ä[ Ä[".to_owned(), "Ä[".to_owned()];
+        let mut search = LogSearch::default();
+        let lines = LogLines { first: &first[..2], second: &first[2..] };
+        assert!(search.update(lines, 3, "ä["));
+        assert!(!search.update(lines, 3, "ä["));
+        assert_eq!(search.count(), 3);
+
+        assert!(search.find(false));
+        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
+        assert!(search.find(false));
+        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 4..7 }));
+
+        let later = ["new message".to_owned()];
+        assert!(search.update(LogLines { first: &first[1..], second: &later }, 4, "ä["));
+        assert_eq!(search.active(), Some(&LogMatch { row: 0, bytes: 4..7 }));
+        assert!(search.find(false));
+        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
+        assert!(search.find(false));
+        assert_eq!(search.active(), Some(&LogMatch { row: 0, bytes: 0..3 }));
+        assert!(search.find(true));
+        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
+        assert!(search.update(LogLines { first: &first[1..], second: &later }, 4, "message"));
+        assert_eq!(search.count(), 1);
+        assert!(search.active().is_none());
+    }
+
+    #[test]
+    fn wrapped_search_scrolls_to_the_match_inside_a_tall_line() {
+        let ctx = Context::default();
+        let text = [format!("{} needle {}", "prefix ".repeat(150), "suffix ".repeat(150))];
+        let lines = LogLines { first: &text, second: &[] };
+        let mut view = LogViewLayout::default();
+        view.search.update(lines, 1, "needle");
+        assert!(view.search.find(false));
+        let hit = view.search.active().cloned();
+        let mut measured = Vec2::ZERO;
+        let mut offset = Vec2::ZERO;
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 220.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rendered = view.show(ui, "wrapped_search", lines, 1, LogViewOptions {
+                    height: 110.0, wrap: true, color: true, follow: false, bottom: false,
+                    active_match: hit.as_ref(), jump_to_match: true,
+                });
+                measured = rendered.content_size;
+                offset = rendered.state.offset;
+            });
+        });
+
+        assert!(measured.y > 220.0);
+        assert!(offset.y > 110.0);
+        assert!(offset.y + 110.0 < measured.y);
+        assert_eq!(offset.x, 0.0);
+    }
+
+    #[test]
+    fn next_and_previous_wrap_without_leaving_the_match_set() {
+        let mut cursor = None;
+        assert_eq!(step_find_cursor(&mut cursor, 3, true), Some(2));
+        assert_eq!(step_find_cursor(&mut cursor, 3, false), Some(0));
+        assert_eq!(step_find_cursor(&mut cursor, 3, false), Some(1));
+        assert_eq!(step_find_cursor(&mut cursor, 3, true), Some(0));
+        assert_eq!(step_find_cursor(&mut cursor, 3, true), Some(2));
+        assert_eq!(step_find_cursor(&mut cursor, 0, true), None);
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn mclogs_truncation_keeps_head_and_tail_at_25000_limit() {
+        let within_limit = (0..25_000)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(MAX_MCLOGS_LINES, 25_000);
+        assert_eq!(INITIAL_MCLOGS_LINES, 10_000);
+        assert_eq!(FINAL_MCLOGS_LINES, 14_900);
+        assert_eq!(truncate_log_for_mclogs(&within_limit), within_limit);
+
+        let oversized = (0..26_000)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let truncated = truncate_log_for_mclogs(&oversized);
+        let expected_banner = concat!(
+            "\n\n\n\n\n\n\n\n\n\n",
+            "------------------------------------------------------------\n",
+            "----------------------- Log truncated ----------------------\n",
+            "------------------------------------------------------------\n",
+            "----- Middle portion omitted to fit mclo.gs size limits ----\n",
+            "------------------------------------------------------------\n",
+            "\n\n\n\n\n\n\n\n\n\n",
+        );
+        assert!(truncated.contains(expected_banner));
+        let lines: Vec<&str> = truncated.split('\n').collect();
+        assert_eq!(lines[0], "line-0");
+        assert_eq!(lines[9_999], "line-9999");
+        assert!(!lines.contains(&"line-10000"));
+        assert!(!lines.contains(&"line-11098"));
+        assert!(lines.contains(&"line-11100"));
+        assert_eq!(lines.last().copied(), Some("line-25999"));
     }
 }

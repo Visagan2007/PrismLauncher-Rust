@@ -105,7 +105,7 @@ pub fn render_block(ui: &mut Ui, block: &Block) {
             render_spans_flow(ui, spans, *centered);
         }
         Block::Quote { lines } => {
-            let quote_color = Color32::from_rgb(56, 149, 131);
+            let quote_color = ui.visuals().hyperlink_color;
             egui::Frame::NONE
                 .stroke(Stroke::new(3.0_f32, quote_color))
                 .inner_margin(Margin {
@@ -132,7 +132,8 @@ pub fn render_block(ui: &mut Ui, block: &Block) {
                         } else {
                             "•".to_owned()
                         };
-                        ui.label(RichText::new(bullet).color(Color32::from_rgb(56, 149, 131)).strong());
+                        let bullet_color = ui.visuals().hyperlink_color;
+                        ui.label(RichText::new(bullet).color(bullet_color).strong());
                         render_spans_flow(ui, item, false);
                     });
                 }
@@ -189,7 +190,7 @@ pub fn render_block(ui: &mut Ui, block: &Block) {
                 .fill(ui.visuals().extreme_bg_color)
                 .corner_radius(4)
                 .inner_margin(6)
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 60, 60)))
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("▶").color(Color32::from_rgb(230, 40, 40)).size(16.0));
@@ -392,7 +393,7 @@ fn render_text_chunk(ui: &mut Ui, spans: &[InlineSpan], centered: bool) {
                         ui.label(RichText::new(t).strong().italics());
                     }
                     InlineSpan::Code(t) => {
-                        ui.label(RichText::new(t).monospace().background_color(Color32::from_rgb(40, 40, 40)));
+                        ui.label(RichText::new(t).monospace().background_color(ui.visuals().code_bg_color));
                     }
                     InlineSpan::Link { text, url } => {
                         ui.hyperlink_to(text, url);

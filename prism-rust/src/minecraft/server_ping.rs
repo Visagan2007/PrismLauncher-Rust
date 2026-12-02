@@ -132,26 +132,39 @@ fn write_mc_string(out: &mut Vec<u8>, s: &str) -> Result<()> {
 }
 
 fn read_varint<R: Read>(reader: &mut R) -> Result<i32> {
-    let mut num_read = 0_u32;
-    let mut result = 0_i32;
-    loop {
+    let mut result = 0_u32;
+    for shift in (0..32).step_by(7) {
         let mut byte = [0_u8; 1];
         reader.read_exact(&mut byte)?;
         let read = byte[0];
-        let value = i32::from(read & 0x7F);
-        result |= value << (7 * num_read);
-        num_read += 1;
-        ensure!(num_read <= 5, "VarInt is too big");
+        ensure!(shift < 28 || read <= 0x0F, "VarInt is too big");
+        result |= u32::from(read & 0x7F) << shift;
         if (read & 0x80) == 0 {
-            return Ok(result);
+            return Ok(result as i32);
         }
     }
+    bail!("VarInt is too big")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn varint_preserves_signed_boundaries_and_rejects_bits_outside_i32() -> Result<()> {
+        for value in [i32::MIN, -1, 0, 127, 128, i32::MAX] {
+            let mut encoded = Vec::new();
+            write_varint(&mut encoded, value);
+            let mut bytes = encoded.as_slice();
+            assert_eq!(read_varint(&mut bytes)?, value);
+            assert!(bytes.is_empty());
+        }
+
+        let mut above_maximum_width = [0x80, 0x80, 0x80, 0x80, 0x10].as_slice();
+        assert!(read_varint(&mut above_maximum_width).is_err());
+        Ok(())
+    }
 
     #[test]
     fn parses_ipv4_ipv6_and_default_port_addresses() -> Result<()> {

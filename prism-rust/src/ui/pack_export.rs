@@ -220,12 +220,13 @@ fn scan_export_tree(
 }
 
 fn render_tree_header(ui: &mut Ui, width: f32) {
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     let height = 24.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(34, 34, 34));
+    ui.painter().rect_filled(rect, 0.0, theme.active.base);
     ui.painter().line_segment(
         [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
-        Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 52)),
+        Stroke::new(1.0_f32, theme.border_color()),
     );
 
     ui.painter().text(
@@ -233,7 +234,7 @@ fn render_tree_header(ui: &mut Ui, width: f32) {
         egui::Align2::LEFT_CENTER,
         "Name",
         FontId::proportional(12.0),
-        Color32::from_gray(225),
+        theme.active.text,
     );
 
     // Centered sort indicator for Section 0 (Name) matching upstream Qt QHeaderView
@@ -243,7 +244,7 @@ fn render_tree_header(ui: &mut Ui, width: f32) {
         egui::Align2::CENTER_TOP,
         "^",
         FontId::proportional(11.0),
-        Color32::from_gray(160),
+        theme.muted_text_color(),
     );
 
     ui.painter().text(
@@ -251,7 +252,7 @@ fn render_tree_header(ui: &mut Ui, width: f32) {
         egui::Align2::RIGHT_CENTER,
         "Size",
         FontId::proportional(12.0),
-        Color32::from_gray(225),
+        theme.active.text,
     );
 }
 
@@ -267,10 +268,11 @@ fn render_tree_node(
     let (row_rect, row_resp) = ui.allocate_exact_size(vec2(table_width, row_height), Sense::click());
     *row_index += 1;
 
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     let bg_color = if row_resp.hovered() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+        theme.hover_fill()
     } else if *row_index % 2 == 1 {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 4)
+        theme.active.alternate_base
     } else {
         Color32::TRANSPARENT
     };
@@ -294,7 +296,7 @@ fn render_tree_node(
             egui::Align2::CENTER_CENTER,
             arrow_symbol,
             FontId::proportional(11.0),
-            if arrow_resp.hovered() { Color32::WHITE } else { Color32::from_gray(160) },
+            if arrow_resp.hovered() { theme.active.text } else { theme.muted_text_color() },
         );
         if arrow_resp.clicked() {
             node.expanded = !node.expanded;
@@ -312,13 +314,16 @@ fn render_tree_node(
 
     let (cb_fill, cb_stroke, mark_color) = match state {
         CheckState::Checked | CheckState::PartiallyChecked => (
-            Color32::from_rgb(34, 146, 240),
-            Stroke::new(1.0_f32, Color32::from_rgb(34, 146, 240)),
-            Color32::WHITE,
+            theme.active.highlight,
+            Stroke::new(1.0_f32, theme.active.highlight),
+            theme.active.highlighted_text,
         ),
         CheckState::Unchecked => (
-            if cb_resp.hovered() { Color32::from_gray(45) } else { Color32::from_gray(28) },
-            Stroke::new(1.0_f32, if cb_resp.hovered() { Color32::from_gray(140) } else { Color32::from_gray(90) }),
+            if cb_resp.hovered() { theme.button_hover_fill() } else { theme.active.base },
+            Stroke::new(
+                1.0_f32,
+                if cb_resp.hovered() { theme.active.highlight } else { theme.control_border_color() },
+            ),
             Color32::TRANSPARENT,
         ),
     };
@@ -363,15 +368,15 @@ fn render_tree_node(
             egui::Align2::CENTER_CENTER,
             if node.is_dir { "📁" } else { "📄" },
             FontId::proportional(12.0),
-            Color32::WHITE,
+            theme.active.text,
         );
     }
 
     let text_x = x_cursor + 58.0;
     let text_color = if row_resp.hovered() {
-        Color32::WHITE
+        theme.active.window_text
     } else {
-        Color32::from_gray(220)
+        theme.active.text
     };
     ui.painter().text(
         pos2(text_x, row_rect.center().y),
@@ -388,7 +393,7 @@ fn render_tree_node(
             egui::Align2::RIGHT_CENTER,
             size_str,
             FontId::proportional(12.0),
-            Color32::from_gray(180),
+            theme.muted_text_color(),
         );
     }
 

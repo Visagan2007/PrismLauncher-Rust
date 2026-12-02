@@ -14,6 +14,8 @@ pub(super) struct Artwork {
     pub(super) base_disabled_glyphs: HashMap<&'static str, TextureHandle>,
     pub(super) raster_icons: HashMap<(&'static str, u32), TextureHandle>,
     pub(super) icon_theme: IconTheme,
+    pub(super) icon_registry: icon_theme::IconThemeRegistry,
+    force_icon_reload: bool,
     pub(super) custom: HashMap<String, TextureHandle>,
     pub(super) failed_custom: HashSet<String>,
     pub(super) account_faces: HashMap<String, (String, TextureHandle)>,
@@ -37,6 +39,10 @@ impl Artwork {
             ("news", include_bytes!("../../assets/icons/news.svg")),
             ("launch", include_bytes!("../../assets/icons/launch.svg")),
             ("about", include_bytes!("../../assets/icons/about.svg")),
+            (
+                "custom-commands",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/custom-commands.svg"),
+            ),
             (
                 "instance-settings",
                 include_bytes!("../../assets/icons/instance-settings.svg"),
@@ -181,6 +187,8 @@ impl Artwork {
             raster_icons: HashMap::new(),
             glyphs,
             icon_theme: IconTheme::default(),
+            icon_registry: icon_theme::IconThemeRegistry::default(),
+            force_icon_reload: false,
             custom: HashMap::new(),
             failed_custom: HashSet::new(),
             account_faces: HashMap::new(),
@@ -218,6 +226,41 @@ impl Artwork {
         Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
     }
 
+    pub(super) fn load_png_toned(
+        ctx: &Context,
+        name: &str,
+        bytes: &[u8],
+        tone: SvgTone,
+        options: egui::TextureOptions,
+    ) -> Option<TextureHandle> {
+        let img = image::load_from_memory(bytes).ok()?;
+        let mut rgba = img.to_rgba8();
+        match tone {
+            SvgTone::Normal => {}
+            SvgTone::Grayscale => {
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    let lum = (11 * u16::from(px[0]) + 16 * u16::from(px[1]) + 5 * u16::from(px[2])) / 32;
+                    px[..3].fill(lum as u8);
+                }
+            }
+            SvgTone::Disabled => {
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    let lum = (11 * u16::from(px[0]) + 16 * u16::from(px[1]) + 5 * u16::from(px[2])) / 32;
+                    let disabled_gray = ((lum * 173 + 45 * 255) / 255) as u8;
+                    px[..3].fill(disabled_gray);
+                }
+            }
+        }
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        Some(ctx.load_texture(name, color, options))
+    }
+
+    pub(super) fn reload_icon_registry(&mut self, iconthemes_dir: Option<&Path>) {
+        self.icon_registry.reload(iconthemes_dir);
+        self.force_icon_reload = true;
+    }
+
     pub(super) fn rasterize_svg(bytes: &[u8], side: u32) -> Option<resvg::tiny_skia::Pixmap> {
         let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
         let size = tree.size();
@@ -234,19 +277,118 @@ impl Artwork {
     }
 
     pub(super) fn set_icon_theme(&mut self, ctx: &Context, setting: &str) {
-        let theme = IconTheme::from_setting(setting);
-        if theme == self.icon_theme {
+        let resolved_id = self
+            .icon_registry
+            .canonical_id(setting)
+            .unwrap_or_else(|| "pe_colored".to_owned());
+        let theme = IconTheme::from_setting(&resolved_id);
+        if theme == self.icon_theme && !self.force_icon_reload {
             return;
         }
+        self.force_icon_reload = false;
         self.glyphs.clone_from(&self.base_glyphs);
         self.disabled_glyphs.clone_from(&self.base_disabled_glyphs);
-        for (name, bytes) in theme.glyphs() {
-            if let Some(texture) = Self::load_svg_toned(ctx, name, bytes, SvgTone::Normal) {
-                self.glyphs.insert(name, texture);
-            }
-            let disabled_name = format!("{name}-disabled");
-            if let Some(texture) = Self::load_svg_toned(ctx, &disabled_name, bytes, SvgTone::Disabled) {
-                self.disabled_glyphs.insert(name, texture);
+
+        let is_custom = matches!(theme, IconTheme::Custom(_));
+        if theme != IconTheme::Colored {
+            for &key in icon_theme::ICON_KEYS {
+                let payload = if is_custom {
+                    self.icon_registry.resolve_icon(&resolved_id, key)
+                } else {
+                    // Built-ins inherit multimc UI icons from base_glyphs unless overridden directly
+                    // (while Legacy loads multimc's full native set directly).
+                    icon_theme::lookup_builtin_only(&resolved_id, key)
+                };
+                let Some(payload) = payload else {
+                    continue;
+                };
+                match payload {
+                    icon_theme::IconPayload::Static { format, bytes } => {
+                        let tex_name = format!("{resolved_id}:{key}");
+                        let dis_name = format!("{resolved_id}:{key}-disabled");
+                        match format {
+                            icon_theme::IconFormat::Svg => {
+                                if let Some(tex) =
+                                    Self::load_svg_toned(ctx, &tex_name, bytes, SvgTone::Normal)
+                                {
+                                    self.glyphs.insert(key, tex);
+                                }
+                                if let Some(tex) = Self::load_svg_toned(
+                                    ctx,
+                                    &dis_name,
+                                    bytes,
+                                    SvgTone::Disabled,
+                                ) {
+                                    self.disabled_glyphs.insert(key, tex);
+                                }
+                            }
+                            icon_theme::IconFormat::Png => {
+                                if let Some(tex) = Self::load_png_toned(
+                                    ctx,
+                                    &tex_name,
+                                    bytes,
+                                    SvgTone::Normal,
+                                    egui::TextureOptions::LINEAR,
+                                ) {
+                                    self.glyphs.insert(key, tex);
+                                }
+                                if let Some(tex) = Self::load_png_toned(
+                                    ctx,
+                                    &dis_name,
+                                    bytes,
+                                    SvgTone::Disabled,
+                                    egui::TextureOptions::LINEAR,
+                                ) {
+                                    self.disabled_glyphs.insert(key, tex);
+                                }
+                            }
+                        }
+                    }
+                    icon_theme::IconPayload::File { format, path } => {
+                        let Ok(bytes) = fs::read(&path) else {
+                            continue;
+                        };
+                        let tex_name = format!("custom:{resolved_id}:{key}");
+                        let dis_name = format!("custom:{resolved_id}:{key}-disabled");
+                        match format {
+                            icon_theme::IconFormat::Svg => {
+                                if let Some(tex) =
+                                    Self::load_svg_toned(ctx, &tex_name, &bytes, SvgTone::Normal)
+                                {
+                                    self.glyphs.insert(key, tex);
+                                }
+                                if let Some(tex) = Self::load_svg_toned(
+                                    ctx,
+                                    &dis_name,
+                                    &bytes,
+                                    SvgTone::Disabled,
+                                ) {
+                                    self.disabled_glyphs.insert(key, tex);
+                                }
+                            }
+                            icon_theme::IconFormat::Png => {
+                                if let Some(tex) = Self::load_png_toned(
+                                    ctx,
+                                    &tex_name,
+                                    &bytes,
+                                    SvgTone::Normal,
+                                    egui::TextureOptions::LINEAR,
+                                ) {
+                                    self.glyphs.insert(key, tex);
+                                }
+                                if let Some(tex) = Self::load_png_toned(
+                                    ctx,
+                                    &dis_name,
+                                    &bytes,
+                                    SvgTone::Disabled,
+                                    egui::TextureOptions::LINEAR,
+                                ) {
+                                    self.disabled_glyphs.insert(key, tex);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         self.icon_theme = theme;
@@ -392,7 +534,13 @@ impl Artwork {
         Self::rasterize_icon_data(bytes, 64)
     }
 
-    pub(super) fn instance_icon(&mut self, ui: &mut Ui, root: &Path, key: &str, size: f32) {
+    pub(super) fn instance_icon_texture(
+        &mut self,
+        ctx: &Context,
+        root: &Path,
+        key: &str,
+        size: f32,
+    ) -> Option<egui::TextureId> {
         let key = if key == "default" || key.is_empty() {
             "grass"
         } else {
@@ -415,12 +563,32 @@ impl Artwork {
                 );
                 self.custom.insert(
                     key.to_owned(),
-                    ui.ctx().load_texture(key, color, egui::TextureOptions::LINEAR),
+                    ctx.load_texture(key, color, egui::TextureOptions::LINEAR),
                 );
             } else {
                 self.failed_custom.insert(key.to_owned());
             }
         }
+        if let Some(icon) = self.custom.get(key) {
+            return Some(icon.id());
+        }
+        if let Some(tex_id) = self.load_instance_bitmap_texture(ctx, key, size) {
+            return Some(tex_id);
+        }
+        self.base_glyphs
+            .get(key)
+            .or_else(|| self.custom.get("grass"))
+            .or_else(|| self.base_glyphs.get("grass"))
+            .map(TextureHandle::id)
+    }
+
+    pub(super) fn instance_icon(&mut self, ui: &mut Ui, root: &Path, key: &str, size: f32) {
+        let key = if key == "default" || key.is_empty() {
+            "grass"
+        } else {
+            key
+        };
+        let tex_id = self.instance_icon_texture(ui.ctx(), root, key, size);
         if let Some(icon) = self.custom.get(key) {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
             let source = icon.size_vec2();
@@ -431,41 +599,32 @@ impl Artwork {
             );
             return;
         }
-        if self.paint_instance_bitmap(ui, key, size) {
-            return;
-        }
-        if let Some(icon) = self.base_glyphs.get(key)
-            .or_else(|| self.custom.get("grass"))
-            .or_else(|| self.base_glyphs.get("grass"))
-        {
-            ui.image((icon.id(), vec2(size, size)));
+        if let Some(tex_id) = tex_id {
+            ui.image((tex_id, vec2(size, size)));
         } else {
             let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
             draw_prism(ui, rect);
         }
     }
 
-    pub(super) fn paint_instance_bitmap(&mut self, ui: &mut Ui, key: &str, size: f32) -> bool {
-        let dimension = (size * ui.ctx().pixels_per_point()).ceil() as u32;
-        let Some((key, variant, bytes)) = instance_icons::bitmap(key, dimension) else { return false };
+    fn load_instance_bitmap_texture(&mut self, ctx: &Context, key: &str, size: f32) -> Option<egui::TextureId> {
+        let dimension = (size * ctx.pixels_per_point()).ceil() as u32;
+        let (key, variant, bytes) = instance_icons::bitmap(key, dimension)?;
         let cache_key = (key, variant);
         let texture = match self.raster_icons.entry(cache_key) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let Ok(image) = image::load_from_memory(bytes) else {
-                    return false;
-                };
+                let image = image::load_from_memory(bytes).ok()?;
                 let rgba = image.to_rgba8();
                 let color = egui::ColorImage::from_rgba_unmultiplied(
                     [rgba.width() as usize, rgba.height() as usize],
                     rgba.as_raw(),
                 );
-                let texture = ui.ctx().load_texture(key, color, egui::TextureOptions::LINEAR);
+                let texture = ctx.load_texture(key, color, egui::TextureOptions::LINEAR);
                 entry.insert(texture)
             }
         };
-        ui.image((texture.id(), Vec2::splat(size)));
-        true
+        Some(texture.id())
     }
 }
 

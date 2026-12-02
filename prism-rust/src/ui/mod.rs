@@ -68,6 +68,7 @@ mod skin_dialog;
 mod skin_preview;
 mod state;
 mod technic_browser;
+mod theme;
 mod widgets;
 
 pub(in crate::ui) use artwork::*;
@@ -157,10 +158,41 @@ struct ActiveLaunchSession {
     minimized_by_launch: bool,
 }
 
+const TOOLBAR_POP_DURATION_SECS: f32 = 0.16;
+const TOOLBAR_SETTLE_DURATION_SECS: f32 = 0.16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ToolbarDropTarget {
+    area: ToolbarArea,
+    anchor: Option<(DockToolbar, bool)>,
+    preview_rect: egui::Rect,
+}
+
+#[derive(Clone, Debug)]
+struct ToolbarDragState {
+    toolbar: DockToolbar,
+    pointer_pos: Pos2,
+    original_area: ToolbarArea,
+    source_rect: egui::Rect,
+    started_at: Instant,
+    last_frame_at: Instant,
+    animated_preview: Option<egui::Rect>,
+    preview: Option<ToolbarDropTarget>,
+}
+
+#[derive(Clone, Debug)]
+struct ToolbarSettleState {
+    toolbar: DockToolbar,
+    from_rect: egui::Rect,
+    started_at: Instant,
+}
+
 pub struct Launcher {
     store: Store,
     local_peer: Option<LocalPeer>,
     artwork: Artwork,
+    theme_registry: theme::ThemeRegistry,
+    active_theme: theme::ResolvedTheme,
     #[cfg(target_os = "macos")]
     native_menu: Option<NativeMenu>,
     instances: Vec<Instance>,
@@ -244,6 +276,9 @@ pub struct Launcher {
     news_failed: bool,
     news_loading: bool,
     news_checked: bool,
+    toolbar_drag: Option<ToolbarDragState>,
+    toolbar_settle: Option<ToolbarSettleState>,
+    last_toolbar_rects: [Option<egui::Rect>; 3],
     updater: update_dialog::LauncherUpdater,
     request_id: u64,
     tx: mpsc::Sender<Event>,
@@ -264,11 +299,21 @@ impl Launcher {
     pub(crate) fn new_with_context(ctx: &Context, store: Store) -> Self {
         let (tx, rx) = mpsc::channel();
         Self::configure_fonts(ctx);
-        Self::configure_styles(ctx, "Windows 11");
+        let theme_registry = theme::ThemeRegistry::default();
+        let initial_os_dark = ctx
+            .system_theme()
+            .map_or_else(|| ctx.style().visuals.dark_mode, |t| t == egui::Theme::Dark);
+        let initial_theme = theme_registry.resolve("system", initial_os_dark);
+        ctx.all_styles_mut(|style| {
+            initial_theme.apply_to_egui_visuals(&mut style.visuals);
+            Self::apply_layout_style(&initial_theme, style);
+        });
         let mut launcher = Self {
             preferences: Preferences::default(),
             local_peer: None,
             artwork: Artwork::new(ctx),
+            theme_registry,
+            active_theme: initial_theme,
             #[cfg(target_os = "macos")]
             native_menu: None,
             instances: Vec::new(),
@@ -351,6 +396,9 @@ impl Launcher {
             news_failed: false,
             news_loading: false,
             news_checked: false,
+            toolbar_drag: None,
+            toolbar_settle: None,
+            last_toolbar_rects: [None; 3],
             updater: update_dialog::LauncherUpdater::new(&store.root),
             request_id: 0,
             store,
@@ -364,6 +412,7 @@ impl Launcher {
             }
             Err(error) => launcher.show_error(error),
         }
+        launcher.reload_theme_registry();
         launcher.apply_icons_folder();
         launcher.apply_http_config();
         launcher.selected = (!launcher.preferences.last_instance.is_empty())
@@ -397,103 +446,123 @@ impl Launcher {
         }
     }
 
-    fn configure_styles(ctx: &Context, theme_name: &str) {
-        let win11_palette = !theme_name.eq_ignore_ascii_case("Dark");
-        ctx.all_styles_mut(|style| {
-            let visuals = &mut style.visuals;
-            let (chrome, canvas, text, selected, outline) = if visuals.dark_mode {
-                if win11_palette {
-                    (30, 25, 238, Color32::from_rgb(56, 149, 131), 44)
-                } else {
-                    (49, 34, 224, Color32::from_rgb(56, 149, 131), 60)
-                }
-            } else {
-                (240, 255, 33, Color32::from_rgb(198, 222, 251), 197)
-            };
-            visuals.panel_fill = Color32::from_gray(chrome);
-            visuals.window_fill = Color32::from_gray(chrome);
-            visuals.extreme_bg_color = Color32::from_gray(canvas);
-            visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(text);
-            visuals.widgets.inactive.fg_stroke.color = Color32::from_gray(text);
-            visuals.widgets.noninteractive.bg_stroke.color = Color32::from_gray(outline);
-            visuals.selection.bg_fill = selected;
-            visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_gray(text));
-            if visuals.dark_mode {
-                if win11_palette {
-                    visuals.widgets.inactive.bg_fill = Color32::from_rgb(45, 45, 45);
-                    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
-                    visuals.widgets.inactive.bg_stroke =
-                        Stroke::new(1.0_f32, Color32::from_rgb(57, 57, 57));
-                    visuals.widgets.hovered.bg_fill = Color32::from_rgb(53, 53, 53);
-                    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
-                    visuals.widgets.hovered.bg_stroke =
-                        Stroke::new(1.0_f32, Color32::from_rgb(68, 68, 68));
-                    visuals.widgets.active.bg_fill = Color32::from_rgb(45, 128, 112);
-                    visuals.widgets.active.corner_radius = CornerRadius::same(4);
-                } else {
-                    visuals.widgets.inactive.bg_fill = Color32::from_rgb(54, 54, 54);
-                    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
-                    visuals.widgets.inactive.bg_stroke =
-                        Stroke::new(1.0_f32, Color32::from_rgb(68, 68, 68));
-                    visuals.widgets.hovered.bg_fill = Color32::from_rgb(66, 66, 66);
-                    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
-                    visuals.widgets.hovered.bg_stroke =
-                        Stroke::new(1.0_f32, Color32::from_rgb(80, 80, 80));
-                    visuals.widgets.active.bg_fill = Color32::from_rgb(45, 128, 112);
-                    visuals.widgets.active.corner_radius = CornerRadius::same(4);
-                }
-            }
-            style.spacing.item_spacing = vec2(7.0, 5.0);
-        });
+    fn apply_layout_style(resolved: &theme::ResolvedTheme, style: &mut egui::Style) {
+        let radius = match resolved.id.as_str() {
+            "windows" => CornerRadius::same(1),
+            "windowsvista" => CornerRadius::same(2),
+            _ => CornerRadius::same(4),
+        };
+        style.visuals.widgets.inactive.corner_radius = radius;
+        style.visuals.widgets.hovered.corner_radius = radius;
+        style.visuals.widgets.active.corner_radius = radius;
+        style.visuals.widgets.open.corner_radius = radius;
+        style.spacing.item_spacing = vec2(7.0, 5.0);
+    }
+
+    fn reload_theme_registry(&mut self) {
+        let themes_dir = self.store.root.join("themes");
+        self.theme_registry.reload(Some(&themes_dir));
+        let icons_dir = self.store.root.join("iconthemes");
+        self.artwork.reload_icon_registry(Some(&icons_dir));
     }
 
     fn prism_highlight_colors(visuals: &egui::Visuals) -> (Color32, Color32) {
-        if visuals.dark_mode {
-            (Color32::from_rgb(150, 219, 89), Color32::BLACK)
-        } else {
-            (Color32::from_rgb(137, 207, 84), Color32::BLACK)
-        }
-    }
-
-    pub(in crate::ui) fn uses_win11_palette(&self) -> bool {
-        !self.preferences.theme_name.eq_ignore_ascii_case("Dark")
+        (visuals.selection.bg_fill, visuals.selection.stroke.color)
     }
 
     /// Returns `(selection_bg, selection_fg, checkbox_fill)` for the Edit Instance pages.
-    pub(in crate::ui) fn editor_accent_colors(&self, visuals: &egui::Visuals) -> (Color32, Color32, Color32) {
-        if visuals.dark_mode && self.uses_win11_palette() {
-            (
-                Color32::from_rgb(0, 120, 212),
-                Color32::WHITE,
-                Color32::from_rgb(76, 194, 255),
-            )
+    pub(in crate::ui) fn editor_accent_colors(&self, _visuals: &egui::Visuals) -> (Color32, Color32, Color32) {
+        let (bg, fg) = self.active_theme.highlight_colors();
+        let checkbox_fill = if matches!(self.active_theme.id.as_str(), "windows11" | "system")
+            && cfg!(target_os = "windows")
+            && self.active_theme.color_scheme == theme::ThemeColorScheme::Dark
+        {
+            Color32::from_rgb(76, 194, 255)
         } else {
-            let (bg, fg) = Self::prism_highlight_colors(visuals);
-            (bg, fg, bg)
-        }
+            bg
+        };
+        (bg, fg, checkbox_fill)
     }
 
     fn prism_base_colors(visuals: &egui::Visuals) -> (Color32, Color32) {
-        if visuals.dark_mode {
-            (Color32::from_rgb(34, 34, 34), Color32::from_rgb(42, 42, 42))
+        (visuals.extreme_bg_color, visuals.faint_bg_color)
+    }
+
+    fn is_os_adaptive_theme(id: &str) -> bool {
+        matches!(id, "system" | "windows11" | "fusion")
+    }
+
+    fn theme_pref_for_id(id: &str, color_scheme: theme::ThemeColorScheme) -> Theme {
+        if Self::is_os_adaptive_theme(id) {
+            Theme::System
+        } else if color_scheme == theme::ThemeColorScheme::Dark {
+            Theme::Dark
         } else {
-            (Color32::from_rgb(250, 250, 250), Color32::from_rgb(240, 240, 240))
+            Theme::Light
         }
     }
 
+    fn os_dark_mode(&self, ctx: &Context) -> bool {
+        ctx.system_theme().map_or_else(
+            || match self.preferences.theme {
+                Theme::Dark => true,
+                Theme::Light => false,
+                Theme::System => ctx.style().visuals.dark_mode,
+            },
+            |theme| theme == egui::Theme::Dark,
+        )
+    }
+
     fn apply_theme(&mut self, ctx: &Context) {
-        let (theme, window_theme) = match self.preferences.theme {
-            Theme::System => (
+        let os_dark = self.os_dark_mode(ctx);
+        let resolved = self.theme_registry.resolve(&self.preferences.theme_name, os_dark);
+        let adaptive = Self::is_os_adaptive_theme(&resolved.id);
+
+        if adaptive {
+            let dark_variant = self.theme_registry.resolve(&resolved.id, true);
+            let light_variant = self.theme_registry.resolve(&resolved.id, false);
+            ctx.style_mut_of(egui::Theme::Dark, |style| {
+                dark_variant.apply_to_egui_visuals(&mut style.visuals);
+                Self::apply_layout_style(&dark_variant, style);
+            });
+            ctx.style_mut_of(egui::Theme::Light, |style| {
+                light_variant.apply_to_egui_visuals(&mut style.visuals);
+                Self::apply_layout_style(&light_variant, style);
+            });
+        } else {
+            ctx.all_styles_mut(|style| {
+                resolved.apply_to_egui_visuals(&mut style.visuals);
+                Self::apply_layout_style(&resolved, style);
+            });
+        }
+
+        let (theme_pref, window_theme) = if adaptive && (ctx.system_theme().is_some() || self.preferences.theme == Theme::System) {
+            (
                 egui::ThemePreference::System,
                 egui::SystemTheme::SystemDefault,
-            ),
-            Theme::Light => (egui::ThemePreference::Light, egui::SystemTheme::Light),
-            Theme::Dark => (egui::ThemePreference::Dark, egui::SystemTheme::Dark),
+            )
+        } else if resolved.color_scheme == theme::ThemeColorScheme::Dark {
+            (egui::ThemePreference::Dark, egui::SystemTheme::Dark)
+        } else {
+            (egui::ThemePreference::Light, egui::SystemTheme::Light)
         };
-        Self::configure_styles(ctx, &self.preferences.theme_name);
-        ctx.set_theme(theme);
+
+        ctx.set_theme(theme_pref);
         ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(window_theme));
+        resolved.store_in_ctx(ctx);
+        self.active_theme = resolved;
         self.artwork.set_icon_theme(ctx, &self.preferences.icon_theme);
+    }
+
+    fn sync_os_adaptive_theme(&mut self, ctx: &Context) {
+        if !Self::is_os_adaptive_theme(&self.active_theme.id) {
+            return;
+        }
+        let current_dark = self.os_dark_mode(ctx);
+        let active_dark = self.active_theme.color_scheme == theme::ThemeColorScheme::Dark;
+        if current_dark != active_dark {
+            self.apply_theme(ctx);
+        }
     }
 
     fn selected_instance(&self) -> Option<&Instance> {
@@ -1387,12 +1456,12 @@ impl Launcher {
                             }
                             Err(error) => self.show_error(error),
                         }
-                    } else if matches!(self.dialog, Some(Dialog::Edit(..))) {
-                        if self.editor_page_state.version_page.has_loader_request(id) {
-                            self.editor_page_state
-                                .version_page
-                                .receive_loader_versions(id, result);
-                        }
+                    } else if matches!(self.dialog, Some(Dialog::Edit(..)))
+                        && self.editor_page_state.version_page.has_loader_request(id)
+                    {
+                        self.editor_page_state
+                            .version_page
+                            .receive_loader_versions(id, result);
                     }
                 }
                 Event::ComponentVersions(id, result) => {
@@ -1999,16 +2068,20 @@ impl Launcher {
                     ui.close_menu();
                 }
                 ui.menu_button("Theme", |ui| {
-                    for (name, theme) in [
-                        ("System", Theme::System),
-                        ("Light", Theme::Light),
-                        ("Dark", Theme::Dark),
-                    ] {
-                        if ui
-                            .selectable_value(&mut self.preferences.theme, theme, name)
-                            .changed()
-                        {
-                            self.preferences.sync_theme_name();
+                    let active_id = self.active_theme.id.clone();
+                    let os_dark = self.os_dark_mode(ui.ctx());
+                    let descriptors = self.theme_registry.descriptors().to_vec();
+                    for desc in descriptors {
+                        let selected = desc.id == active_id;
+                        let mut resp = ui.selectable_label(selected, &desc.name);
+                        if !desc.tooltip.is_empty() {
+                            resp = resp.on_hover_text(&desc.tooltip);
+                        }
+                        if resp.clicked() {
+                            let resolved = self.theme_registry.resolve(&desc.id, os_dark);
+                            self.preferences.theme_name = desc.name.clone();
+                            self.preferences.theme =
+                                Self::theme_pref_for_id(&desc.id, resolved.color_scheme);
                             self.apply_theme(ui.ctx());
                             self.save_preferences();
                             ui.close_menu();
@@ -2033,6 +2106,10 @@ impl Launcher {
                 }
                 if self.menu_check_item(ui, "Lock Toolbars", self.preferences.lock_toolbars).clicked() {
                     self.preferences.lock_toolbars = !self.preferences.lock_toolbars;
+                    if self.preferences.lock_toolbars {
+                        self.toolbar_drag = None;
+                        self.toolbar_settle = None;
+                    }
                     self.save_preferences();
                     ui.close_menu();
                 }
@@ -2669,12 +2746,45 @@ impl Launcher {
         let lock_resp = self.menu_check_item(ui, "Lock Toolbars", self.preferences.lock_toolbars);
         if lock_resp.clicked() {
             self.preferences.lock_toolbars = !self.preferences.lock_toolbars;
+            if self.preferences.lock_toolbars {
+                self.toolbar_drag = None;
+                self.toolbar_settle = None;
+            }
             changed = true;
             ui.close_menu();
         }
 
         if changed {
             self.save_preferences();
+        }
+    }
+
+    fn render_toolbar_grip(&mut self, ui: &mut Ui, toolbar: DockToolbar, horizontal_bar: bool) {
+        let id = Id::new(("toolbar_grip", toolbar));
+        let dragging = self
+            .toolbar_drag
+            .as_ref()
+            .is_some_and(|drag| drag.toolbar == toolbar);
+        let grip_resp = toolbar_drag_handle(ui, id, horizontal_bar, dragging);
+        grip_resp.context_menu(|ui| self.toolbar_context_menu(ui));
+        if !self.shell_busy() && grip_resp.drag_started_by(egui::PointerButton::Primary) {
+            let pointer_pos = grip_resp
+                .interact_pointer_pos()
+                .or_else(|| ui.ctx().pointer_latest_pos())
+                .unwrap_or_else(|| grip_resp.rect.center());
+            let now = Instant::now();
+            let source_rect = self.last_toolbar_rects[toolbar.index()].unwrap_or(grip_resp.rect);
+            self.toolbar_settle = None;
+            self.toolbar_drag = Some(ToolbarDragState {
+                toolbar,
+                pointer_pos,
+                original_area: self.preferences.toolbar_area(toolbar),
+                source_rect,
+                started_at: now,
+                last_frame_at: now,
+                animated_preview: None,
+                preview: None,
+            });
         }
     }
 
@@ -2688,15 +2798,7 @@ impl Launcher {
             |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if !self.preferences.lock_toolbars {
-                    let (grip_rect, grip_resp) = ui.allocate_exact_size(vec2(8.0, 20.0), Sense::hover());
-                    grip_resp.context_menu(|ui| self.toolbar_context_menu(ui));
-                    let grip_color = ui.visuals().weak_text_color();
-                    let cy = grip_rect.center().y;
-                    let cx = grip_rect.center().x;
-                    for dy in [-6.0, -2.0, 2.0, 6.0] {
-                        ui.painter().circle_filled(pos2(cx - 1.5, cy + dy), 1.0, grip_color);
-                        ui.painter().circle_filled(pos2(cx + 1.5, cy + dy), 1.0, grip_color);
-                    }
+                    self.render_toolbar_grip(ui, DockToolbar::Main, true);
                     ui.add_space(2.0);
                 }
                 let add_btn = top_button(ui, &self.artwork, "new", "Add Instance");
@@ -2757,18 +2859,48 @@ impl Launcher {
         );
     }
 
-    fn instance_tools(&mut self, ui: &mut Ui) {
+    fn finish_instance_action_response(
+        &mut self,
+        ui: &mut Ui,
+        resp: &Response,
+        key: &str,
+        action: Action,
+        enabled: bool,
+        is_dropdown: bool,
+    ) {
+        resp.context_menu(|ui| self.toolbar_context_menu(ui));
+        let arrow_clicked = is_dropdown
+            && resp.clicked()
+            && resp
+                .interact_pointer_pos()
+                .is_some_and(|pos| pos.x >= resp.rect.right() - 16.0);
+        if is_dropdown && enabled {
+            let popup_id = ui.make_persistent_id(("instance-action", key));
+            if arrow_clicked {
+                ui.memory_mut(|memory| memory.toggle_popup(popup_id));
+            }
+            egui::popup_below_widget(
+                ui,
+                popup_id,
+                resp,
+                egui::PopupCloseBehavior::CloseOnClick,
+                |ui| self.instance_action_menu(ui, action),
+            );
+        }
+        if resp.clicked() && !arrow_clicked {
+            self.act(ui.ctx(), action);
+        }
+    }
+
+    fn instance_tools(&mut self, ui: &mut Ui, orientation_area: ToolbarArea) {
+        if orientation_area.is_horizontal() {
+            self.instance_tools_horizontal(ui);
+            return;
+        }
         let bg_resp = ui.interact(ui.max_rect(), ui.id().with("sidebar_bg"), Sense::click());
         bg_resp.context_menu(|ui| self.toolbar_context_menu(ui));
         if !self.preferences.lock_toolbars {
-            let (grip_rect, grip_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-            grip_resp.context_menu(|ui| self.toolbar_context_menu(ui));
-            let grip_color = ui.visuals().weak_text_color();
-            let cx = grip_rect.center().x;
-            let cy = grip_rect.center().y;
-            for dx in [-12.0, -8.0, -4.0, 0.0, 4.0, 8.0, 12.0] {
-                ui.painter().circle_filled(pos2(cx + dx, cy), 1.0, grip_color);
-            }
+            self.render_toolbar_grip(ui, DockToolbar::Instance, false);
             ui.add_space(2.0);
         }
         egui::ScrollArea::vertical()
@@ -2877,29 +3009,287 @@ impl Launcher {
                         } else {
                             sidebar_button(ui, &self.artwork, key, label)
                         };
-                        resp.context_menu(|ui| self.toolbar_context_menu(ui));
-                        let arrow_clicked = is_dropdown
-                            && resp.clicked()
-                            && resp.interact_pointer_pos().is_some_and(|pos| pos.x >= resp.rect.right() - 16.0);
-                        if is_dropdown && enabled {
-                            let popup_id = ui.make_persistent_id(("instance-action", key));
-                            if arrow_clicked {
-                                ui.memory_mut(|memory| memory.toggle_popup(popup_id));
-                            }
-                            egui::popup_below_widget(
-                                ui,
-                                popup_id,
-                                &resp,
-                                egui::PopupCloseBehavior::CloseOnClick,
-                                |ui| self.instance_action_menu(ui, action),
-                            );
-                        }
-                        if resp.clicked() && !arrow_clicked {
-                            self.act(ui.ctx(), action);
-                        }
+                        self.finish_instance_action_response(ui, &resp, key, action, enabled, is_dropdown);
                     });
                 }
             });
+    }
+
+    fn instance_tools_horizontal(&mut self, ui: &mut Ui) {
+        #[derive(Clone, Copy)]
+        enum HorzEntry {
+            Separator,
+            Action {
+                key: &'static str,
+                label: &'static str,
+                action: Action,
+                is_dropdown: bool,
+                use_instance_icon: bool,
+            },
+        }
+
+        let bg_resp = ui.interact(ui.max_rect(), ui.id().with("sidebar_bg"), Sense::click());
+        bg_resp.context_menu(|ui| self.toolbar_context_menu(ui));
+
+        let selected = self.selected_instance().cloned();
+        let inst_icon_key = selected.as_ref().map_or("grass-disabled", |inst| {
+            match inst.icon.as_str() {
+                "" | "default" => "grass",
+                key => key,
+            }
+        });
+        let inst_icon_tex = self
+            .artwork
+            .instance_icon_texture(ui.ctx(), &self.store.root, inst_icon_key, 16.0);
+
+        const ENTRIES: &[HorzEntry] = &[
+            HorzEntry::Action {
+                key: "rename",
+                label: "Rename",
+                action: Action::Rename,
+                is_dropdown: false,
+                use_instance_icon: false,
+            },
+            HorzEntry::Action {
+                key: "grass",
+                label: "Change Icon",
+                action: Action::Icon,
+                is_dropdown: false,
+                use_instance_icon: true,
+            },
+            HorzEntry::Separator,
+            HorzEntry::Action {
+                key: "launch",
+                label: "Launch",
+                action: Action::Launch,
+                is_dropdown: true,
+                use_instance_icon: false,
+            },
+            HorzEntry::Action {
+                key: "status-bad",
+                label: "Kill",
+                action: Action::Kill,
+                is_dropdown: false,
+                use_instance_icon: false,
+            },
+            HorzEntry::Separator,
+            HorzEntry::Action {
+                key: "settings",
+                label: "Edit",
+                action: Action::Edit,
+                is_dropdown: false,
+                use_instance_icon: false,
+            },
+            HorzEntry::Action {
+                key: "tag",
+                label: "Change Group",
+                action: Action::Group,
+                is_dropdown: false,
+                use_instance_icon: false,
+            },
+            HorzEntry::Action {
+                key: "viewfolder",
+                label: "Folder",
+                action: Action::Folder,
+                is_dropdown: false,
+                use_instance_icon: false,
+            },
+            HorzEntry::Action {
+                key: "export",
+                label: "Export",
+                action: Action::Export,
+                is_dropdown: true,
+                use_instance_icon: false,
+            },
+            HorzEntry::Action {
+                key: "copy",
+                label: "Copy",
+                action: Action::Copy,
+                is_dropdown: false,
+                use_instance_icon: false,
+            },
+            HorzEntry::Action {
+                key: "delete",
+                label: "Delete",
+                action: Action::Delete,
+                is_dropdown: false,
+                use_instance_icon: false,
+            },
+            HorzEntry::Action {
+                key: "shortcut",
+                label: "Create Shortcut",
+                action: Action::Shortcut,
+                is_dropdown: false,
+                use_instance_icon: false,
+            },
+        ];
+
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 26.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.style_mut()
+                    .text_styles
+                    .insert(egui::TextStyle::Button, FontId::proportional(12.5));
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if !self.preferences.lock_toolbars {
+                    self.render_toolbar_grip(ui, DockToolbar::Instance, true);
+                    ui.add_space(2.0);
+                }
+
+                let widths: Vec<f32> = ENTRIES
+                    .iter()
+                    .map(|entry| match *entry {
+                        HorzEntry::Separator => 5.0,
+                        HorzEntry::Action {
+                            key,
+                            label,
+                            is_dropdown,
+                            use_instance_icon,
+                            ..
+                        } => {
+                            let has_icon = (use_instance_icon && inst_icon_tex.is_some())
+                                || self.artwork.glyphs.contains_key(key);
+                            let arrow = if is_dropdown {
+                                DropdownArrow::SolidTriangleRight
+                            } else {
+                                DropdownArrow::None
+                            };
+                            toolbar_button_width(ui, has_icon, label, 16.0, 4.0, 4.0, arrow)
+                        }
+                    })
+                    .collect();
+
+                let avail = ui.available_width();
+                let item_gap = ui.spacing().item_spacing.x;
+                let total_w: f32 = widths.iter().sum::<f32>()
+                    + item_gap * widths.len().saturating_sub(1) as f32;
+
+                let mut cutoff = ENTRIES.len();
+                if total_w > avail + 0.5 {
+                    let budget = (avail - 26.0).max(0.0);
+                    let mut used = 0.0_f32;
+                    cutoff = 0;
+                    for (idx, &w) in widths.iter().enumerate() {
+                        let gap = if idx > 0 { item_gap } else { 0.0 };
+                        if used + gap + w <= budget {
+                            used += gap + w;
+                            cutoff = idx + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    while cutoff > 0 && matches!(ENTRIES[cutoff - 1], HorzEntry::Separator) {
+                        cutoff -= 1;
+                    }
+                }
+
+                for entry in &ENTRIES[..cutoff] {
+                    match *entry {
+                        HorzEntry::Separator => {
+                            ui.add_space(1.0);
+                            vertical_separator(ui, 20.0);
+                            ui.add_space(1.0);
+                        }
+                        HorzEntry::Action {
+                            key,
+                            label,
+                            action,
+                            is_dropdown,
+                            use_instance_icon,
+                        } => {
+                            let enabled = self.enabled(action);
+                            let icon_override = if use_instance_icon { inst_icon_tex } else { None };
+                            let arrow = if is_dropdown {
+                                DropdownArrow::SolidTriangleRight
+                            } else {
+                                DropdownArrow::None
+                            };
+                            ui.add_enabled_ui(enabled, |ui| {
+                                let resp = top_small_button_with_icon(
+                                    ui,
+                                    &self.artwork,
+                                    key,
+                                    icon_override,
+                                    label,
+                                    arrow,
+                                );
+                                self.finish_instance_action_response(
+                                    ui,
+                                    &resp,
+                                    key,
+                                    action,
+                                    enabled,
+                                    is_dropdown,
+                                );
+                            });
+                        }
+                    }
+                }
+
+                if cutoff < ENTRIES.len() {
+                    let overflow = &ENTRIES[cutoff..];
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 24.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            let more_resp = top_small_button_with_icon(
+                                ui,
+                                &self.artwork,
+                                "",
+                                None,
+                                "»",
+                                DropdownArrow::None,
+                            );
+                            more_resp.context_menu(|ui| self.toolbar_context_menu(ui));
+                            let menu_id = more_resp.id.with("instance-toolbar-overflow");
+                            let mut menu = egui::menu::BarState::load(ui.ctx(), menu_id);
+                            menu.bar_menu(&more_resp, |ui| {
+                                    ui.set_width(180.0);
+                                    for item in overflow {
+                                        match *item {
+                                            HorzEntry::Separator => {
+                                                ui.separator();
+                                            }
+                                            HorzEntry::Action {
+                                                key,
+                                                label,
+                                                action,
+                                                is_dropdown: true,
+                                                ..
+                                            } => {
+                                                ui.add_enabled_ui(self.enabled(action), |ui| {
+                                                    let row = ui.menu_button("", |ui| self.instance_action_menu(ui, action));
+                                                    self.paint_submenu_label(ui, row.response.rect, Some(key), None, label);
+                                                });
+                                            }
+                                            HorzEntry::Action {
+                                                label,
+                                                action,
+                                                use_instance_icon,
+                                                ..
+                                            } => {
+                                                let icon_ovr = if use_instance_icon {
+                                                    inst_icon_tex
+                                                } else {
+                                                    None
+                                                };
+                                                self.action_item_with_icon_override(
+                                                    ui,
+                                                    label,
+                                                    action,
+                                                    icon_ovr,
+                                                );
+                                            }
+                                        }
+                                    }
+                            });
+                            menu.store(ui.ctx(), menu_id);
+                        },
+                    );
+                }
+            },
+        );
     }
 
     fn launch_menu(&mut self, ui: &mut Ui, instance: Instance) {
@@ -3086,15 +3476,7 @@ impl Launcher {
             Layout::left_to_right(Align::Center),
             |ui| {
                 if !self.preferences.lock_toolbars {
-                    let (grip_rect, grip_resp) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
-                    grip_resp.context_menu(|ui| self.toolbar_context_menu(ui));
-                    let grip_color = ui.visuals().weak_text_color();
-                    let cy = grip_rect.center().y;
-                    let cx = grip_rect.center().x;
-                    for dy in [-5.0, -1.0, 3.0] {
-                        ui.painter().circle_filled(pos2(cx - 1.5, cy + dy), 1.0, grip_color);
-                        ui.painter().circle_filled(pos2(cx + 1.5, cy + dy), 1.0, grip_color);
-                    }
+                    self.render_toolbar_grip(ui, DockToolbar::News, true);
                     ui.add_space(2.0);
                 } else {
                     ui.add_space(4.0);
@@ -3303,12 +3685,8 @@ impl Launcher {
                 .instance_icon(&mut content, &self.store.root, &instance.icon, 48.0);
             let label_rect = egui::Rect::from_min_max(rect.min + vec2(0.0, 53.0), rect.max);
             if renaming {
-                let editor_fill = if ui.visuals().dark_mode {
-                    Color32::from_gray(30)
-                } else {
-                    ui.visuals().extreme_bg_color
-                };
-                let focus_accent = Color32::from_rgb(0, 120, 212);
+                let editor_fill = self.active_theme.active.base;
+                let (focus_accent, _, _) = self.editor_accent_colors(content.visuals());
                 content.painter().rect(
                     label_rect,
                     3.0,
@@ -3375,12 +3753,13 @@ impl Launcher {
                     }
                 }
             } else {
-                let (fill, text) = if selected && ui.visuals().dark_mode {
-                    (Color32::from_rgb(152, 219, 92), Color32::from_gray(22))
-                } else if selected {
-                    (ui.visuals().selection.bg_fill, ui.visuals().text_color())
+                let (fill, text) = if selected {
+                    self.active_theme.highlight_colors()
                 } else {
-                    (ui.visuals().panel_fill.gamma_multiply_u8(160), ui.visuals().text_color())
+                    (
+                        self.active_theme.active.window.gamma_multiply_u8(160),
+                        self.active_theme.active.text,
+                    )
                 };
                 content.painter().rect_filled(label_rect, 0.0, fill);
                 if response.has_focus() {
@@ -3625,12 +4004,29 @@ impl Launcher {
                 "restore" => Some(Action::Restore),
                 "accounts" => Some(Action::Accounts),
                 "system-theme" | "light-theme" | "dark-theme" => {
-                    self.preferences.theme = match id.as_str() {
-                        "light-theme" => Theme::Light,
-                        "dark-theme" => Theme::Dark,
-                        _ => Theme::System,
+                    let target_id = match id.as_str() {
+                        "light-theme" => "bright",
+                        "dark-theme" => "dark",
+                        _ => "system",
                     };
-                    self.preferences.sync_theme_name();
+                    let resolved = self
+                        .theme_registry
+                        .resolve(target_id, self.os_dark_mode(ctx));
+                    self.preferences.theme_name = resolved.name;
+                    self.preferences.theme =
+                        Self::theme_pref_for_id(&resolved.id, resolved.color_scheme);
+                    self.apply_theme(ctx);
+                    self.save_preferences();
+                    None
+                }
+                _ if id.starts_with("theme:") => {
+                    let target_id = &id["theme:".len()..];
+                    let resolved = self
+                        .theme_registry
+                        .resolve(target_id, self.os_dark_mode(ctx));
+                    self.preferences.theme_name = resolved.name;
+                    self.preferences.theme =
+                        Self::theme_pref_for_id(&resolved.id, resolved.color_scheme);
                     self.apply_theme(ctx);
                     self.save_preferences();
                     None
@@ -3694,6 +4090,7 @@ impl Launcher {
         if self.updater.exiting {
             return;
         }
+        self.sync_os_adaptive_theme(ctx);
         self.process_forwarded_startup(ctx);
         self.events(ctx);
         if self.updater.exiting {
@@ -3719,21 +4116,14 @@ impl Launcher {
         let show_local_menu = self.native_menu.is_none() && self.preferences.show_menu_bar;
         #[cfg(not(target_os = "macos"))]
         let show_local_menu = self.preferences.show_menu_bar;
+        let screen = ctx.available_rect();
         if show_local_menu {
             egui::TopBottomPanel::top("menus").show(ctx, |ui| {
                 self.disable_shell_input(ui);
                 self.menu_bar(ui);
             });
         }
-        if !self.preferences.show_menu_bar {
-            egui::TopBottomPanel::top("launcher_toolbar")
-                .exact_height(38.0)
-                .frame(Frame::side_top_panel(&ctx.style()).inner_margin(Margin::symmetric(3, 4)))
-                .show(ctx, |ui| {
-                    self.disable_shell_input(ui);
-                    self.toolbars(ui);
-                });
-        }
+        let dock_top_start = ctx.available_rect().top();
         if !self.preferences.hide_status {
             egui::TopBottomPanel::bottom("status")
                 .exact_height(FOOTER_ROW_HEIGHT + 2.0)
@@ -3743,29 +4133,79 @@ impl Launcher {
                     self.footer(ui);
                 });
         }
-        if self.preferences.show_news_toolbar {
-            egui::TopBottomPanel::bottom("news_toolbar")
-                .exact_height(29.0)
-                .frame(Frame::side_top_panel(&ctx.style()).inner_margin(Margin { left: 2, right: 3, top: 2, bottom: 3 }))
-                .show(ctx, |ui| {
-                    self.disable_shell_input(ui);
-                    self.news_toolbar(ui);
-                });
+        let dock_bottom_end = ctx.available_rect().bottom();
+        let dock_bounds = egui::Rect::from_min_max(
+            pos2(screen.left(), dock_top_start),
+            pos2(screen.right(), dock_bottom_end),
+        );
+
+        let order = self.preferences.normalized_toolbar_order();
+        let toolbar_visible = |tb: DockToolbar, prefs: &Preferences| match tb {
+            DockToolbar::Main => !prefs.show_menu_bar,
+            DockToolbar::News => prefs.show_news_toolbar,
+            DockToolbar::Instance => !prefs.hide_instance_toolbar,
+        };
+
+        let mut next_toolbar_rects = [None; 3];
+        let mut top_bars = Vec::new();
+        for tb in order {
+            if toolbar_visible(tb, &self.preferences)
+                && self.preferences.toolbar_area(tb) == ToolbarArea::Top
+            {
+                let rect = self.show_horizontal_toolbar(ctx, tb, ToolbarArea::Top);
+                next_toolbar_rects[tb.index()] = Some(rect);
+                top_bars.push((tb, rect));
+            }
         }
-        if !self.preferences.hide_instance_toolbar {
-            egui::SidePanel::right("instance_toolbar")
-                .resizable(false)
-                .exact_width(INSTANCE_TOOLBAR_WIDTH)
-                .frame(
-                    Frame::new()
-                        .fill(ctx.style().visuals.panel_fill)
-                        .inner_margin(Margin::symmetric(2, 4)),
-                )
-                .show(ctx, |ui| {
-                    self.disable_shell_input(ui);
-                    self.instance_tools(ui);
-                });
+
+        let bottom_ordered: Vec<DockToolbar> = order
+            .into_iter()
+            .filter(|&tb| {
+                toolbar_visible(tb, &self.preferences)
+                    && self.preferences.toolbar_area(tb) == ToolbarArea::Bottom
+            })
+            .collect();
+        let mut bottom_bars = Vec::with_capacity(bottom_ordered.len());
+        for &tb in bottom_ordered.iter().rev() {
+            let rect = self.show_horizontal_toolbar(ctx, tb, ToolbarArea::Bottom);
+            next_toolbar_rects[tb.index()] = Some(rect);
+            bottom_bars.push((tb, rect));
         }
+        bottom_bars.reverse();
+
+        if toolbar_visible(DockToolbar::Instance, &self.preferences) {
+            let inst_area = self.preferences.toolbar_area(DockToolbar::Instance);
+            if !inst_area.is_horizontal() {
+                let panel = match inst_area {
+                    ToolbarArea::Left => egui::SidePanel::left("instance_toolbar"),
+                    _ => egui::SidePanel::right("instance_toolbar"),
+                };
+                let resp = panel
+                    .resizable(false)
+                    .exact_width(INSTANCE_TOOLBAR_WIDTH)
+                    .frame(
+                        Frame::new()
+                            .fill(ctx.style().visuals.panel_fill)
+                            .inner_margin(Margin::symmetric(2, 4)),
+                    )
+                    .show(ctx, |ui| {
+                        self.disable_shell_input(ui);
+                        self.instance_tools(ui, inst_area);
+                    });
+                next_toolbar_rects[DockToolbar::Instance.index()] = Some(resp.response.rect);
+            }
+        }
+        self.last_toolbar_rects = next_toolbar_rects;
+        if let Some(drag) = &mut self.toolbar_drag
+            && drag.source_rect.width() <= 16.0
+            && let Some(rect) = self.last_toolbar_rects[drag.toolbar.index()]
+        {
+            drag.source_rect = rect;
+        }
+
+        self.handle_toolbar_drag(ctx, screen, dock_bounds, &top_bars, &bottom_bars);
+        self.handle_toolbar_settle(ctx, screen);
+
         egui::CentralPanel::default()
             .frame(Frame::new().fill(ctx.style().visuals.extreme_bg_color))
             .show(ctx, |ui| {
@@ -3787,4 +4227,615 @@ impl Launcher {
             ctx.request_repaint();
         }
     }
+
+    fn show_horizontal_toolbar(
+        &mut self,
+        ctx: &Context,
+        toolbar: DockToolbar,
+        area: ToolbarArea,
+    ) -> egui::Rect {
+        let (id, height, frame) = match toolbar {
+            DockToolbar::Main => (
+                "launcher_toolbar",
+                38.0,
+                Frame::side_top_panel(&ctx.style()).inner_margin(Margin::symmetric(3, 4)),
+            ),
+            DockToolbar::News => (
+                "news_toolbar",
+                29.0,
+                Frame::side_top_panel(&ctx.style()).inner_margin(Margin {
+                    left: 2,
+                    right: 3,
+                    top: 2,
+                    bottom: 3,
+                }),
+            ),
+            DockToolbar::Instance => (
+                "instance_toolbar",
+                34.0,
+                Frame::side_top_panel(&ctx.style()).inner_margin(Margin::symmetric(3, 4)),
+            ),
+        };
+        let panel = match area {
+            ToolbarArea::Bottom => egui::TopBottomPanel::bottom(id),
+            _ => egui::TopBottomPanel::top(id),
+        };
+        panel
+            .exact_height(height)
+            .frame(frame)
+            .show(ctx, |ui| {
+                self.disable_shell_input(ui);
+                match toolbar {
+                    DockToolbar::Main => self.toolbars(ui),
+                    DockToolbar::News => self.news_toolbar(ui),
+                    DockToolbar::Instance => self.instance_tools(ui, area),
+                }
+            })
+            .response
+            .rect
+    }
+
+    fn handle_toolbar_drag(
+        &mut self,
+        ctx: &Context,
+        screen: egui::Rect,
+        dock_bounds: egui::Rect,
+        top_bars: &[(DockToolbar, egui::Rect)],
+        bottom_bars: &[(DockToolbar, egui::Rect)],
+    ) {
+        if self.preferences.lock_toolbars || self.shell_busy() {
+            self.toolbar_drag = None;
+            return;
+        }
+        let Some(mut drag) = self.toolbar_drag.take() else {
+            return;
+        };
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(drag.last_frame_at).as_secs_f32().clamp(0.0, 0.1);
+        drag.last_frame_at = now;
+        let pop_t = (now.saturating_duration_since(drag.started_at).as_secs_f32()
+            / TOOLBAR_POP_DURATION_SECS)
+            .clamp(0.0, 1.0);
+
+        let (pointer_pos, primary_down, canceled) = ctx.input(|input| {
+            let primary = egui::PointerButton::Primary;
+            let primary_down = input.pointer.button_down(primary);
+            let released = input.pointer.button_released(primary);
+            let pointer_pos = if released {
+                input.pointer.interact_pos()
+            } else {
+                input.pointer.latest_pos()
+            };
+            let canceled = input.key_pressed(egui::Key::Escape)
+                || !input.focused
+                || pointer_pos.is_none()
+                || (!released && !primary_down);
+            (pointer_pos, primary_down, canceled)
+        });
+        if canceled {
+            let card_rect = floating_toolbar_card_rect(
+                screen,
+                drag.pointer_pos,
+                drag.source_rect,
+                drag.toolbar,
+                pop_t,
+            );
+            self.toolbar_settle = Some(ToolbarSettleState {
+                toolbar: drag.toolbar,
+                from_rect: card_rect,
+                started_at: now,
+            });
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(pos) = pointer_pos {
+            drag.pointer_pos = pos;
+        }
+        drag.preview = compute_toolbar_drop_target(
+            drag.toolbar,
+            drag.pointer_pos,
+            dock_bounds,
+            top_bars,
+            bottom_bars,
+            drag.original_area,
+        );
+        if let Some(target) = drag.preview {
+            let factor = if dt > 0.0 {
+                1.0 - (-24.0 * dt).exp()
+            } else {
+                1.0
+            };
+            drag.animated_preview = Some(match drag.animated_preview {
+                Some(prev) => lerp_rect(prev, target.preview_rect, factor),
+                None if drag.source_rect.intersect(dock_bounds).area() > 0.0 => drag.source_rect,
+                None => target.preview_rect,
+            });
+        } else {
+            drag.animated_preview = None;
+        }
+
+        let card_rect = floating_toolbar_card_rect(
+            screen,
+            drag.pointer_pos,
+            drag.source_rect,
+            drag.toolbar,
+            pop_t,
+        );
+        if primary_down {
+            let preview_icons = self.floating_toolbar_icons(ctx, drag.toolbar);
+            render_toolbar_drag_overlay(ctx, screen, &drag, card_rect, pop_t, &preview_icons);
+            self.toolbar_drag = Some(drag);
+            ctx.request_repaint();
+        } else {
+            if let Some(target) = drag.preview
+                && self
+                    .preferences
+                    .move_toolbar(drag.toolbar, target.area, target.anchor)
+            {
+                self.save_preferences();
+            }
+            self.toolbar_settle = Some(ToolbarSettleState {
+                toolbar: drag.toolbar,
+                from_rect: card_rect,
+                started_at: now,
+            });
+            ctx.request_repaint();
+        }
+    }
+
+    fn floating_toolbar_icons(&mut self, ctx: &Context, toolbar: DockToolbar) -> Vec<egui::TextureId> {
+        match toolbar {
+            DockToolbar::Main => ["new", "viewfolder", "settings", "help", "checkupdate"]
+                .into_iter()
+                .filter_map(|key| self.artwork.glyphs.get(key).map(TextureHandle::id))
+                .collect(),
+            DockToolbar::News => ["news"]
+                .into_iter()
+                .filter_map(|key| self.artwork.glyphs.get(key).map(TextureHandle::id))
+                .collect(),
+            DockToolbar::Instance => {
+                let mut icons = Vec::new();
+                let icon_key = self
+                    .selected_instance()
+                    .map_or_else(
+                        || "grass-disabled".to_owned(),
+                        |inst| match inst.icon.as_str() {
+                            "" | "default" => "grass".to_owned(),
+                            key => key.to_owned(),
+                        },
+                    );
+                if let Some(inst_tex) =
+                    self.artwork
+                        .instance_icon_texture(ctx, &self.store.root, &icon_key, 16.0)
+                {
+                    icons.push(inst_tex);
+                }
+                for key in ["launch", "settings", "viewfolder", "delete"] {
+                    if let Some(tex) = self.artwork.glyphs.get(key) {
+                        icons.push(tex.id());
+                    }
+                }
+                icons
+            }
+        }
+    }
+
+    fn handle_toolbar_settle(&mut self, ctx: &Context, screen: egui::Rect) {
+        if self.preferences.lock_toolbars || self.shell_busy() {
+            self.toolbar_settle = None;
+            return;
+        }
+        let Some(settle) = self.toolbar_settle.take() else {
+            return;
+        };
+        let raw_t = (settle.started_at.elapsed().as_secs_f32() / TOOLBAR_SETTLE_DURATION_SECS)
+            .clamp(0.0, 1.0);
+        if raw_t >= 1.0 {
+            return;
+        }
+        let Some(dest_rect) = self.last_toolbar_rects[settle.toolbar.index()] else {
+            return;
+        };
+        render_toolbar_settle_overlay(ctx, screen, &settle, dest_rect, raw_t);
+        self.toolbar_settle = Some(settle);
+        ctx.request_repaint();
+    }
+}
+
+fn toolbar_thickness(toolbar: DockToolbar, area: ToolbarArea) -> f32 {
+    match toolbar {
+        DockToolbar::Main => 38.0,
+        DockToolbar::News => 29.0,
+        DockToolbar::Instance => {
+            if area.is_horizontal() {
+                34.0
+            } else {
+                INSTANCE_TOOLBAR_WIDTH
+            }
+        }
+    }
+}
+
+fn horizontal_drop_slot(
+    toolbar: DockToolbar,
+    area: ToolbarArea,
+    pointer_y: f32,
+    dock_bounds: egui::Rect,
+    bars_in_area: &[(DockToolbar, egui::Rect)],
+) -> (Option<(DockToolbar, bool)>, egui::Rect) {
+    let h = toolbar_thickness(toolbar, area);
+    let others: Vec<(DockToolbar, egui::Rect)> = bars_in_area
+        .iter()
+        .copied()
+        .filter(|(tb, _)| *tb != toolbar)
+        .collect();
+    let insert_idx = others
+        .iter()
+        .position(|(_, rect)| pointer_y < rect.center().y)
+        .unwrap_or(others.len());
+    let anchor = if others.is_empty() {
+        None
+    } else if insert_idx < others.len() {
+        Some((others[insert_idx].0, true))
+    } else {
+        others.last().map(|(tb, _)| (*tb, false))
+    };
+    let y = match area {
+        ToolbarArea::Top => {
+            dock_bounds.top()
+                + others[..insert_idx]
+                    .iter()
+                    .map(|(_, rect)| rect.height())
+                    .sum::<f32>()
+        }
+        ToolbarArea::Bottom => {
+            let below_h: f32 = others[insert_idx..]
+                .iter()
+                .map(|(_, rect)| rect.height())
+                .sum();
+            dock_bounds.bottom() - below_h - h
+        }
+        _ => dock_bounds.top(),
+    };
+    (
+        anchor,
+        egui::Rect::from_min_size(pos2(dock_bounds.left(), y), vec2(dock_bounds.width(), h)),
+    )
+}
+
+fn compute_toolbar_drop_target(
+    toolbar: DockToolbar,
+    pointer: Pos2,
+    dock_bounds: egui::Rect,
+    top_bars: &[(DockToolbar, egui::Rect)],
+    bottom_bars: &[(DockToolbar, egui::Rect)],
+    original_area: ToolbarArea,
+) -> Option<ToolbarDropTarget> {
+    if !dock_bounds.expand(24.0).contains(pointer) {
+        return None;
+    }
+    let p = dock_bounds.clamp(pointer);
+    let cur_side_top = top_bars.last().map_or(dock_bounds.top(), |(_, r)| r.bottom());
+    let cur_side_bottom = bottom_bars
+        .first()
+        .map_or(dock_bounds.bottom(), |(_, r)| r.top());
+    let in_origin_left = original_area == ToolbarArea::Left
+        && p.x <= dock_bounds.left() + INSTANCE_TOOLBAR_WIDTH + 8.0
+        && p.y >= cur_side_top
+        && p.y <= cur_side_bottom;
+    let in_origin_right = original_area == ToolbarArea::Right
+        && p.x >= dock_bounds.right() - INSTANCE_TOOLBAR_WIDTH - 8.0
+        && p.y >= cur_side_top
+        && p.y <= cur_side_bottom;
+
+    let top_span = ((cur_side_top - dock_bounds.top()) + 52.0)
+        .max(dock_bounds.height() * 0.25)
+        .min(dock_bounds.height() * 0.48);
+    let bottom_span = ((dock_bounds.bottom() - cur_side_bottom) + 52.0)
+        .max(dock_bounds.height() * 0.25)
+        .min(dock_bounds.height() * 0.48);
+    let side_span = (INSTANCE_TOOLBAR_WIDTH + 32.0).min(dock_bounds.width() * 0.30);
+
+    let mut best: Option<(f32, ToolbarArea)> = None;
+    let mut consider = |area: ToolbarArea, dist: f32, span: f32| {
+        if dist <= span && span > 0.0 {
+            let score = dist / span;
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, area));
+            }
+        }
+    };
+
+    let side_col_block = in_origin_left || in_origin_right;
+    if toolbar.allows(ToolbarArea::Top) && !side_col_block {
+        consider(ToolbarArea::Top, (p.y - dock_bounds.top()).max(0.0), top_span);
+    }
+    if toolbar.allows(ToolbarArea::Bottom) && !side_col_block {
+        consider(
+            ToolbarArea::Bottom,
+            (dock_bounds.bottom() - p.y).max(0.0),
+            bottom_span,
+        );
+    }
+    if toolbar.allows(ToolbarArea::Left) {
+        consider(
+            ToolbarArea::Left,
+            (p.x - dock_bounds.left()).max(0.0),
+            side_span,
+        );
+    }
+    if toolbar.allows(ToolbarArea::Right) {
+        consider(
+            ToolbarArea::Right,
+            (dock_bounds.right() - p.x).max(0.0),
+            side_span,
+        );
+    }
+
+    let (_, area) = best?;
+    let post_side_top = dock_bounds.top()
+        + top_bars
+            .iter()
+            .filter(|(tb, _)| *tb != toolbar)
+            .map(|(_, rect)| rect.height())
+            .sum::<f32>();
+    let post_side_bottom = dock_bounds.bottom()
+        - bottom_bars
+            .iter()
+            .filter(|(tb, _)| *tb != toolbar)
+            .map(|(_, rect)| rect.height())
+            .sum::<f32>();
+
+    let (anchor, preview_rect) = match area {
+        ToolbarArea::Top => horizontal_drop_slot(toolbar, area, p.y, dock_bounds, top_bars),
+        ToolbarArea::Bottom => horizontal_drop_slot(toolbar, area, p.y, dock_bounds, bottom_bars),
+        ToolbarArea::Left => (
+            None,
+            egui::Rect::from_min_max(
+                pos2(dock_bounds.left(), post_side_top),
+                pos2(dock_bounds.left() + INSTANCE_TOOLBAR_WIDTH, post_side_bottom),
+            ),
+        ),
+        ToolbarArea::Right => (
+            None,
+            egui::Rect::from_min_max(
+                pos2(dock_bounds.right() - INSTANCE_TOOLBAR_WIDTH, post_side_top),
+                pos2(dock_bounds.right(), post_side_bottom),
+            ),
+        ),
+    };
+    Some(ToolbarDropTarget {
+        area,
+        anchor,
+        preview_rect,
+    })
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    const C1: f32 = 1.70158;
+    const C3: f32 = C1 + 1.0;
+    let u = t - 1.0;
+    1.0 + C3 * u * u * u + C1 * u * u
+}
+
+fn lerp_pos2(a: Pos2, b: Pos2, t: f32) -> Pos2 {
+    a + (b - a) * t
+}
+
+fn lerp_rect(a: egui::Rect, b: egui::Rect, t: f32) -> egui::Rect {
+    let t = t.clamp(0.0, 1.0);
+    egui::Rect::from_min_max(lerp_pos2(a.min, b.min, t), lerp_pos2(a.max, b.max, t))
+}
+
+fn toolbar_floating_card_size(toolbar: DockToolbar) -> Vec2 {
+    match toolbar {
+        DockToolbar::Main => vec2(258.0, 36.0),
+        DockToolbar::Instance => vec2(264.0, 34.0),
+        DockToolbar::News => vec2(180.0, 30.0),
+    }
+}
+
+fn floating_toolbar_card_rect(
+    screen: egui::Rect,
+    pointer_pos: Pos2,
+    source_rect: egui::Rect,
+    toolbar: DockToolbar,
+    pop_t: f32,
+) -> egui::Rect {
+    let base_size = toolbar_floating_card_size(toolbar);
+    let pop_t = pop_t.clamp(0.0, 1.0);
+    let move_t = ease_out_cubic(pop_t);
+    let scale = 0.92 + 0.10 * ease_out_back(pop_t);
+    let max_x = (screen.right() - base_size.x - 6.0).max(screen.left() + 6.0);
+    let max_y = (screen.bottom() - base_size.y - 6.0).max(screen.top() + 6.0);
+    let target_min = pos2(
+        (pointer_pos.x - 12.0).clamp(screen.left() + 6.0, max_x),
+        (pointer_pos.y - base_size.y * 0.5).clamp(screen.top() + 6.0, max_y),
+    );
+    let origin_min = if source_rect.is_positive() && source_rect.width() > 0.0 && source_rect.height() > 0.0 {
+        if source_rect.width() >= source_rect.height() {
+            pos2(
+                source_rect.left().clamp(screen.left() + 6.0, max_x),
+                (source_rect.center().y - base_size.y * 0.5).clamp(screen.top() + 6.0, max_y),
+            )
+        } else {
+            pos2(
+                (source_rect.center().x - base_size.x * 0.5).clamp(screen.left() + 6.0, max_x),
+                source_rect.top().clamp(screen.top() + 6.0, max_y),
+            )
+        }
+    } else {
+        target_min
+    };
+    let origin_center = origin_min + base_size * 0.5;
+    let target_center = target_min + base_size * 0.5;
+    let center = lerp_pos2(origin_center, target_center, move_t);
+    egui::Rect::from_center_size(center, base_size * scale)
+}
+
+fn render_toolbar_drag_overlay(
+    ctx: &Context,
+    screen: egui::Rect,
+    drag: &ToolbarDragState,
+    card_rect: egui::Rect,
+    pop_t: f32,
+    icons: &[egui::TextureId],
+) {
+    let pop_alpha = ease_out_cubic(pop_t);
+    egui::Area::new(Id::new("toolbar_dock_preview_overlay"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            let painter = ui.painter();
+
+            // Dim original slot slightly while toolbar is popped out.
+            if drag.source_rect.is_positive() && pop_alpha > 0.01 {
+                let mut scrim = ui.visuals().extreme_bg_color;
+                scrim = scrim.gamma_multiply(0.55 * pop_alpha);
+                painter.rect(
+                    drag.source_rect.shrink(1.0),
+                    3.0,
+                    scrim,
+                    Stroke::new(
+                        1.0_f32,
+                        ui.visuals().weak_text_color().gamma_multiply(0.35 * pop_alpha),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
+
+            // Smoothly interpolated dock target band.
+            if let Some(preview_rect) = drag
+                .animated_preview
+                .or_else(|| drag.preview.map(|target| target.preview_rect))
+            {
+                let accent = ui.visuals().selection.bg_fill;
+                painter.rect(
+                    preview_rect.shrink(1.0),
+                    4.0,
+                    accent.gamma_multiply(0.28 * pop_alpha),
+                    Stroke::new(2.0_f32, accent.gamma_multiply(pop_alpha.max(0.4))),
+                    egui::StrokeKind::Inside,
+                );
+            }
+
+            // Elevated pop-out shadow layers under floating toolbar card.
+            let lift_scale = 0.85 + 0.15 * ease_out_back(pop_t);
+            for (expand, y_off, alpha) in [(9.0_f32, 6.0_f32, 16_u8), (5.0, 3.5, 24), (2.0, 1.5, 32)] {
+                let shadow_alpha = ((f32::from(alpha) * pop_alpha).round() as u8).max(1);
+                let shadow_rect = card_rect
+                    .expand(expand * lift_scale)
+                    .translate(vec2(0.0, y_off * pop_alpha));
+                painter.rect_filled(shadow_rect, 8.0, Color32::from_black_alpha(shadow_alpha));
+            }
+
+            // Lifted floating toolbar surface.
+            let card_bg = if ui.visuals().dark_mode {
+                ui.visuals().panel_fill.gamma_multiply(0.98)
+            } else {
+                ui.visuals().panel_fill
+            };
+            let accent_border = ui.visuals().selection.bg_fill.gamma_multiply(0.85);
+            painter.rect(
+                card_rect,
+                6.0,
+                card_bg,
+                Stroke::new(1.25_f32, accent_border),
+                egui::StrokeKind::Inside,
+            );
+
+            // Grip dots inside popped-out card.
+            let dot_color = ui.visuals().weak_text_color();
+            let grip_cx = (card_rect.left() + 10.0).round();
+            let grip_cy = card_rect.center().y.round();
+            for dx in [-2.5_f32, 0.5] {
+                for dy in [-5.5_f32, -2.5, 0.5, 3.5] {
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(pos2(grip_cx + dx, grip_cy + dy), Vec2::splat(2.0)),
+                        1.0,
+                        dot_color,
+                    );
+                }
+            }
+
+            // Measure label first so it never truncates regardless of icon count.
+            let title_galley = egui::WidgetText::from(RichText::new(drag.toolbar.label()).strong())
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    (card_rect.width() - 32.0).max(1.0),
+                    egui::TextStyle::Body,
+                );
+            let title_reserve = title_galley.size().x + 18.0;
+
+            // Preview icons + toolbar label.
+            let mut cursor_x = card_rect.left() + 18.0;
+            let icon_uv = egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+            let mut drew_icon = false;
+            for &tex_id in icons {
+                if cursor_x + 22.0 > card_rect.right() - title_reserve {
+                    break;
+                }
+                let icon_rect = egui::Rect::from_min_size(
+                    pos2(cursor_x, card_rect.center().y - 8.0),
+                    Vec2::splat(16.0),
+                );
+                painter.image(tex_id, icon_rect, icon_uv, Color32::WHITE);
+                cursor_x += 19.0;
+                drew_icon = true;
+            }
+            if drew_icon {
+                cursor_x += 2.0;
+                painter.vline(
+                    cursor_x,
+                    (card_rect.top() + 7.0)..=(card_rect.bottom() - 7.0),
+                    Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                );
+                cursor_x += 7.0;
+            }
+            let text_rect = egui::Rect::from_min_max(
+                pos2(cursor_x, card_rect.top()),
+                pos2((card_rect.right() - 6.0).max(cursor_x + 1.0), card_rect.bottom()),
+            );
+            painter.with_clip_rect(text_rect).galley(
+                pos2(text_rect.left(), text_rect.center().y - title_galley.size().y * 0.5),
+                title_galley,
+                ui.visuals().text_color(),
+            );
+        });
+}
+
+fn render_toolbar_settle_overlay(
+    ctx: &Context,
+    screen: egui::Rect,
+    settle: &ToolbarSettleState,
+    dest_rect: egui::Rect,
+    raw_t: f32,
+) {
+    let eased = ease_out_cubic(raw_t);
+    let fade = 1.0 - eased;
+    let rect = lerp_rect(settle.from_rect, dest_rect, eased);
+    egui::Area::new(Id::new("toolbar_settle_overlay"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            let accent = ui.visuals().selection.bg_fill;
+            ui.painter().rect(
+                rect,
+                4.0,
+                ui.visuals().panel_fill.gamma_multiply(0.35 * fade),
+                Stroke::new(1.5_f32, accent.gamma_multiply(fade)),
+                egui::StrokeKind::Inside,
+            );
+        });
 }

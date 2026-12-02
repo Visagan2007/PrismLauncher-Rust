@@ -352,8 +352,15 @@ impl Launcher {
 
     fn apply_wizard_appearance_defaults(&mut self, ctx: &Context) {
         let fresh = !self.preferences.setup_completed;
-        let theme_invalid = !is_valid_theme_name(&self.preferences.theme_name);
-        let icons_invalid = !is_valid_icon_theme_name(&self.preferences.icon_theme);
+        let theme_invalid = self
+            .theme_registry
+            .canonical_id(&self.preferences.theme_name)
+            .is_none();
+        let icons_invalid = self
+            .artwork
+            .icon_registry
+            .canonical_id(&self.preferences.icon_theme)
+            .is_none();
         if fresh || theme_invalid || icons_invalid {
             let dark = ctx
                 .system_theme()

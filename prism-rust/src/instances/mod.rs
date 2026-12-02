@@ -1033,10 +1033,12 @@ impl Store {
     }
 
     fn stage(&self) -> Result<TempDir> {
+        self.stage_with_prefix(".prism-rust-stage-")
+    }
+
+    fn stage_with_prefix(&self, prefix: &str) -> Result<TempDir> {
         self.check_instances_dir()?;
-        Ok(Builder::new()
-            .prefix(".prism-rust-stage-")
-            .tempdir_in(&self.instances)?)
+        Ok(Builder::new().prefix(prefix).tempdir_in(&self.instances)?)
     }
 
     fn recover_interrupted_pack_updates(&self) -> Result<()> {

@@ -6,6 +6,57 @@ pub(super) fn vertical_separator(ui: &mut Ui, height: f32) {
     ui.painter().vline(rect.center().x, rect.top()..=rect.bottom(), stroke);
 }
 
+/// Interactive drag grip for dockable toolbars matching Qt `QToolBar::handle`.
+///
+/// Horizontal toolbars show a vertical 2x4 grip on the left; vertical toolbars
+/// show a rotated 4x2 grip on top.
+pub(super) fn toolbar_drag_handle(
+    ui: &mut Ui,
+    id: Id,
+    horizontal_bar: bool,
+    dragging: bool,
+) -> Response {
+    let size = if horizontal_bar {
+        vec2(9.0, 19.0)
+    } else {
+        vec2(ui.available_width().max(16.0), 9.0)
+    };
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let active = dragging || resp.is_pointer_button_down_on();
+    let hovered = resp.hovered();
+    if active {
+        let fill = ui.visuals().selection.bg_fill.gamma_multiply(0.35);
+        ui.painter().rect_filled(rect, 3.0, fill);
+    } else if hovered {
+        ui.painter().rect_filled(rect, 3.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    let dot_color = if active || hovered {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let (cols, rows): (&[f32], &[f32]) = if horizontal_bar {
+        (&[-2.5, 0.5], &[-5.5, -2.5, 0.5, 3.5])
+    } else {
+        (&[-5.5, -2.5, 0.5, 3.5], &[-2.5, 0.5])
+    };
+    let cx = rect.center().x.round();
+    let cy = rect.center().y.round();
+    for &dx in cols {
+        for &dy in rows {
+            let dot = egui::Rect::from_min_size(pos2(cx + dx, cy + dy), Vec2::splat(2.0));
+            ui.painter().rect_filled(dot, 1.0, dot_color);
+        }
+    }
+    let cursor = if active {
+        egui::CursorIcon::Grabbing
+    } else {
+        egui::CursorIcon::Grab
+    };
+    resp.on_hover_cursor(cursor).on_hover_text("Drag to move toolbar")
+}
+
 pub(super) fn dialog_body<R>(ui: &mut Ui, max_height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::ScrollArea::vertical()
         .max_height(max_height)
@@ -156,11 +207,8 @@ pub(super) fn filter_loader_versions(versions: &[minecraft::LoaderVersionInfo], 
 
 pub(super) fn paint_info_label(ui: &Ui, rect: egui::Rect, fill: Color32, message: &str, font_size: f32) {
     let padding = 10.0;
-    let background = if ui.visuals().dark_mode {
-        Color32::WHITE
-    } else {
-        ui.visuals().text_color()
-    };
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+    let background = theme.active.text;
     let foreground = fill.gamma_multiply_u8(190);
     let text_color = background.blend(foreground);
     let bold = egui::FontFamily::Name(Arc::from(WINDOWS_WELCOME_BOLD));
@@ -528,14 +576,14 @@ pub(super) fn prism_checkbox_with_accent(
     accent: Color32,
 ) -> Response {
     let enabled = ui.is_enabled();
-    let (base_bg, _) = Launcher::prism_base_colors(ui.visuals());
-    let dark = ui.visuals().dark_mode;
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+    let base_bg = theme.active.base;
     let row_h = 16.5_f32;
     let font = FontId::proportional(12.5);
     let text_color = if enabled {
-        ui.visuals().text_color()
+        theme.active.text
     } else {
-        ui.visuals().weak_text_color()
+        theme.disabled.text
     };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
     let desired_w = (14.0 + 6.0 + galley.size().x + 2.0).max(20.0);
@@ -549,21 +597,13 @@ pub(super) fn prism_checkbox_with_accent(
         pos2(rect.left(), rect.center().y - 7.0),
         vec2(14.0, 14.0),
     );
-    let outline = if !enabled {
-        Color32::from_rgb(80, 80, 80)
-    } else if resp.hovered() {
-        accent
-    } else if dark {
-        Color32::from_rgb(132, 132, 132)
-    } else {
-        Color32::from_rgb(120, 120, 120)
-    };
+    let outline = theme.checkbox_border_color(enabled, resp.hovered(), accent);
     let p = ui.painter();
     if *checked {
         let fill = if enabled { accent } else { accent.gamma_multiply(0.45) };
         p.rect_filled(indicator, 3.0, fill);
         p.rect_stroke(indicator, 3.0, Stroke::new(1.0_f32, fill), egui::StrokeKind::Inside);
-        let check_fg = if enabled { Color32::BLACK } else { Color32::from_gray(45) };
+        let check_fg = theme.checkbox_checkmark_color(fill, enabled);
         p.line_segment(
             [indicator.left_top() + vec2(3.2, 7.2), indicator.left_top() + vec2(5.9, 10.1)],
             Stroke::new(1.8_f32, check_fg),
@@ -587,15 +627,15 @@ pub(super) fn prism_checkbox_with_accent(
 pub(super) fn prism_radio<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, value: T, label: &str) -> Response {
     let enabled = ui.is_enabled();
     let selected = *current == value;
-    let (highlight_bg, _) = Launcher::prism_highlight_colors(ui.visuals());
-    let (base_bg, _) = Launcher::prism_base_colors(ui.visuals());
-    let dark = ui.visuals().dark_mode;
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+    let (highlight_bg, _) = theme.highlight_colors();
+    let base_bg = theme.active.base;
     let row_h = 16.5_f32;
     let font = FontId::proportional(12.5);
     let text_color = if enabled {
-        ui.visuals().text_color()
+        theme.active.text
     } else {
-        ui.visuals().weak_text_color()
+        theme.disabled.text
     };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
     let desired_w = (13.0 + 6.0 + galley.size().x + 2.0).max(20.0);
@@ -606,15 +646,7 @@ pub(super) fn prism_radio<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, val
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, selected, label));
     let center = pos2(rect.left() + 6.5, rect.center().y);
-    let ring = if !enabled {
-        Color32::from_rgb(80, 80, 80)
-    } else if selected || resp.hovered() {
-        highlight_bg
-    } else if dark {
-        Color32::from_rgb(132, 132, 132)
-    } else {
-        Color32::from_rgb(120, 120, 120)
-    };
+    let ring = theme.checkbox_border_color(enabled, selected || resp.hovered(), highlight_bg);
     let p = ui.painter();
     p.circle_filled(center, 6.5, base_bg);
     p.circle_stroke(center, 6.5, Stroke::new(1.2_f32, ring));
@@ -817,14 +849,10 @@ pub(super) fn settings_tab_bar<T: Copy + PartialEq>(
     tabs: &[(T, &str)],
     width: f32,
 ) {
-    let dark = ui.visuals().dark_mode;
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
-    let active_bg = ui.visuals().panel_fill;
-    let inactive_bg = if dark {
-        Color32::from_rgb(38, 38, 38)
-    } else {
-        Color32::from_rgb(225, 225, 225)
-    };
+    let active_bg = theme.active.window;
+    let inactive_bg = theme.active.alternate_base;
     let bar_h = 25.0_f32;
     let (bar_rect, _) = ui.allocate_exact_size(vec2(width, bar_h), Sense::hover());
     let mut x = bar_rect.left();
@@ -936,13 +964,9 @@ pub(super) fn settings_table_frame(
         empty_hint,
         row_count,
     } = spec;
-    let (base_bg, _) = Launcher::prism_base_colors(ui.visuals());
-    let dark = ui.visuals().dark_mode;
-    let header_bg = if dark {
-        Color32::from_rgb(56, 56, 56)
-    } else {
-        Color32::from_rgb(232, 232, 232)
-    };
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+    let base_bg = theme.active.base;
+    let header_bg = theme.table_header_fill();
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
     let inner_w = (width - 4.0).max(80.0);
     let total_h = height.max(60.0);
@@ -1104,17 +1128,11 @@ pub(super) fn compact_menu_width(ui: &Ui, labels: &[&str]) -> f32 {
 pub(super) fn menu_separator(ui: &mut Ui) {
     let width = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 3.0), Sense::hover());
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     ui.painter().hline(
         (rect.left() - 2.0)..=(rect.right() + 2.0),
         rect.center().y,
-        Stroke::new(
-            1.0_f32,
-            if ui.visuals().dark_mode {
-                Color32::from_gray(46)
-            } else {
-                Color32::from_gray(200)
-            },
-        ),
+        Stroke::new(1.0_f32, theme.separator_color()),
     );
 }
 
@@ -1123,16 +1141,14 @@ pub(super) fn toolbar_menu(ui: &mut Ui, id: &'static str, button: &Response, con
     if button.clicked() {
         ui.memory_mut(|memory| memory.toggle_popup(popup_id));
     }
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     ui.scope(|ui| {
-        let dark = ui.visuals().dark_mode;
         let style = ui.style_mut();
         style.spacing.menu_margin = Margin::symmetric(4, 3);
         style.spacing.item_spacing = vec2(0.0, 0.0);
         style.visuals.menu_corner_radius = CornerRadius::same(3);
-        if dark {
-            style.visuals.window_fill = Color32::from_rgb(24, 24, 24);
-            style.visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56));
-        }
+        style.visuals.window_fill = theme.active.window;
+        style.visuals.window_stroke = Stroke::new(1.0_f32, theme.border_color());
         egui::popup_below_widget(
             ui,
             popup_id,
@@ -1187,6 +1203,57 @@ pub(super) fn top_button_full(
     top_button_full_with_override(ui, artwork, key, None, label, selected, arrow)
 }
 
+pub(super) fn toolbar_button_width(
+    ui: &Ui,
+    has_icon: bool,
+    label: &str,
+    icon_size: f32,
+    icon_inset: f32,
+    icon_gap: f32,
+    arrow: DropdownArrow,
+) -> f32 {
+    if label.is_empty() {
+        return icon_size + icon_inset * 2.0 + 2.0;
+    }
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let text_width = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font_id, Color32::WHITE).size().x);
+    let effective_icon = if has_icon { icon_size } else { 0.0 };
+    let spacing = if effective_icon > 0.0 { icon_gap } else { 0.0 };
+    let arrow_width = match arrow {
+        DropdownArrow::OpenChevron => 10.0,
+        DropdownArrow::SolidTriangleRight => 12.0,
+        DropdownArrow::None => 0.0,
+    };
+    icon_inset + effective_icon + spacing + text_width + arrow_width + 5.0
+}
+
+pub(super) fn top_small_button_with_icon(
+    ui: &mut Ui,
+    artwork: &Artwork,
+    key: &str,
+    icon_override: Option<egui::TextureId>,
+    label: &str,
+    arrow: DropdownArrow,
+) -> Response {
+    let has_icon = icon_override.is_some() || artwork.glyphs.contains_key(key);
+    let width = toolbar_button_width(ui, has_icon, label, 16.0, 4.0, 4.0, arrow);
+    icon_button_impl_with_override(
+        ui,
+        artwork,
+        key,
+        icon_override,
+        label,
+        IconButtonSpec {
+            size: vec2(width.min(ui.available_width().max(0.0)), 24.0),
+            icon_size: 16.0,
+            icon_inset: 4.0,
+            icon_gap: 4.0,
+            selected: false,
+            arrow,
+        },
+    )
+}
+
 fn top_button_full_with_override(
     ui: &mut Ui,
     artwork: &Artwork,
@@ -1196,24 +1263,8 @@ fn top_button_full_with_override(
     selected: bool,
     arrow: DropdownArrow,
 ) -> Response {
-    let font_id = egui::TextStyle::Button.resolve(ui.style());
-    let icon_width = if icon_override.is_some() || artwork.glyphs.contains_key(key) {
-        24.0
-    } else {
-        0.0
-    };
-    let width = if label.is_empty() {
-        icon_width + 8.0
-    } else {
-        let text_width = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font_id, Color32::WHITE).size().x);
-        let spacing = if icon_width > 0.0 { 6.0 } else { 0.0 };
-        let arrow_width = match arrow {
-            DropdownArrow::OpenChevron => 10.0,
-            DropdownArrow::SolidTriangleRight => 12.0,
-            DropdownArrow::None => 0.0,
-        };
-        icon_width + spacing + text_width + arrow_width + 6.0
-    };
+    let has_icon = icon_override.is_some() || artwork.glyphs.contains_key(key);
+    let width = toolbar_button_width(ui, has_icon, label, 24.0, 3.0, 6.0, arrow);
     icon_button_impl_with_override(
         ui,
         artwork,
@@ -1232,14 +1283,11 @@ fn top_button_full_with_override(
 }
 
 pub(super) fn paint_sidebar_info_highlight(ui: &Ui, rect: egui::Rect) {
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     ui.painter().rect(
         rect,
         3.0,
-        if ui.visuals().dark_mode {
-            Color32::from_gray(40)
-        } else {
-            ui.visuals().widgets.hovered.bg_fill
-        },
+        theme.button_hover_fill(),
         ui.visuals().widgets.inactive.bg_stroke,
         egui::StrokeKind::Inside,
     );
@@ -1248,11 +1296,7 @@ pub(super) fn paint_sidebar_info_highlight(ui: &Ui, rect: egui::Rect) {
 pub(super) fn sidebar_separator(ui: &mut Ui) {
     let width = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
-    let color = if ui.visuals().dark_mode {
-        Color32::from_gray(40)
-    } else {
-        ui.visuals().widgets.noninteractive.bg_stroke.color
-    };
+    let color = super::theme::ResolvedTheme::from_ctx(ui.ctx()).separator_color();
     ui.painter().hline(
         (rect.left() + 4.0)..=(rect.right() - 4.0),
         rect.center().y,
@@ -1392,10 +1436,11 @@ fn icon_button_impl_with_override(
             pos2(icon_x, rect.center().y - icon_size / 2.0),
             Vec2::splat(icon_size),
         );
+        let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
         let icon_tint = if enabled {
             Color32::WHITE
         } else if artwork.disabled_glyphs.contains_key(key) {
-            if ui.visuals().dark_mode {
+            if theme.color_scheme == super::theme::ThemeColorScheme::Dark {
                 Color32::WHITE
             } else {
                 Color32::from_white_alpha(150)
@@ -1428,10 +1473,8 @@ fn icon_button_impl_with_override(
         let galley_rect = egui::Rect::from_min_size(galley_pos, galley.size());
         let text_color = if enabled {
             visuals.text_color()
-        } else if ui.visuals().dark_mode {
-            Color32::from_white_alpha(55)
         } else {
-            Color32::from_black_alpha(95)
+            super::theme::ResolvedTheme::from_ctx(ui.ctx()).disabled.text
         };
         painter.galley(
             galley_pos,
@@ -1505,8 +1548,7 @@ pub(super) fn menu_split_button(
     ui: &mut Ui,
     id_salt: &str,
     label: &str,
-    width: f32,
-    height: f32,
+    size: Vec2,
     enabled: bool,
     popup_above: bool,
     menu_contents: impl FnOnce(&mut Ui),
@@ -1520,14 +1562,13 @@ pub(super) fn menu_split_button(
     };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
     let arrow_w = 18.0_f32;
-    let actual_w = width.max(galley.size().x + arrow_w + 20.0);
+    let actual_w = size.x.max(galley.size().x + arrow_w + 20.0);
     let (rect, resp) = ui.allocate_exact_size(
-        vec2(actual_w, height),
+        vec2(actual_w, size.y),
         if enabled { Sense::click() } else { Sense::hover() },
     );
     let sep_x = rect.right() - arrow_w;
     let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
-    let dark = ui.visuals().dark_mode;
 
     let widget_visuals = if !enabled {
         &ui.visuals().widgets.noninteractive
@@ -1578,15 +1619,14 @@ pub(super) fn menu_split_button(
     } else {
         egui::AboveOrBelow::Below
     };
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     ui.scope(|ui| {
         let style = ui.style_mut();
         style.spacing.menu_margin = Margin::symmetric(4, 3);
         style.spacing.item_spacing = vec2(0.0, 1.0);
         style.visuals.menu_corner_radius = CornerRadius::same(3);
-        if dark {
-            style.visuals.window_fill = Color32::from_rgb(24, 24, 24);
-            style.visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56));
-        }
+        style.visuals.window_fill = theme.active.window;
+        style.visuals.window_stroke = Stroke::new(1.0_f32, theme.border_color());
         egui::popup_above_or_below_widget(
             ui,
             popup_id,
@@ -1816,16 +1856,14 @@ pub(super) fn widebar_menu_button(
             primary = true;
         }
     }
-    let dark = ui.visuals().dark_mode;
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     ui.scope(|ui| {
         let style = ui.style_mut();
         style.spacing.menu_margin = Margin::symmetric(4, 3);
         style.spacing.item_spacing = vec2(0.0, 1.0);
         style.visuals.menu_corner_radius = CornerRadius::same(3);
-        if dark {
-            style.visuals.window_fill = Color32::from_rgb(24, 24, 24);
-            style.visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56));
-        }
+        style.visuals.window_fill = theme.active.window;
+        style.visuals.window_stroke = Stroke::new(1.0_f32, theme.border_color());
         egui::popup_below_widget(ui, popup_id, &resp, egui::PopupCloseBehavior::CloseOnClick, menu_contents);
     });
     (primary, resp)
@@ -1834,11 +1872,7 @@ pub(super) fn widebar_menu_button(
 pub(super) fn widebar_separator(ui: &mut Ui) {
     let width = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, WIDEBAR_SEPARATOR_HEIGHT), Sense::hover());
-    let color = if ui.visuals().dark_mode {
-        Color32::from_gray(64)
-    } else {
-        ui.visuals().widgets.noninteractive.bg_stroke.color
-    };
+    let color = super::theme::ResolvedTheme::from_ctx(ui.ctx()).separator_color();
     ui.painter().hline((rect.left() + 4.0)..=(rect.right() - 4.0), rect.center().y, Stroke::new(1.0_f32, color));
 }
 
@@ -1863,10 +1897,10 @@ pub(super) fn checkable_settings_group_box<R>(
     let left_x = ui.cursor().left();
     let top_y = ui.cursor().top();
     let border_top_y = top_y + header_h * 0.5;
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
-    let (highlight_bg, _) = Launcher::prism_highlight_colors(ui.visuals());
-    let (base_bg, _) = Launcher::prism_base_colors(ui.visuals());
-    let dark = ui.visuals().dark_mode;
+    let (highlight_bg, _) = theme.highlight_colors();
+    let base_bg = theme.active.base;
 
     let cb_row_w = (13.0 + 6.0 + title_size.x + 6.0).min(width - 12.0).max(24.0);
     let check_rect = egui::Rect::from_min_size(pos2(left_x + 8.0, top_y), vec2(cb_row_w, header_h));
@@ -1915,20 +1949,12 @@ pub(super) fn checkable_settings_group_box<R>(
     p.hline(left_x..=right_x, box_bottom, border);
 
     let ind = egui::Rect::from_min_size(pos2(check_rect.left(), border_top_y - 6.5), vec2(13.0, 13.0));
-    let outline = if !parent_enabled {
-        Color32::from_rgb(80, 80, 80)
-    } else if check_resp.hovered() {
-        highlight_bg
-    } else if dark {
-        Color32::from_rgb(132, 132, 132)
-    } else {
-        Color32::from_rgb(120, 120, 120)
-    };
+    let outline = theme.checkbox_border_color(parent_enabled, check_resp.hovered(), highlight_bg);
     if *checked {
         let fill = if parent_enabled { highlight_bg } else { highlight_bg.gamma_multiply(0.45) };
         p.rect_filled(ind, 2.0, fill);
         p.rect_stroke(ind, 2.0, Stroke::new(1.0_f32, fill), egui::StrokeKind::Inside);
-        let check_fg = if parent_enabled { Color32::BLACK } else { Color32::from_gray(45) };
+        let check_fg = theme.checkbox_checkmark_color(fill, parent_enabled);
         p.line_segment([ind.left_top() + vec2(3.0, 6.8), ind.left_top() + vec2(5.6, 9.6)], Stroke::new(1.8_f32, check_fg));
         p.line_segment([ind.left_top() + vec2(5.6, 9.6), ind.left_top() + vec2(10.2, 3.6)], Stroke::new(1.8_f32, check_fg));
     } else {
@@ -2263,30 +2289,30 @@ pub(super) struct DataTableColumn<'a> {
     pub(super) tooltip: Option<&'a str>,
 }
 
+pub(super) struct DataTableSpec<'a> {
+    pub(super) id_salt: &'a str,
+    pub(super) size: Vec2,
+    pub(super) columns: &'a [DataTableColumn<'a>],
+    pub(super) empty_hint: Option<&'a str>,
+    pub(super) row_count: usize,
+}
+
 /// Generalized upstream `QTreeView` framed alternating table supporting Stretch columns, clickable sort headers,
 /// optional header right-click column visibility menu, and fixed vertical height.
 pub(super) fn data_table_frame(
     ui: &mut Ui,
-    id_salt: &str,
-    width: f32,
-    height: f32,
-    columns: &[DataTableColumn<'_>],
+    spec: DataTableSpec<'_>,
     sort_col: &mut Option<(usize, bool)>,
-    empty_hint: Option<&str>,
-    row_count: usize,
     mut header_menu: Option<&mut dyn FnMut(&mut Ui)>,
     mut draw_row: impl FnMut(&mut Ui, usize, &[f32], f32),
 ) -> Option<(usize, f32)> {
-    let (base_bg, _) = Launcher::prism_base_colors(ui.visuals());
-    let dark = ui.visuals().dark_mode;
-    let header_bg = if dark {
-        Color32::from_rgb(56, 56, 56)
-    } else {
-        Color32::from_rgb(232, 232, 232)
-    };
+    let DataTableSpec { id_salt, size, columns, empty_hint, row_count } = spec;
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+    let base_bg = theme.active.base;
+    let header_bg = theme.table_header_fill();
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
-    let inner_w = (width - 4.0).max(80.0);
-    let total_h = height.max(60.0);
+    let inner_w = (size.x - 4.0).max(80.0);
+    let total_h = size.y.max(60.0);
     let header_h = 22.0_f32;
     let inner_total_h = (total_h - 4.0).max(56.0);
 

@@ -497,13 +497,8 @@ impl Launcher {
                 self.preferences.mod_metadata_disabled = !keep_meta;
             }
             if self.preferences.mod_metadata_disabled {
-                let warn = if ui.visuals().dark_mode {
-                    Color32::from_rgb(245, 194, 17)
-                } else {
-                    Color32::from_rgb(166, 108, 0)
-                };
                 ui.colored_label(
-                    warn,
+                    ui.visuals().warn_fg_color,
                     "Warning: Disabling mod metadata may also disable some QoL features, such as mod updating!",
                 );
             }
@@ -693,20 +688,34 @@ impl Launcher {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.add_sized([label_w, 22.0], egui::Label::new("Theme:"));
+                let selected_id = self
+                    .theme_registry
+                    .canonical_id(&self.preferences.theme_name)
+                    .unwrap_or_else(|| self.active_theme.id.clone());
+                let selected_label = self
+                    .theme_registry
+                    .descriptors()
+                    .iter()
+                    .find(|d| d.id == selected_id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| self.preferences.theme_name.clone());
+                let os_dark = self.os_dark_mode(ui.ctx());
+                let descriptors = self.theme_registry.descriptors().to_vec();
                 egui::ComboBox::from_id_salt("app_theme")
-                    .selected_text(&self.preferences.theme_name)
+                    .selected_text(selected_label)
                     .width(combo_w)
                     .show_ui(ui, |ui| {
-                        for opt in VALID_THEME_NAMES {
-                            if ui
-                                .selectable_value(&mut self.preferences.theme_name, (*opt).into(), *opt)
-                                .clicked()
-                            {
-                                self.preferences.theme = match *opt {
-                                    "Light" => Theme::Light,
-                                    "Dark" | "Windows 11" => Theme::Dark,
-                                    _ => Theme::System,
-                                };
+                        for desc in descriptors {
+                            let selected = desc.id == selected_id;
+                            let mut resp = ui.selectable_label(selected, &desc.name);
+                            if !desc.tooltip.is_empty() {
+                                resp = resp.on_hover_text(&desc.tooltip);
+                            }
+                            if resp.clicked() {
+                                let resolved = self.theme_registry.resolve(&desc.id, os_dark);
+                                self.preferences.theme_name = desc.name.clone();
+                                self.preferences.theme =
+                                    Self::theme_pref_for_id(&desc.id, resolved.color_scheme);
                                 self.apply_theme(ui.ctx());
                             }
                         }
@@ -718,15 +727,35 @@ impl Launcher {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.add_sized([label_w, 22.0], egui::Label::new("Icons:"));
+                let selected_icon_id = self
+                    .artwork
+                    .icon_registry
+                    .canonical_id(&self.preferences.icon_theme)
+                    .unwrap_or_else(|| self.artwork.icon_theme.id().to_owned());
+                let selected_icon_label = self
+                    .artwork
+                    .icon_registry
+                    .descriptors()
+                    .iter()
+                    .find(|d| d.id == selected_icon_id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| self.preferences.icon_theme.clone());
+                let descriptors = self.artwork.icon_registry.descriptors().to_vec();
                 let mut icons_changed = false;
                 egui::ComboBox::from_id_salt("app_icons")
-                    .selected_text(&self.preferences.icon_theme)
+                    .selected_text(selected_icon_label)
                     .width(combo_w)
                     .show_ui(ui, |ui| {
-                        for opt in VALID_ICON_THEMES {
-                            icons_changed |= ui
-                                .selectable_value(&mut self.preferences.icon_theme, (*opt).into(), *opt)
-                                .changed();
+                        for desc in descriptors {
+                            let selected = desc.id == selected_icon_id;
+                            let mut resp = ui.selectable_label(selected, &desc.name);
+                            if !desc.comment.is_empty() {
+                                resp = resp.on_hover_text(&desc.comment);
+                            }
+                            if resp.clicked() {
+                                self.preferences.icon_theme = desc.name.clone();
+                                icons_changed = true;
+                            }
                         }
                     });
                 if icons_changed {
@@ -739,6 +768,7 @@ impl Launcher {
             ui.horizontal(|ui| {
                 ui.add_space(label_w + 6.0);
                 if ui.add_sized([btn_w, 22.0], egui::Button::new("Reload All")).clicked() {
+                    self.reload_theme_registry();
                     self.artwork.clear_custom_cache();
                     self.apply_theme(ui.ctx());
                     self.flash = "Reloaded themes and icons.".into();
@@ -830,13 +860,8 @@ impl Launcher {
                                 "Start Minecraft maximized",
                             );
                             if self.preferences.start_maximized {
-                                let warn = if ui.visuals().dark_mode {
-                                    Color32::from_rgb(245, 194, 17)
-                                } else {
-                                    Color32::from_rgb(166, 108, 0)
-                                };
                                 ui.colored_label(
-                                    warn,
+                                    ui.visuals().warn_fg_color,
                                     "Warning: The maximized option may not be fully supported on all Minecraft versions.",
                                 );
                             }
@@ -1226,11 +1251,7 @@ impl Launcher {
                             } else if let Some(status) = &self.java_test_status {
                                 ui.add_space(2.0);
                                 let color = if self.java_test_ok {
-                                    if ui.visuals().dark_mode {
-                                        Color32::from_rgb(120, 210, 120)
-                                    } else {
-                                        Color32::from_rgb(24, 128, 56)
-                                    }
+                                    self.active_theme.status_ok_color()
                                 } else {
                                     ui.visuals().error_fg_color
                                 };
@@ -1306,13 +1327,8 @@ impl Launcher {
                                 "Warn when there is not enough free memory",
                             );
                             if max < min {
-                                let warn = if ui.visuals().dark_mode {
-                                    Color32::from_rgb(245, 194, 17)
-                                } else {
-                                    Color32::from_rgb(166, 108, 0)
-                                };
                                 ui.colored_label(
-                                    warn,
+                                    ui.visuals().warn_fg_color,
                                     "Your maximum memory allocation is below the minimum memory allocation.",
                                 );
                             }
@@ -1348,7 +1364,6 @@ impl Launcher {
         let col_user = (table_w - col_type - col_status - 8.0).max(90.0);
         let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
         let (base_bg, alt_bg) = Self::prism_base_colors(ui.visuals());
-        let dark = ui.visuals().dark_mode;
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1409,22 +1424,19 @@ impl Launcher {
                                 Stroke::new(1.0_f32, highlight_bg),
                                 egui::StrokeKind::Inside,
                             );
+                            let tick = self.active_theme.checkbox_checkmark_color(highlight_bg, true);
                             p.line_segment(
                                 [check_rect.left_top() + vec2(3.0, 6.8), check_rect.left_top() + vec2(5.6, 9.6)],
-                                Stroke::new(1.8_f32, Color32::BLACK),
+                                Stroke::new(1.8_f32, tick),
                             );
                             p.line_segment(
                                 [check_rect.left_top() + vec2(5.6, 9.6), check_rect.left_top() + vec2(10.2, 3.6)],
-                                Stroke::new(1.8_f32, Color32::BLACK),
+                                Stroke::new(1.8_f32, tick),
                             );
                         } else {
-                            let outline = if check_resp.hovered() {
-                                highlight_bg
-                            } else if dark {
-                                Color32::from_rgb(132, 132, 132)
-                            } else {
-                                Color32::from_rgb(120, 120, 120)
-                            };
+                            let outline = self
+                                .active_theme
+                                .checkbox_border_color(true, check_resp.hovered(), highlight_bg);
                             p.rect_filled(check_rect, 2.0, base_bg);
                             p.rect_stroke(
                                 check_rect,

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 #[derive(Debug)]
 pub(crate) enum Profiler {
     Generic,
-    JProfiler { program: PathBuf, port: u16 },
+    JProfilerAttach { program: PathBuf, port: u16 },
     VisualVm(PathBuf),
 }
 
@@ -32,7 +32,7 @@ impl Profiler {
                     "jpenable"
                 });
                 ensure!(program.is_file(), "Could not find {}.", program.display());
-                Self::JProfiler { program, port }
+                Self::JProfilerAttach { program, port }
             }
             "jvisualvm" => {
                 let executable = visual_vm.trim();
@@ -67,7 +67,7 @@ impl Profiler {
     pub(super) fn start(&self, pid: u32) -> Result<String> {
         let mut command = match self {
             Self::Generic => return Ok(format!("Started process: {pid}")),
-            Self::JProfiler { program, port } => {
+            Self::JProfilerAttach { program, port } => {
                 let mut command = Command::new(program);
                 command.args(["-d", &pid.to_string(), "--gui", "-p", &port.to_string()]);
                 command
@@ -90,7 +90,7 @@ impl Profiler {
             let _ = process.wait();
         });
         Ok(match self {
-            Self::JProfiler { port, .. } => format!("Listening on port: {port}"),
+            Self::JProfilerAttach { port, .. } => format!("Listening on port: {port}"),
             _ => "VisualVM started".to_owned(),
         })
     }

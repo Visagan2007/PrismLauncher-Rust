@@ -876,28 +876,26 @@ impl SkinManageState {
                 if ui
                     .add_enabled(!busy, egui::Button::new("Import File"))
                     .clicked()
-                {
-                    if let Some(paths) = rfd::FileDialog::new()
+                    && let Some(paths) = rfd::FileDialog::new()
                         .set_title("Select Skin Texture")
                         .add_filter("PNG Images", &["png"])
                         .pick_files()
-                    {
-                        let mut last_added = None;
-                        for path in paths {
-                            match self.list.install_skin(&path, None) {
-                                Ok(name) => last_added = Some(name),
-                                Err(err) => {
-                                    outcome = SkinDialogOutcome::Error {
-                                        title: "Selected file is not a valid skin",
-                                        icon: MessageBoxIcon::Critical,
-                                        error: err,
-                                    };
-                                }
+                {
+                    let mut last_added = None;
+                    for path in paths {
+                        match self.list.install_skin(&path, None) {
+                            Ok(name) => last_added = Some(name),
+                            Err(err) => {
+                                outcome = SkinDialogOutcome::Error {
+                                    title: "Selected file is not a valid skin",
+                                    icon: MessageBoxIcon::Critical,
+                                    error: err,
+                                };
                             }
                         }
-                        if let Some(name) = last_added {
-                            self.select_skin(name);
-                        }
+                    }
+                    if let Some(name) = last_added {
+                        self.select_skin(name);
                     }
                 }
 

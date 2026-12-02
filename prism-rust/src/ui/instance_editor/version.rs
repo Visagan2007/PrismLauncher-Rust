@@ -595,7 +595,6 @@ impl Launcher {
 
                     let (highlight_bg, highlight_fg, cb_fill) =
                         self.editor_accent_colors(ui.visuals());
-                    let win11_ticks = self.uses_win11_palette() && ui.visuals().dark_mode;
                     let glyphs = &self.artwork.glyphs;
                     let mut no_sort = None;
                     let empty_hint = if comps.is_empty() {
@@ -608,13 +607,14 @@ impl Launcher {
 
                     widgets::data_table_frame(
                         ui,
-                        "version_components_table",
-                        left_w,
-                        table_h,
-                        &columns,
+                        widgets::DataTableSpec {
+                            id_salt: "version_components_table",
+                            size: vec2(left_w, table_h),
+                            columns: &columns,
+                            empty_hint,
+                            row_count: visible_indices.len(),
+                        },
                         &mut no_sort,
-                        empty_hint,
-                        visible_indices.len(),
                         None,
                         |ui, vis_idx, col_widths, row_w| {
                             let comp_idx = visible_indices[vis_idx];
@@ -626,12 +626,7 @@ impl Launcher {
                             if is_sel {
                                 painter.rect_filled(row_rect, 0.0, highlight_bg);
                             } else if vis_idx % 2 == 1 {
-                                let alt = if ui.visuals().dark_mode {
-                                    Color32::from_white_alpha(6)
-                                } else {
-                                    Color32::from_black_alpha(6)
-                                };
-                                painter.rect_filled(row_rect, 0.0, alt);
+                                painter.rect_filled(row_rect, 0.0, self.active_theme.active.alternate_base);
                             } else if row_resp.hovered() {
                                 painter.rect_filled(
                                     row_rect,
@@ -688,12 +683,12 @@ impl Launcher {
                                 egui::StrokeKind::Inside,
                             );
                             if comp.enabled {
-                                let tick_col = if win11_ticks {
+                                let tick_col = if !comp.can_toggle_enabled() {
+                                    self.active_theme.muted_text_color()
+                                } else if crate::ui::theme::rainbow::luma(cb_fill) > 0.35 {
                                     Color32::BLACK
-                                } else if !comp.can_toggle_enabled() {
-                                    ui.visuals().weak_text_color()
                                 } else {
-                                    highlight_fg
+                                    Color32::WHITE
                                 };
                                 let p1 = pos2(cb_rect.left() + 2.5, cb_rect.center().y + 0.5);
                                 let p2 = pos2(cb_rect.left() + 5.5, cb_rect.center().y + 3.2);

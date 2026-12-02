@@ -39,6 +39,13 @@ pub(super) struct AtLauncherInstallRequest {
     pub suggested_icon: Option<Arc<image::RgbaImage>>,
 }
 
+pub(super) struct PackInstallSelection {
+    pub(super) name: String,
+    pub(super) group: String,
+    pub(super) icon: String,
+    pub(super) cached_icon: Option<Arc<image::RgbaImage>>,
+}
+
 #[derive(Clone)]
 struct InstallTarget {
     name: String,
@@ -238,13 +245,11 @@ impl Launcher {
     pub(super) fn start_legacy_ftb_install(
         &mut self,
         ctx: &Context,
-        name: String,
-        group: String,
-        icon: String,
+        selection: PackInstallSelection,
         pack: LegacyFtbPack,
         version: String,
-        cached_icon: Option<Arc<image::RgbaImage>>,
     ) {
+        let PackInstallSelection { name, group, icon, cached_icon } = selection;
         let name = if name.is_empty() {
             pack.name.clone()
         } else {
@@ -315,13 +320,11 @@ impl Launcher {
     pub(super) fn start_technic_install(
         &mut self,
         ctx: &Context,
-        name: String,
-        group: String,
-        icon: String,
+        selection: PackInstallSelection,
         pack: TechnicPackDetails,
         version: String,
-        cached_icon: Option<Arc<image::RgbaImage>>,
     ) {
+        let PackInstallSelection { name, group, icon, cached_icon } = selection;
         let target = InstallTarget {
             name,
             group,
@@ -433,13 +436,11 @@ impl Launcher {
     pub(super) fn start_ftb_install(
         &mut self,
         ctx: &Context,
-        name: String,
-        group: String,
-        icon: String,
+        selection: PackInstallSelection,
         pack: FtbPack,
         release: FtbRelease,
-        cached_icon: Option<Arc<image::RgbaImage>>,
     ) {
+        let PackInstallSelection { name, group, icon, cached_icon } = selection;
         let cancelled = Arc::new(AtomicBool::new(false));
         self.modpack_install = Some(PackInstall {
             target: InstallTarget {
@@ -740,13 +741,11 @@ impl Launcher {
     pub(super) fn start_modrinth_install(
         &mut self,
         ctx: &Context,
-        name: String,
-        group: String,
-        icon: String,
+        selection: PackInstallSelection,
         project: &PackProject,
         version: &PackVersion,
-        cached_icon: Option<Arc<image::RgbaImage>>,
     ) {
+        let PackInstallSelection { name, group, icon, cached_icon } = selection;
         let cancelled = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Progress::default());
         let icons_dir = self.icons_dir();
@@ -809,13 +808,11 @@ impl Launcher {
     pub(super) fn start_curseforge_install(
         &mut self,
         ctx: &Context,
-        name: String,
-        group: String,
-        icon: String,
+        selection: PackInstallSelection,
         project: &FlameSearchItem,
         version: &FlameVersion,
-        cached_icon: Option<Arc<image::RgbaImage>>,
     ) {
+        let PackInstallSelection { name, group, icon, cached_icon } = selection;
         let icons_dir = self.icons_dir();
         let resolve_icon = icon.is_empty();
         let slug_or_id = if project.slug.is_empty() {

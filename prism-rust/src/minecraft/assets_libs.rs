@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::LowerHex;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,11 +14,13 @@ use regex::Regex;
 use reqwest::Url;
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
+use sha1::digest::Output;
 use sha1::{Digest, Sha1};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
 use crate::forge::PreparedForge;
+use crate::system::http::{self, DynamicClientCache};
 
 use super::library_order::{self, LibraryKind, ordered_libraries};
 use super::models::{
@@ -28,19 +32,22 @@ use super::{
 };
 
 pub(super) fn download_client() -> Result<Client> {
-    crate::system::http::client_builder(
-        crate::system::http::configured_timeout().max(Duration::from_secs(180)),
-    )?
-    .https_only(true)
-    .redirect(Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 || !trusted_download(attempt.url()) {
-            attempt.error("Unexpected Minecraft download redirect")
-        } else {
-            attempt.follow()
-        }
-    }))
-    .build()
-    .context("Initialize Minecraft downloads")
+    static CLIENT: DynamicClientCache = DynamicClientCache::new();
+    CLIENT
+        .get_or_init(|| {
+            http::client_builder(http::configured_timeout())?
+                .https_only(true)
+                .redirect(Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 5 || !trusted_download(attempt.url()) {
+                        attempt.error("Unexpected Minecraft download redirect")
+                    } else {
+                        attempt.follow()
+                    }
+                }))
+                .build()
+                .context("Initialize Minecraft downloads")
+        })
+        .map(|client| client.as_ref().clone())
 }
 
 pub(super) fn trusted_download(url: &Url) -> bool {
@@ -140,10 +147,12 @@ pub(super) fn extend_url<'a>(
 
 fn get_maven_sha1(client: &Client, url: &Url) -> Result<String> {
     let checksum_url = format!("{url}.sha1");
+    read_maven_sha1(get(client, &checksum_url)?)
+}
+
+fn read_maven_sha1(reader: impl Read) -> Result<String> {
     let mut body = String::new();
-    get(client, &checksum_url)?
-        .take(1025)
-        .read_to_string(&mut body)?;
+    reader.take(1025).read_to_string(&mut body)?;
     ensure!(
         body.len() <= 1024,
         "Maven library checksum exceeds the size limit"
@@ -168,6 +177,7 @@ fn install_loader_library(
     destination: &Path,
     cancelled: &AtomicBool,
 ) -> Result<PathBuf> {
+    check_cancelled(cancelled)?;
     let coordinate = MavenCoordinate::parse(&lib.name)?;
     let file = coordinate.file_name();
     let path = destination.join(
@@ -211,21 +221,25 @@ fn install_loader_library(
     // per library on every launch, and could not launch offline at all.
     // The checksum fetched at install time is kept beside the jar.
     let sidecar = checksum_sidecar(&path);
-    if let Some(cached_sha1) = fs::read_to_string(&sidecar)
-        .ok()
-        .map(|text| text.trim().to_owned())
-        .filter(|hash| check_hash(hash).is_ok())
-        .filter(|hash| matching_file(&path, hash, lib.size, limit, cancelled).unwrap_or(false))
+    let lite_loader = url.host_str() == Some("dl.liteloader.com");
+    if lib.sha1.is_none()
+        && (!lite_loader || lib.md5.is_none())
+        && let Ok(hash) = File::open(&sidecar)
+            .map_err(anyhow::Error::from)
+            .and_then(read_maven_sha1)
+        && matching_file::<Sha1>(&path, &hash, lib.size, limit, cancelled)?
     {
-        let _ = cached_sha1;
         return Ok(path);
     }
-    if url.host_str() == Some("dl.liteloader.com") {
+    if lite_loader && lib.sha1.is_none() {
         let expected_md5 = lib
             .md5
             .as_deref()
             .filter(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
             .with_context(|| format!("LiteLoader artifact {} has no MD5 checksum", lib.name))?;
+        if matching_file::<Md5>(&path, expected_md5, lib.size, limit, cancelled)? {
+            return Ok(path);
+        }
         let computed_sha1 = verified_download_md5(
             client,
             url.as_ref(),
@@ -239,11 +253,12 @@ fn install_loader_library(
         let _ = fs::write(&sidecar, &computed_sha1);
         return Ok(path);
     }
-    let hash = if let Some(hash) = &lib.sha1 {
-        hash.clone()
-    } else {
-        get_maven_sha1(client, &url)
-            .with_context(|| format!("Read the checksum for {}", lib.name))?
+    let hash = match &lib.sha1 {
+        Some(hash) => Cow::Borrowed(hash.as_str()),
+        None => Cow::Owned(
+            get_maven_sha1(client, &url)
+                .with_context(|| format!("Read the checksum for {}", lib.name))?,
+        ),
     };
     verified_download(
         client,
@@ -258,7 +273,7 @@ fn install_loader_library(
     if lib.sha1.is_none() {
         // Only a cache of what was just verified; failing to store it costs
         // a request next launch, nothing more.
-        let _ = fs::write(&sidecar, &hash);
+        let _ = fs::write(&sidecar, hash.as_bytes());
     }
     Ok(path)
 }
@@ -291,13 +306,16 @@ pub(super) fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn matching_file(
+fn matching_file<D: Digest>(
     path: &Path,
     hash: &str,
     size: Option<u64>,
     limit: u64,
     cancelled: &AtomicBool,
-) -> Result<bool> {
+) -> Result<bool>
+where
+    Output<D>: LowerHex,
+{
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -307,7 +325,7 @@ fn matching_file(
     if !info.is_file() || info.len() > limit || size.is_some_and(|size| size != info.len()) {
         return Ok(false);
     }
-    let (length, actual_hash) = copy_hash(&mut file, &mut io::sink(), limit, cancelled)?;
+    let (length, actual_hash) = copy_digest::<D>(&mut file, &mut io::sink(), limit, cancelled)?;
     Ok(size.is_none_or(|size| size == length) && actual_hash.eq_ignore_ascii_case(hash))
 }
 
@@ -317,7 +335,19 @@ pub(super) fn copy_hash(
     limit: u64,
     cancelled: &AtomicBool,
 ) -> Result<(u64, String)> {
-    let mut hash = Sha1::new();
+    copy_digest::<Sha1>(reader, writer, limit, cancelled)
+}
+
+fn copy_digest<D: Digest>(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    limit: u64,
+    cancelled: &AtomicBool,
+) -> Result<(u64, String)>
+where
+    Output<D>: LowerHex,
+{
+    let mut hash = D::new();
     let mut length = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -365,7 +395,7 @@ pub(crate) fn verified_download(
 ) -> Result<()> {
     check_cancelled(cancelled)?;
     check_hash(hash)?;
-    if matching_file(path, hash, size, limit, cancelled)? {
+    if matching_file::<Sha1>(path, hash, size, limit, cancelled)? {
         return Ok(());
     }
     let parent = path
@@ -961,4 +991,40 @@ pub(super) fn install_log_configuration(
         &logging.client.argument,
         &BTreeMap::from([("path", path.as_ref())]),
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loader_library_respects_the_current_metadata_checksum() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let cached = cache.path().join("org/fixture/library/1/library-1.jar");
+        fs::create_dir_all(cached.parent().context("fixture parent")?)?;
+        fs::write(&cached, b"old")?;
+        fs::write(checksum_sidecar(&cached), format!("{:x}", Sha1::digest(b"old")))?;
+
+        let client = crate::system::http::direct_test_client(Duration::from_secs(1));
+        let cancelled = AtomicBool::new(false);
+        for (host, sha1, md5) in [
+            ("maven.fabricmc.net", Some(format!("{:x}", Sha1::digest(b"new"))), None),
+            ("dl.liteloader.com", None, Some(format!("{:x}", Md5::digest(b"new")))),
+        ] {
+            let library = MavenLibrary {
+                name: "org.fixture:library:1".into(),
+                // The insecure scheme is rejected before any network request.
+                url: format!("http://{host}/"),
+                sha1,
+                size: Some(3),
+                md5,
+                rules: None,
+            };
+            let result = install_loader_library(&client, &library, cache.path(), &cancelled);
+            let error = result.expect_err("the previous checksum cannot validate the new release");
+            assert!(format!("{error:#}").contains("Unrecognized Minecraft download URL"));
+            assert_eq!(fs::read(&cached)?, b"old");
+        }
+        Ok(())
+    }
 }

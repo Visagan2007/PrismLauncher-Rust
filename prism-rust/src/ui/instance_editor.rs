@@ -327,19 +327,16 @@ impl Launcher {
             *page = EditPage::Log;
         }
 
-        let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
-        let (base_bg, _) = Self::prism_base_colors(ui.visuals());
-        let win11_sidebar = ui.visuals().dark_mode && self.uses_win11_palette();
+        let (highlight_bg, highlight_fg) = self.active_theme.highlight_colors();
+        let base_bg = self.active_theme.active.base;
+        let win11_sidebar = self.active_theme.id == "windows11"
+            || (self.active_theme.id == "system" && cfg!(target_os = "windows"));
         let sidebar_bg = if win11_sidebar {
-            ui.visuals().panel_fill
+            self.active_theme.active.window
         } else {
             base_bg
         };
-        let divider_color = if ui.visuals().dark_mode {
-            Color32::from_gray(52)
-        } else {
-            ui.visuals().widgets.noninteractive.bg_stroke.color
-        };
+        let divider_color = self.active_theme.separator_color();
         let container_height = body_height.max(364.0);
         let mut close_dialog = false;
 
@@ -389,26 +386,23 @@ impl Launcher {
                                     let pill = rect.shrink2(vec2(5.0, 2.0));
                                     let painter = ui.painter().with_clip_rect(rect);
                                     if win11_sidebar {
+                                        let accent = self.editor_accent_colors(ui.visuals()).2;
                                         if is_selected {
                                             painter.rect_filled(
                                                 pill,
                                                 4.0,
-                                                Color32::from_gray(57),
+                                                self.active_theme.button_hover_fill(),
                                             );
                                             let bar = egui::Rect::from_center_size(
                                                 pos2(pill.left() + 1.5, pill.center().y),
                                                 vec2(3.0, 18.0),
                                             );
-                                            painter.rect_filled(
-                                                bar,
-                                                1.5,
-                                                Color32::from_rgb(76, 194, 255),
-                                            );
+                                            painter.rect_filled(bar, 1.5, accent);
                                         } else if resp.hovered() {
                                             painter.rect_filled(
                                                 pill,
                                                 4.0,
-                                                Color32::from_gray(47),
+                                                self.active_theme.hover_fill(),
                                             );
                                         }
                                     } else if is_selected {
@@ -696,8 +690,7 @@ impl Launcher {
                                     ui,
                                     "instance_window_launch",
                                     "Launch",
-                                    80.0,
-                                    24.0,
+                                    vec2(80.0, 24.0),
                                     self.launcher_cancel.is_none(),
                                     true,
                                     |ui| {

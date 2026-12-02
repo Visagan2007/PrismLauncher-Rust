@@ -314,7 +314,7 @@ impl Launcher {
         let mut dummy_sort = None;
 
         let (hi_bg, hi_fg) = Self::prism_highlight_colors(ui.visuals());
-        let dark = ui.visuals().dark_mode;
+        let alt_bg = self.active_theme.active.alternate_base;
         let fallback_icon = self.artwork.glyphs.get("unknown_server").cloned();
 
         ui.horizontal_top(|ui| {
@@ -330,13 +330,14 @@ impl Launcher {
                 let state = &self.editor_page_state.servers_page;
                 widgets::data_table_frame(
                     ui,
-                    "servers_table",
-                    left_w,
-                    table_h,
-                    &cols,
+                    widgets::DataTableSpec {
+                        id_salt: "servers_table",
+                        size: vec2(left_w, table_h),
+                        columns: &cols,
+                        empty_hint: Some("No servers added."),
+                        row_count: count,
+                    },
                     &mut dummy_sort,
-                    Some("No servers added."),
-                    count,
                     None,
                     |ui, idx, col_widths, row_w| {
                         let server = &state.file.servers[idx];
@@ -350,11 +351,7 @@ impl Launcher {
                         } else if row_resp.hovered() {
                             Some(ui.visuals().widgets.hovered.bg_fill)
                         } else if idx % 2 == 1 {
-                            Some(if dark {
-                                Color32::from_gray(31)
-                            } else {
-                                Color32::from_gray(244)
-                            })
+                            Some(alt_bg)
                         } else {
                             None
                         };
@@ -572,10 +569,10 @@ impl Launcher {
                 }
             }
             Some(ServerAction::Join) => {
-                if let Some(row) = state.single_selection() {
-                    if state.flush_pending() {
-                        join = Some(state.file.servers[row].ip.trim().to_owned());
-                    }
+                if let Some(row) = state.single_selection()
+                    && state.flush_pending()
+                {
+                    join = Some(state.file.servers[row].ip.trim().to_owned());
                 }
             }
             Some(ServerAction::Refresh) => refresh = true,

@@ -15,6 +15,7 @@ fn log_sink_is_bounded_and_truncates_long_lines() {
     let last = drained.back().expect("a line was pushed");
     assert!(last.ends_with('…'));
     assert!(last.len() <= MAX_LOG_LINE_BYTES + '…'.len_utf8());
+    assert!(last.capacity() <= MAX_LOG_LINE_BYTES + '…'.len_utf8());
     let mut again = VecDeque::new();
     sink.drain_into(&mut again);
     assert!(again.is_empty());
@@ -402,6 +403,71 @@ fn launch_settings_uses_platform_default_java_executable() -> Result<()> {
         );
     } else {
         assert_eq!(settings.java, "java");
+    }
+    Ok(())
+}
+
+#[test]
+fn theme_registry_and_context_apply_all_builtin_and_custom_palettes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let custom_dir = root.path().join("themes").join("prism_test");
+    fs::create_dir_all(&custom_dir)?;
+    fs::write(
+        custom_dir.join("theme.json"),
+        r##"{
+            "name": "Prism Test",
+            "widgets": "Fusion",
+            "colors": {
+                "Window": "#101820",
+                "Base": "#0c1218",
+                "Highlight": "#fee715",
+                "HighlightedText": "#101820"
+            }
+        }"##,
+    )?;
+
+    let ctx = egui::Context::default();
+    let store = Store::new(root.path().to_path_buf())?;
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+
+    for (theme_name, expected_win, expected_base, expected_hi) in [
+        (
+            "Dark",
+            Color32::from_rgb(49, 49, 49),
+            Color32::from_rgb(34, 34, 34),
+            Color32::from_rgb(150, 219, 89),
+        ),
+        (
+            "Bright",
+            Color32::WHITE,
+            Color32::from_rgb(250, 250, 250),
+            Color32::from_rgb(137, 207, 84),
+        ),
+        (
+            "Windows Vista",
+            Color32::from_rgb(240, 240, 240),
+            Color32::WHITE,
+            Color32::from_rgb(0, 120, 215),
+        ),
+        (
+            "Windows 9x",
+            Color32::from_rgb(212, 208, 200),
+            Color32::WHITE,
+            Color32::from_rgb(10, 36, 106),
+        ),
+        (
+            "Prism Test",
+            Color32::from_rgb(16, 24, 32),
+            Color32::from_rgb(12, 18, 24),
+            Color32::from_rgb(254, 231, 21),
+        ),
+    ] {
+        launcher.preferences.theme_name = theme_name.into();
+        launcher.apply_theme(&ctx);
+        let active = super::theme::ResolvedTheme::from_ctx(&ctx);
+        assert_eq!(active.active.window, expected_win, "theme {theme_name}");
+        assert_eq!(active.active.base, expected_base, "theme {theme_name}");
+        assert_eq!(active.active.highlight, expected_hi, "theme {theme_name}");
     }
     Ok(())
 }

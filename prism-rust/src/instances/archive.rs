@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File},
-    io::{self, Read, Seek, Write},
+    io::{self, BufReader, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -15,6 +15,8 @@ use super::{
 
 /// Chunk size used when extracting ZIP entries.
 const ZIP_BUFFER: usize = 64 * 1024;
+const MAX_PRISM_ZIP_ENTRIES: usize = 100_000;
+const MAX_PRISM_ZIP_EXPANDED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArchiveKind {
@@ -61,42 +63,16 @@ impl Store {
             Ok(())
         };
         check_cancelled()?;
-        let mut archive =
-            ZipArchive::new(File::open(source)?).context("Read Prism instance ZIP")?;
-        let _lock = self.lock()?;
-        let staging = self.stage()?;
-        let prefix = zip_instance_prefix(&mut archive)?;
-        let mut buffer = [0; ZIP_BUFFER];
-        for index in 0..archive.len() {
-            check_cancelled()?;
-            let mut item = archive.by_index(index)?;
-            let path = safe_zip_path(&item)?;
-            let Ok(relative) = path.strip_prefix(&prefix) else {
-                continue;
-            };
-            if relative.as_os_str().is_empty() {
-                continue;
-            }
-            let output = staging.path().join(relative);
-            if item.is_dir() {
-                fs::create_dir_all(&output)?;
-            } else {
-                fs::create_dir_all(output.parent().context("Invalid ZIP entry destination")?)?;
-                let mut file = File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(&output)
-                    .with_context(|| format!("Extract {}", relative.display()))?;
-                loop {
-                    check_cancelled()?;
-                    let count = item.read(&mut buffer)?;
-                    if count == 0 {
-                        break;
-                    }
-                    file.write_all(&buffer[..count])?;
-                }
-            }
-        }
+        let mut archive = ZipArchive::new(BufReader::new(File::open(source)?))
+            .context("Read Prism instance ZIP")?;
+        let staging = self.stage_with_prefix(".prism-rust-import-")?;
+        extract_prism_zip(
+            &mut archive,
+            staging.path(),
+            MAX_PRISM_ZIP_ENTRIES,
+            MAX_PRISM_ZIP_EXPANDED_BYTES,
+            check_cancelled,
+        )?;
         ensure!(
             is_file(&staging.path().join(PACK)),
             "ZIP must contain {PACK} with {CONFIG}"
@@ -113,6 +89,8 @@ impl Store {
         let name = name.unwrap_or(&original.name);
         validate_label("Imported instance name", name)?;
         write_config_value(staging.path(), "name", name)?;
+        let _lock = self.lock()?;
+        check_cancelled()?;
         if let Some(icon) = icon {
             validate_label("Imported instance icon", icon)?;
             write_config_value(staging.path(), "iconKey", icon)?;
@@ -187,6 +165,63 @@ impl Store {
         temp.persist_noclobber(destination)?;
         Ok(())
     }
+}
+
+fn extract_prism_zip<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    destination: &Path,
+    max_entries: usize,
+    mut remaining_bytes: u64,
+    check_cancelled: impl Fn() -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        archive.len() <= max_entries,
+        "Prism instance ZIP exceeds the entry limit"
+    );
+    let prefix = zip_instance_prefix(archive, &check_cancelled)?;
+    let mut buffer = [0; ZIP_BUFFER];
+    for index in 0..archive.len() {
+        check_cancelled()?;
+        let item = archive.by_index_raw(index)?;
+        let path = safe_zip_path(&item)?;
+        let Ok(relative) = path.strip_prefix(&prefix) else {
+            continue;
+        };
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let output = destination.join(relative);
+        if item.is_dir() {
+            fs::create_dir_all(&output)?;
+        } else {
+            let size = item.size();
+            remaining_bytes = remaining_bytes
+                .checked_sub(size)
+                .context("Prism instance ZIP exceeds the expanded size limit")?;
+            drop(item);
+            let mut item = archive.by_index(index)?;
+            fs::create_dir_all(output.parent().context("Invalid ZIP entry destination")?)?;
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .open(&output)
+                .with_context(|| format!("Extract {}", relative.display()))?;
+            let mut unread = size;
+            loop {
+                check_cancelled()?;
+                let count = item.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                unread = unread.checked_sub(count as u64).with_context(|| {
+                    format!("ZIP entry {} exceeds its declared size", relative.display())
+                })?;
+                file.write_all(&buffer[..count])?;
+            }
+            ensure!(unread == 0, "ZIP entry {} is truncated", relative.display());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
@@ -269,10 +304,14 @@ pub(super) fn safe_zip_path<R: Read>(item: &zip::read::ZipFile<'_, R>) -> Result
     Ok(path)
 }
 
-fn zip_instance_prefix<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<PathBuf> {
+fn zip_instance_prefix<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    check_cancelled: impl Fn() -> Result<()>,
+) -> Result<PathBuf> {
     let mut configs = Vec::new();
     let mut profiles = std::collections::BTreeSet::new();
     for index in 0..archive.len() {
+        check_cancelled()?;
         // Only names and modes are needed here; `_raw` skips building a decompressor per entry.
         let item = archive.by_index_raw(index)?;
         let path = safe_zip_path(&item)?;
@@ -354,6 +393,11 @@ fn export_children<W: Write + Seek>(
                 }
             };
             if dir_needed {
+                ensure!(
+                    plain_copy_entry(&child.metadata()?),
+                    "Cannot export linked directory {}",
+                    child.path().display()
+                );
                 archive.add_directory(format!("{name}/"), SimpleFileOptions::default())?;
                 export_children(archive, source, &rel_child, included)?;
             }
@@ -372,7 +416,13 @@ fn export_children<W: Write + Seek>(
                 "Cannot export non-regular file {}",
                 child.path().display()
             );
-            let options = file_options(&name, child.metadata()?.len());
+            let metadata = child.metadata()?;
+            ensure!(
+                plain_copy_entry(&metadata),
+                "Cannot export linked file {}",
+                child.path().display()
+            );
+            let options = file_options(&name, metadata.len());
             archive.start_file(name, options)?;
             let path = child.path();
             let mut file = File::open(&path).with_context(|| format!("Read {}", path.display()))?;
@@ -380,4 +430,34 @@ fn export_children<W: Write + Seek>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn prism_zip_respects_entry_and_combined_byte_limits() -> Result<()> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for name in [CONFIG, PACK] {
+            writer.start_file(name, SimpleFileOptions::default())?;
+            writer.write_all(b"example")?;
+        }
+        let mut archive = ZipArchive::new(writer.finish()?)?;
+        let destination = tempfile::tempdir()?;
+
+        let too_many = extract_prism_zip(&mut archive, destination.path(), 1, 14, || Ok(()));
+        assert!(too_many.is_err());
+        assert_eq!(fs::read_dir(destination.path())?.count(), 0);
+
+        let too_large = extract_prism_zip(&mut archive, destination.path(), 2, 13, || Ok(()));
+        assert!(too_large.is_err());
+        assert!(!destination.path().join(PACK).exists());
+
+        let another_destination = tempfile::tempdir()?;
+        extract_prism_zip(&mut archive, another_destination.path(), 2, 14, || Ok(()))?;
+        assert_eq!(fs::read(another_destination.path().join(PACK))?, b"example");
+        Ok(())
+    }
 }

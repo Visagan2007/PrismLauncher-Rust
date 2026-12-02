@@ -358,9 +358,7 @@ fn rasterize_triangle(
     width: usize,
     height: usize,
     tex: &RgbaImage,
-    v0: ScreenVertex,
-    v1: ScreenVertex,
-    v2: ScreenVertex,
+    [v0, v1, v2]: [ScreenVertex; 3],
     write_depth: bool,
 ) {
     let area = edge(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
@@ -647,7 +645,7 @@ pub(super) fn render_skin_frame(
             BoxTexture::Skin => skin_img,
             BoxTexture::Cape => cape.unwrap_or(skin_img),
         };
-        rasterize_triangle(&mut fb, &mut zbuf, width, height, img, a, b_v, c, true);
+        rasterize_triangle(&mut fb, &mut zbuf, width, height, img, [a, b_v, c], true);
     }
 
     overlay_tris.sort_by(|lhs, rhs| rhs.0.total_cmp(&lhs.0));
@@ -656,7 +654,7 @@ pub(super) fn render_skin_frame(
             BoxTexture::Skin => skin_img,
             BoxTexture::Cape => cape.unwrap_or(skin_img),
         };
-        rasterize_triangle(&mut fb, &mut zbuf, width, height, img, a, b_v, c, false);
+        rasterize_triangle(&mut fb, &mut zbuf, width, height, img, [a, b_v, c], false);
     }
 
     ColorImage::from_rgba_unmultiplied([width, height], &fb)

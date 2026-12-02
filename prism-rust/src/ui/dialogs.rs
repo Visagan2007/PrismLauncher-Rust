@@ -791,8 +791,6 @@ impl Launcher {
                 let style = vp_ctx.style();
                 let fill = if matches!(dialog, Dialog::New(_) | Dialog::Settings(_) | Dialog::Edit(..)) {
                     style.visuals.panel_fill
-                } else if style.visuals.dark_mode {
-                    Color32::from_rgb(30, 30, 30)
                 } else {
                     style.visuals.window_fill
                 };
@@ -862,16 +860,10 @@ impl Launcher {
             let style = ctx.style();
             let modal_fill = if matches!(dialog, Dialog::New(_) | Dialog::Settings(_) | Dialog::Edit(..)) {
                 style.visuals.panel_fill
-            } else if style.visuals.dark_mode {
-                Color32::from_rgb(30, 30, 30)
             } else {
                 style.visuals.window_fill
             };
-            let modal_stroke = if style.visuals.dark_mode {
-                Stroke::new(1.0_f32, Color32::from_rgb(55, 55, 55))
-            } else {
-                style.visuals.widgets.noninteractive.bg_stroke
-            };
+            let modal_stroke = style.visuals.window_stroke;
             let backdrop = if style.visuals.dark_mode {
                 Color32::from_black_alpha(180)
             } else {
@@ -1093,11 +1085,7 @@ impl Launcher {
                 }
 
                 let style = vp_ctx.style();
-                let fill = if style.visuals.dark_mode {
-                    Color32::from_rgb(30, 30, 30)
-                } else {
-                    style.visuals.window_fill
-                };
+                let fill = style.visuals.window_fill;
                 let has_error = self.error.is_some();
                 egui::CentralPanel::default()
                     .frame(

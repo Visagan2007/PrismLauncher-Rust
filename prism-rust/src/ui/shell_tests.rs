@@ -307,6 +307,9 @@ fn ungrouped_instances_show_a_header_and_name_only_selection() -> Result<()> {
     store.create(long_name, "", "1.21.1", "default")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.theme = Theme::Dark;
+    launcher.preferences.theme_name = "Dark".into();
+    launcher.apply_theme(&ctx);
     launcher.select(instance.id);
     let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(640.0, 500.0));
     let mut render = |events| ctx.run(
@@ -321,7 +324,7 @@ fn ungrouped_instances_show_a_header_and_name_only_selection() -> Result<()> {
         _ => None,
     }).context("Missing Ungrouped header")?;
     assert!(first.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(rect)
-        if rect.fill == Color32::from_rgb(152, 219, 92) && rect.rect.size() == vec2(100.0, 22.0))));
+        if rect.fill == Color32::from_rgb(150, 219, 89) && rect.rect.size() == vec2(100.0, 22.0))));
     assert!(first.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(text)
         if text.galley.job.text == long_name && text.galley.rows.len() > 1 && !text.galley.elided)));
 
@@ -524,6 +527,9 @@ fn new_instance_shell_renders_location_combobox_full_height_sidebar_and_recommen
     let store = Store::new(root.path().join("profile"))?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.theme = Theme::Dark;
+    launcher.preferences.theme_name = "Dark".into();
+    launcher.apply_theme(&ctx);
     launcher.preferences.additional_instance_dirs = vec![alt_dir_str.clone()];
     launcher.preferences.last_used_inst_dir = alt_dir_str.clone();
     launcher.versions = serde_json::from_value(serde_json::json!([{
@@ -1872,8 +1878,8 @@ fn instance_toolbar_matches_windows11_and_compact_layout() -> Result<()> {
     launcher.preferences.theme = Theme::Dark;
     launcher.preferences.theme_name = "Windows 11".into();
     launcher.apply_theme(&ctx);
-    assert_eq!(ctx.style().visuals.panel_fill, Color32::from_gray(30));
-    assert_eq!(ctx.style().visuals.extreme_bg_color, Color32::from_gray(25));
+    assert_eq!(ctx.style().visuals.panel_fill, Color32::from_rgb(32, 32, 32));
+    assert_eq!(ctx.style().visuals.extreme_bg_color, Color32::from_rgb(44, 44, 44));
 
     assert!(launcher.artwork.disabled_glyphs.contains_key("status-bad"));
     let disabled_kill = launcher.artwork.disabled_glyphs["status-bad"].id();
@@ -1938,11 +1944,12 @@ fn instance_toolbar_matches_windows11_and_compact_layout() -> Result<()> {
         },
         |ctx| launcher.update(ctx, &mut frame),
     );
+    let expected_hover = ctx.style().visuals.widgets.hovered.bg_fill;
     let has_icon_highlight = hovered_output.shapes.iter().any(|clipped| {
         matches!(
             &clipped.shape,
             egui::Shape::Rect(rect)
-                if rect.fill == Color32::from_gray(40)
+                if rect.fill == expected_hover
                     && (rect.rect.height() - INSTANCE_ICON_SLOT_HEIGHT).abs() <= 1.0
                     && (rect.rect.width() - (toolbar.width() - 8.0)).abs() <= 2.0
         )
@@ -2188,6 +2195,9 @@ fn settings_dialog_matches_upstream_page_container_and_general_layout() -> Resul
     let store = Store::new(root.path().join("profile"))?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.theme = Theme::Dark;
+    launcher.preferences.theme_name = "Dark".into();
+    launcher.apply_theme(&ctx);
     let mut page = SettingPage::General;
 
     let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(640.0, 680.0));
@@ -2261,6 +2271,9 @@ fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
     let store = Store::new(root.path().join("profile"))?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.theme = Theme::Dark;
+    launcher.preferences.theme_name = "Dark".into();
+    launcher.apply_theme(&ctx);
     let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(640.0, 680.0));
 
     let collect_page = |ctx: &Context, launcher: &mut Launcher, mut page: SettingPage| -> (Vec<(String, egui::Rect)>, bool) {
@@ -5206,11 +5219,11 @@ fn setup_wizard_runs_once_on_fresh_profile_and_skips_after_finish() -> Result<()
     }
 
     let default_preview_icon = launcher.artwork.glyph_for("new", true).unwrap().id();
-    setup_click(&ctx, &mut launcher, "Windows 11");
-    setup_click(&ctx, &mut launcher, "Light");
+    setup_click(&ctx, &mut launcher, "Dark");
+    setup_click(&ctx, &mut launcher, "Bright");
     assert!(!ctx.style().visuals.dark_mode);
     setup_click(&ctx, &mut launcher, "Simple (Colored)");
-    let preview = setup_click(&ctx, &mut launcher, "Flat");
+    let preview = setup_click(&ctx, &mut launcher, "Material (Black)");
     let light_preview_icon = launcher.artwork.glyph_for("new", true).unwrap().id();
     assert_ne!(default_preview_icon, light_preview_icon);
     assert!(find_shape_recursive(&preview, &mut |shape| match shape {
@@ -5241,7 +5254,8 @@ fn setup_wizard_runs_once_on_fresh_profile_and_skips_after_finish() -> Result<()
     assert_eq!(saved.last_hostname, current_hostname());
     assert_eq!(saved.language, "Deutsch");
     assert!(saved.theme == Theme::Light);
-    assert_eq!(saved.icon_theme, "Flat");
+    assert_eq!(saved.theme_name, "Bright");
+    assert_eq!(saved.icon_theme, "Material (Black)");
     assert_eq!(saved.active_account, accounts[0].uuid);
     assert_eq!(accounts[0].username, "FirstPlayer");
 
@@ -5360,5 +5374,280 @@ fn setup_wizard_manual_java_confirmation_allows_no_help_and_yes() -> Result<()> 
     assert_eq!((saved.min_mb, saved.max_mb), (Some(512), Some(1024)));
     assert!(saved.java.is_empty());
     assert!(!saved.autodownload_java);
+    Ok(())
+}
+
+fn drag_toolbar_grip(
+    ctx: &Context,
+    launcher: &mut Launcher,
+    size: Vec2,
+    toolbar: DockToolbar,
+    dest: Pos2,
+    release: bool,
+) -> egui::FullOutput {
+    let _ = setup_frame(ctx, launcher, size, vec![], false);
+    let grip = ctx
+        .read_response(Id::new(("toolbar_grip", toolbar)))
+        .unwrap_or_else(|| panic!("Missing drag handle for {toolbar:?}"));
+    let start = grip.rect.center();
+    let _ = setup_frame(
+        ctx,
+        launcher,
+        size,
+        vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        false,
+    );
+    let nudge = start + vec2(if dest.x < start.x { -10.0 } else { 10.0 }, if dest.y < start.y { -10.0 } else { 10.0 });
+    let _ = setup_frame(ctx, launcher, size, vec![egui::Event::PointerMoved(nudge)], false);
+    let preview = setup_frame(ctx, launcher, size, vec![egui::Event::PointerMoved(dest)], false);
+    if !release {
+        return preview;
+    }
+    let _ = setup_frame(
+        ctx,
+        launcher,
+        size,
+        vec![egui::Event::PointerButton {
+            pos: dest,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        false,
+    );
+    setup_frame(ctx, launcher, size, vec![], false)
+}
+
+#[test]
+fn movable_toolbars_drag_between_allowed_dock_areas_and_switch_instance_orientation() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let store = Store::new(profile.path().into())?;
+    let instance = store.create("Test Pack", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.theme = Theme::Dark;
+    launcher.preferences.theme_name = "Dark".into();
+    launcher.apply_theme(&ctx);
+    launcher.select(instance.id);
+    launcher.news_checked = true;
+    launcher.latest_news = Some(crate::news::NewsItem {
+        title: "Headline".into(),
+        link: "https://example.com".into(),
+        date: "2026-12-01".into(),
+    });
+    let size = vec2(1200.0, 700.0);
+    let _ = setup_frame(&ctx, &mut launcher, size, vec![], false);
+    assert!(ctx.read_response(Id::new(("toolbar_grip", DockToolbar::Main))).is_some());
+    assert!(ctx.read_response(Id::new(("toolbar_grip", DockToolbar::Instance))).is_some());
+    assert!(ctx.read_response(Id::new(("toolbar_grip", DockToolbar::News))).is_some());
+
+    // Pressing Escape during an active drag cancels without changing dock area.
+    let mid = drag_toolbar_grip(&ctx, &mut launcher, size, DockToolbar::Main, pos2(600.0, 640.0), false);
+    assert!(setup_label(&mid, "Main Toolbar").is_some(), "Floating drag badge should appear");
+    let _ = setup_frame(
+        &ctx,
+        &mut launcher,
+        size,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        false,
+    );
+    assert_eq!(launcher.preferences.toolbar_area(DockToolbar::Main), ToolbarArea::Top);
+
+    // Drag News Toolbar from Bottom to Top (above Main Toolbar).
+    let _ = drag_toolbar_grip(&ctx, &mut launcher, size, DockToolbar::News, pos2(500.0, 8.0), true);
+    assert_eq!(launcher.preferences.toolbar_area(DockToolbar::News), ToolbarArea::Top);
+    let news_rect = PanelState::load(&ctx, Id::new("news_toolbar")).unwrap().rect;
+    let main_rect = PanelState::load(&ctx, Id::new("launcher_toolbar")).unwrap().rect;
+    assert!(news_rect.bottom() <= main_rect.top() + 1.0, "News should dock above Main");
+
+    // Drag Main Toolbar from Top to Bottom.
+    let _ = drag_toolbar_grip(&ctx, &mut launcher, size, DockToolbar::Main, pos2(500.0, 650.0), true);
+    assert_eq!(launcher.preferences.toolbar_area(DockToolbar::Main), ToolbarArea::Bottom);
+    let main_rect = PanelState::load(&ctx, Id::new("launcher_toolbar")).unwrap().rect;
+    let status_rect = PanelState::load(&ctx, Id::new("status")).unwrap().rect;
+    assert!(main_rect.bottom() <= status_rect.top() + 1.0);
+    assert!(main_rect.top() > 600.0);
+
+    // Drag Instance Toolbar from Right to Left.
+    let _ = drag_toolbar_grip(&ctx, &mut launcher, size, DockToolbar::Instance, pos2(40.0, 350.0), true);
+    assert_eq!(launcher.preferences.toolbar_area(DockToolbar::Instance), ToolbarArea::Left);
+    let inst_left = PanelState::load(&ctx, Id::new("instance_toolbar")).unwrap().rect;
+    assert!(inst_left.left() <= 1.0);
+    assert!((inst_left.width() - INSTANCE_TOOLBAR_WIDTH).abs() <= 1.0);
+
+    // Drag Instance Toolbar from Left to Top -> switches to horizontal toolbar with Rename + Change Icon.
+    let horz_top = drag_toolbar_grip(&ctx, &mut launcher, size, DockToolbar::Instance, pos2(500.0, 35.0), true);
+    assert_eq!(launcher.preferences.toolbar_area(DockToolbar::Instance), ToolbarArea::Top);
+    let inst_top = PanelState::load(&ctx, Id::new("instance_toolbar")).unwrap().rect;
+    assert!(inst_top.height() <= 40.0);
+    assert!(inst_top.width() >= 1190.0);
+    assert!(setup_label(&horz_top, "Change Icon").is_some());
+    assert!(setup_label(&horz_top, "Rename").is_some());
+    assert!(setup_label(&horz_top, "Launch").is_some());
+    assert!(setup_label(&horz_top, "Create Shortcut").is_some());
+    assert!(setup_label(&horz_top, "Test Pack").is_some(), "Instance name stays in grid only");
+
+    // Narrower viewport shows overflow extension button `»` in horizontal Instance Toolbar.
+    let narrow = setup_frame(&ctx, &mut launcher, vec2(620.0, 480.0), vec![], false);
+    assert!(setup_label(&narrow, "»").is_some());
+
+    // Drag Instance Toolbar from Top to Bottom -> stays horizontal at bottom above status bar.
+    let _ = drag_toolbar_grip(&ctx, &mut launcher, size, DockToolbar::Instance, pos2(500.0, 620.0), true);
+    assert_eq!(launcher.preferences.toolbar_area(DockToolbar::Instance), ToolbarArea::Bottom);
+    let saved = Preferences::read(profile.path())?;
+    assert_eq!(saved.toolbar_area(DockToolbar::Main), ToolbarArea::Bottom);
+    assert_eq!(saved.toolbar_area(DockToolbar::News), ToolbarArea::Top);
+    assert_eq!(saved.toolbar_area(DockToolbar::Instance), ToolbarArea::Bottom);
+    Ok(())
+}
+
+#[test]
+fn locked_toolbars_hide_handles_and_block_dragging() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    launcher.news_checked = true;
+    launcher.preferences.lock_toolbars = true;
+    let size = vec2(800.0, 600.0);
+    let _ = setup_frame(&ctx, &mut launcher, size, vec![], false);
+    for tb in DockToolbar::ALL {
+        assert!(ctx.read_response(Id::new(("toolbar_grip", tb))).is_none(), "{tb:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn toolbar_drag_clears_when_the_pointer_leaves_the_window() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    launcher.news_checked = true;
+    let size = vec2(1200.0, 700.0);
+
+    let _ = drag_toolbar_grip(&ctx, &mut launcher, size, DockToolbar::Main, pos2(500.0, 620.0), false);
+    assert!(launcher.toolbar_drag.is_some());
+    let _ = setup_frame(&ctx, &mut launcher, size, vec![egui::Event::PointerGone], false);
+    assert!(launcher.toolbar_drag.is_none());
+    assert_eq!(launcher.preferences.toolbar_area(DockToolbar::Main), ToolbarArea::Top);
+    Ok(())
+}
+
+#[test]
+fn horizontal_instance_toolbar_puts_rename_before_change_icon() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let store = Store::new(profile.path().into())?;
+    let instance = store.create("Test Pack", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.theme = Theme::Dark;
+    launcher.preferences.theme_name = "Dark".into();
+    launcher.apply_theme(&ctx);
+    launcher.select(instance.id);
+    launcher.news_checked = true;
+    launcher.preferences.instance_toolbar_area = ToolbarArea::Top;
+    let output = setup_frame(&ctx, &mut launcher, vec2(1200.0, 700.0), vec![], false);
+    let rename = setup_label(&output, "Rename").expect("Rename action");
+    let icon = setup_label(&output, "Change Icon").expect("Change Icon action");
+    assert!(rename.x < icon.x);
+    Ok(())
+}
+
+#[test]
+fn horizontal_instance_toolbar_overflow_keeps_export_formats() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let store = Store::new(profile.path().into())?;
+    let instance = store.create("Test Pack", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.theme = Theme::Dark;
+    launcher.preferences.theme_name = "Dark".into();
+    launcher.apply_theme(&ctx);
+    launcher.select(instance.id);
+    launcher.news_checked = true;
+    launcher.preferences.instance_toolbar_area = ToolbarArea::Top;
+    let size = vec2(500.0, 700.0);
+    let output = setup_frame(&ctx, &mut launcher, size, vec![], false);
+    assert!(setup_label(&output, "Export").is_none(), "Export must be in the overflow");
+    let pos = setup_label(&output, "»").expect("toolbar overflow control");
+    for pressed in [true, false] {
+        let _ = setup_frame(&ctx, &mut launcher, size, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ], false);
+    }
+    let output = setup_frame(&ctx, &mut launcher, size, vec![], false);
+    let export = setup_label(&output, "Export").expect("Export in toolbar overflow");
+    let _ = setup_frame(&ctx, &mut launcher, size, vec![egui::Event::PointerMoved(export)], false);
+    let output = setup_frame(&ctx, &mut launcher, size, vec![], false);
+    assert!(setup_label(&output, "Prism Launcher (zip)").is_some());
+    assert!(setup_label(&output, "Modrinth (mrpack)").is_some());
+    assert!(setup_label(&output, "CurseForge (zip)").is_some());
+    Ok(())
+}
+
+#[test]
+fn toolbar_pop_out_and_settle_animation_curves_and_lifecycle() -> Result<()> {
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0));
+    let source = egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 38.0));
+    let dest = pos2(540.0, 520.0);
+    let base = toolbar_floating_card_size(DockToolbar::Main);
+
+    let at_start = floating_toolbar_card_rect(screen, dest, source, DockToolbar::Main, 0.0);
+    let at_peak = floating_toolbar_card_rect(screen, dest, source, DockToolbar::Main, 0.45);
+    let at_end = floating_toolbar_card_rect(screen, dest, source, DockToolbar::Main, 1.0);
+
+    // Pop-out glides from the docked origin toward the cursor with a slight scale overshoot.
+    assert!(at_start.left() < 20.0 && at_start.top() < 20.0, "{at_start:?}");
+    assert!(at_start.width() < base.x);
+    assert!(at_peak.width() > at_end.width(), "pop-out should peak past steady scale");
+    assert!((at_end.width() - base.x * 1.02).abs() <= 1.0);
+    assert!((at_end.left() - (dest.x - 12.0)).abs() <= 4.0);
+    assert!(ease_out_cubic(0.0) == 0.0 && ease_out_cubic(1.0) == 1.0);
+    assert!(ease_out_back(0.5) > 1.0);
+
+    // Verify drag starts with source_rect captured and release arms settle animation.
+    let profile = tempfile::tempdir()?;
+    let mut launcher = Launcher::new_with_context(&Context::default(), Store::new(profile.path().into())?);
+    launcher.news_checked = true;
+    let ctx = Context::default();
+    let _ = setup_frame(&ctx, &mut launcher, screen.size(), vec![], false);
+    let _ = drag_toolbar_grip(&ctx, &mut launcher, screen.size(), DockToolbar::Main, dest, false);
+    let active_drag = launcher.toolbar_drag.as_ref().expect("active drag");
+    assert!(active_drag.source_rect.width() >= 1190.0);
+    assert!(active_drag.animated_preview.is_some());
+
+    let _ = setup_frame(
+        &ctx,
+        &mut launcher,
+        screen.size(),
+        vec![egui::Event::PointerButton {
+            pos: dest,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        false,
+    );
+    assert!(launcher.toolbar_drag.is_none());
+    assert!(launcher.toolbar_settle.is_some());
     Ok(())
 }

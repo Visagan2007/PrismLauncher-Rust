@@ -5,10 +5,12 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, ensure};
-use reqwest::blocking::Client;
+use reqwest::{Url, blocking::Client, redirect::Policy};
 use tempfile::NamedTempFile;
 
 use sha2::{Digest, Sha256};
+
+use crate::system::http::{self, DynamicClientCache};
 
 use super::assets_libs::{
     check_cancelled, download_client, extend_url, fetch_json, get, read_json_file, segment,
@@ -16,8 +18,8 @@ use super::assets_libs::{
 };
 use super::library_order;
 use super::models::{
-    Argument, Arguments, LiteLoaderManifest, Loader, LoaderProfile, LoaderVersionEntry,
-    LoaderVersionInfo, MavenLibrary, Version, VersionDetails, VersionManifest,
+    Argument, Arguments, LiteLoaderManifest, LoaderProfile, LoaderVersionEntry,
+    LoaderVersionInfo, MavenLibrary, MinecraftLoader, Version, VersionDetails, VersionManifest,
 };
 use super::{MANIFEST_FRESHNESS, METADATA_LIMIT};
 
@@ -124,8 +126,7 @@ pub(super) fn neoforge_version_matches(neo_ver: &str, mc_ver: &str) -> bool {
 
 fn direct_neoforge_version_infos(minecraft_version: &str) -> Result<Vec<LoaderVersionInfo>> {
     let url = crate::build_config::endpoints::neoforge_maven_metadata();
-    let body = get(&download_client()?, &url)?.text()?;
-    let mut versions = parse_maven_metadata_versions(&body);
+    let mut versions = fetch_maven_versions(&download_client()?, &url)?;
     versions.retain(|v| neoforge_version_matches(v, minecraft_version));
     versions.sort_by(|a, b| library_order::compare_versions(b, a));
     let mut seen = HashSet::new();
@@ -175,12 +176,12 @@ pub(super) fn filter_forge_versions(
 
 fn direct_forge_version_infos(minecraft_version: &str) -> Result<Vec<LoaderVersionInfo>> {
     use super::models::ForgePromotions;
+    let client = download_client()?;
     let maven_url = crate::build_config::endpoints::forge_maven_metadata();
-    let body = get(&download_client()?, &maven_url)?.text()?;
-    let raw_versions = parse_maven_metadata_versions(&body);
+    let raw_versions = fetch_maven_versions(&client, &maven_url)?;
 
     let promo_url = crate::build_config::endpoints::forge_promotions();
-    let recommended = fetch_json::<ForgePromotions>(&download_client()?, &promo_url)
+    let recommended = fetch_json::<ForgePromotions>(&client, &promo_url)
         .ok()
         .and_then(|p| p.promos.get(&format!("{minecraft_version}-recommended")).cloned());
 
@@ -194,6 +195,11 @@ fn direct_forge_version_infos(minecraft_version: &str) -> Result<Vec<LoaderVersi
             kind: String::new(),
         })
         .collect())
+}
+
+fn fetch_maven_versions(client: &Client, url: &str) -> Result<Vec<String>> {
+    let bytes = http::read_limited_bytes(get(client, url)?, METADATA_LIMIT, None)?;
+    Ok(parse_maven_metadata_versions(&String::from_utf8_lossy(&bytes)))
 }
 
 fn parse_liteloader_timestamp(value: Option<&serde_json::Value>) -> String {
@@ -469,7 +475,7 @@ pub(super) fn launch_manifest(
 pub(super) fn read_loader_profile(
     client: &Client,
     root: &Path,
-    loader: Loader,
+    loader: MinecraftLoader,
     game_version: &str,
     loader_version: &str,
     cancelled: &AtomicBool,
@@ -562,24 +568,26 @@ pub(super) fn read_liteloader_profile(
     check_cancelled(cancelled)?;
     let game_version = segment(game_version)?;
     let loader_version = segment(loader_version)?;
+    let uid = MinecraftLoader::LiteLoader.uid();
 
     let cache_path = root
         .join("loader-profiles")
-        .join("com.mumfrey.liteloader")
+        .join(uid)
         .join(game_version)
         .join(format!("{loader_version}.json"));
 
     let fetch_verified_profile = || -> Result<serde_json::Value> {
         let meta_base = crate::build_config::endpoints::meta_base();
-        let meta_base = reqwest::Url::parse(&format!("{}/", meta_base.trim_end_matches('/')))?;
-        let index_url = meta_base.join("com.mumfrey.liteloader/index.json")?;
-        let comp_url = meta_base.join(&format!("com.mumfrey.liteloader/{loader_version}.json"))?;
-
-        let index_resp = get(client, index_url.as_ref())?;
-        let index_bytes =
-            crate::system::http::read_limited_bytes(index_resp, METADATA_LIMIT, Some(cancelled))?;
+        let index_url = extend_url(&meta_base, [uid, "index.json"])?;
+        let comp_name = format!("{loader_version}.json");
+        let comp_url = extend_url(&meta_base, [uid, &comp_name])?;
+        let index_bytes = read_liteloader_metadata(&index_url, cancelled)?;
         let index: crate::meta::MetaIndex = serde_json::from_slice(&index_bytes)
             .context("Parse Prism LiteLoader metadata index")?;
+        ensure!(
+            index.uid == uid && index.format_version == 1,
+            "Unexpected Prism LiteLoader metadata index identity"
+        );
         let entry = index
             .versions
             .iter()
@@ -591,9 +599,7 @@ pub(super) fn read_liteloader_profile(
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .context("LiteLoader metadata entry has no SHA-256 digest")?;
 
-        let comp_resp = get(client, comp_url.as_ref())?;
-        let comp_bytes =
-            crate::system::http::read_limited_bytes(comp_resp, METADATA_LIMIT, Some(cancelled))?;
+        let comp_bytes = read_liteloader_metadata(&comp_url, cancelled)?;
         ensure!(
             format!("{:x}", Sha256::digest(&comp_bytes)).eq_ignore_ascii_case(expected_sha256),
             "LiteLoader profile failed its SHA-256 integrity check"
@@ -601,10 +607,10 @@ pub(super) fn read_liteloader_profile(
         let value: serde_json::Value = serde_json::from_slice(&comp_bytes)?;
         if let Some(parent) = cache_path.parent() {
             let _ = fs::create_dir_all(parent);
-            if let Ok(mut tmp) = NamedTempFile::new_in(parent) {
-                if tmp.write_all(&comp_bytes).is_ok() {
-                    let _ = tmp.persist(&cache_path);
-                }
+            if let Ok(mut tmp) = NamedTempFile::new_in(parent)
+                && tmp.write_all(&comp_bytes).is_ok()
+            {
+                let _ = tmp.persist(&cache_path);
             }
         }
         Ok(value)
@@ -621,14 +627,76 @@ pub(super) fn read_liteloader_profile(
         }
     };
 
-    build_liteloader_profile(client, game_version, loader_version, &raw_profile)
+    check_cancelled(cancelled)?;
+    let profile = build_liteloader_profile(game_version, loader_version, &raw_profile, || {
+        let response = get(client, &crate::build_config::endpoints::liteloader_versions()).ok()?;
+        let bytes = http::read_limited_bytes(response, METADATA_LIMIT, Some(cancelled)).ok()?;
+        let manifest = serde_json::from_slice(&bytes).ok()?;
+        liteloader_checksum(&manifest, game_version, loader_version)
+    });
+    check_cancelled(cancelled)?;
+    profile
+}
+
+fn check_liteloader_meta_origin(url: &Url) -> Result<()> {
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some("meta.prismlauncher.org")
+            && url.port_or_known_default() == Some(443)
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "Unrecognized LiteLoader metadata origin"
+    );
+    Ok(())
+}
+
+fn read_liteloader_metadata(url: &Url, cancelled: &AtomicBool) -> Result<Vec<u8>> {
+    check_cancelled(cancelled)?;
+    check_liteloader_meta_origin(url)?;
+    static CLIENT: DynamicClientCache = DynamicClientCache::new();
+    let client = CLIENT.get_or_init(|| {
+        http::client_builder(http::configured_timeout())?
+            .https_only(true)
+            .redirect(Policy::none())
+            .build()
+            .context("Initialize LiteLoader metadata downloads")
+    })?;
+    let response = client.get(url.clone()).send().context("Request LiteLoader metadata")?;
+    ensure!(
+        response.status().is_success(),
+        "LiteLoader metadata server returned HTTP {}",
+        response.status()
+    );
+    http::read_limited_bytes(response, METADATA_LIMIT, Some(cancelled))
+}
+
+fn liteloader_checksum(
+    manifest: &LiteLoaderManifest,
+    game_version: &str,
+    loader_version: &str,
+) -> Option<String> {
+    let data = manifest.versions.get(game_version)?;
+    let find_md5 = |map: &Option<HashMap<String, serde_json::Value>>| -> Option<String> {
+        let entries = map.as_ref()?;
+        for obj in entries.values().filter_map(serde_json::Value::as_object) {
+            for candidate in std::iter::once(obj).chain(obj.values().filter_map(serde_json::Value::as_object)) {
+                if candidate.get("version").and_then(serde_json::Value::as_str) == Some(loader_version)
+                    && let Some(md5) = candidate.get("md5").and_then(serde_json::Value::as_str)
+                {
+                    return Some(md5.to_owned());
+                }
+            }
+        }
+        None
+    };
+    find_md5(&data.artefacts).or_else(|| find_md5(&data.snapshots))
 }
 
 pub(super) fn build_liteloader_profile(
-    client: &Client,
     game_version: &str,
     loader_version: &str,
     raw: &serde_json::Value,
+    checksum: impl FnOnce() -> Option<String>,
 ) -> Result<LoaderProfile> {
     ensure!(
         raw["uid"].as_str() == Some("com.mumfrey.liteloader")
@@ -652,37 +720,11 @@ pub(super) fn build_liteloader_profile(
     }
     ensure!(!game_args.is_empty(), "LiteLoader metadata has no tweakers");
 
-    let md5_for_liteloader = || -> Option<String> {
-        let url = crate::build_config::endpoints::liteloader_versions();
-        let manifest: LiteLoaderManifest = fetch_json(client, &url).ok()?;
-        let data = manifest.versions.get(game_version)?;
-        let find_md5 = |map: &Option<HashMap<String, serde_json::Value>>| -> Option<String> {
-            let entries = map.as_ref()?;
-            for val in entries.values() {
-                if let Some(obj) = val.as_object() {
-                    if obj.get("version").and_then(|v| v.as_str()) == Some(loader_version)
-                        && let Some(md5) = obj.get("md5").and_then(|v| v.as_str())
-                    {
-                        return Some(md5.to_owned());
-                    }
-                    for nested in obj.values().filter_map(|v| v.as_object()) {
-                        if nested.get("version").and_then(|v| v.as_str()) == Some(loader_version)
-                            && let Some(md5) = nested.get("md5").and_then(|v| v.as_str())
-                        {
-                            return Some(md5.to_owned());
-                        }
-                    }
-                }
-            }
-            None
-        };
-        find_md5(&data.artefacts).or_else(|| find_md5(&data.snapshots))
-    };
-
     let raw_libs = raw["libraries"]
         .as_array()
         .context("LiteLoader metadata has no libraries")?;
     let mut libraries = Vec::with_capacity(raw_libs.len());
+    let mut checksum = Some(checksum);
     let mut liteloader_md5 = None;
     for entry in raw_libs {
         let name = entry["name"]
@@ -690,13 +732,15 @@ pub(super) fn build_liteloader_profile(
             .context("LiteLoader library missing Maven name")?;
         let raw_url = entry["url"].as_str().unwrap_or_default().trim();
         let (url, md5) = if name.starts_with("com.mumfrey:liteloader:") {
-            let md5 = liteloader_md5.get_or_insert_with(md5_for_liteloader).clone();
+            if let Some(find_checksum) = checksum.take() {
+                liteloader_md5 = find_checksum();
+            }
             let normalized = if raw_url.is_empty() {
                 "https://dl.liteloader.com/versions/".to_owned()
             } else {
                 raw_url.replacen("http://dl.liteloader.com/", "https://dl.liteloader.com/", 1)
             };
-            (normalized, md5)
+            (normalized, liteloader_md5.clone())
         } else if raw_url == "http://repo.liteloader.com/" || raw_url == "https://repo.liteloader.com/" {
             ("https://repo.maven.apache.org/maven2/".to_owned(), None)
         } else if raw_url.is_empty() {
@@ -728,4 +772,19 @@ pub(super) fn build_liteloader_profile(
     };
     validate_loader_profile(&profile, game_version)?;
     Ok(profile)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_the_official_liteloader_metadata_origin() -> Result<()> {
+        let index = reqwest::Url::parse(crate::meta::PRISM_META_BASE)?
+            .join("com.mumfrey.liteloader/index.json")?;
+        check_liteloader_meta_origin(&index)?;
+        assert!(!super::super::assets_libs::trusted_download(&index));
+        assert!(check_liteloader_meta_origin(&Url::parse("https://example.invalid/")?).is_err());
+        Ok(())
+    }
 }

@@ -295,7 +295,7 @@ impl Launcher {
         }
 
         let (hi_bg, hi_fg, _) = self.editor_accent_colors(ui.visuals());
-        let dark = ui.visuals().dark_mode;
+        let alt_bg = self.active_theme.active.alternate_base;
         let fallback_icon = self.artwork.glyphs.get("unknown_server").cloned();
         let linked_badge = self.artwork.glyphs.get("status-linked").cloned();
         let world_tools = self.preferences.world_tools.clone();
@@ -317,13 +317,14 @@ impl Launcher {
 
                 widgets::data_table_frame(
                     ui,
-                    "worlds_table",
-                    left_w,
-                    table_h,
-                    &cols,
+                    widgets::DataTableSpec {
+                        id_salt: "worlds_table",
+                        size: vec2(left_w, table_h),
+                        columns: &cols,
+                        empty_hint: Some("No worlds found."),
+                        row_count: sorted.len(),
+                    },
                     &mut self.editor_page_state.worlds_page.sort_col,
-                    Some("No worlds found."),
-                    sorted.len(),
                     None,
                     |ui, idx, col_widths, row_w| {
                         let world = &sorted[idx];
@@ -337,11 +338,7 @@ impl Launcher {
                         } else if row_resp.hovered() {
                             Some(ui.visuals().widgets.hovered.bg_fill)
                         } else if idx % 2 == 1 {
-                            Some(if dark {
-                                Color32::from_gray(31)
-                            } else {
-                                Color32::from_gray(244)
-                            })
+                            Some(alt_bg)
                         } else {
                             None
                         };
@@ -352,9 +349,7 @@ impl Launcher {
                             if supports_join && !is_running {
                                 double_clicked_world = Some(world.clone());
                             }
-                        } else if row_resp.clicked() {
-                            clicked_row = Some((idx, world.folder_name.clone()));
-                        } else if row_resp.secondary_clicked() && !is_sel {
+                        } else if row_resp.clicked() || (row_resp.secondary_clicked() && !is_sel) {
                             clicked_row = Some((idx, world.folder_name.clone()));
                         }
 
@@ -730,38 +725,37 @@ impl Launcher {
             }
         }
 
-        if let Some(world) = double_clicked_world.or(triggered_join) {
-            if let Some(target) = world_join_target(&world.path, supports_join) {
-                if self
-                    .accounts
-                    .iter()
-                    .any(|account| account.uuid == self.preferences.active_account)
-                {
-                    self.launch_with_target(ui.ctx(), instance.clone(), Some(target), None);
-                } else {
-                    self.show_error(anyhow::anyhow!(
-                        "Select a default account in Settings -> Accounts before joining a world."
-                    ));
-                }
+        if let Some(world) = double_clicked_world.or(triggered_join)
+            && let Some(target) = world_join_target(&world.path, supports_join)
+        {
+            if self
+                .accounts
+                .iter()
+                .any(|account| account.uuid == self.preferences.active_account)
+            {
+                self.launch_with_target(ui.ctx(), instance.clone(), Some(target), None);
+            } else {
+                self.show_error(anyhow::anyhow!(
+                    "Select a default account in Settings -> Accounts before joining a world."
+                ));
             }
         }
 
-        if triggered_add {
-            if let Some(picked) = rfd::FileDialog::new()
+        if triggered_add
+            && let Some(picked) = rfd::FileDialog::new()
                 .set_title("Select a Minecraft world zip")
                 .add_filter("Minecraft World Zip File", &["zip"])
                 .pick_file()
-            {
-                match install_world_zip(&saves_dir, &picked) {
-                    Ok(dest) => {
-                        self.editor_page_state.worlds_page.invalidate();
-                        self.flash = format!(
-                            "Imported world '{}'.",
-                            dest.file_name().and_then(|s| s.to_str()).unwrap_or("world")
-                        );
-                    }
-                    Err(err) => self.show_error(err.context("Install world zip")),
+        {
+            match install_world_zip(&saves_dir, &picked) {
+                Ok(dest) => {
+                    self.editor_page_state.worlds_page.invalidate();
+                    self.flash = format!(
+                        "Imported world '{}'.",
+                        dest.file_name().and_then(|s| s.to_str()).unwrap_or("world")
+                    );
                 }
+                Err(err) => self.show_error(err.context("Install world zip")),
             }
         }
 

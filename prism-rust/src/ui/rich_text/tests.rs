@@ -346,6 +346,21 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
     }
 
     #[test]
+    fn failed_image_is_cached_only_until_its_retry_deadline() {
+        let url = "https://example.invalid/badge.png";
+        let now = Instant::now();
+        let mut cache = LruImageCache::default();
+        cache.insert_at(url.to_owned(), ImageStatus::Failed, now);
+        assert!(matches!(cache.get_at(url, now), Some(ImageStatus::Failed)));
+        assert!(matches!(
+            cache.get_at(url, now + FAILED_IMAGE_RETRY - Duration::from_millis(1)),
+            Some(ImageStatus::Failed)
+        ));
+        assert!(cache.get_at(url, now + FAILED_IMAGE_RETRY).is_none());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
     fn worker_slot_guard_enforces_max_workers_and_releases_on_drop() {
         assert_eq!(MAX_IMAGE_WORKERS, 6);
         let mut guards = Vec::new();
@@ -375,7 +390,7 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
             <rect width="120" height="24" fill="#555555"/>
             <text x="60" y="16" fill="#ffffff" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="12" text-anchor="middle">Modrinth</text>
         </svg>"##;
-        let img = rasterize_svg_image(svg).expect("SVG badge should rasterize");
+        let img = rasterize_svg_image(svg, MAX_IMAGE_SIDE).expect("SVG badge should rasterize");
         assert_eq!(img.size, [120, 24]);
         let white_ish = img
             .pixels
@@ -386,6 +401,28 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
             white_ish > 20,
             "SVG text glyphs should paint bright pixels over the dark background (got {white_ish})"
         );
+    }
+
+    #[test]
+    fn portrait_svg_is_scaled_to_fit_the_same_texture_limit_as_a_banner() {
+        let portrait = br#"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="1600">
+            <rect width="160" height="1600" fill="red"/>
+        </svg>"#;
+        let banner = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="160">
+            <rect width="1600" height="160" fill="red"/>
+        </svg>"#;
+        assert_eq!(rasterize_svg_image(portrait, MAX_IMAGE_SIDE).unwrap().size, [120, 1200]);
+        assert_eq!(rasterize_svg_image(banner, MAX_IMAGE_SIDE).unwrap().size, [1200, 120]);
+    }
+
+    #[test]
+    fn raster_decode_scales_a_portrait_to_the_renderers_texture_limit() {
+        let image = image::RgbaImage::from_pixel(24, 192, image::Rgba([255, 0, 0, 255]));
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let texture = decode_raster_image(bytes.get_ref(), 64).unwrap();
+        assert_eq!(texture.size, [8, 64]);
+        assert_eq!(texture.pixels[0], egui::Color32::RED);
     }
 
     #[test]

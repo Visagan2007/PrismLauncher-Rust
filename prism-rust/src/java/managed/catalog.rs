@@ -1,7 +1,6 @@
-use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{Url, blocking::Client, redirect::Policy};
@@ -10,6 +9,7 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
 use crate::meta::{MetaIndex, PRISM_META_BASE};
+use crate::system::http::{self, DynamicClientCache};
 
 const COMPONENT: &str = "net.minecraft.java";
 const INDEX_LIMIT: u64 = 512 * 1024;
@@ -89,8 +89,9 @@ pub(super) fn discover(
 
 pub(super) fn read_manifest(release: &RuntimeRelease, cancelled: &AtomicBool) -> Result<Vec<u8>> {
     check_cancelled(cancelled)?;
+    let client = metadata_client()?;
     let bytes = read_metadata(
-        &metadata_client()?,
+        &client,
         &release.manifest_url,
         MANIFEST_LIMIT,
         cancelled,
@@ -227,14 +228,15 @@ fn verify_manifest(release: &RuntimeRelease, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn metadata_client() -> Result<Client> {
-    crate::system::http::client_builder(
-        crate::system::http::configured_timeout().max(Duration::from_secs(20)),
-    )?
-    .https_only(true)
-    .redirect(Policy::none())
-    .build()
-    .context("Initialize managed Java metadata downloads")
+fn metadata_client() -> Result<Arc<Client>> {
+    static CLIENT: DynamicClientCache = DynamicClientCache::new();
+    CLIENT.get_or_init(|| {
+        http::client_builder(http::configured_timeout().max(Duration::from_secs(20)))?
+            .https_only(true)
+            .redirect(Policy::none())
+            .build()
+            .context("Initialize managed Java metadata downloads")
+    })
 }
 
 fn read_metadata(

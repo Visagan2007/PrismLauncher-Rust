@@ -116,7 +116,7 @@ fn parse_servers_nbt(bytes: &[u8]) -> Result<ServersFile> {
 
     let mut file = ServersFile::default();
     let mut seen_servers = false;
-    while let Some((tag, name, raw_entry)) = reader.next_named_tag(bytes)? {
+    while let Some((tag, name, raw_entry)) = reader.next_named_tag()? {
         if name == "servers" && !seen_servers {
             seen_servers = true;
             ensure!(tag == TAG_LIST, "Expected 'servers' to be an NBT list");
@@ -124,7 +124,7 @@ fn parse_servers_nbt(bytes: &[u8]) -> Result<ServersFile> {
             let count = reader.i32_len()?;
             if elem_type == TAG_COMPOUND && count > 0 {
                 for _ in 0..count {
-                    file.servers.push(parse_server_compound(&mut reader, bytes)?);
+                    file.servers.push(parse_server_compound(&mut reader)?);
                 }
             } else if elem_type != TAG_END && count > 0 {
                 for _ in 0..count {
@@ -133,16 +133,16 @@ fn parse_servers_nbt(bytes: &[u8]) -> Result<ServersFile> {
             }
         } else {
             reader.skip_payload(tag, 1)?;
-            let end = bytes.len() - reader.buf.len();
-            file.extra_root_tags.extend_from_slice(&bytes[raw_entry..end]);
+            let size = raw_entry.len() - reader.buf.len();
+            file.extra_root_tags.extend_from_slice(&raw_entry[..size]);
         }
     }
     Ok(file)
 }
 
-fn parse_server_compound(reader: &mut NbtReader<'_>, full: &[u8]) -> Result<ServerEntry> {
+fn parse_server_compound(reader: &mut NbtReader<'_>) -> Result<ServerEntry> {
     let mut entry = ServerEntry::default();
-    while let Some((tag, name, raw_start)) = reader.next_named_tag(full)? {
+    while let Some((tag, name, raw_entry)) = reader.next_named_tag()? {
         match (name, tag) {
             ("name", TAG_STRING) => entry.name = reader.string()?.to_owned(),
             ("ip", TAG_STRING) => entry.ip = reader.string()?.to_owned(),
@@ -160,8 +160,8 @@ fn parse_server_compound(reader: &mut NbtReader<'_>, full: &[u8]) -> Result<Serv
             }
             _ => {
                 reader.skip_payload(tag, 2)?;
-                let end = full.len() - reader.buf.len();
-                entry.extra_tags.extend_from_slice(&full[raw_start..end]);
+                let size = raw_entry.len() - reader.buf.len();
+                entry.extra_tags.extend_from_slice(&raw_entry[..size]);
             }
         }
     }
@@ -171,38 +171,38 @@ fn parse_server_compound(reader: &mut NbtReader<'_>, full: &[u8]) -> Result<Serv
 fn encode_servers_nbt(file: &ServersFile) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(512);
     out.push(TAG_COMPOUND);
-    write_string_bytes(&mut out, "");
+    write_string_bytes(&mut out, "")?;
 
     out.push(TAG_LIST);
-    write_string_bytes(&mut out, "servers");
+    write_string_bytes(&mut out, "servers")?;
     out.push(TAG_COMPOUND);
     let count = i32::try_from(file.servers.len()).context("Too many servers")?;
     out.extend_from_slice(&count.to_be_bytes());
 
     for server in &file.servers {
         out.push(TAG_STRING);
-        write_string_bytes(&mut out, "name");
-        write_string_bytes(&mut out, &server.name);
+        write_string_bytes(&mut out, "name")?;
+        write_string_bytes(&mut out, &server.name)?;
 
         out.push(TAG_STRING);
-        write_string_bytes(&mut out, "ip");
-        write_string_bytes(&mut out, &server.ip);
+        write_string_bytes(&mut out, "ip")?;
+        write_string_bytes(&mut out, &server.ip)?;
 
         if let Some(icon) = &server.icon {
             out.push(TAG_STRING);
-            write_string_bytes(&mut out, "icon");
-            write_string_bytes(&mut out, icon);
+            write_string_bytes(&mut out, "icon")?;
+            write_string_bytes(&mut out, icon)?;
         }
         match server.accept_textures {
             AcceptTextures::Ask => {}
             AcceptTextures::Always => {
                 out.push(TAG_BYTE);
-                write_string_bytes(&mut out, "acceptTextures");
+                write_string_bytes(&mut out, "acceptTextures")?;
                 out.push(1);
             }
             AcceptTextures::Never => {
                 out.push(TAG_BYTE);
-                write_string_bytes(&mut out, "acceptTextures");
+                write_string_bytes(&mut out, "acceptTextures")?;
                 out.push(0);
             }
         }
@@ -215,11 +215,11 @@ fn encode_servers_nbt(file: &ServersFile) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn write_string_bytes(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+fn write_string_bytes(out: &mut Vec<u8>, s: &str) -> Result<()> {
+    let len = u16::try_from(s.len()).context("Server entry exceeds the maximum NBT string length")?;
     out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(&bytes[..usize::from(len)]);
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 
 struct NbtReader<'a> {
@@ -256,8 +256,8 @@ impl<'a> NbtReader<'a> {
         Ok(std::str::from_utf8(raw).unwrap_or(""))
     }
 
-    fn next_named_tag(&mut self, full: &[u8]) -> Result<Option<(u8, &'a str, usize)>> {
-        let start = full.len() - self.buf.len();
+    fn next_named_tag(&mut self) -> Result<Option<(u8, &'a str, &'a [u8])>> {
+        let start = self.buf;
         let tag = self.u8()?;
         if tag == TAG_END {
             return Ok(None);
@@ -307,7 +307,7 @@ impl<'a> NbtReader<'a> {
                 }
             }
             TAG_COMPOUND => {
-                while let Some((child_tag, _, _)) = self.next_named_tag(&[])? {
+                while let Some((child_tag, _, _)) = self.next_named_tag()? {
                     self.skip_payload(child_tag, depth + 1)?;
                 }
             }
@@ -342,17 +342,14 @@ fn decode_base64_relaxed(input: &str) -> Option<Vec<u8>> {
         };
         vals.push(val);
     }
-    if vals.len() % 4 != 0 || pad > 2 {
+    let (chunks, remainder) = vals.as_chunks::<4>();
+    if !remainder.is_empty() || pad > 2 {
         return None;
     }
-    let mut out = Vec::with_capacity(vals.len() / 4 * 3);
-    let chunks = vals.chunks_exact(4);
     let total_chunks = chunks.len();
-    for (idx, c) in chunks.enumerate() {
-        let word = (u32::from(c[0]) << 18)
-            | (u32::from(c[1]) << 12)
-            | (u32::from(c[2]) << 6)
-            | u32::from(c[3]);
+    let mut out = Vec::with_capacity(total_chunks * 3);
+    for (idx, &[a, b, c, d]) in chunks.iter().enumerate() {
+        let word = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
         out.push(((word >> 16) & 0xFF) as u8);
         let is_last = idx + 1 == total_chunks;
         if !(is_last && pad >= 2) {
@@ -377,7 +374,7 @@ mod tests {
 
         let mut extra = Vec::new();
         extra.push(TAG_BYTE);
-        write_string_bytes(&mut extra, "hidden");
+        write_string_bytes(&mut extra, "hidden")?;
         extra.push(1);
 
         let file = ServersFile {
@@ -410,6 +407,45 @@ mod tests {
         save_servers_dat(&path, &file)?;
         let reloaded = load_servers_dat(&path)?;
         assert_eq!(reloaded, file);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_nested_extension_metadata_and_unicode() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("servers.dat");
+        let mut display = vec![TAG_COMPOUND];
+        write_string_bytes(&mut display, "display")?;
+        display.push(TAG_STRING);
+        write_string_bytes(&mut display, "alias")?;
+        write_string_bytes(&mut display, "München 世界")?;
+        display.push(TAG_END);
+        let mut entry = ServerEntry::new("Café", "localhost");
+        entry.extra_tags = display.clone();
+        let servers = ServersFile {
+            servers: vec![entry],
+            extra_root_tags: display,
+        };
+
+        save_servers_dat(&path, &servers)?;
+        assert_eq!(load_servers_dat(&path)?, servers);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_names_leave_the_previous_servers_file_intact() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("servers.dat");
+        let mut servers = ServersFile {
+            servers: vec![ServerEntry::new("Café", "localhost")],
+            ..ServersFile::default()
+        };
+        save_servers_dat(&path, &servers)?;
+        let original = fs::read(&path)?;
+
+        servers.servers[0].name = "é".repeat(32_768);
+        assert!(save_servers_dat(&path, &servers).is_err());
+        assert_eq!(fs::read(&path)?, original);
         Ok(())
     }
 

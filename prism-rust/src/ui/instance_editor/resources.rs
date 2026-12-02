@@ -237,7 +237,7 @@ struct ExportModListModal {
 
 impl ExportModListModal {
     fn new(instance_name: String, mut entries: Vec<ResourceEntry>) -> Self {
-        entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
         let mut dlg = Self {
             instance_name,
             entries,
@@ -694,8 +694,9 @@ impl Launcher {
             }
         }
 
-        let (hi_bg, hi_fg, cb_fill) = self.editor_accent_colors(ui.visuals());
-        let win11_ticks = ui.visuals().dark_mode && self.uses_win11_palette();
+        let (_hi_bg, _hi_fg, cb_fill) = self.editor_accent_colors(ui.visuals());
+        let hi_bg = _hi_bg;
+        let hi_fg = _hi_fg;
 
         let mut resized_column = None;
         let mut hidden_cols_dirty = false;
@@ -747,19 +748,20 @@ impl Launcher {
 
                 let row_h = if show_images { 38.0_f32 } else { 22.0_f32 };
                 let selected_set = &self.editor_page_state.resource_page.selected_paths;
-                let dark = ui.visuals().dark_mode;
+                let alt_bg = self.active_theme.active.alternate_base;
 
                 table_drop_rect = Some(egui::Rect::from_min_size(ui.next_widget_position(), vec2(left_w, table_h)));
                 let table_id = format!("res_table_{}_{}", kind.id(), folder.display());
                 resized_column = widgets::data_table_frame(
                     ui,
-                    &table_id,
-                    left_w,
-                    table_h,
-                    &table_cols,
+                    widgets::DataTableSpec {
+                        id_salt: &table_id,
+                        size: vec2(left_w, table_h),
+                        columns: &table_cols,
+                        empty_hint: Some("No items found."),
+                        row_count: visible_indices.len(),
+                    },
                     &mut self.editor_page_state.resource_page.sort_col,
-                    Some("No items found."),
-                    visible_indices.len(),
                     Some(&mut header_menu_cb),
                     |ui, vis_pos, col_widths, row_w| {
                         let entry_idx = visible_indices[vis_pos];
@@ -783,11 +785,7 @@ impl Launcher {
                         } else if row_resp.hovered() {
                             Some(ui.visuals().widgets.hovered.bg_fill)
                         } else if vis_pos % 2 == 1 {
-                            Some(if dark {
-                                Color32::from_gray(31)
-                            } else {
-                                Color32::from_gray(244)
-                            })
+                            Some(alt_bg)
                         } else {
                             None
                         };
@@ -846,10 +844,10 @@ impl Launcher {
                                             egui::Stroke::new(1.0_f32, cb_fill),
                                             egui::StrokeKind::Inside,
                                         );
-                                        let tick_col = if win11_ticks {
+                                        let tick_col = if crate::ui::theme::rainbow::luma(cb_fill) > 0.35 {
                                             Color32::BLACK
                                         } else {
-                                            hi_fg
+                                            Color32::WHITE
                                         };
                                         painter.line_segment(
                                             [cb_rect.left_top() + vec2(3.0, 7.0), cb_rect.left_top() + vec2(5.8, 10.0)],
@@ -2380,9 +2378,208 @@ fn resource_counts(total: usize, enabled: usize, search_results: Option<usize>, 
     }
 }
 
+fn build_required_by_map(entries: &[ResourceEntry]) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for entry in entries {
+        for req in &entry.requires_ids {
+            map.entry(req.clone()).or_default().push(entry.name.clone());
+        }
+    }
+    map
+}
+
+fn format_column_value(
+    entry: &ResourceEntry,
+    kind: ResourceKind,
+    col: ResourceColumn,
+    required_by: &HashMap<String, Vec<String>>,
+) -> String {
+    match col {
+        ResourceColumn::Active => String::new(),
+        ResourceColumn::Name => entry.name.clone(),
+        ResourceColumn::Version => entry.effective_version().to_owned(),
+        ResourceColumn::PackFormat => entry.formatted_pack_format(kind),
+        ResourceColumn::LastModified => entry.modified.clone(),
+        ResourceColumn::Provider => entry
+            .meta
+            .as_ref()
+            .map(|m| m.provider_display().to_owned())
+            .unwrap_or_else(|| "Unknown".to_owned()),
+        ResourceColumn::Size => format_byte_size(entry.size_bytes),
+        ResourceColumn::Side => entry
+            .meta
+            .as_ref()
+            .map(|m| capitalize_first(&m.side))
+            .unwrap_or_default(),
+        ResourceColumn::Loaders => entry
+            .meta
+            .as_ref()
+            .map(|m| m.loaders.join(", "))
+            .unwrap_or_default(),
+        ResourceColumn::MinecraftVersions => entry
+            .meta
+            .as_ref()
+            .map(|m| m.mc_versions.join(", "))
+            .unwrap_or_default(),
+        ResourceColumn::ReleaseType => entry
+            .meta
+            .as_ref()
+            .map(|m| capitalize_first(&m.release_type))
+            .unwrap_or_default(),
+        ResourceColumn::Requires => {
+            if entry.requires_ids.is_empty() {
+                String::new()
+            } else {
+                entry.requires_ids.len().to_string()
+            }
+        }
+        ResourceColumn::RequiredBy => {
+            let count = required_by
+                .get(&entry.internal_id)
+                .map_or(entry.required_by_count, Vec::len);
+            if count == 0 {
+                String::new()
+            } else {
+                count.to_string()
+            }
+        }
+        ResourceColumn::FileName => entry.file_name.clone(),
+    }
+}
+
+fn compare_resource_entries(
+    a: &ResourceEntry,
+    b: &ResourceEntry,
+    kind: ResourceKind,
+    col: ResourceColumn,
+    required_by: &HashMap<String, Vec<String>>,
+) -> std::cmp::Ordering {
+    match col {
+        ResourceColumn::Active => a.enabled.cmp(&b.enabled),
+        ResourceColumn::LastModified => a.modified_epoch.cmp(&b.modified_epoch),
+        ResourceColumn::Size => a.size_bytes.cmp(&b.size_bytes),
+        ResourceColumn::Requires => a.requires_ids.len().cmp(&b.requires_ids.len()),
+        ResourceColumn::RequiredBy => {
+            let ca = required_by.get(&a.internal_id).map_or(0, Vec::len);
+            let cb = required_by.get(&b.internal_id).map_or(0, Vec::len);
+            ca.cmp(&cb)
+        }
+        _ => {
+            let va = format_column_value(a, kind, col, required_by).to_lowercase();
+            let vb = format_column_value(b, kind, col, required_by).to_lowercase();
+            va.cmp(&vb)
+        }
+    }
+    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+}
+
+fn paint_cell_text(ui: &Ui, cell_rect: egui::Rect, x: f32, text: &str, color: Color32) {
+    if text.is_empty() {
+        return;
+    }
+    let max_w = (cell_rect.right() - x - 4.0).max(8.0);
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat::simple(egui::FontId::proportional(12.0), color),
+    );
+    job.wrap = egui::epaint::text::TextWrapping {
+        max_width: max_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    ui.painter().with_clip_rect(cell_rect).galley(
+        pos2(x, cell_rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+}
+
+fn resource_info_frame(entry: &ResourceEntry) -> widgets::InfoFrameContent {
+    widgets::InfoFrameContent {
+        name: entry.name.clone(),
+        homepage: entry.effective_homepage(),
+        authors: entry.authors.clone(),
+        description: entry.description.clone(),
+        issue_tracker: entry.issue_tracker.clone(),
+        licenses: entry
+            .licenses
+            .iter()
+            .map(|l| (l.clone(), String::new(), String::new()))
+            .collect(),
+        icon: None,
+    }
+}
+
+fn decode_icon_texture(
+    ctx: &Context,
+    path: &Path,
+    png_bytes: &[u8],
+) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(png_bytes).ok()?.to_rgba8();
+    let thumb = image::imageops::thumbnail(&img, 48, 48);
+    let size = [thumb.width() as usize, thumb.height() as usize];
+    let cimg = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+    Some(ctx.load_texture(
+        format!("res_icon_{}", path.display()),
+        cimg,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if (bytes as f64) >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else if (bytes as f64) >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_pack_tab_uses_the_instances_relative_folder() -> Result<()> {
+        use crate::instances::config_overrides::InstanceAllSettings;
+
+        let profile = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(profile.path().into())?;
+        let instance = store.create("Custom Data Packs", "", "1.21.1", "grass")?;
+        let settings = InstanceAllSettings {
+            global_datapacks_enabled: true,
+            global_datapacks_path: "shared-packs".into(),
+            ..Default::default()
+        };
+        settings.write_to_instance(&store, &instance)?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                launcher.editor_resources_tab(ui, &instance, ResourceKind::DataPacks, None, 800.0, 600.0);
+            });
+        });
+        let expected = instance.game_dir().join("shared-packs");
+        assert_eq!(
+            launcher.editor_page_state.resource_page.cached_key,
+            Some((expected, ResourceKind::DataPacks)),
+        );
+        Ok(())
+    }
 
     #[test]
     fn mod_toggle_plan_walks_past_unchanged_dependencies_and_never_repeats_selected_entries() -> Result<()> {
@@ -2597,176 +2794,5 @@ mod tests {
             );
         }
         Ok(())
-    }
-}
-
-fn build_required_by_map(entries: &[ResourceEntry]) -> HashMap<String, Vec<String>> {
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    for entry in entries {
-        for req in &entry.requires_ids {
-            map.entry(req.clone()).or_default().push(entry.name.clone());
-        }
-    }
-    map
-}
-
-fn format_column_value(
-    entry: &ResourceEntry,
-    kind: ResourceKind,
-    col: ResourceColumn,
-    required_by: &HashMap<String, Vec<String>>,
-) -> String {
-    match col {
-        ResourceColumn::Active => String::new(),
-        ResourceColumn::Name => entry.name.clone(),
-        ResourceColumn::Version => entry.effective_version().to_owned(),
-        ResourceColumn::PackFormat => entry.formatted_pack_format(kind),
-        ResourceColumn::LastModified => entry.modified.clone(),
-        ResourceColumn::Provider => entry
-            .meta
-            .as_ref()
-            .map(|m| m.provider_display().to_owned())
-            .unwrap_or_else(|| "Unknown".to_owned()),
-        ResourceColumn::Size => format_byte_size(entry.size_bytes),
-        ResourceColumn::Side => entry
-            .meta
-            .as_ref()
-            .map(|m| capitalize_first(&m.side))
-            .unwrap_or_default(),
-        ResourceColumn::Loaders => entry
-            .meta
-            .as_ref()
-            .map(|m| m.loaders.join(", "))
-            .unwrap_or_default(),
-        ResourceColumn::MinecraftVersions => entry
-            .meta
-            .as_ref()
-            .map(|m| m.mc_versions.join(", "))
-            .unwrap_or_default(),
-        ResourceColumn::ReleaseType => entry
-            .meta
-            .as_ref()
-            .map(|m| capitalize_first(&m.release_type))
-            .unwrap_or_default(),
-        ResourceColumn::Requires => {
-            if entry.requires_ids.is_empty() {
-                String::new()
-            } else {
-                entry.requires_ids.len().to_string()
-            }
-        }
-        ResourceColumn::RequiredBy => {
-            let count = required_by
-                .get(&entry.internal_id)
-                .map_or(entry.required_by_count, Vec::len);
-            if count == 0 {
-                String::new()
-            } else {
-                count.to_string()
-            }
-        }
-        ResourceColumn::FileName => entry.file_name.clone(),
-    }
-}
-
-fn compare_resource_entries(
-    a: &ResourceEntry,
-    b: &ResourceEntry,
-    kind: ResourceKind,
-    col: ResourceColumn,
-    required_by: &HashMap<String, Vec<String>>,
-) -> std::cmp::Ordering {
-    match col {
-        ResourceColumn::Active => a.enabled.cmp(&b.enabled),
-        ResourceColumn::LastModified => a.modified_epoch.cmp(&b.modified_epoch),
-        ResourceColumn::Size => a.size_bytes.cmp(&b.size_bytes),
-        ResourceColumn::Requires => a.requires_ids.len().cmp(&b.requires_ids.len()),
-        ResourceColumn::RequiredBy => {
-            let ca = required_by.get(&a.internal_id).map_or(0, Vec::len);
-            let cb = required_by.get(&b.internal_id).map_or(0, Vec::len);
-            ca.cmp(&cb)
-        }
-        _ => {
-            let va = format_column_value(a, kind, col, required_by).to_lowercase();
-            let vb = format_column_value(b, kind, col, required_by).to_lowercase();
-            va.cmp(&vb)
-        }
-    }
-    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-}
-
-fn paint_cell_text(ui: &Ui, cell_rect: egui::Rect, x: f32, text: &str, color: Color32) {
-    if text.is_empty() {
-        return;
-    }
-    let max_w = (cell_rect.right() - x - 4.0).max(8.0);
-    let mut job = egui::text::LayoutJob::single_section(
-        text.to_owned(),
-        egui::TextFormat::simple(egui::FontId::proportional(12.0), color),
-    );
-    job.wrap = egui::epaint::text::TextWrapping {
-        max_width: max_w,
-        max_rows: 1,
-        break_anywhere: true,
-        overflow_character: Some('…'),
-    };
-    let galley = ui.painter().layout_job(job);
-    ui.painter().with_clip_rect(cell_rect).galley(
-        pos2(x, cell_rect.center().y - galley.size().y * 0.5),
-        galley,
-        color,
-    );
-}
-
-fn resource_info_frame(entry: &ResourceEntry) -> widgets::InfoFrameContent {
-    widgets::InfoFrameContent {
-        name: entry.name.clone(),
-        homepage: entry.effective_homepage(),
-        authors: entry.authors.clone(),
-        description: entry.description.clone(),
-        issue_tracker: entry.issue_tracker.clone(),
-        licenses: entry
-            .licenses
-            .iter()
-            .map(|l| (l.clone(), String::new(), String::new()))
-            .collect(),
-        icon: None,
-    }
-}
-
-fn decode_icon_texture(
-    ctx: &Context,
-    path: &Path,
-    png_bytes: &[u8],
-) -> Option<egui::TextureHandle> {
-    let img = image::load_from_memory(png_bytes).ok()?.to_rgba8();
-    let thumb = image::imageops::thumbnail(&img, 48, 48);
-    let size = [thumb.width() as usize, thumb.height() as usize];
-    let cimg = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
-    Some(ctx.load_texture(
-        format!("res_icon_{}", path.display()),
-        cimg,
-        egui::TextureOptions::LINEAR,
-    ))
-}
-
-fn format_byte_size(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    if (bytes as f64) >= MIB {
-        format!("{:.1} MiB", bytes as f64 / MIB)
-    } else if (bytes as f64) >= KIB {
-        format!("{:.1} KiB", bytes as f64 / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-
-fn capitalize_first(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
-        None => String::new(),
     }
 }

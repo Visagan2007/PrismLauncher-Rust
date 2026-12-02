@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use eframe::egui::{
-    self, AboveOrBelow, Color32, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui,
+    self, AboveOrBelow, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui,
     pos2, vec2,
 };
 
@@ -437,15 +437,10 @@ pub(super) fn legacy_tab_button(ui: &mut Ui, selected: bool, label: &str) -> Res
     let size = vec2(galley.size().x + 20.0, 24.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
-        let (base_bg, _) = super::Launcher::prism_base_colors(ui.visuals());
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
         let painter = ui.painter();
         if selected {
-            let fill = if ui.visuals().dark_mode {
-                Color32::from_rgb(44, 44, 44)
-            } else {
-                base_bg
-            };
+            let fill = super::theme::ResolvedTheme::from_ctx(ui.ctx()).button_hover_fill();
             painter.rect_filled(rect, 2.0, fill);
             painter.rect_stroke(rect, 2.0, border, StrokeKind::Inside);
         } else {
