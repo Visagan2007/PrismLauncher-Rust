@@ -14,6 +14,312 @@ pub(super) const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
 pub(super) const MAX_VIEWED_LOG_BYTES: u64 = 12 * 1024 * 1024;
 /// Upper bound on cached custom instance-icon textures.
 pub(super) const MAX_CUSTOM_ICONS: usize = 1024;
+/// Minimum delay between background resource folder validation on tab re-open.
+pub(super) const RESOURCE_BG_REVALIDATE_AGE: Duration = Duration::from_secs(5);
+const MAX_CACHED_RESOURCE_TABS: usize = 24;
+const MAX_CACHED_RESOURCE_ICONS: usize = 2048;
+const MAX_CACHED_WORLD_TABS: usize = 8;
+const MAX_CACHED_WORLD_ICONS: usize = 256;
+const MAX_CACHED_SCREENSHOT_TABS: usize = 12;
+const MAX_CACHED_SCREENSHOT_THUMBS: usize = 512;
+const MAX_CACHED_INSTANCE_TABS: usize = 16;
+
+#[derive(Clone, Hash, Eq, PartialEq)]
+pub(super) struct ResourceIconKey {
+    pub(super) folder: PathBuf,
+    pub(super) base_name_lower: String,
+    pub(super) modified_epoch: u64,
+    pub(super) size_bytes: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedResourceTab {
+    pub(super) entries: Arc<Vec<crate::instances::resources::ResourceEntry>>,
+    pub(super) records: Arc<Vec<crate::instances::resources::CachedResourceRecord>>,
+    pub(super) symlink_paths: Arc<HashSet<PathBuf>>,
+    pub(super) scan_error: Option<String>,
+    pub(super) last_checked: Instant,
+    pub(super) dirty: bool,
+    pub(super) has_unresolved: bool,
+    pub(super) in_flight_request: Option<u64>,
+    pub(super) scan_count: usize,
+    pub(super) last_parsed_count: usize,
+    pub(super) last_cached_count: usize,
+    pub(super) revision: u64,
+}
+
+#[derive(Clone, Hash, Eq, PartialEq)]
+pub(in crate::ui) struct WorldIconKey {
+    pub(in crate::ui) world_path: PathBuf,
+    pub(in crate::ui) modified_secs: u64,
+    pub(in crate::ui) modified_nanos: u32,
+    pub(in crate::ui) size_bytes: u64,
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct CachedWorldsTab {
+    pub(in crate::ui) worlds: Arc<Vec<crate::worlds::WorldInfo>>,
+    pub(crate) records: Arc<Vec<crate::worlds::CachedWorldRecord>>,
+    pub(in crate::ui) scan_error: Option<String>,
+    pub(in crate::ui) last_checked: Instant,
+    pub(in crate::ui) dirty: bool,
+    pub(in crate::ui) force_full: bool,
+    pub(in crate::ui) in_flight_request: Option<u64>,
+    pub(in crate::ui) scan_count: usize,
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct CachedScreenshotEntry {
+    pub(in crate::ui) path: PathBuf,
+    pub(in crate::ui) stem: String,
+    pub(in crate::ui) modified: std::time::SystemTime,
+    pub(in crate::ui) size_bytes: u64,
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct CachedScreenshotsTab {
+    pub(in crate::ui) entries: Arc<Vec<CachedScreenshotEntry>>,
+    pub(in crate::ui) scan_error: Option<String>,
+    pub(in crate::ui) dir_stamp: (u64, u32),
+    pub(in crate::ui) dirty: bool,
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct CachedInstanceTraitsEntry {
+    pub(in crate::ui) mmc_pack_stamp: (u64, u32, u64),
+    pub(in crate::ui) instance_cfg_stamp: (u64, u32, u64),
+    pub(in crate::ui) has_nilmods_dir: bool,
+    pub(in crate::ui) has_forge: bool,
+    pub(in crate::ui) mc_pre_1_6: bool,
+    pub(in crate::ui) global_data_packs: bool,
+    pub(in crate::ui) has_texturepacks_trait: bool,
+    pub(in crate::ui) has_no_texturepacks_trait: bool,
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct CachedLogFileEntry {
+    pub(in crate::ui) path: PathBuf,
+    pub(in crate::ui) display: String,
+    pub(in crate::ui) modified: std::time::SystemTime,
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct CachedOtherLogsEntry {
+    pub(in crate::ui) dir_stamps: [(u64, u32); 3],
+    pub(in crate::ui) files: Arc<Vec<CachedLogFileEntry>>,
+    pub(in crate::ui) dirty: bool,
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct CachedVersionComponentsEntry {
+    pub(in crate::ui) mmc_pack_stamp: (u64, u32, u64),
+    pub(in crate::ui) patches_dir_stamp: (u64, u32),
+    pub(in crate::ui) comps: Arc<Vec<crate::instances::components::ProfileComponent>>,
+    pub(in crate::ui) error: Option<String>,
+    pub(in crate::ui) dirty: bool,
+}
+
+#[derive(Default)]
+pub(in crate::ui) struct CachedInstanceTabs {
+    pub(in crate::ui) traits: Option<CachedInstanceTraitsEntry>,
+    pub(in crate::ui) other_logs: Option<CachedOtherLogsEntry>,
+    pub(in crate::ui) version_components: Option<CachedVersionComponentsEntry>,
+}
+
+#[derive(Default)]
+pub(in crate::ui) struct EditorTabCaches {
+    pub(in crate::ui) resources:
+        HashMap<(PathBuf, crate::instances::resources::ResourceKind), CachedResourceTab>,
+    pub(super) resource_lru: VecDeque<(PathBuf, crate::instances::resources::ResourceKind)>,
+    pub(in crate::ui) resource_icons: HashMap<ResourceIconKey, egui::TextureHandle>,
+    pub(super) resource_icon_lru: VecDeque<ResourceIconKey>,
+    pub(super) failed_resource_icons: HashSet<ResourceIconKey>,
+    pub(in crate::ui) worlds: HashMap<PathBuf, CachedWorldsTab>,
+    pub(super) world_lru: VecDeque<PathBuf>,
+    pub(in crate::ui) world_icons: HashMap<WorldIconKey, Option<egui::TextureHandle>>,
+    pub(super) world_icon_lru: VecDeque<WorldIconKey>,
+    pub(in crate::ui) screenshots: HashMap<PathBuf, CachedScreenshotsTab>,
+    pub(super) screenshot_lru: VecDeque<PathBuf>,
+    pub(in crate::ui) screenshot_thumbs: HashMap<(PathBuf, u64, u32, u64), egui::TextureHandle>,
+    pub(super) screenshot_thumb_lru: VecDeque<(PathBuf, u64, u32, u64)>,
+    instance_tabs: HashMap<PathBuf, CachedInstanceTabs>,
+    instance_tab_lru: VecDeque<PathBuf>,
+}
+
+impl EditorTabCaches {
+    pub(super) fn instance_tabs(&mut self, path: &Path) -> &mut CachedInstanceTabs {
+        if self.instance_tab_lru.back().map(PathBuf::as_path) == Some(path) {
+            return self.instance_tabs.get_mut(path).expect("most recent instance is cached");
+        }
+
+        self.instance_tab_lru.retain(|entry| entry.as_path() != path);
+        let path = path.to_path_buf();
+        self.instance_tab_lru.push_back(path.clone());
+        if self.instance_tab_lru.len() > MAX_CACHED_INSTANCE_TABS
+            && let Some(oldest) = self.instance_tab_lru.pop_front()
+        {
+            self.instance_tabs.remove(&oldest);
+        }
+        self.instance_tabs.entry(path).or_default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_instance_tabs(&self, path: &Path) -> bool {
+        self.instance_tabs.contains_key(path)
+    }
+
+    pub(super) fn upsert_resource_tab(
+        &mut self,
+        key: (PathBuf, crate::instances::resources::ResourceKind),
+        tab: CachedResourceTab,
+    ) {
+        self.resources.insert(key.clone(), tab);
+        if let Some(pos) = self.resource_lru.iter().position(|k| k == &key) {
+            self.resource_lru.remove(pos);
+        }
+        self.resource_lru.push_back(key);
+        while self.resources.len() > MAX_CACHED_RESOURCE_TABS {
+            if let Some(oldest) = self.resource_lru.pop_front() {
+                self.resources.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn touch_resource_tab(
+        &mut self,
+        key: &(PathBuf, crate::instances::resources::ResourceKind),
+    ) -> Option<&CachedResourceTab> {
+        if self.resources.contains_key(key) {
+            if let Some(pos) = self.resource_lru.iter().position(|k| k == key) {
+                self.resource_lru.remove(pos);
+            }
+            self.resource_lru.push_back(key.clone());
+        }
+        self.resources.get(key)
+    }
+
+    pub(super) fn mark_resource_dirty(
+        &mut self,
+        folder: &Path,
+        kind: crate::instances::resources::ResourceKind,
+    ) {
+        if let Some(tab) = self.resources.get_mut(&(folder.to_path_buf(), kind)) {
+            tab.dirty = true;
+        }
+    }
+
+    pub(super) fn mark_folder_dirty(&mut self, folder: &Path) {
+        for ((tab_folder, _), tab) in &mut self.resources {
+            if tab_folder == folder {
+                tab.dirty = true;
+            }
+        }
+    }
+
+    pub(super) fn insert_resource_icon(
+        &mut self,
+        key: ResourceIconKey,
+        tex: egui::TextureHandle,
+    ) {
+        self.failed_resource_icons.remove(&key);
+        self.resource_icons.insert(key.clone(), tex);
+        if let Some(pos) = self.resource_icon_lru.iter().position(|k| k == &key) {
+            self.resource_icon_lru.remove(pos);
+        }
+        self.resource_icon_lru.push_back(key);
+        while self.resource_icons.len() > MAX_CACHED_RESOURCE_ICONS {
+            if let Some(oldest) = self.resource_icon_lru.pop_front() {
+                self.resource_icons.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn upsert_worlds_tab(&mut self, saves_dir: PathBuf, tab: CachedWorldsTab) {
+        self.worlds.insert(saves_dir.clone(), tab);
+        if let Some(pos) = self.world_lru.iter().position(|k| k == &saves_dir) {
+            self.world_lru.remove(pos);
+        }
+        self.world_lru.push_back(saves_dir);
+        while self.worlds.len() > MAX_CACHED_WORLD_TABS {
+            if let Some(oldest) = self.world_lru.pop_front() {
+                self.worlds.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn mark_worlds_dirty(&mut self, saves_dir: &Path, force_full: bool) {
+        if let Some(tab) = self.worlds.get_mut(saves_dir) {
+            tab.dirty = true;
+            tab.force_full |= force_full;
+        }
+    }
+
+    pub(super) fn insert_world_icon(
+        &mut self,
+        key: WorldIconKey,
+        tex: Option<egui::TextureHandle>,
+    ) {
+        self.world_icons.insert(key.clone(), tex);
+        if let Some(pos) = self.world_icon_lru.iter().position(|k| k == &key) {
+            self.world_icon_lru.remove(pos);
+        }
+        self.world_icon_lru.push_back(key);
+        while self.world_icons.len() > MAX_CACHED_WORLD_ICONS {
+            if let Some(oldest) = self.world_icon_lru.pop_front() {
+                self.world_icons.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn upsert_screenshots_tab(&mut self, folder: PathBuf, tab: CachedScreenshotsTab) {
+        self.screenshots.insert(folder.clone(), tab);
+        if let Some(pos) = self.screenshot_lru.iter().position(|k| k == &folder) {
+            self.screenshot_lru.remove(pos);
+        }
+        self.screenshot_lru.push_back(folder);
+        while self.screenshots.len() > MAX_CACHED_SCREENSHOT_TABS {
+            if let Some(oldest) = self.screenshot_lru.pop_front() {
+                self.screenshots.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn mark_screenshots_dirty(&mut self, folder: &Path) {
+        if let Some(tab) = self.screenshots.get_mut(folder) {
+            tab.dirty = true;
+        }
+    }
+
+    pub(super) fn insert_screenshot_thumb(
+        &mut self,
+        key: (PathBuf, u64, u32, u64),
+        tex: egui::TextureHandle,
+    ) {
+        self.screenshot_thumbs.insert(key.clone(), tex);
+        if let Some(pos) = self.screenshot_thumb_lru.iter().position(|k| k == &key) {
+            self.screenshot_thumb_lru.remove(pos);
+        }
+        self.screenshot_thumb_lru.push_back(key);
+        while self.screenshot_thumbs.len() > MAX_CACHED_SCREENSHOT_THUMBS {
+            if let Some(oldest) = self.screenshot_thumb_lru.pop_front() {
+                self.screenshot_thumbs.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 /// How long a directory listing or parsed `mmc-pack.json` is reused by the editor tabs.
 pub(super) const IO_CACHE_TTL: Duration = Duration::from_millis(1500);
 /// Minimum delay between repaints requested by streaming game output.
@@ -324,6 +630,17 @@ pub(super) enum Event {
     ResourceBrowser(crate::ui::resource_browser::ResourceBrowserEvent),
     ResourceUpdatesChecked(crate::ui::resource_browser::ResourceUpdateCheckEvent),
     ResourceUpdateApplied(Result<(String, Vec<String>)>),
+    ResourceTabScanned {
+        folder: PathBuf,
+        kind: crate::instances::resources::ResourceKind,
+        request_id: u64,
+        result: std::result::Result<crate::instances::resources::ResourceScanOutcome, String>,
+    },
+    WorldsScanned {
+        saves_dir: PathBuf,
+        request_id: u64,
+        result: std::result::Result<crate::worlds::WorldScanOutcome, String>,
+    },
     ModpackBrowser(BrowserEvent),
     AtlBrowser(AtlBrowserEvent),
     AtlReview(AtlReviewEvent),

@@ -1,14 +1,16 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use eframe::egui::{self, Align, Color32, Context, Layout, Margin, Sense, Ui, pos2, vec2};
 
 use super::screenshot;
+use super::state::{CachedScreenshotEntry, CachedScreenshotsTab, EditorTabCaches};
 use super::widgets;
 use super::{
-    Event, IO_CACHE_TTL, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
+    Event, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
     MessageButton, MessageButtonRole, MessageSegment, show_embedded_message_modal,
     trash_display_name,
 };
@@ -20,6 +22,23 @@ struct ScreenshotItem {
     path: PathBuf,
     stem: String,
     modified: SystemTime,
+    size_bytes: u64,
+}
+
+fn screenshot_thumb_key(item: &ScreenshotItem) -> (PathBuf, u64, u32, u64) {
+    let (secs, nanos) = item
+        .modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+    (item.path.clone(), secs, nanos, item.size_bytes)
+}
+
+fn dir_modified_stamp(folder: &Path) -> (u64, u32) {
+    fs::metadata(folder)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
 }
 
 enum ThumbState {
@@ -57,6 +76,7 @@ impl ScreenshotsPageState {
         ctx: &Context,
         path: PathBuf,
         rgba: std::result::Result<(Vec<u8>, u32, u32), String>,
+        caches: &mut EditorTabCaches,
     ) {
         match rgba {
             Ok((pixels, w, h)) if w > 0 && h > 0 => {
@@ -69,6 +89,9 @@ impl ScreenshotsPageState {
                     image,
                     egui::TextureOptions::LINEAR,
                 );
+                if let Some(item) = self.entries.iter().find(|item| item.path == path) {
+                    caches.insert_screenshot_thumb(screenshot_thumb_key(item), tex.clone());
+                }
                 self.thumbnails.insert(path, ThumbState::Ready(tex));
             }
             _ => {
@@ -99,13 +122,59 @@ impl ScreenshotsPageState {
         }
     }
 
-    fn ensure_loaded(&mut self, folder: &Path) {
-        let valid = self.folder.as_deref() == Some(folder)
-            && self.last_scan.is_some_and(|at| at.elapsed() < IO_CACHE_TTL);
-        if valid {
+    fn ensure_loaded(&mut self, folder: &Path, caches: &mut EditorTabCaches) {
+        let changed_folder = self.folder.as_deref() != Some(folder);
+        let dir_stamp = dir_modified_stamp(folder);
+
+        if let Some(cached) = caches.screenshots.get(folder).cloned()
+            && !cached.dirty
+            && self.last_scan.is_some()
+            && !changed_folder
+            && cached.dir_stamp == dir_stamp
+        {
             return;
         }
-        let changed_folder = self.folder.as_deref() != Some(folder);
+
+        if let Some(cached) = caches.screenshots.get(folder).cloned()
+            && !cached.dirty
+            && cached.dir_stamp == dir_stamp
+        {
+            let items: Vec<ScreenshotItem> = cached
+                .entries
+                .iter()
+                .map(|c| ScreenshotItem {
+                    path: c.path.clone(),
+                    stem: c.stem.clone(),
+                    modified: c.modified,
+                    size_bytes: c.size_bytes,
+                })
+                .collect();
+            self.folder = Some(folder.to_path_buf());
+            self.last_scan = Some(Instant::now());
+            self.scan_error = cached.scan_error;
+            if changed_folder {
+                self.thumbnails.clear();
+                self.inline_rename = None;
+            }
+            for item in &items {
+                if !self.thumbnails.contains_key(&item.path)
+                    && let Some(tex) = caches.screenshot_thumbs.get(&screenshot_thumb_key(item))
+                {
+                    self.thumbnails.insert(item.path.clone(), ThumbState::Ready(tex.clone()));
+                }
+            }
+            let existing: HashSet<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+            self.thumbnails.retain(|p, _| existing.contains(p));
+            self.selected_paths.retain(|p| existing.contains(p));
+            if let Some(last) = &self.last_clicked
+                && !existing.contains(last)
+            {
+                self.last_clicked = None;
+            }
+            self.entries = items;
+            return;
+        }
+
         if changed_folder {
             self.thumbnails.clear();
             self.inline_rename = None;
@@ -115,6 +184,31 @@ impl ScreenshotsPageState {
 
         match scan_screenshots(folder) {
             Ok(items) => {
+                let cached_entries: Vec<CachedScreenshotEntry> = items
+                    .iter()
+                    .map(|i| CachedScreenshotEntry {
+                        path: i.path.clone(),
+                        stem: i.stem.clone(),
+                        modified: i.modified,
+                        size_bytes: i.size_bytes,
+                    })
+                    .collect();
+                caches.upsert_screenshots_tab(
+                    folder.to_path_buf(),
+                    CachedScreenshotsTab {
+                        entries: Arc::new(cached_entries),
+                        scan_error: None,
+                        dir_stamp,
+                        dirty: false,
+                    },
+                );
+                for item in &items {
+                    if !self.thumbnails.contains_key(&item.path)
+                        && let Some(tex) = caches.screenshot_thumbs.get(&screenshot_thumb_key(item))
+                    {
+                        self.thumbnails.insert(item.path.clone(), ThumbState::Ready(tex.clone()));
+                    }
+                }
                 let existing: HashSet<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
                 self.thumbnails.retain(|p, _| existing.contains(p));
                 self.selected_paths.retain(|p| existing.contains(p));
@@ -127,8 +221,18 @@ impl ScreenshotsPageState {
                 self.scan_error = None;
             }
             Err(err) => {
+                let err_str = format!("{err:#}");
+                caches.upsert_screenshots_tab(
+                    folder.to_path_buf(),
+                    CachedScreenshotsTab {
+                        entries: Arc::default(),
+                        scan_error: Some(err_str.clone()),
+                        dir_stamp,
+                        dirty: false,
+                    },
+                );
                 self.entries.clear();
-                self.scan_error = Some(format!("{err:#}"));
+                self.scan_error = Some(err_str);
             }
         }
     }
@@ -151,8 +255,9 @@ impl Launcher {
         };
         let shots_path = game_dir.join("screenshots");
 
-        ui.ctx().request_repaint_after(IO_CACHE_TTL);
-        self.editor_page_state.screenshots_page.ensure_loaded(&shots_path);
+        self.editor_page_state
+            .screenshots_page
+            .ensure_loaded(&shots_path, &mut self.editor_tab_caches);
 
         // Enqueue thumbnail decoding for visible PNGs not yet loaded
         let to_load: Vec<PathBuf> = self
@@ -606,6 +711,7 @@ impl Launcher {
                                 state.last_clicked = Some(dest.clone());
                             }
                             state.thumbnails.remove(&path);
+                            self.editor_tab_caches.mark_screenshots_dirty(&shots_path);
                             state.invalidate();
                         }
                         Err(err) => self.show_error(err.context("Rename screenshot")),
@@ -708,6 +814,9 @@ impl Launcher {
                                 }
                                 Err(err) => self.show_error(err.into()),
                             }
+                        }
+                        if let Some(dir) = self.editor_page_state.screenshots_page.folder.as_deref() {
+                            self.editor_tab_caches.mark_screenshots_dirty(dir);
                         }
                         self.editor_page_state.screenshots_page.invalidate();
                         keep = false;
@@ -851,10 +960,12 @@ fn scan_screenshots(folder: &Path) -> anyhow::Result<Vec<ScreenshotItem>> {
             .unwrap_or_default()
             .to_owned();
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let size_bytes = meta.len();
         items.push(ScreenshotItem {
             path,
             stem,
             modified,
+            size_bytes,
         });
     }
     items.sort_by(|a, b| {

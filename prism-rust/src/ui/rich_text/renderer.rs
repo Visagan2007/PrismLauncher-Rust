@@ -54,7 +54,7 @@ pub fn render_blocks(ui: &mut Ui, blocks: &[Block]) {
                 continue;
             }
         }
-        render_block(ui, &blocks[idx]);
+        ui.push_id(idx, |ui| render_block(ui, &blocks[idx]));
         idx += 1;
     }
 }
@@ -125,7 +125,7 @@ pub fn render_block(ui: &mut Ui, block: &Block) {
         Block::List { ordered, items } => {
             ui.vertical(|ui| {
                 for (idx, item) in items.iter().enumerate() {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let bullet = if *ordered {
                             format!("{}.", idx + 1)
@@ -134,34 +134,44 @@ pub fn render_block(ui: &mut Ui, block: &Block) {
                         };
                         let bullet_color = ui.visuals().hyperlink_color;
                         ui.label(RichText::new(bullet).color(bullet_color).strong());
-                        render_spans_flow(ui, item, false);
+                        ui.vertical(|ui| {
+                            render_spans_flow(ui, item, false);
+                        });
                     });
                 }
             });
         }
         Block::Table { headers, rows } => {
-            egui::Grid::new(ui.next_auto_id())
-                .striped(true)
-                .spacing([12.0, 6.0])
+            let max_w = ui.available_width().max(60.0);
+            egui::ScrollArea::horizontal()
+                .id_salt("rich_text_table")
+                .auto_shrink([true, true])
+                .min_scrolled_width(0.0)
+                .max_width(max_w)
                 .show(ui, |ui| {
-                    if !headers.is_empty() {
-                        for header in headers {
-                            ui.horizontal(|ui| {
-                                for span in header {
-                                    ui.strong(span_text(span));
+                    egui::Grid::new("rich_text_table_grid")
+                        .striped(true)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            if !headers.is_empty() {
+                                for header in headers {
+                                    ui.horizontal(|ui| {
+                                        for span in header {
+                                            ui.strong(span_text(span));
+                                        }
+                                    });
                                 }
-                            });
-                        }
-                        ui.end_row();
-                    }
-                    for row in rows {
-                        for cell in row {
-                            ui.horizontal(|ui| {
-                                render_spans_flow(ui, cell, false);
-                            });
-                        }
-                        ui.end_row();
-                    }
+                                ui.end_row();
+                            }
+                            for row in rows {
+                                for cell in row {
+                                    ui.horizontal(|ui| {
+                                        render_spans_flow(ui, cell, false);
+                                    });
+                                }
+                                ui.end_row();
+                            }
+                        });
                 });
         }
         Block::Code { code, .. } => {
@@ -186,13 +196,15 @@ pub fn render_block(ui: &mut Ui, block: &Block) {
                 });
         }
         Block::Video { url, title } => {
+            let max_w = ui.available_width().max(60.0);
             egui::Frame::canvas(ui.style())
                 .fill(ui.visuals().extreme_bg_color)
                 .corner_radius(4)
                 .inner_margin(6)
                 .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_max_width((max_w - 14.0).max(40.0));
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("▶").color(Color32::from_rgb(230, 40, 40)).size(16.0));
                         ui.hyperlink_to(format!("{} ↗", title), url);
                     });
@@ -277,12 +289,14 @@ pub fn render_image(
         }
         ImageStatus::Loading => {
             ui.add_space(2.0);
+            let max_w = (ui.available_width() - 8.0).max(60.0);
             let add_loading = |ui: &mut Ui| {
                 egui::Frame::canvas(ui.style())
                     .fill(ui.visuals().extreme_bg_color)
                     .corner_radius(4)
                     .inner_margin(Margin { left: 8, right: 8, top: 4, bottom: 4 })
                     .show(ui, |ui| {
+                        ui.set_max_width((max_w - 18.0).max(40.0));
                         ui.horizontal(|ui| {
                             ui.spinner();
                             let label = if !alt.is_empty() {
@@ -290,7 +304,14 @@ pub fn render_image(
                             } else {
                                 "Loading image…".to_owned()
                             };
-                            ui.label(RichText::new(label).color(ui.visuals().weak_text_color()).size(11.5));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(label)
+                                        .color(ui.visuals().weak_text_color())
+                                        .size(11.5),
+                                )
+                                .truncate(),
+                            );
                         });
                     });
             };
@@ -377,7 +398,7 @@ fn render_spans_flow(ui: &mut Ui, spans: &[InlineSpan], centered: bool) {
 fn render_text_chunk(ui: &mut Ui, spans: &[InlineSpan], centered: bool) {
     let add_spans = |ui: &mut Ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing.x = 0.0;
             for span in spans {
                 match span {
                     InlineSpan::Text(t) => {

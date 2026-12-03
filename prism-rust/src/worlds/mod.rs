@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -9,7 +12,7 @@ use zip::write::SimpleFileOptions;
 
 mod nbt;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldInfo {
     pub folder_name: String,
     pub path: PathBuf,
@@ -107,47 +110,217 @@ pub fn list_worlds(instance_dir: &Path) -> Vec<WorldInfo> {
     list_worlds_in_saves(&target).unwrap_or_default()
 }
 
-pub(crate) fn list_worlds_in_saves(saves_dir: &Path) -> Result<Vec<WorldInfo>> {
+const WORLD_CACHE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WorldFolderStamp {
+    pub(crate) folder_name: String,
+    pub(crate) level_dat_secs: u64,
+    pub(crate) level_dat_nanos: u32,
+    pub(crate) folder_secs: u64,
+    pub(crate) folder_nanos: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CachedWorldRecord {
+    pub(crate) stamp: WorldFolderStamp,
+    pub(crate) info: WorldInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorldsCacheSnapshot {
+    version: u32,
+    records: Vec<CachedWorldRecord>,
+}
+
+pub(crate) struct WorldScanOutcome {
+    pub(crate) worlds: Vec<WorldInfo>,
+    pub(crate) records: Vec<CachedWorldRecord>,
+    pub(crate) parsed_count: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) cached_count: usize,
+}
+
+fn world_time_parts(meta: &fs::Metadata) -> (u64, u32) {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
+}
+
+fn worlds_cache_file(cache_root: &Path, saves_dir: &Path) -> PathBuf {
+    let mut hasher = Sha256::new();
+    let canonical = saves_dir
+        .canonicalize()
+        .unwrap_or_else(|_| saves_dir.to_path_buf());
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    cache_root.join("worlds").join(format!("{hex}.json"))
+}
+
+fn read_worlds_disk_cache(path: &Path) -> Option<WorldsCacheSnapshot> {
+    let raw = fs::read_to_string(path).ok()?;
+    let snap: WorldsCacheSnapshot = serde_json::from_str(&raw).ok()?;
+    (snap.version == WORLD_CACHE_SCHEMA_VERSION).then_some(snap)
+}
+
+fn write_worlds_disk_cache(path: &Path, snap: &WorldsCacheSnapshot) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(snap) else {
+        return;
+    };
+    if let Ok(mut tmp) = NamedTempFile::new_in(parent)
+        && tmp.write_all(&bytes).is_ok()
+    {
+        let _ = tmp.persist(path);
+    }
+}
+
+pub(crate) fn list_worlds_incremental(
+    saves_dir: &Path,
+    cache_root: Option<&Path>,
+    previous: Option<&[CachedWorldRecord]>,
+    force_full: bool,
+) -> Result<WorldScanOutcome> {
     let entries = match fs::read_dir(saves_dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(WorldScanOutcome {
+                worlds: Vec::new(),
+                records: Vec::new(),
+                parsed_count: 0,
+                cached_count: 0,
+            });
+        }
         Err(error) => {
             return Err(error).with_context(|| format!("Reading {}", saves_dir.display()));
         }
     };
 
+    let disk_cache_path = cache_root.map(|root| worlds_cache_file(root, saves_dir));
+    let disk_snapshot = if !force_full && previous.is_none() {
+        disk_cache_path.as_deref().and_then(read_worlds_disk_cache)
+    } else {
+        None
+    };
+    let prev_slice: &[CachedWorldRecord] = if force_full {
+        &[]
+    } else {
+        previous
+            .or_else(|| disk_snapshot.as_ref().map(|s| s.records.as_slice()))
+            .unwrap_or(&[])
+    };
+    let mut prev_map: HashMap<String, CachedWorldRecord> = prev_slice
+        .iter()
+        .map(|rec| (rec.stamp.folder_name.clone(), rec.clone()))
+        .collect();
+
     let mut worlds = Vec::new();
+    let mut records = Vec::new();
+    let mut parsed_count = 0usize;
+    let mut cached_count = 0usize;
+    let mut dirty = false;
+
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            let level_dat = path.join("level.dat");
-            if level_dat.is_file() {
-                if let Ok(info) = parse_world(&path) {
-                    worlds.push(info);
-                } else {
-                    let folder_name = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    worlds.push(WorldInfo {
-                        level_name: folder_name.clone(),
-                        folder_name,
-                        path: path.clone(),
-                        game_mode: "Unknown".into(),
-                        last_played: None,
-                        seed: 0,
-                        hardcore: false,
-                        cheats: false,
-                        size_bytes: directory_size(&path),
-                    });
-                }
-            }
+        let Ok(folder_meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !folder_meta.is_dir() {
+            continue;
         }
+        let level_dat = path.join("level.dat");
+        let Ok(level_meta) = fs::metadata(&level_dat) else {
+            continue;
+        };
+        if !level_meta.is_file() {
+            continue;
+        }
+
+        let folder_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let (level_dat_secs, level_dat_nanos) = world_time_parts(&level_meta);
+        let (folder_secs, folder_nanos) = world_time_parts(&folder_meta);
+        let stamp = WorldFolderStamp {
+            folder_name: folder_name.clone(),
+            level_dat_secs,
+            level_dat_nanos,
+            folder_secs,
+            folder_nanos,
+        };
+
+        if let Some(mut rec) = prev_map.remove(&folder_name)
+            && rec.stamp == stamp
+        {
+            rec.info.path = path;
+            worlds.push(rec.info.clone());
+            records.push(rec);
+            cached_count += 1;
+            continue;
+        }
+
+        dirty = true;
+        parsed_count += 1;
+        let info = if let Ok(parsed) = parse_world(&path) {
+            parsed
+        } else {
+            WorldInfo {
+                level_name: folder_name.clone(),
+                folder_name,
+                path: path.clone(),
+                game_mode: "Unknown".into(),
+                last_played: None,
+                seed: 0,
+                hardcore: false,
+                cheats: false,
+                size_bytes: directory_size(&path),
+            }
+        };
+        worlds.push(info.clone());
+        records.push(CachedWorldRecord { stamp, info });
+    }
+
+    if !prev_map.is_empty() {
+        dirty = true;
     }
 
     worlds.sort_by_key(|a| std::cmp::Reverse(a.last_played));
-    Ok(worlds)
+
+    if (dirty || force_full)
+        && let Some(cache_path) = disk_cache_path.as_deref()
+    {
+        write_worlds_disk_cache(
+            cache_path,
+            &WorldsCacheSnapshot {
+                version: WORLD_CACHE_SCHEMA_VERSION,
+                records: records.clone(),
+            },
+        );
+    }
+
+    Ok(WorldScanOutcome {
+        worlds,
+        records,
+        parsed_count,
+        cached_count,
+    })
+}
+
+pub(crate) fn list_worlds_in_saves(saves_dir: &Path) -> Result<Vec<WorldInfo>> {
+    list_worlds_incremental(saves_dir, None, None, false).map(|o| o.worlds)
 }
 
 /// Reads the typed world metadata inside the NBT Data compound in level.dat.
@@ -1095,6 +1268,35 @@ mod tests {
         assert_eq!(parsed_installed.seed, 42);
         parsed_installed.size_bytes = 9_762_242;
         assert_eq!(parsed_installed.formatted_size(), "9.31 MiB");
+        Ok(())
+    }
+
+    #[test]
+    fn list_worlds_incremental_skips_re_parsing_unchanged_world_folders() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let saves = dir.path().join("saves");
+        let cache = dir.path().join("cache");
+        for (folder, title) in [("WorldOne", "World One"), ("WorldTwo", "World Two")] {
+            let world = saves.join(folder);
+            fs::create_dir_all(&world)?;
+            let mut data = Vec::new();
+            string_tag(&mut data, "LevelName", title);
+            write_level_dat(&world, &root_with_data(data))?;
+        }
+
+        let first = list_worlds_incremental(&saves, Some(&cache), None, false)?;
+        assert_eq!(first.worlds.len(), 2);
+        assert_eq!(first.parsed_count, 2);
+        assert_eq!(first.cached_count, 0);
+
+        let second = list_worlds_incremental(&saves, Some(&cache), None, false)?;
+        assert_eq!(second.worlds.len(), 2);
+        assert_eq!(second.parsed_count, 0);
+        assert_eq!(second.cached_count, 2);
+
+        let third = list_worlds_incremental(&saves, Some(&cache), Some(&second.records), false)?;
+        assert_eq!(third.parsed_count, 0);
+        assert_eq!(third.cached_count, 2);
         Ok(())
     }
 }

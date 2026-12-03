@@ -174,12 +174,6 @@ impl Instance {
         Ok(path)
     }
 
-    pub fn global_datapacks_path(&self) -> Option<String> {
-        read_config(&self.path)
-            .ok()
-            .and_then(|ini| ini.get("GlobalDataPacksPath"))
-    }
-
     #[cfg(test)]
     pub(crate) fn java_settings(&self) -> Result<InstanceJavaSettings> {
         Ok(InstanceJavaSettings::from_ini(&read_config(&self.path)?))

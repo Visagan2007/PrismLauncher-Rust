@@ -1,12 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
-use sha2::Sha512;
+use sha2::{Sha256, Sha512};
 use zip::ZipArchive;
 
 use super::{Instance, is_file, read_config, write_atomic, write_config_value};
@@ -241,14 +242,14 @@ impl ResourceColumn {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PwTomlDependency {
     pub addon_id: String,
     pub dep_type: String,
     pub version: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PwTomlMetadata {
     pub slug: String,
     pub name: String,
@@ -299,7 +300,7 @@ impl PwTomlMetadata {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResourceEntry {
     pub path: PathBuf,
     pub file_name: String,
@@ -647,28 +648,6 @@ pub fn write_pw_toml(folder: &Path, meta: &PwTomlMetadata) -> Result<PathBuf> {
     Ok(target)
 }
 
-fn load_index_map(folder: &Path) -> HashMap<String, PwTomlMetadata> {
-    let mut map = HashMap::new();
-    let index_dir = folder.join(".index");
-    let Ok(entries) = fs::read_dir(&index_dir) else {
-        return map;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_file()
-            && name.ends_with(".pw.toml")
-            && let Ok(raw) = fs::read_to_string(&path)
-        {
-            let parsed = parse_pw_toml(&name, &raw);
-            if !parsed.filename.is_empty() {
-                map.insert(parsed.filename.to_ascii_lowercase(), parsed);
-            }
-        }
-    }
-    map
-}
-
 fn read_zip_text_limited<R: Read + std::io::Seek>(
     zip: &mut ZipArchive<R>,
     entry_name: &str,
@@ -716,8 +695,30 @@ fn extract_mc_text_json(val: &Value) -> String {
     }
 }
 
-fn inspect_jar_extra(
-    path: &Path,
+fn downscale_icon_png(raw: Vec<u8>) -> Option<Vec<u8>> {
+    if raw.is_empty() {
+        return None;
+    }
+    const MAX_ICON_EDGE: u32 = 48;
+    const MAX_PASSTHROUGH_BYTES: usize = 16 * 1024;
+    if let Ok(img) = image::load_from_memory(&raw) {
+        if img.width() <= MAX_ICON_EDGE && img.height() <= MAX_ICON_EDGE && raw.len() <= MAX_PASSTHROUGH_BYTES {
+            return Some(raw);
+        }
+        let thumb = img.thumbnail(MAX_ICON_EDGE, MAX_ICON_EDGE);
+        let mut encoded = Vec::new();
+        if thumb
+            .write_to(&mut std::io::Cursor::new(&mut encoded), image::ImageFormat::Png)
+            .is_ok()
+        {
+            return Some(encoded);
+        }
+    }
+    (raw.len() <= 64 * 1024).then_some(raw)
+}
+
+fn inspect_jar_extra_archive<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
 ) -> (
     String,
     String,
@@ -725,19 +726,13 @@ fn inspect_jar_extra(
     Option<Vec<u8>>,
     Vec<String>,
 ) {
-    let Ok(file) = File::open(path) else {
-        return Default::default();
-    };
-    let Ok(mut zip) = ZipArchive::new(std::io::BufReader::new(file)) else {
-        return Default::default();
-    };
     let mut homepage = String::new();
     let mut issues = String::new();
     let mut licenses = Vec::new();
     let mut icon_png = None;
     let mut requires_ids = Vec::new();
 
-    if let Some(content) = read_zip_text_limited(&mut zip, "fabric.mod.json", MAX_META_READ)
+    if let Some(content) = read_zip_text_limited(zip, "fabric.mod.json", MAX_META_READ)
         && let Ok(v) = serde_json::from_str::<Value>(&content)
     {
         if let Some(contact) = v.get("contact").and_then(Value::as_object) {
@@ -773,34 +768,35 @@ fn inspect_jar_extra(
             }
         }
         if let Some(icon_path) = v.get("icon").and_then(Value::as_str) {
-            icon_png = read_zip_bytes_limited(&mut zip, icon_path.trim_start_matches('/'), MAX_ICON_READ);
+            icon_png = read_zip_bytes_limited(zip, icon_path.trim_start_matches('/'), MAX_ICON_READ)
+                .and_then(downscale_icon_png);
         }
-    } else if let Some(content) = read_zip_text_limited(&mut zip, "quilt.mod.json", MAX_META_READ)
+    } else if let Some(content) = read_zip_text_limited(zip, "quilt.mod.json", MAX_META_READ)
         && let Ok(v) = serde_json::from_str::<Value>(&content)
+        && let Some(meta) = v.get("quilt_loader").and_then(|q| q.get("metadata"))
     {
-        if let Some(meta) = v.get("quilt_loader").and_then(|q| q.get("metadata")) {
-            if let Some(contact) = meta.get("contact").and_then(Value::as_object) {
-                homepage = contact
-                    .get("homepage")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                issues = contact
-                    .get("issues")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-            }
-            if let Some(icon_path) = meta.get("icon").and_then(Value::as_str) {
-                icon_png = read_zip_bytes_limited(&mut zip, icon_path.trim_start_matches('/'), MAX_ICON_READ);
-            }
+        if let Some(contact) = meta.get("contact").and_then(Value::as_object) {
+            homepage = contact
+                .get("homepage")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            issues = contact
+                .get("issues")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+        }
+        if let Some(icon_path) = meta.get("icon").and_then(Value::as_str) {
+            icon_png = read_zip_bytes_limited(zip, icon_path.trim_start_matches('/'), MAX_ICON_READ)
+                .and_then(downscale_icon_png);
         }
     }
 
     (homepage, issues, licenses, icon_png, requires_ids)
 }
 
-fn inspect_pack_archive(path: &Path, is_dir: bool) -> (String, String, Option<Vec<u8>>) {
+fn inspect_pack_archive(path: &Path, is_dir: bool) -> (String, String, Option<Vec<u8>>, bool) {
     let mut desc = String::new();
     let mut format = String::new();
     let mut icon = None;
@@ -818,16 +814,17 @@ fn inspect_pack_archive(path: &Path, is_dir: bool) -> (String, String, Option<Ve
         if let Ok(bytes) = fs::read(path.join("pack.png"))
             && bytes.len() as u64 <= MAX_ICON_READ
         {
-            icon = Some(bytes);
+            icon = downscale_icon_png(bytes);
         }
-        return (desc, format, icon);
+        return (desc, format, icon, false);
     }
 
     let Ok(file) = File::open(path) else {
-        return (desc, format, icon);
+        return (desc, format, icon, false);
     };
-    let Ok(mut zip) = ZipArchive::new(std::io::BufReader::new(file)) else {
-        return (desc, format, icon);
+    let hard_linked = crate::system::filesystem::has_multiple_hard_links_file(&file);
+    let Ok(mut zip) = ZipArchive::new(BufReader::new(file)) else {
+        return (desc, format, icon, hard_linked);
     };
     if let Some(raw) = read_zip_text_limited(&mut zip, "pack.mcmeta", MAX_META_READ)
         && let Ok(v) = serde_json::from_str::<Value>(&raw)
@@ -838,26 +835,413 @@ fn inspect_pack_archive(path: &Path, is_dir: bool) -> (String, String, Option<Ve
             format = pf.to_string();
         }
     }
-    icon = read_zip_bytes_limited(&mut zip, "pack.png", MAX_ICON_READ);
-    (desc, format, icon)
+    icon = read_zip_bytes_limited(&mut zip, "pack.png", MAX_ICON_READ).and_then(downscale_icon_png);
+    (desc, format, icon, hard_linked)
 }
 
-pub fn scan_resources(folder: &Path, kind: ResourceKind) -> Result<Vec<ResourceEntry>> {
-    let entries = match fs::read_dir(folder) {
-        Ok(e) => e,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err).with_context(|| format!("Reading {}", folder.display())),
+const RESOURCE_CACHE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceFileStamp {
+    pub file_name: String,
+    pub base_name_lower: String,
+    pub enabled: bool,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size_bytes: u64,
+    pub modified_secs: u64,
+    pub modified_subsec_nanos: u32,
+}
+
+impl ResourceFileStamp {
+    fn archive_matches(&self, other: &Self) -> bool {
+        self.base_name_lower == other.base_name_lower
+            && self.is_dir == other.is_dir
+            && self.size_bytes == other.size_bytes
+            && self.modified_secs == other.modified_secs
+            && self.modified_subsec_nanos == other.modified_subsec_nanos
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CachedResourceRecord {
+    pub stamp: ResourceFileStamp,
+    pub raw_name: String,
+    pub raw_version: String,
+    pub entry: ResourceEntry,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedIndexTomlRecord {
+    file_name: String,
+    size_bytes: u64,
+    modified_secs: u64,
+    modified_subsec_nanos: u32,
+    meta: PwTomlMetadata,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ResourceCacheSnapshot {
+    version: u32,
+    kind_id: String,
+    records: Vec<CachedResourceRecord>,
+    #[serde(default)]
+    index_records: Vec<CachedIndexTomlRecord>,
+}
+
+pub struct ResourceScanOutcome {
+    pub entries: Vec<ResourceEntry>,
+    pub records: Vec<CachedResourceRecord>,
+    pub symlink_paths: HashSet<PathBuf>,
+    pub parsed_count: usize,
+    pub cached_count: usize,
+    pub unresolved_paths: Vec<PathBuf>,
+    pub cache_dirty: bool,
+}
+
+pub fn resource_cache_file(cache_root: &Path, folder: &Path, kind: ResourceKind) -> PathBuf {
+    let mut hasher = Sha256::new();
+    let canonical = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    hasher.update(b"::");
+    hasher.update(kind.id().as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    cache_root.join("resources").join(format!("{hex}.json"))
+}
+
+fn system_time_parts(time: Option<std::time::SystemTime>) -> (u64, u32) {
+    time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
+}
+
+fn read_resource_disk_cache(path: &Path, kind: ResourceKind) -> Option<ResourceCacheSnapshot> {
+    let raw = fs::read_to_string(path).ok()?;
+    let snap: ResourceCacheSnapshot = serde_json::from_str(&raw).ok()?;
+    if snap.version != RESOURCE_CACHE_SCHEMA_VERSION || snap.kind_id != kind.id() {
+        return None;
+    }
+    Some(snap)
+}
+
+fn write_resource_disk_cache(path: &Path, snap: &ResourceCacheSnapshot) {
+    let Some(parent) = path.parent() else {
+        return;
     };
-    let index_map = load_index_map(folder);
-    let mut items = Vec::new();
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(snap) else {
+        return;
+    };
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) {
+        use std::io::Write as _;
+        if tmp.write_all(&bytes).is_ok() {
+            let _ = tmp.persist(path);
+        }
+    }
+}
+
+fn load_index_map_cached(
+    folder: &Path,
+    prev_index: &[CachedIndexTomlRecord],
+) -> (HashMap<String, PwTomlMetadata>, Vec<CachedIndexTomlRecord>, bool) {
+    let mut map = HashMap::new();
+    let mut records = Vec::new();
+    let index_dir = folder.join(".index");
+    let Ok(entries) = fs::read_dir(&index_dir) else {
+        return (map, records, !prev_index.is_empty());
+    };
+    let prev_map: HashMap<String, &CachedIndexTomlRecord> = prev_index
+        .iter()
+        .map(|rec| (rec.file_name.clone(), rec))
+        .collect();
+    let mut dirty = false;
 
     for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".pw.toml") {
+            continue;
+        }
+        let Ok(meta_fs) = entry.metadata() else {
+            continue;
+        };
+        if !meta_fs.is_file() {
+            continue;
+        }
+        let size_bytes = meta_fs.len();
+        let (modified_secs, modified_subsec_nanos) = system_time_parts(meta_fs.modified().ok());
+        let parsed = if let Some(prev) = prev_map.get(&name)
+            && prev.size_bytes == size_bytes
+            && prev.modified_secs == modified_secs
+            && prev.modified_subsec_nanos == modified_subsec_nanos
+        {
+            prev.meta.clone()
+        } else {
+            dirty = true;
+            let Ok(raw) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            parse_pw_toml(&name, &raw)
+        };
+        if !parsed.filename.is_empty() {
+            map.insert(parsed.filename.to_ascii_lowercase(), parsed.clone());
+        }
+        records.push(CachedIndexTomlRecord {
+            file_name: name,
+            size_bytes,
+            modified_secs,
+            modified_subsec_nanos,
+            meta: parsed,
+        });
+    }
+    if records.len() != prev_index.len() {
+        dirty = true;
+    }
+    (map, records, dirty)
+}
+
+fn apply_pw_meta_overlay(
+    entry: &mut ResourceEntry,
+    raw_name: &str,
+    raw_version: &str,
+    base_name: &str,
+    pw_meta: Option<PwTomlMetadata>,
+) {
+    let mut name = raw_name.to_owned();
+    let mut version = raw_version.to_owned();
+    if let Some(m) = &pw_meta {
+        let base_stem = Path::new(base_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(base_name);
+        if !m.name.is_empty() && (name == base_name || name == base_stem) {
+            name = m.name.clone();
+        }
+        if version.is_empty() && !m.version_number.is_empty() {
+            version = m.version_number.clone();
+        }
+    }
+    if entry.description.is_empty() && name.is_empty() {
+        name = base_name.to_owned();
+    }
+    entry.name = name;
+    entry.version = version;
+    entry.meta = pw_meta;
+}
+
+fn base_stem_for_file(base_name: &str, is_dir: bool) -> String {
+    if is_dir {
+        base_name.to_owned()
+    } else {
+        Path::new(base_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(base_name)
+            .to_owned()
+    }
+}
+
+fn inspect_uncached_resource(
+    path: PathBuf,
+    kind: ResourceKind,
+    stamp: &ResourceFileStamp,
+    base_name: &str,
+    modified: String,
+    modified_epoch: u64,
+    pw_meta: Option<PwTomlMetadata>,
+) -> CachedResourceRecord {
+    let stem = base_stem_for_file(base_name, stamp.is_dir);
+    let (
+        internal_id,
+        raw_name,
+        raw_version,
+        pack_format,
+        authors,
+        description,
+        homepage,
+        issue_tracker,
+        licenses,
+        icon_png,
+        requires_ids,
+        hard_linked,
+    ) = if kind.is_mod_like() {
+        if let Ok(file) = File::open(&path) {
+            let hard_linked = crate::system::filesystem::has_multiple_hard_links_file(&file);
+            if let Ok(mut zip) = ZipArchive::new(BufReader::new(file)) {
+                let (id, jname, jver, jdesc, jauthors, _loader) =
+                    mod_meta::inspect_jar_archive(&mut zip, &path)
+                        .unwrap_or_else(|_| (stem.clone(), stem.clone(), String::new(), String::new(), Vec::new(), String::new()));
+                let (homepage, issues, licenses, icon, reqs) = inspect_jar_extra_archive(&mut zip);
+                (
+                    id,
+                    jname,
+                    jver,
+                    String::new(),
+                    jauthors,
+                    jdesc,
+                    homepage,
+                    issues,
+                    licenses,
+                    icon,
+                    reqs,
+                    hard_linked,
+                )
+            } else {
+                (
+                    stem.clone(),
+                    stem.clone(),
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    hard_linked,
+                )
+            }
+        } else {
+            (
+                stem.clone(),
+                stem.clone(),
+                String::new(),
+                String::new(),
+                Vec::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                false,
+            )
+        }
+    } else {
+        let (desc, pfmt, icon, hard_linked) = inspect_pack_archive(&path, stamp.is_dir);
+        (
+            stem.clone(),
+            stem.clone(),
+            String::new(),
+            pfmt,
+            Vec::new(),
+            desc,
+            String::new(),
+            String::new(),
+            Vec::new(),
+            icon,
+            Vec::new(),
+            hard_linked,
+        )
+    };
+
+    let mut entry = ResourceEntry {
+        path,
+        file_name: stamp.file_name.clone(),
+        internal_id,
+        name: raw_name.clone(),
+        version: raw_version.clone(),
+        pack_format,
+        modified,
+        modified_epoch,
+        size_bytes: stamp.size_bytes,
+        enabled: stamp.enabled,
+        is_dir: stamp.is_dir,
+        hard_linked,
+        authors,
+        description,
+        homepage,
+        issue_tracker,
+        licenses,
+        icon_png,
+        requires_ids,
+        required_by_count: 0,
+        meta: None,
+    };
+    apply_pw_meta_overlay(&mut entry, &raw_name, &raw_version, base_name, pw_meta);
+    CachedResourceRecord {
+        stamp: stamp.clone(),
+        raw_name,
+        raw_version,
+        entry,
+    }
+}
+
+pub fn scan_resources_cached(
+    folder: &Path,
+    kind: ResourceKind,
+    cache_root: Option<&Path>,
+    previous: Option<&[CachedResourceRecord]>,
+    max_sync_parse: Option<usize>,
+) -> Result<ResourceScanOutcome> {
+    let dir_entries = match fs::read_dir(folder) {
+        Ok(e) => e,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ResourceScanOutcome {
+                entries: Vec::new(),
+                records: Vec::new(),
+                symlink_paths: HashSet::new(),
+                parsed_count: 0,
+                cached_count: 0,
+                unresolved_paths: Vec::new(),
+                cache_dirty: false,
+            });
+        }
+        Err(err) => return Err(err).with_context(|| format!("Reading {}", folder.display())),
+    };
+
+    let disk_cache_path = cache_root.map(|root| resource_cache_file(root, folder, kind));
+    let disk_snapshot = if previous.is_none() {
+        disk_cache_path
+            .as_deref()
+            .and_then(|path| read_resource_disk_cache(path, kind))
+    } else {
+        None
+    };
+
+    let prev_records_slice: &[CachedResourceRecord] = previous
+        .or_else(|| disk_snapshot.as_ref().map(|s| s.records.as_slice()))
+        .unwrap_or(&[]);
+    let prev_index_slice: &[CachedIndexTomlRecord] = disk_snapshot
+        .as_ref()
+        .map_or(&[], |s| s.index_records.as_slice());
+
+    let (index_map, index_records, index_dirty) = load_index_map_cached(folder, prev_index_slice);
+
+    let mut prev_buckets: HashMap<String, Vec<CachedResourceRecord>> = HashMap::new();
+    for rec in prev_records_slice {
+        prev_buckets
+            .entry(rec.stamp.base_name_lower.clone())
+            .or_default()
+            .push(rec.clone());
+    }
+
+    let mut resolved_records = Vec::with_capacity(prev_records_slice.len());
+    let mut all_entries = Vec::with_capacity(prev_records_slice.len());
+    let mut symlink_paths = HashSet::new();
+    let mut unresolved_paths = Vec::new();
+    let mut parsed_count = 0usize;
+    let mut cached_count = 0usize;
+    let mut cache_dirty = index_dirty;
+
+    for entry in dir_entries.flatten() {
         let file_name = entry.file_name().to_string_lossy().into_owned();
         if file_name.starts_with('.') {
             continue;
         }
         let path = entry.path();
-        let Ok(meta_fs) = entry.metadata() else {
+        let is_symlink = entry.file_type().is_ok_and(|ft| ft.is_symlink());
+        let Ok(meta_fs) = (if is_symlink {
+            fs::metadata(&path)
+        } else {
+            entry.metadata()
+        }) else {
             continue;
         };
         let is_dir = meta_fs.is_dir();
@@ -865,9 +1249,12 @@ pub fn scan_resources(folder: &Path, kind: ResourceKind) -> Result<Vec<ResourceE
             continue;
         }
         let enabled = !file_name.ends_with(".disabled");
-        let base_name = file_name.strip_suffix(".disabled").unwrap_or(&file_name);
+        let base_name = file_name
+            .strip_suffix(".disabled")
+            .unwrap_or(&file_name)
+            .to_owned();
         if !is_dir {
-            let ext_ok = Path::new(base_name)
+            let ext_ok = Path::new(&base_name)
                 .extension()
                 .and_then(|s| s.to_str())
                 .is_some_and(|e| kind.extensions().iter().any(|k| k.eq_ignore_ascii_case(e)));
@@ -876,140 +1263,152 @@ pub fn scan_resources(folder: &Path, kind: ResourceKind) -> Result<Vec<ResourceE
             }
         }
 
+        if is_symlink {
+            symlink_paths.insert(path.clone());
+        }
+
         let size_bytes = if is_dir { 0 } else { meta_fs.len() };
         let modified_time = meta_fs.modified().ok();
-        let modified_epoch = modified_time
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
+        let (modified_secs, modified_subsec_nanos) = system_time_parts(modified_time);
+        let modified_epoch = modified_secs;
         let modified = modified_time
             .map(super::format_system_time_compat)
             .unwrap_or_else(|| "-".into());
+        let base_name_lower = base_name.to_ascii_lowercase();
+        let pw_meta = index_map.get(&base_name_lower).cloned();
 
-        let pw_meta = index_map.get(&base_name.to_ascii_lowercase()).cloned();
-
-        let (
-            internal_id,
-            mut name,
-            mut version,
-            pack_format,
-            authors,
-            description,
-            homepage,
-            issue_tracker,
-            licenses,
-            icon_png,
-            requires_ids,
-        ) = if kind.is_mod_like() {
-            let (id, jname, jver, jdesc, jauthors, _loader) =
-                mod_meta::inspect_jar(&path).unwrap_or_else(|_| {
-                    let stem = Path::new(base_name)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(base_name)
-                        .to_owned();
-                    (stem.clone(), stem, String::new(), String::new(), Vec::new(), String::new())
-                });
-            let (homepage, issues, licenses, icon, reqs) = inspect_jar_extra(&path);
-            (
-                id,
-                jname,
-                jver,
-                String::new(),
-                jauthors,
-                jdesc,
-                homepage,
-                issues,
-                licenses,
-                icon,
-                reqs,
-            )
-        } else {
-            let (desc, pfmt, icon) = inspect_pack_archive(&path, is_dir);
-            let stem = if is_dir {
-                base_name.to_owned()
-            } else {
-                Path::new(base_name)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(base_name)
-                    .to_owned()
-            };
-            (
-                stem.clone(),
-                stem,
-                String::new(),
-                pfmt,
-                Vec::new(),
-                desc,
-                String::new(),
-                String::new(),
-                Vec::new(),
-                icon,
-                Vec::new(),
-            )
-        };
-
-        if let Some(m) = &pw_meta {
-            let base_stem = Path::new(base_name)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(base_name);
-            if !m.name.is_empty() && (name == base_name || name == base_stem) {
-                name = m.name.clone();
-            }
-            if version.is_empty() && !m.version_number.is_empty() {
-                version = m.version_number.clone();
-            }
-        }
-        if description.is_empty() && name.is_empty() {
-            name = base_name.to_owned();
-        }
-
-        items.push(ResourceEntry {
-            hard_linked: !is_dir && crate::system::filesystem::has_multiple_hard_links(&path),
-            path,
-            file_name,
-            internal_id,
-            name,
-            version,
-            pack_format,
-            modified,
-            modified_epoch,
-            size_bytes,
+        let stamp = ResourceFileStamp {
+            file_name: file_name.clone(),
+            base_name_lower: base_name_lower.clone(),
             enabled,
             is_dir,
-            authors,
-            description,
-            homepage,
-            issue_tracker,
-            licenses,
-            icon_png,
-            requires_ids,
-            required_by_count: 0,
-            meta: pw_meta,
+            is_symlink,
+            size_bytes,
+            modified_secs,
+            modified_subsec_nanos,
+        };
+
+        let cached_rec = prev_buckets.get_mut(&base_name_lower).and_then(|bucket| {
+            let exact = bucket
+                .iter()
+                .position(|r| r.stamp.enabled == enabled && stamp.archive_matches(&r.stamp));
+            let pos = exact.or_else(|| bucket.iter().position(|r| stamp.archive_matches(&r.stamp)));
+            pos.map(|idx| bucket.swap_remove(idx))
         });
+
+        if let Some(mut rec) = cached_rec {
+            if rec.stamp != stamp || rec.entry.meta != pw_meta || rec.entry.path != path {
+                cache_dirty = true;
+            }
+            rec.stamp = stamp;
+            rec.entry.path = path;
+            rec.entry.file_name = file_name;
+            rec.entry.enabled = enabled;
+            rec.entry.modified = modified;
+            rec.entry.modified_epoch = modified_epoch;
+            rec.entry.size_bytes = size_bytes;
+            apply_pw_meta_overlay(&mut rec.entry, &rec.raw_name, &rec.raw_version, &base_name, pw_meta);
+            all_entries.push(rec.entry.clone());
+            resolved_records.push(rec);
+            cached_count += 1;
+        } else if max_sync_parse.is_some_and(|limit| parsed_count >= limit) {
+            let stem = base_stem_for_file(&base_name, is_dir);
+            let mut stub = ResourceEntry {
+                path: path.clone(),
+                file_name,
+                internal_id: stem.clone(),
+                name: stem.clone(),
+                version: String::new(),
+                pack_format: String::new(),
+                modified,
+                modified_epoch,
+                size_bytes,
+                enabled,
+                is_dir,
+                hard_linked: false,
+                authors: Vec::new(),
+                description: String::new(),
+                homepage: String::new(),
+                issue_tracker: String::new(),
+                licenses: Vec::new(),
+                icon_png: None,
+                requires_ids: Vec::new(),
+                required_by_count: 0,
+                meta: None,
+            };
+            apply_pw_meta_overlay(&mut stub, &stem, "", &base_name, pw_meta);
+            all_entries.push(stub);
+            unresolved_paths.push(path);
+            cache_dirty = true;
+        } else {
+            let rec = inspect_uncached_resource(
+                path,
+                kind,
+                &stamp,
+                &base_name,
+                modified,
+                modified_epoch,
+                pw_meta,
+            );
+            all_entries.push(rec.entry.clone());
+            resolved_records.push(rec);
+            parsed_count += 1;
+            cache_dirty = true;
+        }
+    }
+
+    if prev_buckets.values().any(|remaining| !remaining.is_empty()) {
+        cache_dirty = true;
     }
 
     // Populate Reverse Required-By counts
-    let id_set: BTreeMap<String, usize> = items
+    let id_set: BTreeMap<String, usize> = all_entries
         .iter()
         .enumerate()
         .map(|(i, it)| (it.internal_id.to_ascii_lowercase(), i))
         .collect();
-    let mut dep_counts = vec![0usize; items.len()];
-    for item in &items {
+    let mut dep_counts = vec![0usize; all_entries.len()];
+    for item in &all_entries {
         for req in &item.requires_ids {
             if let Some(&target_idx) = id_set.get(&req.to_ascii_lowercase()) {
                 dep_counts[target_idx] += 1;
             }
         }
     }
-    for (item, count) in items.iter_mut().zip(dep_counts) {
+    for (item, count) in all_entries.iter_mut().zip(dep_counts) {
         item.required_by_count = count;
     }
 
-    items.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-    Ok(items)
+    all_entries.sort_by_key(|a| a.name.to_ascii_lowercase());
+
+    if unresolved_paths.is_empty()
+        && cache_dirty
+        && let Some(cache_path) = disk_cache_path.as_deref()
+    {
+        write_resource_disk_cache(
+            cache_path,
+            &ResourceCacheSnapshot {
+                version: RESOURCE_CACHE_SCHEMA_VERSION,
+                kind_id: kind.id().to_owned(),
+                records: resolved_records.clone(),
+                index_records,
+            },
+        );
+    }
+
+    Ok(ResourceScanOutcome {
+        entries: all_entries,
+        records: resolved_records,
+        symlink_paths,
+        parsed_count,
+        cached_count,
+        unresolved_paths,
+        cache_dirty,
+    })
+}
+
+pub fn scan_resources(folder: &Path, kind: ResourceKind) -> Result<Vec<ResourceEntry>> {
+    scan_resources_cached(folder, kind, None, None, None).map(|outcome| outcome.entries)
 }
 
 pub fn toggle_resource_enabled(path: &Path, enable: bool) -> Result<PathBuf> {
@@ -1549,6 +1948,188 @@ mod resource_tests {
         )?;
         let rescanned = scan_resources(&packs_dir, ResourceKind::ResourcePacks)?;
         assert_eq!(rescanned[0].name, "Faithful Custom Name");
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_jar_single_pass_matches_metadata_and_downscales_large_icons() -> Result<()> {
+        let dir = tempdir()?;
+        let mods_dir = dir.path().join("mods");
+        fs::create_dir_all(&mods_dir)?;
+        let mut big_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            128,
+            128,
+            image::Rgba([40, 140, 220, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut big_png), image::ImageFormat::Png)?;
+
+        let jar_path = mods_dir.join("example.jar");
+        {
+            let mut zw = ZipWriter::new(File::create(&jar_path)?);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("fabric.mod.json", opts)?;
+            zw.write_all(
+                r#"{"schemaVersion":1,"id":"ex","name":"Example Mod","version":"2.1.0","description":"Single pass","icon":"icon.png","authors":["Alice"],"contact":{"homepage":"https://example.org","issues":"https://example.org/issues"},"license":"MIT","depends":{"fabric-api":"*","other":"*"}}"#.as_bytes(),
+            )?;
+            zw.start_file("icon.png", opts)?;
+            zw.write_all(&big_png)?;
+            zw.finish()?;
+        }
+
+        let scanned = scan_resources(&mods_dir, ResourceKind::Mods)?;
+        assert_eq!(scanned.len(), 1);
+        let item = &scanned[0];
+        assert_eq!(item.internal_id, "ex");
+        assert_eq!(item.name, "Example Mod");
+        assert_eq!(item.version, "2.1.0");
+        assert_eq!(item.homepage, "https://example.org");
+        assert_eq!(item.issue_tracker, "https://example.org/issues");
+        assert_eq!(item.licenses, vec!["MIT".to_owned()]);
+        assert_eq!(item.requires_ids, vec!["other".to_owned()]);
+
+        let icon_bytes = item.icon_png.as_ref().expect("Expected icon_png");
+        let decoded = image::load_from_memory(icon_bytes)?;
+        assert!(
+            decoded.width() <= 48 && decoded.height() <= 48,
+            "Oversized icon should be downscaled to <=48x48, got {}x{}",
+            decoded.width(),
+            decoded.height()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_scan_reuses_unchanged_and_toggled_entries_from_disk_cache() -> Result<()> {
+        let dir = tempdir()?;
+        let mods_dir = dir.path().join("mods");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&mods_dir)?;
+
+        let make_jar = |name: &str, dep: Option<&str>| -> Result<PathBuf> {
+            let path = mods_dir.join(format!("{name}.jar"));
+            let mut zw = ZipWriter::new(File::create(&path)?);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("fabric.mod.json", opts)?;
+            let depends = match dep {
+                Some(d) => serde_json::json!({ (d): "*" }),
+                None => serde_json::json!({}),
+            };
+            serde_json::to_writer(
+                &mut zw,
+                &serde_json::json!({
+                    "schemaVersion": 1,
+                    "id": name,
+                    "name": format!("Name {name}"),
+                    "version": "1.0.0",
+                    "depends": depends,
+                }),
+            )?;
+            zw.finish()?;
+            Ok(path)
+        };
+
+        let alpha = make_jar("alpha", None)?;
+        make_jar("beta", Some("alpha"))?;
+        make_jar("gamma", None)?;
+
+        let first = scan_resources_cached(&mods_dir, ResourceKind::Mods, Some(&cache_dir), None, None)?;
+        assert_eq!(first.parsed_count, 3);
+        assert_eq!(first.cached_count, 0);
+        assert_eq!(first.entries.len(), 3);
+        assert!(first.entries.iter().find(|e| e.internal_id == "alpha").unwrap().required_by_count == 1);
+
+        // Cold memory scan loads directly from persisted disk cache with zero archive parses.
+        let second = scan_resources_cached(&mods_dir, ResourceKind::Mods, Some(&cache_dir), None, None)?;
+        assert_eq!(second.parsed_count, 0);
+        assert_eq!(second.cached_count, 3);
+        assert_eq!(second.entries.len(), 3);
+
+        // Toggling enabled <-> disabled reuses archive metadata without re-parsing the jar.
+        let _disabled = toggle_resource_enabled(&alpha, false)?;
+        let third = scan_resources_cached(
+            &mods_dir,
+            ResourceKind::Mods,
+            Some(&cache_dir),
+            Some(&second.records),
+            None,
+        )?;
+        assert_eq!(third.parsed_count, 0);
+        assert_eq!(third.cached_count, 3);
+        assert!(!third.entries.iter().find(|e| e.internal_id == "alpha").unwrap().enabled);
+
+        // Adding or updating .pw.toml overlays metadata without re-parsing the jar.
+        write_pw_toml(
+            &mods_dir,
+            &PwTomlMetadata {
+                slug: "gamma".into(),
+                name: "Gamma Index".into(),
+                filename: "gamma.jar".into(),
+                lock_update: true,
+                provider: "modrinth".into(),
+                project_id: "gam".into(),
+                version_id: "v1".into(),
+                ..Default::default()
+            },
+        )?;
+        let fourth = scan_resources_cached(
+            &mods_dir,
+            ResourceKind::Mods,
+            Some(&cache_dir),
+            Some(&third.records),
+            None,
+        )?;
+        assert_eq!(fourth.parsed_count, 0);
+        assert!(fourth.entries.iter().find(|e| e.internal_id == "gamma").unwrap().meta.as_ref().unwrap().lock_update);
+
+        // Adding 1 new jar only parses that 1 archive.
+        make_jar("delta", Some("alpha"))?;
+        let fifth = scan_resources_cached(
+            &mods_dir,
+            ResourceKind::Mods,
+            Some(&cache_dir),
+            Some(&fourth.records),
+            None,
+        )?;
+        assert_eq!(fifth.parsed_count, 1);
+        assert_eq!(fifth.cached_count, 3);
+        assert_eq!(fifth.entries.len(), 4);
+        assert_eq!(fifth.entries.iter().find(|e| e.internal_id == "alpha").unwrap().required_by_count, 2);
+
+        // Corrupting the persisted disk cache recovers cleanly without error.
+        let cache_file = resource_cache_file(&cache_dir, &mods_dir, ResourceKind::Mods);
+        fs::write(&cache_file, b"{corrupt json")?;
+        let sixth = scan_resources_cached(&mods_dir, ResourceKind::Mods, Some(&cache_dir), None, None)?;
+        assert_eq!(sixth.parsed_count, 4);
+        assert_eq!(sixth.entries.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_scan_defers_large_uncached_batch_when_max_sync_parse_set() -> Result<()> {
+        let dir = tempdir()?;
+        let mods_dir = dir.path().join("mods");
+        fs::create_dir_all(&mods_dir)?;
+        for idx in 0..5 {
+            let mut zw = ZipWriter::new(File::create(mods_dir.join(format!("m{idx}.jar")))?);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("fabric.mod.json", opts)?;
+            serde_json::to_writer(
+                &mut zw,
+                &serde_json::json!({
+                    "schemaVersion": 1,
+                    "id": format!("m{idx}"),
+                    "name": format!("Mod {idx}"),
+                    "version": "1.0.0",
+                }),
+            )?;
+            zw.finish()?;
+        }
+
+        let partial = scan_resources_cached(&mods_dir, ResourceKind::Mods, None, None, Some(2))?;
+        assert_eq!(partial.entries.len(), 5);
+        assert_eq!(partial.parsed_count, 2);
+        assert_eq!(partial.unresolved_paths.len(), 3);
         Ok(())
     }
 }

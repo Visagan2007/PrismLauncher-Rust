@@ -70,12 +70,10 @@ pub fn is_default_model_steve(uuid: &str) -> bool {
     if clean.len() != 32 {
         return true;
     }
-    let Ok(most) = u64::from_str_radix(&clean[..16], 16) else {
+    let Ok(id) = Uuid::try_parse(&clean) else {
         return true;
     };
-    let Ok(least) = u64::from_str_radix(&clean[16..], 16) else {
-        return true;
-    };
+    let (most, least) = id.as_u64_pair();
     let xored = most ^ least;
     (((xored >> 32) as u32) ^ (xored as u32)).is_multiple_of(2)
 }
@@ -504,6 +502,13 @@ pub(crate) fn change_active_cape_with_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skin_model_defaults_to_steve_for_non_ascii_id() {
+        assert!(is_default_model_steve("123456789abcdef界123456789abcde"));
+        assert!(is_default_model_steve("00000000-0000-0000-0000-000000000000"));
+        assert!(!is_default_model_steve("00000000000000000000000000000001"));
+    }
 
     fn encode_b64(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =

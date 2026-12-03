@@ -1,29 +1,34 @@
 use std::path::Path;
 
-#[cfg(unix)]
 pub(crate) fn has_multiple_hard_links(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    has_multiple_hard_links_file(&file)
+}
+
+#[cfg(unix)]
+pub(crate) fn has_multiple_hard_links_file(file: &std::fs::File) -> bool {
     use std::os::unix::fs::MetadataExt;
-    path.metadata().is_ok_and(|metadata| metadata.is_file() && metadata.nlink() > 1)
+    file.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.nlink() > 1)
 }
 
 #[cfg(windows)]
-pub(crate) fn has_multiple_hard_links(path: &Path) -> bool {
-    use std::{fs::File, os::windows::io::AsRawHandle};
+pub(crate) fn has_multiple_hard_links_file(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
     use windows::Win32::{
         Foundation::HANDLE,
         Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
     };
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // The handle belongs to a live File and info is a writable output structure.
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
-        .is_ok() && info.nNumberOfLinks > 1
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.is_ok()
+        && info.nNumberOfLinks > 1
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn has_multiple_hard_links(_path: &Path) -> bool {
+pub(crate) fn has_multiple_hard_links_file(_file: &std::fs::File) -> bool {
     false
 }
 

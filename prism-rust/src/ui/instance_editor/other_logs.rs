@@ -2,19 +2,38 @@ use super::log::{
     LogLines, LogUploadStage, LogViewLayout, LogViewOptions, PendingLogUpload, join_log_lines,
     render_search_footer,
 };
+use super::state::{CachedLogFileEntry, CachedOtherLogsEntry, EditorTabCaches};
 use super::*;
+use std::sync::Arc;
 
-#[derive(Clone)]
-struct LogFileOption {
-    path: PathBuf,
-    display: String,
-    modified: std::time::SystemTime,
+fn dir_stamp_parts(dir: &Path) -> (u64, u32) {
+    fs::metadata(dir)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
 }
 
-fn collect_instance_log_files(instance: &Instance) -> Vec<LogFileOption> {
+fn collect_instance_log_files_cached(
+    instance: &Instance,
+    caches: &mut EditorTabCaches,
+) -> Arc<Vec<CachedLogFileEntry>> {
     let Ok(game_dir) = instance.checked_game_dir() else {
-        return Vec::new();
+        return Arc::default();
     };
+    let dir_stamps = [
+        dir_stamp_parts(&game_dir.join("crash-reports")),
+        dir_stamp_parts(&game_dir.join("logs")),
+        dir_stamp_parts(&game_dir),
+    ];
+    let cache = caches.instance_tabs(&instance.path);
+    if let Some(cached) = &cache.other_logs
+        && !cached.dirty
+        && cached.dir_stamps == dir_stamps
+    {
+        return Arc::clone(&cached.files);
+    }
+
     let mut items = Vec::new();
     for folder_rel in ["crash-reports", "logs", ""] {
         let mut folder_items = Vec::new();
@@ -43,7 +62,7 @@ fn collect_instance_log_files(instance: &Instance) -> Vec<LogFileOption> {
                 format!("{folder_rel}/{name}")
             };
             let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-            folder_items.push(LogFileOption {
+            folder_items.push(CachedLogFileEntry {
                 path,
                 display,
                 modified,
@@ -52,7 +71,13 @@ fn collect_instance_log_files(instance: &Instance) -> Vec<LogFileOption> {
         folder_items.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.display.cmp(&b.display)));
         items.extend(folder_items);
     }
-    items
+    let files = Arc::new(items);
+    cache.other_logs = Some(CachedOtherLogsEntry {
+        dir_stamps,
+        files: Arc::clone(&files),
+        dirty: false,
+    });
+    files
 }
 
 pub(super) fn read_other_log_file(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
@@ -113,11 +138,11 @@ impl Launcher {
         width: f32,
         height: f32,
     ) {
+        let page_top = ui.cursor().top();
         let (base_bg, _) = Self::prism_base_colors(ui.visuals());
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
-        let files = collect_instance_log_files(instance);
+        let files = collect_instance_log_files_cached(instance, &mut self.editor_tab_caches);
         let has_logs = !files.is_empty();
-        ui.ctx().request_repaint_after(IO_CACHE_TTL);
 
         if self
             .editor_selected_item
@@ -158,7 +183,7 @@ impl Launcher {
                 .selected_text(selected_label)
                 .width(combo_w)
                 .show_ui(ui, |ui| {
-                    for file in &files {
+                    for file in files.iter() {
                         let is_sel = self.editor_selected_item.as_ref() == Some(&file.path);
                         if ui.selectable_label(is_sel, &file.display).clicked() {
                             self.editor_selected_item = Some(file.path.clone());
@@ -277,7 +302,7 @@ impl Launcher {
         }
 
         ui.add_space(6.0);
-        let log_h = (height - 26.0 - 4.0 - 26.0 - 6.0 - 6.0 - 26.0).max(80.0);
+        let log_h = super::log::compute_log_frame_height(ui, page_top, height);
         let lines = LogLines {
             first: self.editor_cached_other_log.as_ref().map_or(&[], |cached| cached.lines.as_slice()),
             second: &[],
@@ -299,61 +324,53 @@ impl Launcher {
             .as_ref()
             .is_some_and(|c| c.error.is_none() && !c.lines.is_empty());
 
-        egui::Frame::new()
-            .fill(base_bg)
-            .stroke(border)
-            .corner_radius(0.0)
-            .inner_margin(Margin::same(6))
-            .show(ui, |ui| {
-                ui.set_width(width - 14.0);
-                ui.set_min_height(log_h - 14.0);
-                ui.set_max_height(log_h - 14.0);
-                match &self.editor_cached_other_log {
-                    None => {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new(if has_logs {
-                                    "Select a log file above to view its contents."
-                                } else {
-                                    "No log files found."
-                                })
-                                .color(ui.visuals().weak_text_color()),
-                            );
-                        });
-                    }
-                    Some(cached) if cached.error.is_some() => {
-                        let msg = cached.error.as_deref().unwrap_or_default();
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            format!("Could not read the selected log file: {msg}"),
+        super::log::render_log_view_frame(ui, width, log_h, base_bg, border, |ui, inner_h| {
+            match &self.editor_cached_other_log {
+                None => {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new(if has_logs {
+                                "Select a log file above to view its contents."
+                            } else {
+                                "No log files found."
+                            })
+                            .color(ui.visuals().weak_text_color()),
                         );
-                    }
-                    Some(cached) => {
-                        if cached.truncated {
-                            ui.label(format!(
-                                "The file ({}) is too big. You may want to open it in a viewer optimized for large files.",
-                                cached.path.display(),
-                            ));
-                            return;
-                        }
-                        log_view.show(
-                            ui,
-                            ("other_log_view_scroll", &cached.path),
-                            lines,
-                            0,
-                            LogViewOptions {
-                                height: (log_h - 14.0).max(40.0),
-                                wrap: wrap_lines,
-                                color: color_lines,
-                                follow: false,
-                                bottom: scroll_to_bottom_once,
-                                active_match: active_match.as_ref(),
-                                jump_to_match: scroll_to_match,
-                            },
-                        );
-                    }
+                    });
                 }
-            });
+                Some(cached) if cached.error.is_some() => {
+                    let msg = cached.error.as_deref().unwrap_or_default();
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("Could not read the selected log file: {msg}"),
+                    );
+                }
+                Some(cached) => {
+                    if cached.truncated {
+                        ui.label(format!(
+                            "The file ({}) is too big. You may want to open it in a viewer optimized for large files.",
+                            cached.path.display(),
+                        ));
+                        return;
+                    }
+                    log_view.show(
+                        ui,
+                        ("other_log_view_scroll", &cached.path),
+                        lines,
+                        0,
+                        LogViewOptions {
+                            height: inner_h,
+                            wrap: wrap_lines,
+                            color: color_lines,
+                            follow: false,
+                            bottom: scroll_to_bottom_once,
+                            active_match: active_match.as_ref(),
+                            jump_to_match: scroll_to_match,
+                        },
+                    );
+                }
+            }
+        });
 
         ui.add_space(6.0);
         let (find_fwd, find_back, scroll_bottom) = render_search_footer(
@@ -455,6 +472,9 @@ impl Launcher {
             } else {
                 self.editor_selected_log_file = None;
                 self.editor_cached_other_log = None;
+                if let Some(cached) = &mut self.editor_tab_caches.instance_tabs(&instance.path).other_logs {
+                    cached.dirty = true;
+                }
                 self.io_cache.invalidate();
             }
         }
@@ -471,6 +491,9 @@ impl Launcher {
             self.editor_selected_item = None;
             self.editor_selected_log_file = None;
             self.editor_cached_other_log = None;
+            if let Some(cached) = &mut self.editor_tab_caches.instance_tabs(&instance.path).other_logs {
+                cached.dirty = true;
+            }
             self.io_cache.invalidate();
             if !failures.is_empty() {
                 self.show_error(anyhow::anyhow!(

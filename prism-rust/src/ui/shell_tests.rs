@@ -326,7 +326,7 @@ fn ungrouped_instances_show_a_header_and_name_only_selection() -> Result<()> {
     assert!(first.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(rect)
         if rect.fill == Color32::from_rgb(150, 219, 89) && rect.rect.size() == vec2(100.0, 22.0))));
     assert!(first.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(text)
-        if text.galley.job.text == long_name && text.galley.rows.len() > 1 && !text.galley.elided)));
+        if text.galley.job.text == long_name && text.galley.rows.len() == 1 && text.galley.elided)));
 
     let pos = header + vec2(12.0, 4.0);
     let left_button = |pressed| egui::Event::PointerButton {
@@ -2088,6 +2088,151 @@ fn inline_instance_rename_edits_in_grid_without_opening_modal() -> Result<()> {
     assert!(launcher.inline_rename.is_none());
     assert!(launcher.dialog.is_none());
     assert_eq!(launcher.instances[0].name, "Dawn 1.21.11");
+    Ok(())
+}
+
+#[test]
+fn instance_tile_truncates_to_single_line_until_inline_rename_expands_full_name() -> Result<()> {
+    let long_name = "COBBLEVERSE - Pokemon Adventure [Cobblemon]";
+    let updated_name = "COBBLEVERSE - Extended Edition Pack";
+    let temporary = tempfile::tempdir()?;
+    let store = Store::new(temporary.path().into())?;
+    let instance = store.create(long_name, "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.select(instance.id.clone());
+    launcher.preferences.instance_renaming = "Never rename the folder".into();
+    let tile_id = Id::new(("instance_tile", &instance.id));
+
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0));
+    });
+    let tile_rect = ctx.read_response(tile_id).expect("Tile response").rect;
+    assert!(
+        (tile_rect.height() - (53.0 + 22.0)).abs() <= 1.0,
+        "Unrenamed instance tile should stay single-line height, got {}",
+        tile_rect.height()
+    );
+    let label_galley = output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == long_name => Some(&text.galley),
+            _ => None,
+        })
+        .expect("Truncated tile name shape");
+    assert_eq!(
+        label_galley.rows.len(),
+        1,
+        "Unrenamed tile name must stay on one line, got rows: {:?}",
+        label_galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>()
+    );
+    let rendered_line = label_galley.rows[0].text();
+    assert!(
+        rendered_line.ends_with('…'),
+        "Overflowing unrenamed tile name should end with ellipsis, got {rendered_line:?}"
+    );
+    assert_ne!(rendered_line, long_name);
+
+    launcher.act(&ctx, Action::Rename);
+    let mut rename_output = egui::FullOutput::default();
+    for _ in 0..2 {
+        rename_output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0));
+        });
+    }
+    assert!(launcher.inline_rename.is_some());
+    assert!(ctx.wants_keyboard_input());
+    let rename_galley = rename_output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == long_name => Some(text),
+            _ => None,
+        })
+        .expect("Inline rename text shape");
+    assert!(
+        rename_galley.galley.rows.len() > 1,
+        "Inline rename editor must wrap the full name across multiple rows, got rows: {:?}",
+        rename_galley
+            .galley
+            .rows
+            .iter()
+            .map(|row| row.text())
+            .collect::<Vec<_>>()
+    );
+    let rendered_without_whitespace: String = rename_galley
+        .galley
+        .rows
+        .iter()
+        .flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr))
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    let expected_without_whitespace: String =
+        long_name.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert_eq!(rendered_without_whitespace, expected_without_whitespace);
+    assert!(
+        rename_galley
+            .galley
+            .rows
+            .iter()
+            .all(|row| !row.text().contains('…')),
+        "Inline rename editor must show full name without ellipsis"
+    );
+    let icon_rect = ctx.read_response(tile_id).expect("Tile response").rect;
+    assert!(
+        rename_galley.galley.size().y > 22.0,
+        "Inline rename editor height should grow for wrapped lines, got {}",
+        rename_galley.galley.size().y
+    );
+    assert!(
+        rename_galley.galley.rect.height() <= rename_galley.galley.size().y + 1.0
+            && icon_rect.left() <= rename_galley.pos.x,
+        "Inline rename text should fit inside tile bounds"
+    );
+
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![
+                egui::Event::Text(updated_name.into()),
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0));
+        },
+    );
+    assert!(launcher.inline_rename.is_none());
+    assert_eq!(launcher.instances[0].name, updated_name);
+
+    let mut post_tile_rect = egui::Rect::NOTHING;
+    let post_rename_output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            launcher.instance_tile(ui, 0, 100.0);
+            post_tile_rect = ui.ctx().read_response(tile_id).expect("Tile response").rect;
+        });
+    });
+    assert!(
+        (post_tile_rect.height() - (53.0 + 22.0)).abs() <= 1.0,
+        "Post-rename instance tile should return to single-line height, got {post_tile_rect:?}"
+    );
+    let post_galley = post_rename_output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == updated_name => Some(&text.galley),
+            _ => None,
+        })
+        .expect("Post-rename truncated tile shape");
+    assert_eq!(post_galley.rows.len(), 1);
+    assert!(post_galley.rows[0].text().ends_with('…'));
     Ok(())
 }
 

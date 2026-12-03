@@ -336,6 +336,7 @@ impl Launcher {
                         columns: &cols,
                         empty_hint: Some("No servers added."),
                         row_count: count,
+                        row_height: Some(row_h),
                     },
                     &mut dummy_sort,
                     None,

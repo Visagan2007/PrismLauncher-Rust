@@ -83,7 +83,51 @@ struct InstancePageTraits {
     has_no_texturepacks_trait: bool,
 }
 
+fn file_stamp_parts(path: &Path) -> (u64, u32, u64) {
+    fs::metadata(path).map_or((0, 0, 0), |meta| {
+        let (secs, nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+        (secs, nanos, meta.len())
+    })
+}
+
 impl InstancePageTraits {
+    fn inspect_cached(instance: &Instance, caches: &mut state::EditorTabCaches) -> Self {
+        let mmc_pack_stamp = file_stamp_parts(&instance.path.join("mmc-pack.json"));
+        let instance_cfg_stamp = file_stamp_parts(&instance.path.join("instance.cfg"));
+        let has_nilmods_dir = instance.game_dir().join("nilmods").is_dir();
+        let cache = caches.instance_tabs(&instance.path);
+        if let Some(cached) = &cache.traits
+            && cached.mmc_pack_stamp == mmc_pack_stamp
+            && cached.instance_cfg_stamp == instance_cfg_stamp
+            && cached.has_nilmods_dir == has_nilmods_dir
+        {
+            return Self {
+                has_forge: cached.has_forge,
+                mc_pre_1_6: cached.mc_pre_1_6,
+                has_nilmods_dir: cached.has_nilmods_dir,
+                global_data_packs: cached.global_data_packs,
+                has_texturepacks_trait: cached.has_texturepacks_trait,
+                has_no_texturepacks_trait: cached.has_no_texturepacks_trait,
+            };
+        }
+        let inspected = Self::inspect(instance);
+        cache.traits = Some(state::CachedInstanceTraitsEntry {
+            mmc_pack_stamp,
+            instance_cfg_stamp,
+            has_nilmods_dir: inspected.has_nilmods_dir,
+            has_forge: inspected.has_forge,
+            mc_pre_1_6: inspected.mc_pre_1_6,
+            global_data_packs: inspected.global_data_packs,
+            has_texturepacks_trait: inspected.has_texturepacks_trait,
+            has_no_texturepacks_trait: inspected.has_no_texturepacks_trait,
+        });
+        inspected
+    }
+
     fn inspect(instance: &Instance) -> Self {
         let mut has_forge = false;
         let mut mc_pre_1_6 = false;
@@ -310,18 +354,20 @@ impl Launcher {
         if !instance.path.is_dir() {
             return false;
         }
-        ui.ctx().request_repaint_after(IO_CACHE_TTL);
+        let running = self.is_instance_running(instance);
+        if running {
+            ui.ctx().request_repaint_after(IO_CACHE_TTL);
+        }
         if !self.io_cache.is_empty() {
             self.io_cache.prune_stale(Instant::now());
         }
-        let running = self.is_instance_running(instance);
         if running && !self.editor_page_state.was_running
             && (!notes.dirty() || self.save_notes(instance, notes))
         {
             *page = EditPage::Log;
         }
         self.editor_page_state.was_running = running;
-        let traits = InstancePageTraits::inspect(instance);
+        let traits = InstancePageTraits::inspect_cached(instance, &mut self.editor_tab_caches);
         let has_managed = self.managed_pack.is_some();
         if !page.should_display(&traits, has_managed) {
             *page = EditPage::Log;
@@ -502,6 +548,7 @@ impl Launcher {
                             ui.set_max_height(page_height);
                             ui.set_width(content_w);
                             ui.set_max_width(content_w);
+                            ui.shrink_clip_rect(ui.max_rect());
                             ui.spacing_mut().item_spacing.y = 4.0;
                             let opened = self.editor_page_state.last_page.replace(*page) != Some(*page);
                             match page {
@@ -879,6 +926,28 @@ fn paste_display_host<'a>(service: &'a str, base_url: &'a str) -> std::borrow::C
 #[cfg(test)]
 mod edit_instance_shell_tests {
     use super::*;
+
+    #[test]
+    fn instance_tab_cache_evicts_the_least_recently_used_instance() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_path_buf())?;
+        let mut caches = state::EditorTabCaches::default();
+        let retained = store.create("Retained", "", "1.21.1", "grass")?;
+        let evicted = store.create("Evicted", "", "1.21.1", "grass")?;
+        InstancePageTraits::inspect_cached(&retained, &mut caches);
+        InstancePageTraits::inspect_cached(&evicted, &mut caches);
+        for index in 0..14 {
+            let instance = store.create(&format!("Instance {index}"), "", "1.21.1", "grass")?;
+            InstancePageTraits::inspect_cached(&instance, &mut caches);
+        }
+        InstancePageTraits::inspect_cached(&retained, &mut caches);
+        let newest = store.create("Newest", "", "1.21.1", "grass")?;
+        InstancePageTraits::inspect_cached(&newest, &mut caches);
+        assert!(!caches.has_instance_tabs(&evicted.path));
+        assert!(caches.has_instance_tabs(&retained.path));
+        assert!(caches.has_instance_tabs(&newest.path));
+        Ok(())
+    }
 
     #[test]
     fn page_container_height_budget_never_overflows_footer() {
@@ -1452,6 +1521,225 @@ mod edit_instance_shell_tests {
         let _ = render(&mut launcher, vec![click(cancel_pos, false)]);
         assert!(launcher.editor_page_state.confirm_log_upload.is_none());
         assert!(!launcher.log_upload_in_flight);
+        Ok(())
+    }
+
+    #[test]
+    fn edit_instance_bottom_controls_stay_unclipped_across_tabs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let fixture = store.create("Bottom Clipping Fixture", "", "1.21.1", "grass")?;
+        let config_path = fixture.path.join("instance.cfg");
+        let mut config = std::fs::read_to_string(&config_path)?;
+        config.push_str("\nManagedPack=true\nManagedPackType=modrinth\nManagedPackID=Jkb29YJU\nManagedPackVersionID=3H4vNHWe\n");
+        std::fs::write(config_path, config)?;
+        let logs_dir = fixture.game_dir().join("logs");
+        std::fs::create_dir_all(&logs_dir)?;
+        let sample_log = logs_dir.join("latest.log");
+        std::fs::write(&sample_log, "[main/INFO]: hello\n[main/WARN]: world\n")?;
+        let mods_dir = fixture.game_dir().join("mods");
+        std::fs::create_dir_all(&mods_dir)?;
+        std::fs::write(mods_dir.join("example-mod-1.0.jar"), b"fake jar bytes")?;
+
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.log_instance = Some(fixture.id.clone());
+        launcher.log.push_back("[main/INFO]: line 1".into());
+        launcher.editor_log_wrap_lines = false;
+        launcher.editor_other_log_wrap_lines = false;
+        launcher.editor_selected_item = Some(sample_log);
+        launcher.editor_selected_log_file = Some("latest.log".into());
+        launcher.managed_pack = ManagedPackEditor::open(&fixture)?;
+        assert!(launcher.managed_pack.is_some(), "Expected ManagedPackEditor to open");
+        let mut notes = NotesDraft::load(&launcher.store, &fixture);
+
+        let mut failures = Vec::new();
+        for body_h in [746.0_f32, 540.0_f32] {
+            let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, body_h));
+            let mut render_with = |launcher: &mut Launcher, page_val: EditPage, events: Vec<egui::Event>| {
+                let mut page = page_val;
+                ctx.run(
+                    egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                    |ctx| {
+                        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                            assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, body_h));
+                        });
+                    },
+                )
+            };
+            let mut render = |launcher: &mut Launcher, page_val: EditPage| {
+                render_with(launcher, page_val, Vec::new())
+            };
+
+            let clipped_text = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+                shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text)
+                            if text.pos.x > 140.0 && text.galley.job.text.trim() == label =>
+                        {
+                            Some((text.galley.rect.translate(text.pos.to_vec2()), shape.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            let notes_out = render(&mut launcher, EditPage::Notes);
+            let expected_help = clipped_text(&notes_out.shapes, "Help")
+                .into_iter()
+                .next()
+                .expect("Missing Help button on Notes baseline");
+
+            let all_pages = [
+                EditPage::Log,
+                EditPage::Notes,
+                EditPage::Version,
+                EditPage::ManagedPack,
+                EditPage::Mods,
+                EditPage::ResourcePacks,
+                EditPage::ShaderPacks,
+                EditPage::Worlds,
+                EditPage::Screenshots,
+                EditPage::Settings,
+                EditPage::Servers,
+                EditPage::OtherLogs,
+            ];
+
+            for page in all_pages {
+                if page == EditPage::Version {
+                    launcher.editor_selected_component = Some(0);
+                } else {
+                    launcher.editor_selected_component = None;
+                }
+                if page == EditPage::Mods {
+                    let pre = render_with(&mut launcher, page, Vec::new());
+                    if let Some(pos) = pre.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text)
+                            if text.pos.x > 140.0 && text.galley.job.text.contains("example-mod-1.0") =>
+                        {
+                            Some(text.pos + text.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    }) {
+                        let _ = render_with(
+                            &mut launcher,
+                            page,
+                            vec![
+                                egui::Event::PointerMoved(pos),
+                                egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed: true,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                                egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed: false,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ],
+                        );
+                    }
+                }
+                let out = render_with(&mut launcher, page, Vec::new());
+                let help = clipped_text(&out.shapes, "Help")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| panic!("Missing Help button on {page:?} at height {body_h}"));
+                let close = clipped_text(&out.shapes, "Close")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| panic!("Missing Close button on {page:?} at height {body_h}"));
+
+                if (help.0.top() - expected_help.0.top()).abs() >= 1.0 {
+                    failures.push(format!(
+                        "Tab {page:?}@{body_h} shifted Help footer down by {}px (got {}, baseline {})",
+                        help.0.top() - expected_help.0.top(),
+                        help.0.top(),
+                        expected_help.0.top()
+                    ));
+                }
+                if help.0.bottom() > help.1.bottom() + 0.5 || close.0.bottom() > close.1.bottom() + 0.5 {
+                    failures.push(format!(
+                        "Footer buttons clipped on {page:?}@{body_h}: help={help:?}, close={close:?}"
+                    ));
+                }
+                if help.0.bottom() > screen.bottom() - 4.0 {
+                    failures.push(format!(
+                        "Footer Help too close to/past bottom edge on {page:?}@{body_h}: {help:?}"
+                    ));
+                }
+
+                if matches!(page, EditPage::Log | EditPage::OtherLogs) {
+                    for label in ["Search", "Find", "Bottom"] {
+                        let matches = clipped_text(&out.shapes, label);
+                        if matches.is_empty() {
+                            failures.push(format!("Missing footer search control {label} on {page:?}@{body_h}"));
+                        }
+                        for (rect, clip) in matches {
+                            if rect.bottom() > clip.bottom() + 0.5 {
+                                failures.push(format!(
+                                    "Control {label} bottom-clipped on {page:?}@{body_h}: rect={rect:?}, clip={clip:?}"
+                                ));
+                            }
+                            if rect.right() > clip.right() + 0.5 {
+                                failures.push(format!(
+                                    "Control {label} right-clipped on {page:?}@{body_h}: rect={rect:?}, clip={clip:?}"
+                                ));
+                            }
+                            if rect.bottom() > help.0.top() - 4.0 {
+                                failures.push(format!(
+                                    "Control {label} overlaps/crowds Help footer on {page:?}@{body_h}: rect={rect:?}, help={help:?}"
+                                ));
+                            }
+                        }
+                    }
+                    let bottom_btn_frames: Vec<_> = out
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(r)
+                                if r.rect.left() > 700.0
+                                    && r.rect.top() > help.0.top() - 45.0
+                                    && r.rect.top() < help.0.top()
+                                    && (20.0..=30.0).contains(&r.rect.height()) =>
+                            {
+                                Some((r.rect, shape.clip_rect))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if bottom_btn_frames.is_empty() {
+                        failures.push(format!("Expected Search/Find/Bottom frame shapes on {page:?}@{body_h}"));
+                    }
+                    for (rect, clip) in bottom_btn_frames {
+                        if rect.bottom() > clip.bottom() + 0.5 || rect.right() > clip.right() + 0.5 {
+                            failures.push(format!(
+                                "Bottom control frame clipped on {page:?}@{body_h}: rect={rect:?}, clip={clip:?}"
+                            ));
+                        }
+                    }
+                } else if matches!(
+                    page,
+                    EditPage::Version | EditPage::Mods | EditPage::ResourcePacks | EditPage::ShaderPacks
+                ) {
+                    for (rect, clip) in clipped_text(&out.shapes, "Search") {
+                        if rect.bottom() > clip.bottom() + 0.5 {
+                            failures.push(format!(
+                                "Search hint bottom-clipped on {page:?}@{body_h}: rect={rect:?}, clip={clip:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Layout overflows/clipping detected:\n{}",
+            failures.join("\n")
+        );
         Ok(())
     }
 }

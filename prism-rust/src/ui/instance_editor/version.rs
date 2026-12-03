@@ -1,8 +1,28 @@
+use super::state::{CachedVersionComponentsEntry, EditorTabCaches};
 use super::*;
-use crate::services::meta::{MetaClient, MetaVersionEntry};
 use crate::instances::components::{
     ComponentSeverity, ProfileComponent, load_instance_components,
 };
+use crate::services::meta::{MetaClient, MetaVersionEntry};
+
+fn version_file_stamp(path: &Path) -> (u64, u32, u64) {
+    fs::metadata(path).map_or((0, 0, 0), |meta| {
+        let (s, ns) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+        (s, ns, meta.len())
+    })
+}
+
+fn patches_dir_stamp(dir: &Path) -> (u64, u32) {
+    fs::metadata(dir)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
+}
 
 #[derive(Default)]
 pub(in crate::ui) struct VersionPageState {
@@ -10,6 +30,7 @@ pub(in crate::ui) struct VersionPageState {
     pub(super) cached_at: Option<Instant>,
     pub(super) cached: Vec<ProfileComponent>,
     pub(super) cache_error: Option<String>,
+    dirty: bool,
     pub(super) deps_sync_attempted: Option<PathBuf>,
     pub(super) deps_sync_in_flight: Option<PathBuf>,
     pub(super) change_version: Option<ChangeVersionModal>,
@@ -24,10 +45,12 @@ pub(in crate::ui) struct VersionPageState {
 impl VersionPageState {
     pub(in crate::ui) fn invalidate(&mut self) {
         self.cached_at = None;
+        self.dirty = true;
     }
 
     pub(in crate::ui) fn invalidate_with_deps(&mut self) {
         self.cached_at = None;
+        self.dirty = true;
         self.deps_sync_attempted = None;
     }
 
@@ -38,26 +61,42 @@ impl VersionPageState {
         self.deps_sync_attempted = Some(instance_path.to_path_buf());
     }
 
-    pub(super) fn refresh(&mut self, instance: &Instance) {
-        let valid = self.cached_path.as_ref() == Some(&instance.path)
-            && self
-                .cached_at
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(1200));
-        if valid {
+    pub(super) fn refresh_with_caches(&mut self, instance: &Instance, caches: &mut EditorTabCaches) {
+        let mmc_stamp = version_file_stamp(&instance.path.join("mmc-pack.json"));
+        let patches_stamp = patches_dir_stamp(&instance.path.join("patches"));
+
+        let cache = caches.instance_tabs(&instance.path);
+        if !self.dirty
+            && let Some(cached) = &cache.version_components
+            && !cached.dirty
+            && cached.mmc_pack_stamp == mmc_stamp
+            && cached.patches_dir_stamp == patches_stamp
+        {
+            if self.cached_path.as_ref() != Some(&instance.path) || self.cached_at.is_none() {
+                self.cached_path = Some(instance.path.clone());
+                self.cached_at = Some(Instant::now());
+                self.cached = (*cached.comps).clone();
+                self.cache_error = cached.error.clone();
+            }
             return;
         }
+
+        self.dirty = false;
         self.cached_path = Some(instance.path.clone());
         self.cached_at = Some(Instant::now());
-        match load_instance_components(instance) {
-            Ok(comps) => {
-                self.cached = comps;
-                self.cache_error = None;
-            }
-            Err(error) => {
-                self.cached.clear();
-                self.cache_error = Some(format!("{error:#}"));
-            }
-        }
+        let (comps, cache_error) = match load_instance_components(instance) {
+            Ok(comps) => (comps, None),
+            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+        };
+        self.cached = comps.clone();
+        self.cache_error = cache_error.clone();
+        cache.version_components = Some(CachedVersionComponentsEntry {
+            mmc_pack_stamp: mmc_stamp,
+            patches_dir_stamp: patches_stamp,
+            comps: std::sync::Arc::new(comps),
+            error: cache_error,
+            dirty: false,
+        });
     }
 
     pub(in crate::ui) fn receive_component_versions(
@@ -390,7 +429,9 @@ impl Launcher {
         width: f32,
         height: f32,
     ) {
-        self.editor_page_state.version_page.refresh(instance);
+        self.editor_page_state
+            .version_page
+            .refresh_with_caches(instance, &mut self.editor_tab_caches);
         let comps = self.editor_page_state.version_page.cached.clone();
         let cache_error = self.editor_page_state.version_page.cache_error.clone();
         if self
@@ -570,7 +611,7 @@ impl Launcher {
 
                     let info_reserved = if info_content.is_empty() { 0.0 } else { 124.0 };
                     let search_h = 26.0;
-                    let table_h = (height - search_h - info_reserved - 8.0).max(110.0);
+                    let table_h = (height - search_h - info_reserved - 12.0).max(110.0);
 
                     if let Some(err) = &cache_error {
                         ui.colored_label(ui.visuals().error_fg_color, err);
@@ -613,6 +654,7 @@ impl Launcher {
                             columns: &columns,
                             empty_hint,
                             row_count: visible_indices.len(),
+                            row_height: Some(22.0),
                         },
                         &mut no_sort,
                         None,

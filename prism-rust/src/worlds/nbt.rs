@@ -306,10 +306,10 @@ pub(super) fn rewrite_level_name(bytes: &[u8], new_name: &str) -> Result<Vec<u8>
     let mut inner = Reader(&bytes[data_start..data_end]);
     let mut wrote_name = false;
     while let Some((tag, name)) = inner.named_tag()? {
-        let entry_start = data_start + (&bytes[data_start..data_end].len() - inner.0.len())
+        let entry_start = data_start + (data_end - data_start - inner.0.len())
             - (1 + 2 + name.len());
         inner.skip(tag, 2)?;
-        let entry_end = data_start + (&bytes[data_start..data_end].len() - inner.0.len());
+        let entry_end = data_end - inner.0.len();
         if name == b"LevelName" {
             if !wrote_name {
                 write_string_tag(&mut out, "LevelName", new_name);

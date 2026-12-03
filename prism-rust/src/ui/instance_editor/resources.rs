@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -11,9 +13,10 @@ use super::resource_browser::{
     ResourceUpdateCheckEvent, ResourceUpdateDialog, UpdateChannel, UpdateDialogAction,
     spawn_update_check,
 };
+use super::state::{CachedResourceTab, EditorTabCaches, RESOURCE_BG_REVALIDATE_AGE, ResourceIconKey};
 use super::widgets;
 use super::{
-    IO_CACHE_TTL, Launcher, MessageBoxIcon, MessageBoxResult, MessageBoxSpec, MessageBoxState,
+    Event, Launcher, MessageBoxIcon, MessageBoxResult, MessageBoxSpec, MessageBoxState,
     MessageButton, MessageButtonRole, contains_ignore_ascii_case, show_embedded_message_modal,
     trash_display_name,
 };
@@ -21,17 +24,36 @@ use crate::curseforge::CurseForgeClient;
 use crate::instances::Instance;
 use crate::instances::components::load_instance_components;
 use crate::instances::resources::{
-    ExportListFormat, ExportListOptions, ResourceColumn, ResourceEntry, ResourceKind,
-    add_resource_files, export_mod_list, read_column_sizes, read_column_visibility, remove_resources,
-    reset_update_metadata, scan_resources, set_update_lock, toggle_resource_enabled,
-    write_column_sizes, write_column_visibility,
+    CachedResourceRecord, ExportListFormat, ExportListOptions, ResourceColumn, ResourceEntry,
+    ResourceKind, add_resource_files, export_mod_list, read_column_sizes, read_column_visibility,
+    remove_resources, reset_update_metadata, scan_resources_cached, set_update_lock,
+    toggle_resource_enabled, write_column_sizes, write_column_visibility,
 };
+
+const MAX_SYNC_PARSE_COLD: usize = 8;
+const MAX_ICON_DECODES_PER_FRAME: usize = 16;
+const MAX_FAILED_RESOURCE_ICONS: usize = 2048;
+
+struct MemoizedResourceView {
+    scope_key: Option<(PathBuf, ResourceKind)>,
+    revision: u64,
+    search_text: String,
+    sort_col: Option<(usize, bool)>,
+    visible_cols_keys: Vec<&'static str>,
+    required_by_map: HashMap<String, Vec<String>>,
+    installed_internal_ids: HashSet<String>,
+    visible_indices: Vec<usize>,
+    total_count: usize,
+    enabled_count: usize,
+}
 
 #[derive(Default)]
 pub(in crate::ui) struct ResourcesPageState {
     cached_key: Option<(PathBuf, ResourceKind)>,
     cached_at: Option<Instant>,
-    entries: Vec<ResourceEntry>,
+    entries: Arc<Vec<ResourceEntry>>,
+    symlink_paths: Arc<HashSet<PathBuf>>,
+    active_revision: u64,
     scan_error: Option<String>,
     selected_paths: BTreeSet<PathBuf>,
     last_clicked_path: Option<PathBuf>,
@@ -43,8 +65,10 @@ pub(in crate::ui) struct ResourcesPageState {
     show_images: bool,
     hidden_cols: HashSet<String>,
     column_sizes: HashMap<String, f32>,
-    icon_cache: HashMap<PathBuf, egui::TextureHandle>,
-    failed_icons: HashSet<PathBuf>,
+    local_tabs: HashMap<(PathBuf, ResourceKind), CachedResourceTab>,
+    dirty_keys: HashSet<(PathBuf, ResourceKind)>,
+    view_cache: Option<MemoizedResourceView>,
+    next_revision: u64,
     confirm_remove: Option<ConfirmRemoveModal>,
     confirm_dependencies: Option<DependencyToggle>,
     confirm_toggle: Option<(Vec<(PathBuf, bool)>, MessageBoxState)>,
@@ -103,30 +127,148 @@ impl ResourceInfoPopup {
     }
 }
 
+fn icon_key_for_entry(folder: &Path, entry: &ResourceEntry) -> ResourceIconKey {
+    let base_name_lower = entry
+        .file_name
+        .strip_suffix(".disabled")
+        .unwrap_or(&entry.file_name)
+        .to_ascii_lowercase();
+    ResourceIconKey {
+        folder: folder.to_path_buf(),
+        base_name_lower,
+        modified_epoch: entry.modified_epoch,
+        size_bytes: entry.size_bytes,
+    }
+}
+
+fn resource_icon(
+    ctx: &Context,
+    caches: &mut EditorTabCaches,
+    folder: &Path,
+    entry: &ResourceEntry,
+    remaining_decodes: &mut usize,
+) -> Option<egui::TextureHandle> {
+    let bytes = entry.icon_png.as_ref()?;
+    let key = icon_key_for_entry(folder, entry);
+    if let Some(texture) = caches.resource_icons.get(&key) {
+        return Some(texture.clone());
+    }
+    if caches.failed_resource_icons.contains(&key) {
+        return None;
+    }
+    if *remaining_decodes == 0 {
+        ctx.request_repaint();
+        return None;
+    }
+    *remaining_decodes -= 1;
+    let Some(texture) = decode_icon_texture(ctx, &entry.path, bytes) else {
+        if caches.failed_resource_icons.len() >= MAX_FAILED_RESOURCE_ICONS {
+            caches.failed_resource_icons.clear();
+        }
+        caches.failed_resource_icons.insert(key);
+        return None;
+    };
+    caches.insert_resource_icon(key, texture.clone());
+    Some(texture)
+}
+
 impl ResourcesPageState {
     pub(in crate::ui) fn invalidate(&mut self) {
         self.cached_at = None;
+        if let Some(key) = self.cached_key.clone() {
+            if let Some(tab) = self.local_tabs.get_mut(&key) {
+                tab.dirty = true;
+            }
+            self.dirty_keys.insert(key);
+        }
+    }
+
+    pub(in crate::ui) fn invalidate_key(&mut self, folder: &Path, kind: ResourceKind) {
+        let key = (folder.to_path_buf(), kind);
+        if self.cached_key.as_ref() == Some(&key) {
+            self.cached_at = None;
+        }
+        if let Some(tab) = self.local_tabs.get_mut(&key) {
+            tab.dirty = true;
+        }
+        self.dirty_keys.insert(key);
+    }
+
+    pub(in crate::ui) fn clear_selection_and_modals(&mut self) {
+        self.selected_paths.clear();
+        self.last_clicked_path = None;
+        self.search_text.clear();
+        self.scan_error = None;
+        self.confirm_remove = None;
+        self.confirm_dependencies = None;
+        self.confirm_toggle = None;
+        self.confirm_reset_meta = None;
+        self.confirm_missing_loader = None;
+        self.confirm_update = None;
+        self.confirm_change_version = None;
+        self.export_dialog = None;
+        self.info_popup = None;
+        self.full_text_popup = None;
     }
 
     pub(in crate::ui) fn reset_view(&mut self) {
         self.cached_key = None;
         self.col_visibility_scope = None;
         self.cached_at = None;
-        self.entries.clear();
-        self.scan_error = None;
-        self.selected_paths.clear();
-        self.last_clicked_path = None;
-        self.search_text.clear();
-        self.icon_cache.clear();
-        self.failed_icons.clear();
+        self.entries = Arc::default();
+        self.symlink_paths = Arc::default();
+        self.view_cache = None;
+        self.clear_selection_and_modals();
+        self.local_tabs.clear();
+        self.dirty_keys.clear();
     }
 
+    fn bump_revision(&mut self) -> u64 {
+        self.next_revision = self.next_revision.wrapping_add(1).max(1);
+        self.next_revision
+    }
+
+    fn apply_tab_snapshot(&mut self, key: (PathBuf, ResourceKind), tab: &CachedResourceTab) {
+        self.cached_key = Some(key);
+        self.cached_at = Some(tab.last_checked);
+        self.entries = Arc::clone(&tab.entries);
+        self.symlink_paths = Arc::clone(&tab.symlink_paths);
+        self.active_revision = tab.revision;
+        self.scan_error = tab.scan_error.clone();
+        self.view_cache = None;
+        if !tab.entries.is_empty() || tab.scan_error.is_none() {
+            let existing: HashSet<&PathBuf> = tab.entries.iter().map(|e| &e.path).collect();
+            self.selected_paths.retain(|p| existing.contains(p));
+            if let Some(last) = &self.last_clicked_path
+                && !existing.contains(last)
+            {
+                self.last_clicked_path = None;
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn ensure_loaded(
         &mut self,
         folder: &Path,
         kind: ResourceKind,
         instance: &Instance,
         global_visibility: Option<&HashMap<String, bool>>,
+    ) {
+        self.ensure_loaded_with_caches(folder, kind, instance, global_visibility, None, None, None, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_loaded_with_caches(
+        &mut self,
+        folder: &Path,
+        kind: ResourceKind,
+        instance: &Instance,
+        global_visibility: Option<&HashMap<String, bool>>,
+        mut caches: Option<&mut EditorTabCaches>,
+        cache_root: Option<&Path>,
+        async_sender: Option<(&Context, &mpsc::Sender<Event>, u64)>,
+        previous_page_changed: Option<bool>,
     ) {
         if !self.col_visibility_scope.as_ref().is_some_and(|(path, loaded_kind)| {
             path == &instance.path && *loaded_kind == kind
@@ -161,38 +303,187 @@ impl ResourcesPageState {
                 .unwrap_or(1);
             self.sort_col = Some((default_col, true));
         }
-        let valid = self
-            .cached_key
-            .as_ref()
-            .is_some_and(|(p, k)| p == folder && *k == kind)
-            && self
-                .cached_at
-                .is_some_and(|at| at.elapsed() < IO_CACHE_TTL);
-        if valid {
+
+        let key = (folder.to_path_buf(), kind);
+        let key_changed = self.cached_key.as_ref() != Some(&key);
+        let explicitly_dirty = self.dirty_keys.remove(&key);
+        if explicitly_dirty {
+            if let Some(c) = caches.as_deref_mut() {
+                c.mark_resource_dirty(folder, kind);
+            }
+            if let Some(t) = self.local_tabs.get_mut(&key) {
+                t.dirty = true;
+            }
+        }
+
+        let existing_tab: Option<CachedResourceTab> = match caches.as_deref_mut() {
+            Some(c) => c.touch_resource_tab(&key).cloned(),
+            None => self.local_tabs.get(&key).cloned(),
+        };
+
+        if let Some(mut tab) = existing_tab {
+            let opened = previous_page_changed.unwrap_or(key_changed);
+            let bg_due = opened && tab.last_checked.elapsed() >= RESOURCE_BG_REVALIDATE_AGE;
+
+            if !tab.dirty && !tab.has_unresolved && !bg_due {
+                if key_changed || self.active_revision != tab.revision {
+                    self.apply_tab_snapshot(key, &tab);
+                }
+                return;
+            }
+
+            // Explicit local mutations (`dirty`) resolve synchronously via incremental cache
+            // (parsing only new/modified archives) unless background already handles large unresolved cold batches.
+            if tab.dirty {
+                let sync_cap = async_sender.as_ref().map(|_| MAX_SYNC_PARSE_COLD);
+                match scan_resources_cached(folder, kind, cache_root, Some(&tab.records), sync_cap) {
+                    Ok(outcome) => {
+                        let rev = self.bump_revision();
+                        let scan_count = tab.scan_count.saturating_add(1);
+                        tab = CachedResourceTab {
+                            entries: Arc::new(outcome.entries),
+                            records: Arc::new(outcome.records),
+                            symlink_paths: Arc::new(outcome.symlink_paths),
+                            scan_error: None,
+                            last_checked: Instant::now(),
+                            dirty: false,
+                            has_unresolved: !outcome.unresolved_paths.is_empty(),
+                            in_flight_request: None,
+                            scan_count,
+                            last_parsed_count: outcome.parsed_count,
+                            last_cached_count: outcome.cached_count,
+                            revision: rev,
+                        };
+                    }
+                    Err(err) => {
+                        let rev = self.bump_revision();
+                        tab.entries = Arc::default();
+                        tab.symlink_paths = Arc::default();
+                        tab.scan_error = Some(format!("{err:#}"));
+                        tab.last_checked = Instant::now();
+                        tab.dirty = false;
+                        tab.has_unresolved = false;
+                        tab.in_flight_request = None;
+                        tab.scan_count = tab.scan_count.saturating_add(1);
+                        tab.last_parsed_count = 0;
+                        tab.last_cached_count = 0;
+                        tab.revision = rev;
+                    }
+                }
+            }
+
+            if (bg_due || tab.has_unresolved)
+                && tab.in_flight_request.is_none()
+                && let Some((ctx, tx, req_id)) = async_sender
+            {
+                tab.in_flight_request = Some(req_id);
+                spawn_resource_tab_scan(
+                    ctx,
+                    tx,
+                    req_id,
+                    folder.to_path_buf(),
+                    kind,
+                    cache_root.map(Path::to_path_buf),
+                    Some(Arc::clone(&tab.records)),
+                );
+            }
+
+            self.apply_tab_snapshot(key.clone(), &tab);
+            if let Some(c) = caches {
+                c.upsert_resource_tab(key, tab);
+            } else {
+                self.local_tabs.insert(key, tab);
+            }
             return;
         }
-        self.cached_key = Some((folder.to_path_buf(), kind));
-        self.cached_at = Some(Instant::now());
-        self.icon_cache.clear();
-        self.failed_icons.clear();
-        match scan_resources(folder, kind) {
-            Ok(list) => {
-                self.entries = list;
-                self.scan_error = None;
-                let existing: HashSet<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
-                self.selected_paths.retain(|p| existing.contains(p));
-                if let Some(last) = &self.last_clicked_path
-                    && !existing.contains(last)
-                {
-                    self.last_clicked_path = None;
+
+        // Cold in-memory open: check disk cache + stat cleanly, capping cold uncached archive parses.
+        let sync_cap = async_sender.as_ref().map(|_| MAX_SYNC_PARSE_COLD);
+        let mut new_tab = match scan_resources_cached(folder, kind, cache_root, None, sync_cap) {
+            Ok(outcome) => {
+                let rev = self.bump_revision();
+                let has_unresolved = !outcome.unresolved_paths.is_empty();
+                CachedResourceTab {
+                    entries: Arc::new(outcome.entries),
+                    records: Arc::new(outcome.records),
+                    symlink_paths: Arc::new(outcome.symlink_paths),
+                    scan_error: None,
+                    last_checked: Instant::now(),
+                    dirty: false,
+                    has_unresolved,
+                    in_flight_request: None,
+                    scan_count: 1,
+                    last_parsed_count: outcome.parsed_count,
+                    last_cached_count: outcome.cached_count,
+                    revision: rev,
                 }
             }
             Err(err) => {
-                self.entries.clear();
-                self.scan_error = Some(format!("{err:#}"));
+                let rev = self.bump_revision();
+                CachedResourceTab {
+                    entries: Arc::default(),
+                    records: Arc::default(),
+                    symlink_paths: Arc::default(),
+                    scan_error: Some(format!("{err:#}")),
+                    last_checked: Instant::now(),
+                    dirty: false,
+                    has_unresolved: false,
+                    in_flight_request: None,
+                    scan_count: 1,
+                    last_parsed_count: 0,
+                    last_cached_count: 0,
+                    revision: rev,
+                }
             }
+        };
+
+        if new_tab.has_unresolved
+            && let Some((ctx, tx, req_id)) = async_sender
+        {
+            new_tab.in_flight_request = Some(req_id);
+            spawn_resource_tab_scan(
+                ctx,
+                tx,
+                req_id,
+                folder.to_path_buf(),
+                kind,
+                cache_root.map(Path::to_path_buf),
+                Some(Arc::clone(&new_tab.records)),
+            );
+        }
+
+        self.apply_tab_snapshot(key.clone(), &new_tab);
+        if let Some(c) = caches {
+            c.upsert_resource_tab(key, new_tab);
+        } else {
+            self.local_tabs.insert(key, new_tab);
         }
     }
+}
+
+fn spawn_resource_tab_scan(
+    ctx: &Context,
+    tx: &mpsc::Sender<Event>,
+    request_id: u64,
+    folder: PathBuf,
+    kind: ResourceKind,
+    cache_root: Option<PathBuf>,
+    previous: Option<Arc<Vec<CachedResourceRecord>>>,
+) {
+    let ctx = ctx.clone();
+    let tx = tx.clone();
+    thread::spawn(move || {
+        let prev_slice = previous.as_deref().map(Vec::as_slice);
+        let result = scan_resources_cached(&folder, kind, cache_root.as_deref(), prev_slice, None)
+            .map_err(|err| format!("{err:#}"));
+        let _ = tx.send(Event::ResourceTabScanned {
+            folder,
+            kind,
+            request_id,
+            result,
+        });
+        ctx.request_repaint();
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -347,20 +638,6 @@ impl Launcher {
     ) {
         let folder = match override_folder {
             Some(p) => p.to_path_buf(),
-            None if kind == ResourceKind::DataPacks => {
-                let raw = instance.global_datapacks_path().unwrap_or_default();
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    instance.game_dir().join("datapacks")
-                } else {
-                    let candidate = PathBuf::from(trimmed);
-                    if candidate.is_absolute() {
-                        candidate
-                    } else {
-                        self.store.root.join(candidate)
-                    }
-                }
-            }
             None => match kind.folder_for(instance) {
                 Ok(dir) => dir,
                 Err(err) => {
@@ -370,13 +647,19 @@ impl Launcher {
             },
         };
 
+        let request_id = self.next_request_id();
+        let cache_root = self.store.root.join("cache");
         self.editor_page_state
             .resource_page
-            .ensure_loaded(
+            .ensure_loaded_with_caches(
                 &folder,
                 kind,
                 instance,
                 self.preferences.resource_column_visibility.get(kind.column_settings_id()),
+                Some(&mut self.editor_tab_caches),
+                Some(&cache_root),
+                Some((ui.ctx(), &self.tx, request_id)),
+                None,
             );
 
         let all_cols = kind.all_columns();
@@ -420,80 +703,70 @@ impl Launcher {
             })
             .collect();
 
-        // Filter, sort, and pre-decode visible icons cleanly before snapshot borrow
         let filter_lower = self.editor_page_state.resource_page.search_text.to_ascii_lowercase();
         let show_images = self.editor_page_state.resource_page.show_images;
-        let to_decode: Vec<(PathBuf, Vec<u8>)> = if show_images {
-            self.editor_page_state
-                .resource_page
-                .entries
-                .iter()
-                .filter_map(|e| {
-                    let bytes = e.icon_png.as_ref()?;
-                    if self.editor_page_state.resource_page.icon_cache.contains_key(&e.path)
-                        || self.editor_page_state.resource_page.failed_icons.contains(&e.path)
-                    {
-                        None
-                    } else {
-                        Some((e.path.clone(), bytes.clone()))
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        for (icon_path, png_bytes) in to_decode {
-            if let Some(tex) = decode_icon_texture(ui.ctx(), &icon_path, &png_bytes) {
-                self.editor_page_state
-                    .resource_page
-                    .icon_cache
-                    .insert(icon_path, tex);
-            } else {
-                self.editor_page_state
-                    .resource_page
-                    .failed_icons
-                    .insert(icon_path);
+        let visible_cols_keys: Vec<&'static str> = visible_cols.iter().map(|col| col.key()).collect();
+
+        {
+            let page_state = &mut self.editor_page_state.resource_page;
+            let entries_ref = &page_state.entries;
+            let scope_key = Some((folder.clone(), kind));
+            let cache_valid = page_state.view_cache.as_ref().is_some_and(|vc| {
+                vc.scope_key == scope_key
+                    && vc.revision == page_state.active_revision
+                    && vc.search_text == filter_lower
+                    && vc.sort_col == page_state.sort_col
+                    && vc.visible_cols_keys == visible_cols_keys
+            });
+            if !cache_valid {
+                let required_by_map = build_required_by_map(entries_ref);
+                let installed_internal_ids: HashSet<String> = entries_ref
+                    .iter()
+                    .map(|e| e.internal_id.clone())
+                    .collect();
+                let mut visible_indices: Vec<usize> = entries_ref
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        filter_lower.is_empty()
+                            || contains_ignore_ascii_case(&entry.name, &filter_lower)
+                            || contains_ignore_ascii_case(&entry.file_name, &filter_lower)
+                            || contains_ignore_ascii_case(entry.effective_version(), &filter_lower)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if let Some((vis_sort_idx, asc)) = page_state.sort_col
+                    && let Some(sort_col) = visible_cols.get(vis_sort_idx).copied()
+                {
+                    visible_indices.sort_by(|&ia, &ib| {
+                        let a = &entries_ref[ia];
+                        let b = &entries_ref[ib];
+                        let ord = compare_resource_entries(a, b, kind, sort_col, &required_by_map);
+                        if asc { ord } else { ord.reverse() }
+                    });
+                }
+                let total_count = entries_ref.len();
+                let enabled_count = entries_ref.iter().filter(|entry| entry.enabled).count();
+                page_state.view_cache = Some(MemoizedResourceView {
+                    scope_key,
+                    revision: page_state.active_revision,
+                    search_text: filter_lower.clone(),
+                    sort_col: page_state.sort_col,
+                    visible_cols_keys,
+                    required_by_map,
+                    installed_internal_ids,
+                    visible_indices,
+                    total_count,
+                    enabled_count,
+                });
             }
         }
-        let icon_lookup: HashMap<PathBuf, egui::TextureId> = self
-            .editor_page_state
-            .resource_page
-            .icon_cache
-            .iter()
-            .map(|(k, v)| (k.clone(), v.id()))
-            .collect();
 
-        let entries_ref = &self.editor_page_state.resource_page.entries;
-        let required_by_map = build_required_by_map(entries_ref);
+        let entries_snapshot = Arc::clone(&self.editor_page_state.resource_page.entries);
+        let symlink_paths = Arc::clone(&self.editor_page_state.resource_page.symlink_paths);
 
-        let mut visible_indices: Vec<usize> = entries_ref
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                filter_lower.is_empty()
-                    || contains_ignore_ascii_case(&entry.name, &filter_lower)
-                    || contains_ignore_ascii_case(&entry.file_name, &filter_lower)
-                    || contains_ignore_ascii_case(entry.effective_version(), &filter_lower)
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-
-        if let Some((vis_sort_idx, asc)) = self.editor_page_state.resource_page.sort_col
-            && let Some(sort_col) = visible_cols.get(vis_sort_idx).copied()
-        {
-            visible_indices.sort_by(|&ia, &ib| {
-                let a = &entries_ref[ia];
-                let b = &entries_ref[ib];
-                let ord = compare_resource_entries(a, b, kind, sort_col, &required_by_map);
-                if asc { ord } else { ord.reverse() }
-            });
-        }
-
-        let entries_snapshot = entries_ref.clone();
-        let installed_internal_ids: HashSet<&str> = entries_snapshot
-            .iter()
-            .map(|e| e.internal_id.as_str())
-            .collect();
+        let mut remaining_icon_decodes = MAX_ICON_DECODES_PER_FRAME;
+        let mut row_textures = Vec::new();
 
         // Determine current info frame entry
         let current_entry = self
@@ -517,19 +790,11 @@ impl Launcher {
             ResourceKind::ShaderPacks => "shaderpacks",
         }).map(egui::TextureHandle::id);
         let mut info_content = current_entry.as_ref().map(resource_info_frame).unwrap_or_default();
-        if let Some(entry) = &current_entry {
-            let state = &mut self.editor_page_state.resource_page;
-            if let Some(png) = &entry.icon_png
-                && !state.icon_cache.contains_key(&entry.path)
-                && !state.failed_icons.contains(&entry.path)
-            {
-                if let Some(image) = decode_icon_texture(ui.ctx(), &entry.path, png) {
-                    state.icon_cache.insert(entry.path.clone(), image);
-                } else {
-                    state.failed_icons.insert(entry.path.clone());
-                }
-            }
-            info_content.icon = state.icon_cache.get(&entry.path).map(egui::TextureHandle::id).or(fallback_icon);
+        let info_texture = current_entry.as_ref().and_then(|entry| {
+            resource_icon(ui.ctx(), &mut self.editor_tab_caches, &folder, entry, &mut remaining_icon_decodes)
+        });
+        if current_entry.is_some() {
+            info_content.icon = info_texture.as_ref().map(egui::TextureHandle::id).or(fallback_icon);
         }
 
         let mut widebar_buttons = vec![
@@ -566,12 +831,21 @@ impl Launcher {
             .cloned()
             .collect();
         let has_sel = !selected_entries.is_empty();
+        let view_cache = self
+            .editor_page_state
+            .resource_page
+            .view_cache
+            .as_ref()
+            .expect("resource view_cache initialized");
         let counts = resource_counts(
-            entries_snapshot.len(),
-            entries_snapshot.iter().filter(|entry| entry.enabled).count(),
-            (!filter_lower.is_empty()).then_some(visible_indices.len()),
+            view_cache.total_count,
+            view_cache.enabled_count,
+            (!filter_lower.is_empty()).then_some(view_cache.visible_indices.len()),
             selected_entries.len(),
         );
+        let visible_indices = view_cache.visible_indices.clone();
+        let required_by_map = view_cache.required_by_map.clone();
+        let installed_internal_ids = view_cache.installed_internal_ids.clone();
         let all_sel_locked = has_sel
             && selected_entries
                 .iter()
@@ -744,7 +1018,7 @@ impl Launcher {
                 ui.label(&counts);
                 let info_h = if info_content.is_empty() { 0.0 } else { 124.0 };
                 let search_h = 24.0;
-                let table_h = (height - info_h - search_h - 26.0).max(100.0);
+                let table_h = (ui.available_height() - info_h - search_h - 8.0).max(100.0);
 
                 let row_h = if show_images { 38.0_f32 } else { 22.0_f32 };
                 let selected_set = &self.editor_page_state.resource_page.selected_paths;
@@ -760,15 +1034,24 @@ impl Launcher {
                         columns: &table_cols,
                         empty_hint: Some("No items found."),
                         row_count: visible_indices.len(),
+                        row_height: Some(row_h),
                     },
                     &mut self.editor_page_state.resource_page.sort_col,
                     Some(&mut header_menu_cb),
                     |ui, vis_pos, col_widths, row_w| {
                         let entry_idx = visible_indices[vis_pos];
                         let entry = &entries_snapshot[entry_idx];
+                        let mut row_icon = fallback_icon;
+                        if show_images
+                            && let Some(texture) = resource_icon(
+                                ui.ctx(), &mut self.editor_tab_caches, &folder, entry, &mut remaining_icon_decodes,
+                            )
+                        {
+                            row_icon = Some(texture.id());
+                            row_textures.push(texture);
+                        }
                         let is_sel = selected_set.contains(&entry.path);
-                        let is_sym = fs::symlink_metadata(&entry.path)
-                            .is_ok_and(|m| m.file_type().is_symlink());
+                        let is_sym = symlink_paths.contains(&entry.path);
                         let missing_deps = show_incompat
                             && kind.is_mod_like()
                             && entry
@@ -894,7 +1177,7 @@ impl Launcher {
                                         );
                                         tx_left += 16.0;
                                     }
-                                    if show_images && let Some(texture) = icon_lookup.get(&entry.path).copied().or(fallback_icon) {
+                                    if show_images && let Some(texture) = row_icon {
                                         egui::Image::new((texture, Vec2::splat(32.0))).paint_at(
                                             ui,
                                             egui::Rect::from_min_size(
@@ -1042,7 +1325,7 @@ impl Launcher {
                 } else {
                     match add_resource_files(&folder, &accepted) {
                         Ok(count) => {
-                            self.editor_page_state.resource_page.invalidate();
+                            self.invalidate_resource_folder(&folder, kind);
                             self.flash = if accepted.len() < dropped.len() {
                                 format!("Added {count} resource(s). Skipped unsupported files.")
                             } else {
@@ -1154,6 +1437,61 @@ impl Launcher {
         self.render_resource_modals(ui.ctx(), instance, kind, &folder);
     }
 
+    fn invalidate_resource_folder(&mut self, folder: &Path, kind: ResourceKind) {
+        self.editor_page_state.resource_page.invalidate_key(folder, kind);
+        self.editor_tab_caches.mark_resource_dirty(folder, kind);
+    }
+
+    fn invalidate_active_resource_folder(&mut self) {
+        if let Some((folder, kind)) = self.editor_page_state.resource_page.cached_key.clone() {
+            self.invalidate_resource_folder(&folder, kind);
+        }
+        self.editor_page_state.resource_page.invalidate();
+    }
+
+    pub(in crate::ui) fn receive_resource_tab_scanned(
+        &mut self,
+        ctx: &Context,
+        folder: PathBuf,
+        kind: ResourceKind,
+        request_id: u64,
+        result: std::result::Result<crate::instances::resources::ResourceScanOutcome, String>,
+    ) {
+        let key = (folder, kind);
+        let Some(mut existing) = self.editor_tab_caches.resources.get(&key).cloned() else {
+            return;
+        };
+        if existing.in_flight_request != Some(request_id) {
+            return;
+        }
+        existing.in_flight_request = None;
+        existing.last_checked = Instant::now();
+        existing.scan_count = existing.scan_count.saturating_add(1);
+        match result {
+            Ok(outcome) => {
+                existing.has_unresolved = !outcome.unresolved_paths.is_empty();
+                existing.scan_error = None;
+                existing.last_parsed_count = outcome.parsed_count;
+                existing.last_cached_count = outcome.cached_count;
+                if outcome.cache_dirty || existing.has_unresolved || existing.entries.len() != outcome.entries.len() {
+                    existing.entries = Arc::new(outcome.entries);
+                    existing.records = Arc::new(outcome.records);
+                    existing.symlink_paths = Arc::new(outcome.symlink_paths);
+                    existing.revision = self.editor_page_state.resource_page.bump_revision();
+                }
+            }
+            Err(err) => {
+                existing.scan_error = Some(err);
+                existing.revision = self.editor_page_state.resource_page.bump_revision();
+            }
+        }
+        if self.editor_page_state.resource_page.cached_key.as_ref() == Some(&key) {
+            self.editor_page_state.resource_page.apply_tab_snapshot(key.clone(), &existing);
+            ctx.request_repaint();
+        }
+        self.editor_tab_caches.upsert_resource_tab(key, existing);
+    }
+
     fn apply_toggle_resource(&mut self, path: &Path, enable: bool) {
         match toggle_resource_enabled(path, enable) {
             Ok(new_path) => {
@@ -1162,9 +1500,49 @@ impl Launcher {
                     state.selected_paths.insert(new_path.clone());
                 }
                 if state.last_clicked_path.as_deref() == Some(path) {
-                    state.last_clicked_path = Some(new_path);
+                    state.last_clicked_path = Some(new_path.clone());
                 }
-                state.invalidate();
+                let new_file_name = new_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned);
+                if let (Some(key), Some(fname)) = (state.cached_key.clone(), new_file_name)
+                    && let Some(mut tab) = self.editor_tab_caches.resources.get(&key).cloned()
+                {
+                    let mut entries = (*tab.entries).clone();
+                    for e in &mut entries {
+                        if e.path == path {
+                            e.path = new_path.clone();
+                            e.file_name = fname.clone();
+                            e.enabled = enable;
+                        }
+                    }
+                    let mut records = (*tab.records).clone();
+                    for r in &mut records {
+                        if r.entry.path == path {
+                            r.stamp.file_name = fname.clone();
+                            r.stamp.enabled = enable;
+                            r.entry.path = new_path.clone();
+                            r.entry.file_name = fname.clone();
+                            r.entry.enabled = enable;
+                        }
+                    }
+                    tab.entries = Arc::new(entries);
+                    tab.records = Arc::new(records);
+                    if tab.symlink_paths.contains(path) {
+                        let mut syms = (*tab.symlink_paths).clone();
+                        syms.remove(path);
+                        syms.insert(new_path.clone());
+                        tab.symlink_paths = Arc::new(syms);
+                    }
+                    tab.last_parsed_count = 0;
+                    tab.in_flight_request = None;
+                    tab.revision = state.bump_revision();
+                    state.apply_tab_snapshot(key.clone(), &tab);
+                    self.editor_tab_caches.upsert_resource_tab(key, tab);
+                } else {
+                    self.invalidate_active_resource_folder();
+                }
             }
             Err(err) => self.show_error(err),
         }
@@ -1325,7 +1703,7 @@ impl Launcher {
                     let refs: Vec<&ResourceEntry> = selected.iter().collect();
                     match reset_update_metadata(folder, &refs) {
                         Ok(n) => {
-                            self.editor_page_state.resource_page.invalidate();
+                            self.invalidate_resource_folder(folder, kind);
                             self.flash = format!("Reset metadata for {n} item(s).");
                         }
                         Err(err) => self.show_error(err),
@@ -1369,7 +1747,7 @@ impl Launcher {
                     }
                 }
                 if count > 0 {
-                    self.editor_page_state.resource_page.invalidate();
+                    self.invalidate_resource_folder(folder, kind);
                     self.flash = if locked {
                         format!("Locked updates for {count} item(s).")
                     } else {
@@ -1385,7 +1763,7 @@ impl Launcher {
                 {
                     match add_resource_files(folder, &files) {
                         Ok(n) => {
-                            self.editor_page_state.resource_page.invalidate();
+                            self.invalidate_resource_folder(folder, kind);
                             self.flash = format!("Added {n} item(s).");
                         }
                         Err(err) => self.show_error(err),
@@ -1443,7 +1821,7 @@ impl Launcher {
                 let refs: Vec<&ResourceEntry> = selected.iter().collect();
                 match remove_resources(folder, &refs) {
                     Ok(()) => {
-                        self.editor_page_state.resource_page.invalidate();
+                        self.invalidate_resource_folder(folder, kind);
                         self.flash = "Removed selected item.".into();
                     }
                     Err(err) => self.show_error(err),
@@ -1492,7 +1870,7 @@ impl Launcher {
         };
         if let Some(result) = browser.receive(event, ctx, &self.tx) {
             self.resource_browser = None;
-            self.editor_page_state.resource_page.invalidate();
+            self.invalidate_active_resource_folder();
             self.reload();
             match result {
                 Ok(report) => {
@@ -1584,7 +1962,7 @@ impl Launcher {
 
     pub(in crate::ui) fn receive_resource_update_applied(&mut self, result: Result<(String, Vec<String>)>) {
         self.resource_update_dialog = None;
-        self.editor_page_state.resource_page.invalidate();
+        self.invalidate_active_resource_folder();
         self.reload();
         match result {
             Ok((msg, warnings)) => {
@@ -1676,6 +2054,7 @@ impl Launcher {
         let changing = ChangingResource {
             old_path: entry.path.clone(),
             name: entry.name.clone(),
+            slug: meta.slug.clone(),
             provider: ProviderTab::from_str(&meta.provider),
             project_id: meta.project_id.clone(),
             installed_version_id: (!meta.version_id.is_empty()).then(|| meta.version_id.clone()),
@@ -1855,7 +2234,7 @@ impl Launcher {
                                 let _ = toggle_resource_enabled(&entry.path, false);
                             }
                         }
-                        self.editor_page_state.resource_page.invalidate();
+                        self.invalidate_active_resource_folder();
                     }
                     if matches!(act, UpdateDialogAction::DisableUnavailableAndApply) {
                         self.resource_update_dialog = Some(upd_dlg);
@@ -1914,6 +2293,7 @@ impl Launcher {
                         if is_cascade {
                             for dep in &modal_state.disable_dependents {
                                 if let Err(error) = toggle_resource_enabled(&dep.path, false) {
+                                    self.editor_tab_caches.mark_folder_dirty(&modal_state.folder);
                                     self.editor_page_state.resource_page.invalidate();
                                     self.show_error(error.context(format!("Disable {}", dep.name)));
                                     return;
@@ -1924,6 +2304,7 @@ impl Launcher {
                         if let Err(err) = remove_resources(&modal_state.folder, &refs) {
                             self.show_error(err);
                         } else {
+                            self.editor_tab_caches.mark_folder_dirty(&modal_state.folder);
                             self.editor_page_state.resource_page.invalidate();
                             self.flash = format!("Removed {} item(s).", modal_state.entries.len());
                         }
@@ -1934,6 +2315,7 @@ impl Launcher {
                     if let Err(err) = remove_resources(&modal_state.folder, &refs) {
                         self.show_error(err);
                     } else {
+                        self.editor_tab_caches.mark_folder_dirty(&modal_state.folder);
                         self.editor_page_state.resource_page.invalidate();
                         self.flash = format!("Removed {} item(s).", modal_state.entries.len());
                     }
@@ -1972,7 +2354,7 @@ impl Launcher {
                     let refs: Vec<&ResourceEntry> = entries.iter().collect();
                     match reset_update_metadata(&folder, &refs) {
                         Ok(n) => {
-                            self.editor_page_state.resource_page.invalidate();
+                            self.invalidate_resource_folder(&folder, kind);
                             self.flash = format!("Removed metadata for {n} item(s).");
                         }
                         Err(err) => self.show_error(err),
@@ -2552,6 +2934,7 @@ fn capitalize_first(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instances::resources::scan_resources;
 
     #[test]
     fn data_pack_tab_uses_the_instances_relative_folder() -> Result<()> {
@@ -2793,6 +3176,207 @@ mod tests {
                 pair[1]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resource_toggle_keeps_a_result_from_before_the_rename_out_of_the_cache() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_owned())?;
+        let instance = store.create("Resource Toggle", "", "1.21.1", "grass")?;
+        let kind = ResourceKind::Mods;
+        let folder = kind.folder_for(&instance)?;
+        fs::create_dir_all(&folder)?;
+        let path = folder.join("fixture.jar");
+        zip::ZipWriter::new(fs::File::create(&path)?).finish()?;
+        let old_scan = scan_resources_cached(&folder, kind, None, None, None)?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                launcher.editor_resources_tab(ui, &instance, kind, None, 800.0, 300.0);
+            });
+        });
+        let key = (folder.clone(), kind);
+        launcher.editor_tab_caches.resources.get_mut(&key).unwrap().in_flight_request = Some(15);
+        launcher.apply_toggle_resource(&path, false);
+        launcher.receive_resource_tab_scanned(&ctx, folder, kind, 15, Ok(old_scan));
+        let entries = &launcher.editor_tab_caches.resources[&key].entries;
+        assert_eq!(entries[0].file_name, "fixture.jar.disabled");
+        assert!(!entries[0].enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn resource_table_loads_icons_only_for_rendered_rows() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_owned())?;
+        let instance = store.create("Visible Icons", "", "1.21.1", "grass")?;
+        let kind = ResourceKind::ResourcePacks;
+        write_column_visibility(&instance, kind, Some(&HashMap::from([("Image".into(), true)])))?;
+        let folder = kind.folder_for(&instance)?;
+        for i in 0..8 {
+            let pack = folder.join(format!("Pack {i}"));
+            fs::create_dir_all(&pack)?;
+            fs::write(pack.join("pack.mcmeta"), r#"{"pack":{"description":"Fixture","pack_format":34}}"#)?;
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 100, 0, 255])).save(pack.join("pack.png"))?;
+        }
+
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 220.0));
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                launcher.editor_resources_tab(ui, &instance, kind, None, 800.0, 220.0);
+            });
+        });
+        let icons = &launcher.editor_tab_caches.resource_icons;
+        assert!(icons.keys().any(|key| key.base_name_lower == "pack 0"));
+        assert!(!icons.keys().any(|key| key.base_name_lower == "pack 7"));
+        Ok(())
+    }
+
+    #[test]
+    fn switching_resource_tabs_preserves_cache_and_decoded_icons_without_rescanning() -> Result<()> {
+        use std::io::Write;
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_owned())?;
+        let fixture = store.create("Tab Cache Fixture", "", "1.21.1", "grass")?;
+        write_column_visibility(&fixture, ResourceKind::Mods, Some(&HashMap::from([("Image".into(), true)])))?;
+
+        let mods_dir = fixture.game_dir().join("mods");
+        let rp_dir = fixture.game_dir().join("resourcepacks");
+        fs::create_dir_all(&mods_dir)?;
+        fs::create_dir_all(&rp_dir)?;
+
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            4,
+            4,
+            image::Rgba([80, 190, 80, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+
+        {
+            let mut jar = zip::ZipWriter::new(fs::File::create(mods_dir.join("alpha.jar"))?);
+            jar.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+            serde_json::to_writer(
+                &mut jar,
+                &serde_json::json!({
+                    "schemaVersion": 1, "id": "alpha", "name": "Alpha Mod", "version": "1.0.0", "icon": "icon.png"
+                }),
+            )?;
+            jar.start_file("icon.png", zip::write::SimpleFileOptions::default())?;
+            jar.write_all(&png_bytes)?;
+            jar.finish()?;
+        }
+        {
+            let mut zw = zip::ZipWriter::new(fs::File::create(rp_dir.join("pack1.zip"))?);
+            zw.start_file("pack.mcmeta", zip::write::SimpleFileOptions::default())?;
+            zw.write_all(br#"{"pack":{"pack_format":34,"description":"Pack 1"}}"#)?;
+            zw.finish()?;
+        }
+
+        let ctx = Context::default();
+        let mut launcher = crate::ui::Launcher::new_with_context(&ctx, store);
+        let mut notes = crate::ui::instance_editor::NotesDraft::load(&launcher.store, &fixture);
+        let mut page = crate::ui::instance_editor::EditPage::Mods;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1008.0, 746.0));
+        let mut render = |launcher: &mut Launcher, page: &mut crate::ui::instance_editor::EditPage| {
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    assert!(launcher.edit(ui, &fixture, page, &mut notes, 746.0));
+                });
+            });
+        };
+
+        render(&mut launcher, &mut page);
+        let mods_key = (mods_dir.clone(), ResourceKind::Mods);
+        assert_eq!(launcher.editor_tab_caches.resources.get(&mods_key).unwrap().last_parsed_count, 1);
+        assert_eq!(launcher.editor_tab_caches.resource_icons.len(), 1);
+
+        page = crate::ui::instance_editor::EditPage::ResourcePacks;
+        render(&mut launcher, &mut page);
+        let rp_key = (rp_dir.clone(), ResourceKind::ResourcePacks);
+        assert!(launcher.editor_tab_caches.resources.contains_key(&mods_key));
+        assert!(launcher.editor_tab_caches.resources.contains_key(&rp_key));
+
+        page = crate::ui::instance_editor::EditPage::Mods;
+        render(&mut launcher, &mut page);
+        let mods_tab = launcher.editor_tab_caches.resources.get(&mods_key).unwrap();
+        assert_eq!(mods_tab.scan_count, 1);
+        assert_eq!(launcher.editor_tab_caches.resource_icons.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_edit_instance_reuses_app_level_tab_and_icon_cache() -> Result<()> {
+        use std::io::Write;
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_owned())?;
+        let fixture = store.create("Reopen Cache Fixture", "", "1.21.1", "grass")?;
+        write_column_visibility(&fixture, ResourceKind::Mods, Some(&HashMap::from([("Image".into(), true)])))?;
+
+        let mods_dir = fixture.game_dir().join("mods");
+        fs::create_dir_all(&mods_dir)?;
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            4,
+            4,
+            image::Rgba([20, 120, 220, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+
+        let mut jar = zip::ZipWriter::new(fs::File::create(mods_dir.join("beta.jar"))?);
+        jar.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+        serde_json::to_writer(
+            &mut jar,
+            &serde_json::json!({
+                "schemaVersion": 1, "id": "beta", "name": "Beta Mod", "version": "1.0.0", "icon": "icon.png"
+            }),
+        )?;
+        jar.start_file("icon.png", zip::write::SimpleFileOptions::default())?;
+        jar.write_all(&png_bytes)?;
+        jar.finish()?;
+
+        let ctx = Context::default();
+        let mut launcher = crate::ui::Launcher::new_with_context(&ctx, store);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1008.0, 746.0));
+        let mods_key = (mods_dir, ResourceKind::Mods);
+
+        let mut notes = crate::ui::instance_editor::NotesDraft::load(&launcher.store, &fixture);
+        let mut page = crate::ui::instance_editor::EditPage::Mods;
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, 746.0));
+            });
+        });
+        assert_eq!(launcher.editor_tab_caches.resources.get(&mods_key).unwrap().scan_count, 1);
+        assert_eq!(launcher.editor_tab_caches.resources.get(&mods_key).unwrap().last_parsed_count, 1);
+
+        // Simulate closing Edit Instance and reopening it later (memory cache retained).
+        launcher.clear_editor_state();
+        launcher.open_edit_log(fixture.clone());
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, 746.0));
+            });
+        });
+        assert_eq!(launcher.editor_tab_caches.resources.get(&mods_key).unwrap().scan_count, 1);
+        assert_eq!(launcher.editor_tab_caches.resource_icons.len(), 1);
+
+        // Simulate fresh process memory (only disk cache present): reopening parses 0 archives.
+        launcher.editor_tab_caches.resources.clear();
+        launcher.clear_editor_state();
+        launcher.open_edit_log(fixture.clone());
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, 746.0));
+            });
+        });
+        let disk_hit = launcher.editor_tab_caches.resources.get(&mods_key).unwrap();
+        assert_eq!(disk_hit.last_parsed_count, 0);
+        assert_eq!(disk_hit.last_cached_count, 1);
         Ok(())
     }
 }

@@ -2295,6 +2295,7 @@ pub(super) struct DataTableSpec<'a> {
     pub(super) columns: &'a [DataTableColumn<'a>],
     pub(super) empty_hint: Option<&'a str>,
     pub(super) row_count: usize,
+    pub(super) row_height: Option<f32>,
 }
 
 /// Generalized upstream `QTreeView` framed alternating table supporting Stretch columns, clickable sort headers,
@@ -2306,7 +2307,7 @@ pub(super) fn data_table_frame(
     mut header_menu: Option<&mut dyn FnMut(&mut Ui)>,
     mut draw_row: impl FnMut(&mut Ui, usize, &[f32], f32),
 ) -> Option<(usize, f32)> {
-    let DataTableSpec { id_salt, size, columns, empty_hint, row_count } = spec;
+    let DataTableSpec { id_salt, size, columns, empty_hint, row_count, row_height } = spec;
     let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     let base_bg = theme.active.base;
     let header_bg = theme.table_header_fill();
@@ -2439,12 +2440,21 @@ pub(super) fn data_table_frame(
                     hdr_resp.context_menu(menu_fn);
                 }
 
-                egui::ScrollArea::vertical()
+                let v_scroll = egui::ScrollArea::vertical()
                     .id_salt(id_salt)
                     .auto_shrink([false, false])
                     .min_scrolled_height(body_h)
-                    .max_height(body_h)
-                    .show(ui, |ui| {
+                    .max_height(body_h);
+                if row_count > 0 && let Some(row_h) = row_height {
+                    v_scroll.show_rows(ui, row_h, row_count, |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let row_w = ui.available_width();
+                        for row in row_range {
+                            draw_row(ui, row, &col_widths, row_w);
+                        }
+                    });
+                } else {
+                    v_scroll.show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         if row_count == 0
                             && let Some(hint) = empty_hint
@@ -2463,6 +2473,7 @@ pub(super) fn data_table_frame(
                             }
                         }
                     });
+                }
             };
             if scroll_h > 0.0 {
                 egui::ScrollArea::horizontal()
@@ -2499,6 +2510,49 @@ mod widget_parity_tests {
         assert!(elided);
         assert!(!shown.contains("\n\n"));
         assert_eq!(shown.chars().count(), 287);
+    }
+
+    #[test]
+    fn data_table_frame_virtualizes_rows_with_fixed_row_height() {
+        let ctx = egui::Context::default();
+        let cols = [DataTableColumn {
+            id: "name",
+            title: "Name",
+            sizing: ColumnSizing::Stretch { min: 100.0 },
+            sortable: false,
+            tooltip: None,
+        }];
+        let mut sort = None;
+        let mut drawn = 0usize;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 220.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    data_table_frame(
+                        ui,
+                        DataTableSpec {
+                            id_salt: "virtual_rows_test",
+                            size: vec2(380.0, 200.0),
+                            columns: &cols,
+                            empty_hint: None,
+                            row_count: 500,
+                            row_height: Some(22.0),
+                        },
+                        &mut sort,
+                        None,
+                        |ui, idx, _, row_w| {
+                            drawn += 1;
+                            ui.allocate_exact_size(vec2(row_w, 22.0), Sense::hover());
+                            let _ = idx;
+                        },
+                    );
+                });
+            },
+        );
+        assert!(drawn > 0 && drawn <= 20, "Expected only visible window rows drawn, got {drawn}");
     }
 }
 

@@ -358,6 +358,40 @@ pub(super) fn step_find_cursor(
     Some(next)
 }
 
+pub(super) fn compute_log_frame_height(ui: &Ui, page_top: f32, page_height: f32) -> f32 {
+    let used_top = (ui.cursor().top() - page_top).max(0.0);
+    let bottom_reserved = ui.spacing().item_spacing.y + 6.0 + 26.0;
+    (page_height - used_top - bottom_reserved).max(80.0)
+}
+
+pub(super) fn render_log_view_frame(
+    ui: &mut Ui,
+    width: f32,
+    log_h: f32,
+    base_bg: Color32,
+    border: egui::Stroke,
+    add_contents: impl FnOnce(&mut Ui, f32),
+) {
+    let inner_h = (log_h - 14.0).max(40.0);
+    ui.allocate_ui_with_layout(vec2(width, log_h), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(width);
+        ui.set_max_width(width);
+        ui.set_min_height(log_h);
+        ui.set_max_height(log_h);
+        egui::Frame::new()
+            .fill(base_bg)
+            .stroke(border)
+            .corner_radius(0.0)
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.set_width(width - 14.0);
+                ui.set_min_height(inner_h);
+                ui.set_max_height(inner_h);
+                add_contents(ui, inner_h);
+            });
+    });
+}
+
 pub(super) fn render_search_footer(
     ui: &mut Ui,
     width: f32,
@@ -389,7 +423,7 @@ pub(super) fn render_search_footer(
             ui.set_width(width);
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing.x = 6.0;
-            let trailing_w = 56.0 + 6.0 + 9.0 + 6.0 + 64.0 + 4.0;
+            let trailing_w = 56.0 + 6.0 + 9.0 + 6.0 + 64.0 + 12.0;
             let search_w = (width - trailing_w).max(120.0);
             let search_id = Id::new((id_prefix, "search"));
             let mut search = egui::TextEdit::singleline(search_text)
@@ -484,6 +518,7 @@ impl Launcher {
     }
 
     pub(super) fn editor_log_tab(&mut self, ui: &mut Ui, instance: &Instance, width: f32, height: f32) {
+        let page_top = ui.cursor().top();
         let owns_log = self.log_instance.as_ref() == Some(&instance.id);
         let has_log_lines = owns_log && !self.log.is_empty();
         let (base_bg, _) = Self::prism_base_colors(ui.visuals());
@@ -563,7 +598,7 @@ impl Launcher {
         });
 
         ui.add_space(6.0);
-        let log_h = (height - 26.0 - 6.0 - 6.0 - 26.0).max(80.0);
+        let log_h = compute_log_frame_height(ui, page_top, height);
 
         let (first, second) = self.log.as_slices();
         let lines = LogLines {
@@ -575,40 +610,32 @@ impl Launcher {
         let match_count = log_view.search.count();
         let active_match = log_view.search.active().cloned();
 
-        egui::Frame::new()
-            .fill(base_bg)
-            .stroke(border)
-            .corner_radius(0.0)
-            .inner_margin(Margin::same(6))
-            .show(ui, |ui| {
-                ui.set_width(width - 14.0);
-                ui.set_min_height(log_h - 14.0);
-                ui.set_max_height(log_h - 14.0);
-                if !has_log_lines {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new("Launch an instance to see its console output here.")
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                    });
-                } else {
-                    log_view.show(
-                        ui,
-                        ("editor_log_view_scroll", &instance.id),
-                        lines,
-                        self.log_revision,
-                        LogViewOptions {
-                            height: (log_h - 14.0).max(40.0),
-                            wrap: self.editor_log_wrap_lines,
-                            color: self.editor_log_color_lines,
-                            follow: !self.log_sink.paused() && active_match.is_none(),
-                            bottom: std::mem::take(&mut self.editor_log_scroll_to_bottom),
-                            active_match: active_match.as_ref(),
-                            jump_to_match: std::mem::take(&mut self.editor_log_scroll_to_match),
-                        },
+        render_log_view_frame(ui, width, log_h, base_bg, border, |ui, inner_h| {
+            if !has_log_lines {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("Launch an instance to see its console output here.")
+                            .color(ui.visuals().weak_text_color()),
                     );
-                }
-            });
+                });
+            } else {
+                log_view.show(
+                    ui,
+                    ("editor_log_view_scroll", &instance.id),
+                    lines,
+                    self.log_revision,
+                    LogViewOptions {
+                        height: inner_h,
+                        wrap: self.editor_log_wrap_lines,
+                        color: self.editor_log_color_lines,
+                        follow: !self.log_sink.paused() && active_match.is_none(),
+                        bottom: std::mem::take(&mut self.editor_log_scroll_to_bottom),
+                        active_match: active_match.as_ref(),
+                        jump_to_match: std::mem::take(&mut self.editor_log_scroll_to_match),
+                    },
+                );
+            }
+        });
 
         ui.add_space(6.0);
         let (find_fwd, find_back, scroll_bottom) = render_search_footer(

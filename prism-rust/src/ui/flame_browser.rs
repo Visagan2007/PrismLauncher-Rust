@@ -480,7 +480,7 @@ impl FlameBrowser {
         else {
             return;
         };
-        if let Some(url) = safe_link(pack.links.website_url.as_deref()) {
+        if let Some(url) = super::browser_ui::safe_http_url(pack.links.website_url.as_deref()) {
             ui.hyperlink_to(&pack.name, url);
         } else {
             ui.strong(&pack.name);
@@ -495,7 +495,7 @@ impl FlameBrowser {
                     } else {
                         author.name.clone()
                     };
-                    if let Some(url) = safe_link(author.url.as_deref()) {
+                    if let Some(url) = super::browser_ui::safe_http_url(author.url.as_deref()) {
                         ui.hyperlink_to(display, url);
                     } else {
                         ui.label(display);
@@ -509,7 +509,9 @@ impl FlameBrowser {
             ("Source code", &pack.links.source_url),
         ]
         .into_iter()
-        .filter_map(|(label, url)| safe_link(url.as_deref()).map(|u| (label, u)))
+        .filter_map(|(label, url)| {
+            super::browser_ui::safe_http_url(url.as_deref()).map(|u| (label, u))
+        })
         .collect();
         if !links.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -657,8 +659,4 @@ impl FlameBrowser {
             }
         }
     }
-}
-
-fn safe_link(url: Option<&str>) -> Option<&str> {
-    url.filter(|url| url.starts_with("https://") || url.starts_with("http://"))
 }

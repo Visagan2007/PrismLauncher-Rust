@@ -301,31 +301,34 @@ pub(super) fn single_pane_frame<R>(
         .corner_radius(2.0)
         .inner_margin(inner_margin)
         .show(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                vec2(inner_w, inner_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_min_size(vec2(inner_w, inner_h));
-                    ui.set_max_size(vec2(inner_w, inner_h));
-                    ui.shrink_clip_rect(ui.max_rect());
-                    egui::ScrollArea::vertical()
-                        .id_salt(id_salt)
-                        .auto_shrink([false, false])
-                        .max_width(inner_w)
-                        .max_height(inner_h)
-                        .show(ui, |ui| {
-                            ui.set_width((inner_w - 6.0).max(16.0));
-                            ui.set_max_width((inner_w - 6.0).max(16.0));
-                            ui.with_layout(
-                                egui::Layout::top_down(egui::Align::Min),
-                                add_contents,
-                            )
-                            .inner
-                        })
-                        .inner
-                },
-            )
-            .inner
+            let (child_id, fixed_rect) = ui.allocate_space(vec2(inner_w, inner_h));
+            let mut pane_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(child_id)
+                    .max_rect(fixed_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            pane_ui.set_min_size(vec2(inner_w, inner_h));
+            pane_ui.set_max_size(vec2(inner_w, inner_h));
+            pane_ui.shrink_clip_rect(fixed_rect);
+            egui::ScrollArea::both()
+                .id_salt(id_salt)
+                .auto_shrink([false, false])
+                .min_scrolled_width(0.0)
+                .min_scrolled_height(0.0)
+                .max_width(inner_w)
+                .max_height(inner_h)
+                .show(&mut pane_ui, |ui| {
+                    let content_w = (ui.available_width() - 6.0).clamp(1.0, inner_w);
+                    ui.set_width(content_w);
+                    ui.set_max_width(content_w);
+                    ui.with_layout(
+                        egui::Layout::top_down(egui::Align::Min),
+                        add_contents,
+                    )
+                    .inner
+                })
+                .inner
         })
         .inner
 }
@@ -465,6 +468,12 @@ pub(super) fn legacy_tab_button(ui: &mut Ui, selected: bool, label: &str) -> Res
         painter.galley(text_pos, galley, text_color);
     }
     response
+}
+
+/// Accepts only HTTP(S) URLs before rendering an interactive hyperlink from external metadata.
+pub(super) fn safe_http_url(url: Option<&str>) -> Option<&str> {
+    url.map(str::trim)
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
 }
 
 #[cfg(test)]

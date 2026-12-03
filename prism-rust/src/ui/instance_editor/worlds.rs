@@ -1,76 +1,212 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::Instant;
 
 use eframe::egui::{self, Align, Color32, Context, Id, Layout, Sense, Ui, pos2, vec2};
 
+use super::state::{CachedWorldsTab, EditorTabCaches, RESOURCE_BG_REVALIDATE_AGE, WorldIconKey};
 use super::widgets;
 use super::{
-    Dialog, EditPage, IO_CACHE_TTL, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
+    Dialog, EditPage, Event, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
     MessageButton, SettingPage, show_embedded_message_modal, spawn_request,
 };
 use crate::instances::{Instance, resources::ResourceKind};
 use crate::minecraft::{self, LaunchTarget};
 use crate::worlds::{
-    WorldInfo, copy_world_with_name, delete_world, install_world_zip, list_worlds_in_saves,
-    rename_world, reset_world_icon,
+    CachedWorldRecord, WorldInfo, WorldScanOutcome, copy_world_with_name, delete_world,
+    install_world_zip, list_worlds_incremental, rename_world, reset_world_icon,
 };
 
 #[derive(Default)]
 pub(in crate::ui) struct WorldsPageState {
     cached_saves_dir: Option<PathBuf>,
-    cached_at: Option<Instant>,
-    worlds: Vec<WorldInfo>,
+    dirty: bool,
+    force_full: bool,
+    worlds: Arc<Vec<WorldInfo>>,
     scan_error: Option<String>,
     selected_folders: BTreeSet<String>,
     last_clicked_folder: Option<String>,
     sort_col: Option<(usize, bool)>,
-    icon_cache: HashMap<PathBuf, Option<egui::TextureHandle>>,
     modal: Option<WorldsModal>,
     data_packs_world: Option<(String, PathBuf)>,
 }
 
 impl WorldsPageState {
     pub(in crate::ui) fn invalidate(&mut self) {
-        self.cached_at = None;
+        self.dirty = true;
     }
 
-    fn ensure_loaded(&mut self, saves_dir: &Path) {
+    fn apply_tab(&mut self, saves_dir: PathBuf, tab: &CachedWorldsTab) {
+        self.cached_saves_dir = Some(saves_dir);
+        self.dirty = false;
+        self.force_full = false;
+        self.worlds = Arc::clone(&tab.worlds);
+        self.scan_error = tab.scan_error.clone();
+        if !tab.worlds.is_empty() || tab.scan_error.is_none() {
+            let existing: HashSet<&str> =
+                tab.worlds.iter().map(|w| w.folder_name.as_str()).collect();
+            self.selected_folders
+                .retain(|f| existing.contains(f.as_str()));
+            if let Some(last) = &self.last_clicked_folder
+                && !existing.contains(last.as_str())
+            {
+                self.last_clicked_folder = None;
+            }
+        }
+    }
+
+    fn ensure_loaded_with_caches(
+        &mut self,
+        saves_dir: &Path,
+        caches: &mut EditorTabCaches,
+        cache_root: &Path,
+        ctx: &Context,
+        tx: &mpsc::Sender<Event>,
+        req_id: u64,
+    ) {
         if self.sort_col.is_none() {
             self.sort_col = Some((2, false));
         }
-        let valid = self
-            .cached_saves_dir
-            .as_ref()
-            .is_some_and(|dir| dir == saves_dir)
-            && self.cached_at.is_some_and(|at| at.elapsed() < IO_CACHE_TTL);
-        if valid {
+        let dir_changed = self.cached_saves_dir.as_deref() != Some(saves_dir);
+        let dir_key = saves_dir.to_path_buf();
+
+        if let Some(mut tab) = caches.worlds.get(&dir_key).cloned() {
+            let is_dirty = self.dirty || tab.dirty;
+            let force_full = self.force_full || tab.force_full;
+            let refresh_in = RESOURCE_BG_REVALIDATE_AGE.saturating_sub(tab.last_checked.elapsed());
+            let bg_due = refresh_in.is_zero() && tab.in_flight_request.is_none();
+
+            if !is_dirty && !bg_due {
+                if dir_changed || !Arc::ptr_eq(&self.worlds, &tab.worlds) {
+                    self.apply_tab(dir_key, &tab);
+                }
+                if tab.in_flight_request.is_none() {
+                    ctx.request_repaint_after(refresh_in);
+                }
+                return;
+            }
+
+            if is_dirty {
+                let prev = if force_full {
+                    None
+                } else {
+                    Some(tab.records.as_slice())
+                };
+                match list_worlds_incremental(saves_dir, Some(cache_root), prev, force_full) {
+                    Ok(outcome) => {
+                        tab = CachedWorldsTab {
+                            worlds: Arc::new(outcome.worlds),
+                            records: Arc::new(outcome.records),
+                            scan_error: None,
+                            last_checked: Instant::now(),
+                            dirty: false,
+                            force_full: false,
+                            in_flight_request: None,
+                            scan_count: tab.scan_count.saturating_add(1),
+                        };
+                    }
+                    Err(err) => {
+                        tab.worlds = Arc::default();
+                        tab.scan_error = Some(format!("{err:#}"));
+                        tab.last_checked = Instant::now();
+                        tab.dirty = false;
+                        tab.force_full = false;
+                        tab.in_flight_request = None;
+                        tab.scan_count = tab.scan_count.saturating_add(1);
+                    }
+                }
+            } else if bg_due {
+                tab.in_flight_request = Some(req_id);
+                spawn_worlds_scan(
+                    ctx,
+                    tx,
+                    req_id,
+                    saves_dir.to_path_buf(),
+                    Some(cache_root.to_path_buf()),
+                    Some(Arc::clone(&tab.records)),
+                );
+            }
+
+            self.apply_tab(dir_key.clone(), &tab);
+            if tab.in_flight_request.is_none() {
+                ctx.request_repaint_after(RESOURCE_BG_REVALIDATE_AGE);
+            }
+            caches.upsert_worlds_tab(dir_key, tab);
             return;
         }
-        self.cached_saves_dir = Some(saves_dir.to_path_buf());
-        self.cached_at = Some(Instant::now());
-        self.icon_cache.clear();
-        match list_worlds_in_saves(saves_dir) {
-            Ok(list) => {
-                let existing: HashSet<String> =
-                    list.iter().map(|w| w.folder_name.clone()).collect();
-                self.worlds = list;
-                self.scan_error = None;
-                self.selected_folders.retain(|f| existing.contains(f));
-                if let Some(last) = &self.last_clicked_folder
-                    && !existing.contains(last)
-                {
-                    self.last_clicked_folder = None;
-                }
-            }
-            Err(err) => {
-                self.worlds.clear();
-                self.scan_error = Some(format!("{err:#}"));
-            }
-        }
+
+        let tab = match list_worlds_incremental(saves_dir, Some(cache_root), None, false) {
+            Ok(outcome) => CachedWorldsTab {
+                worlds: Arc::new(outcome.worlds),
+                records: Arc::new(outcome.records),
+                scan_error: None,
+                last_checked: Instant::now(),
+                dirty: false,
+                force_full: false,
+                in_flight_request: None,
+                scan_count: 1,
+            },
+            Err(err) => CachedWorldsTab {
+                worlds: Arc::default(),
+                records: Arc::default(),
+                scan_error: Some(format!("{err:#}")),
+                last_checked: Instant::now(),
+                dirty: false,
+                force_full: false,
+                in_flight_request: None,
+                scan_count: 1,
+            },
+        };
+        self.apply_tab(dir_key.clone(), &tab);
+        caches.upsert_worlds_tab(dir_key, tab);
+        ctx.request_repaint_after(RESOURCE_BG_REVALIDATE_AGE);
     }
+}
+
+fn spawn_worlds_scan(
+    ctx: &Context,
+    tx: &mpsc::Sender<Event>,
+    request_id: u64,
+    saves_dir: PathBuf,
+    cache_root: Option<PathBuf>,
+    previous: Option<Arc<Vec<CachedWorldRecord>>>,
+) {
+    let ctx = ctx.clone();
+    let tx = tx.clone();
+    thread::spawn(move || {
+        let prev = previous.as_deref().map(Vec::as_slice);
+        let result = list_worlds_incremental(&saves_dir, cache_root.as_deref(), prev, false)
+            .map_err(|err| format!("{err:#}"));
+        let _ = tx.send(Event::WorldsScanned {
+            saves_dir,
+            request_id,
+            result,
+        });
+        ctx.request_repaint();
+    });
+}
+
+fn world_icon_key(world_path: &Path) -> Option<WorldIconKey> {
+    let meta = fs::metadata(world_path.join("icon.png")).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let (modified_secs, modified_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+    Some(WorldIconKey {
+        world_path: world_path.to_path_buf(),
+        modified_secs,
+        modified_nanos,
+        size_bytes: meta.len(),
+    })
 }
 
 #[derive(Clone)]
@@ -107,6 +243,41 @@ enum WorldsModal {
 }
 
 impl Launcher {
+    pub(in crate::ui) fn receive_worlds_scanned(
+        &mut self,
+        ctx: &Context,
+        saves_dir: PathBuf,
+        request_id: u64,
+        result: std::result::Result<WorldScanOutcome, String>,
+    ) {
+        let Some(mut existing) = self.editor_tab_caches.worlds.get(&saves_dir).cloned() else {
+            return;
+        };
+        if existing.in_flight_request != Some(request_id) {
+            return;
+        }
+        existing.in_flight_request = None;
+        existing.last_checked = Instant::now();
+        existing.scan_count = existing.scan_count.saturating_add(1);
+        match result {
+            Ok(outcome) => {
+                existing.scan_error = None;
+                if outcome.parsed_count > 0 || existing.worlds.len() != outcome.worlds.len() {
+                    existing.worlds = Arc::new(outcome.worlds);
+                    existing.records = Arc::new(outcome.records);
+                }
+            }
+            Err(err) => {
+                existing.scan_error = Some(err);
+            }
+        }
+        if self.editor_page_state.worlds_page.cached_saves_dir.as_deref() == Some(saves_dir.as_path()) {
+            self.editor_page_state.worlds_page.apply_tab(saves_dir.clone(), &existing);
+            ctx.request_repaint();
+        }
+        self.editor_tab_caches.upsert_worlds_tab(saves_dir, existing);
+    }
+
     pub(super) fn editor_worlds_tab(
         &mut self,
         ui: &mut Ui,
@@ -143,8 +314,16 @@ impl Launcher {
             .unwrap_or(false);
         let is_running = self.is_instance_running(instance);
 
-        ui.ctx().request_repaint_after(IO_CACHE_TTL);
-        self.editor_page_state.worlds_page.ensure_loaded(&saves_dir);
+        let req_id = self.next_request_id();
+        let cache_root = self.store.root.join("cache");
+        self.editor_page_state.worlds_page.ensure_loaded_with_caches(
+            &saves_dir,
+            &mut self.editor_tab_caches,
+            &cache_root,
+            ui.ctx(),
+            &self.tx,
+            req_id,
+        );
 
         // Handle dropped .zip files
         let dropped_zips: Vec<PathBuf> = ui.ctx().input(|i| {
@@ -167,13 +346,14 @@ impl Launcher {
                 }
             }
             if imported > 0 {
+                self.editor_tab_caches.mark_worlds_dirty(&saves_dir, false);
                 self.editor_page_state.worlds_page.invalidate();
                 self.flash = format!("Imported {imported} world(s).");
             }
         }
 
         // Snapshot sorted worlds
-        let mut sorted: Vec<WorldInfo> = self.editor_page_state.worlds_page.worlds.clone();
+        let mut sorted: Vec<WorldInfo> = (*self.editor_page_state.worlds_page.worlds).clone();
         let (sort_col, sort_asc) = self
             .editor_page_state
             .worlds_page
@@ -278,22 +458,6 @@ impl Launcher {
             },
         ];
 
-        // Preload textures for worlds with `icon.png` so paint closure avoids mutable cache borrows
-        for w in &sorted {
-            if !self
-                .editor_page_state
-                .worlds_page
-                .icon_cache
-                .contains_key(&w.path)
-            {
-                let tex = load_world_icon_texture(ui.ctx(), &w.path);
-                self.editor_page_state
-                    .worlds_page
-                    .icon_cache
-                    .insert(w.path.clone(), tex);
-            }
-        }
-
         let (hi_bg, hi_fg, _) = self.editor_accent_colors(ui.visuals());
         let alt_bg = self.active_theme.active.alternate_base;
         let fallback_icon = self.artwork.glyphs.get("unknown_server").cloned();
@@ -302,6 +466,8 @@ impl Launcher {
         let selected_set = self.editor_page_state.worlds_page.selected_folders.clone();
         let mut clicked_row: Option<(usize, String)> = None;
         let mut double_clicked_world: Option<WorldInfo> = None;
+        let mut frame_icons = Vec::new();
+        let caches = &mut self.editor_tab_caches;
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -309,7 +475,7 @@ impl Launcher {
                 if let Some(err) = &self.editor_page_state.worlds_page.scan_error {
                     ui.colored_label(ui.visuals().error_fg_color, err);
                 }
-                let table_h = height.max(120.0);
+                let table_h = ui.available_height().max(120.0);
                 let row_h = 70.0_f32;
                 let selected_worlds_ctx = selected_worlds.clone();
                 let single_sel_ctx = single_sel.clone();
@@ -323,6 +489,7 @@ impl Launcher {
                         columns: &cols,
                         empty_hint: Some("No worlds found."),
                         row_count: sorted.len(),
+                        row_height: Some(row_h),
                     },
                     &mut self.editor_page_state.worlds_page.sort_col,
                     None,
@@ -375,16 +542,15 @@ impl Launcher {
                             pos2(name_cell.left() + 4.0, name_cell.top() + 3.0),
                             vec2(64.0, 64.0),
                         );
-                        let icon_tex = self
-                            .editor_page_state
-                            .worlds_page
-                            .icon_cache
-                            .get(&world.path)
-                            .and_then(|opt| opt.as_ref())
-                            .or(fallback_icon.as_ref());
-                        if let Some(tex) = icon_tex {
+                        let world_icon = cached_world_icon(ui.ctx(), caches, &world.path);
+                        let icon_tex = world_icon
+                            .as_ref()
+                            .map(egui::TextureHandle::id)
+                            .or_else(|| fallback_icon.as_ref().map(egui::TextureHandle::id));
+                        frame_icons.extend(world_icon);
+                        if let Some(tex_id) = icon_tex {
                             ui.painter().image(
-                                tex.id(),
+                                tex_id,
                                 icon_rect,
                                 egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                                 Color32::WHITE,
@@ -781,6 +947,8 @@ impl Launcher {
         }
 
         if triggered_refresh {
+            self.editor_tab_caches.mark_worlds_dirty(&saves_dir, true);
+            self.editor_page_state.worlds_page.force_full = true;
             self.editor_page_state.worlds_page.invalidate();
         }
 
@@ -1038,7 +1206,7 @@ impl Launcher {
         });
         if widgets::dialog_escape(ctx, &resp) || !keep {
             self.editor_page_state.worlds_page.data_packs_world = None;
-            self.editor_page_state.resource_page.reset_view();
+            self.editor_page_state.resource_page.clear_selection_and_modals();
         }
     }
 }
@@ -1051,12 +1219,38 @@ fn world_join_target(path: &Path, supports_join: bool) -> Option<LaunchTarget> {
     (!name.is_empty()).then(|| LaunchTarget::World(name.to_owned()))
 }
 
+fn cached_world_icon(
+    ctx: &Context,
+    caches: &mut EditorTabCaches,
+    world_path: &Path,
+) -> Option<egui::TextureHandle> {
+    let key = world_icon_key(world_path)?;
+    if !caches.world_icons.contains_key(&key) {
+        let texture = load_world_icon_texture(ctx, world_path);
+        caches.insert_world_icon(key.clone(), texture);
+    }
+    caches.world_icons.get(&key)?.clone()
+}
+
 fn load_world_icon_texture(ctx: &Context, world_path: &Path) -> Option<egui::TextureHandle> {
     let icon = world_path.join("icon.png");
-    let bytes = fs::read(&icon).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
-    let thumb = if img.width() > 128 || img.height() > 128 {
-        img.thumbnail(128, 128)
+    let file = fs::File::open(icon).ok()?;
+    if file.metadata().ok()?.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(BufReader::new(file)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let max_side = ctx.input(|input| input.max_texture_side.min(128)) as u32;
+    if max_side == 0 {
+        return None;
+    }
+    let thumb = if img.width() > max_side || img.height() > max_side {
+        img.thumbnail(max_side, max_side)
     } else {
         img
     };
@@ -1154,5 +1348,113 @@ mod tests {
                 r"C:\saves\My World"
             ]
         );
+    }
+
+    #[test]
+    fn worlds_tab_retains_icon_cache_across_tab_switches_and_reopen() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_owned())?;
+        let fixture = store.create("World Cache Fixture", "", "1.21.1", "grass")?;
+        let world_dir = fixture.game_dir().join("saves").join("MyWorld");
+        fs::create_dir_all(&world_dir)?;
+        fs::write(world_dir.join("level.dat"), b"not-nbt-falls-back-gracefully")?;
+
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            8,
+            8,
+            image::Rgba([60, 180, 90, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+        fs::write(world_dir.join("icon.png"), &png_bytes)?;
+
+        let ctx = Context::default();
+        let mut launcher = crate::ui::Launcher::new_with_context(&ctx, store);
+        let mut notes = crate::ui::instance_editor::NotesDraft::load(&launcher.store, &fixture);
+        let mut page = crate::ui::instance_editor::EditPage::Worlds;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1008.0, 746.0));
+        let mut render = |launcher: &mut Launcher, page: &mut crate::ui::instance_editor::EditPage| {
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    assert!(launcher.edit(ui, &fixture, page, &mut notes, 746.0));
+                });
+            });
+        };
+
+        render(&mut launcher, &mut page);
+        let saves_dir = fixture.game_dir().join("saves");
+        assert_eq!(launcher.editor_tab_caches.worlds.get(&saves_dir).unwrap().scan_count, 1);
+        assert_eq!(launcher.editor_tab_caches.world_icons.len(), 1);
+
+        page = crate::ui::instance_editor::EditPage::Notes;
+        render(&mut launcher, &mut page);
+        page = crate::ui::instance_editor::EditPage::Worlds;
+        render(&mut launcher, &mut page);
+        assert_eq!(launcher.editor_tab_caches.worlds.get(&saves_dir).unwrap().scan_count, 1);
+        assert_eq!(launcher.editor_tab_caches.world_icons.len(), 1);
+
+        launcher.clear_editor_state();
+        launcher.open_edit_log(fixture.clone());
+        render(&mut launcher, &mut page);
+        assert_eq!(launcher.editor_tab_caches.worlds.get(&saves_dir).unwrap().scan_count, 1);
+        assert_eq!(launcher.editor_tab_caches.world_icons.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn active_worlds_tab_revalidates_when_the_cache_expires() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let saves = root.path().join("saves");
+        let cache = root.path().join("cache");
+        let (tx, rx) = mpsc::channel();
+        let ctx = Context::default();
+        let mut page = WorldsPageState::default();
+        let mut caches = EditorTabCaches::default();
+        fs::create_dir(&saves)?;
+        page.ensure_loaded_with_caches(&saves, &mut caches, &cache, &ctx, &tx, 1);
+        caches.worlds.get_mut(&saves).unwrap().last_checked =
+            Instant::now() - RESOURCE_BG_REVALIDATE_AGE;
+
+        let world = saves.join("New World");
+        fs::create_dir(&world)?;
+        fs::write(world.join("level.dat"), b"fixture")?;
+        page.ensure_loaded_with_caches(&saves, &mut caches, &cache, &ctx, &tx, 2);
+        assert_eq!(caches.worlds[&saves].in_flight_request, Some(2));
+        let Event::WorldsScanned { result, .. } = rx.recv_timeout(std::time::Duration::from_secs(5))? else {
+            anyhow::bail!("Expected the world scan result");
+        };
+        let outcome = result.map_err(anyhow::Error::msg)?;
+        assert_eq!(outcome.worlds.len(), 1);
+        assert_eq!(outcome.worlds[0].path, world);
+        Ok(())
+    }
+
+    #[test]
+    fn worlds_tab_only_uploads_icons_for_drawn_rows() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_owned())?;
+        let fixture = store.create("World Icons Fixture", "", "1.21.1", "grass")?;
+        let saves = fixture.game_dir().join("saves");
+        const WORLD_COUNT: usize = 24;
+        for idx in 0..WORLD_COUNT {
+            let dir = saves.join(format!("World {idx}"));
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("level.dat"), b"fixture")?;
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([60, 180, 90, 255]))
+                .save(dir.join("icon.png"))?;
+        }
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.world_join_support.insert(fixture.version.clone(), super::super::Request::Ready(false));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 430.0));
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                launcher.editor_worlds_tab(ui, &fixture, 760.0, 380.0);
+            });
+        });
+        assert_eq!(launcher.editor_tab_caches.worlds[&saves].worlds.len(), WORLD_COUNT);
+        let uploaded = launcher.editor_tab_caches.world_icons.len();
+        assert!(uploaded > 0 && uploaded < WORLD_COUNT, "Uploaded {uploaded} world icons");
+        Ok(())
     }
 }

@@ -545,7 +545,7 @@ impl CurseForgeClient {
     }
 
     #[cfg(test)]
-    fn with_builder(api_key: &str, api_base: &str, builder: ClientBuilder) -> Result<Self> {
+    pub(crate) fn with_builder(api_key: &str, api_base: &str, builder: ClientBuilder) -> Result<Self> {
         let api_key = Self::parse_key(api_key)?;
         let client = builder
             .redirect(redirect::Policy::none())

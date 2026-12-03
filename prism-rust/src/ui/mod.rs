@@ -252,6 +252,7 @@ pub struct Launcher {
     restart_queued: Option<Instance>,
     edit_return: Option<(String, EditPage)>,
     editor_page_state: EditInstanceState,
+    pub(in crate::ui) editor_tab_caches: EditorTabCaches,
     io_cache: EditorIoCache,
     last_instance_dirty: Option<Instant>,
     minecraft_subtab: MinecraftSubTab,
@@ -372,6 +373,7 @@ impl Launcher {
             restart_queued: None,
             edit_return: None,
             editor_page_state: EditInstanceState::default(),
+            editor_tab_caches: EditorTabCaches::default(),
             io_cache: EditorIoCache::default(),
             last_instance_dirty: None,
             minecraft_subtab: MinecraftSubTab::General,
@@ -1481,6 +1483,17 @@ impl Launcher {
                 Event::ResourceBrowser(ev) => self.receive_resource_browser_event(ctx, ev),
                 Event::ResourceUpdatesChecked(ev) => self.receive_resource_update_event(ev),
                 Event::ResourceUpdateApplied(result) => self.receive_resource_update_applied(result),
+                Event::ResourceTabScanned {
+                    folder,
+                    kind,
+                    request_id,
+                    result,
+                } => self.receive_resource_tab_scanned(ctx, folder, kind, request_id, result),
+                Event::WorldsScanned {
+                    saves_dir,
+                    request_id,
+                    result,
+                } => self.receive_worlds_scanned(ctx, saves_dir, request_id, result),
                 Event::ModpackBrowser(event) => {
                     if let Some(form) = new_form {
                         form.modrinth.receive(event, ctx, &self.tx);
@@ -1651,7 +1664,7 @@ impl Launcher {
                 Event::ScreenshotThumbReady { path, rgba } => {
                     self.editor_page_state
                         .screenshots_page
-                        .on_thumb_ready(ctx, path, rgba);
+                        .on_thumb_ready(ctx, path, rgba, &mut self.editor_tab_caches);
                 }
                 Event::ScreenshotsUploaded(result) => {
                     self.editor_page_state.screenshots_upload_active = false;
@@ -3645,15 +3658,29 @@ impl Launcher {
         } else {
             instance.name.as_str()
         };
+        let wrap_width = if renaming {
+            (tile_width - 8.0).max(24.0)
+        } else {
+            (tile_width - 6.0).max(1.0)
+        };
         let mut name_layout = egui::text::LayoutJob::simple(
             display_name.to_owned(),
             egui::TextStyle::Body.resolve(ui.style()),
             Color32::PLACEHOLDER,
-            (tile_width - 6.0).max(1.0),
+            wrap_width,
         );
         name_layout.halign = Align::Center;
+        if !renaming {
+            name_layout.wrap.max_rows = 1;
+            name_layout.wrap.break_anywhere = true;
+            name_layout.wrap.overflow_character = Some('…');
+        }
         let name = ui.fonts(|fonts| fonts.layout_job(name_layout));
-        let label_height = if name.rows.len() > 1 { name.size().y + 6.0 } else { 22.0 };
+        let label_height = if renaming && name.rows.len() > 1 {
+            (name.size().y + 6.0).max(22.0)
+        } else {
+            22.0
+        };
         let (_, rect) = ui.allocate_space(vec2(tile_width, 53.0 + label_height));
         if renaming
             && let Some(rename) = &mut self.inline_rename
@@ -3703,15 +3730,18 @@ impl Launcher {
                     editor_ui.style_mut().visuals.selection.bg_fill = focus_accent;
                     editor_ui.style_mut().visuals.selection.stroke =
                         Stroke::new(1.0_f32, Color32::WHITE);
-                    let mut output = egui::TextEdit::singleline(&mut rename.text)
+                    let mut output = egui::TextEdit::multiline(&mut rename.text)
                         .id_salt(("inline_instance_rename", &instance.id))
                         .frame(false)
+                        .desired_rows(1)
+                        .return_key(None)
                         .horizontal_align(Align::Center)
                         .vertical_align(Align::Center)
                         .margin(Margin::symmetric(2, 2))
                         .desired_width((label_rect.width() - 4.0).max(16.0))
                         .char_limit(128)
                         .show(&mut editor_ui);
+                    rename.text.retain(|ch| !matches!(ch, '\r' | '\n'));
                     if !ui.is_sizing_pass() {
                         if rename.focus {
                             output.response.request_focus();

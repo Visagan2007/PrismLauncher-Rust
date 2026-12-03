@@ -471,12 +471,12 @@ impl ModpackBrowser {
                 ui.label("Donate information:");
                 let mut first = true;
                 for donation in &pack.donation_urls {
-                    if donation.url.starts_with("https://") || donation.url.starts_with("http://") {
+                    if let Some(url) = super::browser_ui::safe_http_url(Some(&donation.url)) {
                         if !first {
                             ui.label("·");
                         }
                         first = false;
-                        ui.hyperlink_to(&donation.platform, &donation.url);
+                        ui.hyperlink_to(&donation.platform, url);
                     }
                 }
             });
@@ -488,11 +488,7 @@ impl ModpackBrowser {
             ("Discord", &pack.discord_url),
         ]
         .into_iter()
-        .filter_map(|(label, url)| {
-            url.as_ref()
-                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
-                .map(|u| (label, u))
-        })
+        .filter_map(|(label, url)| super::browser_ui::safe_http_url(url.as_deref()).map(|u| (label, u)))
         .collect();
         if !links.is_empty() {
             ui.add_space(4.0);

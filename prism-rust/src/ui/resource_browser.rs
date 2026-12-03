@@ -531,6 +531,7 @@ pub(in crate::ui) struct SelectedDownload {
 pub(in crate::ui) struct ChangingResource {
     pub(in crate::ui) old_path: PathBuf,
     pub(in crate::ui) name: String,
+    pub(in crate::ui) slug: String,
     pub(in crate::ui) provider: ProviderTab,
     pub(in crate::ui) project_id: String,
     pub(in crate::ui) installed_version_id: Option<String>,
@@ -716,7 +717,9 @@ impl ResourceBrowserModal {
     ) -> Option<Result<DownloadReport>> {
         match event {
             ResourceBrowserEvent::Search(id, provider, result) => {
-                if provider != self.active_provider {
+                if provider != self.active_provider
+                    || !matches!(self.search_request, Request::Loading(expected) if expected == id)
+                {
                     return None;
                 }
                 let mapped = result.map(|page| {
@@ -1142,7 +1145,10 @@ impl ResourceBrowserModal {
 
         let title = self.title();
         let modal_id = Id::new("resource_download_modal");
-        let modal = egui::Modal::new(modal_id).show(ctx, |ui| {
+        let modal_area = egui::Modal::default_area(modal_id)
+            .constrain(true)
+            .default_size(vec2(dlg_w, dlg_h));
+        let modal = egui::Modal::new(modal_id).area(modal_area).show(ctx, |ui| {
             ui.set_width(dlg_w);
             ui.set_height(dlg_h);
 
@@ -1307,14 +1313,15 @@ impl ResourceBrowserModal {
             .inner_margin(Margin::same(1))
             .show(ui, |ui| {
                 // CRITICAL: ui.vertical prevents inherited horizontal layout from stacking tabs side-by-side
+                let inner_sidebar_w = (sidebar_w - 4.0).max(100.0);
                 ui.vertical(|ui| {
-                    ui.set_width((sidebar_w - 2.0).max(100.0));
+                    ui.set_width(inner_sidebar_w);
                     ui.set_min_height((body_h - 4.0).max(200.0));
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     for provider in ProviderTab::ALL {
                         let selected = self.active_provider == provider;
                         let (rect, resp) = ui.allocate_exact_size(
-                            vec2((sidebar_w - 2.0).max(100.0), 40.0),
+                            vec2(inner_sidebar_w, 40.0),
                             egui::Sense::click(),
                         );
                         if selected {
@@ -1498,6 +1505,7 @@ impl ResourceBrowserModal {
         let pane_top_y = ui.cursor().min.y;
         let search_hint = format!("Search for {}...", self.plural_name());
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             let filter_btn_w = if supports_filtering { 94.0 } else { 0.0 };
             if supports_filtering {
                 let btn = egui::Button::new("Filter options").selected(self.filters_open);
@@ -1728,7 +1736,7 @@ impl ResourceBrowserModal {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.render_version_combo(ui, combo_w);
+                        self.render_constrained_version_combo(ui, combo_w);
                         ui.label("Version selected:");
                     });
                 });
@@ -1952,10 +1960,9 @@ impl ResourceBrowserModal {
         };
         match state {
             SelectionButtonState::Disabled(label) => {
-                ui.add_enabled(
-                    false,
-                    egui::Button::new(label).min_size(vec2(btn_w, 22.0)),
-                );
+                ui.add_enabled_ui(false, |ui| {
+                    ui.add_sized([btn_w, 22.0], egui::Button::new(label).truncate());
+                });
             }
             SelectionButtonState::Ready {
                 label,
@@ -1964,7 +1971,7 @@ impl ResourceBrowserModal {
                 existing_idx,
             } => {
                 if ui
-                    .add_sized([btn_w, 22.0], egui::Button::new(label))
+                    .add_sized([btn_w, 22.0], egui::Button::new(label).truncate())
                     .clicked()
                 {
                     if let Some(idx) = existing_idx {
@@ -2011,14 +2018,20 @@ impl ResourceBrowserModal {
         ui.horizontal(|ui| {
             ui.label("Version selected:");
             let combo_w = (dlg_w - 310.0).max(150.0);
-            self.render_version_combo(ui, combo_w);
+            self.render_constrained_version_combo(ui, combo_w);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Cancel").clicked() {
                     action = BrowserAction::Close;
                 }
                 if let Some((_, ver)) = self.current_selected_version() {
                     let ver = ver.clone();
-                    if ui.button("Change Version").clicked() {
+                    let can_download = ver.download_url.is_some();
+                    let button = ui
+                        .add_enabled(can_download, egui::Button::new("Change Version"))
+                        .on_disabled_hover_text(
+                            "This resource version disallows third-party downloads.",
+                        );
+                    if button.clicked() {
                         let req_id = self.download_request_id.wrapping_add(1);
                         self.download_request_id = req_id;
                         self.downloading = true;
@@ -2035,6 +2048,7 @@ impl ResourceBrowserModal {
                             ch.enabled,
                             ch.provider,
                             ch.name,
+                            ch.slug,
                             ver,
                             flame_client,
                         );
@@ -2285,7 +2299,7 @@ impl ResourceBrowserModal {
             ui.separator();
         }
         if let Some(details) = sel.details.ready() {
-            if let Some(url) = &details.website_url {
+            if let Some(url) = super::browser_ui::safe_http_url(details.website_url.as_deref()) {
                 ui.hyperlink_to(&details.title, url);
             } else {
                 ui.strong(&details.title);
@@ -2308,7 +2322,7 @@ impl ResourceBrowserModal {
                         if idx > 0 {
                             ui.label(", ");
                         }
-                        if let Some(url) = url {
+                        if let Some(url) = super::browser_ui::safe_http_url(url.as_deref()) {
                             ui.hyperlink_to(name, url);
                         } else {
                             ui.label(name);
@@ -2334,18 +2348,22 @@ impl ResourceBrowserModal {
                         if idx > 0 {
                             ui.label(", ");
                         }
-                        ui.hyperlink_to(platform, url);
+                        if let Some(url) = super::browser_ui::safe_http_url(Some(url.as_str())) {
+                            ui.hyperlink_to(platform, url);
+                        } else {
+                            ui.label(platform);
+                        }
                     }
                 });
             }
-            let ext_links: Vec<(&str, &String)> = [
+            let ext_links: Vec<(&str, &str)> = [
                 ("Issues", &details.issues_url),
                 ("Wiki", &details.wiki_url),
                 ("Source code", &details.source_url),
                 ("Discord", &details.discord_url),
             ]
             .into_iter()
-            .filter_map(|(k, v)| v.as_ref().map(|u| (k, u)))
+            .filter_map(|(k, v)| super::browser_ui::safe_http_url(v.as_deref()).map(|u| (k, u)))
             .collect();
             if !ext_links.is_empty() {
                 ui.add_space(4.0);
@@ -2361,7 +2379,7 @@ impl ResourceBrowserModal {
             ui.separator();
             super::rich_text::render(ui, &details.body);
         } else {
-            if let Some(url) = &sel.project.website_url {
+            if let Some(url) = super::browser_ui::safe_http_url(sel.project.website_url.as_deref()) {
                 ui.hyperlink_to(&sel.project.title, url);
             } else {
                 ui.strong(&sel.project.title);
@@ -2383,6 +2401,19 @@ impl ResourceBrowserModal {
             ui.separator();
             ui.label(&sel.project.description);
         }
+    }
+
+    fn render_constrained_version_combo(&mut self, ui: &mut Ui, combo_w: f32) {
+        ui.allocate_ui_with_layout(
+            vec2(combo_w, 22.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(combo_w);
+                ui.set_max_width(combo_w);
+                ui.shrink_clip_rect(ui.max_rect());
+                self.render_version_combo(ui, combo_w);
+            },
+        );
     }
 
     fn render_version_combo(&mut self, ui: &mut Ui, combo_w: f32) {
@@ -2433,7 +2464,8 @@ impl ResourceBrowserModal {
                 return;
             }
             Request::Failed(err) => {
-                ui.label("Unable to load versions").on_hover_text(err);
+                ui.add(egui::Label::new("Unable to load versions").truncate())
+                    .on_hover_text(err);
                 return;
             }
             Request::Ready(vs) => {
@@ -3198,28 +3230,24 @@ fn spawn_replace_single_resource(
     enabled: bool,
     provider: ProviderTab,
     project_name: String,
+    old_slug: String,
     version: UnifiedVersion,
     flame_client: Option<Arc<CurseForgeClient>>,
 ) {
     let (ctx, tx) = (ctx.clone(), tx.clone());
     thread::spawn(move || {
         let result = super::run_guarded(|| {
-            if old_path.exists() {
-                if old_path.is_dir() {
-                    fs::remove_dir_all(&old_path)?;
-                } else {
-                    fs::remove_file(&old_path)?;
-                }
-            }
-            install_single_version(
+            replace_or_install_version(
                 &target_folder,
                 kind,
                 provider,
                 &project_name,
-                "",
+                &old_slug,
                 &version,
                 enabled,
                 flame_client.as_deref(),
+                Some(&old_path),
+                Some(&old_slug),
             )?;
             Ok(DownloadReport {
                 installed: 1,
@@ -3366,24 +3394,17 @@ fn resolve_modrinth_required_dependencies(
     items.extend(extra);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn install_single_version(
-    target_folder: &Path,
-    _kind: ResourceKind,
+fn download_version_tempfile(
     provider: ProviderTab,
     project_name: &str,
-    slug: &str,
     version: &UnifiedVersion,
-    enabled: bool,
-    _flame_client: Option<&CurseForgeClient>,
-) -> Result<()> {
+) -> Result<(fs::File, String)> {
     ensure!(!version.filename.is_empty(), "Missing filename for {project_name}");
-    let clean_name = version.filename.trim();
+    let clean_name = version.filename.trim().to_owned();
     ensure!(
         !clean_name.contains('/') && !clean_name.contains('\\') && !clean_name.contains(".."),
         "Unsafe filename {clean_name}"
     );
-    fs::create_dir_all(target_folder)?;
 
     let cancel = AtomicBool::new(false);
     let mut tmp = match provider {
@@ -3394,7 +3415,7 @@ fn install_single_version(
                 .context("Missing Modrinth download URL")?;
             let arch = modrinth::PackArchive {
                 url: url.clone(),
-                filename: clean_name.to_owned(),
+                filename: clean_name.clone(),
                 size: version.size,
                 sha1: version.sha1.clone(),
                 sha512: version.sha512.clone(),
@@ -3413,7 +3434,7 @@ fn install_single_version(
                 project_id,
                 project_class_id: None,
                 file_id,
-                file_name: clean_name.to_owned(),
+                file_name: clean_name.clone(),
                 target_folder: "mods".into(),
                 size: version.size,
                 sha1: version.sha1.clone(),
@@ -3424,66 +3445,187 @@ fn install_single_version(
             curseforge::download_file(&resolved, &cancel, |_, _| {})?
         }
     };
-
     tmp.seek(SeekFrom::Start(0))?;
+    Ok((tmp, clean_name))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_downloaded_version(
+    target_folder: &Path,
+    mut tmp: fs::File,
+    clean_name: &str,
+    provider: ProviderTab,
+    project_name: &str,
+    slug: &str,
+    version: &UnifiedVersion,
+    enabled: bool,
+    old_path: Option<&Path>,
+    old_slug: Option<&str>,
+) -> Result<()> {
+    fs::create_dir_all(target_folder)?;
     let dest_name = if enabled {
         clean_name.to_owned()
     } else {
         format!("{clean_name}.disabled")
     };
     let dest = target_folder.join(&dest_name);
-    let mut out = fs::File::create(&dest).with_context(|| format!("Creating {}", dest.display()))?;
-    std::io::copy(&mut tmp, &mut out)?;
-    out.sync_all()?;
 
-    let computed_sha512 = if version.sha512.is_some() {
-        version.sha512.clone()
+    // Move any replaced resource to a same-filesystem backup so write failures roll back cleanly.
+    let backup = if let Some(old) = old_path.filter(|p| !p.as_os_str().is_empty())
+        && fs::symlink_metadata(old).is_ok()
+    {
+        let backup_dir = tempfile::Builder::new()
+            .prefix(".prism-backup-")
+            .tempdir_in(target_folder)?;
+        let backup_entry = backup_dir.path().join("previous");
+        fs::rename(old, &backup_entry)
+            .with_context(|| format!("Back up {}", old.display()))?;
+        Some((backup_dir, backup_entry, old.to_path_buf()))
     } else {
-        hash_file_sha512(&dest).ok()
+        None
     };
-    let (hash_format, hash) = if provider == ProviderTab::Modrinth {
-        ("sha512".to_owned(), computed_sha512.unwrap_or_default())
-    } else if let Some(sha1) = &version.sha1 {
-        ("sha1".to_owned(), sha1.clone())
-    } else {
-        ("md5".to_owned(), version.md5.clone().unwrap_or_default())
-    };
-    let effective_slug = if slug.is_empty() {
-        clean_name.trim_end_matches(".jar").trim_end_matches(".zip")
-    } else {
-        slug
-    };
-    let meta = PwTomlMetadata {
-        slug: effective_slug.to_owned(),
-        name: project_name.to_owned(),
-        filename: clean_name.to_owned(),
-        side: "both".into(),
-        loaders: version.loaders.clone(),
-        mc_versions: version.game_versions.clone(),
-        release_type: version.version_type.clone(),
-        version_number: version.version_number.clone(),
-        dependencies: version
-            .dependencies
-            .iter()
-            .filter_map(|d| {
-                d.project_id.as_ref().map(|pid| PwTomlDependency {
-                    addon_id: pid.clone(),
-                    dep_type: d.dep_type.clone(),
-                    version: d.version_id.clone().unwrap_or_default(),
+
+    let write_res = (|| -> Result<PathBuf> {
+        let mut staged = tempfile::NamedTempFile::new_in(target_folder)?;
+        std::io::copy(&mut tmp, staged.as_file_mut())?;
+        staged.as_file().sync_all()?;
+        staged
+            .persist(&dest)
+            .map_err(|e| anyhow::Error::from(e.error))
+            .with_context(|| format!("Creating {}", dest.display()))?;
+
+        let computed_sha512 = if version.sha512.is_some() {
+            version.sha512.clone()
+        } else {
+            hash_file_sha512(&dest).ok()
+        };
+        let (hash_format, hash) = if provider == ProviderTab::Modrinth {
+            ("sha512".to_owned(), computed_sha512.unwrap_or_default())
+        } else if let Some(sha1) = &version.sha1 {
+            ("sha1".to_owned(), sha1.clone())
+        } else {
+            ("md5".to_owned(), version.md5.clone().unwrap_or_default())
+        };
+        let fallback_slug = old_slug.map(str::trim).filter(|s| !s.is_empty());
+        let effective_slug = if !slug.trim().is_empty() {
+            slug.trim()
+        } else if let Some(prev) = fallback_slug {
+            prev
+        } else {
+            clean_name.trim_end_matches(".jar").trim_end_matches(".zip")
+        };
+        let meta = PwTomlMetadata {
+            slug: effective_slug.to_owned(),
+            name: project_name.to_owned(),
+            filename: clean_name.to_owned(),
+            side: "both".into(),
+            loaders: version.loaders.clone(),
+            mc_versions: version.game_versions.clone(),
+            release_type: version.version_type.clone(),
+            version_number: version.version_number.clone(),
+            dependencies: version
+                .dependencies
+                .iter()
+                .filter_map(|d| {
+                    d.project_id.as_ref().map(|pid| PwTomlDependency {
+                        addon_id: pid.clone(),
+                        dep_type: d.dep_type.clone(),
+                        version: d.version_id.clone().unwrap_or_default(),
+                    })
                 })
-            })
-            .collect(),
-        lock_update: false,
-        download_mode: "url".into(),
-        download_url: version.download_url.clone().unwrap_or_default(),
-        hash_format,
-        hash,
-        provider: provider.as_toml_str().to_owned(),
-        project_id: version.project_id.clone(),
-        version_id: version.id.clone(),
+                .collect(),
+            lock_update: false,
+            download_mode: "url".into(),
+            download_url: version.download_url.clone().unwrap_or_default(),
+            hash_format,
+            hash,
+            provider: provider.as_toml_str().to_owned(),
+            project_id: version.project_id.clone(),
+            version_id: version.id.clone(),
+        };
+        write_pw_toml(target_folder, &meta)
+    })();
+
+    let new_toml_path = match write_res {
+        Ok(path) => path,
+        Err(err) => {
+            if let Some((backup_dir, backup_entry, old_orig)) = backup {
+                let _ = fs::remove_file(&dest);
+                if let Err(restore_err) = fs::rename(&backup_entry, &old_orig) {
+                    let preserved = backup_dir.keep();
+                    return Err(err.context(format!(
+                        "Restore failed ({restore_err}); original resource preserved at {}",
+                        preserved.display()
+                    )));
+                }
+            }
+            return Err(err);
+        }
     };
-    write_pw_toml(target_folder, &meta)?;
+
+    if let Some(prev_slug) = old_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        let prev_slug = prev_slug.strip_suffix(".pw.toml").unwrap_or(prev_slug);
+        if !prev_slug.contains(['/', '\\']) {
+            let old_toml = target_folder.join(".index").join(format!("{prev_slug}.pw.toml"));
+            if old_toml != new_toml_path && old_toml.is_file() {
+                let _ = fs::remove_file(old_toml);
+            }
+        }
+    }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_or_install_version(
+    target_folder: &Path,
+    _kind: ResourceKind,
+    provider: ProviderTab,
+    project_name: &str,
+    slug: &str,
+    version: &UnifiedVersion,
+    enabled: bool,
+    _flame_client: Option<&CurseForgeClient>,
+    old_path: Option<&Path>,
+    old_slug: Option<&str>,
+) -> Result<()> {
+    let (tmp, clean_name) = download_version_tempfile(provider, project_name, version)?;
+    commit_downloaded_version(
+        target_folder,
+        tmp,
+        &clean_name,
+        provider,
+        project_name,
+        slug,
+        version,
+        enabled,
+        old_path,
+        old_slug,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_single_version(
+    target_folder: &Path,
+    kind: ResourceKind,
+    provider: ProviderTab,
+    project_name: &str,
+    slug: &str,
+    version: &UnifiedVersion,
+    enabled: bool,
+    flame_client: Option<&CurseForgeClient>,
+) -> Result<()> {
+    replace_or_install_version(
+        target_folder,
+        kind,
+        provider,
+        project_name,
+        slug,
+        version,
+        enabled,
+        flame_client,
+        None,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3549,7 +3691,7 @@ fn check_updates_blocking(
 
     let mut mr_hashes: HashMap<String, (&ResourceEntry, String)> = HashMap::new();
     let mut cf_items: Vec<&ResourceEntry> = Vec::new();
-    let mut all_loaders: BTreeSet<String> = inst_loaders.iter().cloned().collect();
+    let mut fallback_loaders: BTreeSet<String> = BTreeSet::new();
 
     for entry in candidates {
         if entry.is_dir {
@@ -3562,15 +3704,17 @@ fn check_updates_blocking(
         if meta.lock_update {
             continue;
         }
-        for l in &meta.loaders {
-            all_loaders.insert(l.clone());
+        if inst_loaders.is_empty() {
+            for l in &meta.loaders {
+                fallback_loaders.insert(l.clone());
+            }
         }
         if ProviderTab::from_str(&meta.provider) == ProviderTab::Modrinth {
             let hash = if meta.hash_format.eq_ignore_ascii_case("sha512") && !meta.hash.is_empty() {
-                meta.hash.clone()
+                meta.hash.to_ascii_lowercase()
             } else {
                 match hash_file_sha512(&entry.path) {
-                    Ok(h) => h,
+                    Ok(h) => h.to_ascii_lowercase(),
                     Err(err) => {
                         report
                             .failed_checks
@@ -3584,30 +3728,42 @@ fn check_updates_blocking(
             cf_items.push(entry);
         }
     }
+    let effective_loaders: Vec<String> = if kind.is_mod_like() {
+        if !inst_loaders.is_empty() {
+            inst_loaders.to_vec()
+        } else {
+            fallback_loaders.into_iter().collect()
+        }
+    } else {
+        Vec::new()
+    };
 
     if !mr_hashes.is_empty() {
         let hashes: Vec<String> = mr_hashes.keys().cloned().collect();
-        let loader_vec: Vec<String> = if kind.is_mod_like() {
-            all_loaders.iter().cloned().collect()
-        } else {
-            Vec::new()
-        };
         let game_versions = if mc_version.is_empty() {
             Vec::new()
         } else {
             vec![mc_version.to_owned()]
         };
-        match modrinth::check_updates_by_hash(&hashes, "sha512", &loader_vec, &game_versions) {
+        match modrinth::check_updates_by_hash(&hashes, "sha512", &effective_loaders, &game_versions) {
             Ok(map) => {
                 for (old_hash, (entry, old_ver)) in mr_hashes {
-                    let Some(latest) = map.get(&old_hash) else {
+                    let Some(latest) = map.get(&old_hash).or_else(|| {
+                        map.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&old_hash))
+                            .map(|(_, v)| v)
+                    }) else {
                         continue;
                     };
                     if !channel.matches(&latest.version_type) {
                         continue;
                     }
                     let u_ver = UnifiedVersion::from_modrinth(latest.clone());
-                    if u_ver.sha512.as_deref() == Some(old_hash.as_str()) {
+                    if u_ver
+                        .sha512
+                        .as_deref()
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&old_hash))
+                    {
                         continue;
                     }
                     if let Some(meta) = &entry.meta
@@ -3652,11 +3808,7 @@ fn check_updates_blocking(
     if !cf_items.is_empty() {
         if let Some(client) = flame_client {
             let cf_filters = FlameFilters {
-                loaders: if kind.is_mod_like() {
-                    all_loaders.iter().cloned().collect()
-                } else {
-                    Vec::new()
-                },
+                loaders: effective_loaders,
                 minecraft_version: (!mc_version.is_empty()).then(|| mc_version.to_owned()),
                 categories: Vec::new(),
                 release_types: match channel {
@@ -3679,9 +3831,17 @@ fn check_updates_blocking(
                         if !channel.matches(&u_ver.version_type) {
                             continue;
                         }
-                        if u_ver.id == meta.version_id
-                            || (meta.hash_format == "sha1" && u_ver.sha1.as_deref() == Some(meta.hash.as_str()))
-                        {
+                        let same_hash = (meta.hash_format.eq_ignore_ascii_case("sha1")
+                            && u_ver
+                                .sha1
+                                .as_deref()
+                                .is_some_and(|h| h.eq_ignore_ascii_case(&meta.hash)))
+                            || (meta.hash_format.eq_ignore_ascii_case("md5")
+                                && u_ver
+                                    .md5
+                                    .as_deref()
+                                    .is_some_and(|h| h.eq_ignore_ascii_case(&meta.hash)));
+                        if u_ver.id == meta.version_id || same_hash {
                             continue;
                         }
                         report.updates.push(PendingResourceUpdate {
@@ -3807,10 +3967,8 @@ fn spawn_apply_updates(
                     ));
                     continue;
                 }
-                if !upd.old_path.as_os_str().is_empty() && upd.old_path.exists() {
-                    let _ = fs::remove_file(&upd.old_path);
-                }
-                install_single_version(
+                let old_path = (!upd.old_path.as_os_str().is_empty()).then_some(upd.old_path.as_path());
+                replace_or_install_version(
                     &upd.target_folder,
                     ResourceKind::Mods,
                     upd.provider,
@@ -3819,6 +3977,8 @@ fn spawn_apply_updates(
                     &upd.new_version,
                     upd.enabled,
                     flame_client.as_deref(),
+                    old_path,
+                    (!upd.slug.is_empty()).then_some(upd.slug.as_str()),
                 )?;
                 applied += 1;
             }
@@ -3947,5 +4107,1305 @@ mod resource_browser_tests {
         );
         assert!(report.updates.is_empty());
         assert_eq!(report.skipped_no_metadata, vec!["Manual Mod"]);
+    }
+
+    fn test_find_text_rect(out: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
+        fn visit(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                egui::Shape::Vec(items) => items.iter().find_map(|s| visit(s, needle)),
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|c| visit(&c.shape, needle))
+    }
+
+    #[test]
+    fn modal_and_pane_bounds_stay_constant_when_switching_and_loading_mods() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut artwork = super::super::Artwork::new(&ctx);
+        let (tx, _rx) = mpsc::channel();
+
+        let mut browser = ResourceBrowserModal::new_download(
+            ResourceKind::Mods,
+            root.path().join("mods"),
+            "1.21.1".into(),
+            vec!["fabric".into()],
+            HashSet::new(),
+            false,
+            None,
+        );
+        browser.search_request = Request::Ready(());
+        browser.submitted_query = Some(String::new());
+        browser.projects = vec![
+            UnifiedProject {
+                provider: ProviderTab::Modrinth,
+                id: "mod-wide".into(),
+                slug: "mod-wide".into(),
+                title: "Wide Content Mod".into(),
+                description: "Short loading summary.".into(),
+                author: "tester".into(),
+                icon_url: None,
+                website_url: Some("https://modrinth.com/mod/mod-wide".into()),
+            },
+            UnifiedProject {
+                provider: ProviderTab::Modrinth,
+                id: "mod-simple".into(),
+                slug: "mod-simple".into(),
+                title: "Simple Mod".into(),
+                description: "Another short loading summary.".into(),
+                author: "tester".into(),
+                icon_url: None,
+                website_url: Some("https://modrinth.com/mod/mod-simple".into()),
+            },
+        ];
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 700.0));
+        let mut override_loaders = false;
+        let mut sim_time = 1.0_f64;
+        let mut render = |browser: &mut ResourceBrowserModal, events: Vec<egui::Event>| {
+            sim_time += 0.05;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    time: Some(sim_time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                },
+            );
+            let modal_rect = egui::AreaState::load(&ctx, Id::new("resource_download_modal"))
+                .expect("modal rect")
+                .rect();
+            (out, modal_rect)
+        };
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let _ = render(&mut browser, vec![]);
+        let (base_out, base_rect) = render(&mut browser, vec![]);
+        let base_ver_lbl = test_find_text_rect(&base_out, "Version selected:").unwrap();
+        let base_sort_lbl = test_find_text_rect(&base_out, "Sort by Relevance").unwrap();
+
+        let assert_stable = |out: &egui::FullOutput, rect: egui::Rect, step: &str| {
+            assert!(
+                (rect.width() - base_rect.width()).abs() <= 0.5
+                    && (rect.height() - base_rect.height()).abs() <= 0.5
+                    && (rect.min.x - base_rect.min.x).abs() <= 0.5
+                    && (rect.min.y - base_rect.min.y).abs() <= 0.5,
+                "modal shifted at {step}: expected {base_rect:?}, got {rect:?}"
+            );
+            let ver_lbl = test_find_text_rect(out, "Version selected:").unwrap();
+            assert!(
+                (ver_lbl.min.x - base_ver_lbl.min.x).abs() <= 0.5,
+                "'Version selected:' shifted at {step}: expected {}, got {}",
+                base_ver_lbl.min.x,
+                ver_lbl.min.x
+            );
+            let sort_lbl = test_find_text_rect(out, "Sort by Relevance").unwrap();
+            assert!(
+                (sort_lbl.min.x - base_sort_lbl.min.x).abs() <= 0.5,
+                "sort label shifted at {step}: expected {}, got {}",
+                base_sort_lbl.min.x,
+                sort_lbl.min.x
+            );
+        };
+
+        // 1. Click "Wide Content Mod" -> loading state
+        let wide_pos = test_find_text_rect(&base_out, "Wide Content Mod").unwrap().center();
+        let (out_d, r_d) = render(&mut browser, vec![egui::Event::PointerMoved(wide_pos), click(wide_pos, true)]);
+        assert_stable(&out_d, r_d, "click down wide");
+        let (out_u, r_u) = render(&mut browser, vec![click(wide_pos, false)]);
+        assert_stable(&out_u, r_u, "wide loading frame 1");
+        let (out_l, r_l) = render(&mut browser, vec![]);
+        assert_stable(&out_l, r_l, "wide loading frame 2");
+
+        // 2. Deliver wide details + long version using exact in-flight request IDs
+        let (det_id, ver_id) = {
+            let sel = browser.selection.as_ref().expect("wide mod selected");
+            match (&sel.details, &sel.versions) {
+                (Request::Loading(d), Request::Loading(v)) => (*d, *v),
+                _ => panic!("expected loading details and versions"),
+            }
+        };
+        let _ = browser.receive(
+            ResourceBrowserEvent::Versions(
+                ver_id,
+                ProviderTab::Modrinth,
+                "mod-wide".into(),
+                Ok(vec![UnifiedVersion {
+                    id: "v-wide".into(),
+                    project_id: "mod-wide".into(),
+                    name: "extremely-long-version-name-1.2.3+mc1.21.1-fabric-build.99999999999999999".into(),
+                    version_number: "1.2.3+mc1.21.1-fabric-build.99999999999999999".into(),
+                    version_type: "Release".into(),
+                    game_versions: vec!["1.21.1".into()],
+                    loaders: vec!["fabric".into()],
+                    changelog: None,
+                    filename: "mod-wide.jar".into(),
+                    size: 1024,
+                    download_url: Some("https://cdn.modrinth.com/mod-wide.jar".into()),
+                    browser_download_url: None,
+                    sha1: None,
+                    sha512: None,
+                    md5: None,
+                    curseforge_file_id: None,
+                    dependencies: Vec::new(),
+                }]),
+            ),
+            &ctx,
+            &tx,
+        );
+        let _ = browser.receive(
+            ResourceBrowserEvent::Details(
+                det_id,
+                ProviderTab::Modrinth,
+                "mod-wide".into(),
+                Ok(UnifiedDetails {
+                    title: "Wide Content Mod".into(),
+                    authors: vec![("tester".into(), None)],
+                    body: "\
+| ColOneHeaderLong | ColTwoHeaderLong | ColThreeHeaderLong | ColFourHeaderLong | ColFiveHeaderLong |\n\
+| --- | --- | --- | --- | --- |\n\
+| ValueOneLongCell | ValueTwoLongCell | ValueThreeLongCell | ValueFourLongCell | ValueFiveLongCell |\n\n\
+| SecondTableA | SecondTableB | SecondTableC | SecondTableD | SecondTableE |\n\
+| --- | --- | --- | --- | --- |\n\
+| AlphaLongVal | BetaLongVal | GammaLongVal | DeltaLongVal | EpsilonLongVal |\n\n\
+- Intro text ![badge](https://example.invalid/badge-1.png) trailing text that continues after the badge\n\n\
+![Very long image alt text describing an entire screenshot showcase banner while loading](https://example.invalid/banner.png)\n\n\
+<iframe src=\"https://www.youtube.com/embed/dQw4w9WgXcQ\" title=\"Extremely Long Showcase Video Title That Exceeds The Details Pane Width Easily\"></iframe>".into(),
+                    website_url: Some("https://modrinth.com/mod/mod-wide".into()),
+                    issues_url: Some("https://github.com/ExampleOrgLongName/ExampleRepoLongName/issues/very/long/path".into()),
+                    wiki_url: None,
+                    source_url: None,
+                    discord_url: None,
+                    donations: Vec::new(),
+                    archived: false,
+                }),
+            ),
+            &ctx,
+            &tx,
+        );
+        let (out_r1, r_r1) = render(&mut browser, vec![]);
+        assert_stable(&out_r1, r_r1, "wide ready frame 1");
+        let (out_r2, r_r2) = render(&mut browser, vec![]);
+        assert_stable(&out_r2, r_r2, "wide ready frame 2");
+
+        // 3. Switch to "Simple Mod" while wide content was displayed -> loading -> ready
+        let simple_pos = test_find_text_rect(&out_r2, "Simple Mod").unwrap().center();
+        let (out_sd, r_sd) = render(&mut browser, vec![egui::Event::PointerMoved(simple_pos), click(simple_pos, true)]);
+        assert_stable(&out_sd, r_sd, "click down simple");
+        let (out_su, r_su) = render(&mut browser, vec![click(simple_pos, false)]);
+        assert_stable(&out_su, r_su, "simple loading frame 1");
+        let (out_sl, r_sl) = render(&mut browser, vec![]);
+        assert_stable(&out_sl, r_sl, "simple loading frame 2");
+
+        let (s_det_id, s_ver_id) = {
+            let sel = browser.selection.as_ref().expect("simple mod selected");
+            match (&sel.details, &sel.versions) {
+                (Request::Loading(d), Request::Loading(v)) => (*d, *v),
+                _ => panic!("expected loading details and versions for simple mod"),
+            }
+        };
+        let _ = browser.receive(
+            ResourceBrowserEvent::Versions(s_ver_id, ProviderTab::Modrinth, "mod-simple".into(), Ok(Vec::new())),
+            &ctx,
+            &tx,
+        );
+        let _ = browser.receive(
+            ResourceBrowserEvent::Details(
+                s_det_id,
+                ProviderTab::Modrinth,
+                "mod-simple".into(),
+                Ok(UnifiedDetails {
+                    title: "Simple Mod".into(),
+                    authors: vec![("tester".into(), None)],
+                    body: "Clean plain text mod description.".into(),
+                    website_url: Some("https://modrinth.com/mod/mod-simple".into()),
+                    issues_url: None,
+                    wiki_url: None,
+                    source_url: None,
+                    discord_url: None,
+                    donations: Vec::new(),
+                    archived: false,
+                }),
+            ),
+            &ctx,
+            &tx,
+        );
+        let (out_sr1, r_sr1) = render(&mut browser, vec![]);
+        assert_stable(&out_sr1, r_sr1, "simple ready frame 1");
+        let (out_sr2, r_sr2) = render(&mut browser, vec![]);
+        assert_stable(&out_sr2, r_sr2, "simple ready frame 2");
+    }
+
+    #[test]
+    fn details_variants_and_change_version_never_shift_modal_or_controls() {
+        let root = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel();
+
+        let make_browser = |kind: ResourceKind| {
+            let mut browser = ResourceBrowserModal::new_download(
+                kind,
+                root.path().join("mods"),
+                "1.21.1".into(),
+                vec!["fabric".into()],
+                HashSet::new(),
+                false,
+                None,
+            );
+            browser.search_request = Request::Ready(());
+            browser.submitted_query = Some(String::new());
+            browser.projects = vec![UnifiedProject {
+                provider: ProviderTab::Modrinth,
+                id: "mod-a".into(),
+                slug: "mod-a".into(),
+                title: "Mod A".into(),
+                description: "Short summary".into(),
+                author: "tester".into(),
+                icon_url: None,
+                website_url: Some("https://modrinth.com/mod/mod-a".into()),
+            }];
+            browser
+        };
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 700.0));
+        let default_details = |body: &str| UnifiedDetails {
+            title: "Mod A".into(),
+            authors: vec![("tester".into(), None)],
+            body: body.into(),
+            website_url: None,
+            issues_url: None,
+            wiki_url: None,
+            source_url: None,
+            discord_url: None,
+            donations: Vec::new(),
+            archived: false,
+        };
+
+        type LayoutScenario<'a> = (&'a str, egui::Rect, ResourceKind, Box<dyn FnOnce(&mut ResourceBrowserModal) + 'a>);
+        let mut scenarios: Vec<LayoutScenario<'_>> = vec![
+            (
+                "long_version_name",
+                screen,
+                ResourceKind::Mods,
+                Box::new(|b| {
+                    b.selection = Some(ActiveSelection {
+                        project: b.projects[0].clone(),
+                        details: Request::Ready(default_details("Short")),
+                        versions: Request::Ready(vec![UnifiedVersion {
+                            id: "v1".into(),
+                            project_id: "mod-a".into(),
+                            name: "extremely-long-version-name-without-any-spaces-1.2.3+mc1.21.1-fabric-build.999999999999999999999999999999999".into(),
+                            version_number: "1.2.3+mc1.21.1-fabric-build.999999999999999999999999999999999".into(),
+                            version_type: "Release".into(),
+                            game_versions: vec!["1.21.1".into()],
+                            loaders: vec!["fabric".into()],
+                            changelog: None,
+                            filename: "mod.jar".into(),
+                            size: 100,
+                            download_url: None,
+                            browser_download_url: None,
+                            sha1: None,
+                            sha512: None,
+                            md5: None,
+                            curseforge_file_id: None,
+                            dependencies: Vec::new(),
+                        }]),
+                        version_index: Some(0),
+                    });
+                }),
+            ),
+            (
+                "long_issues_url",
+                screen,
+                ResourceKind::Mods,
+                Box::new(|b| {
+                    let mut d = default_details("Short");
+                    d.issues_url = Some("https://github.com/ExampleOrganizationWithLongName/ExampleRepositoryWithExtremelyLongName/issues/very/long/subpath/that/exceeds/pane".into());
+                    b.selection = Some(ActiveSelection {
+                        project: b.projects[0].clone(),
+                        details: Request::Ready(d),
+                        versions: Request::Ready(Vec::new()),
+                        version_index: None,
+                    });
+                }),
+            ),
+            (
+                "markdown_table",
+                screen,
+                ResourceKind::Mods,
+                Box::new(|b| {
+                    let d = default_details("| ColumnHeaderOneLong | ColumnHeaderTwoLong | ColumnHeaderThreeLong | ColumnHeaderFourLong | ColumnHeaderFiveLong |\n| --- | --- | --- | --- | --- |\n| LongCellValueOneTwoThree | LongCellValueTwoThreeFour | LongCellValueThreeFourFive | LongCellValueFourFiveSix | LongCellValueFiveSixSeven |");
+                    b.selection = Some(ActiveSelection {
+                        project: b.projects[0].clone(),
+                        details: Request::Ready(d),
+                        versions: Request::Ready(Vec::new()),
+                        version_index: None,
+                    });
+                }),
+            ),
+            (
+                "code_block",
+                screen,
+                ResourceKind::Mods,
+                Box::new(|b| {
+                    let d = default_details(&format!("```json\n{}\n```", "X".repeat(120)));
+                    b.selection = Some(ActiveSelection {
+                        project: b.projects[0].clone(),
+                        details: Request::Ready(d),
+                        versions: Request::Ready(Vec::new()),
+                        version_index: None,
+                    });
+                }),
+            ),
+            (
+                "long_paragraph_url",
+                screen,
+                ResourceKind::Mods,
+                Box::new(|b| {
+                    let token = "A".repeat(120);
+                    let d = default_details(&format!("- Check [{token}](https://example.invalid/{token})"));
+                    b.selection = Some(ActiveSelection {
+                        project: b.projects[0].clone(),
+                        details: Request::Ready(d),
+                        versions: Request::Ready(Vec::new()),
+                        version_index: None,
+                    });
+                }),
+            ),
+            (
+                "list_text_image_text",
+                screen,
+                ResourceKind::Mods,
+                Box::new(|b| {
+                    let d = default_details("- First some introductory text on this list item ![badge](https://example.invalid/b.png) and then trailing text after the badge image that keeps going on and on");
+                    b.selection = Some(ActiveSelection {
+                        project: b.projects[0].clone(),
+                        details: Request::Ready(d),
+                        versions: Request::Ready(Vec::new()),
+                        version_index: None,
+                    });
+                }),
+            ),
+            (
+                "loading_image_long_alt",
+                screen,
+                ResourceKind::Mods,
+                Box::new(|b| {
+                    let d = default_details("![Very long image alt text describing an entire screenshot showcase banner that should never widen the pane while loading](https://example.invalid/banner-never-exists.png)");
+                    b.selection = Some(ActiveSelection {
+                        project: b.projects[0].clone(),
+                        details: Request::Ready(d),
+                        versions: Request::Ready(Vec::new()),
+                        version_index: None,
+                    });
+                }),
+            ),
+            (
+                "video_long_title",
+                screen,
+                ResourceKind::Mods,
+                Box::new(|b| {
+                    let d = default_details("<iframe src=\"https://www.youtube.com/embed/dQw4w9WgXcQ\" title=\"Extremely Long Showcase Video Title That Exceeds The Details Pane Width Easily Without Wrapping\"></iframe>");
+                    b.selection = Some(ActiveSelection {
+                        project: b.projects[0].clone(),
+                        details: Request::Ready(d),
+                        versions: Request::Ready(Vec::new()),
+                        version_index: None,
+                    });
+                }),
+            ),
+            (
+                "failed_image_long_alt",
+                screen,
+                ResourceKind::Mods,
+                Box::new(|b| {
+                    let d = default_details("![Very long image alt text describing an entire screenshot showcase banner that failed to load](not-a-valid-scheme://example.invalid/banner.png)");
+                    b.selection = Some(ActiveSelection {
+                        project: b.projects[0].clone(),
+                        details: Request::Ready(d),
+                        versions: Request::Ready(Vec::new()),
+                        version_index: None,
+                    });
+                }),
+            ),
+            (
+                "filter_long_category",
+                screen,
+                ResourceKind::Mods,
+                Box::new(|b| {
+                    b.filters_open = true;
+                    b.mr_categories = Request::Ready(vec![(
+                        "long-cat".into(),
+                        "Extremely Long Mod Category Name That Exceeds Filter Panel Width".into(),
+                    )]);
+                }),
+            ),
+            (
+                "narrow_viewport_long_button_and_version",
+                egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 520.0)),
+                ResourceKind::ResourcePacks,
+                Box::new(|b| {
+                    let ver = UnifiedVersion {
+                        id: "rp-v1".into(),
+                        project_id: "mod-a".into(),
+                        name: "extremely-long-resource-pack-version-name-for-narrow-viewport-testing".into(),
+                        version_number: "1.0.0-extremely-long-resource-pack-version-name".into(),
+                        version_type: "Release".into(),
+                        game_versions: vec!["1.21.1".into()],
+                        loaders: Vec::new(),
+                        changelog: None,
+                        filename: "pack.zip".into(),
+                        size: 100,
+                        download_url: Some("https://cdn.modrinth.com/pack.zip".into()),
+                        browser_download_url: None,
+                        sha1: None,
+                        sha512: None,
+                        md5: None,
+                        curseforge_file_id: None,
+                        dependencies: Vec::new(),
+                    };
+                    b.selected_downloads.push(SelectedDownload {
+                        provider: ProviderTab::Modrinth,
+                        project: b.projects[0].clone(),
+                        version: ver.clone(),
+                        target_folder: root.path().join("resourcepacks"),
+                        kind: ResourceKind::ResourcePacks,
+                        enabled: true,
+                    });
+                    b.selection = Some(ActiveSelection {
+                        project: b.projects[0].clone(),
+                        details: Request::Ready(default_details("Short")),
+                        versions: Request::Ready(vec![ver]),
+                        version_index: Some(0),
+                    });
+                }),
+            ),
+        ];
+
+        let mut shifted = Vec::new();
+        for (name, vp, kind, setup) in scenarios.drain(..) {
+            let ctx_s = Context::default();
+            ctx_s.all_styles_mut(|s| s.animation_time = 0.0);
+            let mut art_s = super::super::Artwork::new(&ctx_s);
+            let mut override_loaders = false;
+            let mut b = make_browser(kind);
+            let mut out0 = None;
+            for _ in 0..2 {
+                out0 = Some(ctx_s.run(
+                    egui::RawInput {
+                        screen_rect: Some(vp),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = b.show(ctx, &tx, &mut art_s, root.path(), &mut override_loaders, false);
+                    },
+                ));
+            }
+            let r0 = egui::AreaState::load(&ctx_s, Id::new("resource_download_modal")).unwrap().rect();
+            let ver_lbl_0 = test_find_text_rect(out0.as_ref().unwrap(), "Version selected:");
+            setup(&mut b);
+            for frame_idx in 0..3 {
+                let out_n = ctx_s.run(
+                    egui::RawInput {
+                        screen_rect: Some(vp),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = b.show(ctx, &tx, &mut art_s, root.path(), &mut override_loaders, false);
+                    },
+                );
+                let r_n = egui::AreaState::load(&ctx_s, Id::new("resource_download_modal")).unwrap().rect();
+                if (r_n.width() - r0.width()).abs() > 0.5 || (r_n.height() - r0.height()).abs() > 0.5 {
+                    shifted.push(format!("{name} frame {frame_idx}: {r0:?} -> {r_n:?}"));
+                }
+                if let (Some(v0), Some(vn)) = (ver_lbl_0, test_find_text_rect(&out_n, "Version selected:"))
+                    && (vn.min.x - v0.min.x).abs() > 0.5
+                {
+                    shifted.push(format!(
+                        "{name} frame {frame_idx} Version selected label shifted x: {} -> {}",
+                        v0.min.x, vn.min.x
+                    ));
+                }
+            }
+        }
+        assert!(shifted.is_empty(), "{}", shifted.join("\n"));
+
+        // Verify change-version mode also keeps modal size fixed when long version/details load.
+        let ctx_c = Context::default();
+        ctx_c.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut art_c = super::super::Artwork::new(&ctx_c);
+        let mut override_loaders = false;
+        let mut ch_browser = ResourceBrowserModal::new_download(
+            ResourceKind::Mods,
+            root.path().join("mods"),
+            "1.21.1".into(),
+            vec!["fabric".into()],
+            HashSet::new(),
+            false,
+            None,
+        );
+        ch_browser.changing = Some(ChangingResource {
+            old_path: root.path().join("mods").join("old.jar"),
+            name: "Mod Change".into(),
+            slug: "mod-c".into(),
+            provider: ProviderTab::Modrinth,
+            project_id: "mod-c".into(),
+            installed_version_id: None,
+            installed_sha512: None,
+            enabled: true,
+        });
+        ch_browser.selection = Some(ActiveSelection {
+            project: UnifiedProject {
+                provider: ProviderTab::Modrinth,
+                id: "mod-c".into(),
+                slug: "mod-c".into(),
+                title: "Mod Change".into(),
+                description: "Loading summary".into(),
+                author: "tester".into(),
+                icon_url: None,
+                website_url: None,
+            },
+            details: Request::Loading(999),
+            versions: Request::Loading(998),
+            version_index: None,
+        });
+        let mut ch_rects = Vec::new();
+        for _ in 0..2 {
+            let _ = ctx_c.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = ch_browser.show(ctx, &tx, &mut art_c, root.path(), &mut override_loaders, false);
+                },
+            );
+            ch_rects.push(egui::AreaState::load(&ctx_c, Id::new("resource_download_modal")).unwrap().rect());
+        }
+        let ch_base = ch_rects[1];
+        if let Some(sel) = &mut ch_browser.selection {
+            sel.details = Request::Ready(default_details(
+                "| H1Long | H2Long | H3Long | H4Long | H5Long |\n| --- | --- | --- | --- | --- |\n| C1Long | C2Long | C3Long | C4Long | C5Long |\n\n![Extremely long loading banner alt text](https://example.invalid/ch-banner.png)",
+            ));
+            sel.versions = Request::Ready(vec![UnifiedVersion {
+                id: "vc1".into(),
+                project_id: "mod-c".into(),
+                name: "super-long-change-version-string-without-spaces-1.2.3+mc1.21.1-fabric".into(),
+                version_number: "1.2.3+mc1.21.1-fabric-super-long-tag".into(),
+                version_type: "Release".into(),
+                game_versions: vec!["1.21.1".into()],
+                loaders: vec!["fabric".into()],
+                changelog: None,
+                filename: "mod-c.jar".into(),
+                size: 100,
+                download_url: Some("https://cdn.modrinth.com/mod-c.jar".into()),
+                browser_download_url: None,
+                sha1: None,
+                sha512: None,
+                md5: None,
+                curseforge_file_id: None,
+                dependencies: Vec::new(),
+            }]);
+            sel.version_index = Some(0);
+        }
+        for step in 0..3 {
+            let _ = ctx_c.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = ch_browser.show(ctx, &tx, &mut art_c, root.path(), &mut override_loaders, false);
+                },
+            );
+            let r = egui::AreaState::load(&ctx_c, Id::new("resource_download_modal")).unwrap().rect();
+            assert!(
+                (r.width() - ch_base.width()).abs() <= 0.5 && (r.height() - ch_base.height()).abs() <= 0.5,
+                "change-version modal shifted at step {step}: expected {ch_base:?}, got {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_search_response_does_not_overwrite_newer_search_projects() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let (tx, _rx) = mpsc::channel();
+        let mut browser = ResourceBrowserModal::new_download(
+            ResourceKind::Mods,
+            root.path().join("mods"),
+            "1.21.1".into(),
+            vec!["fabric".into()],
+            HashSet::new(),
+            false,
+            None,
+        );
+        browser.active_provider = ProviderTab::Modrinth;
+        browser.submitted_query = Some("sodium".into());
+        browser.search_request = Request::Loading(2);
+
+        let project = |id: &str, title: &str| UnifiedProject {
+            provider: ProviderTab::Modrinth,
+            id: id.into(),
+            slug: id.into(),
+            title: title.into(),
+            description: "desc".into(),
+            author: "tester".into(),
+            icon_url: None,
+            website_url: Some(format!("https://modrinth.com/mod/{id}")),
+        };
+
+        let _ = browser.receive(
+            ResourceBrowserEvent::Search(
+                1,
+                ProviderTab::Modrinth,
+                Ok(UnifiedSearchPage {
+                    projects: vec![project("stale-mod", "Stale Mod")],
+                    sides: vec![(Some("required".into()), Some("optional".into()))],
+                    next_offset: Some(25),
+                    total: 50,
+                    direct_match: true,
+                }),
+            ),
+            &ctx,
+            &tx,
+        );
+        assert!(
+            browser.projects.is_empty(),
+            "stale search response must not populate current projects list"
+        );
+        assert!(browser.next_offset.is_none());
+        assert!(browser.selection.is_none());
+        assert!(matches!(browser.search_request, Request::Loading(2)));
+
+        let _ = browser.receive(
+            ResourceBrowserEvent::Search(
+                2,
+                ProviderTab::Modrinth,
+                Ok(UnifiedSearchPage {
+                    projects: vec![project("fresh-mod", "Fresh Mod")],
+                    sides: vec![(None, None)],
+                    next_offset: None,
+                    total: 1,
+                    direct_match: false,
+                }),
+            ),
+            &ctx,
+            &tx,
+        );
+        assert_eq!(browser.projects.len(), 1);
+        assert_eq!(browser.projects[0].id, "fresh-mod");
+        assert!(matches!(browser.search_request, Request::Ready(())));
+    }
+
+    #[test]
+    fn replace_and_update_preserve_existing_resource_when_download_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let mods_dir = root.path().join("mods");
+        fs::create_dir_all(mods_dir.join(".index")).unwrap();
+        let existing_path = mods_dir.join("existing-mod.jar");
+        let update_path = mods_dir.join("update-mod.jar");
+        fs::write(&existing_path, b"original-replace-bytes").unwrap();
+        fs::write(&update_path, b"original-update-bytes").unwrap();
+        fs::write(mods_dir.join(".index").join("old-slug.pw.toml"), "filename = \"existing-mod.jar\"\n").unwrap();
+
+        let failing_version = UnifiedVersion {
+            id: "v-fail".into(),
+            project_id: "mod-fail".into(),
+            name: "2.0.0".into(),
+            version_number: "2.0.0".into(),
+            version_type: "release".into(),
+            game_versions: vec!["1.21.1".into()],
+            loaders: vec!["fabric".into()],
+            changelog: None,
+            filename: "new-mod.jar".into(),
+            size: 128,
+            download_url: Some("https://invalid.example.invalid/new-mod.jar".into()),
+            browser_download_url: None,
+            sha1: None,
+            sha512: Some("0".repeat(128)),
+            md5: None,
+            curseforge_file_id: None,
+            dependencies: Vec::new(),
+        };
+
+        let ctx = Context::default();
+        let (tx, rx) = mpsc::channel();
+        spawn_replace_single_resource(
+            &ctx,
+            &tx,
+            10,
+            mods_dir.clone(),
+            ResourceKind::Mods,
+            existing_path.clone(),
+            true,
+            ProviderTab::Modrinth,
+            "Existing Mod".into(),
+            "old-slug".into(),
+            failing_version.clone(),
+            None,
+        );
+        let replace_event = rx.recv_timeout(Duration::from_secs(5)).expect("replace finished");
+        match replace_event {
+            super::super::Event::ResourceBrowser(ResourceBrowserEvent::DownloadFinished(10, res)) => {
+                assert!(res.is_err(), "replace with untrusted URL must fail");
+            }
+            _ => panic!("unexpected event from spawn_replace_single_resource"),
+        }
+        assert_eq!(
+            fs::read(&existing_path).ok().as_deref(),
+            Some(b"original-replace-bytes".as_slice()),
+            "failed version replacement must preserve existing resource file"
+        );
+        assert!(mods_dir.join(".index").join("old-slug.pw.toml").is_file());
+
+        spawn_apply_updates(
+            &ctx,
+            &tx,
+            vec![PendingResourceUpdate {
+                name: "Update Mod".into(),
+                old_path: update_path.clone(),
+                enabled: true,
+                provider: ProviderTab::Modrinth,
+                old_version: "1.0.0".into(),
+                new_version: failing_version,
+                slug: "update-mod".into(),
+                required_by: Vec::new(),
+                maybe_installed: false,
+                checked: true,
+                target_folder: mods_dir.clone(),
+            }],
+            None,
+        );
+        let update_event = rx.recv_timeout(Duration::from_secs(5)).expect("update finished");
+        match update_event {
+            super::super::Event::ResourceUpdateApplied(res) => {
+                assert!(res.is_err(), "update with untrusted URL must fail");
+            }
+            _ => panic!("unexpected event from spawn_apply_updates"),
+        }
+        assert_eq!(
+            fs::read(&update_path).ok().as_deref(),
+            Some(b"original-update-bytes".as_slice()),
+            "failed resource update must preserve existing resource file"
+        );
+
+        // Successful commit removes old resource and stale slug metadata, and write failure rolls back.
+        let staged_tmp = tempfile::tempfile().unwrap();
+        {
+            use std::io::Write;
+            let mut file = staged_tmp.try_clone().unwrap();
+            file.write_all(b"new-mod-bytes").unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+        }
+        let good_ver = UnifiedVersion {
+            id: "v2".into(),
+            project_id: "mod-good".into(),
+            name: "2.0.0".into(),
+            version_number: "2.0.0".into(),
+            version_type: "release".into(),
+            game_versions: vec!["1.21.1".into()],
+            loaders: vec!["fabric".into()],
+            changelog: None,
+            filename: "new-mod.jar".into(),
+            size: 13,
+            download_url: Some("https://cdn.modrinth.com/new-mod.jar".into()),
+            browser_download_url: None,
+            sha1: None,
+            sha512: None,
+            md5: None,
+            curseforge_file_id: None,
+            dependencies: Vec::new(),
+        };
+        commit_downloaded_version(
+            &mods_dir,
+            staged_tmp,
+            "new-mod.jar",
+            ProviderTab::Modrinth,
+            "Existing Mod",
+            "new-slug",
+            &good_ver,
+            true,
+            Some(&existing_path),
+            Some("old-slug"),
+        )
+        .unwrap();
+        assert!(!existing_path.exists(), "old jar must be removed after successful replacement");
+        assert!(!mods_dir.join(".index").join("old-slug.pw.toml").exists(), "stale slug metadata must be removed");
+        assert_eq!(fs::read(mods_dir.join("new-mod.jar")).unwrap(), b"new-mod-bytes");
+        assert!(mods_dir.join(".index").join("new-slug.pw.toml").is_file());
+
+        let rollback_tmp = tempfile::tempfile().unwrap();
+        let bad_meta_commit = commit_downloaded_version(
+            &mods_dir,
+            rollback_tmp,
+            "broken.jar",
+            ProviderTab::Modrinth,
+            "Broken Mod",
+            "invalid/slug",
+            &good_ver,
+            true,
+            Some(&mods_dir.join("new-mod.jar")),
+            Some("new-slug"),
+        );
+        assert!(bad_meta_commit.is_err());
+        assert_eq!(
+            fs::read(mods_dir.join("new-mod.jar")).ok().as_deref(),
+            Some(b"new-mod-bytes".as_slice()),
+            "commit failure must roll back previous file"
+        );
+        assert!(!mods_dir.join("broken.jar").exists());
+
+        // UI Change Version button must stay disabled when third-party download URL is missing.
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut artwork = super::super::Artwork::new(&ctx);
+        let mut override_loaders = false;
+        let mut ch_browser = ResourceBrowserModal::new_download(
+            ResourceKind::Mods,
+            mods_dir.clone(),
+            "1.21.1".into(),
+            vec!["fabric".into()],
+            HashSet::new(),
+            false,
+            None,
+        );
+        ch_browser.changing = Some(ChangingResource {
+            old_path: update_path.clone(),
+            name: "Existing Mod".into(),
+            slug: "update-mod".into(),
+            provider: ProviderTab::CurseForge,
+            project_id: "9001".into(),
+            installed_version_id: None,
+            installed_sha512: None,
+            enabled: true,
+        });
+        ch_browser.selection = Some(ActiveSelection {
+            project: UnifiedProject {
+                provider: ProviderTab::CurseForge,
+                id: "9001".into(),
+                slug: "existing-mod".into(),
+                title: "Existing Mod".into(),
+                description: "desc".into(),
+                author: "tester".into(),
+                icon_url: None,
+                website_url: None,
+            },
+            details: Request::Ready(UnifiedDetails {
+                title: "Existing Mod".into(),
+                authors: Vec::new(),
+                body: "desc".into(),
+                website_url: None,
+                issues_url: None,
+                wiki_url: None,
+                source_url: None,
+                discord_url: None,
+                donations: Vec::new(),
+                archived: false,
+            }),
+            versions: Request::Ready(vec![UnifiedVersion {
+                id: "200".into(),
+                project_id: "9001".into(),
+                name: "2.0.0".into(),
+                version_number: "2.0.0".into(),
+                version_type: "Release".into(),
+                game_versions: vec!["1.21.1".into()],
+                loaders: vec!["fabric".into()],
+                changelog: None,
+                filename: "existing-2.0.0.jar".into(),
+                size: 128,
+                download_url: None,
+                browser_download_url: Some("https://www.curseforge.com/minecraft/mc-mods/existing/files/200".into()),
+                sha1: None,
+                sha512: None,
+                md5: None,
+                curseforge_file_id: Some(200),
+                dependencies: Vec::new(),
+            }]),
+            version_index: Some(0),
+        });
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 700.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = ch_browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                },
+            );
+        }
+        let btn_center = test_find_text_rect(&out, "Change Version")
+            .expect("Change Version button")
+            .center();
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(btn_center),
+                        egui::Event::PointerButton {
+                            pos: btn_center,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = ch_browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                },
+            );
+        }
+        assert!(
+            !ch_browser.downloading,
+            "Change Version must remain disabled when download_url is unavailable"
+        );
+        assert!(update_path.exists());
+    }
+
+    #[test]
+    fn check_updates_uses_instance_loaders_instead_of_other_mods_loaders() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let body = if request_line.contains("/files") {
+                    serde_json::json!({
+                        "data": [
+                            {
+                                "id": 11,
+                                "modId": 9001,
+                                "displayName": "cf-mod-2.0.0-forge.jar",
+                                "fileName": "cf-mod-2.0.0-forge.jar",
+                                "releaseType": 1,
+                                "fileDate": "2026-02-01T00:00:00Z",
+                                "fileLength": 200,
+                                "downloadUrl": "https://edge.forgecdn.net/files/0/11/cf-mod-2.0.0-forge.jar",
+                                "hashes": [{"value": "ffeeddccbbaa", "algo": 1}],
+                                "gameVersions": ["1.21.1", "Forge"]
+                            },
+                            {
+                                "id": 10,
+                                "modId": 9001,
+                                "displayName": "cf-mod-1.0.0-fabric.jar",
+                                "fileName": "cf-mod-1.0.0-fabric.jar",
+                                "releaseType": 1,
+                                "fileDate": "2026-01-01T00:00:00Z",
+                                "fileLength": 150,
+                                "downloadUrl": "https://edge.forgecdn.net/files/0/10/cf-mod-1.0.0-fabric.jar",
+                                "hashes": [{"value": "aabbccddeeff", "algo": 1}],
+                                "gameVersions": ["1.21.1", "Fabric"]
+                            }
+                        ],
+                        "pagination": {"totalCount": 2}
+                    })
+                } else {
+                    serde_json::json!({
+                        "data": {
+                            "id": 9001,
+                            "name": "CF Mod",
+                            "slug": "cf-mod",
+                            "summary": "CF mod",
+                            "classId": 6,
+                            "authors": [],
+                            "categories": [],
+                            "links": {},
+                            "latestFilesIndexes": []
+                        }
+                    })
+                };
+                let body_str = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = CurseForgeClient::with_builder(
+            "test-key",
+            &format!("http://{addr}"),
+            reqwest::blocking::Client::builder(),
+        )
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let make_entry = |name: &str, provider: &str, pid: &str, vid: &str, loaders: Vec<&str>, hash: &str| ResourceEntry {
+            hard_linked: false,
+            path: temp.path().join(format!("{name}.jar")),
+            file_name: format!("{name}.jar"),
+            internal_id: name.into(),
+            name: name.into(),
+            version: "1.0.0".into(),
+            pack_format: String::new(),
+            modified: String::new(),
+            modified_epoch: 0,
+            size_bytes: 150,
+            enabled: true,
+            is_dir: false,
+            authors: Vec::new(),
+            description: String::new(),
+            homepage: String::new(),
+            issue_tracker: String::new(),
+            licenses: Vec::new(),
+            icon_png: None,
+            requires_ids: Vec::new(),
+            required_by_count: 0,
+            meta: Some(PwTomlMetadata {
+                slug: name.into(),
+                name: name.into(),
+                filename: format!("{name}.jar"),
+                side: "both".into(),
+                loaders: loaders.into_iter().map(String::from).collect(),
+                mc_versions: vec!["1.21.1".into()],
+                release_type: "release".into(),
+                version_number: "1.0.0".into(),
+                dependencies: Vec::new(),
+                lock_update: false,
+                download_mode: "url".into(),
+                download_url: String::new(),
+                hash_format: "SHA1".into(),
+                hash: hash.into(),
+                provider: provider.into(),
+                project_id: pid.into(),
+                version_id: vid.into(),
+            }),
+        };
+        let dual_loader_mod = make_entry(
+            "dual-lib",
+            "curseforge",
+            "",
+            "",
+            vec!["fabric", "forge", "neoforge"],
+            "112233",
+        );
+        let cf_mod = make_entry(
+            "cf-mod",
+            "curseforge",
+            "9001",
+            "999",
+            vec!["fabric"],
+            "AABBCCDDEEFF",
+        );
+
+        let report = check_updates_blocking(
+            ResourceKind::Mods,
+            temp.path(),
+            &[dual_loader_mod, cf_mod],
+            &[],
+            true,
+            "1.21.1",
+            &["fabric".into()],
+            UpdateChannel::AllReleases,
+            false,
+            Some(&client),
+        );
+        let _ = server.join();
+        assert!(
+            report.updates.is_empty(),
+            "Fabric instance must not get Forge updates or fail uppercase SHA-1 match, got: {:?}",
+            report.updates
+        );
+    }
+
+    #[test]
+    fn details_pane_ignores_non_http_external_links() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut artwork = super::super::Artwork::new(&ctx);
+        let (tx, _rx) = mpsc::channel();
+
+        let mut browser = ResourceBrowserModal::new_download(
+            ResourceKind::Mods,
+            root.path().join("mods"),
+            "1.21.1".into(),
+            vec!["fabric".into()],
+            HashSet::new(),
+            false,
+            None,
+        );
+        browser.search_request = Request::Ready(());
+        browser.submitted_query = Some(String::new());
+        browser.selection = Some(ActiveSelection {
+            project: UnifiedProject {
+                provider: ProviderTab::CurseForge,
+                id: "9001".into(),
+                slug: "unsafe-mod".into(),
+                title: "Unsafe Link Mod".into(),
+                description: "desc".into(),
+                author: "tester".into(),
+                icon_url: None,
+                website_url: Some("javascript:alert(1)".into()),
+            },
+            details: Request::Ready(UnifiedDetails {
+                title: "Unsafe Link Mod".into(),
+                authors: vec![("Unsafe Author".into(), Some("file:///C:/Windows/calc.exe".into()))],
+                body: "Body copy".into(),
+                website_url: Some("javascript:alert(1)".into()),
+                issues_url: Some("file:///C:/Windows/calc.exe".into()),
+                wiki_url: None,
+                source_url: Some("https://example.com/safe-repo".into()),
+                discord_url: None,
+                donations: vec![
+                    ("Evil Donate".into(), "ms-msdt:payload".into()),
+                    ("Safe Kofi".into(), "https://ko-fi.com/safe".into()),
+                ],
+                archived: false,
+            }),
+            versions: Request::Ready(Vec::new()),
+            version_index: None,
+        });
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 700.0));
+        let mut override_loaders = false;
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                },
+            );
+        }
+
+        let click_at = |browser: &mut ResourceBrowserModal,
+                        artwork: &mut super::super::Artwork,
+                        override_loaders: &mut bool,
+                        pos: egui::Pos2| {
+            let mut opened = Vec::new();
+            for pressed in [true, false] {
+                let res = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = browser.show(ctx, &tx, artwork, root.path(), override_loaders, false);
+                    },
+                );
+                for cmd in res.platform_output.commands {
+                    if let egui::OutputCommand::OpenUrl(open) = cmd {
+                        opened.push(open.url);
+                    }
+                }
+            }
+            opened
+        };
+
+        let find_glyph_center = |needle: &str| -> Option<egui::Pos2> {
+            fn visit(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == needle => t
+                        .galley
+                        .rows
+                        .first()
+                        .map(|row| row.rect.translate(t.pos.to_vec2()).center()),
+                    egui::Shape::Vec(items) => items.iter().find_map(|s| visit(s, needle)),
+                    _ => None,
+                }
+            }
+            out.shapes.iter().find_map(|c| visit(&c.shape, needle))
+        };
+
+        assert!(
+            test_find_text_rect(&out, "file:///C:/Windows/calc.exe").is_none(),
+            "non-HTTP external issue URL must be omitted"
+        );
+        for forbidden_label in ["Unsafe Link Mod", "Unsafe Author", "Evil Donate"] {
+            let pos = find_glyph_center(forbidden_label)
+                .unwrap_or_else(|| panic!("missing label {forbidden_label}"));
+            let hover = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                },
+            );
+            assert_ne!(
+                hover.platform_output.cursor_icon,
+                egui::CursorIcon::PointingHand,
+                "non-HTTP(S) link label {forbidden_label:?} must not render as clickable hyperlink"
+            );
+            let opened = click_at(&mut browser, &mut artwork, &mut override_loaders, pos);
+            assert!(
+                opened.is_empty(),
+                "clicking non-HTTP(S) label {forbidden_label:?} must not open URL: {opened:?}"
+            );
+        }
+
+        for (safe_label, expected_url) in [
+            ("Safe Kofi", "https://ko-fi.com/safe"),
+            ("https://example.com/safe-repo", "https://example.com/safe-repo"),
+        ] {
+            let safe_pos = find_glyph_center(safe_label)
+                .unwrap_or_else(|| panic!("missing safe label {safe_label}"));
+            let safe_hover = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(safe_pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                },
+            );
+            assert_eq!(
+                safe_hover.platform_output.cursor_icon,
+                egui::CursorIcon::PointingHand,
+                "safe link {safe_label:?} at {safe_pos:?} should show PointingHand"
+            );
+            let opened = click_at(&mut browser, &mut artwork, &mut override_loaders, safe_pos);
+            assert_eq!(
+                opened,
+                vec![expected_url.to_owned()],
+                "clicking safe link {safe_label:?} at {safe_pos:?} must open {expected_url}"
+            );
+        }
     }
 }

@@ -64,22 +64,7 @@ pub fn list_mods(instance_dir: &Path) -> Vec<ModInfo> {
                 let enabled = lower.ends_with(".jar");
                 let size_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
                 let (id, name, version, desc, authors, loader) = inspect_jar(&path).unwrap_or_else(|_| {
-                    let without_disabled = if let Some(stem) = file_name.strip_suffix(".disabled")
-                        .or_else(|| file_name.strip_suffix(".DISABLED"))
-                    {
-                        stem
-                    } else if lower.ends_with(".jar.disabled") {
-                        &file_name[..file_name.len() - ".disabled".len()]
-                    } else {
-                        &file_name
-                    };
-                    let fallback_name = if without_disabled.len() >= 4
-                        && without_disabled[without_disabled.len() - 4..].eq_ignore_ascii_case(".jar")
-                    {
-                        without_disabled[..without_disabled.len() - 4].to_string()
-                    } else {
-                        without_disabled.to_string()
-                    };
+                    let fallback_name = jar_file_stem(&file_name).to_owned();
                     (fallback_name.clone(), fallback_name, "".into(), "".into(), Vec::new(), "Unknown".into())
                 });
 
@@ -120,9 +105,15 @@ fn read_bounded_meta_entry<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) 
 pub fn inspect_jar(jar_path: &Path) -> Result<(String, String, String, String, Vec<String>, String)> {
     let file = File::open(jar_path)?;
     let mut zip = ZipArchive::new(std::io::BufReader::new(file))?;
+    inspect_jar_archive(&mut zip, jar_path)
+}
 
+pub fn inspect_jar_archive<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    jar_path: &Path,
+) -> Result<(String, String, String, String, Vec<String>, String)> {
     // 1. Try fabric.mod.json
-    if let Some(content) = read_bounded_meta_entry(&mut zip, "fabric.mod.json")
+    if let Some(content) = read_bounded_meta_entry(zip, "fabric.mod.json")
         && let Ok(f) = serde_json::from_str::<FabricModJson>(&content)
     {
         let name = f.name.unwrap_or_else(|| f.id.clone());
@@ -137,7 +128,7 @@ pub fn inspect_jar(jar_path: &Path) -> Result<(String, String, String, String, V
     }
 
     // 2. Try quilt.mod.json
-    if let Some(content) = read_bounded_meta_entry(&mut zip, "quilt.mod.json")
+    if let Some(content) = read_bounded_meta_entry(zip, "quilt.mod.json")
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
     {
         let quilt_loader = val.get("quilt_loader");
@@ -151,7 +142,7 @@ pub fn inspect_jar(jar_path: &Path) -> Result<(String, String, String, String, V
 
     // 3. Try META-INF/neoforge.mods.toml or META-INF/mods.toml (NeoForge / Forge)
     for toml_path in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
-        if let Some(content) = read_bounded_meta_entry(&mut zip, toml_path) {
+        if let Some(content) = read_bounded_meta_entry(zip, toml_path) {
             let mut mod_id = String::new();
             let mut name = String::new();
             let mut version = String::new();
@@ -194,7 +185,7 @@ pub fn inspect_jar(jar_path: &Path) -> Result<(String, String, String, String, V
     }
 
     // 4. Try mcmod.info (Legacy Forge)
-    if let Some(content) = read_bounded_meta_entry(&mut zip, "mcmod.info")
+    if let Some(content) = read_bounded_meta_entry(zip, "mcmod.info")
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
     {
         let list = val.as_array().or_else(|| val.get("modList").and_then(|m| m.as_array()));
@@ -208,17 +199,20 @@ pub fn inspect_jar(jar_path: &Path) -> Result<(String, String, String, String, V
     }
 
     let raw_name = jar_path.file_name().unwrap_or_default().to_string_lossy();
-    let base = if raw_name.len() >= 9 && raw_name[raw_name.len() - 9..].eq_ignore_ascii_case(".disabled") {
-        &raw_name[..raw_name.len() - 9]
-    } else {
-        raw_name.as_ref()
-    };
-    let stem = if base.len() >= 4 && base[base.len() - 4..].eq_ignore_ascii_case(".jar") {
-        base[..base.len() - 4].to_string()
-    } else {
-        base.to_string()
-    };
+    let stem = jar_file_stem(&raw_name).to_owned();
     Ok((stem.clone(), stem, "".into(), "".into(), Vec::new(), "Unknown".into()))
+}
+
+fn strip_ascii_case_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = name.len().checked_sub(suffix.len())?;
+    name.get(start..)?
+        .eq_ignore_ascii_case(suffix)
+        .then(|| &name[..start])
+}
+
+fn jar_file_stem(name: &str) -> &str {
+    let base = strip_ascii_case_suffix(name, ".disabled").unwrap_or(name);
+    strip_ascii_case_suffix(base, ".jar").unwrap_or(base)
 }
 
 fn parse_toml_val(line: &str, key: &str) -> Option<String> {
@@ -237,10 +231,14 @@ pub fn toggle_mod(mod_path: &Path) -> Result<PathBuf> {
     let file_name = mod_path.file_name().context("Invalid mod path")?.to_string_lossy();
     let parent = mod_path.parent().context("Mod path has no parent")?;
 
-    let new_path = if file_name.len() > 13 && file_name[file_name.len() - 13..].eq_ignore_ascii_case(".jar.disabled") {
-        let new_name = &file_name[..file_name.len() - ".disabled".len()];
-        parent.join(new_name)
-    } else if file_name.len() > 4 && file_name[file_name.len() - 4..].eq_ignore_ascii_case(".jar") {
+    let has_jar_extension = |name| {
+        strip_ascii_case_suffix(name, ".jar").is_some_and(|stem| !stem.is_empty())
+    };
+    let new_path = if let Some(enabled_name) = strip_ascii_case_suffix(&file_name, ".disabled")
+        && has_jar_extension(enabled_name)
+    {
+        parent.join(enabled_name)
+    } else if has_jar_extension(&file_name) {
         let new_name = format!("{file_name}.disabled");
         parent.join(new_name)
     } else {
@@ -267,6 +265,34 @@ pub fn export_mods_markdown(mods: &[ModInfo], instance_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_filename_is_used_when_jar_has_no_metadata() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for name in ["章abcd.jar", "章abcd.JAR.DisAbLeD"] {
+            let path = directory.path().join(name);
+            zip::ZipWriter::new(File::create(&path)?).finish()?;
+
+            let (id, name, ..) = inspect_jar(&path)?;
+
+            assert_eq!(id, "章abcd");
+            assert_eq!(name, "章abcd");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_filename_can_be_disabled_and_reenabled() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let enabled = directory.path().join("世界abcde.jar");
+        let disabled = directory.path().join("世界abcde.jar.disabled");
+        fs::write(&enabled, b"mod data")?;
+
+        assert_eq!(toggle_mod(&enabled)?, disabled);
+        assert_eq!(toggle_mod(&disabled)?, enabled);
+        assert_eq!(fs::read(&enabled)?, b"mod data");
+        Ok(())
+    }
 
     #[test]
     fn parses_simple_toml_line() {
