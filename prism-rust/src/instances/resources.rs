@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha1::{Digest as _, Sha1};
-use sha2::{Sha256, Sha512};
+use sha2::{Digest as _, Sha256, Sha512};
 use zip::ZipArchive;
 
 use super::{Instance, is_file, read_config, write_atomic, write_config_value};
@@ -85,10 +84,6 @@ impl ResourceKind {
 
     pub fn is_mod_like(self) -> bool {
         matches!(self, Self::Mods | Self::CoreMods | Self::NilMods)
-    }
-
-    pub fn has_pack_format_col(self) -> bool {
-        matches!(self, Self::ResourcePacks | Self::DataPacks)
     }
 
     pub fn supports_image(self) -> bool {
@@ -639,13 +634,20 @@ pub fn serialize_pw_toml(meta: &PwTomlMetadata) -> String {
 }
 
 pub fn write_pw_toml(folder: &Path, meta: &PwTomlMetadata) -> Result<PathBuf> {
-    let index_dir = folder.join(".index");
-    fs::create_dir_all(&index_dir)?;
-    let slug = meta.slug.trim().strip_suffix(".pw.toml").unwrap_or(meta.slug.trim());
-    ensure!(!slug.is_empty() && !slug.contains(['/', '\\']), "Invalid metadata slug");
-    let target = index_dir.join(format!("{slug}.pw.toml"));
+    let target = pw_toml_path(folder, &meta.slug)?;
+    fs::create_dir_all(folder.join(".index"))?;
     write_atomic(&target, serialize_pw_toml(meta).as_bytes())?;
     Ok(target)
+}
+
+pub(super) fn pw_toml_path(folder: &Path, slug: &str) -> Result<PathBuf> {
+    let slug = slug.trim();
+    let slug = slug.strip_suffix(".pw.toml").unwrap_or(slug);
+    ensure!(
+        !slug.is_empty() && !slug.contains(['/', '\\']),
+        "Invalid metadata slug"
+    );
+    Ok(folder.join(".index").join(format!("{slug}.pw.toml")))
 }
 
 fn read_zip_text_limited<R: Read + std::io::Seek>(
@@ -671,9 +673,22 @@ fn read_zip_bytes_limited<R: Read + std::io::Seek>(
     if entry.is_dir() || entry.size() > limit {
         return None;
     }
+    read_bytes_limited(entry, limit)
+}
+
+fn read_bytes_limited(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    entry.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    reader.take(limit + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+fn read_resource_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    read_bytes_limited(file, limit)
 }
 
 fn extract_mc_text_json(val: &Value) -> String {
@@ -802,8 +817,8 @@ fn inspect_pack_archive(path: &Path, is_dir: bool) -> (String, String, Option<Ve
     let mut icon = None;
 
     if is_dir {
-        if let Ok(raw) = fs::read_to_string(path.join("pack.mcmeta"))
-            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        if let Some(raw) = read_resource_file(&path.join("pack.mcmeta"), MAX_META_READ)
+            && let Ok(v) = serde_json::from_slice::<Value>(&raw)
             && let Some(pack) = v.get("pack")
         {
             desc = extract_mc_text_json(&pack["description"]);
@@ -811,11 +826,8 @@ fn inspect_pack_archive(path: &Path, is_dir: bool) -> (String, String, Option<Ve
                 format = pf.to_string();
             }
         }
-        if let Ok(bytes) = fs::read(path.join("pack.png"))
-            && bytes.len() as u64 <= MAX_ICON_READ
-        {
-            icon = downscale_icon_png(bytes);
-        }
+        icon =
+            read_resource_file(&path.join("pack.png"), MAX_ICON_READ).and_then(downscale_icon_png);
         return (desc, format, icon, false);
     }
 
@@ -839,7 +851,23 @@ fn inspect_pack_archive(path: &Path, is_dir: bool) -> (String, String, Option<Ve
     (desc, format, icon, hard_linked)
 }
 
-const RESOURCE_CACHE_SCHEMA_VERSION: u32 = 1;
+const RESOURCE_CACHE_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PackFileStamp {
+    size: u64,
+    modified: (u64, u32),
+}
+
+impl PackFileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        metadata.is_file().then(|| Self {
+            size: metadata.len(),
+            modified: system_time_parts(metadata.modified().ok()),
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceFileStamp {
@@ -851,15 +879,24 @@ pub struct ResourceFileStamp {
     pub size_bytes: u64,
     pub modified_secs: u64,
     pub modified_subsec_nanos: u32,
+    pack_files: Option<[Option<PackFileStamp>; 2]>,
 }
 
 impl ResourceFileStamp {
+    fn archive_name(&self) -> &str {
+        self.file_name
+            .strip_suffix(".disabled")
+            .unwrap_or(&self.file_name)
+    }
+
     fn archive_matches(&self, other: &Self) -> bool {
-        self.base_name_lower == other.base_name_lower
+        self.archive_name() == other.archive_name()
             && self.is_dir == other.is_dir
+            && self.is_symlink == other.is_symlink
             && self.size_bytes == other.size_bytes
             && self.modified_secs == other.modified_secs
             && self.modified_subsec_nanos == other.modified_subsec_nanos
+            && self.pack_files == other.pack_files
     }
 }
 
@@ -884,14 +921,19 @@ struct CachedIndexTomlRecord {
 struct ResourceCacheSnapshot {
     version: u32,
     kind_id: String,
-    records: Vec<CachedResourceRecord>,
-    #[serde(default)]
+    #[serde(flatten)]
+    cache: ResourceScanCache,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ResourceScanCache {
+    pub(crate) records: Vec<CachedResourceRecord>,
     index_records: Vec<CachedIndexTomlRecord>,
 }
 
 pub struct ResourceScanOutcome {
     pub entries: Vec<ResourceEntry>,
-    pub records: Vec<CachedResourceRecord>,
+    pub cache: ResourceScanCache,
     pub symlink_paths: HashSet<PathBuf>,
     pub parsed_count: usize,
     pub cached_count: usize,
@@ -956,9 +998,9 @@ fn load_index_map_cached(
     let Ok(entries) = fs::read_dir(&index_dir) else {
         return (map, records, !prev_index.is_empty());
     };
-    let prev_map: HashMap<String, &CachedIndexTomlRecord> = prev_index
+    let prev_map: HashMap<&str, &CachedIndexTomlRecord> = prev_index
         .iter()
-        .map(|rec| (rec.file_name.clone(), rec))
+        .map(|rec| (rec.file_name.as_str(), rec))
         .collect();
     let mut dirty = false;
 
@@ -975,7 +1017,7 @@ fn load_index_map_cached(
         }
         let size_bytes = meta_fs.len();
         let (modified_secs, modified_subsec_nanos) = system_time_parts(meta_fs.modified().ok());
-        let parsed = if let Some(prev) = prev_map.get(&name)
+        let parsed = if let Some(prev) = prev_map.get(name.as_str())
             && prev.size_bytes == size_bytes
             && prev.modified_secs == modified_secs
             && prev.modified_subsec_nanos == modified_subsec_nanos
@@ -983,7 +1025,9 @@ fn load_index_map_cached(
             prev.meta.clone()
         } else {
             dirty = true;
-            let Ok(raw) = fs::read_to_string(entry.path()) else {
+            let Some(raw) = read_resource_file(&entry.path(), MAX_META_READ)
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+            else {
                 continue;
             };
             parse_pw_toml(&name, &raw)
@@ -1177,7 +1221,7 @@ pub fn scan_resources_cached(
     folder: &Path,
     kind: ResourceKind,
     cache_root: Option<&Path>,
-    previous: Option<&[CachedResourceRecord]>,
+    previous: Option<&ResourceScanCache>,
     max_sync_parse: Option<usize>,
 ) -> Result<ResourceScanOutcome> {
     let dir_entries = match fs::read_dir(folder) {
@@ -1185,7 +1229,7 @@ pub fn scan_resources_cached(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(ResourceScanOutcome {
                 entries: Vec::new(),
-                records: Vec::new(),
+                cache: ResourceScanCache::default(),
                 symlink_paths: HashSet::new(),
                 parsed_count: 0,
                 cached_count: 0,
@@ -1205,21 +1249,18 @@ pub fn scan_resources_cached(
         None
     };
 
-    let prev_records_slice: &[CachedResourceRecord] = previous
-        .or_else(|| disk_snapshot.as_ref().map(|s| s.records.as_slice()))
-        .unwrap_or(&[]);
-    let prev_index_slice: &[CachedIndexTomlRecord] = disk_snapshot
-        .as_ref()
-        .map_or(&[], |s| s.index_records.as_slice());
+    let previous = previous.or_else(|| disk_snapshot.as_ref().map(|snapshot| &snapshot.cache));
+    let prev_records_slice = previous.map_or(&[][..], |cache| cache.records.as_slice());
+    let prev_index_slice = previous.map_or(&[][..], |cache| cache.index_records.as_slice());
 
     let (index_map, index_records, index_dirty) = load_index_map_cached(folder, prev_index_slice);
 
-    let mut prev_buckets: HashMap<String, Vec<CachedResourceRecord>> = HashMap::new();
+    let mut prev_buckets: HashMap<&str, Vec<&CachedResourceRecord>> = HashMap::new();
     for rec in prev_records_slice {
         prev_buckets
-            .entry(rec.stamp.base_name_lower.clone())
+            .entry(&rec.stamp.base_name_lower)
             .or_default()
-            .push(rec.clone());
+            .push(rec);
     }
 
     let mut resolved_records = Vec::with_capacity(prev_records_slice.len());
@@ -1271,9 +1312,11 @@ pub fn scan_resources_cached(
         let modified_time = meta_fs.modified().ok();
         let (modified_secs, modified_subsec_nanos) = system_time_parts(modified_time);
         let modified_epoch = modified_secs;
-        let modified = modified_time
-            .map(super::format_system_time_compat)
-            .unwrap_or_else(|| "-".into());
+        let modified = || {
+            modified_time
+                .map(super::format_system_time_compat)
+                .unwrap_or_else(|| "-".into())
+        };
         let base_name_lower = base_name.to_ascii_lowercase();
         let pw_meta = index_map.get(&base_name_lower).cloned();
 
@@ -1286,17 +1329,24 @@ pub fn scan_resources_cached(
             size_bytes,
             modified_secs,
             modified_subsec_nanos,
+            pack_files: is_dir.then(|| {
+                ["pack.mcmeta", "pack.png"].map(|name| PackFileStamp::read(&path.join(name)))
+            }),
         };
 
-        let cached_rec = prev_buckets.get_mut(&base_name_lower).and_then(|bucket| {
-            let exact = bucket
-                .iter()
-                .position(|r| r.stamp.enabled == enabled && stamp.archive_matches(&r.stamp));
-            let pos = exact.or_else(|| bucket.iter().position(|r| stamp.archive_matches(&r.stamp)));
-            pos.map(|idx| bucket.swap_remove(idx))
-        });
+        let cached_rec = prev_buckets
+            .get_mut(base_name_lower.as_str())
+            .and_then(|bucket| {
+                let exact = bucket
+                    .iter()
+                    .position(|r| r.stamp.enabled == enabled && stamp.archive_matches(&r.stamp));
+                let pos =
+                    exact.or_else(|| bucket.iter().position(|r| stamp.archive_matches(&r.stamp)));
+                pos.map(|idx| bucket.swap_remove(idx))
+            });
 
-        if let Some(mut rec) = cached_rec {
+        if let Some(cached_rec) = cached_rec {
+            let mut rec = cached_rec.clone();
             if rec.stamp != stamp || rec.entry.meta != pw_meta || rec.entry.path != path {
                 cache_dirty = true;
             }
@@ -1304,8 +1354,6 @@ pub fn scan_resources_cached(
             rec.entry.path = path;
             rec.entry.file_name = file_name;
             rec.entry.enabled = enabled;
-            rec.entry.modified = modified;
-            rec.entry.modified_epoch = modified_epoch;
             rec.entry.size_bytes = size_bytes;
             apply_pw_meta_overlay(&mut rec.entry, &rec.raw_name, &rec.raw_version, &base_name, pw_meta);
             all_entries.push(rec.entry.clone());
@@ -1320,7 +1368,7 @@ pub fn scan_resources_cached(
                 name: stem.clone(),
                 version: String::new(),
                 pack_format: String::new(),
-                modified,
+                modified: modified(),
                 modified_epoch,
                 size_bytes,
                 enabled,
@@ -1346,7 +1394,7 @@ pub fn scan_resources_cached(
                 kind,
                 &stamp,
                 &base_name,
-                modified,
+                modified(),
                 modified_epoch,
                 pw_meta,
             );
@@ -1379,26 +1427,26 @@ pub fn scan_resources_cached(
         item.required_by_count = count;
     }
 
-    all_entries.sort_by_key(|a| a.name.to_ascii_lowercase());
+    all_entries.sort_by_cached_key(|a| a.name.to_ascii_lowercase());
 
+    let snapshot = ResourceCacheSnapshot {
+        version: RESOURCE_CACHE_SCHEMA_VERSION,
+        kind_id: kind.id().to_owned(),
+        cache: ResourceScanCache {
+            records: resolved_records,
+            index_records,
+        },
+    };
     if unresolved_paths.is_empty()
         && cache_dirty
         && let Some(cache_path) = disk_cache_path.as_deref()
     {
-        write_resource_disk_cache(
-            cache_path,
-            &ResourceCacheSnapshot {
-                version: RESOURCE_CACHE_SCHEMA_VERSION,
-                kind_id: kind.id().to_owned(),
-                records: resolved_records.clone(),
-                index_records,
-            },
-        );
+        write_resource_disk_cache(cache_path, &snapshot);
     }
 
     Ok(ResourceScanOutcome {
         entries: all_entries,
-        records: resolved_records,
+        cache: snapshot.cache,
         symlink_paths,
         parsed_count,
         cached_count,
@@ -1407,7 +1455,8 @@ pub fn scan_resources_cached(
     })
 }
 
-pub fn scan_resources(folder: &Path, kind: ResourceKind) -> Result<Vec<ResourceEntry>> {
+#[cfg(test)]
+pub(crate) fn scan_resources(folder: &Path, kind: ResourceKind) -> Result<Vec<ResourceEntry>> {
     scan_resources_cached(folder, kind, None, None, None).map(|outcome| outcome.entries)
 }
 
@@ -1501,20 +1550,6 @@ pub fn reset_update_metadata(folder: &Path, entries: &[&ResourceEntry]) -> Resul
 pub fn hash_file_sha512(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha512::new();
-    let mut buf = [0u8; 32 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-pub fn hash_file_sha1(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha1::new();
     let mut buf = [0u8; 32 * 1024];
     loop {
         let n = file.read(&mut buf)?;
@@ -2051,7 +2086,7 @@ mod resource_tests {
             &mods_dir,
             ResourceKind::Mods,
             Some(&cache_dir),
-            Some(&second.records),
+            Some(&second.cache),
             None,
         )?;
         assert_eq!(third.parsed_count, 0);
@@ -2076,7 +2111,7 @@ mod resource_tests {
             &mods_dir,
             ResourceKind::Mods,
             Some(&cache_dir),
-            Some(&third.records),
+            Some(&third.cache),
             None,
         )?;
         assert_eq!(fourth.parsed_count, 0);
@@ -2088,7 +2123,7 @@ mod resource_tests {
             &mods_dir,
             ResourceKind::Mods,
             Some(&cache_dir),
-            Some(&fourth.records),
+            Some(&fourth.cache),
             None,
         )?;
         assert_eq!(fifth.parsed_count, 1);
@@ -2096,12 +2131,66 @@ mod resource_tests {
         assert_eq!(fifth.entries.len(), 4);
         assert_eq!(fifth.entries.iter().find(|e| e.internal_id == "alpha").unwrap().required_by_count, 2);
 
+        let unchanged = scan_resources_cached(
+            &mods_dir,
+            ResourceKind::Mods,
+            Some(&cache_dir),
+            Some(&fifth.cache),
+            None,
+        )?;
+        assert_eq!(unchanged.cached_count, 4);
+        assert!(
+            !unchanged.cache_dirty,
+            "An unchanged Packwiz index must not dirty the cache"
+        );
+
         // Corrupting the persisted disk cache recovers cleanly without error.
         let cache_file = resource_cache_file(&cache_dir, &mods_dir, ResourceKind::Mods);
         fs::write(&cache_file, b"{corrupt json")?;
         let sixth = scan_resources_cached(&mods_dir, ResourceKind::Mods, Some(&cache_dir), None, None)?;
         assert_eq!(sixth.parsed_count, 4);
         assert_eq!(sixth.entries.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn unpacked_pack_reloads_after_editing_files_in_place() -> Result<()> {
+        let dir = tempdir()?;
+        let pack = dir.path().join("fixture");
+        fs::create_dir(&pack)?;
+        let metadata = pack.join("pack.mcmeta");
+        fs::write(
+            &metadata,
+            r#"{"pack":{"description":"Old","pack_format":1}}"#,
+        )?;
+        let icon = pack.join("pack.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255])).save(&icon)?;
+        let before =
+            scan_resources_cached(dir.path(), ResourceKind::ResourcePacks, None, None, None)?;
+        let old_icon = before.entries[0]
+            .icon_png
+            .as_ref()
+            .context("Fixture icon")?;
+        assert_eq!(before.entries[0].description, "Old");
+
+        fs::write(
+            &metadata,
+            r#"{"pack":{"description":"Updated","pack_format":10}}"#,
+        )?;
+        image::RgbaImage::from_pixel(12, 12, image::Rgba([255, 0, 0, 255])).save(&icon)?;
+        let after = scan_resources_cached(
+            dir.path(),
+            ResourceKind::ResourcePacks,
+            None,
+            Some(&before.cache),
+            None,
+        )?;
+        assert_eq!(after.parsed_count, 1);
+        assert_eq!(after.entries[0].description, "Updated");
+        assert_ne!(
+            after.entries[0].icon_png.as_ref().context("Updated icon")?,
+            old_icon
+        );
         Ok(())
     }
 

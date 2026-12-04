@@ -10,7 +10,7 @@ use eframe::egui::{self, Align, Color32, Context, Layout, Sense, Ui, pos2, vec2}
 
 use super::widgets;
 use super::{
-    Event, IO_CACHE_TTL, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
+    EDITOR_REPAINT_INTERVAL, Event, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
     MessageButton, show_embedded_message_modal,
 };
 use crate::instances::{
@@ -222,7 +222,7 @@ impl Launcher {
         };
         let servers_path = game_dir.join("servers.dat");
         let running = self.is_instance_running(instance);
-        ui.ctx().request_repaint_after(IO_CACHE_TTL);
+        ui.ctx().request_repaint_after(EDITOR_REPAINT_INTERVAL);
         let state = &mut self.editor_page_state.servers_page;
         let initial_load = state.ensure_loaded(&instance.id, &servers_path);
         let save_due = state.dirty_since.is_some_and(|since| running || since.elapsed() >= SAVE_DEBOUNCE);

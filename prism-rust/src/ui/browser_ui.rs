@@ -266,6 +266,51 @@ pub(super) fn search_input(ui: &mut Ui, search: &mut String, width: f32, hint: &
     response.expect("search input renders text edit")
 }
 
+/// Renders a full-width search bar inside a 24px row so surrounding panes cannot overlap it.
+pub(super) fn search_row(ui: &mut Ui, search: &mut String, hint: &str) -> Response {
+    let row_w = ui.available_width();
+    ui.allocate_ui_with_layout(
+        vec2(row_w, 24.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_height(24.0);
+            search_input(ui, search, row_w, hint)
+        },
+    )
+    .inner
+}
+
+/// Renders the `Filter options` toggle alongside `search_input` inside an explicit 24px row.
+pub(super) fn filter_search_row(
+    ui: &mut Ui,
+    query: &mut String,
+    filters_open: &mut bool,
+    hint: &str,
+) -> (bool, Response) {
+    let row_w = ui.available_width();
+    let filter_btn_w = 92.0_f32;
+    let mut toggled = false;
+    let mut search_resp = None;
+    ui.allocate_ui_with_layout(
+        vec2(row_w, 24.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_height(24.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui
+                .add_sized([filter_btn_w, 22.0], egui::Button::new("Filter options"))
+                .clicked()
+            {
+                *filters_open = !*filters_open;
+                toggled = true;
+            }
+            let search_w = (row_w - filter_btn_w - 6.0).max(80.0);
+            search_resp = Some(search_input(ui, query, search_w, hint));
+        },
+    );
+    (toggled, search_resp.expect("filter search row renders text edit"))
+}
+
 /// Centered italic advisory/warning banner displayed above Search on ATLauncher, CurseForge, and FTB App Import.
 pub(super) fn centered_italic_note(ui: &mut Ui, text: &str) {
     ui.vertical_centered(|ui| {

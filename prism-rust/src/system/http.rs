@@ -3,8 +3,9 @@
 
 use std::io::{self, Read};
 use std::net::Ipv6Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,6 +18,63 @@ const MIN_ASSET_TIMEOUT_SECS: u64 = 30;
 const MAX_CONNECT_TIMEOUT_SECS: u64 = 15;
 const MAX_PREALLOC_BYTES: u64 = 1024 * 1024;
 const READ_CHUNK_SIZE: usize = 16 * 1024;
+pub(crate) const DEFAULT_DOWNLOAD_WORKERS: usize = 6;
+
+/// Runs independent transfers with bounded concurrency. Progress is delivered
+/// in completion order on the calling thread.
+pub(crate) fn download_batch<T: Sync>(
+    items: &[T],
+    workers: usize,
+    transfer: impl Fn(&T) -> Result<()> + Sync,
+    mut progress: impl FnMut(usize),
+) -> Result<()> {
+    let workers = workers.clamp(1, 50).min(items.len());
+    if workers <= 1 {
+        for (index, item) in items.iter().enumerate() {
+            transfer(item)?;
+            progress(index + 1);
+        }
+        return Ok(());
+    }
+
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let (completed, receiver) = mpsc::channel();
+    thread::scope(|scope| {
+        let mut jobs = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let completed = completed.clone();
+            let (next, failed, transfer) = (&next, &failed, &transfer);
+            jobs.push(scope.spawn(move || -> Result<()> {
+                while !failed.load(Ordering::Relaxed) {
+                    let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    if let Err(error) = transfer(item) {
+                        failed.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                    let _ = completed.send(());
+                }
+                Ok(())
+            }));
+        }
+        drop(completed);
+        for (index, ()) in receiver.into_iter().enumerate() {
+            progress(index + 1);
+        }
+        let mut first_error = None;
+        for job in jobs {
+            let result = job
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Download worker panicked")));
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    })
+}
 
 /// Launcher proxy mode matching upstream Prism Launcher settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,6 +489,42 @@ mod tests {
         fn drop(&mut self) {
             configure(HttpConfig::default());
         }
+    }
+
+    #[test]
+    fn download_batch_overlaps_transfers_and_reports_progress_on_the_caller() -> Result<()> {
+        let caller = thread::current().id();
+        let first_pair = (Mutex::new(0), std::sync::Condvar::new());
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let mut progress = Vec::new();
+        download_batch(
+            &[0, 1, 2, 3],
+            2,
+            |index| {
+                let running = active.fetch_add(1, Ordering::Relaxed) + 1;
+                peak.fetch_max(running, Ordering::Relaxed);
+                if *index < 2 {
+                    let (arrivals, wake) = &first_pair;
+                    let mut arrivals = arrivals.lock().unwrap();
+                    *arrivals += 1;
+                    wake.notify_all();
+                    let (arrivals, _) = wake
+                        .wait_timeout_while(arrivals, Duration::from_secs(5), |count| *count < 2)
+                        .unwrap();
+                    ensure!(*arrivals == 2, "Two transfers must be active at once");
+                }
+                active.fetch_sub(1, Ordering::Relaxed);
+                Ok(())
+            },
+            |completed| {
+                assert_eq!(thread::current().id(), caller);
+                progress.push(completed);
+            },
+        )?;
+        assert_eq!(peak.load(Ordering::Relaxed), 2);
+        assert_eq!(progress, [1, 2, 3, 4]);
+        Ok(())
     }
 
     #[test]

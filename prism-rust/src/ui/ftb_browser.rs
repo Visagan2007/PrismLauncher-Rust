@@ -46,6 +46,16 @@ impl FtbBrowser {
             .map(|cached| Arc::clone(&cached.image))
     }
 
+    pub(super) fn loading_status(&self) -> Option<String> {
+        matches!(self.catalog, Request::Loading(_))
+            .then(|| format!("Loading FTB packs… {}", self.packs.len()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_loading_for_test(&mut self) {
+        self.catalog = Request::Loading(999);
+    }
+
     pub(super) fn close_page(&mut self) {
         if matches!(self.catalog, Request::Loading(_)) {
             self.cancel_catalog();
@@ -98,7 +108,7 @@ impl FtbBrowser {
                 .wrap(),
         );
         ui.add_space(4.0);
-        super::browser_ui::search_input(ui, search, ui.available_width(), "Search and filter...");
+        super::browser_ui::search_row(ui, search, "Search and filter...");
         ui.add_space(4.0);
 
         let mut refresh = matches!(self.catalog, Request::Idle);
@@ -122,12 +132,6 @@ impl FtbBrowser {
                 egui::Margin::same(2),
                 |ui| {
                     match &self.catalog {
-                        Request::Loading(_) => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(format!("Loading FTB packs… {}", self.packs.len()));
-                            });
-                        }
                         Request::Failed(error) => {
                             ui.colored_label(ui.visuals().error_fg_color, error);
                             refresh = ui.button("Retry").clicked();
@@ -137,7 +141,7 @@ impl FtbBrowser {
                         }
                         _ => {}
                     }
-                    for pack in visible {
+                    for (row_idx, pack) in visible.into_iter().enumerate() {
                         let icon = self
                             .icons
                             .get(&pack.id)
@@ -150,7 +154,9 @@ impl FtbBrowser {
                             icon,
                             egui::vec2(48.0, 48.0),
                             is_selected,
-                        );
+                        )
+                        .with_alternate_row(row_idx % 2 == 1)
+                        .with_sharp_selection(true);
                         let row = item.show(ui);
                         if row.clicked() && !is_selected {
                             selected = pack

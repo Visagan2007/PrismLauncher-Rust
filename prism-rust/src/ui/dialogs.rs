@@ -82,7 +82,10 @@ pub(super) enum MessageContinuation {
     DeleteGroup(String),
     KillMinecraft,
     OpenAccounts,
+    OpenServicesSettings,
     ProceedLaunch(Box<PendingLaunch>),
+    ReauthMsaAndLaunch(Box<(Instance, Option<LaunchTarget>)>),
+    OfferDemoLaunch(Instance),
     OpenUpdateRelease(String),
     RenameInstanceFolder { instance: Instance, target_id: String },
 }
@@ -98,6 +101,8 @@ pub(super) enum Dialog {
     Settings(SettingPage),
     Edit(Instance, EditPage, NotesDraft),
     Demo(Instance, DemoNameDraft),
+    ChooseOfflineName(Box<OfflineLaunchDraft>),
+    ProfileSetup(Box<super::profile_setup_dialog::ProfileSetupState>),
     GroupIcon(String, IconPickerDraft),
     InstanceIcon(Instance, IconPickerDraft),
     Shortcut(Instance, ShortcutDraft),
@@ -234,7 +239,7 @@ impl Launcher {
         for (idx, &num_key) in num_keys.iter().enumerate() {
             if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, num_key)) {
                 if let Some(account) = self.accounts.get(idx) {
-                    self.set_active_account(account.uuid.clone());
+                    self.set_active_account(account.account_key().to_owned());
                 }
                 break;
             }
@@ -310,7 +315,17 @@ impl Launcher {
                             self.resume_after_settings();
                         }
                         Dialog::Demo(..) => self.resume_edit_instance(),
+                        Dialog::ProfileSetup(state) => {
+                            if state.submitting {
+                                return true;
+                            }
+                            self.resume_edit_instance();
+                        }
+                        Dialog::ChooseOfflineName(..) => self.resume_edit_instance(),
                         Dialog::Skins(state) => {
+                            if state.busy_request.is_some() {
+                                return true;
+                            }
                             if state.return_to_settings && self.dialog.is_none() {
                                 self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
                             }
@@ -369,6 +384,79 @@ impl Launcher {
                     false
                 } else {
                     !cancel
+                }
+            }
+            Dialog::ChooseOfflineName(draft) => {
+                ui.label("Player name");
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut draft.name).desired_width(ui.available_width()),
+                );
+                if draft.focus && !ui.is_sizing_pass() {
+                    input.request_focus();
+                    draft.focus = false;
+                }
+                ui.checkbox(&mut draft.allow_invalid, "Allow invalid usernames")
+                    .on_hover_text("Valid names use 3–16 English letters, numbers, or underscores.");
+                let valid = auth::valid_demo_name(&draft.name, draft.allow_invalid);
+                let (ok, cancel) = dialog_buttons(ui, |ui| (
+                    ui.add_enabled(valid, egui::Button::new("OK")).clicked(),
+                    ui.button("Cancel").clicked(),
+                ));
+                if valid && (ok || pressed_enter(ui, &input)) && !ui.is_sizing_pass() {
+                    let chosen = draft.name.clone();
+                    self.preferences.last_offline_player_name = chosen.clone();
+                    self.save_preferences();
+                    self.launch_with_mode(
+                        ui.ctx(),
+                        draft.instance.clone(),
+                        draft.target.clone(),
+                        None,
+                        LaunchSessionMode::Offline(Some(chosen)),
+                    );
+                    false
+                } else {
+                    !cancel
+                }
+            }
+            Dialog::ProfileSetup(state) => {
+                let http = self.preferences.http_config();
+                let ctx = ui.ctx().clone();
+                match state.show(
+                    &ctx,
+                    ui,
+                    &self.store.root,
+                    &http,
+                    &self.tx,
+                    &mut self.request_id,
+                ) {
+                    super::profile_setup_dialog::ProfileSetupOutcome::KeepOpen => true,
+                    super::profile_setup_dialog::ProfileSetupOutcome::Cancelled => false,
+                    super::profile_setup_dialog::ProfileSetupOutcome::Created { account, resume } => {
+                        match auth::upsert_msa(&self.store.root, *account) {
+                            Ok(saved) => {
+                                self.load_accounts();
+                                self.artwork.invalidate_account_faces();
+                                let key = saved.account_key().to_owned();
+                                self.account_states.insert(
+                                    key.clone(),
+                                    AccountRuntimeState {
+                                        state: auth::AccountState::Online,
+                                        error: None,
+                                        network_error: false,
+                                        validity: saved.validity,
+                                        in_use: false,
+                                    },
+                                );
+                                self.flash = format!("Created profile {}.", saved.username);
+                                if let Some(pair) = resume {
+                                    let (instance, target) = *pair;
+                                    self.launch_with_target(ui.ctx(), instance, target, Some(&key));
+                                }
+                            }
+                            Err(err) => self.show_error(err),
+                        }
+                        false
+                    }
                 }
             }
             Dialog::Settings(page) => self.settings(ui, page, body_height),
@@ -505,9 +593,9 @@ impl Launcher {
             }
             Dialog::Skins(state) => {
                 let target_account = state
-                    .account_uuid
+                    .account_key
                     .as_deref()
-                    .and_then(|uuid| self.accounts.iter().find(|a| a.uuid == uuid))
+                    .and_then(|key| self.accounts.iter().find(|a| a.matches_key(key)))
                     .cloned();
                 match state.show(ui, &mut self.artwork, &self.store.root, target_account.as_ref(), body_height) {
                     SkinDialogOutcome::KeepOpen => true,
@@ -562,6 +650,66 @@ impl Launcher {
                         });
                         true
                     }
+                    SkinDialogOutcome::SyncMsa {
+                        request_id,
+                        account_key,
+                        png_bytes,
+                        model,
+                        cape_id,
+                    } => {
+                        let tx = self.tx.clone();
+                        let ctx = ui.ctx().clone();
+                        let root = self.store.root.clone();
+                        let http = self.preferences.http_config();
+                        let client_id = crate::build_config::msa_client_id(Some(
+                            &self.preferences.msa_client_id_override,
+                        ));
+                        thread::spawn(move || {
+                            let cancel = AtomicBool::new(false);
+                            let op = crate::system::msa::MsaSkinSyncOp::Upload {
+                                png_bytes,
+                                model,
+                                cape_id,
+                            };
+                            let result = crate::system::msa::execute_msa_skin_sync(
+                                &root,
+                                &http,
+                                client_id.as_deref(),
+                                &account_key,
+                                op,
+                                &cancel,
+                            );
+                            let _ = tx.send(Event::MsaSkinSynced { request_id, result });
+                            ctx.request_repaint();
+                        });
+                        true
+                    }
+                    SkinDialogOutcome::ResetMsa {
+                        request_id,
+                        account_key,
+                    } => {
+                        let tx = self.tx.clone();
+                        let ctx = ui.ctx().clone();
+                        let root = self.store.root.clone();
+                        let http = self.preferences.http_config();
+                        let client_id = crate::build_config::msa_client_id(Some(
+                            &self.preferences.msa_client_id_override,
+                        ));
+                        thread::spawn(move || {
+                            let cancel = AtomicBool::new(false);
+                            let result = crate::system::msa::execute_msa_skin_sync(
+                                &root,
+                                &http,
+                                client_id.as_deref(),
+                                &account_key,
+                                crate::system::msa::MsaSkinSyncOp::Reset,
+                                &cancel,
+                            );
+                            let _ = tx.send(Event::MsaSkinSynced { request_id, result });
+                            ctx.request_repaint();
+                        });
+                        true
+                    }
                     SkinDialogOutcome::Error { title, icon, error } => {
                         self.show_error_box(title, icon, format!("{error:#}"));
                         true
@@ -611,6 +759,10 @@ impl Launcher {
             Dialog::Copy(_) => ("Copy Instance".into(), "copy-instance", true),
             Dialog::Shortcut(..) => ("Create Instance Shortcut".into(), "create-shortcut", true),
             Dialog::Demo(..) => ("Choose Demo Player Name".into(), "demo-name", false),
+            Dialog::ChooseOfflineName(..) => {
+                ("Choose Offline Player Name".into(), "offline-name", false)
+            }
+            Dialog::ProfileSetup(..) => ("Profile Setup".into(), "profile-setup", false),
             Dialog::RenameGroup { .. } => ("Rename group".into(), "rename-group", false),
             Dialog::About(_) => (format!("About {APP_DISPLAY_NAME}"), "about", false),
             Dialog::Skins(_) => ("Skin Upload".into(), "skin-manage", true),
@@ -757,6 +909,7 @@ impl Launcher {
                 if keep_open
                     && !close_requested
                     && self.error.is_none()
+                    && self.msa_login.is_none()
                     && !vp_ctx.memory(|memory| memory.any_popup_open() || memory.top_modal_layer().is_some())
                     && vp_ctx.input_mut(|input| {
                         input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
@@ -768,6 +921,16 @@ impl Launcher {
                         Dialog::Export(form) if form.cancel_if_working() => {}
                         Dialog::Edit(instance, _, notes) => {
                             if self.finish_edit_instance_close(instance, notes) {
+                                keep_open = false;
+                            }
+                        }
+                        Dialog::ProfileSetup(state) => {
+                            if !state.submitting {
+                                keep_open = false;
+                            }
+                        }
+                        Dialog::Skins(state) => {
+                            if state.busy_request.is_none() {
                                 keep_open = false;
                             }
                         }
@@ -809,7 +972,7 @@ impl Launcher {
                             .inner_margin(panel_margin),
                     )
                     .show(vp_ctx, |ui| {
-                        if self.error.is_some() {
+                        if self.error.is_some() || self.msa_login.is_some() {
                             ui.disable();
                         }
                         let is_multipane = matches!(
@@ -888,7 +1051,7 @@ impl Launcher {
                 .show(ctx, |ui| {
                     ui.set_width(width);
                     ui.set_max_width(width);
-                    if self.error.is_some() {
+                    if self.error.is_some() || self.msa_login.is_some() {
                         ui.disable();
                     }
                     if matches!(dialog, Dialog::RenameGroup { .. }) {
@@ -921,7 +1084,8 @@ impl Launcher {
                     }
                 });
 
-            escape_requested = keep_open && self.error.is_none() && dialog_escape(ctx, &modal);
+            escape_requested =
+                keep_open && self.error.is_none() && self.msa_login.is_none() && dialog_escape(ctx, &modal);
         }
 
         if keep_open && self.dialog.is_none() {
@@ -942,7 +1106,7 @@ impl Launcher {
                     }
                     self.clear_editor_state();
                 }
-                Dialog::Demo(..) => {
+                Dialog::Demo(..) | Dialog::ChooseOfflineName(..) | Dialog::ProfileSetup(..) => {
                     if self.dialog.is_none() {
                         self.resume_edit_instance();
                     }
@@ -1015,6 +1179,8 @@ impl Launcher {
             }
             Dialog::Export(form) if form.cancel_if_working() => true,
             Dialog::Edit(instance, _, notes) => !self.finish_edit_instance_close(instance, notes),
+            Dialog::ProfileSetup(state) if state.submitting => true,
+            Dialog::Skins(state) if state.busy_request.is_some() => true,
             Dialog::Settings(_) => {
                 if self.pending_settings_modal.take().is_some() {
                     return true;
@@ -1196,11 +1362,50 @@ impl Launcher {
                     self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
                 }
             }
+            MessageContinuation::OpenServicesSettings => {
+                if matches!(
+                    result,
+                    MessageBoxResult::Triggered("ok" | "yes" | "services")
+                ) {
+                    self.settings_backup = Some(self.preferences.clone());
+                    self.dialog = Some(Dialog::Settings(SettingPage::Services));
+                }
+            }
             MessageContinuation::ProceedLaunch(pending) => {
                 if result == MessageBoxResult::Triggered("yes") {
                     self.spawn_prepared_launch(ctx, *pending);
                 } else {
                     self.flash = "Launch aborted (low free memory).".into();
+                }
+            }
+            MessageContinuation::ReauthMsaAndLaunch(launch) => {
+                if result == MessageBoxResult::Triggered("yes") {
+                    if let Some(client_id) = crate::build_config::msa_client_id(Some(
+                        &self.preferences.msa_client_id_override,
+                    )) {
+                        self.pending_reauth_launch = Some(*launch);
+                        self.start_msa_login(
+                            ctx,
+                            client_id,
+                            msa_login_dialog::MsaLoginContext::ReauthAndLaunch,
+                        );
+                    } else {
+                        self.open_message_box(
+                            MessageBoxSpec::information(
+                                "msa-reauth-missing-client-id",
+                                "No Client ID configured",
+                                "No Microsoft Authentication Client ID is configured. Click OK to open Settings -> Services -> Microsoft Authentication.",
+                            )
+                            .with_buttons([MessageButton::ok(), MessageButton::cancel()])
+                            .with_default("ok"),
+                            MessageContinuation::OpenServicesSettings,
+                        );
+                    }
+                }
+            }
+            MessageContinuation::OfferDemoLaunch(instance) => {
+                if result == MessageBoxResult::Triggered("yes") {
+                    self.launch_demo(instance);
                 }
             }
             MessageContinuation::RenameInstanceFolder { instance, target_id } => {

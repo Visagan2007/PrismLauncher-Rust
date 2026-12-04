@@ -1005,40 +1005,42 @@ fn download_client(allow_untrusted: bool) -> Result<Client> {
 }
 
 fn write_downloaded_pw_toml(destination: &Path, item: &Download) -> Result<()> {
-    let rel = item.path.replace('\\', "/");
-    let mut parts = rel.split('/');
-    let Some(folder_name) = parts.next() else {
-        return Ok(());
-    };
-    let Some(base_file) = parts.next() else {
-        return Ok(());
-    };
+    if let Some(meta) = downloaded_pw_toml(destination, item)
+        && let Some(folder) = destination.parent()
+    {
+        super::resources::write_pw_toml(folder, &meta)?;
+    }
+    Ok(())
+}
+
+fn downloaded_pw_toml(
+    destination: &Path,
+    item: &Download,
+) -> Option<super::resources::PwTomlMetadata> {
+    let mut parts = item.path.split('/');
+    let folder_name = parts.next()?;
+    let base_file = parts.next()?;
     if parts.next().is_some()
         || !matches!(
             folder_name,
             "mods" | "resourcepacks" | "shaderpacks" | "datapacks" | "texturepacks"
         )
     {
-        return Ok(());
+        return None;
     }
-    let Some(url) = item.urls.iter().find(|u| is_modrinth_cdn(u)) else {
-        return Ok(());
-    };
+    let url = item.urls.iter().find(|u| is_modrinth_cdn(u))?;
     let segs: Vec<&str> = url
         .path_segments()
         .map(|s| s.collect())
         .unwrap_or_default();
     if segs.len() < 4 || segs[0] != "data" || segs[2] != "versions" {
-        return Ok(());
+        return None;
     }
     let project_id = segs[1];
     let version_id = segs[3];
     if project_id.is_empty() || version_id.is_empty() {
-        return Ok(());
+        return None;
     }
-    let Some(folder) = destination.parent() else {
-        return Ok(());
-    };
     let base_no_disabled = base_file.strip_suffix(".disabled").unwrap_or(base_file);
     let raw_stem = Path::new(base_no_disabled)
         .file_stem()
@@ -1069,17 +1071,15 @@ fn write_downloaded_pw_toml(destination: &Path, item: &Download) -> Result<()> {
             display_name.push(c);
         }
     }
-    let filename = destination
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(base_no_disabled)
-        .strip_suffix(".disabled")
-        .unwrap_or(base_no_disabled)
-        .to_owned();
-    let meta = super::resources::PwTomlMetadata {
+    Some(super::resources::PwTomlMetadata {
         slug,
         name: display_name,
-        filename,
+        filename: destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".disabled"))
+            .unwrap_or(base_no_disabled)
+            .to_owned(),
         side: "both".to_owned(),
         download_mode: "url".to_owned(),
         download_url: url.to_string(),
@@ -1089,9 +1089,7 @@ fn write_downloaded_pw_toml(destination: &Path, item: &Download) -> Result<()> {
         project_id: project_id.to_owned(),
         version_id: version_id.to_owned(),
         ..Default::default()
-    };
-    super::resources::write_pw_toml(folder, &meta)?;
-    Ok(())
+    })
 }
 
 fn download(
@@ -1227,7 +1225,11 @@ mod tests {
         let temporary = tempfile::tempdir()?;
         let store = Store::new(temporary.path().join("launcher"))?;
         let instance = store.create("Editable fixture", "", "1.21.1", "default")?;
-        store.set_loader(&instance, Some(("net.fabricmc.fabric-loader", "0.16.14")))?;
+        store.install_loader_component_allowing_conflicts(
+            &instance,
+            "net.fabricmc.fabric-loader",
+            "0.16.14",
+        )?;
         let tracked = b"origin";
         let tracked_hash = format!("{:x}", Sha512::digest(tracked));
         let stale_hash = format!("{:x}", Sha512::digest(b"previous bytes"));

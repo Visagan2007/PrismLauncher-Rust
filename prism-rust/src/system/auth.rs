@@ -1,17 +1,113 @@
 use crate::instances::components::strip_windows_verbatim;
 use crate::minecraft::{LaunchSkin, Session};
 use crate::skins::model::{SkinArmModel, improve_skin, load_cape_image, load_skin_image};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use base64::Engine as _;
 use image::ImageFormat;
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const ACCOUNTS_FILE: &str = "accounts.json";
+const TWELVE_HOURS_SECS: i64 = 12 * 3600;
+const TWENTY_FOUR_HOURS_SECS: i64 = 24 * 3600;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum AccountType {
+    #[default]
+    Offline,
+    Msa,
+}
+
+impl AccountType {
+    pub fn is_offline(&self) -> bool {
+        matches!(self, Self::Offline)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Offline => "Offline",
+            Self::Msa => "MSA",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Validity {
+    #[default]
+    None,
+    Assumed,
+    Certain,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AccountState {
+    #[default]
+    Unchecked,
+    Offline,
+    Working,
+    Online,
+    Disabled,
+    Errored,
+    Expired,
+    Gone,
+}
+
+impl AccountState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unchecked => "Unchecked",
+            Self::Offline => "Offline",
+            Self::Working => "Working",
+            Self::Online => "Ready",
+            Self::Disabled => "Disabled",
+            Self::Errored => "Errored",
+            Self::Expired => "Expired",
+            Self::Gone => "Gone",
+        }
+    }
+
+    pub fn is_warning(self) -> bool {
+        matches!(self, Self::Disabled | Self::Errored | Self::Expired | Self::Gone)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StoredToken {
+    #[serde(default)]
+    pub issue_instant: i64,
+    #[serde(default)]
+    pub not_after: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub validity: Validity,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MinecraftEntitlement {
+    #[serde(default)]
+    pub owns_minecraft: bool,
+    #[serde(default)]
+    pub can_play_minecraft: bool,
+    #[serde(skip)]
+    pub validity: Validity,
+}
+
+impl MinecraftEntitlement {
+    pub fn is_empty(&self) -> bool {
+        !self.owns_minecraft && !self.can_play_minecraft
+    }
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AccountCape {
@@ -40,28 +136,160 @@ pub struct AccountSkin {
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Account {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "AccountType::is_offline")]
+    pub account_type: AccountType,
     pub username: String,
     pub uuid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub msa_client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_token: Option<StoredToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_token: Option<StoredToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mojangservices_token: Option<StoredToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yggdrasil_token: Option<StoredToken>,
+    #[serde(default, skip_serializing_if = "MinecraftEntitlement::is_empty")]
+    pub entitlement: MinecraftEntitlement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<AccountSkin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capes: Vec<AccountCape>,
+    #[serde(skip)]
+    pub validity: Validity,
+}
+
+impl Account {
+    pub fn account_key(&self) -> &str {
+        if !self.id.trim().is_empty() {
+            self.id.as_str()
+        } else {
+            self.uuid.as_str()
+        }
+    }
+
+    pub fn has_profile(&self) -> bool {
+        !self.uuid.trim().is_empty() && !self.username.trim().is_empty()
+    }
+
+    pub fn owns_minecraft(&self) -> bool {
+        self.account_type == AccountType::Msa && self.entitlement.owns_minecraft
+    }
+
+    pub fn display_name(&self, state: AccountState) -> String {
+        let base = if self.username.trim().is_empty() {
+            "No Minecraft profile"
+        } else {
+            self.username.as_str()
+        };
+        if self.account_type == AccountType::Msa && state.is_warning() {
+            format!("⚠ {base}")
+        } else {
+            base.to_owned()
+        }
+    }
+
+    pub fn should_refresh(&self, now_unix: i64, in_use: bool) -> bool {
+        if in_use || self.account_type != AccountType::Msa {
+            return false;
+        }
+        match self.validity {
+            Validity::None => false,
+            Validity::Assumed => true,
+            Validity::Certain => {
+                let Some(ygg) = &self.yggdrasil_token else {
+                    return true;
+                };
+                let expires_at = if ygg.not_after > 0 {
+                    ygg.not_after
+                } else {
+                    ygg.issue_instant.saturating_add(TWENTY_FOUR_HOURS_SECS)
+                };
+                expires_at.saturating_sub(now_unix) < TWELVE_HOURS_SECS
+            }
+        }
+    }
+
+    pub fn matches_key(&self, key: &str) -> bool {
+        !key.is_empty() && (self.account_key() == key || self.uuid == key)
+    }
+}
+
+pub fn sanitize_cache_stem(raw: &str, fallback: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        fallback.to_owned()
+    } else {
+        clean
+    }
+}
+
+pub fn msa_skin_cache_path(root: &Path, account_key: &str) -> PathBuf {
+    let stem = sanitize_cache_stem(account_key, "msa_skin");
+    root.join("skins").join(".msa_cache").join(format!("{stem}.png"))
+}
+
+pub fn cape_cache_filename(cape_id: &str) -> String {
+    format!("{}.png", sanitize_cache_stem(cape_id, "cape"))
 }
 
 pub fn accounts(root: &Path) -> Result<Vec<Account>> {
-    read_accounts(root)
+    Ok(load_accounts_with_active(root)?.0)
 }
 
-pub fn session(root: &Path, uuid: &str) -> Result<Session> {
-    let stored = read_accounts(root)?;
+pub fn load_accounts_with_active(root: &Path) -> Result<(Vec<Account>, Option<String>)> {
+    read_accounts_with_active(root)
+}
+
+pub fn session(root: &Path, account_key: &str) -> Result<Session> {
+    let stored = accounts(root)?;
     let account = stored
         .iter()
-        .find(|account| account.uuid == uuid)
-        .context("Account not found. Add an offline account first.")?;
-    Ok(Session {
-        username: account.username.clone(),
-        uuid: account.uuid.clone(),
-        skin: resolve_launch_skin(root, account),
+        .find(|account| account.matches_key(account_key))
+        .context("Account not found. Add an account first.")?;
+    Ok(match account.account_type {
+        AccountType::Offline => Session {
+            username: account.username.clone(),
+            uuid: account.uuid.clone(),
+            skin: resolve_launch_skin(root, account),
+            access_token: "0".into(),
+            session: "-".into(),
+            user_type: "legacy".into(),
+        },
+        AccountType::Msa => {
+            let token = account
+                .yggdrasil_token
+                .as_ref()
+                .map(|t| t.token.trim())
+                .filter(|t| !t.is_empty() && *t != "0")
+                .map(str::to_owned)
+                .unwrap_or_else(|| "0".into());
+            let session_id = if token != "0" && !account.uuid.trim().is_empty() {
+                format!("token:{token}:{}", account.uuid)
+            } else {
+                "-".into()
+            };
+            Session {
+                username: account.username.clone(),
+                uuid: account.uuid.clone(),
+                skin: resolve_launch_skin(root, account),
+                access_token: token,
+                session: session_id,
+                user_type: "msa".into(),
+            }
+        }
     })
 }
 
@@ -69,7 +297,7 @@ pub(crate) fn attach_skin_for_username(root: &Path, session: &mut Session) {
     if session.skin.is_some() {
         return;
     }
-    let Ok(stored) = read_accounts(root) else {
+    let Ok(stored) = accounts(root) else {
         return;
     };
     if let Some(account) = stored
@@ -168,6 +396,7 @@ pub(crate) fn offline_session(name: &str) -> Session {
         username: name.to_owned(),
         uuid: Uuid::from_bytes(digest).simple().to_string(),
         skin: None,
+        ..Default::default()
     }
 }
 
@@ -175,10 +404,10 @@ pub(crate) fn demo_session(name: &str) -> Session {
     offline_session(name)
 }
 
-pub fn remove(root: &Path, uuid: &str) -> Result<()> {
-    let mut stored = read_accounts(root)?;
+pub fn remove(root: &Path, account_key: &str) -> Result<()> {
+    let mut stored = accounts(root)?;
     let count = stored.len();
-    stored.retain(|account| account.uuid != uuid);
+    stored.retain(|account| !account.matches_key(account_key));
     if stored.len() != count {
         write_accounts(root, &stored)?;
     }
@@ -189,28 +418,78 @@ pub fn add_offline(root: &Path, username: &str) -> Result<Account> {
     let username = username.trim();
     ensure!(!username.is_empty(), "Username cannot be empty");
     let account = Account {
+        account_type: AccountType::Offline,
         username: username.to_owned(),
         uuid: Uuid::new_v4().simple().to_string(),
-        skin: None,
-        capes: Vec::new(),
+        validity: Validity::Certain,
+        ..Default::default()
     };
-    let mut stored = read_accounts(root)?;
-    stored.retain(|entry| entry.username != username);
+    let mut stored = accounts(root)?;
+    stored.retain(|entry| !(entry.account_type == AccountType::Offline && entry.username == username));
     stored.push(account.clone());
     write_accounts(root, &stored)?;
     Ok(account)
 }
 
+pub fn upsert_msa(root: &Path, mut account: Account) -> Result<Account> {
+    account.account_type = AccountType::Msa;
+    if account.id.trim().is_empty() {
+        account.id = if !account.uuid.trim().is_empty() {
+            account.uuid.clone()
+        } else {
+            Uuid::new_v4().simple().to_string()
+        };
+    }
+    let mut stored = accounts(root)?;
+    if let Some(pos) = stored.iter().position(|entry| {
+        entry.account_type == AccountType::Msa
+            && ((!account.uuid.trim().is_empty() && entry.uuid == account.uuid)
+                || entry.matches_key(account.account_key()))
+    }) {
+        // Keep the stable storage key if updating an existing MSA entry.
+        if !stored[pos].id.trim().is_empty() {
+            account.id.clone_from(&stored[pos].id);
+        }
+        stored[pos] = account.clone();
+    } else {
+        stored.push(account.clone());
+    }
+    write_accounts(root, &stored)?;
+    Ok(account)
+}
+
+pub fn clear_msa_tokens_on_hard_failure(root: &Path, account_key: &str) -> Result<Option<Account>> {
+    let mut stored = accounts(root)?;
+    let Some(account) = stored
+        .iter_mut()
+        .find(|entry| entry.account_type == AccountType::Msa && entry.matches_key(account_key))
+    else {
+        return Ok(None);
+    };
+    if let Some(tok) = &mut account.msa_token {
+        tok.token.clear();
+        tok.refresh_token.clear();
+        tok.validity = Validity::None;
+    }
+    if let Some(tok) = &mut account.yggdrasil_token {
+        tok.validity = Validity::None;
+    }
+    account.validity = Validity::None;
+    let updated = account.clone();
+    write_accounts(root, &stored)?;
+    Ok(Some(updated))
+}
+
 pub fn set_account_skin(
     root: &Path,
-    uuid: &str,
+    account_key: &str,
     skin: Option<AccountSkin>,
     capes: Option<Vec<AccountCape>>,
 ) -> Result<Account> {
-    let mut stored = read_accounts(root)?;
+    let mut stored = accounts(root)?;
     let account = stored
         .iter_mut()
-        .find(|entry| entry.uuid == uuid)
+        .find(|entry| entry.matches_key(account_key))
         .context("Account not found")?;
     account.skin = skin;
     if let Some(new_capes) = capes {
@@ -221,15 +500,293 @@ pub fn set_account_skin(
     Ok(updated)
 }
 
-fn read_accounts(root: &Path) -> Result<Vec<Account>> {
-    match File::open(root.join(ACCOUNTS_FILE)) {
-        Ok(file) => serde_json::from_reader(file).context("Could not read the accounts store"),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error).context("Could not open the accounts store"),
+#[derive(Deserialize)]
+struct UpstreamAccountsFile {
+    #[serde(rename = "formatVersion")]
+    format_version: Option<u32>,
+    #[serde(default)]
+    accounts: Vec<UpstreamAccountEntry>,
+}
+
+#[derive(Deserialize)]
+struct UpstreamAccountEntry {
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    active: bool,
+    #[serde(default, rename = "msa-client-id")]
+    msa_client_id: String,
+    #[serde(default)]
+    msa: Option<UpstreamToken>,
+    #[serde(default)]
+    utoken: Option<UpstreamToken>,
+    #[serde(default, rename = "xrp-mc")]
+    xrp_mc: Option<UpstreamToken>,
+    #[serde(default)]
+    ygg: Option<UpstreamToken>,
+    #[serde(default)]
+    profile: Option<UpstreamProfile>,
+    #[serde(default)]
+    entitlement: Option<UpstreamEntitlement>,
+}
+
+#[derive(Deserialize)]
+struct UpstreamToken {
+    #[serde(default)]
+    iat: i64,
+    #[serde(default)]
+    exp: i64,
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl UpstreamToken {
+    fn into_stored(self, normalize_offline: bool) -> StoredToken {
+        let mut extra = BTreeMap::new();
+        for (k, v) in self.extra {
+            if let Some(s) = v.as_str() {
+                extra.insert(k, s.to_owned());
+            } else if !v.is_null() {
+                extra.insert(k, v.to_string());
+            }
+        }
+        let token = if normalize_offline && self.token == "offline" {
+            "0".to_owned()
+        } else {
+            self.token
+        };
+        StoredToken {
+            issue_instant: self.iat,
+            not_after: self.exp,
+            token,
+            refresh_token: self.refresh_token,
+            extra,
+            validity: Validity::Assumed,
+        }
     }
 }
 
+#[derive(Deserialize)]
+struct UpstreamProfile {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    cape: String,
+    #[serde(default)]
+    skin: Option<UpstreamSkin>,
+    #[serde(default)]
+    capes: Vec<UpstreamCape>,
+}
+
+#[derive(Deserialize)]
+struct UpstreamSkin {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    variant: String,
+    #[serde(default)]
+    data: String,
+}
+
+#[derive(Deserialize)]
+struct UpstreamCape {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    alias: String,
+    #[serde(default)]
+    data: String,
+}
+
+#[derive(Deserialize)]
+struct UpstreamEntitlement {
+    #[serde(default, rename = "ownsMinecraft")]
+    owns_minecraft: bool,
+    #[serde(default, rename = "canPlayMinecraft")]
+    can_play_minecraft: bool,
+}
+
+fn initialize_loaded_account(account: &mut Account) {
+    match account.account_type {
+        AccountType::Offline => {
+            account.validity = Validity::Certain;
+            if let Some(tok) = &mut account.yggdrasil_token {
+                tok.validity = Validity::Certain;
+            }
+        }
+        AccountType::Msa => {
+            let has_refresh = account
+                .msa_token
+                .as_ref()
+                .is_some_and(|t| !t.refresh_token.trim().is_empty());
+            account.validity = if has_refresh { Validity::Assumed } else { Validity::None };
+            for tok in [
+                &mut account.msa_token,
+                &mut account.user_token,
+                &mut account.mojangservices_token,
+                &mut account.yggdrasil_token,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                tok.validity = account.validity;
+            }
+            if !account.entitlement.is_empty() {
+                account.entitlement.validity = Validity::Assumed;
+            }
+        }
+    }
+}
+
+fn decode_cached_texture_if_missing(dest: &Path, b64: &str) {
+    let trimmed = b64.trim();
+    if trimmed.is_empty() || dest.exists() {
+        return;
+    }
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed) else {
+        return;
+    };
+    if let Some(parent) = dest.parent()
+        && fs::create_dir_all(parent).is_ok()
+        && let Ok(mut temp) = tempfile::NamedTempFile::new_in(parent)
+        && temp.write_all(&bytes).is_ok()
+    {
+        let _ = temp.persist(dest);
+    }
+}
+
+fn read_accounts_with_active(root: &Path) -> Result<(Vec<Account>, Option<String>)> {
+    let bytes = match fs::read(root.join(ACCOUNTS_FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(error) => return Err(error).context("Could not open the accounts store"),
+    };
+    let raw: serde_json::Value =
+        serde_json::from_slice(&bytes).context("Could not read the accounts store")?;
+    if raw.is_array() {
+        let mut parsed: Vec<Account> =
+            serde_json::from_value(raw).context("Could not read the accounts store")?;
+        for acc in &mut parsed {
+            initialize_loaded_account(acc);
+        }
+        return Ok((parsed, None));
+    }
+
+    let upstream: UpstreamAccountsFile =
+        serde_json::from_value(raw).context("Could not read the accounts store")?;
+    if let Some(version) = upstream.format_version
+        && version != 3
+    {
+        bail!("Unsupported accounts store formatVersion {version}");
+    }
+    let mut parsed = Vec::with_capacity(upstream.accounts.len());
+    let mut active_key = None;
+    for entry in upstream.accounts {
+        let account_type = if entry.kind.eq_ignore_ascii_case("MSA") {
+            AccountType::Msa
+        } else {
+            AccountType::Offline
+        };
+        let msa_token = entry.msa.map(|t| t.into_stored(false));
+        let user_token = entry.utoken.map(|t| t.into_stored(false));
+        let mojangservices_token = entry.xrp_mc.map(|t| t.into_stored(false));
+        let yggdrasil_token = entry.ygg.map(|t| t.into_stored(true));
+        let profile = entry.profile;
+        let uuid = profile.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+        let username = profile.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        let id = if account_type == AccountType::Msa && uuid.trim().is_empty() {
+            let ref_tok = msa_token
+                .as_ref()
+                .map(|t| t.refresh_token.as_str())
+                .unwrap_or_default();
+            let uhs = user_token
+                .as_ref()
+                .and_then(|t| t.extra.get("uhs").map(String::as_str))
+                .unwrap_or_default();
+            let seed = format!("{}:{ref_tok}:{uhs}", entry.msa_client_id);
+            format!("msa-{}", &sha256_hex(seed.as_bytes())[..24])
+        } else {
+            String::new()
+        };
+        let entitlement = match entry.entitlement {
+            Some(ent) => MinecraftEntitlement {
+                owns_minecraft: ent.owns_minecraft,
+                can_play_minecraft: ent.can_play_minecraft,
+                validity: Validity::Assumed,
+            },
+            None if profile.is_some() && !uuid.trim().is_empty() => MinecraftEntitlement {
+                owns_minecraft: true,
+                can_play_minecraft: true,
+                validity: Validity::Assumed,
+            },
+            None => MinecraftEntitlement::default(),
+        };
+
+        let mut account = Account {
+            id,
+            account_type,
+            username,
+            uuid,
+            msa_client_id: entry.msa_client_id,
+            msa_token,
+            user_token,
+            mojangservices_token,
+            yggdrasil_token,
+            entitlement,
+            skin: None,
+            capes: Vec::new(),
+            validity: Validity::None,
+        };
+        let key_owned = account.account_key().to_owned();
+        if let Some(prof) = profile {
+            let cape_id = prof.cape;
+            if let Some(skin) = prof.skin {
+                let cache_path = msa_skin_cache_path(root, &key_owned);
+                decode_cached_texture_if_missing(&cache_path, &skin.data);
+                account.skin = Some(AccountSkin {
+                    name: String::new(),
+                    model: skin.variant,
+                    url: skin.url,
+                    cape_id,
+                    path: Some(cache_path.to_string_lossy().into_owned()),
+                });
+            }
+            for cape in prof.capes {
+                let cape_path = if !cape.id.is_empty() {
+                    let cape_file = cape_cache_filename(&cape.id);
+                    let p = root.join("skins").join("capes").join(&cape_file);
+                    decode_cached_texture_if_missing(&p, &cape.data);
+                    format!("capes/{cape_file}")
+                } else {
+                    String::new()
+                };
+                account.capes.push(AccountCape {
+                    id: cape.id,
+                    alias: cape.alias,
+                    url: cape.url,
+                    path: cape_path,
+                });
+            }
+        }
+        initialize_loaded_account(&mut account);
+        if entry.active && active_key.is_none() && !account.account_key().is_empty() {
+            active_key = Some(account.account_key().to_owned());
+        }
+        parsed.push(account);
+    }
+    Ok((parsed, active_key))
+}
+
 fn write_accounts(root: &Path, accounts: &[Account]) -> Result<()> {
+    use std::io::Write;
     fs::create_dir_all(root).context("Could not create the launcher data directory")?;
     let mut temporary = tempfile::NamedTempFile::new_in(root)
         .context("Could not create a temporary accounts file")?;
@@ -237,8 +794,15 @@ fn write_accounts(root: &Path, accounts: &[Account]) -> Result<()> {
         .context("Could not write the accounts store")?;
     temporary
         .as_file()
-        .sync_all()
+        .flush()
+        .and_then(|_| temporary.as_file().sync_all())
         .context("Could not save the accounts store")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o600))
+            .context("Could not set permissions on accounts store")?;
+    }
     temporary
         .persist(root.join(ACCOUNTS_FILE))
         .map_err(|error| error.error)
@@ -249,6 +813,7 @@ fn write_accounts(root: &Path, accounts: &[Account]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
 
     #[test]
     fn demo_session_uses_the_expected_name_uuid_without_storing_an_account() {
@@ -426,6 +991,272 @@ mod tests {
         fs::remove_file(&skin_path)?;
         let missing_skin_session = session(root, &account.uuid)?;
         assert!(missing_skin_session.skin.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_v3_accounts_json_loads_non_destructively_and_derives_deterministic_id() -> Result<()> {
+        use base64::Engine as _;
+        use image::{Rgba, RgbaImage};
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+
+        let mut skin_bytes = Vec::new();
+        RgbaImage::from_pixel(64, 64, Rgba([10, 20, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut skin_bytes), ImageFormat::Png)?;
+        let skin_b64 = base64::engine::general_purpose::STANDARD.encode(&skin_bytes);
+
+        let mut cape_bytes = Vec::new();
+        RgbaImage::from_pixel(64, 32, Rgba([40, 50, 60, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut cape_bytes), ImageFormat::Png)?;
+        let cape_b64 = base64::engine::general_purpose::STANDARD.encode(&cape_bytes);
+
+        let v3_json = serde_json::json!({
+            "formatVersion": 3,
+            "accounts": [
+                {
+                    "type": "MSA",
+                    "active": true,
+                    "msa-client-id": "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb",
+                    "msa": { "iat": 1700000000, "exp": 1700003600, "token": "msa-tok", "refresh_token": "msa-ref" },
+                    "utoken": { "iat": 1700000000, "exp": 1700086400, "token": "xbox-tok", "extra": { "uhs": "12345" } },
+                    "xrp-mc": { "iat": 1700000000, "exp": 1700086400, "token": "xsts-tok", "extra": { "uhs": "12345" } },
+                    "ygg": { "iat": 1700000000, "exp": 1700086400, "token": "mc-jwt" },
+                    "entitlement": { "ownsMinecraft": true, "canPlayMinecraft": true },
+                    "profile": {
+                        "id": "069a79f444e94726a5befca90e38aaf5",
+                        "name": "Notch",
+                        "cape": "cape-1",
+                        "skin": {
+                            "id": "skin-1",
+                            "url": "https://textures.minecraft.net/texture/abc",
+                            "variant": "SLIM",
+                            "data": skin_b64
+                        },
+                        "capes": [{
+                            "id": "cape-1",
+                            "url": "https://textures.minecraft.net/texture/cape1",
+                            "alias": "Migrator",
+                            "data": cape_b64
+                        }]
+                    }
+                },
+                {
+                    "type": "MSA",
+                    "msa-client-id": "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb",
+                    "msa": { "iat": 1700000000, "exp": 1700003600, "token": "msa-2", "refresh_token": "ref-2" },
+                    "utoken": { "iat": 1700000000, "exp": 1700086400, "token": "ut-2", "extra": { "uhs": "uhs-2" } },
+                    "entitlement": { "ownsMinecraft": true, "canPlayMinecraft": true }
+                },
+                {
+                    "type": "Offline",
+                    "ygg": { "token": "offline", "extra": { "userName": "LocalOffline" } },
+                    "profile": { "id": "11112222333344445555666677778888", "name": "LocalOffline" }
+                }
+            ]
+        });
+        let raw_bytes = serde_json::to_vec_pretty(&v3_json)?;
+        fs::write(root.join(ACCOUNTS_FILE), &raw_bytes)?;
+
+        let (loaded1, active1) = load_accounts_with_active(root)?;
+        let (loaded2, active2) = load_accounts_with_active(root)?;
+        assert_eq!(active1.as_deref(), Some("069a79f444e94726a5befca90e38aaf5"));
+        assert_eq!(active1, active2);
+        assert_eq!(loaded1.len(), 3);
+        assert_eq!(loaded1[0].account_type, AccountType::Msa);
+        assert!(loaded1[0].owns_minecraft());
+        assert!(loaded1[0].has_profile());
+        assert_eq!(loaded1[0].validity, Validity::Assumed);
+        assert!(loaded1[0].should_refresh(1700000100, false));
+        assert!(!loaded1[1].has_profile());
+        assert!(!loaded1[1].account_key().is_empty());
+        assert_eq!(loaded1[1].account_key(), loaded2[1].account_key());
+        assert_eq!(loaded1[2].account_type, AccountType::Offline);
+        assert_eq!(loaded1[2].username, "LocalOffline");
+        // Disk v3 file must stay untouched on read.
+        assert_eq!(fs::read(root.join(ACCOUNTS_FILE))?, raw_bytes);
+        // Cached MSA skin lives outside top-level skins gallery.
+        let cached_skin = msa_skin_cache_path(root, loaded1[0].account_key());
+        assert!(cached_skin.is_file());
+        assert!(
+            fs::read_dir(root.join("skins"))?
+                .filter_map(|e| e.ok())
+                .all(|e| e.path().extension().is_none_or(|ext| ext != "png"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn should_refresh_respects_in_use_validity_and_12_hour_threshold() {
+        let now = 1_700_000_000;
+        let mut offline = Account {
+            account_type: AccountType::Offline,
+            username: "Off".into(),
+            uuid: "u1".into(),
+            validity: Validity::Assumed,
+            ..Default::default()
+        };
+        assert!(!offline.should_refresh(now, false));
+        offline.account_type = AccountType::Msa;
+        assert!(offline.should_refresh(now, false));
+        assert!(!offline.should_refresh(now, true));
+
+        let mut none = offline.clone();
+        none.validity = Validity::None;
+        assert!(!none.should_refresh(now, false));
+
+        let mut certain = offline;
+        certain.validity = Validity::Certain;
+        certain.yggdrasil_token = Some(StoredToken {
+            issue_instant: now,
+            not_after: now + 12 * 3600,
+            token: "tok".into(),
+            ..Default::default()
+        });
+        assert!(!certain.should_refresh(now, false));
+        certain.yggdrasil_token.as_mut().unwrap().not_after = now + 12 * 3600 - 1;
+        assert!(certain.should_refresh(now, false));
+
+        // Fallback to issue_instant + 24h when not_after == 0.
+        certain.yggdrasil_token.as_mut().unwrap().not_after = 0;
+        certain.yggdrasil_token.as_mut().unwrap().issue_instant = now - 11 * 3600;
+        assert!(!certain.should_refresh(now, false));
+        certain.yggdrasil_token.as_mut().unwrap().issue_instant = now - 13 * 3600;
+        assert!(certain.should_refresh(now, false));
+    }
+
+    #[test]
+    fn hard_auth_failure_wipes_tokens_and_preserves_other_accounts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let off = add_offline(root, "OfflineSibling")?;
+        let msa = upsert_msa(
+            root,
+            Account {
+                id: "msa-key-1".into(),
+                account_type: AccountType::Msa,
+                username: "OnlineUser".into(),
+                uuid: "aaaa1111bbbb2222cccc3333dddd4444".into(),
+                msa_client_id: "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb".into(),
+                msa_token: Some(StoredToken {
+                    token: "secret-msa-token".into(),
+                    refresh_token: "secret-refresh-token".into(),
+                    validity: Validity::Certain,
+                    ..Default::default()
+                }),
+                yggdrasil_token: Some(StoredToken {
+                    token: "secret-mc-token".into(),
+                    validity: Validity::Certain,
+                    ..Default::default()
+                }),
+                validity: Validity::Certain,
+                ..Default::default()
+            },
+        )?;
+
+        let wiped = clear_msa_tokens_on_hard_failure(root, msa.account_key())?
+            .context("expected wiped account")?;
+        assert!(wiped.msa_token.as_ref().is_none_or(|t| t.token.is_empty() && t.refresh_token.is_empty()));
+        assert_eq!(wiped.validity, Validity::None);
+
+        let all = accounts(root)?;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0], off);
+        assert!(all[1].msa_token.as_ref().is_none_or(|t| t.refresh_token.is_empty()));
+        assert_eq!(all[1].validity, Validity::None);
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_msa_deduplicates_preserving_position_and_offline_json_stays_minimal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let off1 = add_offline(root, "Off1")?;
+        let msa1 = upsert_msa(
+            root,
+            Account {
+                id: "msa-internal-1".into(),
+                account_type: AccountType::Msa,
+                username: "PlayerOne".into(),
+                uuid: "12345678123456781234567812345678".into(),
+                msa_client_id: "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb".into(),
+                msa_token: Some(StoredToken {
+                    refresh_token: "ref-1".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )?;
+        let off2 = add_offline(root, "Off2")?;
+
+        let updated = upsert_msa(
+            root,
+            Account {
+                id: "different-id".into(),
+                account_type: AccountType::Msa,
+                username: "RenamedPlayer".into(),
+                uuid: msa1.uuid.clone(),
+                msa_client_id: "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb".into(),
+                msa_token: Some(StoredToken {
+                    refresh_token: "ref-2".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )?;
+        let stored = accounts(root)?;
+        assert_eq!(stored.len(), 3);
+        assert_eq!(stored[0].username, off1.username);
+        assert_eq!(stored[1].username, updated.username);
+        assert_eq!(stored[1].uuid, msa1.uuid);
+        assert_eq!(stored[2].username, off2.username);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(root.join(ACCOUNTS_FILE))?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn msa_session_populates_online_fields_and_keeps_offline_uuid_v4() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let off = add_offline(root, "OffSess")?;
+        let msa = upsert_msa(
+            root,
+            Account {
+                account_type: AccountType::Msa,
+                username: "OnlineSess".into(),
+                uuid: "abcdefabcdefabcdefabcdefabcdef12".into(),
+                yggdrasil_token: Some(StoredToken {
+                    token: "live-mc-jwt".into(),
+                    ..Default::default()
+                }),
+                validity: Validity::Certain,
+                ..Default::default()
+            },
+        )?;
+
+        let off_sess = session(root, off.account_key())?;
+        assert_eq!(off_sess.uuid, off.uuid);
+        assert_eq!(off_sess.access_token, "0");
+        assert_eq!(off_sess.session, "-");
+        assert_eq!(off_sess.user_type, "legacy");
+        assert!(!off_sess.is_online());
+
+        let msa_sess = session(root, msa.account_key())?;
+        assert_eq!(msa_sess.uuid, msa.uuid);
+        assert_eq!(msa_sess.access_token, "live-mc-jwt");
+        assert_eq!(
+            msa_sess.session,
+            "token:live-mc-jwt:abcdefabcdefabcdefabcdefabcdef12"
+        );
+        assert_eq!(msa_sess.user_type, "msa");
+        assert!(msa_sess.is_online());
         Ok(())
     }
 }

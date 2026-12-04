@@ -52,9 +52,11 @@ mod managed_pack;
 mod message_box;
 mod modpack_browser;
 mod modpack_install;
+mod msa_login_dialog;
 mod new_instance_dialog;
 mod pack_export;
 mod preferences;
+mod profile_setup_dialog;
 mod project_item;
 mod resource_browser;
 pub(super) mod rich_text;
@@ -148,6 +150,7 @@ pub(super) struct PendingLaunch {
 #[derive(Clone, Debug)]
 struct ActiveLaunchSession {
     instance_id: String,
+    account_key: Option<String>,
     started_at: Option<Instant>,
     close_after_launch: bool,
     quit_after_game_stop: bool,
@@ -197,6 +200,8 @@ pub struct Launcher {
     native_menu: Option<NativeMenu>,
     instances: Vec<Instance>,
     accounts: Vec<Account>,
+    pub(in crate::ui) account_states: HashMap<String, AccountRuntimeState>,
+    pub(in crate::ui) account_refresh: AccountRefreshScheduler,
     collapsed: HashSet<String>,
     group_icons: HashMap<String, String>,
     selected: Option<String>,
@@ -222,6 +227,7 @@ pub struct Launcher {
     log_sink: LogSink,
     launcher_cancel: Option<Arc<AtomicBool>>,
     active_launch: Option<ActiveLaunchSession>,
+    instance_downloads: HashSet<String>,
     instance_badges: HashMap<String, TileBadge>,
     selected_editor: Option<String>,
     managed_pack: Option<ManagedPackEditor>,
@@ -253,7 +259,6 @@ pub struct Launcher {
     edit_return: Option<(String, EditPage)>,
     editor_page_state: EditInstanceState,
     pub(in crate::ui) editor_tab_caches: EditorTabCaches,
-    io_cache: EditorIoCache,
     last_instance_dirty: Option<Instant>,
     minecraft_subtab: MinecraftSubTab,
     java_subtab: JavaSubTab,
@@ -264,6 +269,9 @@ pub struct Launcher {
     selected_account_idx: Option<usize>,
     offline_name_input: String,
     show_offline_account_input: bool,
+    pub(in crate::ui) msa_login: Option<msa_login_dialog::MsaLoginDialog>,
+    pub(in crate::ui) launch_refresh_wait: Option<PendingRefreshLaunch>,
+    pub(in crate::ui) pending_reauth_launch: Option<(Instance, Option<LaunchTarget>)>,
     java_test_status: Option<String>,
     java_test_ok: bool,
     java_test_request: Option<u64>,
@@ -319,6 +327,8 @@ impl Launcher {
             native_menu: None,
             instances: Vec::new(),
             accounts: Vec::new(),
+            account_states: HashMap::new(),
+            account_refresh: AccountRefreshScheduler::default(),
             collapsed: HashSet::new(),
             group_icons: HashMap::new(),
             selected: None,
@@ -343,6 +353,7 @@ impl Launcher {
             log_sink: LogSink::default(),
             launcher_cancel: None,
             active_launch: None,
+            instance_downloads: HashSet::new(),
             instance_badges: HashMap::new(),
             selected_editor: None,
             managed_pack: None,
@@ -374,7 +385,6 @@ impl Launcher {
             edit_return: None,
             editor_page_state: EditInstanceState::default(),
             editor_tab_caches: EditorTabCaches::default(),
-            io_cache: EditorIoCache::default(),
             last_instance_dirty: None,
             minecraft_subtab: MinecraftSubTab::General,
             java_subtab: JavaSubTab::General,
@@ -385,6 +395,9 @@ impl Launcher {
             selected_account_idx: None,
             offline_name_input: String::new(),
             show_offline_account_input: false,
+            msa_login: None,
+            launch_refresh_wait: None,
+            pending_reauth_launch: None,
             java_test_status: None,
             java_test_ok: true,
             java_test_request: None,
@@ -407,9 +420,16 @@ impl Launcher {
             tx,
             rx,
         };
+        let has_saved_prefs = Preferences::file_path(&launcher.store.root).exists();
         match Preferences::read(&launcher.store.root) {
             Ok(mut preferences) => {
                 preferences.normalize_appearance();
+                let migrated = preferences.apply_default_window_size(
+                    crate::system::display::primary_display_resolution(),
+                );
+                if has_saved_prefs && migrated {
+                    let _ = preferences.write(&launcher.store.root);
+                }
                 launcher.preferences = preferences;
             }
             Err(error) => launcher.show_error(error),
@@ -421,6 +441,13 @@ impl Launcher {
             .then(|| launcher.preferences.last_instance.clone());
         launcher.reload();
         launcher.load_accounts();
+        launcher.account_refresh.enqueue_startup(
+            &launcher.accounts,
+            &launcher.preferences.active_account,
+            &launcher.account_states,
+            Self::now_unix_secs(),
+            Instant::now(),
+        );
         launcher.apply_theme(ctx);
         launcher
     }
@@ -567,6 +594,39 @@ impl Launcher {
         }
     }
 
+    fn egui_monitor_pixels(ctx: &Context) -> Option<(u32, u32)> {
+        let monitor_size = ctx.input(|input| input.viewport().monitor_size)?;
+        let pixels_per_point = ctx.pixels_per_point();
+        if !monitor_size.x.is_finite()
+            || !monitor_size.y.is_finite()
+            || !pixels_per_point.is_finite()
+            || monitor_size.x <= 0.0
+            || monitor_size.y <= 0.0
+            || pixels_per_point <= 0.0
+        {
+            return None;
+        }
+        let width = (monitor_size.x * pixels_per_point).round();
+        let height = (monitor_size.y * pixels_per_point).round();
+        if width < 1.0 || height < 1.0 || width > u32::MAX as f32 || height > u32::MAX as f32 {
+            return None;
+        }
+        Some((width as u32, height as u32))
+    }
+
+    fn sync_default_window_size(&mut self, ctx: &Context) {
+        if self.preferences.default_window_size_applied {
+            return;
+        }
+        if self
+            .preferences
+            .apply_default_window_size(Self::egui_monitor_pixels(ctx))
+            && Preferences::file_path(&self.store.root).exists()
+        {
+            let _ = self.preferences.write(&self.store.root);
+        }
+    }
+
     fn selected_instance(&self) -> Option<&Instance> {
         self.instances
             .iter()
@@ -677,6 +737,10 @@ impl Launcher {
     }
 
     fn request_delete_instance(&mut self, instance: Instance) {
+        if self.instance_downloads.contains(&instance.id) {
+            self.flash = "This instance is still downloading files.".into();
+            return;
+        }
         if self.is_instance_running(&instance) {
             let spec = MessageBoxSpec::warning(
                 "cannot-delete-running-instance",
@@ -722,7 +786,6 @@ impl Launcher {
     }
 
     fn reload(&mut self) {
-        self.io_cache.invalidate();
         self.artwork.clear_custom_cache();
         match self.store.list_with_group_visibility() {
             Ok(crate::instances::InstanceListing {
@@ -763,38 +826,87 @@ impl Launcher {
     }
 
     fn load_accounts(&mut self) {
-        match auth::accounts(&self.store.root) {
-            Ok(mut accounts) => {
+        match auth::load_accounts_with_active(&self.store.root) {
+            Ok((mut accounts, imported_active)) => {
                 let order: HashMap<_, _> = self
                     .preferences
                     .account_order
                     .iter()
                     .enumerate()
-                    .map(|(idx, uuid)| (uuid.as_str(), idx))
+                    .map(|(idx, key)| (key.as_str(), idx))
                     .collect();
-                accounts.sort_by_key(|account| order.get(account.uuid.as_str()).copied().unwrap_or(usize::MAX));
-                self.selected_account_idx = self
+                accounts.sort_by_key(|account| {
+                    order
+                        .get(account.account_key())
+                        .or_else(|| {
+                            (!account.uuid.is_empty()).then(|| order.get(account.uuid.as_str())).flatten()
+                        })
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                });
+                let selected_key = self
                     .selected_account_idx
                     .and_then(|idx| self.accounts.get(idx))
-                    .and_then(|selected| {
-                        accounts.iter().position(|account| account.uuid == selected.uuid)
-                    });
+                    .map(|selected| selected.account_key().to_owned());
+                self.selected_account_idx = selected_key
+                    .as_deref()
+                    .and_then(|key| accounts.iter().position(|account| account.matches_key(key)));
                 self.accounts = accounts;
-                if !self.preferences.active_account.is_empty()
-                    && !self.accounts.iter().any(|account| {
-                        account.uuid == self.preferences.active_account
-                    })
+                self.account_states.retain(|key, _| {
+                    self.accounts.iter().any(|account| account.matches_key(key))
+                });
+                for account in &self.accounts {
+                    self.account_states
+                        .entry(account.account_key().to_owned())
+                        .or_insert_with(|| AccountRuntimeState {
+                            state: if account.account_type == auth::AccountType::Offline {
+                                auth::AccountState::Online
+                            } else {
+                                auth::AccountState::Unchecked
+                            },
+                            error: None,
+                            network_error: false,
+                            validity: account.validity,
+                            in_use: false,
+                        });
+                }
+                if self.preferences.active_account.trim().is_empty()
+                    && let Some(active) = imported_active
+                    && let Some(matched) = self.accounts.iter().find(|account| account.matches_key(&active))
                 {
-                    let uuid = self
+                    self.set_active_account(matched.account_key().to_owned());
+                } else if !self.preferences.active_account.is_empty()
+                    && !self
+                        .accounts
+                        .iter()
+                        .any(|account| account.matches_key(&self.preferences.active_account))
+                {
+                    let key = self
                         .accounts
                         .first()
-                        .map(|account| account.uuid.clone())
+                        .map(|account| account.account_key().to_owned())
                         .unwrap_or_default();
-                    self.set_active_account(uuid);
+                    self.set_active_account(key);
                 }
             }
             Err(error) => self.show_error(error),
         }
+    }
+
+    pub(in crate::ui) fn account_runtime_state(&self, account: &Account) -> auth::AccountState {
+        if account.account_type == auth::AccountType::Offline {
+            auth::AccountState::Online
+        } else {
+            self.account_states
+                .get(account.account_key())
+                .map_or(auth::AccountState::Unchecked, |state| state.state)
+        }
+    }
+
+    pub(in crate::ui) fn account_in_use(&self, account: &Account) -> bool {
+        self.account_states
+            .get(account.account_key())
+            .is_some_and(|state| state.in_use)
     }
 
     fn set_active_account(&mut self, uuid: String) {
@@ -811,7 +923,11 @@ impl Launcher {
         {
             self.accounts.swap(index, next);
             self.selected_account_idx = Some(next);
-            self.preferences.account_order = self.accounts.iter().map(|account| account.uuid.clone()).collect();
+            self.preferences.account_order = self
+                .accounts
+                .iter()
+                .map(|account| account.account_key().to_owned())
+                .collect();
             self.save_account_preferences();
         }
     }
@@ -854,7 +970,6 @@ impl Launcher {
         self.editor_other_log_confirm_delete_all = None;
         self.editor_other_log_confirm_delete_one = None;
         self.editor_page_state = EditInstanceState::default();
-        self.io_cache = EditorIoCache::default();
     }
 
     pub(super) fn resume_after_settings(&mut self) {
@@ -989,13 +1104,16 @@ impl Launcher {
     ) -> Result<Option<ResolvedLaunchAccount>> {
         if let LaunchSessionMode::Demo(name) = mode {
             return Ok(Some(ResolvedLaunchAccount::Temporary {
-                session: auth::demo_session(&name),
+                session: Box::new(auth::demo_session(&name)),
                 demo: true,
             }));
         }
         let account = self.accounts.iter().find(|account| match profile {
-            Some(profile) => account.uuid == profile || account.username == profile,
-            None => account.uuid == self.preferences.active_account,
+            Some(profile) => {
+                account.matches_key(profile)
+                    || (!account.username.is_empty() && account.username == profile)
+            }
+            None => account.matches_key(&self.preferences.active_account),
         });
         if let Some(profile) = profile
             && account.is_none()
@@ -1009,13 +1127,13 @@ impl Launcher {
             let trimmed = raw_name.trim();
             if !trimmed.is_empty() {
                 return Ok(Some(ResolvedLaunchAccount::Temporary {
-                    session: auth::offline_session(trimmed),
+                    session: Box::new(auth::offline_session(trimmed)),
                     demo: false,
                 }));
             }
         }
         Ok(account.map(|account| ResolvedLaunchAccount::Stored {
-            uuid: account.uuid.clone(),
+            uuid: account.account_key().to_owned(),
         }))
     }
 
@@ -1087,6 +1205,10 @@ impl Launcher {
         profile: Option<&str>,
         mode: LaunchSessionMode,
     ) {
+        if self.instance_downloads.contains(&instance.id) {
+            self.flash = "This instance is still downloading files.".into();
+            return;
+        }
         if self.launcher_cancel.is_some() || self.updater.download.is_some()
             || self.updater.exiting || !self.save_edit_page_settings()
         {
@@ -1149,6 +1271,11 @@ impl Launcher {
                 return;
             }
         };
+        if let ResolvedLaunchAccount::Stored { uuid: ref key } = resolved
+            && !self.check_msa_launch_preflight(ctx, &instance, target.clone(), key, &mode)
+        {
+            return;
+        }
         let root = self.store.root.clone();
         let preferences = self.settings_backup.as_ref().unwrap_or(&self.preferences);
         let mut settings = preferences.launch_settings();
@@ -1292,7 +1419,10 @@ impl Launcher {
     }
 
     pub(super) fn spawn_prepared_launch(&mut self, ctx: &Context, pending: PendingLaunch) {
-        if self.updater.download.is_some() || self.updater.exiting {
+        if self.updater.download.is_some()
+            || self.updater.exiting
+            || self.instance_downloads.contains(&pending.instance.id)
+        {
             return;
         }
         let PendingLaunch {
@@ -1309,8 +1439,16 @@ impl Launcher {
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         let cancelled = Arc::new(AtomicBool::new(false));
         self.launcher_cancel = Some(cancelled.clone());
+        let claimed_key = match &resolved {
+            ResolvedLaunchAccount::Stored { uuid } => Some(uuid.clone()),
+            ResolvedLaunchAccount::Temporary { .. } => None,
+        };
+        if let Some(ref key) = claimed_key {
+            self.account_states.entry(key.clone()).or_default().in_use = true;
+        }
         self.active_launch = Some(ActiveLaunchSession {
             instance_id: instance.id.clone(),
+            account_key: claimed_key,
             started_at: None,
             close_after_launch,
             quit_after_game_stop,
@@ -1339,7 +1477,7 @@ impl Launcher {
                         if !demo {
                             auth::attach_skin_for_username(&root, &mut session);
                         }
-                        Ok(session)
+                        Ok(*session)
                     }
                     ResolvedLaunchAccount::Stored { uuid } => auth::session(&root, &uuid),
                 };
@@ -1403,9 +1541,6 @@ impl Launcher {
     }
 
     fn events(&mut self, ctx: &Context) {
-        if !self.io_cache.is_empty() {
-            self.io_cache.prune_stale(Instant::now());
-        }
         self.drain_log();
         for _ in 0..300 {
             let Ok(event) = self.rx.try_recv() else {
@@ -1473,8 +1608,10 @@ impl Launcher {
                             .receive_component_versions(id, result);
                     }
                 }
-                Event::DownloadAllFinished(result) => {
-                    self.editor_page_state.version_page.downloading_all = false;
+                Event::DownloadAllFinished(instance_id, result) => {
+                    if !self.instance_downloads.remove(&instance_id) {
+                        continue;
+                    }
                     match result {
                         Ok(()) => self.flash = "All instance files downloaded.".into(),
                         Err(error) => self.show_error(error),
@@ -1553,7 +1690,6 @@ impl Launcher {
                         Ok(changed) => {
                             if changed || explicit_reload {
                                 self.editor_page_state.version_page.invalidate();
-                                self.io_cache.invalidate();
                                 self.reload();
                             }
                             if explicit_reload {
@@ -1695,9 +1831,9 @@ impl Launcher {
                 } => {
                     let err = if let Some(Dialog::Skins(state)) = &mut self.dialog {
                         let account = state
-                            .account_uuid
+                            .account_key
                             .as_deref()
-                            .and_then(|uuid| self.accounts.iter().find(|a| a.uuid == uuid));
+                            .and_then(|key| self.accounts.iter().find(|a| a.matches_key(key)));
                         state.on_user_imported(request_id, &username, account, result)
                     } else {
                         None
@@ -1710,7 +1846,191 @@ impl Launcher {
                         );
                     }
                 }
+                Event::MsaSkinSynced { request_id, result } => {
+                    let outcome = if let Some(Dialog::Skins(state)) = &mut self.dialog {
+                        state.on_msa_skin_synced(request_id, result)
+                    } else {
+                        None
+                    };
+                    if let Some((res, gallery_skin_name)) = outcome {
+                        match res {
+                            Ok(saved) => {
+                                if let Some(skin_name) = gallery_skin_name
+                                    && let Some(Dialog::Skins(state)) = &mut self.dialog
+                                    && let Some(saved_skin) = &saved.skin
+                                    && let Some(entry) = state.list.get_mut(&skin_name)
+                                {
+                                    entry.url = saved_skin.url.clone();
+                                    entry.cape_id = saved_skin.cape_id.clone();
+                                    entry.set_model(crate::skins::model::SkinArmModel::from_api_str(
+                                        &saved_skin.model,
+                                    ));
+                                    let _ = state.list.save();
+                                }
+                                let key = saved.account_key().to_owned();
+                                let in_use = self.account_states.get(&key).is_some_and(|s| s.in_use);
+                                self.account_states.insert(
+                                    key,
+                                    AccountRuntimeState {
+                                        state: auth::AccountState::Online,
+                                        error: None,
+                                        network_error: false,
+                                        validity: saved.validity,
+                                        in_use,
+                                    },
+                                );
+                                self.load_accounts();
+                                self.artwork.invalidate_account_faces();
+                                self.flash = "Microsoft account skin updated.".into();
+                                if let Some(Dialog::Skins(state)) = self.dialog.take()
+                                    && state.return_to_settings
+                                {
+                                    self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(Dialog::Skins(state)) = &self.dialog
+                                    && let Some(key) = &state.account_key
+                                {
+                                    let in_use =
+                                        self.account_states.get(key).is_some_and(|s| s.in_use);
+                                    if err.hard_failure {
+                                        let _ = auth::clear_msa_tokens_on_hard_failure(
+                                            &self.store.root,
+                                            key,
+                                        );
+                                        self.account_states.insert(
+                                            key.clone(),
+                                            AccountRuntimeState {
+                                                state: auth::AccountState::Expired,
+                                                error: Some(err.message.clone()),
+                                                network_error: err.network_error,
+                                                validity: auth::Validity::None,
+                                                in_use,
+                                            },
+                                        );
+                                        self.load_accounts();
+                                    } else {
+                                        let st = if err.network_error {
+                                            auth::AccountState::Offline
+                                        } else {
+                                            auth::AccountState::Errored
+                                        };
+                                        let validity = self
+                                            .account_states
+                                            .get(key)
+                                            .map_or(auth::Validity::None, |s| s.validity);
+                                        self.account_states.insert(
+                                            key.clone(),
+                                            AccountRuntimeState {
+                                                state: st,
+                                                error: Some(err.message.clone()),
+                                                network_error: err.network_error,
+                                                validity,
+                                                in_use,
+                                            },
+                                        );
+                                    }
+                                }
+                                self.show_error_box(
+                                    "Skin Upload",
+                                    MessageBoxIcon::Warning,
+                                    err.message,
+                                );
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Event::CapeImageDownloaded {
+                    account_key,
+                    cape_id,
+                    path,
+                    image,
+                } => {
+                    if let Some(Dialog::Skins(state)) = &mut self.dialog
+                        && state.account_key.as_deref() == Some(account_key.as_str())
+                    {
+                        state.on_cape_downloaded(&cape_id, path, image);
+                    }
+                    ctx.request_repaint();
+                }
+                Event::MsaLoginProgress {
+                    branch_id,
+                    progress,
+                } => {
+                    if let Some(login) = &mut self.msa_login {
+                        login.on_progress(ctx, branch_id, progress);
+                    }
+                    ctx.request_repaint();
+                }
+                Event::MsaLoginFinished { branch_id, outcome } => {
+                    if let Some(login) = &mut self.msa_login {
+                        login.on_finished(branch_id, outcome);
+                    }
+                    ctx.request_repaint();
+                }
+                Event::AccountRefreshFinished { key, outcome } => {
+                    self.account_refresh.on_finished(&key, Instant::now());
+                    self.apply_account_refresh_outcome(ctx, &key, outcome);
+                    ctx.request_repaint();
+                }
+                Event::ProfileNameChecked {
+                    request_id,
+                    name,
+                    result,
+                } => {
+                    if let Some(Dialog::ProfileSetup(state)) = &mut self.dialog {
+                        state.on_name_checked(request_id, &name, result);
+                    }
+                    ctx.request_repaint();
+                }
+                Event::ProfileSetupFinished { request_id, result } => {
+                    let completed = if let Some(Dialog::ProfileSetup(state)) = &mut self.dialog {
+                        state.on_profile_created(request_id, result)
+                    } else {
+                        None
+                    };
+                    if let Some(acct) = completed
+                        && let Some(Dialog::ProfileSetup(mut state)) = self.dialog.take()
+                    {
+                        match auth::upsert_msa(&self.store.root, acct) {
+                            Ok(saved) => {
+                                self.load_accounts();
+                                self.artwork.invalidate_account_faces();
+                                let key = saved.account_key().to_owned();
+                                self.account_states.insert(
+                                    key.clone(),
+                                    AccountRuntimeState {
+                                        state: auth::AccountState::Online,
+                                        error: None,
+                                        network_error: false,
+                                        validity: saved.validity,
+                                        in_use: false,
+                                    },
+                                );
+                                self.flash = format!("Created profile {}.", saved.username);
+                                if let Some((inst, target)) = state.resume.take() {
+                                    self.launch_with_target(ctx, inst, target, Some(&key));
+                                }
+                            }
+                            Err(err) => self.show_error(err),
+                        }
+                    }
+                    ctx.request_repaint();
+                }
                 Event::GameProcess(instance, state) => match state {
+                    GameProcessState::Preparing(message) => {
+                        if self.active_launch.as_ref().is_some_and(|session| {
+                            session.instance_id == instance && session.started_at.is_none()
+                        }) && self
+                            .launcher_cancel
+                            .as_ref()
+                            .is_some_and(|flag| !flag.load(Ordering::Relaxed))
+                        {
+                            self.flash = message;
+                        }
+                    }
                     GameProcessState::Started => {
                         self.instance_badges
                             .insert(instance.clone(), TileBadge::Running);
@@ -1719,6 +2039,7 @@ impl Launcher {
                         if let Some(session) = &mut self.active_launch
                             && session.instance_id == instance
                         {
+                            self.flash.clear();
                             session.started_at = Some(Instant::now());
                             record_started = session.record_game_time;
                             let console_open = matches!(
@@ -1769,6 +2090,12 @@ impl Launcher {
                         .active_launch
                         .take()
                         .filter(|session| session.instance_id == instance);
+                    if let Some(ref session) = active
+                        && let Some(ref key) = session.account_key
+                        && let Some(state) = self.account_states.get_mut(key)
+                    {
+                        state.in_use = false;
+                    }
                     if let Some(ref session) = active
                         && session.record_game_time
                         && let Some(started_at) = session.started_at
@@ -1889,16 +2216,46 @@ impl Launcher {
 
     pub(super) fn open_skin_manager(
         &mut self,
-        account_uuid: Option<String>,
+        account_key: Option<String>,
         return_to_settings: bool,
     ) {
         let skins_dir = self.configured_folder(&self.preferences.skins_folder, "skins");
-        let account = account_uuid
+        let account = account_key
             .as_deref()
-            .and_then(|uuid| self.accounts.iter().find(|a| a.uuid == uuid))
+            .and_then(|key| self.accounts.iter().find(|a| a.matches_key(key)))
             .cloned();
         match SkinManageState::open(skins_dir, account.as_ref(), return_to_settings) {
-            Ok(state) => self.dialog = Some(Dialog::Skins(Box::new(state))),
+            Ok(state) => {
+                if let Some(key) = state.account_key.clone() {
+                    let missing_capes: Vec<(String, String)> = state
+                        .capes
+                        .iter()
+                        .filter(|c| c.image.is_none() && !c.url.trim().is_empty())
+                        .map(|c| (c.id.clone(), c.url.clone()))
+                        .collect();
+                    if !missing_capes.is_empty() {
+                        let capes_dir = state.list.capes_dir();
+                        let tx = self.tx.clone();
+                        thread::spawn(move || {
+                            for (cape_id, url) in missing_capes {
+                                let cape_file = crate::system::auth::cape_cache_filename(&cape_id);
+                                let dest = capes_dir.join(cape_file);
+                                if let Ok(image) =
+                                    crate::skins::requests::download_cape_to_path(&url, &dest)
+                                {
+                                    let _ = tx.send(Event::CapeImageDownloaded {
+                                        account_key: key.clone(),
+                                        cape_id,
+                                        path: dest,
+                                        image,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
+                self.dialog = Some(Dialog::Skins(Box::new(state)));
+            }
             Err(error) => self.show_error(error.context("Opening Skin Manager")),
         }
     }
@@ -2012,7 +2369,7 @@ impl Launcher {
                         .chain([ShortcutDestination::Other])
                         .collect();
                         let default = self.accounts.iter()
-                            .position(|account| account.uuid == self.preferences.active_account);
+                            .position(|account| account.matches_key(&self.preferences.active_account));
                         let mut form = ShortcutDraft::new(instance.icon.clone(), destinations, default);
                         if let Ok(game) = instance.checked_game_dir() {
                             form.scan_worlds(ctx, game);
@@ -2265,6 +2622,8 @@ impl Launcher {
     fn shell_busy(&self) -> bool {
         self.setup_wizard.is_some()
             || self.dialog.is_some()
+            || self.msa_login.is_some()
+            || self.launch_refresh_wait.is_some()
             || self.error.is_some()
             || self.modpack_install.is_some()
             || self.updater.download.is_some()
@@ -2285,10 +2644,14 @@ impl Launcher {
             Action::New | Action::Settings | Action::Accounts | Action::Restore => true,
             Action::Kill => self.launcher_cancel.is_some(),
             Action::Launch => {
-                self.selected_instance().is_some() && self.launcher_cancel.is_none()
+                self.launcher_cancel.is_none()
+                    && self
+                        .selected_instance()
+                        .is_some_and(|instance| !self.instance_downloads.contains(&instance.id))
             }
             Action::Delete => {
-                self.selected_instance().is_some()
+                self.selected_instance()
+                    .is_some_and(|instance| !self.instance_downloads.contains(&instance.id))
                     && !self
                         .resource_browser
                         .as_ref()
@@ -2590,7 +2953,12 @@ impl Launcher {
         let accounts: Vec<Account> = self.accounts.clone();
 
         for (idx, account) in accounts.iter().enumerate() {
-            let is_active = active == account.uuid;
+            let is_active = account.matches_key(&active);
+            let state = self.account_runtime_state(account);
+            let mut label = account.display_name(state);
+            if self.account_in_use(account) {
+                label.push_str(" (in use)");
+            }
             let shortcut = format!("Ctrl+{}", idx + 1);
             let face_tex = self.artwork.account_face(&ctx, &skins_dir, account);
             let resp = self.account_menu_item_with_icon(
@@ -2598,11 +2966,11 @@ impl Launcher {
                 Some("steve"),
                 face_tex,
                 is_active,
-                &account.username,
+                &label,
                 &shortcut,
             );
             if resp.clicked() {
-                changed_account = Some(account.uuid.clone());
+                changed_account = Some(account.account_key().to_owned());
                 ui.close_menu();
             }
         }
@@ -2635,6 +3003,26 @@ impl Launcher {
         );
         if resp.clicked() {
             self.act(ui.ctx(), Action::Accounts);
+            ui.close_menu();
+        }
+        let active_acct = self
+            .accounts
+            .iter()
+            .find(|acc| acc.matches_key(&self.preferences.active_account))
+            .cloned();
+        let skins_enabled = !active_acct.as_ref().is_some_and(|acc| {
+            self.account_in_use(acc)
+                || (acc.account_type == auth::AccountType::Msa
+                    && self.account_runtime_state(acc) == auth::AccountState::Working)
+        });
+        let skins_resp = ui
+            .add_enabled_ui(skins_enabled, |ui| {
+                self.account_menu_item(ui, Some("steve"), false, "Manage Skins...", "")
+            })
+            .inner;
+        if skins_resp.clicked() && skins_enabled {
+            let key = active_acct.map(|acc| acc.account_key().to_owned());
+            self.open_skin_manager(key, false);
             ui.close_menu();
         }
     }
@@ -2846,21 +3234,25 @@ impl Launcher {
                         let account = self
                             .accounts
                             .iter()
-                            .find(|account| account.uuid == self.preferences.active_account)
+                            .find(|account| account.matches_key(&self.preferences.active_account))
                             .cloned();
                         let skins_dir = self.configured_folder(&self.preferences.skins_folder, "skins");
                         let face_tex = account
                             .as_ref()
                             .and_then(|acc| self.artwork.account_face(ui.ctx(), &skins_dir, acc));
-                        let (icon, label) = account.as_ref().map_or(("noaccount", "Accounts"), |account| {
-                            ("steve", account.username.as_str())
-                        });
+                        let (icon, label_owned) = account.as_ref().map_or(
+                            ("noaccount", "Accounts".to_owned()),
+                            |account| {
+                                let state = self.account_runtime_state(account);
+                                ("steve", account.display_name(state))
+                            },
+                        );
                         let accounts = top_dropdown_button_with_icon(
                             ui,
                             &self.artwork,
                             icon,
                             face_tex,
-                            label,
+                            &label_owned,
                         );
                         accounts.context_menu(|ui| self.toolbar_context_menu(ui));
                         toolbar_menu(ui, "toolbar-accounts", &accounts, |ui| {
@@ -3333,10 +3725,15 @@ impl Launcher {
             let ctx = ui.ctx().clone();
             ui.menu_button("Launch As", |ui| {
                 for account in accounts {
-                    let is_active = active == account.uuid;
+                    let is_active = account.matches_key(&active);
+                    let state = self.account_runtime_state(&account);
+                    let label = account.display_name(state);
                     let face_tex = self.artwork.account_face(&ctx, &skins_dir, &account);
-                    if self.account_menu_item_with_icon(ui, Some("steve"), face_tex, is_active, &account.username, "").clicked() {
-                        launch_target_profile = Some(account.uuid);
+                    if self
+                        .account_menu_item_with_icon(ui, Some("steve"), face_tex, is_active, &label, "")
+                        .clicked()
+                    {
+                        launch_target_profile = Some(account.account_key().to_owned());
                         ui.close_menu();
                     }
                 }
@@ -4121,16 +4518,24 @@ impl Launcher {
             return;
         }
         self.sync_os_adaptive_theme(ctx);
+        self.sync_default_window_size(ctx);
         self.process_forwarded_startup(ctx);
         self.events(ctx);
         if self.updater.exiting {
             return;
         }
+        self.pump_account_refresh(ctx);
         if self.setup_wizard.is_some() {
             match self.show_setup_wizard(ctx) {
-                WizardOutcome::Active => self.show_error_dialog(ctx),
+                WizardOutcome::Active => {
+                    self.show_msa_login_dialog(ctx);
+                    self.show_error_dialog(ctx);
+                }
                 WizardOutcome::Completed => self.finish_setup_wizard(ctx, true),
-                WizardOutcome::Dismissed => self.finish_setup_wizard(ctx, false),
+                WizardOutcome::Dismissed => {
+                    self.msa_login = None;
+                    self.finish_setup_wizard(ctx, false);
+                }
             }
             return;
         }
@@ -4244,6 +4649,8 @@ impl Launcher {
             });
         self.shortcuts(ctx);
         let error_shown = self.show_dialog(ctx);
+        self.show_msa_login_dialog(ctx);
+        self.show_launch_refresh_wait(ctx);
         self.show_modpack_install(ctx);
         if !error_shown {
             self.show_error_dialog(ctx);
@@ -4255,6 +4662,602 @@ impl Launcher {
             && (!self.queued_imports.is_empty() || self.pending_instance_editor.is_some())
         {
             ctx.request_repaint();
+        }
+    }
+
+    pub(in crate::ui) fn start_msa_login(
+        &mut self,
+        ctx: &Context,
+        client_id: String,
+        origin: msa_login_dialog::MsaLoginContext,
+    ) {
+        let tx = self.tx.clone();
+        let http = self.preferences.http_config();
+        let next_id = &mut self.request_id;
+        let dialog = msa_login_dialog::MsaLoginDialog::start(
+            ctx,
+            &self.store.root,
+            http,
+            client_id,
+            origin,
+            &tx,
+            || {
+                *next_id = next_id.wrapping_add(1);
+                *next_id
+            },
+        );
+        self.msa_login = Some(dialog);
+        ctx.request_repaint();
+    }
+
+    fn show_msa_login_dialog(&mut self, ctx: &Context) {
+        let Some(mut login) = self.msa_login.take() else {
+            return;
+        };
+        let mut result = msa_login_dialog::MsaLoginResult::Active;
+        if self.preferences.detach_dialogs {
+            let vp_id = egui::ViewportId::from_hash_of("msa-login-dialog");
+            let builder = egui::ViewportBuilder::default()
+                .with_title("Add Microsoft Account")
+                .with_inner_size([460.0, 480.0])
+                .with_min_inner_size([440.0, 460.0])
+                .with_resizable(true);
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+                let close_requested = vp_ctx.input(|i| i.viewport().close_requested());
+                let escape_requested = self.error.is_none()
+                    && !vp_ctx.memory(|m| m.any_popup_open() || m.top_modal_layer().is_some())
+                    && vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                if close_requested || escape_requested {
+                    login.cancel();
+                    result = msa_login_dialog::MsaLoginResult::Cancelled;
+                    return;
+                }
+                let style = vp_ctx.style();
+                egui::TopBottomPanel::bottom("msa-login-footer")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(style.visuals.window_fill)
+                            .inner_margin(Margin {
+                                left: 16,
+                                right: 16,
+                                top: 6,
+                                bottom: 14,
+                            }),
+                    )
+                    .show_separator_line(false)
+                    .show(vp_ctx, |ui| {
+                        if self.error.is_some() {
+                            ui.disable();
+                        }
+                        result = login.show_footer(ui);
+                    });
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(&style)
+                            .fill(style.visuals.window_fill)
+                            .inner_margin(Margin {
+                                left: 16,
+                                right: 16,
+                                top: 14,
+                                bottom: 4,
+                            }),
+                    )
+                    .show(vp_ctx, |ui| {
+                        if self.error.is_some() {
+                            ui.disable();
+                        }
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                login.show_body(ui);
+                            });
+                    });
+                if !matches!(result, msa_login_dialog::MsaLoginResult::Active) {
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        } else {
+            let backdrop = if ctx.style().visuals.dark_mode {
+                Color32::from_black_alpha(180)
+            } else {
+                Color32::from_black_alpha(110)
+            };
+            let available = ctx.screen_rect().size();
+            let width = (available.x - 40.0).clamp(280.0, 460.0);
+            let modal_frame = egui::Frame::new()
+                .fill(ctx.style().visuals.window_fill)
+                .stroke(ctx.style().visuals.window_stroke)
+                .corner_radius(8)
+                .inner_margin(Margin::same(16));
+            let modal = egui::Modal::new(Id::new("msa-login-dialog"))
+                .area(egui::Modal::default_area(Id::new("msa-login-dialog")).constrain(true))
+                .backdrop_color(backdrop)
+                .frame(modal_frame)
+                .show(ctx, |ui| {
+                    ui.set_width(width);
+                    ui.set_max_width(width);
+                    if self.error.is_some() {
+                        ui.disable();
+                    }
+                    ui.heading("Add Microsoft Account");
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height((available.y - 120.0).max(200.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            login.show_body(ui);
+                        });
+                    ui.add_space(8.0);
+                    result = login.show_footer(ui);
+                });
+            if matches!(result, msa_login_dialog::MsaLoginResult::Active)
+                && self.error.is_none()
+                && dialog_escape(ctx, &modal)
+            {
+                login.cancel();
+                result = msa_login_dialog::MsaLoginResult::Cancelled;
+            }
+        }
+        match result {
+            msa_login_dialog::MsaLoginResult::Active => {
+                self.msa_login = Some(login);
+            }
+            msa_login_dialog::MsaLoginResult::Cancelled => {
+                if matches!(login.origin, msa_login_dialog::MsaLoginContext::ReauthAndLaunch) {
+                    self.pending_reauth_launch = None;
+                    self.flash = "Sign-in cancelled.".into();
+                }
+            }
+            msa_login_dialog::MsaLoginResult::Succeeded(account) => {
+                self.finish_msa_login(ctx, login.origin, *account);
+            }
+        }
+    }
+
+    fn finish_msa_login(
+        &mut self,
+        ctx: &Context,
+        origin: msa_login_dialog::MsaLoginContext,
+        account: Account,
+    ) {
+        match auth::upsert_msa(&self.store.root, account) {
+            Ok(saved) => {
+                self.account_states.insert(
+                    saved.account_key().to_owned(),
+                    AccountRuntimeState {
+                        state: auth::AccountState::Online,
+                        error: None,
+                        network_error: false,
+                        validity: saved.validity,
+                        in_use: false,
+                    },
+                );
+                if matches!(origin, msa_login_dialog::MsaLoginContext::SetupWizard) {
+                    self.preferences.active_account = saved.account_key().to_owned();
+                } else if self.preferences.active_account.trim().is_empty()
+                    || self.accounts.len() == 1
+                {
+                    self.set_active_account(saved.account_key().to_owned());
+                }
+                self.load_accounts();
+                self.artwork.invalidate_account_faces();
+                self.selected_account_idx = self
+                    .accounts
+                    .iter()
+                    .position(|a| a.matches_key(saved.account_key()));
+                let name = if saved.username.trim().is_empty() {
+                    saved.display_name(auth::AccountState::Online)
+                } else {
+                    saved.username.clone()
+                };
+                self.flash = format!("Signed in as {name}.");
+                match origin {
+                    msa_login_dialog::MsaLoginContext::SetupWizard => {
+                        if let Some(wizard) = &mut self.setup_wizard
+                            && matches!(wizard.advance(), WizardOutcome::Completed)
+                        {
+                            self.finish_setup_wizard(ctx, true);
+                        }
+                    }
+                    msa_login_dialog::MsaLoginContext::ReauthAndLaunch => {
+                        if let Some((instance, target)) = self.pending_reauth_launch.take() {
+                            self.launch_with_target(ctx, instance, target, Some(saved.account_key()));
+                        }
+                    }
+                    msa_login_dialog::MsaLoginContext::SettingsAccounts => {}
+                }
+            }
+            Err(err) => {
+                if matches!(origin, msa_login_dialog::MsaLoginContext::ReauthAndLaunch) {
+                    self.pending_reauth_launch = None;
+                }
+                self.show_error(err);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn now_unix_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    }
+
+    fn check_msa_launch_preflight(
+        &mut self,
+        ctx: &Context,
+        instance: &Instance,
+        target: Option<LaunchTarget>,
+        key: &str,
+        mode: &LaunchSessionMode,
+    ) -> bool {
+        let Some(account) = self.accounts.iter().find(|a| a.matches_key(key)).cloned() else {
+            return true;
+        };
+        if account.account_type == auth::AccountType::Offline {
+            return true;
+        }
+        if let LaunchSessionMode::Offline(ref offline_arg) = *mode {
+            if offline_arg.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                self.open_choose_offline_name(instance.clone(), target, &account);
+                return false;
+            }
+            return true;
+        }
+        if !matches!(mode, LaunchSessionMode::Normal) {
+            return true;
+        }
+
+        let runtime = self
+            .account_states
+            .get(account.account_key())
+            .cloned()
+            .unwrap_or_default();
+        let now_unix = Self::now_unix_secs();
+        let mut check = account.clone();
+        check.validity = runtime.validity;
+
+        if runtime.state == auth::AccountState::Working
+            || check.should_refresh(now_unix, runtime.in_use)
+        {
+            if let Some(client_id) = crate::build_config::msa_client_id(Some(
+                &self.preferences.msa_client_id_override,
+            )) {
+                let cancel = Arc::new(AtomicBool::new(false));
+                if runtime.state != auth::AccountState::Working {
+                    self.spawn_account_refresh(ctx, account.clone(), client_id, cancel.clone());
+                }
+                self.launch_refresh_wait = Some(PendingRefreshLaunch {
+                    account_key: account.account_key().to_owned(),
+                    instance: instance.clone(),
+                    target,
+                    cancel,
+                });
+                return false;
+            }
+            if runtime.state == auth::AccountState::Offline {
+                self.open_choose_offline_name(instance.clone(), target, &account);
+                return false;
+            }
+            self.account_states.insert(
+                account.account_key().to_owned(),
+                AccountRuntimeState {
+                    state: auth::AccountState::Disabled,
+                    error: Some(
+                        "No Microsoft Authentication Client ID is configured.".to_owned(),
+                    ),
+                    network_error: false,
+                    validity: auth::Validity::None,
+                    in_use: runtime.in_use,
+                },
+            );
+            self.open_message_box(
+                MessageBoxSpec::information(
+                    "msa-launch-missing-client-id",
+                    "No Client ID configured",
+                    "This Microsoft account needs to refresh its session, but no Microsoft Authentication Client ID is configured.\nClick OK to open Settings -> Services -> Microsoft Authentication.",
+                )
+                .with_buttons([MessageButton::ok(), MessageButton::cancel()])
+                .with_default("ok"),
+                MessageContinuation::OpenServicesSettings,
+            );
+            return false;
+        }
+
+        self.finish_msa_launch_checks(ctx, instance.clone(), target, &account, &runtime)
+    }
+
+    fn finish_msa_launch_checks(
+        &mut self,
+        _ctx: &Context,
+        instance: Instance,
+        target: Option<LaunchTarget>,
+        account: &Account,
+        runtime: &AccountRuntimeState,
+    ) -> bool {
+        let now_unix = Self::now_unix_secs();
+        let token_usable = runtime.validity == auth::Validity::Certain
+            && account
+                .yggdrasil_token
+                .as_ref()
+                .is_some_and(|t| {
+                    !t.token.trim().is_empty() && (t.not_after <= 0 || t.not_after > now_unix)
+                });
+        match runtime.state {
+            auth::AccountState::Offline => {
+                self.open_choose_offline_name(instance, target, account);
+                false
+            }
+            auth::AccountState::Expired
+            | auth::AccountState::Errored
+            | auth::AccountState::Disabled
+            | auth::AccountState::Gone
+            | auth::AccountState::Unchecked => {
+                let reason = runtime
+                    .error
+                    .as_deref()
+                    .filter(|e| !e.trim().is_empty())
+                    .unwrap_or("Your Microsoft account session is not authenticated.");
+                let spec = MessageBoxSpec::warning(
+                    "msa-reauth-prompt",
+                    "Account Needs Re-Authentication",
+                    format!("{reason}\n\nWould you like to sign in with Microsoft again now?"),
+                )
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("yes");
+                self.open_message_box(
+                    spec,
+                    MessageContinuation::ReauthMsaAndLaunch(Box::new((instance, target))),
+                );
+                false
+            }
+            auth::AccountState::Online | auth::AccountState::Working if !token_usable => {
+                let spec = MessageBoxSpec::warning(
+                    "msa-reauth-prompt",
+                    "Account Needs Re-Authentication",
+                    "Your Microsoft account session is missing a valid Minecraft token.\n\nWould you like to sign in with Microsoft again now?",
+                )
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("yes");
+                self.open_message_box(
+                    spec,
+                    MessageContinuation::ReauthMsaAndLaunch(Box::new((instance, target))),
+                );
+                false
+            }
+            auth::AccountState::Online | auth::AccountState::Working => {
+                if !account.owns_minecraft() {
+                    if minecraft::supports_demo(&instance.version) {
+                        let spec = MessageBoxSpec::information(
+                            "msa-demo-offer",
+                            "Minecraft Not Owned",
+                            "This Microsoft account does not own Minecraft: Java Edition.\n\nWould you like to launch in Demo mode instead?",
+                        )
+                        .with_buttons([MessageButton::yes(), MessageButton::no()])
+                        .with_default("yes");
+                        self.open_message_box(spec, MessageContinuation::OfferDemoLaunch(instance));
+                    } else {
+                        self.show_error_box(
+                            "Minecraft Not Owned",
+                            MessageBoxIcon::Information,
+                            "This Microsoft account does not own Minecraft: Java Edition, and this version does not support Demo mode.",
+                        );
+                    }
+                    false
+                } else if !account.has_profile() {
+                    self.dialog = Some(Dialog::ProfileSetup(Box::new(
+                        profile_setup_dialog::ProfileSetupState::new(
+                            account.clone(),
+                            Some((instance, target)),
+                        ),
+                    )));
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    fn open_choose_offline_name(
+        &mut self,
+        instance: Instance,
+        target: Option<LaunchTarget>,
+        account: &Account,
+    ) {
+        let name = if !account.username.trim().is_empty() {
+            account.username.clone()
+        } else if !self.preferences.last_offline_player_name.trim().is_empty() {
+            self.preferences.last_offline_player_name.clone()
+        } else {
+            "Player".into()
+        };
+        self.dialog = Some(Dialog::ChooseOfflineName(Box::new(OfflineLaunchDraft {
+            instance,
+            target,
+            name,
+            allow_invalid: false,
+            focus: true,
+        })));
+    }
+
+    fn pump_account_refresh(&mut self, ctx: &Context) {
+        let now = Instant::now();
+        let now_unix = Self::now_unix_secs();
+        self.account_refresh.tick_hourly(
+            now,
+            &self.accounts,
+            &self.preferences.active_account,
+            &self.account_states,
+            now_unix,
+        );
+        while let Some(key) =
+            self.account_refresh
+                .pop_ready(now, &self.accounts, &self.account_states, now_unix)
+        {
+            let Some(account) = self.accounts.iter().find(|a| a.matches_key(&key)).cloned() else {
+                self.account_refresh.on_finished(&key, now);
+                continue;
+            };
+            let Some(client_id) = crate::build_config::msa_client_id(Some(
+                &self.preferences.msa_client_id_override,
+            )) else {
+                self.account_refresh.on_finished(&key, now);
+                continue;
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.spawn_account_refresh(ctx, account, client_id, cancel);
+            break;
+        }
+    }
+
+    fn spawn_account_refresh(
+        &mut self,
+        ctx: &Context,
+        account: Account,
+        client_id: String,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let key = account.account_key().to_owned();
+        self.account_refresh.claim_active(&key, cancel.clone());
+        if let Some(st) = self.account_states.get_mut(&key) {
+            st.state = auth::AccountState::Working;
+        }
+        let root = self.store.root.clone();
+        let http = self.preferences.http_config();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let outcome = crate::system::msa::execute_auth_flow(
+                &root,
+                &http,
+                &client_id,
+                crate::system::msa::MsaFlowAction::Refresh(Box::new(account)),
+                &cancel,
+                |_| {},
+            );
+            let _ = tx.send(Event::AccountRefreshFinished { key, outcome });
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply_account_refresh_outcome(
+        &mut self,
+        ctx: &Context,
+        key: &str,
+        outcome: crate::system::msa::AuthFlowOutcome,
+    ) {
+        match outcome.state {
+            auth::AccountState::Online => {
+                let _ = auth::upsert_msa(&self.store.root, outcome.account.clone());
+                self.account_states.insert(
+                    key.to_owned(),
+                    AccountRuntimeState {
+                        state: auth::AccountState::Online,
+                        error: None,
+                        network_error: false,
+                        validity: outcome.account.validity,
+                        in_use: self.account_states.get(key).is_some_and(|s| s.in_use),
+                    },
+                );
+                self.load_accounts();
+                self.artwork.invalidate_account_faces();
+            }
+            auth::AccountState::Expired => {
+                let _ = auth::clear_msa_tokens_on_hard_failure(&self.store.root, key);
+                self.account_states.insert(
+                    key.to_owned(),
+                    AccountRuntimeState {
+                        state: auth::AccountState::Expired,
+                        error: outcome.error,
+                        network_error: outcome.network_error,
+                        validity: auth::Validity::None,
+                        in_use: self.account_states.get(key).is_some_and(|s| s.in_use),
+                    },
+                );
+                self.load_accounts();
+            }
+            other => {
+                let existing_validity = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.matches_key(key))
+                    .map_or(auth::Validity::None, |a| a.validity);
+                self.account_states.insert(
+                    key.to_owned(),
+                    AccountRuntimeState {
+                        state: other,
+                        error: outcome.error,
+                        network_error: outcome.network_error,
+                        validity: existing_validity,
+                        in_use: self.account_states.get(key).is_some_and(|s| s.in_use),
+                    },
+                );
+            }
+        }
+
+        if self
+            .launch_refresh_wait
+            .as_ref()
+            .is_some_and(|wait| wait.account_key == key)
+        {
+            let wait = self.launch_refresh_wait.take().unwrap();
+            if !wait.cancel.load(Ordering::Relaxed)
+                && let Some(acct) = self.accounts.iter().find(|a| a.matches_key(key)).cloned()
+            {
+                let runtime = self.account_states.get(key).cloned().unwrap_or_default();
+                if self.finish_msa_launch_checks(
+                    ctx,
+                    wait.instance.clone(),
+                    wait.target.clone(),
+                    &acct,
+                    &runtime,
+                ) {
+                    self.launch_with_target(ctx, wait.instance, wait.target, Some(key));
+                }
+            }
+        }
+    }
+
+    fn show_launch_refresh_wait(&mut self, ctx: &Context) {
+        let Some(wait) = self.launch_refresh_wait.take() else {
+            return;
+        };
+        let mut aborted = false;
+        let backdrop = if ctx.style().visuals.dark_mode {
+            Color32::from_black_alpha(180)
+        } else {
+            Color32::from_black_alpha(110)
+        };
+        let modal = egui::Modal::new(Id::new("launch-refresh-wait"))
+            .backdrop_color(backdrop)
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.heading("Refreshing Account");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Updating Microsoft account session...");
+                });
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new("Abort").min_size(vec2(78.0, 24.0)))
+                        .clicked()
+                    {
+                        aborted = true;
+                    }
+                });
+            });
+        if !aborted && dialog_escape(ctx, &modal) {
+            aborted = true;
+        }
+        if aborted {
+            wait.cancel.store(true, Ordering::Relaxed);
+            self.account_refresh.cancel_active(&wait.account_key);
+            self.flash = "Launch aborted.".into();
+        } else {
+            self.launch_refresh_wait = Some(wait);
         }
     }
 

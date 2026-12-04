@@ -449,7 +449,6 @@ pub(in crate::ui) struct ResourceBrowserFilters {
     pub(in crate::ui) exclude_disclosures: Vec<String>,
     pub(in crate::ui) open_source: bool,
     pub(in crate::ui) hide_installed: bool,
-    pub(in crate::ui) override_loaders: bool,
 }
 
 impl ResourceBrowserFilters {
@@ -480,7 +479,6 @@ impl ResourceBrowserFilters {
             exclude_disclosures: Vec::new(),
             open_source: false,
             hide_installed: false,
-            override_loaders,
         }
     }
 
@@ -1134,10 +1132,8 @@ impl ResourceBrowserModal {
         tx: &mpsc::Sender<super::Event>,
         artwork: &mut super::Artwork,
         root: &Path,
-        override_loaders_pref: &mut bool,
         mod_dependencies_disabled: bool,
     ) -> BrowserAction {
-        let _ = override_loaders_pref;
         let mut action = BrowserAction::KeepOpen;
         let screen = ctx.screen_rect().size();
         let dlg_w = (screen.x * 0.88).clamp(760.0, 1080.0);
@@ -1579,12 +1575,16 @@ impl ResourceBrowserModal {
                 split_h,
                 Margin::same(1),
                 |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     if !query_changed {
                         let projects_snapshot = self.projects.clone();
+                        let mut row_idx = 0_usize;
                         for proj in projects_snapshot {
                             if !self.project_passes_local_filters(&proj) {
                                 continue;
                             }
+                            let alternate_row = row_idx % 2 == 1;
+                            row_idx += 1;
                             visible_projects.push(proj.clone());
                             let selected = self
                                 .selection
@@ -1614,6 +1614,7 @@ impl ResourceBrowserModal {
                                     .with_installed(installed)
                                     .with_multiline_description(true)
                                     .with_sharp_selection(true)
+                                    .with_alternate_row(alternate_row)
                                     .show_interactive(ui)
                                 })
                                 .inner;
@@ -4165,7 +4166,6 @@ mod resource_browser_tests {
         ];
 
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 700.0));
-        let mut override_loaders = false;
         let mut sim_time = 1.0_f64;
         let mut render = |browser: &mut ResourceBrowserModal, events: Vec<egui::Event>| {
             sim_time += 0.05;
@@ -4177,7 +4177,7 @@ mod resource_browser_tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let _ = browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                    let _ = browser.show(ctx, &tx, &mut artwork, root.path(), false);
                 },
             );
             let modal_rect = egui::AreaState::load(&ctx, Id::new("resource_download_modal"))
@@ -4599,7 +4599,6 @@ mod resource_browser_tests {
             let ctx_s = Context::default();
             ctx_s.all_styles_mut(|s| s.animation_time = 0.0);
             let mut art_s = super::super::Artwork::new(&ctx_s);
-            let mut override_loaders = false;
             let mut b = make_browser(kind);
             let mut out0 = None;
             for _ in 0..2 {
@@ -4609,7 +4608,7 @@ mod resource_browser_tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        let _ = b.show(ctx, &tx, &mut art_s, root.path(), &mut override_loaders, false);
+                        let _ = b.show(ctx, &tx, &mut art_s, root.path(), false);
                     },
                 ));
             }
@@ -4623,7 +4622,7 @@ mod resource_browser_tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        let _ = b.show(ctx, &tx, &mut art_s, root.path(), &mut override_loaders, false);
+                        let _ = b.show(ctx, &tx, &mut art_s, root.path(), false);
                     },
                 );
                 let r_n = egui::AreaState::load(&ctx_s, Id::new("resource_download_modal")).unwrap().rect();
@@ -4646,7 +4645,6 @@ mod resource_browser_tests {
         let ctx_c = Context::default();
         ctx_c.all_styles_mut(|s| s.animation_time = 0.0);
         let mut art_c = super::super::Artwork::new(&ctx_c);
-        let mut override_loaders = false;
         let mut ch_browser = ResourceBrowserModal::new_download(
             ResourceKind::Mods,
             root.path().join("mods"),
@@ -4689,7 +4687,7 @@ mod resource_browser_tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let _ = ch_browser.show(ctx, &tx, &mut art_c, root.path(), &mut override_loaders, false);
+                    let _ = ch_browser.show(ctx, &tx, &mut art_c, root.path(), false);
                 },
             );
             ch_rects.push(egui::AreaState::load(&ctx_c, Id::new("resource_download_modal")).unwrap().rect());
@@ -4727,7 +4725,7 @@ mod resource_browser_tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let _ = ch_browser.show(ctx, &tx, &mut art_c, root.path(), &mut override_loaders, false);
+                    let _ = ch_browser.show(ctx, &tx, &mut art_c, root.path(), false);
                 },
             );
             let r = egui::AreaState::load(&ctx_c, Id::new("resource_download_modal")).unwrap().rect();
@@ -4971,7 +4969,6 @@ mod resource_browser_tests {
         // UI Change Version button must stay disabled when third-party download URL is missing.
         ctx.all_styles_mut(|s| s.animation_time = 0.0);
         let mut artwork = super::super::Artwork::new(&ctx);
-        let mut override_loaders = false;
         let mut ch_browser = ResourceBrowserModal::new_download(
             ResourceKind::Mods,
             mods_dir.clone(),
@@ -5044,7 +5041,7 @@ mod resource_browser_tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let _ = ch_browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                    let _ = ch_browser.show(ctx, &tx, &mut artwork, root.path(), false);
                 },
             );
         }
@@ -5067,7 +5064,7 @@ mod resource_browser_tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let _ = ch_browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                    let _ = ch_browser.show(ctx, &tx, &mut artwork, root.path(), false);
                 },
             );
         }
@@ -5288,7 +5285,6 @@ mod resource_browser_tests {
         });
 
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 700.0));
-        let mut override_loaders = false;
         let mut out = egui::FullOutput::default();
         for _ in 0..2 {
             out = ctx.run(
@@ -5297,14 +5293,13 @@ mod resource_browser_tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let _ = browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                    let _ = browser.show(ctx, &tx, &mut artwork, root.path(), false);
                 },
             );
         }
 
         let click_at = |browser: &mut ResourceBrowserModal,
                         artwork: &mut super::super::Artwork,
-                        override_loaders: &mut bool,
                         pos: egui::Pos2| {
             let mut opened = Vec::new();
             for pressed in [true, false] {
@@ -5323,7 +5318,7 @@ mod resource_browser_tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        let _ = browser.show(ctx, &tx, artwork, root.path(), override_loaders, false);
+                        let _ = browser.show(ctx, &tx, artwork, root.path(), false);
                     },
                 );
                 for cmd in res.platform_output.commands {
@@ -5364,7 +5359,7 @@ mod resource_browser_tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let _ = browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                    let _ = browser.show(ctx, &tx, &mut artwork, root.path(), false);
                 },
             );
             assert_ne!(
@@ -5372,7 +5367,7 @@ mod resource_browser_tests {
                 egui::CursorIcon::PointingHand,
                 "non-HTTP(S) link label {forbidden_label:?} must not render as clickable hyperlink"
             );
-            let opened = click_at(&mut browser, &mut artwork, &mut override_loaders, pos);
+            let opened = click_at(&mut browser, &mut artwork, pos);
             assert!(
                 opened.is_empty(),
                 "clicking non-HTTP(S) label {forbidden_label:?} must not open URL: {opened:?}"
@@ -5392,7 +5387,7 @@ mod resource_browser_tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let _ = browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                    let _ = browser.show(ctx, &tx, &mut artwork, root.path(), false);
                 },
             );
             assert_eq!(
@@ -5400,7 +5395,7 @@ mod resource_browser_tests {
                 egui::CursorIcon::PointingHand,
                 "safe link {safe_label:?} at {safe_pos:?} should show PointingHand"
             );
-            let opened = click_at(&mut browser, &mut artwork, &mut override_loaders, safe_pos);
+            let opened = click_at(&mut browser, &mut artwork, safe_pos);
             assert_eq!(
                 opened,
                 vec![expected_url.to_owned()],

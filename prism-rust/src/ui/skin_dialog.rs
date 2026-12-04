@@ -23,12 +23,24 @@ const CELL_WIDTH: f32 = 100.0;
 const CELL_HEIGHT: f32 = 66.0;
 const PREVIEW_ICON_SIZE: f32 = 36.0;
 const GRID_SPACING: f32 = 5.0;
+pub(super) const VIRTUAL_ACTIVE_SKIN_KEY: &str = "__msa_active_virtual__";
 
 pub(super) enum SkinDialogOutcome {
     KeepOpen,
     Close { changed_accounts: bool },
     ImportUrl { request_id: u64, url: String },
     ImportUser { request_id: u64, username: String, capes_dir: PathBuf },
+    SyncMsa {
+        request_id: u64,
+        account_key: String,
+        png_bytes: Option<Vec<u8>>,
+        model: SkinArmModel,
+        cape_id: Option<String>,
+    },
+    ResetMsa {
+        request_id: u64,
+        account_key: String,
+    },
     OpenFolder(PathBuf),
     Error {
         title: &'static str,
@@ -57,9 +69,16 @@ enum SkinSubModal {
 }
 
 pub(super) struct SkinManageState {
-    pub(super) account_uuid: Option<String>,
+    pub(super) account_key: Option<String>,
+    pub(super) account_is_msa: bool,
     pub(super) return_to_settings: bool,
     pub(super) list: SkinList,
+    pub(super) virtual_active_skin: Option<crate::skins::model::SkinModel>,
+    initial_skin_url: String,
+    initial_skin_model: SkinArmModel,
+    initial_cape_id: String,
+    pub(super) pending_cape_id: String,
+    pending_sync_gallery_name: Option<String>,
     pub(super) selected_key: Option<String>,
     pub(super) active_skin_key: Option<String>,
     pub(super) capes: Vec<CapeOption>,
@@ -84,21 +103,72 @@ impl SkinManageState {
         account: Option<&Account>,
         return_to_settings: bool,
     ) -> anyhow::Result<Self> {
-        let list = SkinList::load(skins_dir, account)?;
+        let account_is_msa = account.is_some_and(|a| a.account_type == auth::AccountType::Msa);
+        let list = SkinList::load(skins_dir.clone(), account)?;
         let selected_idx = list.selected_account_skin_index(account);
-        let selected_key = selected_idx
-            .and_then(|idx| list.skins.get(idx))
-            .map(|s| s.name())
-            .or_else(|| list.skins.first().map(|s| s.name()));
-        let active_skin_key = selected_idx
-            .and_then(|idx| list.skins.get(idx))
-            .map(|s| s.name());
+        let initial_skin_url = account
+            .and_then(|a| a.skin.as_ref())
+            .map(|s| s.url.clone())
+            .unwrap_or_default();
+        let initial_skin_model = account
+            .and_then(|a| a.skin.as_ref())
+            .map_or(SkinArmModel::Classic, |s| SkinArmModel::from_api_str(&s.model));
+        let initial_cape_id = account
+            .and_then(|a| a.skin.as_ref())
+            .map(|s| s.cape_id.clone())
+            .unwrap_or_default();
+
+        let mut virtual_active_skin = None;
+        let (selected_key, active_skin_key) = if let Some(idx) = selected_idx
+            && let Some(skin) = list.skins.get(idx)
+        {
+            let name = skin.name();
+            (Some(name.clone()), Some(name))
+        } else if account_is_msa
+            && let Some(acct) = account
+        {
+            let cache_path = skins_dir
+                .join(".msa_cache")
+                .join(format!("{}.png", acct.account_key()));
+            let resolved_cache = if cache_path.is_file() {
+                Some(cache_path)
+            } else {
+                acct.skin
+                    .as_ref()
+                    .and_then(|s| s.path.as_deref())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+            };
+            if let Some(path) = resolved_cache
+                && let Ok(mut model) = crate::skins::model::SkinModel::from_path(path)
+            {
+                model.set_model(initial_skin_model);
+                model.cape_id.clone_from(&initial_cape_id);
+                model.url.clone_from(&initial_skin_url);
+                virtual_active_skin = Some(model);
+                (
+                    Some(VIRTUAL_ACTIVE_SKIN_KEY.to_owned()),
+                    Some(VIRTUAL_ACTIVE_SKIN_KEY.to_owned()),
+                )
+            } else {
+                (list.skins.first().map(|s| s.name()), None)
+            }
+        } else {
+            (list.skins.first().map(|s| s.name()), None)
+        };
         let capes = list.load_capes(account);
 
         Ok(Self {
-            account_uuid: account.map(|a| a.uuid.clone()),
+            account_key: account.map(|a| a.account_key().to_owned()),
+            account_is_msa,
             return_to_settings,
             list,
+            virtual_active_skin,
+            initial_skin_url,
+            initial_skin_model,
+            initial_cape_id: initial_cape_id.clone(),
+            pending_cape_id: initial_cape_id,
+            pending_sync_gallery_name: None,
             selected_key,
             active_skin_key,
             capes,
@@ -193,7 +263,7 @@ impl SkinManageState {
         }
     }
 
-    fn select_skin(&mut self, name: String) {
+    pub(super) fn select_skin(&mut self, name: String) {
         self.selected_key = Some(name);
         self.scroll_to_selection = true;
         self.skin_rev = self.skin_rev.wrapping_add(1);
@@ -228,7 +298,7 @@ impl SkinManageState {
                 if self
                     .selected_key
                     .as_deref()
-                    .is_none_or(|k| self.list.get(k).is_none())
+                    .is_none_or(|k| self.skin_by_key(k).is_none())
                 {
                     self.selected_key = self.list.skins.first().map(|s| s.name());
                 }
@@ -242,7 +312,7 @@ impl SkinManageState {
         {
             return Some(tex.clone());
         }
-        let skin = self.list.get(key)?;
+        let skin = self.skin_by_key(key)?;
         let rgba = &skin.preview;
         let image = ColorImage::from_rgba_unmultiplied(
             [rgba.width() as usize, rgba.height() as usize],
@@ -290,9 +360,152 @@ impl SkinManageState {
         Some(tex)
     }
 
+    fn alloc_request_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        id
+    }
+
+    fn skin_by_key(&self, key: &str) -> Option<&crate::skins::model::SkinModel> {
+        if key == VIRTUAL_ACTIVE_SKIN_KEY {
+            self.virtual_active_skin.as_ref()
+        } else {
+            self.list.get(key)
+        }
+    }
+
+    fn skin_by_key_mut(&mut self, key: &str) -> Option<&mut crate::skins::model::SkinModel> {
+        if key == VIRTUAL_ACTIVE_SKIN_KEY {
+            self.virtual_active_skin.as_mut()
+        } else {
+            self.list.get_mut(key)
+        }
+    }
+
+    pub(super) fn on_msa_skin_synced(
+        &mut self,
+        request_id: u64,
+        result: std::result::Result<Account, crate::system::msa::MsaSkinSyncError>,
+    ) -> Option<(
+        std::result::Result<Account, crate::system::msa::MsaSkinSyncError>,
+        Option<String>,
+    )> {
+        if self.busy_request.as_ref().is_some_and(|(id, _)| *id == request_id) {
+            self.busy_request = None;
+            let synced_name = self.pending_sync_gallery_name.take();
+            Some((result, synced_name))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn on_cape_downloaded(
+        &mut self,
+        cape_id: &str,
+        path: PathBuf,
+        image: image::RgbaImage,
+    ) {
+        let mut updated = false;
+        for cape in &mut self.capes {
+            if cape.id == cape_id {
+                cape.path = Some(path.clone());
+                cape.image = Some(image.clone());
+                updated = true;
+            }
+        }
+        if updated {
+            self.cape_rev = self.cape_rev.wrapping_add(1);
+            self.cape_preview_textures.clear();
+            self.cape_combo_textures.clear();
+        }
+    }
+
+    fn submit_accept(&mut self, root: &std::path::Path) -> SkinDialogOutcome {
+        if !self.account_is_msa {
+            return match self.apply_selected_to_account(root) {
+                Ok(changed) => SkinDialogOutcome::Close {
+                    changed_accounts: changed,
+                },
+                Err(err) => SkinDialogOutcome::Error {
+                    title: "Skin Upload",
+                    icon: MessageBoxIcon::Warning,
+                    error: err,
+                },
+            };
+        }
+        if let Err(err) = self.list.save() {
+            return SkinDialogOutcome::Error {
+                title: "Skin Upload",
+                icon: MessageBoxIcon::Warning,
+                error: err,
+            };
+        }
+        let Some(account_key) = self.account_key.clone() else {
+            return SkinDialogOutcome::Close {
+                changed_accounts: false,
+            };
+        };
+        let Some(key) = self.selected_key.clone() else {
+            if self.pending_cape_id != self.initial_cape_id {
+                let request_id = self.alloc_request_id();
+                self.pending_sync_gallery_name = None;
+                self.busy_request =
+                    Some((request_id, "Syncing cape with Minecraft services...".into()));
+                return SkinDialogOutcome::SyncMsa {
+                    request_id,
+                    account_key,
+                    png_bytes: None,
+                    model: self.initial_skin_model,
+                    cape_id: Some(self.pending_cape_id.clone()),
+                };
+            }
+            return SkinDialogOutcome::Close {
+                changed_accounts: false,
+            };
+        };
+        let Some(skin) = self.skin_by_key(&key).cloned() else {
+            return SkinDialogOutcome::Close {
+                changed_accounts: false,
+            };
+        };
+        let same_skin_source = key == VIRTUAL_ACTIVE_SKIN_KEY
+            || (!self.initial_skin_url.is_empty() && skin.url == self.initial_skin_url);
+        let need_skin_upload = !same_skin_source || skin.model != self.initial_skin_model;
+        let need_cape_change = skin.cape_id != self.initial_cape_id;
+        if !need_skin_upload && !need_cape_change {
+            return SkinDialogOutcome::Close {
+                changed_accounts: false,
+            };
+        }
+        let png_bytes = if need_skin_upload {
+            match std::fs::read(&skin.path) {
+                Ok(bytes) => Some(bytes),
+                Err(err) => {
+                    return SkinDialogOutcome::Error {
+                        title: "Skin Upload",
+                        icon: MessageBoxIcon::Warning,
+                        error: anyhow::Error::from(err).context("Read selected skin PNG"),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        let request_id = self.alloc_request_id();
+        self.pending_sync_gallery_name = (key != VIRTUAL_ACTIVE_SKIN_KEY).then_some(key);
+        self.busy_request = Some((request_id, "Syncing skin with Minecraft services...".into()));
+        SkinDialogOutcome::SyncMsa {
+            request_id,
+            account_key,
+            png_bytes,
+            model: skin.model,
+            cape_id: need_cape_change.then_some(skin.cape_id),
+        }
+    }
+
     fn apply_selected_to_account(&mut self, root: &std::path::Path) -> anyhow::Result<bool> {
         self.list.save()?;
-        let Some(uuid) = &self.account_uuid else {
+        let Some(uuid) = &self.account_key else {
             return Ok(false);
         };
         let Some(key) = &self.selected_key else {
@@ -377,10 +590,11 @@ impl SkinManageState {
                     let (selected_tex, selected_slim, selected_cape_id) = self
                         .selected_key
                         .as_deref()
-                        .and_then(|k| self.list.get(k))
-                        .map_or((None, false, String::new()), |s| {
-                            (Some(s.texture.clone()), s.model.is_slim(), s.cape_id.clone())
-                        });
+                        .and_then(|k| self.skin_by_key(k))
+                        .map_or(
+                            (None, false, self.pending_cape_id.clone()),
+                            |s| (Some(s.texture.clone()), s.model.is_slim(), s.cape_id.clone()),
+                        );
                     let selected_cape_img = (!selected_cape_id.is_empty())
                         .then(|| {
                             self.capes
@@ -442,7 +656,7 @@ impl SkinManageState {
                         let mut current_model = self
                             .selected_key
                             .as_deref()
-                            .and_then(|k| self.list.get(k))
+                            .and_then(|k| self.skin_by_key(k))
                             .map_or(SkinArmModel::Classic, |s| s.model);
                         let has_skin = self.selected_key.is_some();
                         ui.add_enabled_ui(has_skin && !busy, |ui| {
@@ -463,7 +677,7 @@ impl SkinManageState {
                                 .changed();
                                 if (changed_classic || changed_slim)
                                     && let Some(key) = self.selected_key.clone()
-                                    && let Some(skin) = self.list.get_mut(&key)
+                                    && let Some(skin) = self.skin_by_key_mut(&key)
                                 {
                                     skin.set_model(current_model);
                                     self.bump_skin_rev(&key);
@@ -484,9 +698,11 @@ impl SkinManageState {
                         let mut active_cape_id = self
                             .selected_key
                             .as_deref()
-                            .and_then(|k| self.list.get(k))
-                            .map(|s| s.cape_id.clone())
-                            .unwrap_or_default();
+                            .and_then(|k| self.skin_by_key(k))
+                            .map_or_else(
+                                || self.pending_cape_id.clone(),
+                                |s| s.cape_id.clone(),
+                            );
 
                         let selected_label = if active_cape_id.is_empty() {
                             "No Cape".to_owned()
@@ -500,7 +716,7 @@ impl SkinManageState {
 
                         let prev_cape = active_cape_id.clone();
                         let combo_resp = ui
-                            .add_enabled_ui(!busy && self.selected_key.is_some(), |ui| {
+                            .add_enabled_ui(!busy && (self.selected_key.is_some() || self.account_is_msa), |ui| {
                                 let cape_choices: Vec<(String, String, bool)> = self
                                     .capes
                                     .iter()
@@ -554,12 +770,16 @@ impl SkinManageState {
                             combo_resp.on_hover_text(hover_label);
                         }
 
-                        if active_cape_id != prev_cape
-                            && let Some(key) = self.selected_key.clone()
-                            && let Some(skin) = self.list.get_mut(&key)
-                        {
-                            skin.cape_id = active_cape_id.clone();
-                            self.cape_rev = self.cape_rev.wrapping_add(1);
+                        if active_cape_id != prev_cape {
+                            if let Some(key) = self.selected_key.clone()
+                                && let Some(skin) = self.skin_by_key_mut(&key)
+                            {
+                                skin.cape_id = active_cape_id.clone();
+                                self.cape_rev = self.cape_rev.wrapping_add(1);
+                            } else if self.selected_key.is_none() && self.account_is_msa {
+                                self.pending_cape_id = active_cape_id.clone();
+                                self.cape_rev = self.cape_rev.wrapping_add(1);
+                            }
                         }
 
                         ui.add_space(6.0);
@@ -599,8 +819,11 @@ impl SkinManageState {
                 ui.set_max_height(split_h);
 
                 let grid_id = ui.make_persistent_id("skin_manage_grid");
-                let skin_keys: Vec<String> =
-                    self.list.skins.iter().map(|s| s.name()).collect();
+                let mut skin_keys: Vec<String> = Vec::new();
+                if self.virtual_active_skin.is_some() {
+                    skin_keys.push(VIRTUAL_ACTIVE_SKIN_KEY.to_owned());
+                }
+                skin_keys.extend(self.list.skins.iter().map(|s| s.name()));
                 let mut rename_requested = None;
                 let mut delete_requested = None;
                 let mut accepted_double_click = false;
@@ -676,24 +899,28 @@ impl SkinManageState {
                                                 accepted_double_click = true;
                                             }
                                         }
-                                        resp.context_menu(|ui| {
-                                            self.select_skin(key.clone());
-                                            if ui.button("Rename Skin").clicked() {
-                                                rename_requested = Some(key.clone());
-                                                ui.close_menu();
-                                            }
-                                            if ui.button("Delete Skin").clicked() {
-                                                delete_requested = Some(key.clone());
-                                                ui.close_menu();
-                                            }
-                                        });
+                                        let is_virtual = key == VIRTUAL_ACTIVE_SKIN_KEY;
+                                        if !is_virtual {
+                                            resp.context_menu(|ui| {
+                                                self.select_skin(key.clone());
+                                                if ui.button("Rename Skin").clicked() {
+                                                    rename_requested = Some(key.clone());
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Delete Skin").clicked() {
+                                                    delete_requested = Some(key.clone());
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                        }
 
+                                        let display_name = if is_virtual { "Current Skin" } else { key.as_str() };
                                         resp.widget_info(|| {
                                             WidgetInfo::selected(
                                                 WidgetType::SelectableLabel,
                                                 true,
                                                 is_selected,
-                                                key,
+                                                display_name,
                                             )
                                         });
 
@@ -702,7 +929,7 @@ impl SkinManageState {
                                             draw_skin_cell(
                                                 ui,
                                                 rect,
-                                                key,
+                                                display_name,
                                                 thumb.as_ref(),
                                                 is_selected,
                                                 resp.hovered(),
@@ -755,6 +982,7 @@ impl SkinManageState {
                     && !busy
                     && !ctx.wants_keyboard_input()
                     && let Some(sel) = self.selected_key.clone()
+                    && sel != VIRTUAL_ACTIVE_SKIN_KEY
                 {
                     if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
                         rename_requested = Some(sel.clone());
@@ -785,20 +1013,7 @@ impl SkinManageState {
                         });
                     }
                 } else if accepted_double_click {
-                    match self.apply_selected_to_account(root) {
-                        Ok(changed) => {
-                            outcome = SkinDialogOutcome::Close {
-                                changed_accounts: changed,
-                            };
-                        }
-                        Err(err) => {
-                            outcome = SkinDialogOutcome::Error {
-                                title: "Skin Upload",
-                                icon: MessageBoxIcon::Warning,
-                                error: err,
-                            };
-                        }
-                    }
+                    outcome = self.submit_accept(root);
                 }
             });
         });
@@ -816,19 +1031,30 @@ impl SkinManageState {
                     outcome = SkinDialogOutcome::OpenFolder(self.list.dir.clone());
                 }
                 if ui.add_enabled(!busy, egui::Button::new("Reset Skin")).clicked() {
-                    if let Some(uuid) = &self.account_uuid {
-                        match auth::set_account_skin(root, uuid, None, None) {
-                            Ok(_) => {
-                                outcome = SkinDialogOutcome::Close {
-                                    changed_accounts: true,
-                                };
-                            }
-                            Err(err) => {
-                                outcome = SkinDialogOutcome::Error {
-                                    title: "Skin Delete",
-                                    icon: MessageBoxIcon::Warning,
-                                    error: err,
-                                };
+                    if let Some(uuid) = &self.account_key {
+                        if self.account_is_msa {
+                            let account_key = uuid.clone();
+                            let request_id = self.alloc_request_id();
+                            self.busy_request =
+                                Some((request_id, "Resetting active skin...".into()));
+                            outcome = SkinDialogOutcome::ResetMsa {
+                                request_id,
+                                account_key,
+                            };
+                        } else {
+                            match auth::set_account_skin(root, uuid, None, None) {
+                                Ok(_) => {
+                                    outcome = SkinDialogOutcome::Close {
+                                        changed_accounts: true,
+                                    };
+                                }
+                                Err(err) => {
+                                    outcome = SkinDialogOutcome::Error {
+                                        title: "Skin Delete",
+                                        icon: MessageBoxIcon::Warning,
+                                        error: err,
+                                    };
+                                }
                             }
                         }
                     } else {
@@ -906,45 +1132,19 @@ impl SkinManageState {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if cfg!(target_os = "macos") {
-                        if ui.button("Cancel").clicked() {
+                        if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
                             outcome = SkinDialogOutcome::Close {
                                 changed_accounts: false,
                             };
                         }
                         if ui.add_enabled(!busy, egui::Button::new("OK")).clicked() {
-                            match self.apply_selected_to_account(root) {
-                                Ok(changed) => {
-                                    outcome = SkinDialogOutcome::Close {
-                                        changed_accounts: changed,
-                                    };
-                                }
-                                Err(err) => {
-                                    outcome = SkinDialogOutcome::Error {
-                                        title: "Skin Upload",
-                                        icon: MessageBoxIcon::Warning,
-                                        error: err,
-                                    };
-                                }
-                            }
+                            outcome = self.submit_accept(root);
                         }
                     } else {
                         if ui.add_enabled(!busy, egui::Button::new("OK")).clicked() {
-                            match self.apply_selected_to_account(root) {
-                                Ok(changed) => {
-                                    outcome = SkinDialogOutcome::Close {
-                                        changed_accounts: changed,
-                                    };
-                                }
-                                Err(err) => {
-                                    outcome = SkinDialogOutcome::Error {
-                                        title: "Skin Upload",
-                                        icon: MessageBoxIcon::Warning,
-                                        error: err,
-                                    };
-                                }
-                            }
+                            outcome = self.submit_accept(root);
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
                             outcome = SkinDialogOutcome::Close {
                                 changed_accounts: false,
                             };

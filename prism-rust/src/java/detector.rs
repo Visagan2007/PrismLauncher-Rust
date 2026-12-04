@@ -37,18 +37,10 @@ pub struct JavaRuntime {
     pub vendor: String,
 }
 
-pub fn detect_java_runtimes() -> Vec<JavaRuntime> {
-    discover(None, &AtomicBool::new(false))
-}
-
 pub(crate) fn discover_java_runtimes(
     managed_root: &Path,
     cancelled: &AtomicBool,
 ) -> Vec<JavaRuntime> {
-    discover(Some(managed_root), cancelled)
-}
-
-fn discover(managed_root: Option<&Path>, cancelled: &AtomicBool) -> Vec<JavaRuntime> {
     if cancelled.load(Ordering::Relaxed) {
         return Vec::new();
     }
@@ -56,9 +48,7 @@ fn discover(managed_root: Option<&Path>, cancelled: &AtomicBool) -> Vec<JavaRunt
     for root in system_installation_roots() {
         collect_installation_root(&root, &mut candidates, cancelled);
     }
-    if let Some(root) = managed_root {
-        collect_installation_root(root, &mut candidates, cancelled);
-    }
+    collect_installation_root(managed_root, &mut candidates, cancelled);
     if !cancelled.load(Ordering::Relaxed)
         && let Some(home) = env::var_os("JAVA_HOME").filter(|home| !home.is_empty())
     {
@@ -225,7 +215,8 @@ fn verify_candidates(
     keyed.into_iter().map(|(_, runtime)| runtime).collect()
 }
 
-pub fn query_java_runtime(java_exe: &Path) -> Result<JavaRuntime> {
+#[cfg(test)]
+pub(crate) fn query_java_runtime(java_exe: &Path) -> Result<JavaRuntime> {
     query_runtime(java_exe, &AtomicBool::new(false))
 }
 
@@ -238,24 +229,6 @@ fn query_runtime(java_exe: &Path, cancelled: &AtomicBool) -> Result<JavaRuntime>
         arch: properties.arch,
         vendor: properties.vendor,
     })
-}
-
-pub fn parse_java_version(version_text: &str) -> (String, u32) {
-    let version = version_text
-        .lines()
-        .filter(|line| line.contains("version"))
-        .find_map(|line| {
-            let (_, quoted) = line.split_once('"')?;
-            quoted.split_once('"').map(|(version, _)| version)
-        })
-        .unwrap_or("Unknown");
-    let parsed = JavaVersion::parse(version);
-    let major = if parsed.is_parseable() {
-        parsed.major()
-    } else {
-        8
-    };
-    (version.to_owned(), major)
 }
 
 /// Verifies the Java executable and then tests it with the launch settings.
@@ -339,14 +312,6 @@ pub enum JavaProbeFailure {
     DoesNotExist,
     DoesNotStart(String),
     ReturnedInvalidData(String),
-}
-
-pub fn probe_java_runtime(
-    path: &str,
-    min_mb: Option<u32>,
-    max_mb: Option<u32>,
-) -> std::result::Result<JavaProbeResult, JavaProbeFailure> {
-    probe_java_runtime_with_cancellation(path, min_mb, max_mb, None)
 }
 
 pub(crate) fn probe_java_runtime_with_cancellation(
@@ -724,12 +689,17 @@ mod tests {
 
         for path in [" ", missing.to_str().unwrap()] {
             assert_eq!(
-                probe_java_runtime(path, Some(512), Some(4096)),
+                probe_java_runtime_with_cancellation(path, Some(512), Some(4096), None),
                 Err(JavaProbeFailure::DoesNotExist)
             );
         }
         assert!(matches!(
-            probe_java_runtime(invalid.to_str().unwrap(), Some(512), Some(4096)),
+            probe_java_runtime_with_cancellation(
+                invalid.to_str().unwrap(),
+                Some(512),
+                Some(4096),
+                None,
+            ),
             Err(JavaProbeFailure::DoesNotStart(_))
         ));
         Ok(())
@@ -748,7 +718,14 @@ mod tests {
              printf 'java.version = 21.0.2\\njava.vendor = Fixture\\nos.arch = aarch64\\n' >&2\n",
         )?;
         fs::set_permissions(&java, fs::Permissions::from_mode(0o700))?;
-        let probe = || probe_java_runtime(java.to_str().unwrap(), Some(1024), Some(512));
+        let probe = || {
+            probe_java_runtime_with_cancellation(
+                java.to_str().unwrap(),
+                Some(1024),
+                Some(512),
+                None,
+            )
+        };
         let report = probe().expect("valid properties");
         assert_eq!(report.major_version, 21);
         assert!(report.is_64bit);
@@ -1062,35 +1039,4 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn parses_modern_java_version_string() {
-        let text = "openjdk version \"21.0.5\" 2024-10-15 LTS\nOpenJDK Runtime Environment (build 21.0.5+11-LTS)\nOpenJDK 64-Bit Server VM (build 21.0.5+11-LTS, mixed mode)";
-        let (ver, major) = parse_java_version(text);
-        assert_eq!(ver, "21.0.5");
-        assert_eq!(major, 21);
-    }
-
-    #[test]
-    fn parses_legacy_java_version_string() {
-        let text = "java version \"1.8.0_351\"\nJava(TM) SE Runtime Environment (build 1.8.0_351-b10)\nJava HotSpot(TM) 64-Bit Server VM";
-        let (ver, major) = parse_java_version(text);
-        assert_eq!(ver, "1.8.0_351");
-        assert_eq!(major, 8);
-    }
-
-    #[test]
-    fn parses_short_and_early_access_java_versions() {
-        assert_eq!(
-            parse_java_version("java version \"1.7\""),
-            ("1.7".into(), 7)
-        );
-        assert_eq!(
-            parse_java_version("openjdk version \"25-ea\""),
-            ("25-ea".into(), 25)
-        );
-        assert_eq!(
-            parse_java_version("version \"not closed"),
-            ("Unknown".into(), 8)
-        );
-    }
 }

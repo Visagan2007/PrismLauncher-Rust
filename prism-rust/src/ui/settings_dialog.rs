@@ -5,6 +5,9 @@ pub(in crate::ui) enum SettingsMessageModal {
         uuid: String,
         state: MessageBoxState,
     },
+    MissingMsaClientId {
+        state: MessageBoxState,
+    },
     Notice {
         id: &'static str,
         title: String,
@@ -281,7 +284,7 @@ impl Launcher {
                 Err(error) => self.show_error(error.context("Saving launcher settings")),
             }
         }
-        self.render_settings_modal(ui.ctx());
+        self.render_settings_modal(ui.ctx(), page);
         true
     }
 
@@ -868,7 +871,7 @@ impl Launcher {
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
                                 ui.label("Window Size:");
-                                settings_spinbox(
+                                if settings_spinbox(
                                     ui,
                                     &mut self.preferences.window_width,
                                     SpinboxSpec {
@@ -876,9 +879,11 @@ impl Launcher {
                                         width: 76.0,
                                         ..Default::default()
                                     },
-                                );
+                                ) {
+                                    self.preferences.default_window_size_applied = true;
+                                }
                                 ui.label("×");
-                                settings_spinbox(
+                                if settings_spinbox(
                                     ui,
                                     &mut self.preferences.window_height,
                                     SpinboxSpec {
@@ -886,7 +891,9 @@ impl Launcher {
                                         width: 76.0,
                                         ..Default::default()
                                     },
-                                );
+                                ) {
+                                    self.preferences.default_window_size_applied = true;
+                                }
                                 ui.label("pixels");
                             });
                             ui.add_space(4.0);
@@ -1360,7 +1367,7 @@ impl Launcher {
         let offline_panel_h = if self.show_offline_account_input { 84.0 } else { 0.0 };
         let table_h = (height - offline_panel_h).max(120.0);
         let col_type = 54.0_f32;
-        let col_status = 60.0_f32;
+        let col_status = 74.0_f32;
         let col_user = (table_w - col_type - col_status - 8.0).max(90.0);
         let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
         let (base_bg, alt_bg) = Self::prism_base_colors(ui.visuals());
@@ -1387,13 +1394,15 @@ impl Launcher {
                             ("Type", col_type),
                             ("Status", col_status),
                         ],
-                        empty_hint: Some("Welcome!\nIf you're new here, select \"Add Offline\" to add an offline account."),
+                        empty_hint: Some("Welcome!\nIf you're new here, select \"Add Microsoft\" or \"Add Offline\" to add an account."),
                         row_count: acct_len,
                     },
                     |ui, idx, row_w| {
                         let account = &self.accounts[idx];
                         let is_sel = self.selected_account_idx == Some(idx);
-                        let is_default = active_uuid == account.uuid;
+                        let is_default = account.matches_key(&active_uuid);
+                        let state = self.account_runtime_state(account);
+                        let display_name = account.display_name(state);
                         let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 24.0), Sense::click());
                         let bg = if is_sel {
                             highlight_bg
@@ -1471,32 +1480,52 @@ impl Launcher {
                         ui.painter().with_clip_rect(name_clip).text(
                             pos2(rect.min.x + 44.0, rect.center().y),
                             Align2::LEFT_CENTER,
-                            &account.username,
+                            &display_name,
                             font.clone(),
                             fg,
                         );
                         ui.painter().with_clip_rect(rect).text(
                             pos2(rect.min.x + col_user + 6.0, rect.center().y),
                             Align2::LEFT_CENTER,
-                            "Offline",
+                            account.account_type.label(),
                             font.clone(),
                             fg,
                         );
+                        let status_fg = if !is_sel && state.is_warning() {
+                            ui.visuals().error_fg_color
+                        } else {
+                            fg
+                        };
                         ui.painter().with_clip_rect(rect).text(
                             pos2(rect.min.x + col_user + col_type + 6.0, rect.center().y),
                             Align2::LEFT_CENTER,
-                            "Ready",
+                            state.label(),
                             font,
-                            fg,
+                            status_fg,
                         );
+                        if let Some(runtime) = self.account_states.get(account.account_key())
+                            && let Some(err) = runtime.error.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            let tip = if runtime.network_error {
+                                format!("Network error: {err}")
+                            } else {
+                                err.to_owned()
+                            };
+                            let _ = resp.clone().on_hover_text(tip);
+                        }
+                        let acct_key = account.account_key().to_owned();
                         if check_resp.clicked() {
-                            toggle_default_uuid = Some(if is_default { String::new() } else { account.uuid.clone() });
+                            toggle_default_uuid = Some(if is_default {
+                                String::new()
+                            } else {
+                                acct_key
+                            });
                             self.selected_account_idx = Some(idx);
                         } else if resp.clicked() {
                             self.selected_account_idx = Some(idx);
                         }
                         if resp.double_clicked() {
-                            set_default_uuid = Some(account.uuid.clone());
+                            set_default_uuid = Some(account.account_key().to_owned());
                         }
                     },
                 );
@@ -1576,26 +1605,73 @@ impl Launcher {
                     enabled && resp.clicked()
                 };
 
+                let selected_account = self
+                    .selected_account_idx
+                    .and_then(|idx| self.accounts.get(idx))
+                    .cloned();
+                let selected_in_use = selected_account
+                    .as_ref()
+                    .is_some_and(|acc| self.account_in_use(acc));
+                let selected_working = selected_account.as_ref().is_some_and(|acc| {
+                    acc.account_type == auth::AccountType::Msa
+                        && self.account_runtime_state(acc) == auth::AccountState::Working
+                });
+
+                let skin_target = selected_account.as_ref().cloned().or_else(|| {
+                    self.accounts
+                        .iter()
+                        .find(|acc| acc.matches_key(&self.preferences.active_account))
+                        .cloned()
+                });
+                let can_manage_skins = !skin_target.as_ref().is_some_and(|acc| {
+                    self.account_in_use(acc)
+                        || (acc.account_type == auth::AccountType::Msa
+                            && self.account_runtime_state(acc) == auth::AccountState::Working)
+                });
+                let can_refresh_msa = selected_account.as_ref().is_some_and(|acc| {
+                    acc.account_type == auth::AccountType::Msa
+                        && !selected_in_use
+                        && !selected_working
+                });
+
+                if widebar_btn(ui, true, "Add Microsoft") {
+                    if let Some(client_id) = crate::build_config::msa_client_id(Some(
+                        &self.preferences.msa_client_id_override,
+                    )) {
+                        self.show_offline_account_input = false;
+                        self.start_msa_login(
+                            ui.ctx(),
+                            client_id,
+                            msa_login_dialog::MsaLoginContext::SettingsAccounts,
+                        );
+                    } else {
+                        self.pending_settings_modal =
+                            Some(SettingsMessageModal::MissingMsaClientId {
+                                state: MessageBoxState::default(),
+                            });
+                    }
+                }
                 if widebar_btn(ui, true, "Add Offline") {
                     self.show_offline_account_input = true;
                 }
-                if widebar_btn(ui, has_selection, "Refresh") {
-                    self.load_accounts();
+                if widebar_btn(ui, can_refresh_msa, "Refresh")
+                    && let Some(acc) = selected_account.as_ref()
+                {
+                    self.account_refresh
+                        .request_manual(acc.account_key(), &self.account_states);
                 }
-                if widebar_btn(ui, has_selection, "Remove")
-                    && let Some(idx) = self.selected_account_idx
-                    && let Some(acc) = self.accounts.get(idx)
+                if widebar_btn(ui, has_selection && !selected_in_use, "Remove")
+                    && let Some(acc) = selected_account.as_ref()
                 {
                     self.pending_settings_modal = Some(SettingsMessageModal::RemoveAccount {
-                        uuid: acc.uuid.clone(),
+                        uuid: acc.account_key().to_owned(),
                         state: MessageBoxState::default(),
                     });
                 }
                 if widebar_btn(ui, has_selection, "Set Default")
-                    && let Some(idx) = self.selected_account_idx
-                    && let Some(acc) = self.accounts.get(idx)
+                    && let Some(acc) = selected_account.as_ref()
                 {
-                    self.set_active_account(acc.uuid.clone());
+                    self.set_active_account(acc.account_key().to_owned());
                 }
                 if widebar_btn(ui, has_default, "No Default") {
                     self.set_active_account(String::new());
@@ -1609,16 +1685,9 @@ impl Launcher {
                 ui.add_space(2.0);
                 ui.separator();
                 ui.add_space(2.0);
-                if widebar_btn(ui, true, "Manage Skins") {
-                    let target_uuid = self
-                        .selected_account_idx
-                        .and_then(|idx| self.accounts.get(idx))
-                        .map(|acc| acc.uuid.clone())
-                        .or_else(|| {
-                            let active = self.preferences.active_account.clone();
-                            (!active.is_empty()).then_some(active)
-                        });
-                    self.open_skin_manager(target_uuid, true);
+                if widebar_btn(ui, can_manage_skins, "Manage Skins") {
+                    let target_key = skin_target.map(|acc| acc.account_key().to_owned());
+                    self.open_skin_manager(target_key, true);
                 }
             });
         });
@@ -1759,6 +1828,24 @@ impl Launcher {
                 RichText::new("Note: you only need to set this to access private data.")
                     .color(ui.visuals().weak_text_color()),
             );
+            ui.add_space(6.0);
+            ui.label("Microsoft Authentication");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preferences.msa_client_id_override)
+                    .hint_text("Use Default")
+                    .desired_width(ui.available_width()),
+            );
+            ui.label(
+                RichText::new("Client ID override for Microsoft Authentication (Azure App Registration UUID).")
+                    .color(ui.visuals().weak_text_color()),
+            );
+            let msa_trimmed = self.preferences.msa_client_id_override.trim();
+            if !msa_trimmed.is_empty() && !crate::build_config::is_valid_msa_client_id(msa_trimmed) {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    "Invalid Client ID: expected lowercase UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).",
+                );
+            }
         });
     }
 
@@ -2020,7 +2107,7 @@ impl Launcher {
         });
     }
 
-    fn render_settings_modal(&mut self, ctx: &Context) {
+    fn render_settings_modal(&mut self, ctx: &Context, page: &mut SettingPage) {
         let Some(mut modal) = self.pending_settings_modal.take() else {
             return;
         };
@@ -2058,6 +2145,33 @@ impl Launcher {
                             }
                             Err(err) => self.show_error(err),
                         }
+                    }
+                    MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {}
+                }
+            }
+            SettingsMessageModal::MissingMsaClientId { state } => {
+                let spec = MessageBoxSpec::information(
+                    "settings-missing-msa-client-id",
+                    "No Client ID configured",
+                    "No Microsoft Authentication Client ID is configured for this build.\nConfigure one under Settings -> Services -> API Keys (Microsoft Authentication), or press Open Services Settings below.",
+                )
+                .with_buttons([
+                    MessageButton::custom("services", "Open Services Settings", MessageButtonRole::Accept),
+                    MessageButton::cancel(),
+                ])
+                .with_default("services");
+                match show_embedded_message_modal(
+                    ctx,
+                    &mut self.artwork,
+                    &self.store.root,
+                    &spec,
+                    state,
+                ) {
+                    MessageBoxResult::Pending => {
+                        self.pending_settings_modal = Some(modal);
+                    }
+                    MessageBoxResult::Triggered("services") => {
+                        *page = SettingPage::Services;
                     }
                     MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {}
                 }

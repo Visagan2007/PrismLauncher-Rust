@@ -83,6 +83,27 @@ impl LegacyFtbBrowser {
             .map(|cached| std::sync::Arc::clone(&cached.image))
     }
 
+    pub(super) fn loading_status(&self) -> Option<&'static str> {
+        if matches!(self.catalog, Request::Loading(_)) && self.active != LegacyFtbKind::Private {
+            Some("Loading FTB Legacy packs…")
+        } else if self.active == LegacyFtbKind::Private
+            && self
+                .private_requests
+                .values()
+                .any(|request| matches!(request, Request::Loading(_)))
+        {
+            Some("Loading private packs…")
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_loading_for_test(&mut self) {
+        self.catalog = Request::Loading(999);
+        self.saved_codes_loaded = true;
+    }
+
     pub(super) fn apply_event(&mut self, event: LegacyFtbBrowserEvent, ctx: &egui::Context) {
         match event {
             LegacyFtbBrowserEvent::Catalog(id, result) => self.catalog.receive(id, result),
@@ -149,12 +170,7 @@ impl LegacyFtbBrowser {
         query: &mut String,
         _body_height: f32,
     ) {
-        super::browser_ui::search_input(
-            ui,
-            query,
-            ui.available_width(),
-            "Search and filter...",
-        );
+        super::browser_ui::search_row(ui, query, "Search and filter...");
         ui.add_space(4.0);
         let refresh = matches!(self.catalog, Request::Idle);
         if refresh && !ui.is_sizing_pass() {
@@ -225,23 +241,16 @@ impl LegacyFtbBrowser {
                 panes.pane_height,
                 egui::Margin::same(2),
                 |ui| {
-                    match &self.catalog {
-                        Request::Loading(_) if self.active != LegacyFtbKind::Private => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Loading FTB Legacy packs…");
-                            });
-                        }
-                        Request::Failed(error) if self.active != LegacyFtbKind::Private => {
-                            ui.colored_label(ui.visuals().error_fg_color, error);
-                            retry_catalog = ui.button("Retry").clicked();
-                        }
-                        _ => {}
+                    if let Request::Failed(error) = &self.catalog
+                        && self.active != LegacyFtbKind::Private
+                    {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                        retry_catalog = ui.button("Retry").clicked();
                     }
                     if visible.is_empty() && show_empty {
                         ui.label("No modpacks found.");
                     }
-                    for pack in &visible {
+                    for (row_idx, pack) in visible.iter().enumerate() {
                         let icon = self
                             .icons
                             .peek(&pack.logo)
@@ -259,6 +268,8 @@ impl LegacyFtbBrowser {
                             egui::vec2(48.0, 48.0),
                             active,
                         )
+                        .with_alternate_row(row_idx % 2 == 1)
+                        .with_sharp_selection(true)
                         .show(ui);
                         if row.clicked() && !active {
                             *selected = Some(SelectedPack::new(pack));
@@ -447,14 +458,6 @@ impl LegacyFtbBrowser {
                     pack_name: Some(pack_name),
                     msg_state: MessageBoxState::default(),
                 });
-            }
-            if self
-                .private_requests
-                .values()
-                .any(|request| matches!(request, Request::Loading(_)))
-            {
-                ui.spinner();
-                ui.label("Loading private packs…");
             }
         });
         let failed = self

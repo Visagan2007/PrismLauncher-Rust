@@ -22,11 +22,26 @@ pub const SKIN_URL_ALEX: &str =
 
 const MOJANG_LOOKUP_URL: &str = "https://api.minecraftservices.com/minecraft/profile/lookup/name/";
 const MOJANG_SESSION_URL: &str = "https://sessionserver.mojang.com/session/minecraft/profile/";
-const MC_SERVICES_SKIN_URL: &str = "https://api.minecraftservices.com/minecraft/profile/skins";
-const MC_SERVICES_SKIN_ACTIVE_URL: &str =
-    "https://api.minecraftservices.com/minecraft/profile/skins/active";
-const MC_SERVICES_CAPE_ACTIVE_URL: &str =
-    "https://api.minecraftservices.com/minecraft/profile/capes/active";
+fn mc_skins_url() -> String {
+    format!(
+        "{}/skins",
+        crate::build_config::endpoints::minecraft_profile_url().trim_end_matches('/')
+    )
+}
+
+fn mc_skin_active_url() -> String {
+    format!(
+        "{}/skins/active",
+        crate::build_config::endpoints::minecraft_profile_url().trim_end_matches('/')
+    )
+}
+
+fn mc_cape_active_url() -> String {
+    format!(
+        "{}/capes/active",
+        crate::build_config::endpoints::minecraft_profile_url().trim_end_matches('/')
+    )
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MojangSkinProfile {
@@ -60,7 +75,6 @@ pub struct MsaMinecraftProfile {
 pub struct DownloadedUserSkin {
     pub profile: MojangSkinProfile,
     pub skin_png: Vec<u8>,
-    pub cape_png: Option<Vec<u8>>,
     pub cape_id: Option<String>,
 }
 
@@ -357,7 +371,6 @@ pub(crate) fn lookup_player_skin_with_clients(
     let skin_png = read_limited_bytes(skin_resp, MAX_SKIN_BYTES, None)?;
     let _ = decode_skin_bytes(&skin_png)?;
 
-    let mut cape_png = None;
     let mut cape_id = None;
     if let Some(cape_url) = &profile.cape_url
         && let Ok(cape_resp) = assets.get(cape_url).send()
@@ -383,13 +396,11 @@ pub(crate) fn lookup_player_skin_with_clients(
             }
         }
         cape_id = Some(cid);
-        cape_png = Some(bytes);
     }
 
     Ok(DownloadedUserSkin {
         profile,
         skin_png,
-        cape_png,
         cape_id,
     })
 }
@@ -416,7 +427,8 @@ pub fn build_skin_upload_multipart(
 
 pub fn delete_active_skin(access_token: &str) -> Result<()> {
     let client = api_client()?;
-    delete_active_skin_with_url(&client, MC_SERVICES_SKIN_ACTIVE_URL, access_token)
+    let url = mc_skin_active_url();
+    delete_active_skin_with_url(&client, &url, access_token)
 }
 
 pub(crate) fn delete_active_skin_with_url(
@@ -440,7 +452,8 @@ pub(crate) fn delete_active_skin_with_url(
 pub fn upload_skin(access_token: &str, png_bytes: &[u8], model: SkinArmModel) -> Result<()> {
     let _ = decode_skin_bytes(png_bytes)?;
     let client = api_client()?;
-    upload_skin_with_url(&client, MC_SERVICES_SKIN_URL, access_token, png_bytes, model)
+    let url = mc_skins_url();
+    upload_skin_with_url(&client, &url, access_token, png_bytes, model)
 }
 
 pub(crate) fn upload_skin_with_url(
@@ -471,7 +484,31 @@ pub(crate) fn upload_skin_with_url(
 
 pub fn change_active_cape(access_token: &str, cape_id: &str) -> Result<()> {
     let client = api_client()?;
-    change_active_cape_with_url(&client, MC_SERVICES_CAPE_ACTIVE_URL, access_token, cape_id)
+    let url = mc_cape_active_url();
+    change_active_cape_with_url(&client, &url, access_token, cape_id)
+}
+
+pub fn download_cape_to_path(url: &str, dest: &Path) -> Result<image::RgbaImage> {
+    let normalized = normalize_minecraft_texture_url(url);
+    ensure!(!normalized.trim().is_empty(), "Missing cape texture URL");
+    let client = asset_client()?;
+    let resp = client
+        .get(&normalized)
+        .send()
+        .with_context(|| format!("Download cape from {normalized}"))?;
+    ensure!(
+        resp.status().is_success(),
+        "Unable to download cape ({}) from {normalized}",
+        resp.status()
+    );
+    let bytes = read_limited_bytes(resp, MAX_CAPE_BYTES, None)?;
+    let decoded = decode_cape_bytes(&bytes)?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Create capes folder {}", parent.display()))?;
+    }
+    fs::write(dest, &bytes).with_context(|| format!("Save cape PNG {}", dest.display()))?;
+    Ok(decoded)
 }
 
 pub(crate) fn change_active_cape_with_url(

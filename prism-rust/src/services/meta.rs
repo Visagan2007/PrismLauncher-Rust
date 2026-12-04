@@ -123,15 +123,6 @@ impl MetaClient {
         Ok(compatible_entries(index, uid, mc_version))
     }
 
-    /// Fetches available loader versions that match a specific Minecraft version
-    pub fn fetch_compatible_versions(&self, uid: &str, mc_version: &str) -> Result<Vec<String>> {
-        Ok(self
-            .fetch_compatible_entries(uid, mc_version)?
-            .into_iter()
-            .map(|entry| entry.version)
-            .collect())
-    }
-
     /// Fetches component specification JSON
     pub fn fetch_component(&self, uid: &str, version: &str) -> Result<MetaComponent> {
         let value = self.fetch_component_raw(uid, version)?;

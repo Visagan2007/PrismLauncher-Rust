@@ -109,6 +109,17 @@ impl FlameBrowser {
         self.categories = Request::Ready(categories);
     }
 
+    pub(super) fn loading_status(&self) -> Option<&'static str> {
+        matches!(self.search, Request::Loading(_)).then_some("Searching CurseForge…")
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_loading_for_test(&mut self) {
+        self.query = Some(String::new());
+        self.deadline = None;
+        self.search = Request::Loading(999);
+    }
+
     #[cfg(test)]
     pub(super) fn active_filters(&self) -> &FlameFilters {
         &self.filters
@@ -211,28 +222,19 @@ impl FlameBrowser {
             "Note: CurseForge allows creators to block access to third-party tools like Prism Launcher. As such, you may need to manually download some mods to be able to install a modpack.",
         );
         ui.add_space(4.0);
-        let mut submit = false;
         let previous_sort = self.sort;
         let previous_filters = self.filters.clone();
         let query_changed = self.query.as_deref() != Some(query);
-        let filter_btn_w = 92.0_f32;
-        let row_w = ui.available_width();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if ui
-                .add_sized([filter_btn_w, 22.0], egui::Button::new("Filter options"))
-                .clicked()
-            {
-                self.filters_open = !self.filters_open;
-                if !self.filters_open {
-                    self.sync_minecraft_filter();
-                }
-            }
-            let search_w = (row_w - filter_btn_w - 6.0).max(80.0);
-            let search =
-                super::browser_ui::search_input(ui, query, search_w, "Search and filter...");
-            submit = pressed_enter(ui, &search);
-        });
+        let (toggled, search) = super::browser_ui::filter_search_row(
+            ui,
+            query,
+            &mut self.filters_open,
+            "Search and filter...",
+        );
+        if toggled && !self.filters_open {
+            self.sync_minecraft_filter();
+        }
+        let submit = pressed_enter(ui, &search);
         ui.add_space(4.0);
         let panes = super::browser_ui::split_pane_layout(ui, self.filters_open);
         let mut picked = None;
@@ -261,12 +263,6 @@ impl FlameBrowser {
                         self.project_rows(ui, &mut picked, &mut icons);
                     }
                     match &self.search {
-                        Request::Loading(_) => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Searching CurseForge…");
-                            });
-                        }
                         Request::Failed(error) => {
                             ui.label(error);
                             paged = ui.button("Retry").clicked();
@@ -445,7 +441,9 @@ impl FlameBrowser {
                 icon,
                 egui::vec2(48.0, 48.0),
                 selected,
-            );
+            )
+            .with_alternate_row(index % 2 == 1)
+            .with_sharp_selection(true);
             let row = ui.push_id(pack.id, |ui| item.show(ui)).inner;
             if row.clicked() && !selected {
                 *picked = Some(index);

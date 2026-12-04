@@ -204,7 +204,7 @@ fn select_runtime(
     })
 }
 
-fn valid_runtime_name(name: &str) -> bool {
+pub(super) fn valid_runtime_name(name: &str) -> bool {
     name == "jre-legacy"
         || name.strip_prefix("java-runtime-").is_some_and(|suffix| {
             !suffix.is_empty()

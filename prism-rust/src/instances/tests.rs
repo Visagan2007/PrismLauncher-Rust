@@ -422,7 +422,11 @@ fn updates_loader_without_overwriting_other_components() -> Result<()> {
     let mut pack = json!({"formatVersion": 1, "components": [minecraft, other, fabric], "unknown": 4});
     fs::write(&path, serde_json::to_vec(&pack)?)?;
 
-    store.set_loader(&instance, Some(("net.fabricmc.fabric-loader", "0.16.14")))?;
+    store.install_loader_component_allowing_conflicts(
+        &instance,
+        "net.fabricmc.fabric-loader",
+        "0.16.14",
+    )?;
     pack = serde_json::from_slice(&fs::read(&path)?)?;
     assert_eq!(pack["unknown"], 4);
     assert_eq!(pack["components"][0], minecraft);
@@ -434,35 +438,18 @@ fn updates_loader_without_overwriting_other_components() -> Result<()> {
         })
     );
 
-    store.set_loader(
+    store.install_loader_component_allowing_conflicts(
         &instance,
-        Some(("org.quiltmc.quilt-loader", "0.28.1-beta.7")),
+        "org.quiltmc.quilt-loader",
+        "0.28.1-beta.7",
     )?;
-    pack = serde_json::from_slice(&fs::read(&path)?)?;
+    let updated: Value = serde_json::from_slice(&fs::read(path)?)?;
     assert_eq!(
-        pack["components"],
-        json!([minecraft, other, {
+        updated["components"],
+        json!([minecraft, other, pack["components"][2], {
             "uid": "org.quiltmc.quilt-loader", "version": "0.28.1-beta.7",
         }])
     );
-
-    let forge = json!({"uid": "net.minecraftforge", "version": "52.0.0"});
-    pack["components"]
-        .as_array_mut()
-        .unwrap()
-        .push(forge.clone());
-    let before = serde_json::to_vec(&pack)?;
-    fs::write(&path, &before)?;
-    assert!(
-        store
-            .set_loader(&instance, Some(("net.fabricmc.fabric-loader", "0.16.14")))
-            .is_err()
-    );
-    assert_eq!(fs::read(&path)?, before);
-
-    store.set_loader(&instance, None)?;
-    pack = serde_json::from_slice(&fs::read(path)?)?;
-    assert_eq!(pack["components"], json!([minecraft, other, forge]));
     Ok(())
 }
 
@@ -1032,6 +1019,25 @@ fn zip_import_installs_bundled_and_custom_icons_into_icons_dir() -> Result<()> {
     assert_eq!(
         fs::read(icons_dir.join("Zip_Dot MC Pack_Icon.png"))?,
         override_png
+    );
+    Ok(())
+}
+
+#[test]
+fn launch_overrides_uses_calculated_default_only_when_override_window_enabled() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().to_path_buf())?;
+    let instance = store.create("WindowDefault", "", "1.21.1", "grass")?;
+
+    let disabled = instance.launch_overrides()?;
+    assert_eq!(disabled.window, None);
+
+    fs::write(instance.path.join("instance.cfg"), "[General]\nname=WindowDefault\nOverrideWindow=true\n")?;
+    let enabled = instance.launch_overrides()?;
+    let (expected_w, expected_h) = crate::system::display::default_window_size();
+    assert_eq!(
+        enabled.window,
+        Some(GameWindow { width: expected_w, height: expected_h, maximized: false })
     );
     Ok(())
 }

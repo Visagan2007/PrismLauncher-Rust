@@ -177,35 +177,6 @@ fn contrast_ratio_for_luma(y1: f64, y2: f64) -> f64 {
     }
 }
 
-#[allow(dead_code)]
-pub(in crate::ui) fn contrast_ratio(c1: Color32, c2: Color32) -> f64 {
-    contrast_ratio_for_luma(luma(c1), luma(c2))
-}
-
-#[allow(dead_code)]
-pub(in crate::ui) fn lighten(color: Color32, ky: f64, kc: f64) -> Color32 {
-    let mut c = Khcy::from_color(color);
-    c.y = 1.0 - normalize((1.0 - c.y) * (1.0 - ky));
-    c.c = 1.0 - normalize((1.0 - c.c) * kc);
-    c.to_color()
-}
-
-#[allow(dead_code)]
-pub(in crate::ui) fn darken(color: Color32, ky: f64, kc: f64) -> Color32 {
-    let mut c = Khcy::from_color(color);
-    c.y = normalize(c.y * (1.0 - ky));
-    c.c = normalize(c.c * kc);
-    c.to_color()
-}
-
-#[allow(dead_code)]
-pub(in crate::ui) fn shade(color: Color32, ky: f64, kc: f64) -> Color32 {
-    let mut c = Khcy::from_color(color);
-    c.y = normalize(c.y + ky);
-    c.c = normalize(c.c + kc);
-    c.to_color()
-}
-
 fn tint_helper(base: Color32, base_luma: f64, color: Color32, amount: f64) -> Color32 {
     let mut result = Khcy::from_color(mix(base, color, amount.powf(0.3)));
     result.y = mix_f64(base_luma, result.y, amount);
@@ -262,11 +233,13 @@ pub(in crate::ui) fn mix(c1: Color32, c2: Color32, bias: f64) -> Color32 {
 pub(in crate::ui) fn default_log_colors(bg: Color32, fg: Color32) -> LogColors {
     let mut result = LogColors::default();
 
-    let blend = |mut color: Color32| -> Color32 {
-        if luma(fg) > luma(bg) {
-            color = tint(fg, color, 0.5);
+    let lighten_foreground = luma(fg) > luma(bg);
+    let blend = |color: Color32| -> Color32 {
+        if lighten_foreground {
+            tint(fg, color, 0.5)
+        } else {
+            color
         }
-        mix(fg, color, 1.0)
     };
 
     result.set_background(LogLevel::Fatal, Some(Color32::BLACK));
@@ -292,11 +265,12 @@ mod tests {
         assert!((luma(Color32::from_rgb(255, 0, 0)) - 0.2126).abs() < 1e-6);
         assert!((luma(Color32::from_rgb(0, 255, 0)) - 0.7152).abs() < 1e-6);
         assert!((luma(Color32::from_rgb(0, 0, 255)) - 0.0722).abs() < 1e-6);
-        assert!((contrast_ratio(Color32::BLACK, Color32::WHITE) - 21.0).abs() < 1e-6);
+        let contrast = contrast_ratio_for_luma(luma(Color32::BLACK), luma(Color32::WHITE));
+        assert!((contrast - 21.0).abs() < 1e-6);
     }
 
     #[test]
-    fn mix_and_shade_match_upstream_rainbow() {
+    fn mix_matches_upstream_rainbow() {
         // DarkTheme::fadeInactive: WindowText (255,255,255) toward (49,49,49) by 0.5 -> (152,152,152)
         assert_eq!(
             mix(Color32::WHITE, Color32::from_rgb(49, 49, 49), 0.5),
@@ -312,11 +286,6 @@ mod tests {
             mix(Color32::from_rgb(137, 207, 84), Color32::WHITE, 0.5),
             Color32::from_rgb(196, 231, 170)
         );
-
-        let mid = Color32::from_rgb(120, 120, 120);
-        assert!(luma(lighten(mid, 0.3, 1.0)) > luma(mid));
-        assert!(luma(darken(mid, 0.3, 1.0)) < luma(mid));
-        assert!(luma(shade(mid, 0.2, 0.0)) > luma(mid));
     }
 
     #[test]

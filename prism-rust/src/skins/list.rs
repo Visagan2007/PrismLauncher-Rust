@@ -283,10 +283,15 @@ impl SkinList {
                 if acct_cape.id.is_empty() || !seen_ids.insert(acct_cape.id.clone()) {
                     continue;
                 }
+                let cape_file = crate::system::auth::cape_cache_filename(&acct_cape.id);
                 let cached = (!acct_cape.path.is_empty())
                     .then(|| self.dir.join(&acct_cape.path))
-                    .filter(|p| p.is_file())
-                    .unwrap_or_else(|| capes_dir.join(format!("{}.png", acct_cape.id)));
+                    .filter(|p| {
+                        p.is_file()
+                            && !acct_cape.path.contains("..")
+                            && p.starts_with(&self.dir)
+                    })
+                    .unwrap_or_else(|| capes_dir.join(&cape_file));
                 let image = cached.is_file().then(|| load_cape_image(&cached).ok()).flatten();
                 capes.push(CapeOption {
                     id: acct_cape.id.clone(),

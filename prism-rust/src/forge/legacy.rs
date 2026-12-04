@@ -360,6 +360,7 @@ mod tests {
                 &libraries,
                 &client,
                 &cancelled,
+                crate::system::http::DEFAULT_DOWNLOAD_WORKERS,
                 |_| Ok(Cursor::new(CONTENT.to_vec())),
                 |artifact_url| {
                     ensure!(
@@ -377,14 +378,15 @@ mod tests {
             }
             let cached = ForgePlan::parse(ForgeLoader::Forge, version, mc, &index, &bytes)?
                 .materialize_with_checksum(
-                &libraries,
-                &client,
-                &cancelled,
-                |artifact| -> Result<Cursor<Vec<u8>>> {
-                    anyhow::bail!("unexpected fetch after caching {}", artifact.url)
-                },
-                |sha1_url| anyhow::bail!("unexpected sha1 fetch after caching {sha1_url}"),
-            )?;
+                    &libraries,
+                    &client,
+                    &cancelled,
+                    crate::system::http::DEFAULT_DOWNLOAD_WORKERS,
+                    |artifact| -> Result<Cursor<Vec<u8>>> {
+                        anyhow::bail!("unexpected fetch after caching {}", artifact.url)
+                    },
+                    |sha1_url| anyhow::bail!("unexpected sha1 fetch after caching {sha1_url}"),
+                )?;
             assert_eq!(cached.classpath, prepared.classpath);
         }
         Ok(())

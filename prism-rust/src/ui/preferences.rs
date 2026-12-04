@@ -107,7 +107,7 @@ pub(super) fn default_concurrent_tasks() -> u32 {
 }
 
 pub(super) fn default_concurrent_downloads() -> u32 {
-    6
+    crate::system::http::DEFAULT_DOWNLOAD_WORKERS as u32
 }
 
 pub(super) fn default_retry_limit() -> u32 {
@@ -430,6 +430,8 @@ pub(super) struct Preferences {
     pub(super) window_width: u32,
     #[serde(alias = "MinecraftWinHeight", alias = "MCWindowHeight")]
     pub(super) window_height: u32,
+    #[serde(default)]
+    pub(super) default_window_size_applied: bool,
     pub(super) hide_launcher_on_launch: bool,
     pub(super) quit_launcher_on_close: bool,
     pub(super) show_console_on_launch: bool,
@@ -488,6 +490,10 @@ pub(super) struct Preferences {
     pub(super) fallback_mr_blocked_mods: bool,
     #[serde(alias = "TechnicClientID", skip_serializing_if = "String::is_empty")]
     pub(super) technic_client_id: String,
+    #[serde(default, alias = "MSAClientIDOverride", skip_serializing_if = "String::is_empty")]
+    pub(super) msa_client_id_override: String,
+    #[serde(default, alias = "LastOfflinePlayerName", skip_serializing_if = "String::is_empty")]
+    pub(super) last_offline_player_name: String,
     // Tools
     pub(super) text_editor_path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -508,6 +514,10 @@ pub(super) struct Preferences {
 
 impl Default for Preferences {
     fn default() -> Self {
+        let ((window_width, window_height), default_window_size_applied) =
+            crate::system::display::default_window_size_for_display(
+                crate::system::display::primary_display_resolution(),
+            );
         Self {
             setup_completed: false,
             last_hostname: String::new(),
@@ -575,8 +585,9 @@ impl Default for Preferences {
             console_font: "Courier New".into(),
             console_font_size: 10,
             start_maximized: false,
-            window_width: 854,
-            window_height: 480,
+            window_width,
+            window_height,
+            default_window_size_applied,
             hide_launcher_on_launch: true,
             quit_launcher_on_close: false,
             show_console_on_launch: false,
@@ -621,6 +632,8 @@ impl Default for Preferences {
             flame_key_override: String::new(),
             fallback_mr_blocked_mods: true,
             technic_client_id: String::new(),
+            msa_client_id_override: String::new(),
+            last_offline_player_name: String::new(),
             text_editor_path: String::new(),
             mcedit_path: String::new(),
             world_tools: Vec::new(),
@@ -738,8 +751,12 @@ pub(super) enum Theme {
 }
 
 impl Preferences {
+    pub(super) fn file_path(root: &Path) -> PathBuf {
+        root.join("prism-rust.json")
+    }
+
     pub(super) fn read(root: &Path) -> Result<Self> {
-        let path = root.join("prism-rust.json");
+        let path = Self::file_path(root);
         match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).context("Reading launcher settings"),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
@@ -749,7 +766,7 @@ impl Preferences {
 
     pub(super) fn write(&self, root: &Path) -> Result<()> {
         use std::io::Write;
-        let path = root.join("prism-rust.json");
+        let path = Self::file_path(root);
         let mut file = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer_pretty(&mut file, self)?;
         file.write_all(b"\n")?;
@@ -839,6 +856,7 @@ impl Preferences {
             autodownload_java: self.autodownload_java,
             autodiscover_java: self.autodetect_java,
             pinned_java_paths,
+            download_workers: self.concurrent_downloads as usize,
             target: None,
             commands: if self.custom_commands_enabled {
                 self.custom_commands()
@@ -875,6 +893,30 @@ impl Preferences {
 
     pub(super) fn game_window(&self) -> GameWindow {
         GameWindow { width: self.window_width, height: self.window_height, maximized: self.start_maximized }
+    }
+
+    pub(super) fn apply_default_window_size(&mut self, display_size: Option<(u32, u32)>) -> bool {
+        if self.default_window_size_applied {
+            return false;
+        }
+        if (self.window_width, self.window_height)
+            != (
+                crate::system::display::FALLBACK_WINDOW_WIDTH,
+                crate::system::display::FALLBACK_WINDOW_HEIGHT,
+            )
+        {
+            self.default_window_size_applied = true;
+            return true;
+        }
+        let ((width, height), resolved) =
+            crate::system::display::default_window_size_for_display(display_size);
+        if !resolved {
+            return false;
+        }
+        self.window_width = width;
+        self.window_height = height;
+        self.default_window_size_applied = true;
+        true
     }
 }
 
@@ -1037,5 +1079,61 @@ mod tests {
         assert!(VALID_ICON_THEMES.contains(&"Legacy"));
         assert!(is_valid_icon_theme_name("Legacy"));
         assert!(is_valid_icon_theme_name("Simple (White)"));
+    }
+
+    #[test]
+    fn migrates_legacy_default_window_size_once_while_preserving_custom_choices() {
+        let legacy_default: Preferences = serde_json::from_str(
+            r#"{"window_width":854,"window_height":480}"#,
+        )
+        .expect("deserialize legacy default prefs");
+        assert!(!legacy_default.default_window_size_applied);
+
+        let mut migrated = legacy_default.clone();
+        assert!(migrated.apply_default_window_size(Some((2560, 1600))));
+        assert_eq!((migrated.window_width, migrated.window_height), (1920, 1200));
+        assert!(migrated.default_window_size_applied);
+
+        // Migration runs only once even if display changes later.
+        assert!(!migrated.apply_default_window_size(Some((1920, 1080))));
+        assert_eq!((migrated.window_width, migrated.window_height), (1920, 1200));
+
+        // Pre-existing custom size (e.g. 1280x720) without the flag stays untouched.
+        let mut custom: Preferences = serde_json::from_str(
+            r#"{"window_width":1280,"window_height":720}"#,
+        )
+        .expect("deserialize legacy custom prefs");
+        assert!(custom.apply_default_window_size(Some((2560, 1600))));
+        assert_eq!((custom.window_width, custom.window_height), (1280, 720));
+        assert!(custom.default_window_size_applied);
+
+        // Explicit user choice of 854x480 after flag is set stays 854x480.
+        let mut explicit_854: Preferences = serde_json::from_str(
+            r#"{"window_width":854,"window_height":480,"default_window_size_applied":true}"#,
+        )
+        .expect("deserialize explicit 854x480 prefs");
+        assert!(!explicit_854.apply_default_window_size(Some((2560, 1600))));
+        assert_eq!((explicit_854.window_width, explicit_854.window_height), (854, 480));
+
+        // Headless/unknown display leaves flag unset so a later UI frame can resolve it.
+        let mut deferred = legacy_default;
+        assert!(!deferred.apply_default_window_size(None));
+        assert!(!deferred.default_window_size_applied);
+        assert!(deferred.apply_default_window_size(Some((2560, 1600))));
+        assert_eq!((deferred.window_width, deferred.window_height), (1920, 1200));
+        assert!(deferred.default_window_size_applied);
+    }
+
+    #[test]
+    fn deserializes_upstream_msa_client_id_and_last_offline_player_aliases() {
+        let prefs: Preferences = serde_json::from_str(
+            r#"{"MSAClientIDOverride":"c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb","LastOfflinePlayerName":"AlexPlayer"}"#,
+        )
+        .expect("deserialize MSA preferences aliases");
+        assert_eq!(
+            prefs.msa_client_id_override,
+            "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb"
+        );
+        assert_eq!(prefs.last_offline_player_name, "AlexPlayer");
     }
 }

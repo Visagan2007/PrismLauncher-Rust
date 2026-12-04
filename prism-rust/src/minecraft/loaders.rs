@@ -382,13 +382,6 @@ pub fn loader_version_details(
     }
 }
 
-pub fn loader_versions(loader_uid: &str, minecraft_version: &str) -> Result<Vec<String>> {
-    Ok(loader_version_details(loader_uid, minecraft_version)?
-        .into_iter()
-        .map(|info| info.version)
-        .collect())
-}
-
 pub(super) fn fetch_manifest(client: &Client) -> Result<VersionManifest> {
     fetch_json(client, &version_manifest_url()).context("Parse Minecraft version catalog")
 }

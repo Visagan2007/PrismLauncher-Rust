@@ -28,14 +28,13 @@ const MAX_CACHED_INSTANCE_TABS: usize = 16;
 pub(super) struct ResourceIconKey {
     pub(super) folder: PathBuf,
     pub(super) base_name_lower: String,
-    pub(super) modified_epoch: u64,
-    pub(super) size_bytes: u64,
+    pub(super) icon_hash: u64,
 }
 
 #[derive(Clone)]
 pub(super) struct CachedResourceTab {
     pub(super) entries: Arc<Vec<crate::instances::resources::ResourceEntry>>,
-    pub(super) records: Arc<Vec<crate::instances::resources::CachedResourceRecord>>,
+    pub(super) cache: Arc<crate::instances::resources::ResourceScanCache>,
     pub(super) symlink_paths: Arc<HashSet<PathBuf>>,
     pub(super) scan_error: Option<String>,
     pub(super) last_checked: Instant,
@@ -207,6 +206,7 @@ impl EditorTabCaches {
     ) {
         if let Some(tab) = self.resources.get_mut(&(folder.to_path_buf(), kind)) {
             tab.dirty = true;
+            tab.in_flight_request = None;
         }
     }
 
@@ -214,6 +214,7 @@ impl EditorTabCaches {
         for ((tab_folder, _), tab) in &mut self.resources {
             if tab_folder == folder {
                 tab.dirty = true;
+                tab.in_flight_request = None;
             }
         }
     }
@@ -257,6 +258,7 @@ impl EditorTabCaches {
         if let Some(tab) = self.worlds.get_mut(saves_dir) {
             tab.dirty = true;
             tab.force_full |= force_full;
+            tab.in_flight_request = None;
         }
     }
 
@@ -321,7 +323,7 @@ impl EditorTabCaches {
 }
 
 /// How long a directory listing or parsed `mmc-pack.json` is reused by the editor tabs.
-pub(super) const IO_CACHE_TTL: Duration = Duration::from_millis(1500);
+pub(super) const EDITOR_REPAINT_INTERVAL: Duration = Duration::from_millis(1500);
 /// Minimum delay between repaints requested by streaming game output.
 pub(super) const LOG_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 /// How long a changed "last instance" setting waits before it is written to disk.
@@ -459,76 +461,6 @@ impl LogSink {
     }
 }
 
-/// A directory listing that the editor tabs reuse for `IO_CACHE_TTL`.
-#[allow(dead_code)]
-pub(super) struct FolderListing {
-    pub(super) instance: PathBuf,
-    pub(super) path: PathBuf,
-    pub(super) entries: Arc<Vec<FolderEntry>>,
-    pub(super) at: Instant,
-}
-
-#[allow(dead_code)]
-pub(super) struct CachedComponents {
-    pub(super) instance: PathBuf,
-    pub(super) at: Instant,
-    pub(super) value: Vec<(String, String)>,
-}
-
-#[allow(dead_code)]
-pub(super) type LoaderInfo = Result<(bool, Option<&'static str>), String>;
-
-#[allow(dead_code)]
-pub(super) struct CachedLoader {
-    pub(super) instance: PathBuf,
-    pub(super) at: Instant,
-    pub(super) value: LoaderInfo,
-}
-
-/// Short-lived cache for filesystem reads that the editor tabs would otherwise
-/// repeat on every frame. It is emptied whenever the editor closes or the
-/// instance list is reloaded, so it never holds data for longer than needed.
-#[derive(Default)]
-pub(super) struct EditorIoCache {
-    pub(super) listings: HashMap<String, FolderListing>,
-    pub(super) components: Option<CachedComponents>,
-    pub(super) loader: Option<CachedLoader>,
-}
-
-impl EditorIoCache {
-    pub(super) fn invalidate(&mut self) {
-        self.listings.clear();
-        self.components = None;
-        self.loader = None;
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.listings.is_empty() && self.components.is_none() && self.loader.is_none()
-    }
-
-    /// Drops entries older than `IO_CACHE_TTL * 10` so idle editor tabs do not
-    /// keep directory listings or metadata cached past usefulness.
-    pub(super) fn prune_stale(&mut self, now: Instant) {
-        let max_age = IO_CACHE_TTL * 10;
-        self.listings
-            .retain(|_, entry| now.saturating_duration_since(entry.at) < max_age);
-        if self
-            .components
-            .as_ref()
-            .is_some_and(|entry| now.saturating_duration_since(entry.at) >= max_age)
-        {
-            self.components = None;
-        }
-        if self
-            .loader
-            .as_ref()
-            .is_some_and(|entry| now.saturating_duration_since(entry.at) >= max_age)
-        {
-            self.loader = None;
-        }
-    }
-}
-
 /// The currently selected log file.
 pub(super) struct CachedLog {
     pub(super) path: PathBuf,
@@ -621,7 +553,7 @@ pub(super) enum Event {
     WorldJoinSupport(String, u64, Result<bool>),
     LoaderVersions(u64, Result<Vec<minecraft::LoaderVersionInfo>>),
     ComponentVersions(u64, Result<Vec<ComponentVersionEntry>>),
-    DownloadAllFinished(Result<()>),
+    DownloadAllFinished(String, Result<()>),
     VersionDepsResolved {
         instance_path: PathBuf,
         explicit_reload: bool,
@@ -694,6 +626,37 @@ pub(super) enum Event {
         username: String,
         result: Result<crate::skins::requests::DownloadedUserSkin>,
     },
+    MsaSkinSynced {
+        request_id: u64,
+        result: std::result::Result<crate::auth::Account, crate::system::msa::MsaSkinSyncError>,
+    },
+    CapeImageDownloaded {
+        account_key: String,
+        cape_id: String,
+        path: PathBuf,
+        image: image::RgbaImage,
+    },
+    MsaLoginProgress {
+        branch_id: u64,
+        progress: crate::system::msa::MsaProgress,
+    },
+    MsaLoginFinished {
+        branch_id: u64,
+        outcome: crate::system::msa::AuthFlowOutcome,
+    },
+    AccountRefreshFinished {
+        key: String,
+        outcome: crate::system::msa::AuthFlowOutcome,
+    },
+    ProfileNameChecked {
+        request_id: u64,
+        name: String,
+        result: std::result::Result<crate::ui::profile_setup_dialog::NameAvailability, String>,
+    },
+    ProfileSetupFinished {
+        request_id: u64,
+        result: std::result::Result<crate::auth::Account, String>,
+    },
     GameProcess(String, GameProcessState),
     Exited(String, Result<()>),
 }
@@ -732,6 +695,23 @@ pub(super) struct InlineRename {
     pub(super) selected_once: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct OfflineLaunchDraft {
+    pub(super) instance: Instance,
+    pub(super) target: Option<LaunchTarget>,
+    pub(super) name: String,
+    pub(super) allow_invalid: bool,
+    pub(super) focus: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct PendingRefreshLaunch {
+    pub(super) account_key: String,
+    pub(super) instance: Instance,
+    pub(super) target: Option<LaunchTarget>,
+    pub(super) cancel: Arc<AtomicBool>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum LaunchSessionMode {
     Normal,
@@ -741,7 +721,7 @@ pub(super) enum LaunchSessionMode {
 
 pub(super) enum ResolvedLaunchAccount {
     Stored { uuid: String },
-    Temporary { session: crate::minecraft::Session, demo: bool },
+    Temporary { session: Box<crate::minecraft::Session>, demo: bool },
 }
 
 
@@ -783,10 +763,236 @@ pub(super) fn guessed_lwjgl_version(mc_ver: &str) -> &'static str {
     }
 }
 
-#[derive(Clone)]
-#[allow(dead_code)]
-pub(super) struct FolderEntry {
-    pub(super) path: PathBuf,
-    pub(super) name: String,
-    pub(super) modified: String,
+#[derive(Clone, Debug, Default)]
+pub(super) struct AccountRuntimeState {
+    pub(super) state: auth::AccountState,
+    pub(super) error: Option<String>,
+    pub(super) network_error: bool,
+    pub(super) validity: auth::Validity,
+    pub(super) in_use: bool,
+}
+
+#[derive(Default)]
+pub(super) struct AccountRefreshScheduler {
+    pub(super) queue: std::collections::VecDeque<(String, bool)>,
+    pub(super) active: Option<String>,
+    pub(super) active_cancel: Option<Arc<AtomicBool>>,
+    pub(super) next_allowed_at: Option<Instant>,
+    pub(super) last_sweep_at: Option<Instant>,
+}
+
+impl AccountRefreshScheduler {
+    const PER_ACCOUNT_PACING: Duration = Duration::from_secs(20);
+    const HOURLY_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+
+    pub(super) fn enqueue_startup(
+        &mut self,
+        accounts: &[auth::Account],
+        active_key: &str,
+        states: &HashMap<String, AccountRuntimeState>,
+        now_unix: i64,
+        now: Instant,
+    ) {
+        self.last_sweep_at = Some(now);
+        let mut ordered: Vec<&auth::Account> = Vec::with_capacity(accounts.len());
+        if let Some(active) = accounts.iter().find(|a| a.matches_key(active_key)) {
+            ordered.push(active);
+        }
+        for acc in accounts {
+            if !ordered.iter().any(|existing| existing.account_key() == acc.account_key()) {
+                ordered.push(acc);
+            }
+        }
+        for acc in ordered {
+            let key = acc.account_key();
+            let runtime = states.get(key);
+            let in_use = runtime.is_some_and(|st| st.in_use);
+            let working = runtime.is_some_and(|st| st.state == auth::AccountState::Working);
+            let mut check = acc.clone();
+            if let Some(st) = runtime {
+                check.validity = st.validity;
+            }
+            if !in_use
+                && !working
+                && check.should_refresh(now_unix, false)
+                && self.active.as_deref() != Some(key)
+                && !self.queue.iter().any(|(q, _)| q == key)
+            {
+                self.queue.push_back((key.to_owned(), false));
+            }
+        }
+    }
+
+    pub(super) fn request_manual(
+        &mut self,
+        key: &str,
+        states: &HashMap<String, AccountRuntimeState>,
+    ) {
+        let busy = states
+            .get(key)
+            .is_some_and(|st| st.in_use || st.state == auth::AccountState::Working);
+        if busy || self.active.as_deref() == Some(key) {
+            return;
+        }
+        self.queue.retain(|(existing, _)| existing != key);
+        self.queue.push_front((key.to_owned(), true));
+    }
+
+    pub(super) fn pop_ready(
+        &mut self,
+        now: Instant,
+        accounts: &[auth::Account],
+        states: &HashMap<String, AccountRuntimeState>,
+        now_unix: i64,
+    ) -> Option<String> {
+        if self.active.is_some() {
+            return None;
+        }
+        if self.next_allowed_at.is_some_and(|ready_at| now < ready_at) {
+            return None;
+        }
+        while let Some((key, explicit)) = self.queue.pop_front() {
+            let runtime = states.get(&key);
+            let busy = runtime
+                .is_some_and(|st| st.in_use || st.state == auth::AccountState::Working);
+            if busy {
+                continue;
+            }
+            let Some(account) = accounts.iter().find(|a| a.matches_key(&key)) else {
+                continue;
+            };
+            if account.account_type != auth::AccountType::Msa {
+                continue;
+            }
+            let mut check = account.clone();
+            if let Some(st) = runtime {
+                check.validity = st.validity;
+            }
+            if explicit || check.should_refresh(now_unix, false) {
+                self.active = Some(key.clone());
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    pub(super) fn on_finished(&mut self, key: &str, now: Instant) {
+        if self.active.as_deref() == Some(key) {
+            self.active = None;
+            self.active_cancel = None;
+            self.next_allowed_at = Some(now + Self::PER_ACCOUNT_PACING);
+        }
+    }
+
+    pub(super) fn claim_active(&mut self, key: &str, cancel: Arc<AtomicBool>) {
+        self.queue.retain(|(existing, _)| existing != key);
+        self.active = Some(key.to_owned());
+        self.active_cancel = Some(cancel);
+    }
+
+    pub(super) fn cancel_active(&self, key: &str) {
+        if self.active.as_deref() == Some(key)
+            && let Some(flag) = &self.active_cancel
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn tick_hourly(
+        &mut self,
+        now: Instant,
+        accounts: &[auth::Account],
+        active_key: &str,
+        states: &HashMap<String, AccountRuntimeState>,
+        now_unix: i64,
+    ) {
+        if self.active.is_some() || !self.queue.is_empty() {
+            return;
+        }
+        if self
+            .last_sweep_at
+            .is_none_or(|prev| now.duration_since(prev) >= Self::HOURLY_SWEEP_INTERVAL)
+        {
+            self.enqueue_startup(accounts, active_key, states, now_unix, now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod account_scheduler_tests {
+    use super::*;
+
+    #[test]
+    fn scheduler_skips_claimed_and_already_working_accounts_and_prioritizes_default() {
+        let now_unix = 1_700_000_000;
+        let t0 = Instant::now();
+        let offline = auth::Account {
+            account_type: auth::AccountType::Offline,
+            username: "Off".into(),
+            uuid: "off-1".into(),
+            validity: auth::Validity::Certain,
+            ..Default::default()
+        };
+        let mut msa1 = auth::Account {
+            id: "msa-1".into(),
+            account_type: auth::AccountType::Msa,
+            username: "Secondary".into(),
+            uuid: "msa-1".into(),
+            validity: auth::Validity::Assumed,
+            ..Default::default()
+        };
+        let mut msa_def = msa1.clone();
+        msa_def.id = "msa-def".into();
+        msa_def.uuid = "msa-def".into();
+        msa_def.username = "Primary".into();
+
+        let mut states = HashMap::new();
+        states.insert(
+            "msa-1".into(),
+            AccountRuntimeState {
+                in_use: true,
+                validity: auth::Validity::Assumed,
+                ..Default::default()
+            },
+        );
+        states.insert(
+            "msa-def".into(),
+            AccountRuntimeState {
+                validity: auth::Validity::Assumed,
+                ..Default::default()
+            },
+        );
+
+        let mut sched = AccountRefreshScheduler::default();
+        let accounts = vec![offline, msa1.clone(), msa_def.clone()];
+        sched.enqueue_startup(&accounts, "msa-def", &states, now_unix, t0);
+        // Active/default account is popped first; claimed msa-1 is skipped.
+        assert_eq!(
+            sched.pop_ready(t0, &accounts, &states, now_unix).as_deref(),
+            Some("msa-def")
+        );
+        assert_eq!(sched.pop_ready(t0, &accounts, &states, now_unix), None);
+
+        sched.on_finished("msa-def", t0);
+        // Unclaim msa-1 and check 20s pacing gate.
+        states.get_mut("msa-1").unwrap().in_use = false;
+        msa1.validity = auth::Validity::Certain;
+        msa1.yggdrasil_token = Some(auth::StoredToken {
+            not_after: now_unix + 48 * 3600,
+            ..Default::default()
+        });
+        let accounts_fresh = vec![msa1.clone(), msa_def];
+        // Manual request jumps to front and runs even when ygg token isn't near expiry, after 20s wait.
+        sched.request_manual("msa-1", &states);
+        assert_eq!(
+            sched.pop_ready(t0 + Duration::from_secs(19), &accounts_fresh, &states, now_unix),
+            None
+        );
+        assert_eq!(
+            sched
+                .pop_ready(t0 + Duration::from_secs(20), &accounts_fresh, &states, now_unix)
+                .as_deref(),
+            Some("msa-1")
+        );
+    }
 }

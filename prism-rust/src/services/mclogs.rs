@@ -4,7 +4,6 @@ use reqwest::Url;
 use serde::Deserialize;
 use std::sync::LazyLock;
 
-pub const MCLOGS_API: &str = "https://api.mclo.gs/1/log";
 const MCLOGS_RESPONSE_LIMIT: u64 = 1024 * 1024;
 
 static WIN_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -32,16 +31,11 @@ static URL_CREDENTIALS_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 #[derive(Debug, Deserialize)]
-pub struct McLogsResponse {
-    pub success: bool,
+struct McLogsResponse {
+    success: bool,
+    url: Option<String>,
     #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub raw: Option<String>,
-    #[serde(default)]
-    pub error: Option<String>,
+    error: Option<String>,
 }
 
 /// Anonymizes log content by stripping user paths and sensitive tokens
@@ -63,11 +57,6 @@ pub fn anonymize_log(log: &str) -> String {
     let res = URL_CREDENTIALS_RE.replace_all(&res, "${1}<redacted>@");
 
     res.into_owned()
-}
-
-/// Uploads log text to mclo.gs, returning the shareable URL
-pub fn upload_log(log_text: &str) -> Result<String> {
-    upload_paste("mclo.gs", "", log_text)
 }
 
 pub(crate) fn upload_paste(service: &str, base_url: &str, log_text: &str) -> Result<String> {
@@ -236,7 +225,7 @@ mod tests {
                 "PRISM_MCLOGS_API_URL",
                 "http://example.invalid/1/log",
             );
-            let err = upload_log("hello log").unwrap_err();
+            let err = upload_paste("mclo.gs", "", "hello log").unwrap_err();
             assert!(err.to_string().contains("HTTPS"), "unexpected: {err}");
         }
 
@@ -268,8 +257,8 @@ mod tests {
         });
 
         let _env = crate::build_config::tests::EnvVarGuard::set("PRISM_MCLOGS_API_URL", &url);
-        assert_eq!(upload_log("hello log")?, "https://mclo.gs/a");
-        assert!(upload_log("hello log").is_err());
+        assert_eq!(upload_paste("mclo.gs", "", "hello log")?, "https://mclo.gs/a");
+        assert!(upload_paste("mclo.gs", "", "hello log").is_err());
         worker.join().unwrap();
         Ok(())
     }

@@ -2305,7 +2305,6 @@ fn toolbar_context_menu_toggles_and_news_loading() -> Result<()> {
     launcher.latest_news = Some(crate::news::NewsItem {
         title: "Test News Headline".into(),
         link: "https://example.com/news".into(),
-        date: "2026-11-20".into(),
     });
 
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
@@ -2488,7 +2487,7 @@ fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
 
     let (acct_texts, acct_blue) = collect_page(&ctx, &mut launcher, SettingPage::Accounts);
     assert!(!acct_blue);
-    assert!(!acct_texts.iter().any(|(t, _)| t.contains("Microsoft")));
+    assert!(acct_texts.iter().any(|(t, _)| t == "Add Microsoft"));
     assert!(acct_texts.iter().any(|(t, _)| t == "Add Offline"));
     assert!(acct_texts.iter().any(|(t, _)| t == "Manage Skins"));
     let acct_ok_bottom = acct_texts
@@ -2504,8 +2503,36 @@ fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
 
     let (svc_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Services);
     assert!(svc_texts.iter().any(|(t, _)| t == "API Keys"));
-    assert!(!svc_texts.iter().any(|(t, _)| t.contains("Microsoft")));
     assert!(svc_texts.iter().any(|(t, _)| t == "Enable fallback to Modrinth for blocked mods"));
+    let mut svc_scrolled = egui::FullOutput::default();
+    for _ in 0..3 {
+        svc_scrolled = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pos2(420.0, 350.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -400.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut page = SettingPage::Services;
+                    let h = ui.available_height();
+                    launcher.settings(ui, &mut page, h);
+                });
+            },
+        );
+    }
+    let svc_scrolled_texts: Vec<String> = collect_all_texts(&svc_scrolled)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert!(svc_scrolled_texts.iter().any(|t| t == "Microsoft Authentication"));
 
     let (tools_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Tools);
     assert!(tools_texts.iter().any(|(t, _)| t == "World Tools"));
@@ -2853,6 +2880,7 @@ fn instance_delete_while_running_shows_cannot_delete_running_instance_warning() 
     launcher.launcher_cancel = Some(Arc::new(AtomicBool::new(false)));
     launcher.active_launch = Some(ActiveLaunchSession {
         instance_id: instance.id,
+        account_key: None,
         started_at: None,
         close_after_launch: false,
         quit_after_game_stop: false,
@@ -2990,6 +3018,37 @@ fn error_dialog_renders_critical_icon_and_selectable_text() -> Result<()> {
 }
 
 #[test]
+fn instance_downloads_survive_editor_changes_and_finish_independently() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let first = store.create("First download", "", "1.21.1", "default")?;
+    let second = store.create("Second download", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher
+        .instance_downloads
+        .extend([first.id.clone(), second.id.clone()]);
+    launcher.editor_page_state = Default::default();
+    launcher.select(second.id.clone());
+    assert!(!launcher.enabled(Action::Launch));
+    assert!(!launcher.enabled(Action::Delete));
+    launcher
+        .tx
+        .send(Event::DownloadAllFinished(first.id.clone(), Ok(())))?;
+    launcher.events(&ctx);
+    assert!(!launcher.instance_downloads.contains(&first.id));
+    assert!(launcher.instance_downloads.contains(&second.id));
+    assert!(!launcher.enabled(Action::Launch));
+    launcher
+        .tx
+        .send(Event::DownloadAllFinished(second.id, Ok(())))?;
+    launcher.events(&ctx);
+    assert!(launcher.instance_downloads.is_empty());
+    assert!(launcher.enabled(Action::Launch));
+    Ok(())
+}
+
+#[test]
 fn download_all_without_account_shows_error_message_box() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
@@ -3040,7 +3099,7 @@ fn download_all_without_account_shows_error_message_box() -> Result<()> {
     let warning_out = render(&mut launcher, vec![]);
 
     assert!(
-        !launcher.editor_page_state.version_page.downloading_all,
+        launcher.instance_downloads.is_empty(),
         "DownloadAll must not launch background download when accounts is empty"
     );
     group_dialog_label(&warning_out, &message_viewport_title("Error"))?;
@@ -3174,6 +3233,7 @@ fn running_instance_prompts_before_mod_update_or_version_change() -> Result<()> 
     launcher.launcher_cancel = Some(Arc::new(AtomicBool::new(false)));
     launcher.active_launch = Some(ActiveLaunchSession {
         instance_id: instance.id.clone(),
+        account_key: None,
         started_at: None,
         close_after_launch: false,
         quit_after_game_stop: false,
@@ -3360,7 +3420,6 @@ fn resource_browser_confirm_close_defaults_to_no_and_yes_closes() -> Result<()> 
     });
 
     let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 720.0));
-    let mut override_loaders = false;
     let mut sim_time = 1.0_f64;
     let mut render = |browser: &mut ResourceBrowserModal, events: Vec<egui::Event>| {
         sim_time += if events.is_empty() { 1.0 } else { 0.02 };
@@ -3374,7 +3433,7 @@ fn resource_browser_confirm_close_defaults_to_no_and_yes_closes() -> Result<()> 
             },
             |ctx| {
                 action =
-                    browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                    browser.show(ctx, &tx, &mut artwork, root.path(), false);
             },
         );
         (output, action)
@@ -3514,7 +3573,6 @@ fn resource_browser_page_container_project_item_filter_and_review_parity() -> Re
     });
 
     let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 740.0));
-    let mut override_loaders = false;
     let mut sim_time = 1.0_f64;
     let mut render = |browser: &mut ResourceBrowserModal, events: Vec<egui::Event>| {
         sim_time += if events.is_empty() { 1.0 } else { 0.02 };
@@ -3526,7 +3584,7 @@ fn resource_browser_page_container_project_item_filter_and_review_parity() -> Re
                 ..Default::default()
             },
             |ctx| {
-                let _ = browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                let _ = browser.show(ctx, &tx, &mut artwork, root.path(), false);
             },
         )
     };
@@ -3857,7 +3915,6 @@ fn resource_browser_page_container_project_item_filter_and_review_parity() -> Re
                     &tx,
                     &mut rp_artwork,
                     root.path(),
-                    &mut override_loaders,
                     false,
                 );
             },
@@ -3911,7 +3968,6 @@ fn resource_browser_auto_fetches_next_page_at_list_end() -> Result<()> {
         .collect();
 
     let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 720.0));
-    let mut override_loaders = false;
     let mut sim_time = 1.0_f64;
     let mut render = |browser: &mut ResourceBrowserModal, events: Vec<egui::Event>| {
         sim_time += 0.05;
@@ -3923,7 +3979,7 @@ fn resource_browser_auto_fetches_next_page_at_list_end() -> Result<()> {
                 ..Default::default()
             },
             |ctx| {
-                let _ = browser.show(ctx, &tx, &mut artwork, root.path(), &mut override_loaders, false);
+                let _ = browser.show(ctx, &tx, &mut artwork, root.path(), false);
             },
         )
     };
@@ -3994,7 +4050,7 @@ fn resource_browser_auto_fetches_next_page_at_list_end() -> Result<()> {
             ..Default::default()
         },
         |ctx| {
-            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), &mut override_loaders, false);
+            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), false);
         },
     );
     let list_out = d_ctx.run(
@@ -4003,7 +4059,7 @@ fn resource_browser_auto_fetches_next_page_at_list_end() -> Result<()> {
             ..Default::default()
         },
         |ctx| {
-            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), &mut override_loaders, false);
+            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), false);
         },
     );
     let opti_pos = find_label_recursive(&list_out, "OptiGUI")?;
@@ -4020,7 +4076,7 @@ fn resource_browser_auto_fetches_next_page_at_list_end() -> Result<()> {
             ..Default::default()
         },
         |ctx| {
-            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), &mut override_loaders, false);
+            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), false);
         },
     );
     let _ = d_ctx.run(
@@ -4030,7 +4086,7 @@ fn resource_browser_auto_fetches_next_page_at_list_end() -> Result<()> {
             ..Default::default()
         },
         |ctx| {
-            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), &mut override_loaders, false);
+            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), false);
         },
     );
     let _ = details_browser.receive(
@@ -4060,7 +4116,7 @@ fn resource_browser_auto_fetches_next_page_at_list_end() -> Result<()> {
             ..Default::default()
         },
         |ctx| {
-            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), &mut override_loaders, false);
+            let _ = details_browser.show(ctx, &tx, &mut d_artwork, root.path(), false);
         },
     );
     find_label_recursive(&details_out, "opekope2")?;
@@ -4872,6 +4928,7 @@ fn rename_instance_folder_guards_conflict_and_running_and_remember_no() -> Resul
     launcher.launcher_cancel = Some(Arc::new(AtomicBool::new(false)));
     launcher.active_launch = Some(ActiveLaunchSession {
         instance_id: renamed_first.id.clone(),
+        account_key: None,
         started_at: None,
         close_after_launch: false,
         quit_after_game_stop: false,
@@ -5080,6 +5137,7 @@ fn kill_from_edit_dialog_persists_unsaved_settings_edits() -> Result<()> {
     launcher.launcher_cancel = Some(cancel.clone());
     launcher.active_launch = Some(ActiveLaunchSession {
         instance_id: instance.id.clone(),
+        account_key: None,
         started_at: None,
         close_after_launch: false,
         quit_after_game_stop: false,
@@ -5379,9 +5437,8 @@ fn setup_wizard_runs_once_on_fresh_profile_and_skips_after_finish() -> Result<()
     for label in ["Account", "Add Offline account", "Finish", "< Back"] {
         assert!(setup_label(&output, label).is_some(), "{label}");
     }
-    for label in ["Refresh", "Microsoft"] {
-        assert!(setup_label(&output, label).is_none(), "{label}");
-    }
+    assert!(setup_label(&output, "Add Microsoft account").is_some());
+    assert!(setup_label(&output, "Refresh").is_none(), "Refresh");
 
     let output = setup_click(&ctx, &mut launcher, "Add Offline account");
     assert!(setup_label(&output, "Username:").is_some());
@@ -5586,7 +5643,6 @@ fn movable_toolbars_drag_between_allowed_dock_areas_and_switch_instance_orientat
     launcher.latest_news = Some(crate::news::NewsItem {
         title: "Headline".into(),
         link: "https://example.com".into(),
-        date: "2026-12-01".into(),
     });
     let size = vec2(1200.0, 700.0);
     let _ = setup_frame(&ctx, &mut launcher, size, vec![], false);
@@ -5794,5 +5850,1468 @@ fn toolbar_pop_out_and_settle_animation_curves_and_lifecycle() -> Result<()> {
     );
     assert!(launcher.toolbar_drag.is_none());
     assert!(launcher.toolbar_settle.is_some());
+    Ok(())
+}
+
+#[test]
+fn new_instance_loading_spinner_renders_in_footer_and_search_bar_does_not_overlap_panes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.flame_key_override = "fixture-cf-key".into();
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(740.0, 540.0));
+
+    let find_all_in = |shapes: &[egui::epaint::ClippedShape], target: &str| -> Vec<egui::Rect> {
+        let mut out = Vec::new();
+        fn walk(shape: &egui::Shape, target: &str, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text.trim() == target => {
+                    out.push(text.galley.rect.translate(text.pos.to_vec2()));
+                }
+                egui::Shape::Vec(items) => {
+                    for s in items {
+                        walk(s, target, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for shape in shapes {
+            walk(&shape.shape, target, &mut out);
+        }
+        out
+    };
+    let collect_rects = |shapes: &[egui::epaint::ClippedShape]| -> Vec<egui::Rect> {
+        let mut out = Vec::new();
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(r) if r.stroke != Stroke::NONE || r.fill != Color32::TRANSPARENT => {
+                    out.push(r.rect);
+                }
+                egui::Shape::Vec(items) => {
+                    for s in items {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for shape in shapes {
+            walk(&shape.shape, &mut out);
+        }
+        out
+    };
+
+    let cases: &[(NewInstanceTab, &str)] = &[
+        (NewInstanceTab::Modrinth, "Searching Modrinth…"),
+        (NewInstanceTab::CurseForge, "Searching CurseForge…"),
+        (NewInstanceTab::AtLauncher, "Loading ATLauncher packs…"),
+        (NewInstanceTab::Ftb, "Loading FTB packs… 0"),
+        (NewInstanceTab::FtbLegacy, "Loading FTB Legacy packs…"),
+        (NewInstanceTab::FtbAppImport, "Finding FTB App instances…"),
+        (NewInstanceTab::Technic, "Loading Technic packs…"),
+    ];
+
+    let mut failures = Vec::new();
+    for &(tab, expected_status) in cases {
+        launcher.open_new_instance(&ctx, String::new());
+        let Some(Dialog::New(mut form)) = launcher.dialog.take() else {
+            anyhow::bail!("Expected Dialog::New to open");
+        };
+        form.tab = tab;
+        match tab {
+            NewInstanceTab::Modrinth => form.modrinth.seed_loading_for_test(),
+            NewInstanceTab::CurseForge => {
+                form.flame.as_mut().expect("CurseForge browser").seed_loading_for_test();
+            }
+            NewInstanceTab::AtLauncher => form.atl.seed_loading_for_test(),
+            NewInstanceTab::Ftb => form.ftb.seed_loading_for_test(),
+            NewInstanceTab::FtbLegacy => form.ftb_legacy.seed_loading_for_test(),
+            NewInstanceTab::FtbAppImport => form.ftb_app.seed_loading_for_test(),
+            NewInstanceTab::Technic => form.technic.seed_loading_for_test(),
+            _ => {}
+        }
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    launcher.new_instance(ui, &mut form, 540.0);
+                });
+            },
+        );
+
+        let ok_rect = find_all_in(&out.shapes, "OK")[0];
+        let rects = collect_rects(&out.shapes);
+        let search_hint = find_all_in(&out.shapes, "Search and filter...")[0];
+        let search_box = rects
+            .iter()
+            .copied()
+            .find(|r| r.contains(search_hint.center()) && r.height() <= 30.0 && r.width() > 150.0)
+            .expect("Search input box");
+        let pane_box = rects
+            .iter()
+            .copied()
+            .filter(|r| r.left() > 140.0 && r.height() > 150.0 && r.top() > 100.0)
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+            .expect("List/description pane frame");
+
+        if search_box.bottom() > pane_box.top() - 3.0 {
+            failures.push(format!(
+                "{}: search bar overlapped pane top (search_box={search_box:?}, pane_box={pane_box:?})",
+                tab.title()
+            ));
+        }
+        if matches!(tab, NewInstanceTab::Modrinth | NewInstanceTab::CurseForge) {
+            let filter_lbl = find_all_in(&out.shapes, "Filter options")[0];
+            let filter_btn = rects
+                .iter()
+                .copied()
+                .find(|r| r.contains(filter_lbl.center()) && r.height() <= 30.0 && r.width() >= 80.0)
+                .expect("Filter options button rect");
+            if filter_btn.bottom() > pane_box.top() - 3.0 {
+                failures.push(format!(
+                    "{}: 'Filter options' overlapped pane top (filter_btn={filter_btn:?}, pane_box={pane_box:?})",
+                    tab.title()
+                ));
+            }
+        }
+
+        let status_rects = find_all_in(&out.shapes, expected_status);
+        if status_rects.len() != 1 {
+            failures.push(format!(
+                "{}: expected 1 footer status '{expected_status}', got {status_rects:?}",
+                tab.title()
+            ));
+        } else {
+            let status_rect = status_rects[0];
+            if (status_rect.center().y - ok_rect.center().y).abs() > 4.0
+                || status_rect.top() <= pane_box.bottom()
+                || status_rect.right() >= ok_rect.left()
+            {
+                failures.push(format!(
+                    "{}: status '{expected_status}' not in footer left slot (status={status_rect:?}, ok={ok_rect:?}, pane={pane_box:?})",
+                    tab.title()
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // Verify Modrinth OK button stays pinned horizontally & vertically between Ready and Loading states.
+    launcher.open_new_instance(&ctx, String::new());
+    let Some(Dialog::New(mut form)) = launcher.dialog.take() else {
+        anyhow::bail!("Expected Dialog::New to open");
+    };
+    form.tab = NewInstanceTab::Modrinth;
+    form.modrinth.seed_test_state("", vec![], None);
+    let ready_out = ctx.run(
+        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                launcher.new_instance(ui, &mut form, 540.0);
+            });
+        },
+    );
+    let ok_ready = find_all_in(&ready_out.shapes, "OK")[0];
+    assert_eq!(find_all_in(&ready_out.shapes, "No modpacks found.").len(), 1);
+    assert!(find_all_in(&ready_out.shapes, "Searching Modrinth…").is_empty());
+
+    form.modrinth.seed_loading_for_test();
+    let loading_out = ctx.run(
+        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                launcher.new_instance(ui, &mut form, 540.0);
+            });
+        },
+    );
+    let ok_loading = find_all_in(&loading_out.shapes, "OK")[0];
+    assert!(
+        (ok_ready.left() - ok_loading.left()).abs() <= 0.5
+            && (ok_ready.top() - ok_loading.top()).abs() <= 0.5,
+        "Footer loading status must not shift OK button: ready={ok_ready:?} loading={ok_loading:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn browser_project_lists_paint_sharp_alternating_row_colors() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(740.0, 540.0));
+
+    let make_pack = |id: &str, title: &str| modrinth::PackProject {
+        id: id.into(),
+        title: title.into(),
+        description: format!("{title} description"),
+        slug: Some(id.into()),
+        icon_url: None,
+        author: Some("tester".into()),
+        body: None,
+        status: None,
+        issues_url: None,
+        source_url: None,
+        wiki_url: None,
+        discord_url: None,
+        client_side: None,
+        server_side: None,
+        donation_urls: Vec::new(),
+    };
+
+    launcher.open_new_instance(&ctx, String::new());
+    let Some(Dialog::New(mut form)) = launcher.dialog.take() else {
+        anyhow::bail!("Expected Dialog::New to open");
+    };
+    form.tab = NewInstanceTab::Modrinth;
+    form.modrinth.seed_test_state(
+        "",
+        vec![
+            make_pack("p0", "Pack Zero"),
+            make_pack("p1", "Pack One"),
+            make_pack("p2", "Pack Two"),
+            make_pack("p3", "Pack Three"),
+        ],
+        None,
+    );
+    let mr_out = ctx.run(
+        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                launcher.new_instance(ui, &mut form, 540.0);
+            });
+        },
+    );
+
+    let find_text_left = |shapes: &[egui::epaint::ClippedShape], label: &str| -> egui::Rect {
+        let mut found = Vec::new();
+        fn walk(shape: &egui::Shape, label: &str, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text.trim() == label => {
+                    out.push(t.galley.rect.translate(t.pos.to_vec2()));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, label, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for s in shapes {
+            walk(&s.shape, label, &mut found);
+        }
+        found.into_iter().min_by(|a, b| a.left().total_cmp(&b.left())).expect(label)
+    };
+
+    let collect_row_fills = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(egui::Rect, Color32, f32)> {
+        let mut out = Vec::new();
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, Color32, f32)>) {
+            match shape {
+                egui::Shape::Rect(r)
+                    if r.rect.left() > 140.0
+                        && r.rect.width() > 180.0
+                        && (r.rect.height() - 58.0).abs() <= 1.0
+                        && r.fill != Color32::TRANSPARENT =>
+                {
+                    out.push((r.rect, r.fill, r.corner_radius.nw as f32));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for s in shapes {
+            walk(&s.shape, &mut out);
+        }
+        out
+    };
+
+    let alt_bg = launcher.active_theme.active.alternate_base;
+    let sel_bg = launcher.active_theme.active.highlight;
+    let p0 = find_text_left(&mr_out.shapes, "Pack Zero");
+    let p1 = find_text_left(&mr_out.shapes, "Pack One");
+    let p2 = find_text_left(&mr_out.shapes, "Pack Two");
+    let p3 = find_text_left(&mr_out.shapes, "Pack Three");
+    let fills = collect_row_fills(&mr_out.shapes);
+
+    // Row 0 is selected; rows 1 and 3 must render alternate_base with sharp (0px) corners; row 2 has base (no extra fill).
+    let row0 = fills.iter().find(|(r, _, _)| r.contains(p0.center())).expect("Selected row 0 background");
+    assert_eq!(row0.1, sel_bg, "Row 0 should use theme selection highlight");
+    assert_eq!(row0.2, 0.0, "Modrinth selection row should have sharp corners");
+
+    let row1 = fills.iter().find(|(r, _, _)| r.contains(p1.center())).expect("Odd row 1 must have alternate_base fill");
+    assert_eq!(row1.1, alt_bg, "Row 1 should use theme alternate_base");
+    assert_eq!(row1.2, 0.0, "Alternating row should have sharp corners");
+
+    assert!(
+        !fills.iter().any(|(r, _, _)| r.contains(p2.center())),
+        "Even unselected row 2 should keep base pane background"
+    );
+
+    let row3 = fills.iter().find(|(r, _, _)| r.contains(p3.center())).expect("Odd row 3 must have alternate_base fill");
+    assert_eq!(row3.1, alt_bg, "Row 3 should use theme alternate_base");
+    assert!((row1.0.top() - row0.0.bottom()).abs() <= 0.5, "Rows must stack cleanly without vertical gap");
+
+    // Verify ResourceBrowser also alternates filtered rows and keeps sharp corners.
+    use super::resource_browser::{ProviderTab, ResourceBrowserModal, UnifiedProject};
+    let res_ctx = Context::default();
+    res_ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let res_theme = launcher.active_theme.clone();
+    res_theme.store_in_ctx(&res_ctx);
+    res_ctx.style_mut(|s| res_theme.apply_to_egui_visuals(&mut s.visuals));
+    let res_screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(960.0, 620.0));
+    let mut artwork = Artwork::new(&res_ctx);
+    let (tx, _rx) = mpsc::channel();
+    let mut res_browser = ResourceBrowserModal::new_download(
+        crate::instances::resources::ResourceKind::Mods,
+        root.path().join("mods"),
+        "1.21.1".into(),
+        Vec::new(),
+        HashSet::new(),
+        false,
+        None,
+    );
+    let make_res = |id: &str, title: &str| UnifiedProject {
+        provider: ProviderTab::Modrinth,
+        id: id.into(),
+        slug: id.into(),
+        title: title.into(),
+        description: format!("{title} mod"),
+        author: "dev".into(),
+        icon_url: None,
+        website_url: Some(format!("https://modrinth.com/mod/{id}")),
+    };
+    res_browser.search_request = Request::Ready(());
+    res_browser.submitted_query = Some(String::new());
+    res_browser.projects = vec![
+        make_res("m0", "Mod Zero"),
+        make_res("m1", "Mod One"),
+        make_res("m2", "Mod Two"),
+    ];
+    let mut run_res = || {
+        res_ctx.run(
+            egui::RawInput { screen_rect: Some(res_screen), ..Default::default() },
+            |ctx| {
+                let _ = res_browser.show(
+                    ctx,
+                    &tx,
+                    &mut artwork,
+                    root.path(),
+                    false,
+                );
+            },
+        )
+    };
+    let _ = run_res();
+    let res_out = run_res();
+    let m0 = find_text_left(&res_out.shapes, "Mod Zero");
+    let m1 = find_text_left(&res_out.shapes, "Mod One");
+    let m2 = find_text_left(&res_out.shapes, "Mod Two");
+    let res_fills = collect_row_fills(&res_out.shapes);
+    assert!(!res_fills.iter().any(|(r, _, _)| r.contains(m0.center())));
+    let res_row1 = res_fills.iter().find(|(r, _, _)| r.contains(m1.center())).expect("Odd ResourceBrowser row 1 alternate_base");
+    assert_eq!(res_row1.1, res_theme.active.alternate_base);
+    assert_eq!(res_row1.2, 0.0);
+    assert!(!res_fills.iter().any(|(r, _, _)| r.contains(m2.center())));
+
+    Ok(())
+}
+
+fn collect_all_texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                out.push((
+                    text.galley.job.text.clone(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                ));
+            }
+            egui::Shape::Vec(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}
+
+fn run_dialog_frame(
+    ctx: &Context,
+    launcher: &mut Launcher,
+    size: Vec2,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    if events.is_empty() {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                launcher.show_dialog(ctx);
+                launcher.show_msa_login_dialog(ctx);
+                launcher.show_error_dialog(ctx);
+            },
+        );
+    }
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            launcher.show_dialog(ctx);
+            launcher.show_msa_login_dialog(ctx);
+            launcher.show_error_dialog(ctx);
+        },
+    )
+}
+
+fn click_dialog_text(
+    ctx: &Context,
+    launcher: &mut Launcher,
+    size: Vec2,
+    label: &str,
+) -> egui::FullOutput {
+    let out = run_dialog_frame(ctx, launcher, size, vec![]);
+    let texts = collect_all_texts(&out);
+    let pos = texts
+        .iter()
+        .find(|(t, _)| t == label)
+        .map(|(_, rect)| rect.center())
+        .unwrap_or_else(|| panic!("Missing dialog text {label:?} in {texts:?}"));
+    let events = |pressed| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    let _ = run_dialog_frame(ctx, launcher, size, events(true));
+    let _ = run_dialog_frame(ctx, launcher, size, events(false));
+    run_dialog_frame(ctx, launcher, size, vec![])
+}
+
+#[test]
+fn settings_accounts_shows_add_microsoft_and_unlocked_offline_and_live_msa_status() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+
+    // With 0 accounts, both Add Microsoft and Add Offline are rendered cleanly.
+    launcher.dialog = Some(Dialog::Settings(SettingPage::Accounts));
+    let out = run_dialog_frame(&ctx, &mut launcher, vec2(720.0, 680.0), vec![]);
+    let texts: Vec<String> = collect_all_texts(&out).into_iter().map(|(t, _)| t).collect();
+    assert!(
+        texts.iter().any(|t| t == "Add Microsoft"),
+        "Expected Add Microsoft toolbar button: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Add Offline"),
+        "Expected Add Offline toolbar button to stay unlocked: {texts:?}"
+    );
+
+    // Add MSA account + profileless MSA skin cache test.
+    let skin_png = image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 200, 120, 255]));
+    let cache_path = auth::msa_skin_cache_path(&launcher.store.root, "msa-acct-1");
+    fs::create_dir_all(cache_path.parent().context("skin cache parent")?)?;
+    skin_png.save(&cache_path)?;
+
+    let msa = Account {
+        id: "msa-acct-1".into(),
+        account_type: auth::AccountType::Msa,
+        uuid: "0123456789abcdef0123456789abcdef".into(),
+        username: "MsaHero".into(),
+        validity: auth::Validity::Certain,
+        skin: Some(auth::AccountSkin {
+            path: Some(cache_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    auth::upsert_msa(&launcher.store.root, msa)?;
+
+    // Profileless MSA account sharing empty UUID must still cache its face separately by account_key().
+    let cache_path_2 = auth::msa_skin_cache_path(&launcher.store.root, "msa-acct-2");
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([220, 40, 40, 255])).save(&cache_path_2)?;
+    let no_prof_a = Account {
+        id: "msa-acct-1".into(),
+        account_type: auth::AccountType::Msa,
+        skin: Some(auth::AccountSkin {
+            path: Some(cache_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let no_prof_b = Account {
+        id: "msa-acct-2".into(),
+        account_type: auth::AccountType::Msa,
+        skin: Some(auth::AccountSkin {
+            path: Some(cache_path_2.to_string_lossy().into_owned()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let tex_a = launcher.artwork.account_face(&ctx, &launcher.store.root, &no_prof_a);
+    let tex_b = launcher.artwork.account_face(&ctx, &launcher.store.root, &no_prof_b);
+    assert!(tex_a.is_some() && tex_b.is_some() && tex_a != tex_b);
+
+    launcher.load_accounts();
+    launcher.selected_account_idx = Some(0);
+    launcher.account_states.insert(
+        "msa-acct-1".into(),
+        AccountRuntimeState {
+            state: auth::AccountState::Expired,
+            error: Some("Session expired".into()),
+            network_error: false,
+            validity: auth::Validity::None,
+            in_use: true,
+        },
+    );
+
+    let out = run_dialog_frame(&ctx, &mut launcher, vec2(720.0, 680.0), vec![]);
+    let texts: Vec<String> = collect_all_texts(&out).into_iter().map(|(t, _)| t).collect();
+    for expected in ["MSA", "Expired", "⚠ MsaHero"] {
+        assert!(
+            texts.iter().any(|t| t == expected),
+            "Expected {expected:?} in MSA Accounts table: {texts:?}"
+        );
+    }
+
+    // While in_use == true, Remove / Manage Skins / Refresh must be disabled (no modal / dialog switch).
+    let _ = click_dialog_text(&ctx, &mut launcher, vec2(720.0, 680.0), "Remove");
+    assert!(launcher.pending_settings_modal.is_none());
+    let _ = click_dialog_text(&ctx, &mut launcher, vec2(720.0, 680.0), "Manage Skins");
+    assert!(matches!(launcher.dialog, Some(Dialog::Settings(SettingPage::Accounts))));
+
+    // Clear in_use & mark Online -> Status shows "Ready" and no warning prefix.
+    if let Some(st) = launcher.account_states.get_mut("msa-acct-1") {
+        st.in_use = false;
+        st.state = auth::AccountState::Online;
+    }
+    let out = run_dialog_frame(&ctx, &mut launcher, vec2(720.0, 680.0), vec![]);
+    let texts: Vec<String> = collect_all_texts(&out).into_iter().map(|(t, _)| t).collect();
+    assert!(texts.iter().any(|t| t == "Ready"));
+    assert!(texts.iter().any(|t| t == "MsaHero"));
+    assert!(!texts.iter().any(|t| t == "⚠ MsaHero"));
+    Ok(())
+}
+
+#[test]
+fn settings_accounts_add_microsoft_without_client_id_offers_services_jump() -> Result<()> {
+    let _env = crate::build_config::EnvVarGuard::set_many(&[
+        ("PRISM_MSA_CLIENT_ID", None),
+        ("PRISM_MSA_BUILD_CLIENT_ID", Some("")),
+    ]);
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.msa_client_id_override.clear();
+    launcher.dialog = Some(Dialog::Settings(SettingPage::Accounts));
+
+    let out = click_dialog_text(&ctx, &mut launcher, vec2(720.0, 680.0), "Add Microsoft");
+    let texts: Vec<String> = collect_all_texts(&out).into_iter().map(|(t, _)| t).collect();
+    assert!(
+        texts.iter().any(|t| t == "Open Services Settings"),
+        "Expected Missing Client ID guidance modal with Open Services Settings: {texts:?}"
+    );
+    assert!(launcher.msa_login.is_none());
+
+    let _ = click_dialog_text(
+        &ctx,
+        &mut launcher,
+        vec2(720.0, 680.0),
+        "Open Services Settings",
+    );
+    assert!(matches!(
+        launcher.dialog,
+        Some(Dialog::Settings(SettingPage::Services))
+    ));
+    for _ in 0..3 {
+        let _ = run_dialog_frame(
+            &ctx,
+            &mut launcher,
+            vec2(720.0, 680.0),
+            vec![
+                egui::Event::PointerMoved(pos2(420.0, 350.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -400.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    let out = run_dialog_frame(&ctx, &mut launcher, vec2(720.0, 680.0), vec![]);
+    let texts: Vec<String> = collect_all_texts(&out).into_iter().map(|(t, _)| t).collect();
+    assert!(
+        texts.iter().any(|t| t == "Microsoft Authentication"),
+        "Expected Microsoft Authentication setting field in Services: {texts:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_accounts_add_microsoft_uses_default_client_id_out_of_the_box() -> Result<()> {
+    let srv = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = srv.local_addr()?.port();
+    drop(srv);
+    let dc_url = format!("http://127.0.0.1:{port}/devicecode");
+    let tok_url = format!("http://127.0.0.1:{port}/token");
+    let _env = crate::build_config::EnvVarGuard::set_many(&[
+        ("PRISM_MSA_CLIENT_ID", None),
+        ("PRISM_MSA_BUILD_CLIENT_ID", None),
+        ("PRISM_MSA_DEVICECODE_URL", Some(dc_url.as_str())),
+        ("PRISM_MSA_TOKEN_URL", Some(tok_url.as_str())),
+    ]);
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.msa_client_id_override.clear();
+    launcher.dialog = Some(Dialog::Settings(SettingPage::Accounts));
+
+    let _ = click_dialog_text(&ctx, &mut launcher, vec2(720.0, 680.0), "Add Microsoft");
+    assert!(
+        launcher.msa_login.is_some(),
+        "Expected Add Microsoft to open MSALoginDialog using default Client ID"
+    );
+    assert!(
+        launcher.pending_settings_modal.is_none(),
+        "Expected no missing Client ID modal when using built-in default"
+    );
+    if let Some(mut login) = launcher.msa_login.take() {
+        login.cancel();
+    }
+    Ok(())
+}
+
+#[test]
+fn setup_wizard_account_page_offers_microsoft_and_offline_and_qr_login() -> Result<()> {
+    let _env = crate::build_config::EnvVarGuard::set_many(&[
+        ("PRISM_MSA_CLIENT_ID", None),
+        ("PRISM_MSA_BUILD_CLIENT_ID", Some("")),
+    ]);
+    let profile = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    launcher.news_checked = true;
+    launcher.init_setup_wizard_for_startup(&ctx);
+
+    let _ = setup_click(&ctx, &mut launcher, "Next >");
+    let _ = setup_click(&ctx, &mut launcher, "Next >");
+    let out = setup_click(&ctx, &mut launcher, "Next >");
+    assert!(setup_label(&out, "Account").is_some());
+    assert!(setup_label(&out, "Add Microsoft account").is_some());
+    assert!(setup_label(&out, "Add Offline account").is_some());
+    assert!(setup_label(&out, "Finish").is_some());
+
+    // Without Client ID configured, clicking Add Microsoft account expands inline UUID entry cleanly.
+    let out = setup_click(&ctx, &mut launcher, "Add Microsoft account");
+    assert!(launcher.msa_login.is_none());
+    let texts: Vec<String> = collect_all_texts(&out).into_iter().map(|(t, _)| t).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("Client ID")),
+        "Expected inline Client ID entry in Setup Wizard: {texts:?}"
+    );
+    assert!(setup_label(&out, "Add Offline account").is_some());
+
+    // Once Client ID is set, clicking Add Microsoft account opens full dual Browser + QR login dialog.
+    launcher.preferences.msa_client_id_override = "11111111-2222-4333-8444-555555555555".into();
+    let _ = setup_click(&ctx, &mut launcher, "Add Microsoft account");
+    assert!(launcher.msa_login.is_some());
+    assert_eq!(
+        launcher.msa_login.as_ref().map(|d| d.origin),
+        Some(msa_login_dialog::MsaLoginContext::SetupWizard)
+    );
+    launcher
+        .tx
+        .send(Event::MsaLoginProgress {
+            branch_id: 2,
+            progress: crate::system::msa::MsaProgress::DeviceCodeReady {
+                verification_uri: "https://www.microsoft.com/link".into(),
+                user_code: "WIZR-9999".into(),
+                expires_in: 900,
+            },
+        })
+        .ok();
+    launcher.events(&ctx);
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(620.0, 660.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            launcher.show_msa_login_dialog(ctx);
+        },
+    );
+    let texts: Vec<String> = collect_all_texts(&out).into_iter().map(|(t, _)| t).collect();
+    assert!(texts.iter().any(|t| t == "Add Microsoft Account"));
+    assert!(texts.iter().any(|t| t == "Or"));
+    assert!(texts.iter().any(|t| t == "WIZR-9999"));
+    assert!(texts.iter().any(|t| t == "Cancel"));
+    Ok(())
+}
+
+#[test]
+fn launch_msa_preflight_handles_reauth_offline_fallback_and_demo_gating() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("MSA Preflight Pack", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+
+    let msa = Account {
+        id: "msa-preflight".into(),
+        account_type: auth::AccountType::Msa,
+        uuid: "0123456789abcdef0123456789abcdef".into(),
+        username: "PreflightHero".into(),
+        msa_client_id: "11111111-2222-4333-8444-555555555555".into(),
+        msa_token: Some(auth::StoredToken {
+            token: "msa-tok".into(),
+            refresh_token: "ref-tok".into(),
+            not_after: i64::MAX / 2,
+            ..Default::default()
+        }),
+        yggdrasil_token: Some(auth::StoredToken {
+            token: "mc-tok".into(),
+            not_after: i64::MAX / 2,
+            ..Default::default()
+        }),
+        entitlement: auth::MinecraftEntitlement {
+            owns_minecraft: true,
+            can_play_minecraft: true,
+            validity: auth::Validity::Certain,
+        },
+        validity: auth::Validity::Certain,
+        ..Default::default()
+    };
+    auth::upsert_msa(&launcher.store.root, msa)?;
+    launcher.load_accounts();
+    launcher.set_active_account("msa-preflight".into());
+
+    // 1. Offline MSA account -> Normal launch opens ChooseOfflineNameDialog cleanly.
+    launcher.account_states.insert(
+        "msa-preflight".into(),
+        AccountRuntimeState {
+            state: auth::AccountState::Offline,
+            error: Some("Network offline".into()),
+            network_error: true,
+            validity: auth::Validity::Certain,
+            in_use: false,
+        },
+    );
+    launcher.launch_with_target(&ctx, instance.clone(), None, None);
+    assert!(
+        matches!(launcher.dialog, Some(Dialog::ChooseOfflineName(_))),
+        "Expected ChooseOfflineName dialog on Offline MSA normal launch"
+    );
+    launcher.dialog = None;
+
+    // 2. Expired / Errored MSA account -> prompts re-auth MessageBox.
+    launcher.account_states.insert(
+        "msa-preflight".into(),
+        AccountRuntimeState {
+            state: auth::AccountState::Expired,
+            error: Some("Token expired".into()),
+            network_error: false,
+            validity: auth::Validity::None,
+            in_use: false,
+        },
+    );
+    launcher.launch_with_target(&ctx, instance.clone(), None, None);
+    assert!(
+        matches!(
+            &launcher.dialog,
+            Some(Dialog::Message(q)) if q.spec.title.contains("Re-Auth") || q.spec.title.contains("Expired") || matches!(q.continuation, MessageContinuation::ReauthMsaAndLaunch(_))
+        ),
+        "Expected re-auth prompt on Expired MSA launch"
+    );
+    launcher.dialog = None;
+
+    // 3. Explicit Launch Offline on Online MSA account opens ChooseOfflineNameDialog cleanly.
+    launcher.account_states.insert(
+        "msa-preflight".into(),
+        AccountRuntimeState {
+            state: auth::AccountState::Online,
+            error: None,
+            network_error: false,
+            validity: auth::Validity::Certain,
+            in_use: false,
+        },
+    );
+    launcher.launch_offline(&ctx, instance.clone());
+    assert!(
+        matches!(launcher.dialog, Some(Dialog::ChooseOfflineName(_))),
+        "Expected ChooseOfflineName dialog on Launch Offline with MSA account"
+    );
+    launcher.dialog = None;
+
+    // 4. Online MSA account with verified !owns_minecraft -> offers Demo mode.
+    let mut no_game = launcher.accounts[0].clone();
+    no_game.entitlement = auth::MinecraftEntitlement {
+        owns_minecraft: false,
+        can_play_minecraft: false,
+        validity: auth::Validity::Certain,
+    };
+    no_game.uuid.clear();
+    no_game.username.clear();
+    auth::upsert_msa(&launcher.store.root, no_game)?;
+    launcher.load_accounts();
+    launcher.account_states.insert(
+        "msa-preflight".into(),
+        AccountRuntimeState {
+            state: auth::AccountState::Online,
+            error: None,
+            network_error: false,
+            validity: auth::Validity::Certain,
+            in_use: false,
+        },
+    );
+    launcher.launch_with_target(&ctx, instance.clone(), None, None);
+    assert!(
+        matches!(
+            &launcher.dialog,
+            Some(Dialog::Message(q)) if matches!(q.continuation, MessageContinuation::OfferDemoLaunch(_))
+        ),
+        "Expected Demo offer prompt when !owns_minecraft"
+    );
+    launcher.dialog = None;
+
+    // 5. Owns Minecraft + !has_profile() -> opens ProfileSetupDialog.
+    let mut no_prof = launcher.accounts[0].clone();
+    no_prof.entitlement = auth::MinecraftEntitlement {
+        owns_minecraft: true,
+        can_play_minecraft: true,
+        validity: auth::Validity::Certain,
+    };
+    auth::upsert_msa(&launcher.store.root, no_prof)?;
+    launcher.load_accounts();
+    launcher.account_states.insert(
+        "msa-preflight".into(),
+        AccountRuntimeState {
+            state: auth::AccountState::Online,
+            error: None,
+            network_error: false,
+            validity: auth::Validity::Certain,
+            in_use: false,
+        },
+    );
+    launcher.launch_with_target(&ctx, instance.clone(), None, None);
+    assert!(
+        matches!(launcher.dialog, Some(Dialog::ProfileSetup(_))),
+        "Expected ProfileSetup dialog when owns_minecraft && !has_profile()"
+    );
+    launcher.dialog = None;
+
+    // 6. Claim in_use across launch and release cleanly on Event::Exited.
+    let pending = PendingLaunch {
+        instance: instance.clone(),
+        resolved: ResolvedLaunchAccount::Stored {
+            uuid: "msa-preflight".into(),
+        },
+        settings: LaunchSettings::default(),
+        close_after_launch: false,
+        quit_after_game_stop: false,
+        show_console_on_launch: false,
+        show_console_on_error: false,
+        auto_close_console: false,
+        record_game_time: false,
+    };
+    launcher.spawn_prepared_launch(&ctx, pending);
+    assert!(
+        launcher.account_in_use(&launcher.accounts[0]),
+        "Expected in_use claimed on spawn_prepared_launch"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.launcher_cancel.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !launcher.account_in_use(&launcher.accounts[0]),
+        "Expected in_use released on Event::Exited"
+    );
+    Ok(())
+}
+
+#[test]
+fn msa_skin_dialog_performs_differential_sync_and_preserves_gallery() -> Result<()> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let base = format!("http://{addr}");
+    let base_srv = base.clone();
+
+    let put_cape_hits = Arc::new(AtomicUsize::new(0));
+    let post_skin_hits = Arc::new(AtomicUsize::new(0));
+    let delete_skin_hits = Arc::new(AtomicUsize::new(0));
+    let put_cape_hits_s = put_cape_hits.clone();
+    let post_skin_hits_s = post_skin_hits.clone();
+    let delete_skin_hits_s = delete_skin_hits.clone();
+
+    let skin_png_bytes = {
+        let mut buf = Vec::new();
+        let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([20, 140, 200, 255]));
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)?;
+        buf
+    };
+    let cape_png_bytes = {
+        let mut buf = Vec::new();
+        let img = image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 50, 50, 255]));
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)?;
+        buf
+    };
+
+    let _server = thread::spawn(move || {
+        let mut active_cape = String::new();
+        let mut active_variant = "CLASSIC".to_owned();
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req_buf = [0u8; 32768];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let (status, ctype, body): (&str, &str, Vec<u8>) = if first
+                .starts_with("PUT /minecraft/profile/capes/active")
+            {
+                put_cape_hits_s.fetch_add(1, Ordering::Relaxed);
+                active_cape = "cape-migrator".into();
+                ("200 OK", "application/json", b"{}".to_vec())
+            } else if first.starts_with("DELETE /minecraft/profile/capes/active") {
+                active_cape.clear();
+                ("200 OK", "application/json", b"{}".to_vec())
+            } else if first.starts_with("POST /minecraft/profile/skins") {
+                post_skin_hits_s.fetch_add(1, Ordering::Relaxed);
+                active_variant = "SLIM".into();
+                ("200 OK", "application/json", b"{}".to_vec())
+            } else if first.starts_with("DELETE /minecraft/profile/skins/active") {
+                delete_skin_hits_s.fetch_add(1, Ordering::Relaxed);
+                ("200 OK", "application/json", b"{}".to_vec())
+            } else if first.starts_with("GET /minecraft/profile ") {
+                let cape_state = if active_cape == "cape-migrator" {
+                    "ACTIVE"
+                } else {
+                    "INACTIVE"
+                };
+                (
+                    "200 OK",
+                    "application/json",
+                    format!(
+                        r#"{{"id":"0123456789abcdef0123456789abcdef","name":"SkinHero","skins":[{{"id":"s1","state":"ACTIVE","url":"{base_srv}/skin.png","variant":"{active_variant}"}}],"capes":[{{"id":"cape-migrator","state":"{cape_state}","url":"{base_srv}/cape.png","alias":"Migrator"}}]}}"#
+                    )
+                    .into_bytes(),
+                )
+            } else if first.starts_with("GET /skin.png ") {
+                ("200 OK", "image/png", skin_png_bytes.clone())
+            } else if first.starts_with("GET /cape.png ") {
+                ("200 OK", "image/png", cape_png_bytes.clone())
+            } else {
+                ("404 Not Found", "application/json", b"{}".to_vec())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    let profile_url = format!("{base}/minecraft/profile");
+    let _guard = crate::build_config::EnvVarGuard::set("PRISM_MC_PROFILE_URL", &profile_url);
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.proxy_type = "None".into();
+    launcher.apply_http_config();
+
+    let cache_path = auth::msa_skin_cache_path(&launcher.store.root, "msa-skin-1");
+    fs::create_dir_all(cache_path.parent().context("msa skin cache parent")?)?;
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([20, 140, 200, 255])).save(&cache_path)?;
+
+    let msa = Account {
+        id: "msa-skin-1".into(),
+        account_type: auth::AccountType::Msa,
+        uuid: "0123456789abcdef0123456789abcdef".into(),
+        username: "SkinHero".into(),
+        validity: auth::Validity::Certain,
+        yggdrasil_token: Some(auth::StoredToken {
+            token: "mc-tok".into(),
+            not_after: i64::MAX / 2,
+            ..Default::default()
+        }),
+        skin: Some(auth::AccountSkin {
+            model: "CLASSIC".into(),
+            url: format!("{base}/skin.png"),
+            cape_id: String::new(),
+            path: Some(cache_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        }),
+        capes: vec![auth::AccountCape {
+            id: "cape-migrator".into(),
+            alias: "Migrator".into(),
+            url: format!("{base}/cape.png"),
+            path: String::new(),
+        }],
+        ..Default::default()
+    };
+    auth::upsert_msa(&launcher.store.root, msa)?;
+    launcher.load_accounts();
+
+    // 1. Opening Manage Skins loads virtual active skin from .msa_cache without polluting SkinList gallery.
+    launcher.open_skin_manager(Some("msa-skin-1".into()), false);
+    let Some(Dialog::Skins(state)) = &launcher.dialog else {
+        anyhow::bail!("Expected SkinManage dialog open");
+    };
+    assert_eq!(state.account_key.as_deref(), Some("msa-skin-1"));
+    assert!(
+        state.list.skins.is_empty(),
+        "MSA cache skin must NOT appear in top-level SkinList gallery"
+    );
+    assert!(
+        state.virtual_active_skin.is_some(),
+        "Expected virtual active skin loaded from .msa_cache"
+    );
+
+    // 2. Clicking OK with zero edits triggers zero HTTP calls.
+    let _ = click_dialog_text(&ctx, &mut launcher, vec2(1020.0, 760.0), "OK");
+    assert!(launcher.dialog.is_none());
+    assert_eq!(put_cape_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(post_skin_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(delete_skin_hits.load(Ordering::Relaxed), 0);
+
+    // 3. Re-open, change cape ONLY -> sends PUT /capes/active only (no skin upload).
+    launcher.open_skin_manager(Some("msa-skin-1".into()), false);
+    if let Some(Dialog::Skins(state)) = &mut launcher.dialog
+        && let Some(virt) = &mut state.virtual_active_skin
+    {
+        virt.cape_id = "cape-migrator".into();
+    }
+    let _ = click_dialog_text(&ctx, &mut launcher, vec2(1020.0, 760.0), "OK");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.dialog.is_some() {
+        launcher.events(&ctx);
+        let _ = run_dialog_frame(&ctx, &mut launcher, vec2(1020.0, 760.0), vec![]);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.dialog.is_none());
+    assert_eq!(put_cape_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(post_skin_hits.load(Ordering::Relaxed), 0);
+
+    // 4. Add a gallery skin, select it with Slim model, OK -> uploads skin PNG.
+    let custom_skin = launcher.store.root.join("skins").join("Custom.png");
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([90, 90, 210, 255])).save(&custom_skin)?;
+    launcher.open_skin_manager(Some("msa-skin-1".into()), false);
+    if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
+        state.select_skin("Custom".into());
+        if let Some(skin) = state.list.get_mut("Custom") {
+            skin.set_model(crate::skins::model::SkinArmModel::Slim);
+        }
+    }
+    let _ = click_dialog_text(&ctx, &mut launcher, vec2(1020.0, 760.0), "OK");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.dialog.is_some() {
+        launcher.events(&ctx);
+        let _ = run_dialog_frame(&ctx, &mut launcher, vec2(1020.0, 760.0), vec![]);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(post_skin_hits.load(Ordering::Relaxed), 1);
+
+    // 5. Reset Skin -> DELETE /minecraft/profile/skins/active.
+    launcher.open_skin_manager(Some("msa-skin-1".into()), false);
+    let _ = click_dialog_text(&ctx, &mut launcher, vec2(1020.0, 760.0), "Reset Skin");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.dialog.is_some() {
+        launcher.events(&ctx);
+        let _ = run_dialog_frame(&ctx, &mut launcher, vec2(1020.0, 760.0), vec![]);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(delete_skin_hits.load(Ordering::Relaxed), 1);
+    let cape_file = launcher
+        .store
+        .root
+        .join("skins")
+        .join("capes")
+        .join("cape-migrator.png");
+    let cape_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < cape_deadline && !cape_file.is_file() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        cape_file.is_file(),
+        "Expected lazy cape image cached to skins/capes/cape-migrator.png"
+    );
+
+    // 6. Offline account continues saving locally with zero HTTP requests.
+    let offline = auth::add_offline(&launcher.store.root, "LocalHero")?;
+    launcher.load_accounts();
+    launcher.open_skin_manager(Some(offline.account_key().to_owned()), false);
+    if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
+        state.select_skin("Custom".into());
+    }
+    let _ = click_dialog_text(&ctx, &mut launcher, vec2(1020.0, 760.0), "OK");
+    assert!(launcher.dialog.is_none());
+    assert_eq!(post_skin_hits.load(Ordering::Relaxed), 1);
+    let updated_off = auth::accounts(&launcher.store.root)?
+        .into_iter()
+        .find(|a| a.matches_key(offline.account_key()))
+        .context("updated offline account")?;
+    assert_eq!(updated_off.skin.as_ref().map(|s| s.name.as_str()), Some("Custom"));
+    Ok(())
+}
+
+#[test]
+fn msa_review_regressions_preflight_tokens_keys_and_gating() -> Result<()> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let base = format!("http://{addr}");
+    let base_srv = base.clone();
+
+    let put_cape_hits = Arc::new(AtomicUsize::new(0));
+    let post_skin_hits = Arc::new(AtomicUsize::new(0));
+    let put_cape_hits_s = put_cape_hits.clone();
+    let post_skin_hits_s = post_skin_hits.clone();
+    let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+
+    let cape_png_bytes = {
+        let mut buf = Vec::new();
+        let img = image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 50, 50, 255]));
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)?;
+        buf
+    };
+
+    let _server = thread::spawn(move || {
+        let mut active_cape = String::new();
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req_buf = [0u8; 32768];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let (status, ctype, body): (&str, &str, Vec<u8>) = if first
+                .starts_with("PUT /minecraft/profile/capes/active")
+            {
+                put_cape_hits_s.fetch_add(1, Ordering::Relaxed);
+                active_cape = "cape-migrator".into();
+                ("200 OK", "application/json", b"{}".to_vec())
+            } else if first.starts_with("DELETE /minecraft/profile/capes/active") {
+                let _ = hold_rx.recv_timeout(Duration::from_secs(3));
+                ("500 Internal Server Error", "application/json", b"{}".to_vec())
+            } else if first.starts_with("POST /minecraft/profile/skins") {
+                post_skin_hits_s.fetch_add(1, Ordering::Relaxed);
+                ("200 OK", "application/json", b"{}".to_vec())
+            } else if first.starts_with("GET /minecraft/profile ") {
+                let cape_state = if active_cape == "cape-migrator" {
+                    "ACTIVE"
+                } else {
+                    "INACTIVE"
+                };
+                (
+                    "200 OK",
+                    "application/json",
+                    format!(
+                        r#"{{"id":"0123456789abcdef0123456789abcdef","name":"SkinHero","skins":[],"capes":[{{"id":"cape-migrator","state":"{cape_state}","url":"{base_srv}/cape.png","alias":"Migrator"}}]}}"#
+                    )
+                    .into_bytes(),
+                )
+            } else if first.starts_with("GET /cape.png ") {
+                ("200 OK", "image/png", cape_png_bytes.clone())
+            } else {
+                ("404 Not Found", "application/json", b"{}".to_vec())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    let profile_url = format!("{base}/minecraft/profile");
+    let _env = crate::build_config::EnvVarGuard::set_many(&[
+        ("PRISM_MSA_CLIENT_ID", None),
+        ("PRISM_MSA_BUILD_CLIENT_ID", Some("")),
+        ("PRISM_MC_PROFILE_URL", Some(profile_url.as_str())),
+    ]);
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Regression Pack", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.proxy_type = "None".into();
+    launcher.preferences.msa_client_id_override.clear();
+    launcher.apply_http_config();
+
+    // 1. Unset MSA Client ID + Validity::Assumed / AccountState::Unchecked refuses unauthenticated
+    //    online launch, marks Disabled, and prompts OpenServicesSettings.
+    let msa = Account {
+        id: "msa-reg-1".into(),
+        account_type: auth::AccountType::Msa,
+        uuid: "0123456789abcdef0123456789abcdef".into(),
+        username: "RegHero".into(),
+        msa_client_id: String::new(),
+        msa_token: Some(auth::StoredToken {
+            token: "msa-tok".into(),
+            refresh_token: "msa-ref".into(),
+            not_after: i64::MAX / 2,
+            ..Default::default()
+        }),
+        yggdrasil_token: Some(auth::StoredToken {
+            token: "mc-tok".into(),
+            not_after: i64::MAX / 2,
+            ..Default::default()
+        }),
+        entitlement: auth::MinecraftEntitlement {
+            owns_minecraft: true,
+            can_play_minecraft: true,
+            validity: auth::Validity::Certain,
+        },
+        validity: auth::Validity::Assumed,
+        capes: vec![auth::AccountCape {
+            id: "cape-migrator".into(),
+            alias: "Migrator".into(),
+            url: format!("{base}/cape.png"),
+            path: String::new(),
+        }],
+        ..Default::default()
+    };
+    auth::upsert_msa(&launcher.store.root, msa)?;
+    let no_prof = Account {
+        id: "msa-noprof-2".into(),
+        account_type: auth::AccountType::Msa,
+        uuid: String::new(),
+        username: String::new(),
+        msa_client_id: "11111111-2222-4333-8444-555555555555".into(),
+        validity: auth::Validity::Certain,
+        ..Default::default()
+    };
+    auth::upsert_msa(&launcher.store.root, no_prof)?;
+    let offline = auth::add_offline(&launcher.store.root, "LocalOff")?;
+    launcher.load_accounts();
+    launcher.set_active_account("msa-reg-1".into());
+    launcher.account_states.insert(
+        "msa-reg-1".into(),
+        AccountRuntimeState {
+            state: auth::AccountState::Unchecked,
+            error: None,
+            network_error: false,
+            validity: auth::Validity::Assumed,
+            in_use: false,
+        },
+    );
+
+    launcher.launch_with_target(&ctx, instance.clone(), None, None);
+    assert!(
+        launcher.launcher_cancel.is_none(),
+        "Online launch must not proceed with Assumed validity and missing Client ID"
+    );
+    assert_eq!(
+        launcher.account_states.get("msa-reg-1").map(|s| s.state),
+        Some(auth::AccountState::Disabled)
+    );
+    assert!(
+        matches!(
+            &launcher.dialog,
+            Some(Dialog::Message(q)) if matches!(q.continuation, MessageContinuation::OpenServicesSettings)
+        ),
+        "Expected OpenServicesSettings prompt on unconfigured MSA launch"
+    );
+    launcher.dialog = None;
+
+    // 2. Empty/whitespace Offline launch override on an MSA account opens ChooseOfflineNameDialog.
+    launcher.launch_with_mode(
+        &ctx,
+        instance,
+        None,
+        None,
+        LaunchSessionMode::Offline(Some("   ".into())),
+    );
+    assert!(
+        matches!(launcher.dialog, Some(Dialog::ChooseOfflineName(_))),
+        "Expected ChooseOfflineNameDialog for blank Offline launch on MSA account"
+    );
+    assert!(launcher.launcher_cancel.is_none());
+    launcher.dialog = None;
+
+    // 3. Ctrl+<n> on profileless MSA keeps active_account == account_key();
+    //    Settings -> Accounts disables "Refresh" for Offline accounts and disables
+    //    "Manage Skins" when no row is selected while the active account is in_use.
+    let idx_noprof = launcher
+        .accounts
+        .iter()
+        .position(|a| a.matches_key("msa-noprof-2"))
+        .context("msa-noprof-2 index")?;
+    let shortcut_key = [
+        egui::Key::Num1,
+        egui::Key::Num2,
+        egui::Key::Num3,
+        egui::Key::Num4,
+        egui::Key::Num5,
+        egui::Key::Num6,
+        egui::Key::Num7,
+        egui::Key::Num8,
+        egui::Key::Num9,
+    ]
+    .get(idx_noprof)
+    .copied()
+    .context("shortcut key slot")?;
+    let key_events = vec![egui::Event::Key {
+        key: shortcut_key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    }];
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+            events: key_events,
+            ..Default::default()
+        },
+        |ctx| {
+            launcher.shortcuts(ctx);
+        },
+    );
+    assert_eq!(launcher.preferences.active_account, "msa-noprof-2");
+    launcher.set_active_account("msa-reg-1".into());
+
+    launcher.dialog = Some(Dialog::Settings(SettingPage::Accounts));
+    let off_idx = launcher
+        .accounts
+        .iter()
+        .position(|a| a.matches_key(offline.account_key()))
+        .context("offline index")?;
+    launcher.selected_account_idx = Some(off_idx);
+    let out = click_dialog_text(&ctx, &mut launcher, vec2(720.0, 680.0), "Refresh");
+    let texts: Vec<String> = collect_all_texts(&out).into_iter().map(|(t, _)| t).collect();
+    assert!(!texts.iter().any(|t| t == "Working"));
+    assert_ne!(
+        launcher
+            .account_states
+            .get(offline.account_key())
+            .map(|s| s.state),
+        Some(auth::AccountState::Working)
+    );
+
+    launcher.selected_account_idx = None;
+    if let Some(st) = launcher.account_states.get_mut("msa-reg-1") {
+        st.in_use = true;
+    }
+    let _ = click_dialog_text(&ctx, &mut launcher, vec2(720.0, 680.0), "Manage Skins");
+    assert!(
+        matches!(launcher.dialog, Some(Dialog::Settings(SettingPage::Accounts))),
+        "Manage Skins must remain disabled when no row is selected and active account is in_use"
+    );
+    if let Some(st) = launcher.account_states.get_mut("msa-reg-1") {
+        st.in_use = false;
+    }
+    launcher.dialog = None;
+
+    // 4. Skin dialog on MSA with selected_key == None supports cape-only edits and differential sync.
+    launcher.preferences.msa_client_id_override = "11111111-2222-4333-8444-555555555555".into();
+    launcher.open_skin_manager(Some("msa-reg-1".into()), false);
+    if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
+        assert!(state.selected_key.is_none());
+        assert!(state.virtual_active_skin.is_none());
+        state.pending_cape_id = "cape-migrator".into();
+    } else {
+        anyhow::bail!("Expected SkinManage dialog open");
+    }
+    let _ = click_dialog_text(&ctx, &mut launcher, vec2(1020.0, 760.0), "OK");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.dialog.is_some() {
+        launcher.events(&ctx);
+        let _ = run_dialog_frame(&ctx, &mut launcher, vec2(1020.0, 760.0), vec![]);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.dialog.is_none());
+    assert_eq!(put_cape_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(post_skin_hits.load(Ordering::Relaxed), 0);
+
+    // 5. Hard failure in Event::MsaSkinSynced clears tokens on disk, marks Expired, and preserves in_use.
+    launcher.open_skin_manager(Some("msa-reg-1".into()), false);
+    if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
+        state.pending_cape_id.clear();
+    }
+    let _ = click_dialog_text(&ctx, &mut launcher, vec2(1020.0, 760.0), "OK");
+    let req_id = match &launcher.dialog {
+        Some(Dialog::Skins(state)) => state
+            .busy_request
+            .as_ref()
+            .map(|(id, _)| *id)
+            .context("expected active busy_request on cape clear")?,
+        _ => anyhow::bail!("Expected SkinManage dialog waiting on sync"),
+    };
+    if let Some(st) = launcher.account_states.get_mut("msa-reg-1") {
+        st.in_use = true;
+    }
+    launcher
+        .tx
+        .send(Event::MsaSkinSynced {
+            request_id: req_id,
+            result: Err(crate::system::msa::MsaSkinSyncError {
+                message: "Auth revoked".into(),
+                hard_failure: true,
+                network_error: false,
+            }),
+        })
+        .ok();
+    launcher.events(&ctx);
+    let runtime = launcher
+        .account_states
+        .get("msa-reg-1")
+        .context("runtime state after hard skin sync failure")?;
+    assert_eq!(runtime.state, auth::AccountState::Expired);
+    assert!(runtime.in_use, "Hard sync failure must preserve in_use flag");
+    let persisted = auth::accounts(&launcher.store.root)?
+        .into_iter()
+        .find(|a| a.matches_key("msa-reg-1"))
+        .context("persisted msa-reg-1")?;
+    assert_eq!(persisted.validity, auth::Validity::None);
+    assert!(
+        persisted
+            .msa_token
+            .as_ref()
+            .is_none_or(|t| t.refresh_token.is_empty()),
+        "Hard skin sync failure must clear persisted refresh token"
+    );
+
+    let _ = hold_tx.send(());
     Ok(())
 }

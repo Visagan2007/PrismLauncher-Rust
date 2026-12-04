@@ -45,7 +45,7 @@ impl WizardPage {
                 "Please select how much memory to allocate to instances and if Prism Launcher should manage Java automatically or manually."
             }
             Self::Appearance => "Select theme and icons to use",
-            Self::Account => "Create an offline player profile to play Minecraft",
+            Self::Account => "You can add a Microsoft or offline account here, or later in Settings.",
         }
     }
 
@@ -216,6 +216,14 @@ struct OfflineAccountDraft {
     username: String,
 }
 
+#[derive(Default)]
+struct MsaClientIdDraft {
+    open: bool,
+    focus_input: bool,
+    input: String,
+    error: Option<String>,
+}
+
 pub(super) struct SetupWizardState {
     pages: Vec<WizardPage>,
     current_index: usize,
@@ -227,6 +235,7 @@ pub(super) struct SetupWizardState {
     java: JavaDraft,
     modal: Option<WizardModal>,
     account: OfflineAccountDraft,
+    msa_client: MsaClientIdDraft,
 }
 
 impl SetupWizardState {
@@ -255,6 +264,7 @@ impl SetupWizardState {
             java: JavaDraft::new(prefs, downloader_enabled),
             modal: None,
             account: OfflineAccountDraft::default(),
+            msa_client: MsaClientIdDraft::default(),
         })
     }
 
@@ -266,7 +276,7 @@ impl SetupWizardState {
         self.current_index + 1 == self.pages.len()
     }
 
-    fn advance(&mut self) -> WizardOutcome {
+    pub(super) fn advance(&mut self) -> WizardOutcome {
         if self.is_last_page() {
             WizardOutcome::Completed
         } else {
@@ -432,7 +442,7 @@ impl Launcher {
             wizard.viewport_configured = true;
         }
 
-        let enabled = wizard.modal.is_none() && self.error.is_none();
+        let enabled = wizard.modal.is_none() && self.error.is_none() && self.msa_login.is_none();
         let page = wizard.current_page();
         let mut action = WizardAction::None;
         egui::TopBottomPanel::bottom("setup_wizard_footer")
@@ -522,8 +532,11 @@ impl Launcher {
                                     self.render_wizard_appearance_preview(ui);
                                 }
                                 WizardPage::Account => {
-                                    account_added =
-                                        self.render_wizard_account(ui, &mut wizard.account);
+                                    account_added = self.render_wizard_account(
+                                        ui,
+                                        &mut wizard.account,
+                                        &mut wizard.msa_client,
+                                    );
                                 }
                             });
                     });
@@ -614,10 +627,104 @@ impl Launcher {
         });
     }
 
-    fn render_wizard_account(&mut self, ui: &mut Ui, draft: &mut OfflineAccountDraft) -> bool {
-        ui.label(RichText::new("Add Offline account").size(18.5).strong());
-        ui.label("In order to play Minecraft, you must have at least one offline account configured. Do you want to add one now?");
+    fn render_wizard_account(
+        &mut self,
+        ui: &mut Ui,
+        draft: &mut OfflineAccountDraft,
+        msa_client: &mut MsaClientIdDraft,
+    ) -> bool {
+        ui.label(RichText::new("Add Account").size(18.5).strong());
+        ui.label(
+            "In order to play Minecraft, you must have at least one account added. Do you want to add one now?",
+        );
         ui.separator();
+
+        if ui
+            .add_sized(
+                [ui.available_width(), 24.0],
+                egui::Button::new("Add Microsoft account"),
+            )
+            .clicked()
+        {
+            if let Some(client_id) =
+                crate::build_config::msa_client_id(Some(&self.preferences.msa_client_id_override))
+            {
+                msa_client.open = false;
+                msa_client.error = None;
+                self.start_msa_login(
+                    ui.ctx(),
+                    client_id,
+                    msa_login_dialog::MsaLoginContext::SetupWizard,
+                );
+            } else {
+                msa_client.open = true;
+                msa_client.focus_input = true;
+                msa_client.error = None;
+                if msa_client.input.is_empty() {
+                    msa_client.input = self.preferences.msa_client_id_override.clone();
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+
+        if msa_client.open {
+            settings_group_box(ui, "Microsoft Authentication Client ID", |ui| {
+                ui.label(
+                    RichText::new(
+                        "No Microsoft Client ID is configured. Enter an Azure App Registration UUID or use Offline below.",
+                    )
+                    .color(ui.visuals().weak_text_color()),
+                );
+                let by_enter = ui
+                    .horizontal(|ui| {
+                        ui.label("Client ID:");
+                        let input = ui.add(
+                            egui::TextEdit::singleline(&mut msa_client.input)
+                                .hint_text("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+                                .desired_width(ui.available_width()),
+                        );
+                        if std::mem::take(&mut msa_client.focus_input) {
+                            input.request_focus();
+                        }
+                        pressed_enter(ui, &input)
+                    })
+                    .inner;
+                if let Some(err) = &msa_client.error {
+                    ui.colored_label(ui.visuals().error_fg_color, err);
+                }
+                let mut sign_in = false;
+                let mut cancel_msa = false;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    cancel_msa = ui.button("Cancel").clicked();
+                    sign_in = ui
+                        .add_enabled(
+                            !msa_client.input.trim().is_empty(),
+                            egui::Button::new("Sign In"),
+                        )
+                        .clicked();
+                });
+                if cancel_msa {
+                    *msa_client = MsaClientIdDraft::default();
+                } else if (sign_in || by_enter) && !msa_client.input.trim().is_empty() {
+                    let trimmed = msa_client.input.trim().to_owned();
+                    if crate::build_config::is_valid_msa_client_id(&trimmed) {
+                        self.preferences.msa_client_id_override = trimmed.clone();
+                        *msa_client = MsaClientIdDraft::default();
+                        self.start_msa_login(
+                            ui.ctx(),
+                            trimmed,
+                            msa_login_dialog::MsaLoginContext::SetupWizard,
+                        );
+                    } else {
+                        msa_client.error = Some(
+                            "Invalid Client ID: expected lowercase UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)."
+                                .into(),
+                        );
+                    }
+                }
+            });
+        }
+
         if !draft.open {
             if ui
                 .add_sized(

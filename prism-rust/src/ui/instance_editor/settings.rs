@@ -478,19 +478,25 @@ impl Launcher {
                             |ui| {
                                 let mut changed = false;
                                 if state.draft.instance_account_id.is_empty() && !accounts.is_empty() {
-                                    state.draft.instance_account_id = if accounts
+                                    state.draft.instance_account_id = if let Some(active) = accounts
                                         .iter()
-                                        .any(|a| a.uuid == active_account_id)
+                                        .find(|a| a.matches_key(&active_account_id))
                                     {
-                                        active_account_id.clone()
+                                        active.account_key().to_owned()
                                     } else {
-                                        accounts[0].uuid.clone()
+                                        accounts[0].account_key().to_owned()
                                     };
                                 }
                                 let current_label = accounts
                                     .iter()
-                                    .find(|a| a.uuid == state.draft.instance_account_id)
-                                    .map(|a| a.username.as_str())
+                                    .find(|a| a.matches_key(&state.draft.instance_account_id))
+                                    .map(|a| {
+                                        if a.username.trim().is_empty() {
+                                            "No Minecraft profile"
+                                        } else {
+                                            a.username.as_str()
+                                        }
+                                    })
                                     .unwrap_or("No account selected");
                                 ui.horizontal(|ui| {
                                     ui.label("Account:");
@@ -499,14 +505,19 @@ impl Launcher {
                                         .width(200.0)
                                         .show_ui(ui, |ui| {
                                             for (account, face) in accounts.iter().zip(&account_faces) {
+                                                let item_label = if account.username.trim().is_empty() {
+                                                    "No Minecraft profile"
+                                                } else {
+                                                    account.username.as_str()
+                                                };
                                                 ui.horizontal(|ui| {
                                                     if let Some(face) = face {
                                                         ui.image((*face, vec2(16.0, 16.0)));
                                                     }
                                                     changed |= ui.selectable_value(
                                                         &mut state.draft.instance_account_id,
-                                                        account.uuid.clone(),
-                                                        &account.username,
+                                                        account.account_key().to_owned(),
+                                                        item_label,
                                                     ).changed();
                                                 });
                                             }

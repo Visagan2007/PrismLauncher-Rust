@@ -39,7 +39,6 @@ pub(in crate::ui) struct VersionPageState {
     pub(super) confirm_remove: Option<(usize, String, MessageBoxState)>,
     pub(super) confirm_revert: Option<(usize, String, MessageBoxState)>,
     pub(super) warning_popup: Option<(MessageBoxIcon, String, String, MessageBoxState)>,
-    pub(in crate::ui) downloading_all: bool,
 }
 
 impl VersionPageState {
@@ -506,7 +505,8 @@ impl Launcher {
             DownloadAll,
         }
 
-        let idle = !self.editor_page_state.version_page.downloading_all;
+        let idle = !self.instance_downloads.contains(&instance.id);
+        let can_download = idle && !self.is_instance_running(instance);
         let draw_actions = |ui: &mut Ui, width: Option<f32>, selected: Option<usize>, bottom| {
             // A disabled component action still occupies its normal place in both menus.
             let index = selected.unwrap_or_default();
@@ -522,8 +522,20 @@ impl Launcher {
                 }
             };
             if bottom {
-                item(ui, "Reload", "Reload all components.", idle, VersionAction::Reload);
-                item(ui, "Download all", "Download the files needed to launch the instance now.", idle, VersionAction::DownloadAll);
+                item(
+                    ui,
+                    "Reload",
+                    "Reload all components.",
+                    idle,
+                    VersionAction::Reload,
+                );
+                item(
+                    ui,
+                    "Download all",
+                    "Download the files needed to launch the instance now.",
+                    can_download,
+                    VersionAction::DownloadAll,
+                );
                 return picked;
             }
 
@@ -846,7 +858,6 @@ impl Launcher {
                 match self.store.toggle_component_enabled(instance, idx) {
                     Ok(_) => {
                         self.editor_page_state.version_page.invalidate();
-                        self.io_cache.invalidate();
                     }
                     Err(error) => self.show_error(error),
                 }
@@ -988,7 +999,6 @@ impl Launcher {
             }
             Some(VersionAction::Reload) => {
                 self.editor_page_state.version_page.invalidate_with_deps();
-                self.io_cache.invalidate();
                 self.reload();
                 self.spawn_deps_sync(ui.ctx(), instance, true);
                 self.flash = "Reloading instance components…".into();
@@ -1001,9 +1011,9 @@ impl Launcher {
                         "Cannot download Minecraft or update instances unless you have at least one account added.\nPlease add a Microsoft account.".into(),
                         MessageBoxState::default(),
                     ));
-                } else {
-                    self.editor_page_state.version_page.downloading_all = true;
+                } else if can_download && self.instance_downloads.insert(instance.id.clone()) {
                     self.flash = "Downloading instance files…".into();
+                    let workers = self.preferences.concurrent_downloads as usize;
                     let (root, inst, tx, ctx) = (
                         self.store.root.clone(),
                         instance.clone(),
@@ -1013,9 +1023,15 @@ impl Launcher {
                     thread::spawn(move || {
                         let cancel = AtomicBool::new(false);
                         let result = super::run_guarded(|| {
-                            minecraft::download_instance_files(&root, &inst, &cancel, |_| {})
+                            minecraft::download_instance_files(
+                                &root,
+                                &inst,
+                                &cancel,
+                                workers,
+                                |_| {},
+                            )
                         });
-                        let _ = tx.send(Event::DownloadAllFinished(result));
+                        let _ = tx.send(Event::DownloadAllFinished(inst.id, result));
                         ctx.request_repaint();
                     });
                 }
@@ -1060,7 +1076,6 @@ impl Launcher {
         match result {
             Ok(()) => {
                 self.editor_page_state.version_page.invalidate();
-                self.io_cache.invalidate();
                 self.reload();
                 true
             }
@@ -1085,7 +1100,6 @@ impl Launcher {
         ) {
             Ok(()) => {
                 self.editor_page_state.version_page.invalidate_with_deps();
-                self.io_cache.invalidate();
                 self.reload();
                 self.flash = format!("Installed {} {}.", choice.name(), selected_version);
             }
@@ -1124,7 +1138,6 @@ impl Launcher {
                     match self.store.remove_component(instance, idx) {
                         Ok(()) => {
                             self.editor_page_state.version_page.invalidate();
-                            self.io_cache.invalidate();
                             self.reload();
                         }
                         Err(error) => self.show_error(error),
@@ -1365,7 +1378,6 @@ impl Launcher {
                     Ok(()) => {
                         self.editor_page_state.version_page.invalidate_with_deps();
                         self.editor_page_state.settings_page.invalidate();
-                        self.io_cache.invalidate();
                         self.reload();
                         self.spawn_deps_sync(ctx, instance, false);
                         self.flash = format!("Changed version to {new_ver}.");
@@ -1711,7 +1723,6 @@ mod tests {
                 severity: ComponentSeverity::Good,
                 problems: Vec::new(),
                 is_local_jarmod: false,
-                is_main_jar: false,
                 is_local_agent: false,
             }
         };

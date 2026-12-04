@@ -26,8 +26,11 @@ compile_commands.json
 CMakeLists.txt.user*
 
 # Local instance, runtime, and cache data
+PrismRust/
 instances/
+# Keep the Rust module and bundled instance artwork visible to Git.
 !/prism-rust/src/instances/
+!/prism-rust/assets/icon-themes/**/instances/
 backups/
 *.tmp
 .prism-rust-local-peer.lock
@@ -88,6 +91,10 @@ $RECYCLE.BIN/
 *.log
 logs/
 crash-reports/
+accounts.json
+prismlauncher.cfg
+prism-rust.json
+prism-rust-invalid-*.json
 .env
 .env.*
 !.env.example
@@ -105,4 +112,4 @@ graphify-out/
 .claude/worktrees/
 
 # Upstream C++ reference source (not part of the Rust build)
-PrismLauncher/
+/PrismLauncher/

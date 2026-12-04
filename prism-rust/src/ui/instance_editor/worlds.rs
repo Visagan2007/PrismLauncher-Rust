@@ -180,8 +180,10 @@ fn spawn_worlds_scan(
     let tx = tx.clone();
     thread::spawn(move || {
         let prev = previous.as_deref().map(Vec::as_slice);
-        let result = list_worlds_incremental(&saves_dir, cache_root.as_deref(), prev, false)
-            .map_err(|err| format!("{err:#}"));
+        let result = super::run_guarded(|| {
+            list_worlds_incremental(&saves_dir, cache_root.as_deref(), prev, false)
+        })
+        .map_err(|err| format!("{err:#}"));
         let _ = tx.send(Event::WorldsScanned {
             saves_dir,
             request_id,
@@ -897,7 +899,7 @@ impl Launcher {
             if self
                 .accounts
                 .iter()
-                .any(|account| account.uuid == self.preferences.active_account)
+                .any(|account| account.matches_key(&self.preferences.active_account))
             {
                 self.launch_with_target(ui.ctx(), instance.clone(), Some(target), None);
             } else {

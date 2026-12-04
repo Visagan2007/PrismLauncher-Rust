@@ -1,10 +1,12 @@
 pub mod archive_input;
 pub mod auth;
 pub mod commandline;
+pub mod display;
 pub(crate) mod filesystem;
 pub mod http;
 pub mod local_peer;
 #[cfg(target_os = "macos")]
 pub mod macos_menu;
+pub mod msa;
 pub mod shortcut;
 pub(crate) mod self_update;

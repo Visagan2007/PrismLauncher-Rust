@@ -23,7 +23,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 use crate::meta::{MetaIndex, MetaRequirement};
-use crate::system::http::DynamicClientCache;
+use crate::system::http::{self, DynamicClientCache};
 
 mod fml;
 mod legacy;
@@ -171,6 +171,7 @@ pub(crate) fn prepare_forge(
     library_root: &Path,
     client_jar: &Path,
     cancelled: &AtomicBool,
+    workers: usize,
 ) -> Result<PreparedForge> {
     check_cancelled(cancelled)?;
     validate_segment(loader_version)?;
@@ -205,6 +206,7 @@ pub(crate) fn prepare_forge(
         library_root,
         client_jar,
         cancelled,
+        workers,
         |artifact| request_artifact(&downloads, artifact),
         |url| read_maven_sha1(&downloads, url),
     )?;
@@ -509,11 +511,16 @@ impl ForgePlan {
         libraries: &Path,
         client_jar: &Path,
         cancelled: &AtomicBool,
-        fetch: impl FnMut(&Artifact) -> Result<R>,
+        fetch: impl Fn(&Artifact) -> Result<R> + Sync,
     ) -> Result<PreparedForge> {
-        self.materialize_with_checksum(libraries, client_jar, cancelled, fetch, |_| {
-            anyhow::bail!("Forge artifact is missing SHA-1 integrity metadata")
-        })
+        self.materialize_with_checksum(
+            libraries,
+            client_jar,
+            cancelled,
+            http::DEFAULT_DOWNLOAD_WORKERS,
+            fetch,
+            |_| anyhow::bail!("Forge artifact is missing SHA-1 integrity metadata"),
+        )
     }
 
     fn materialize_with_checksum<R: Read>(
@@ -521,8 +528,9 @@ impl ForgePlan {
         libraries: &Path,
         client_jar: &Path,
         cancelled: &AtomicBool,
-        mut fetch: impl FnMut(&Artifact) -> Result<R>,
-        mut fetch_sha1: impl FnMut(&Url) -> Result<String>,
+        workers: usize,
+        fetch: impl Fn(&Artifact) -> Result<R> + Sync,
+        fetch_sha1: impl Fn(&Url) -> Result<String> + Sync,
     ) -> Result<PreparedForge> {
         check_cancelled(cancelled)?;
         let client_jar = client_jar
@@ -538,15 +546,26 @@ impl ForgePlan {
             local_directory(&fs::symlink_metadata(&libraries)?),
             "Invalid Forge libraries cache directory"
         );
-        for artifact in &self.artifacts {
-            ensure_cached_artifact_with_checksum(
-                &libraries,
-                artifact,
-                cancelled,
-                &mut fetch,
-                &mut fetch_sha1,
-            )?;
-        }
+        let mut destinations = BTreeSet::new();
+        let unique_destinations = self
+            .artifacts
+            .iter()
+            .all(|artifact| destinations.insert(artifact.path.to_string_lossy().to_lowercase()));
+        http::download_batch(
+            &self.artifacts,
+            if unique_destinations { workers } else { 1 },
+            |artifact| {
+                ensure_cached_artifact_with_checksum(
+                    &libraries,
+                    artifact,
+                    cancelled,
+                    &mut |artifact| fetch(artifact),
+                    &mut |url| fetch_sha1(url),
+                )
+                .map(|_| ())
+            },
+            |_| {},
+        )?;
         check_cancelled(cancelled)?;
         let classpath = self
             .classpath
@@ -1393,13 +1412,13 @@ mod tests {
             fs::write(&client, b"synthetic Mojang client")?;
             let profile = fixture(loader, version, minecraft)?;
             let (index, bytes) = profiles(loader, version, minecraft, &profile)?;
-            let mut downloads = Vec::new();
+            let downloads = std::sync::Mutex::new(Vec::new());
             let prepared = ForgePlan::parse(loader, version, minecraft, &index, &bytes)?
                 .materialize(&libraries, &client, &AtomicBool::new(false), |artifact| {
-                    downloads.push(artifact.path.clone());
+                    downloads.lock().unwrap().push(artifact.path.clone());
                     Ok(Cursor::new(CONTENT))
                 })?;
-            assert_eq!(downloads.len(), 4);
+            assert_eq!(downloads.into_inner().unwrap().len(), 4);
             assert_eq!(
                 prepared
                     .classpath
@@ -1752,6 +1771,7 @@ mod tests {
             &root,
             &client_jar,
             &AtomicBool::new(false),
+            http::DEFAULT_DOWNLOAD_WORKERS,
         )
         .err()
         .unwrap();

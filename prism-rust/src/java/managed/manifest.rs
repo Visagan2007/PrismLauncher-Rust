@@ -11,6 +11,7 @@ const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+const MIN_COMPRESSED_SAVINGS: u64 = 64 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct ManifestPlan {
@@ -22,6 +23,12 @@ pub(crate) struct ManifestPlan {
 #[derive(Debug)]
 pub(crate) struct ManifestFile {
     pub(crate) path: PathBuf,
+    pub(crate) raw: ManifestDownload,
+    pub(crate) lzma: Option<ManifestDownload>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ManifestDownload {
     pub(crate) url: Url,
     pub(crate) sha1: String,
     pub(crate) size: u64,
@@ -43,6 +50,7 @@ enum Entry {
 #[derive(Deserialize)]
 struct Downloads {
     raw: Raw,
+    lzma: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -115,20 +123,33 @@ pub(crate) fn parse_windows_manifest(bytes: &[u8]) -> Result<ManifestPlan> {
         ensure!(paths.len() <= MAX_ENTRIES, "Too many managed Java paths");
 
         if let Entry::File { downloads } = entry {
-            let file = ManifestFile::from_raw(name, downloads.raw)?;
-            total_bytes += file.size;
+            let raw = ManifestDownload::validate(&name, downloads.raw)?;
+            // Older or incomplete manifests can still describe a usable raw file.
+            let lzma = downloads
+                .lzma
+                .and_then(|value| serde_json::from_value::<Raw>(value).ok())
+                .and_then(|value| ManifestDownload::validate(&name, value).ok())
+                .filter(|variant| {
+                    variant.size > 0
+                        && raw.size.saturating_sub(variant.size) >= MIN_COMPRESSED_SAVINGS
+                });
+            total_bytes += raw.size;
             ensure!(
                 total_bytes <= MAX_TOTAL_BYTES,
                 "Managed Java runtime is too large"
             );
-            files.push(file);
+            files.push(ManifestFile {
+                path: name.into(),
+                raw,
+                lzma,
+            });
         }
     }
 
     ensure!(
         files
             .iter()
-            .any(|file| file.path == Path::new("bin/java.exe") && file.size > 0),
+            .any(|file| file.path == Path::new("bin/java.exe") && file.raw.size > 0),
         "Managed Java manifest lacks bin/java.exe"
     );
     let directories = paths
@@ -143,15 +164,15 @@ pub(crate) fn parse_windows_manifest(bytes: &[u8]) -> Result<ManifestPlan> {
     })
 }
 
-impl ManifestFile {
-    fn from_raw(name: String, raw: Raw) -> Result<Self> {
+impl ManifestDownload {
+    fn validate(name: &str, raw: Raw) -> Result<Self> {
         ensure!(
             raw.sha1.len() == 40 && raw.sha1.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "Invalid SHA-1 for managed Java file {name:?}"
         );
         let sha1 = raw.sha1.to_ascii_lowercase();
         let url = Url::parse(&raw.url)
-            .with_context(|| format!("Invalid raw download URL for managed Java file {name:?}"))?;
+            .with_context(|| format!("Invalid download URL for managed Java file {name:?}"))?;
         ensure!(
             url.scheme() == "https"
                 && url.host_str() == Some("piston-data.mojang.com")
@@ -164,14 +185,13 @@ impl ManifestFile {
                     .path()
                     .strip_prefix(&format!("/v1/objects/{sha1}/"))
                     .is_some_and(|suffix| !suffix.is_empty()),
-            "Invalid raw download URL for managed Java file {name:?}"
+            "Invalid download URL for managed Java file {name:?}"
         );
         ensure!(
             raw.size <= MAX_FILE_BYTES,
             "Managed Java file is too large: {name:?}"
         );
         Ok(Self {
-            path: name.into(),
             url,
             sha1,
             size: raw.size,
@@ -223,6 +243,25 @@ mod tests {
         }}})
     }
 
+    #[test]
+    fn selects_only_verified_origins_and_smaller_compressed_variants() -> Result<()> {
+        let mut java = raw_file(2 * MIN_COMPRESSED_SAVINGS);
+        let mut compressed = raw_file(MIN_COMPRESSED_SAVINGS)["downloads"]["raw"].clone();
+        java["downloads"]["lzma"] = compressed.clone();
+        let plan = parse(json!({"bin/java.exe": java.clone()}))?;
+        assert_eq!(
+            plan.files[0].lzma.as_ref().unwrap().size,
+            MIN_COMPRESSED_SAVINGS
+        );
+        assert_eq!(plan.total_bytes, 2 * MIN_COMPRESSED_SAVINGS);
+
+        compressed["url"] = "https://invalid.example/compressed".into();
+        java["downloads"]["lzma"] = compressed;
+        let plan = parse(json!({"bin/java.exe": java}))?;
+        assert!(plan.files[0].lzma.is_none());
+        Ok(())
+    }
+
     fn parse(files: Value) -> Result<ManifestPlan> {
         parse_windows_manifest(&serde_json::to_vec(&json!({"files": files}))?)
     }
@@ -242,9 +281,13 @@ mod tests {
         );
         assert_eq!(plan.total_bytes, 21);
         assert_eq!(plan.files[0].path, Path::new("bin/java.exe"));
-        assert_eq!(plan.files[0].size, 9);
-        assert_eq!(plan.files[0].sha1, SHA1);
-        assert_eq!(plan.files[0].url.host_str(), Some("piston-data.mojang.com"));
+        assert_eq!(plan.files[0].raw.size, 9);
+        assert_eq!(plan.files[0].raw.sha1, SHA1);
+        assert_eq!(
+            plan.files[0].raw.url.host_str(),
+            Some("piston-data.mojang.com")
+        );
+        assert!(plan.files[0].lzma.is_none());
         Ok(())
     }
 

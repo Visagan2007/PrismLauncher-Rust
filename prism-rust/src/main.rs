@@ -12,17 +12,20 @@ pub mod system;
 mod ui;
 pub mod worlds;
 
-// Crate-root re-exports for backward compatibility and clean cross-crate access
+// Short crate-local paths for commonly used modules.
 pub use java::{java_detector, java_version};
 #[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
 pub use java::managed_java;
 pub use platform::{atlauncher, curseforge, ftb, ftb_legacy, mod_meta, modrinth, technic};
-pub use services::{mclogs, meta, news};
+pub use services::{meta, news};
 pub use system::{archive_input, auth, commandline, local_peer, shortcut};
 #[cfg(target_os = "macos")]
 pub use system::macos_menu;
 
-use std::{io::Write, path::Path};
+use std::{
+    io::{self, Write},
+    path::Path,
+};
 
 use anyhow::{Context as _, Result};
 use archive_input::ArchiveInput;
@@ -32,43 +35,29 @@ use instances::{Store, default_root};
 use resvg::{tiny_skia, usvg};
 use sha1::{Digest, Sha1};
 
-use build_config::APP_DISPLAY_NAME as APP_TITLE;
+use build_config::{APP_DISPLAY_NAME as APP_TITLE, APP_VERSION};
 
 fn main() -> Result<()> {
+    attach_parent_console();
+
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
     let mut command = commandline::parse(argv.iter().cloned())?;
     match command.action {
         StartupAction::Help => {
-            println!(
-                "{APP_TITLE} {}\n\n\
-                 Usage: {} [OPTIONS] [PATH_OR_URL]...\n\n\
-                 -d, --dir DIRECTORY          Use this launcher data directory\n\
-                 -l, --launch INSTANCE_ID     Launch an instance\n\
-                 -s, --server ADDRESS         Join a server after launch\n\
-                 -w, --world WORLD            Open a world where Minecraft supports Quick Play\n\
-                 -a, --profile PLAYER         Select a saved account by player name\n\
-                 -o, --offline PLAYER         Request an offline launch\n\
-                     --show-window            Show the main launcher window\n\
-                     --show INSTANCE_ID       Open the instance editor\n\
-                     --alive                  Write live.check after startup\n\
-                 -I, --import PATH_OR_URL     Import an archive (repeatable)\n\
-                     --list-versions          List Minecraft versions\n\
-                 -v, --version                Display launcher version\n\
-                 -h, --help                   Display help",
-                env!("CARGO_PKG_VERSION"),
-                env!("CARGO_BIN_NAME")
-            );
-            return Ok(());
+            return print_stdout(|out| writeln!(out, "{}", help_text()));
         }
         StartupAction::ListVersions => {
-            for version in minecraft::versions()? {
-                println!("{}\t{}", version.id, version.kind);
-            }
-            return Ok(());
+            // Fetch first so stdout isn't locked while waiting on the network.
+            let versions = minecraft::versions()?;
+            return print_stdout(|out| {
+                for version in versions {
+                    writeln!(out, "{}\t{}", version.id, version.kind)?;
+                }
+                Ok(())
+            });
         }
         StartupAction::Version => {
-            println!("{APP_TITLE} {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
+            return print_stdout(|out| writeln!(out, "{APP_TITLE} {APP_VERSION}"));
         }
         StartupAction::Run => {}
     }
@@ -86,11 +75,17 @@ fn main() -> Result<()> {
     {
         eprintln!("Could not write live.check: {error:#}");
     }
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([800.0, 600.0])
+        .with_min_inner_size([620.0, 430.0]);
+    // A cosmetic failure (bad icon asset) must not stop the launcher from starting.
+    match app_icon() {
+        Ok(icon) => viewport = viewport.with_icon(icon),
+        Err(error) => eprintln!("Could not render the app icon: {error:#}"),
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([800.0, 600.0])
-            .with_min_inner_size([620.0, 430.0])
-            .with_icon(app_icon()?),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -106,6 +101,65 @@ fn main() -> Result<()> {
     .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+/// Release builds on Windows use the GUI subsystem, which starts with no console, so
+/// `--help`, `--version`, `--list-versions` and error messages would print nowhere.
+/// Attach to the parent terminal (if any) so they show up. When started from Explorer
+/// there is no parent console and the call fails harmlessly.
+fn attach_parent_console() {
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+        }
+
+        // SAFETY: AttachConsole takes a plain integer and has no memory-safety
+        // preconditions; its failure result is intentionally ignored.
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+/// Runs `emit` against buffered, locked stdout (one write instead of one per line).
+/// A closed pipe, e.g. `launcher --list-versions | head`, is not an error; `println!`
+/// would have panicked in that case.
+fn print_stdout(emit: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> Result<()> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    match emit(&mut out).and_then(|()| out.flush()) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(Into::into),
+    }
+}
+
+/// Option lines are written out verbatim (no `\` line continuations), because a
+/// continuation also strips the leading spaces that indent the long-only options.
+fn help_text() -> String {
+    format!(
+        "\
+{APP_TITLE} {APP_VERSION}
+
+Usage: {bin} [OPTIONS] [PATH_OR_URL]...
+
+-d, --dir DIRECTORY          Use this launcher data directory
+-l, --launch INSTANCE_ID     Launch an instance
+-s, --server ADDRESS         Join a server after launch
+-w, --world WORLD            Open a world where Minecraft supports Quick Play
+-a, --profile PLAYER         Select a saved account by player name
+-o, --offline PLAYER         Request an offline launch
+    --show-window            Show the main launcher window
+    --show INSTANCE_ID       Open the instance editor
+    --alive                  Write live.check after startup
+-I, --import PATH_OR_URL     Import an archive (repeatable)
+    --list-versions          List Minecraft versions
+-v, --version                Display launcher version
+-h, --help                   Display help",
+        bin = env!("CARGO_BIN_NAME"),
+    )
+}
+
 fn startup_imports(command: &mut CommandLine, working_dir: &Path) -> Result<Vec<ArchiveInput>> {
     std::mem::take(&mut command.imports)
         .into_iter()
@@ -119,8 +173,9 @@ fn apply_initial_startup(
     command: CommandLine,
     imports: Vec<ArchiveInput>,
 ) {
-    launcher.init_updater(command.launch.is_none() || command.show_window);
-    if command.launch.is_none() || command.show_window {
+    let show_main_window = command.launch.is_none() || command.show_window;
+    launcher.init_updater(show_main_window);
+    if show_main_window {
         launcher.init_setup_wizard_for_startup(ctx);
     }
     apply_startup(launcher, ctx, command, imports);
@@ -145,11 +200,7 @@ fn apply_startup(
 }
 
 fn write_live_marker(root: &Path) -> Result<()> {
-    let key = format!(
-        "{}-{APP_TITLE} {}",
-        root.canonicalize()?.display(),
-        env!("CARGO_PKG_VERSION")
-    );
+    let key = format!("{}-{APP_TITLE} {APP_VERSION}", root.canonicalize()?.display());
     let digest = format!("{:x}", Sha1::digest(key));
     let mut output = tempfile::NamedTempFile::new_in(root)?;
     write!(output, "pl{}", &digest[..12])?;
@@ -167,12 +218,19 @@ fn app_icon() -> Result<egui::IconData> {
     )?;
     let mut pixmap = tiny_skia::Pixmap::new(SIZE, SIZE)
         .ok_or_else(|| anyhow::anyhow!("Could not allocate the app icon"))?;
-    let scale = SIZE as f32 / svg.size().width();
+
+    // Fit the longest side to SIZE and centre the image, so a non-square SVG is
+    // neither cropped nor stretched.
+    let (width, height) = (svg.size().width(), svg.size().height());
+    let scale = SIZE as f32 / width.max(height);
+    let offset_x = (SIZE as f32 - width * scale) / 2.0;
+    let offset_y = (SIZE as f32 - height * scale) / 2.0;
     resvg::render(
         &svg,
-        tiny_skia::Transform::from_scale(scale, scale),
+        tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, offset_x, offset_y),
         &mut pixmap.as_mut(),
     );
+
     let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for pixel in pixmap.pixels() {
         let color = pixel.demultiply();
@@ -218,6 +276,32 @@ mod tests {
         apply_startup(&mut launcher2, &ctx, no_offline, Vec::new());
         assert!(!launcher2.test_launch_started());
         assert!(launcher2.test_has_dialog_or_error());
+        Ok(())
+    }
+
+    #[test]
+    fn help_option_descriptions_are_aligned() {
+        const DESCRIPTION_COLUMN: usize = 29;
+        let help = help_text();
+        let options: Vec<_> = help
+            .lines()
+            .filter(|line| line.trim_start().starts_with('-'))
+            .collect();
+        assert!(!options.is_empty());
+        for line in options {
+            let bytes = line.as_bytes();
+            assert_eq!(bytes.get(DESCRIPTION_COLUMN - 1), Some(&b' '), "{line:?}");
+            assert!(
+                bytes.get(DESCRIPTION_COLUMN).is_some_and(|b| *b != b' '),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn app_icon_fills_rgba_buffer() -> Result<()> {
+        let icon = app_icon()?;
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
         Ok(())
     }
 }

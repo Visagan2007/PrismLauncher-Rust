@@ -97,11 +97,12 @@ pub struct InstanceAllSettings {
 
 impl Default for InstanceAllSettings {
     fn default() -> Self {
+        let (win_width, win_height) = crate::system::display::default_window_size();
         Self {
             override_window: false,
             launch_maximized: false,
-            win_width: 854,
-            win_height: 480,
+            win_width,
+            win_height,
             close_after_launch: false,
             quit_after_game_stop: false,
             override_console: false,
@@ -156,6 +157,14 @@ impl InstanceAllSettings {
     }
 
     pub(super) fn from_ini(ini: &Ini, instance: Option<&Instance>) -> Self {
+        Self::from_ini_with_default_window(ini, instance, crate::system::display::default_window_size())
+    }
+
+    pub(super) fn from_ini_with_default_window(
+        ini: &Ini,
+        instance: Option<&Instance>,
+        (default_width, default_height): (u32, u32),
+    ) -> Self {
         let override_window =
             ini.enabled("OverrideWindow") || ini.enabled("OverrideMiscellaneous");
         let win_width = ini
@@ -163,13 +172,13 @@ impl InstanceAllSettings {
             .or_else(|| ini.get("MCWindowWidth"))
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|v| (1..=65_536).contains(v))
-            .unwrap_or(854);
+            .unwrap_or(default_width);
         let win_height = ini
             .get("MinecraftWinHeight")
             .or_else(|| ini.get("MCWindowHeight"))
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|v| (1..=65_536).contains(v))
-            .unwrap_or(480);
+            .unwrap_or(default_height);
         let launch_maximized = if ini.get("LaunchMaximized").is_some() {
             ini.enabled("LaunchMaximized")
         } else {
@@ -698,5 +707,28 @@ mod tests {
         assert!(!cfg_text.lines().any(|l| l.starts_with("ModDownloadLoaders=")));
         assert!(!cfg_text.lines().any(|l| l.starts_with("GlobalDataPacksPath=")));
         Ok(())
+    }
+
+    #[test]
+    fn defaults_and_unset_ini_use_calculated_default_window_size() {
+        let expected = crate::system::display::default_window_size();
+        let defaults = InstanceAllSettings::default();
+        assert_eq!((defaults.win_width, defaults.win_height), expected);
+
+        let unset = InstanceAllSettings::from_ini(&Ini::new("[General]\nname=Unset\n"), None);
+        assert_eq!((unset.win_width, unset.win_height), expected);
+
+        let explicit_854 = InstanceAllSettings::from_ini(
+            &Ini::new("[General]\nOverrideWindow=true\nMinecraftWinWidth=854\nMinecraftWinHeight=480\n"),
+            None,
+        );
+        assert_eq!((explicit_854.win_width, explicit_854.win_height), (854, 480));
+
+        let fallback_injected = InstanceAllSettings::from_ini_with_default_window(
+            &Ini::new("[General]\nname=HeadlessCheck\n"),
+            None,
+            (1920, 1200),
+        );
+        assert_eq!((fallback_injected.win_width, fallback_injected.win_height), (1920, 1200));
     }
 }

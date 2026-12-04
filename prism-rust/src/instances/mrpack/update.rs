@@ -115,8 +115,8 @@ impl Store {
                     None => client.insert(download_client(options.allow_untrusted)?),
                 };
                 download(downloader, &destination, item, options.cancelled)?;
-                let _ = super::write_downloaded_pw_toml(&destination, item);
             }
+            let _ = super::write_downloaded_pw_toml(&destination, item);
             if let Some(progress) = options.on_progress {
                 progress(finished + 1, count);
             }
@@ -263,6 +263,9 @@ fn old_files(
             }
             if has_sha512(&path, &item.sha512, item.size, options.cancelled)? {
                 obsolete.insert(relative.clone());
+                if let Some(meta_path) = unchanged_generated_metadata(game, &relative, &item) {
+                    obsolete.insert(meta_path);
+                }
                 reusable
                     .entry(item.sha512.to_ascii_lowercase())
                     .or_insert(relative);
@@ -284,6 +287,20 @@ fn old_files(
         }
     }
     Ok((obsolete, reusable))
+}
+
+fn unchanged_generated_metadata(game: &Path, relative: &Path, item: &Download) -> Option<PathBuf> {
+    use crate::instances::resources::{pw_toml_path, serialize_pw_toml};
+
+    let meta = super::downloaded_pw_toml(relative, item)?;
+    let relative = pw_toml_path(relative.parent()?, &meta.slug).ok()?;
+    let path = game.join(&relative);
+    let expected = serialize_pw_toml(&meta);
+    let info = fs::symlink_metadata(&path).ok()?;
+    if !info.is_file() || info.len() != expected.len() as u64 {
+        return None;
+    }
+    (fs::read(path).ok()? == expected.as_bytes()).then_some(relative)
 }
 
 fn has_sha512(
@@ -494,6 +511,59 @@ mod tests {
             "config/new.txt\n"
         );
         assert_eq!(store.list()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reused_mod_bytes_refresh_the_generated_packwiz_sidecar() -> Result<()> {
+        use crate::instances::resources::{ResourceKind, scan_resources};
+
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let instance = store.create("Metadata fixture", "", "1.20.1", "default")?;
+        let filename = "mods/fixture.jar";
+        let payload = b"identical mod content";
+        let tracked = |version: &str| {
+            let mut file = download_entry(filename, payload);
+            file["downloads"] = json!([format!(
+                "https://cdn.modrinth.com/data/project/versions/{version}/fixture.jar"
+            )]);
+            file
+        };
+        let before = manifest("old", "1.20.1", json!([tracked("old-file")]));
+        let after = manifest("new", "1.21.1", json!([tracked("new-file")]));
+        let mods = instance.game_dir().join("mods");
+        fs::create_dir(&mods)?;
+        let jar = instance.game_dir().join(filename);
+        fs::write(&jar, payload)?;
+        let provenance = instance.path.join("mrpack");
+        fs::create_dir(&provenance)?;
+        fs::write(provenance.join(INDEX_NAME), serde_json::to_vec(&before)?)?;
+        let before_pack = pack(&before, &[])?;
+        super::super::write_downloaded_pw_toml(&jar, &before_pack.downloads[0])?;
+
+        store.update_mrpack(&instance, pack(&after, &[])?, update_options())?;
+        assert_eq!(fs::read(&jar)?, payload);
+        let resources = scan_resources(&mods, ResourceKind::Mods)?;
+        let metadata = resources[0]
+            .meta
+            .as_ref()
+            .context("Updated Packwiz metadata")?;
+        assert_eq!(metadata.version_id, "new-file");
+
+        let sidecar = crate::instances::resources::pw_toml_path(&mods, &metadata.slug)?;
+        let custom_metadata = fs::read_to_string(&sidecar)? + "# Keep this user comment\n";
+        fs::write(&sidecar, &custom_metadata)?;
+        let next = manifest("newer", "1.21.1", json!([tracked("newer-file")]));
+        let result = store.update_mrpack(&instance, pack(&next, &[])?, update_options());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("would overwrite an untracked file")
+        );
+        assert_eq!(fs::read_to_string(&sidecar)?, custom_metadata);
+        assert_eq!(fs::read(&jar)?, payload);
         Ok(())
     }
 

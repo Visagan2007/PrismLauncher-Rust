@@ -1,21 +1,23 @@
 //! Installed Mojang Java runtimes backed by verified Windows x64 manifests.
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, ensure};
+use lzma_rust2::LzmaReader;
+use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 
 use crate::java_detector::{JavaRuntime, launch_java_properties};
-use crate::minecraft::verified_download;
+use crate::minecraft::{copy_hash, verified_download};
 use crate::system::http::{self, DynamicClientCache};
 
 mod catalog;
 mod manifest;
 
-use manifest::{ManifestFile, ManifestPlan};
+use manifest::{ManifestDownload, ManifestFile, ManifestPlan};
 
 pub(crate) const SUPPORTED_MAJORS: [u32; 5] = [8, 16, 17, 21, 25];
 
@@ -30,19 +32,115 @@ pub(crate) fn install(
     managed_root: &Path,
     major: u32,
     cancelled: &AtomicBool,
+    workers: usize,
     notify: impl Fn(InstallProgress),
 ) -> Result<JavaRuntime> {
-    install_runtime(managed_root, major, None, cancelled, notify)
+    install_runtime(managed_root, major, None, cancelled, workers, notify)
 }
 
-pub(crate) fn install_for_component(
+pub(crate) fn install_for_launch(
     managed_root: &Path,
     major: u32,
-    component: &str,
+    component: Option<&str>,
     cancelled: &AtomicBool,
+    workers: usize,
     notify: impl Fn(InstallProgress),
 ) -> Result<JavaRuntime> {
-    install_runtime(managed_root, major, Some(component), cancelled, notify)
+    check_cancelled(cancelled)?;
+    check_major(major)?;
+    ensure!(
+        component.is_none_or(catalog::valid_runtime_name),
+        "Invalid Mojang Java component name"
+    );
+    let find_installed = || {
+        find_installed_runtime(managed_root, component, cancelled, |java| {
+            probe_runtime(java, major, cancelled)
+        })
+    };
+    if let Some(runtime) = find_installed()? {
+        return Ok(runtime);
+    }
+    let installed = install_runtime(managed_root, major, component, cancelled, workers, notify);
+    // A settings install or another launcher can publish the runtime while
+    // this launch prepares its own copy.
+    if installed.is_err()
+        && let Some(runtime) = find_installed()?
+    {
+        return Ok(runtime);
+    }
+    installed
+}
+
+fn find_installed_runtime(
+    root: &Path,
+    component: Option<&str>,
+    cancelled: &AtomicBool,
+    probe: impl Fn(&Path) -> Result<JavaRuntime>,
+) -> Result<Option<JavaRuntime>> {
+    let mut directories = Vec::new();
+    if let Some(name) = component {
+        directories.push(root.join(name));
+    } else if let Ok(entries) = fs::read_dir(root) {
+        directories.extend(entries.flatten().filter_map(|entry| {
+            let name = entry.file_name();
+            name.to_str()
+                .filter(|name| catalog::valid_runtime_name(name))?;
+            Some(entry.path())
+        }));
+        directories.sort_unstable();
+    }
+    for runtime_dir in directories {
+        check_cancelled(cancelled)?;
+        let bin = runtime_dir.join("bin");
+        let java = bin.join("java.exe");
+        if !fs::symlink_metadata(&runtime_dir).is_ok_and(|meta| meta.is_dir())
+            || !fs::symlink_metadata(&bin).is_ok_and(|meta| meta.is_dir())
+            || !fs::symlink_metadata(&java).is_ok_and(|meta| meta.is_file())
+        {
+            continue;
+        }
+        let result = probe(&java);
+        check_cancelled(cancelled)?;
+        if let Ok(mut runtime) = result {
+            let javaw = bin.join("javaw.exe");
+            if fs::symlink_metadata(&javaw).is_ok_and(|meta| meta.is_file()) {
+                runtime.path = javaw;
+            }
+            return Ok(Some(runtime));
+        }
+        if component.is_some() {
+            return result
+                .map(Some)
+                .with_context(|| format!("Verify installed Java at {}", runtime_dir.display()));
+        }
+    }
+    check_cancelled(cancelled)?;
+    Ok(None)
+}
+
+fn check_major(major: u32) -> Result<()> {
+    ensure!(
+        SUPPORTED_MAJORS.contains(&major),
+        "Managed Java {major} is unsupported on Windows x64"
+    );
+    Ok(())
+}
+
+fn probe_runtime(java: &Path, major: u32, cancelled: &AtomicBool) -> Result<JavaRuntime> {
+    let properties = launch_java_properties(java, cancelled).context("Check Java runtime")?;
+    ensure!(
+        properties.major_version == major
+            && matches!(properties.arch.as_str(), "amd64" | "x86_64")
+            && properties.bits == Some(64),
+        "Runtime does not report Java {major} for Windows x64"
+    );
+    Ok(JavaRuntime {
+        path: java.to_owned(),
+        version: properties.version,
+        major_version: properties.major_version,
+        vendor: properties.vendor,
+        arch: properties.arch,
+    })
 }
 
 fn install_runtime(
@@ -50,13 +148,11 @@ fn install_runtime(
     major: u32,
     component: Option<&str>,
     cancelled: &AtomicBool,
+    workers: usize,
     notify: impl Fn(InstallProgress),
 ) -> Result<JavaRuntime> {
     check_cancelled(cancelled)?;
-    ensure!(
-        SUPPORTED_MAJORS.contains(&major),
-        "Managed Java {major} is unsupported on Windows x64"
-    );
+    check_major(major)?;
     notify(InstallProgress::ReadingMetadata);
     let release = catalog::discover(major, component, cancelled)?;
     let body = catalog::read_manifest(&release, cancelled)?;
@@ -76,36 +172,10 @@ fn install_runtime(
         &managed_root.join(&release.name),
         plan,
         cancelled,
+        workers,
         notify,
-        |file, destination| {
-            verified_download(
-                &client,
-                file.url.as_str(),
-                &file.sha1,
-                Some(file.size),
-                file.size,
-                destination,
-                cancelled,
-            )
-        },
-        |java| {
-            let props =
-                launch_java_properties(java, cancelled).context("Verify staged Java runtime")?;
-            ensure!(
-                props.major_version == release.major
-                    && matches!(props.arch.as_str(), "amd64" | "x86_64")
-                    && props.bits == Some(64),
-                "Staged runtime does not report Java {} for Windows x64",
-                release.major
-            );
-            Ok(JavaRuntime {
-                path: java.to_owned(),
-                version: props.version,
-                major_version: props.major_version,
-                vendor: props.vendor,
-                arch: props.arch,
-            })
-        },
+        |file, destination| transfer_file(&client, file, destination, cancelled),
+        |java| probe_runtime(java, release.major, cancelled).context("Verify staged Java runtime"),
     )
     .with_context(|| {
         format!(
@@ -115,12 +185,79 @@ fn install_runtime(
     })
 }
 
+fn transfer_file(
+    client: &Client,
+    file: &ManifestFile,
+    destination: &Path,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    let download = |variant: &ManifestDownload, path: &Path| {
+        verified_download(
+            client,
+            variant.url.as_str(),
+            &variant.sha1,
+            Some(variant.size),
+            variant.size,
+            path,
+            cancelled,
+        )
+    };
+    if let Some(lzma) = &file.lzma {
+        let parent = destination
+            .parent()
+            .context("Missing Java file directory")?;
+        let compressed_result = (|| {
+            let work = tempfile::tempdir_in(parent)?;
+            let compressed = work.path().join("download.lzma");
+            download(lzma, &compressed)?;
+            let mut output = tempfile::NamedTempFile::new_in(parent)?;
+            decompress_runtime_file(
+                BufReader::new(File::open(compressed)?),
+                &mut output,
+                &file.raw,
+                cancelled,
+            )?;
+            check_cancelled(cancelled)?;
+            output.persist(destination)?;
+            Ok::<_, anyhow::Error>(())
+        })();
+        match compressed_result {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                check_cancelled(cancelled)?;
+                return download(&file.raw, destination).with_context(|| {
+                    format!("Fetch raw Java file after its compressed download failed: {error:#}")
+                });
+            }
+        }
+    }
+    download(&file.raw, destination)
+}
+
+fn decompress_runtime_file(
+    input: impl Read,
+    output: &mut impl Write,
+    raw: &ManifestDownload,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    const DECODER_MEMORY_LIMIT_KIB: u32 = 32 * 1024;
+    check_cancelled(cancelled)?;
+    let mut decoder = LzmaReader::new_mem_limit(input, DECODER_MEMORY_LIMIT_KIB, None)?;
+    let (size, hash) = copy_hash(&mut decoder, output, raw.size, cancelled)?;
+    ensure!(
+        size == raw.size && hash == raw.sha1,
+        "Decompressed Java file failed its size or SHA-1 check"
+    );
+    Ok(())
+}
+
 fn install_plan(
     destination: &Path,
-    plan: ManifestPlan,
+    mut plan: ManifestPlan,
     cancelled: &AtomicBool,
+    workers: usize,
     notify: impl Fn(InstallProgress),
-    transfer: impl Fn(&ManifestFile, &Path) -> Result<()>,
+    transfer: impl Fn(&ManifestFile, &Path) -> Result<()> + Sync,
     probe: impl FnOnce(&Path) -> Result<JavaRuntime>,
 ) -> Result<JavaRuntime> {
     check_cancelled(cancelled)?;
@@ -160,16 +297,19 @@ fn install_plan(
         completed: 0,
         total,
     });
-    for (index, file) in plan.files.iter().enumerate() {
-        check_cancelled(cancelled)?;
-        let path = payload.join(&file.path);
-        transfer(file, &path)
-            .with_context(|| format!("Download Java file {}", file.path.display()))?;
-        notify(InstallProgress::Downloading {
-            completed: index + 1,
-            total,
-        });
-    }
+    plan.files.sort_unstable_by_key(|file| {
+        std::cmp::Reverse(file.lzma.as_ref().unwrap_or(&file.raw).size)
+    });
+    http::download_batch(
+        &plan.files,
+        workers,
+        |file| {
+            check_cancelled(cancelled)?;
+            transfer(file, &payload.join(&file.path))
+                .with_context(|| format!("Download Java file {}", file.path.display()))
+        },
+        |completed| notify(InstallProgress::Downloading { completed, total }),
+    )?;
     check_cancelled(cancelled)?;
     notify(InstallProgress::Verifying);
     let mut runtime = probe(&payload.join("bin").join("java.exe"))?;
@@ -228,10 +368,39 @@ fn publish(staged: &Path, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::http::DEFAULT_DOWNLOAD_WORKERS;
     use serde_json::json;
     use sha1::{Digest, Sha1};
 
     const FIXTURE: &[u8] = b"synthetic Java fixture";
+
+    #[test]
+    fn decompressed_java_must_match_the_raw_manifest() -> Result<()> {
+        let compressed = [
+            0x5d, 0x00, 0x00, 0x04, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+            0x39, 0x9e, 0x4a, 0x01, 0x01, 0xfc, 0xa2, 0xfc, 0xd4, 0x1c, 0x36, 0x3d, 0xd4, 0x65,
+            0x34, 0x1f, 0x78, 0x4c, 0xa2, 0xc3, 0x9c, 0x62, 0x78, 0xe1, 0x11, 0x77, 0xff, 0xff,
+            0xb6, 0xa6, 0x00, 0x00,
+        ];
+        let mut raw = manifest_plan()?.files.remove(0).raw;
+        let cancelled = AtomicBool::new(false);
+        let mut output = Vec::new();
+        decompress_runtime_file(compressed.as_slice(), &mut output, &raw, &cancelled)?;
+        assert_eq!(output, FIXTURE);
+
+        raw.size -= 1;
+        assert!(
+            decompress_runtime_file(compressed.as_slice(), &mut io::sink(), &raw, &cancelled)
+                .is_err()
+        );
+        raw.size += 1;
+        raw.sha1 = "0".repeat(40);
+        assert!(
+            decompress_runtime_file(compressed.as_slice(), &mut io::sink(), &raw, &cancelled)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn launch_install_rejects_unsupported_inputs_before_metadata_requests() -> Result<()> {
@@ -242,8 +411,15 @@ mod tests {
             (17, "../java-runtime-gamma", "Invalid Mojang Java component"),
             (17, "Java-runtime-gamma", "Invalid Mojang Java component"),
         ] {
-            let error = install_for_component(root.path(), major, component, &cancelled, |_| {})
-                .unwrap_err();
+            let error = install_for_launch(
+                root.path(),
+                major,
+                Some(component),
+                &cancelled,
+                DEFAULT_DOWNLOAD_WORKERS,
+                |_| {},
+            )
+            .unwrap_err();
             assert!(error.to_string().contains(message));
         }
         assert_eq!(fs::read_dir(root.path())?.count(), 0);
@@ -275,7 +451,7 @@ mod tests {
     fn write_fixture(file: &ManifestFile, path: &Path) -> Result<()> {
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, FIXTURE)?;
-        assert_eq!(file.size, FIXTURE.len() as u64);
+        assert_eq!(file.raw.size, FIXTURE.len() as u64);
         Ok(())
     }
 
@@ -291,6 +467,39 @@ mod tests {
     }
 
     #[test]
+    fn launch_reuses_the_published_runtime_without_searching_system_java() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cancelled = AtomicBool::new(false);
+        let directory = root.path().join("java-runtime-delta/bin");
+        fs::create_dir_all(&directory)?;
+        fs::write(directory.join("java.exe"), FIXTURE)?;
+        fs::write(directory.join("javaw.exe"), FIXTURE)?;
+        let other = root.path().join(".prism-java-unpublished/bin");
+        fs::create_dir_all(&other)?;
+        fs::write(
+            other.join("java.exe"),
+            b"Do not probe the staging directory",
+        )?;
+
+        for component in [Some("java-runtime-delta"), None] {
+            let runtime =
+                find_installed_runtime(root.path(), component, &cancelled, probe_fixture)?
+                    .context("Expected the installed runtime")?;
+            assert_eq!(runtime.path, directory.join("javaw.exe"));
+        }
+        assert!(
+            find_installed_runtime(
+                root.path(),
+                Some("java-runtime-gamma"),
+                &cancelled,
+                |_| panic!("Missing Java was probed"),
+            )?
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn staged_runtime_is_published_only_after_probe() -> Result<()> {
         let root = tempfile::Builder::new().prefix("java fixture ").tempdir()?;
         let destination = root.path().join("fixture-java");
@@ -299,6 +508,7 @@ mod tests {
             &destination,
             manifest_plan()?,
             &AtomicBool::new(false),
+            DEFAULT_DOWNLOAD_WORKERS,
             |event| progress.borrow_mut().push(event),
             write_fixture,
             |path| {
@@ -353,6 +563,7 @@ mod tests {
                 &destination,
                 manifest_plan()?,
                 &cancelled,
+                DEFAULT_DOWNLOAD_WORKERS,
                 |_| {},
                 |file, path| {
                     write_fixture(file, path)?;
@@ -373,6 +584,7 @@ mod tests {
             &destination,
             manifest_plan()?,
             &cancelled,
+            DEFAULT_DOWNLOAD_WORKERS,
             |_| {},
             write_fixture,
             |path| {
@@ -394,6 +606,7 @@ mod tests {
             &destination,
             manifest_plan()?,
             &AtomicBool::new(false),
+            DEFAULT_DOWNLOAD_WORKERS,
             |_| {},
             write_fixture,
             |path| {
@@ -417,6 +630,7 @@ mod tests {
             &destination,
             manifest_plan()?,
             &cancelled,
+            DEFAULT_DOWNLOAD_WORKERS,
             |_| {},
             write_fixture,
             |_| anyhow::bail!("Fixture did not start"),
@@ -428,6 +642,7 @@ mod tests {
             &destination,
             manifest_plan()?,
             &cancelled,
+            DEFAULT_DOWNLOAD_WORKERS,
             |_| {},
             write_fixture,
             probe_fixture,
@@ -451,18 +666,40 @@ mod tests {
         let root = tempfile::Builder::new()
             .prefix("java runtime fixture ")
             .tempdir()?;
-        let runtime = install(root.path(), major, &AtomicBool::new(false), |phase| {
-            if !matches!(phase, InstallProgress::Downloading { completed, .. } if completed % 50 != 0)
-            {
-                eprintln!("{phase:?}");
-            }
-        })?;
+        let runtime = install(
+            root.path(),
+            major,
+            &AtomicBool::new(false),
+            DEFAULT_DOWNLOAD_WORKERS,
+            |phase| {
+                if !matches!(phase, InstallProgress::Downloading { completed, .. } if completed % 50 != 0)
+                {
+                    eprintln!("{phase:?}");
+                }
+            },
+        )?;
         assert_eq!(runtime.major_version, major);
         assert!(matches!(runtime.arch.as_str(), "amd64" | "x86_64"));
         assert!(runtime.path.is_file());
         assert!(runtime.path.starts_with(root.path().canonicalize()?));
         assert_eq!(fs::read_dir(root.path())?.count(), 1);
         eprintln!("Installed Java {} ({})", runtime.version, runtime.arch);
+        let component = runtime
+            .path
+            .ancestors()
+            .nth(2)
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .context("Managed Java component directory")?;
+        let cached = install_for_launch(
+            root.path(),
+            major,
+            Some(component),
+            &AtomicBool::new(false),
+            DEFAULT_DOWNLOAD_WORKERS,
+            |_| panic!("Using an installed runtime must not start a download"),
+        )?;
+        assert_eq!(cached.path.canonicalize()?, runtime.path.canonicalize()?);
         Ok(())
     }
 }

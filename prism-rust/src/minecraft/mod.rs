@@ -22,6 +22,8 @@ mod server_ping;
 mod tests;
 
 pub(crate) use assets_libs::verified_download;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+pub(crate) use assets_libs::copy_hash;
 pub(crate) use custom_commands::LaunchCommands;
 #[cfg(test)]
 pub(crate) use launch::java_executable_with_path;
@@ -29,7 +31,7 @@ pub(crate) use launch::{
     DEFAULT_JAVA_EXECUTABLE, GameProcessState, download_instance_files, launch_with_game_state,
     supports_world_join,
 };
-pub use loaders::{loader_version_details, loader_versions, versions};
+pub use loaders::{loader_version_details, versions};
 pub(crate) use log_format::LogLevel;
 pub(crate) use models::LaunchTarget;
 pub use models::{LaunchSettings, LaunchSkin, LoaderVersionInfo, Session, Version};
@@ -46,5 +48,4 @@ const MAX_LOG_LINE: usize = 64 * 1024;
 /// stray descendant still holds the pipes open.
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(2);
 const DOWNLOAD_ATTEMPTS: u32 = 3;
-const ASSET_WORKERS: usize = 12;
 const DEFAULT_MINECRAFT_PORT: u16 = 25565;

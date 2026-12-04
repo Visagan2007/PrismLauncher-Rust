@@ -396,6 +396,7 @@ impl Launcher {
     fn start_managed_java_install(&mut self, ctx: &Context) {
         let id = self.next_request_id();
         let major = self.managed_java_install.major;
+        let workers = self.preferences.concurrent_downloads as usize;
         let directory = self.preferences.java_managed_directory(&self.store.root);
         let cancelled = Arc::new(AtomicBool::new(false));
         let (tx, ctx, worker_cancelled) = (self.tx.clone(), ctx.clone(), cancelled.clone());
@@ -407,10 +408,16 @@ impl Launcher {
             .name("managed-java-install".into())
             .spawn(move || {
                 let result = run_guarded(|| {
-                    managed_java::install(&directory, major, &worker_cancelled, |progress| {
-                        let _ = tx.send(Event::ManagedJavaProgress(id, progress));
-                        ctx.request_repaint();
-                    })
+                    managed_java::install(
+                        &directory,
+                        major,
+                        &worker_cancelled,
+                        workers,
+                        |progress| {
+                            let _ = tx.send(Event::ManagedJavaProgress(id, progress));
+                            ctx.request_repaint();
+                        },
+                    )
                 });
                 let _ = tx.send(Event::ManagedJavaFinished(id, result));
                 ctx.request_repaint();

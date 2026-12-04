@@ -7,8 +7,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use tempfile::NamedTempFile;
-use zip::ZipWriter;
-use zip::write::SimpleFileOptions;
 
 mod nbt;
 
@@ -95,28 +93,15 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
-/// Discovers all worlds inside an instance's saves directory
-pub fn list_worlds(instance_dir: &Path) -> Vec<WorldInfo> {
-    let target = if instance_dir.join(".minecraft").join("saves").is_dir() {
-        instance_dir.join(".minecraft").join("saves")
-    } else if instance_dir.join("minecraft").join("saves").is_dir() {
-        instance_dir.join("minecraft").join("saves")
-    } else if instance_dir.join("saves").is_dir() {
-        instance_dir.join("saves")
-    } else {
-        instance_dir.join(".minecraft").join("saves")
-    };
-
-    list_worlds_in_saves(&target).unwrap_or_default()
-}
-
-const WORLD_CACHE_SCHEMA_VERSION: u32 = 1;
+const WORLD_CACHE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WorldFolderStamp {
     pub(crate) folder_name: String,
     pub(crate) level_dat_secs: u64,
     pub(crate) level_dat_nanos: u32,
+    level_dat_size: u64,
+    generation_settings: Option<(u64, u32, u64)>,
     pub(crate) folder_secs: u64,
     pub(crate) folder_nanos: u32,
 }
@@ -137,8 +122,6 @@ pub(crate) struct WorldScanOutcome {
     pub(crate) worlds: Vec<WorldInfo>,
     pub(crate) records: Vec<CachedWorldRecord>,
     pub(crate) parsed_count: usize,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) cached_count: usize,
 }
 
 fn world_time_parts(meta: &fs::Metadata) -> (u64, u32) {
@@ -199,7 +182,6 @@ pub(crate) fn list_worlds_incremental(
                 worlds: Vec::new(),
                 records: Vec::new(),
                 parsed_count: 0,
-                cached_count: 0,
             });
         }
         Err(error) => {
@@ -220,15 +202,14 @@ pub(crate) fn list_worlds_incremental(
             .or_else(|| disk_snapshot.as_ref().map(|s| s.records.as_slice()))
             .unwrap_or(&[])
     };
-    let mut prev_map: HashMap<String, CachedWorldRecord> = prev_slice
+    let mut prev_map: HashMap<&str, &CachedWorldRecord> = prev_slice
         .iter()
-        .map(|rec| (rec.stamp.folder_name.clone(), rec.clone()))
+        .map(|rec| (rec.stamp.folder_name.as_str(), rec))
         .collect();
 
     let mut worlds = Vec::new();
     let mut records = Vec::new();
     let mut parsed_count = 0usize;
-    let mut cached_count = 0usize;
     let mut dirty = false;
 
     for entry in entries.flatten() {
@@ -258,39 +239,50 @@ pub(crate) fn list_worlds_incremental(
             folder_name: folder_name.clone(),
             level_dat_secs,
             level_dat_nanos,
+            level_dat_size: level_meta.len(),
+            generation_settings: world_gen_settings_file(&path).map(|(_, metadata)| {
+                let (secs, nanos) = world_time_parts(&metadata);
+                (secs, nanos, metadata.len())
+            }),
             folder_secs,
             folder_nanos,
         };
 
-        if let Some(mut rec) = prev_map.remove(&folder_name)
+        let cached = prev_map.remove(folder_name.as_str());
+        if let Some(rec) = cached
             && rec.stamp == stamp
         {
+            let mut rec = rec.clone();
             rec.info.path = path;
             worlds.push(rec.info.clone());
             records.push(rec);
-            cached_count += 1;
             continue;
         }
 
-        dirty = true;
         parsed_count += 1;
-        let info = if let Ok(parsed) = parse_world(&path) {
-            parsed
-        } else {
-            WorldInfo {
-                level_name: folder_name.clone(),
-                folder_name,
-                path: path.clone(),
-                game_mode: "Unknown".into(),
-                last_played: None,
-                seed: 0,
-                hardcore: false,
-                cheats: false,
-                size_bytes: directory_size(&path),
+        match parse_world(&path) {
+            Ok(info) => {
+                dirty = true;
+                worlds.push(info.clone());
+                records.push(CachedWorldRecord { stamp, info });
             }
-        };
-        worlds.push(info.clone());
-        records.push(CachedWorldRecord { stamp, info });
+            Err(_) => {
+                // A game or backup can be replacing level.dat during the scan.
+                // Only successful metadata reads are reusable on the next open.
+                dirty |= cached.is_some();
+                worlds.push(WorldInfo {
+                    level_name: folder_name.clone(),
+                    folder_name,
+                    path: path.clone(),
+                    game_mode: "Unknown".into(),
+                    last_played: None,
+                    seed: 0,
+                    hardcore: false,
+                    cheats: false,
+                    size_bytes: directory_size(&path),
+                });
+            }
+        }
     }
 
     if !prev_map.is_empty() {
@@ -315,7 +307,6 @@ pub(crate) fn list_worlds_incremental(
         worlds,
         records,
         parsed_count,
-        cached_count,
     })
 }
 
@@ -382,18 +373,24 @@ fn read_gzip_nbt(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn world_gen_settings_seed(world_dir: &Path) -> Option<i64> {
+fn world_gen_settings_file(world_dir: &Path) -> Option<(PathBuf, fs::Metadata)> {
     let data = world_dir.join("data");
     let minecraft = data.join("minecraft");
     let file = minecraft.join("world_gen_settings.dat");
     // A linked world can be open in the browser, but the optional sidecar is
     // a fixed file within that world. Do not follow additional links to it.
-    if !fs::symlink_metadata(data).ok()?.is_dir()
-        || !fs::symlink_metadata(minecraft).ok()?.is_dir()
-        || !fs::symlink_metadata(&file).ok()?.is_file()
-    {
-        return None;
+    for dir in [data, minecraft] {
+        let metadata = fs::symlink_metadata(dir).ok()?;
+        if !metadata.is_dir() || !is_plain_entry(&metadata) {
+            return None;
+        }
     }
+    let metadata = fs::symlink_metadata(&file).ok()?;
+    (metadata.is_file() && is_plain_entry(&metadata)).then_some((file, metadata))
+}
+
+fn world_gen_settings_seed(world_dir: &Path) -> Option<i64> {
+    let (file, _) = world_gen_settings_file(world_dir)?;
     nbt::read_world_gen_seed(&read_gzip_nbt(&file).ok()?)
         .ok()
         .flatten()
@@ -455,137 +452,6 @@ fn open_regular_file(path: &Path) -> io::Result<File> {
         ));
     }
     Ok(file)
-}
-
-/// Backs up a world directory to a zip archive in the instance's backups folder
-pub fn backup_world(world_path: &Path, instance_dir: &Path) -> Result<PathBuf> {
-    let root_meta = fs::symlink_metadata(world_path)?;
-    ensure!(
-        is_plain_entry(&root_meta) && root_meta.is_dir(),
-        "World path is not a regular directory: {}",
-        world_path.display()
-    );
-    let backups_dir = instance_dir.join("backups");
-    fs::create_dir_all(&backups_dir)?;
-
-    let world_name = world_path
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "world".into());
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
-
-    let temp = tempfile::NamedTempFile::new_in(&backups_dir)?;
-    let mut zip = ZipWriter::new(temp);
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
-    add_dir_to_zip(&mut zip, world_path, world_path, options)?;
-    let mut temp = zip.finish()?;
-    temp.as_file().sync_all()?;
-
-    for suffix in 0..1000_u32 {
-        let zip_filename = if suffix == 0 {
-            format!("{world_name}-{timestamp}.zip")
-        } else {
-            format!("{world_name}-{timestamp}-{suffix}.zip")
-        };
-        let out_path = backups_dir.join(zip_filename);
-        match temp.persist_noclobber(&out_path) {
-            Ok(_) => return Ok(out_path),
-            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => temp = err.file,
-            Err(err) => return Err(err.error.into()),
-        }
-    }
-    bail!(
-        "Could not allocate a unique backup filename in {}",
-        backups_dir.display()
-    );
-}
-
-fn add_dir_to_zip<W: Write + std::io::Seek>(
-    zip: &mut ZipWriter<W>,
-    base_dir: &Path,
-    current_dir: &Path,
-    options: SimpleFileOptions,
-) -> Result<()> {
-    for entry in fs::read_dir(current_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        if !is_plain_entry(&metadata) {
-            continue;
-        }
-        let rel_path = path.strip_prefix(base_dir)?;
-        let name = rel_path.to_string_lossy().replace('\\', "/");
-
-        if metadata.is_file() {
-            zip.start_file(name, options)?;
-            let mut file = open_regular_file(&path)?;
-            std::io::copy(&mut file, zip)?;
-        } else if metadata.is_dir() {
-            zip.add_directory(format!("{name}/"), options)?;
-            add_dir_to_zip(zip, base_dir, &path, options)?;
-        }
-    }
-    Ok(())
-}
-
-/// Duplicates a world directory to `<folder_name>_Copy` (or `<folder_name>_Copy_<n>` on collision)
-pub fn duplicate_world(world_path: &Path) -> Result<PathBuf> {
-    let root_meta = fs::symlink_metadata(world_path)?;
-    ensure!(
-        is_plain_entry(&root_meta) && root_meta.is_dir(),
-        "World path is not a regular directory: {}",
-        world_path.display()
-    );
-    let parent = world_path
-        .parent()
-        .context("World path has no parent directory")?;
-    let folder_name = world_path
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .filter(|name| !name.trim().is_empty())
-        .context("World path has no folder name")?;
-
-    let staging = tempfile::Builder::new()
-        .prefix(".duplicate-world-")
-        .tempdir_in(parent)?;
-    copy_dir_contents(world_path, staging.path())?;
-
-    for index in 1..=1000_u32 {
-        let new_folder = if index == 1 {
-            format!("{folder_name}_Copy")
-        } else {
-            format!("{folder_name}_Copy_{index}")
-        };
-        let dest = parent.join(new_folder);
-        match fs::symlink_metadata(&dest) {
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Ok(_) => continue,
-            Err(err) => return Err(err.into()),
-        }
-        match fs::rename(staging.path(), &dest) {
-            Ok(()) => {
-                let _ = staging.keep();
-                return Ok(dest);
-            }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
-                ) =>
-            {
-                continue;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    bail!(
-        "Could not allocate a unique destination folder for {}",
-        world_path.display()
-    );
 }
 
 /// Renames a world by rewriting `Data.LevelName` inside its gzipped `level.dat`.
@@ -850,6 +716,8 @@ fn copy_dir_contents(src: &Path, dst: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
     use super::*;
     use flate2::{Compression, write::GzEncoder};
 
@@ -1154,38 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn backup_world_is_collision_safe_and_skips_links() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let instance_dir = dir.path().join("instance");
-        let world_dir = instance_dir.join("saves").join("TestWorld");
-        let region_dir = world_dir.join("region");
-        fs::create_dir_all(&region_dir)?;
-        fs::write(world_dir.join("level.dat"), b"world-data")?;
-        fs::write(region_dir.join("r.0.0.mca"), b"region-data")?;
-
-        let outside = dir.path().join("outside");
-        fs::create_dir_all(&outside)?;
-        fs::write(outside.join("secret.txt"), b"outside-secret")?;
-        create_dir_link(&outside, &world_dir.join("linked_outside"))?;
-
-        let first = backup_world(&world_dir, &instance_dir)?;
-        let second = backup_world(&world_dir, &instance_dir)?;
-        assert_ne!(first, second, "back-to-back backups must not overwrite");
-        assert!(first.is_file() && second.is_file());
-
-        let archive = zip::ZipArchive::new(File::open(&first)?)?;
-        let names: Vec<_> = archive.file_names().collect();
-        assert!(names.contains(&"level.dat"), "{names:?}");
-        assert!(names.contains(&"region/r.0.0.mca"), "{names:?}");
-        assert!(
-            !names.iter().any(|name| name.contains("linked_outside") || name.contains("secret.txt")),
-            "symlinks/junctions must not be archived: {names:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn duplicate_world_avoids_overwriting_existing_copy_and_skips_links() -> Result<()> {
+    fn copying_world_avoids_overwriting_existing_copy_and_skips_links() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let saves = dir.path().join("saves");
         let world = saves.join("MyWorld");
@@ -1197,14 +1034,14 @@ mod tests {
         fs::write(outside.join("secret.txt"), b"outside-secret")?;
         create_dir_link(&outside, &world.join("linked_outside"))?;
 
-        let copy1 = duplicate_world(&world)?;
+        let copy1 = copy_world_with_name(&world, "MyWorld_Copy")?;
         assert_eq!(copy1, saves.join("MyWorld_Copy"));
         assert!(!copy1.join("linked_outside").exists(), "link must not be copied");
         fs::write(copy1.join("marker.txt"), b"keep-me")?;
 
         fs::write(world.join("level.dat"), b"v2")?;
-        let copy2 = duplicate_world(&world)?;
-        assert_ne!(copy2, copy1, "duplicate_world must not overwrite existing _Copy");
+        let copy2 = copy_world_with_name(&world, "MyWorld_Copy")?;
+        assert_ne!(copy2, copy1);
         assert!(copy1.join("marker.txt").is_file());
         assert_eq!(fs::read(copy1.join("level.dat"))?, b"v1");
         assert_eq!(fs::read(copy2.join("level.dat"))?, b"v2");
@@ -1287,16 +1124,46 @@ mod tests {
         let first = list_worlds_incremental(&saves, Some(&cache), None, false)?;
         assert_eq!(first.worlds.len(), 2);
         assert_eq!(first.parsed_count, 2);
-        assert_eq!(first.cached_count, 0);
 
         let second = list_worlds_incremental(&saves, Some(&cache), None, false)?;
         assert_eq!(second.worlds.len(), 2);
         assert_eq!(second.parsed_count, 0);
-        assert_eq!(second.cached_count, 2);
 
         let third = list_worlds_incremental(&saves, Some(&cache), Some(&second.records), false)?;
+        assert_eq!(third.worlds.len(), 2);
         assert_eq!(third.parsed_count, 0);
-        assert_eq!(third.cached_count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_world_scan_refreshes_generation_settings_and_retries_bad_level_data()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let saves = dir.path().join("saves");
+        let world = saves.join("World");
+        let directory = world.join("data/minecraft");
+        fs::create_dir_all(&directory)?;
+        fs::write(world.join("level.dat"), b"invalid level data")?;
+        let failed = list_worlds_incremental(&saves, None, None, false)?;
+        assert_eq!(failed.worlds[0].game_mode, "Unknown");
+        assert!(failed.records.is_empty());
+        let retried = list_worlds_incremental(&saves, None, Some(&failed.records), false)?;
+        assert_eq!(retried.parsed_count, 1);
+
+        write_level_dat(&world, &root_with_data(Vec::new()))?;
+        let valid = list_worlds_incremental(&saves, None, None, false)?;
+        assert_eq!(valid.worlds[0].seed, 0);
+
+        let mut file_data = Vec::new();
+        named_tag(&mut file_data, 4, "seed", &42_i64.to_be_bytes());
+        file_data.push(0);
+        let mut document = vec![10, 0, 0];
+        named_tag(&mut document, 10, "data", &file_data);
+        document.push(0);
+        write_gzip_nbt(&directory.join("world_gen_settings.dat"), &document)?;
+        let updated = list_worlds_incremental(&saves, None, Some(&valid.records), false)?;
+        assert_eq!(updated.worlds[0].seed, 42);
+        assert_eq!(updated.parsed_count, 1);
         Ok(())
     }
 }

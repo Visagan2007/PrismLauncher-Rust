@@ -32,6 +32,7 @@ pub struct LaunchSettings {
     pub(crate) autodownload_java: bool,
     pub(crate) autodiscover_java: bool,
     pub(crate) pinned_java_paths: BTreeMap<u32, String>,
+    pub(crate) download_workers: usize,
     pub(crate) target: Option<LaunchTarget>,
     pub(crate) commands: LaunchCommands,
     pub(crate) environment: BTreeMap<String, String>,
@@ -61,6 +62,7 @@ impl Default for LaunchSettings {
             autodownload_java: false,
             autodiscover_java: true,
             pinned_java_paths: BTreeMap::new(),
+            download_workers: crate::system::http::DEFAULT_DOWNLOAD_WORKERS,
             target: None,
             commands: LaunchCommands::default(),
             environment: BTreeMap::new(),
@@ -101,11 +103,34 @@ pub struct LaunchSkin {
     pub cape_sha256: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Session {
     pub username: String,
     pub uuid: String,
     pub skin: Option<LaunchSkin>,
+    pub access_token: String,
+    pub session: String,
+    pub user_type: String,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            username: String::new(),
+            uuid: String::new(),
+            skin: None,
+            access_token: "0".into(),
+            session: "-".into(),
+            user_type: "legacy".into(),
+        }
+    }
+}
+
+impl Session {
+    pub fn is_online(&self) -> bool {
+        let token = self.access_token.trim();
+        !token.is_empty() && token != "0" && self.user_type == "msa"
+    }
 }
 
 #[derive(Deserialize, Serialize)]

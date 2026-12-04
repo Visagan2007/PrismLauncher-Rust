@@ -10,13 +10,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, Write};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use zip::ZipArchive;
 
-pub const CURSEFORGE_API_BASE: &str = "https://api.curseforge.com/v1";
 pub const MINECRAFT_GAME_ID: u32 = 432;
 pub const MODPACK_CLASS_ID: u32 = 4471;
 pub const MOD_CLASS_ID: u32 = 6;
@@ -30,8 +27,6 @@ const MAX_ICON_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ICON_DIMENSION: u32 = 4096;
 /// Upper bound for any single JSON API response held in memory.
 const MAX_API_BODY_BYTES: u64 = 32 * 1024 * 1024;
-/// Upper bound for `manifest.json` after decompression (zip-bomb guard).
-const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const MIN_DOWNLOAD_TIMEOUT_SECS: u64 = 300;
 /// Slowest transfer rate a download is allowed to have before timing out.
@@ -51,13 +46,6 @@ pub struct FlameModLoader {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct FlameMinecraftInfo {
-    pub version: String,
-    #[serde(rename = "modLoaders", default)]
-    pub mod_loaders: Vec<FlameModLoader>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FlameFileRef {
     #[serde(rename = "projectID")]
     pub project_id: u32,
@@ -65,27 +53,6 @@ pub struct FlameFileRef {
     pub file_id: u32,
     #[serde(default)]
     pub required: bool,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct FlameManifest {
-    pub minecraft: FlameMinecraftInfo,
-    #[serde(rename = "manifestType", default)]
-    pub manifest_type: String,
-    #[serde(rename = "manifestVersion", default)]
-    pub manifest_version: u32,
-    pub name: String,
-    pub version: String,
-    #[serde(default)]
-    pub author: String,
-    #[serde(default)]
-    pub files: Vec<FlameFileRef>,
-    #[serde(default = "default_overrides")]
-    pub overrides: String,
-}
-
-fn default_overrides() -> String {
-    "overrides".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -98,8 +65,6 @@ pub struct FlameSearchItem {
     pub slug: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub summary: String,
-    #[serde(default, deserialize_with = "lenient_u64")]
-    pub download_count: u64,
     pub logo: Option<FlameLogo>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub authors: Vec<FlameAuthor>,
@@ -111,26 +76,10 @@ pub struct FlameSearchItem {
     is_available: Option<bool>,
 }
 
-pub type CurseForgeModpack = FlameSearchItem;
-
 fn null_as_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(
     deserializer: D,
 ) -> std::result::Result<T, D::Error> {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-/// CurseForge counts are doubles server-side, so large values may arrive as
-/// `1.5E7` (or `null`); a plain `u64` would reject the whole page for that.
-fn lenient_u64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    let Some(number) = Option::<serde_json::Number>::deserialize(deserializer)? else {
-        return Ok(0);
-    };
-    Ok(number.as_u64().unwrap_or_else(|| {
-        number
-            .as_f64()
-            .filter(|value| value.is_finite() && *value > 0.0)
-            .map_or(0, |value| value as u64)
-    }))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -657,12 +606,6 @@ impl CurseForgeClient {
         })
     }
 
-    pub fn search_modpacks(&self, query: &str) -> Result<Vec<FlameSearchItem>> {
-        Ok(self
-            .search_packs(query, FlameSort::default(), &FlameFilters::default(), 0)?
-            .packs)
-    }
-
     pub fn pack_details(&self, project_id: u32) -> Result<FlameSearchItem> {
         let mut project = self.project(project_id)?;
         project.description = self.description(project_id)?;
@@ -874,28 +817,6 @@ impl CurseForgeClient {
                 resolved_files[&reference.file_id].resolve(project)
             })
             .collect()
-    }
-
-    pub fn get_file_download_url(&self, project_id: u32, file_id: u32) -> Result<String> {
-        let project = self.project(project_id)?;
-        let file: DataResponse<FlameFileMetadata> = self.request(
-            self.client.get(format!(
-                "{}/mods/{project_id}/files/{file_id}",
-                self.api_base
-            )),
-            "Load CurseForge project file",
-        )?;
-        ensure!(
-            file.data.id == file_id,
-            "CurseForge returned a different file than requested"
-        );
-        file.data.resolve(&project)?.download_url.ok_or_else(|| {
-            FlameApiError::BlockedDownload {
-                project_id,
-                file_id,
-            }
-            .into()
-        })
     }
 
     pub fn class_categories(&self, class_id: u32) -> Result<Vec<FlameCategory>> {
@@ -1206,31 +1127,6 @@ fn client_builder() -> Result<ClientBuilder> {
     crate::system::http::client_builder(
         crate::system::http::configured_timeout().max(Duration::from_secs(30)),
     )
-}
-
-/// Parses manifest.json from a CurseForge modpack zip archive
-pub fn read_manifest_from_zip(zip_path: &Path) -> Result<FlameManifest> {
-    let file = File::open(zip_path)
-        .with_context(|| format!("Open CurseForge pack {}", zip_path.display()))?;
-    read_manifest(file)
-}
-
-fn read_manifest(archive: impl Read + Seek) -> Result<FlameManifest> {
-    let mut zip = ZipArchive::new(archive).context("CurseForge pack is not a valid zip archive")?;
-    let entry = zip
-        .by_name("manifest.json")
-        .context("Archive is missing manifest.json (not a valid CurseForge pack)")?;
-    parse_manifest(entry)
-}
-
-fn parse_manifest(source: impl Read) -> Result<FlameManifest> {
-    // The declared zip size can lie, so the limit is enforced while reading.
-    let bytes = read_limited(source, MAX_MANIFEST_BYTES)
-        .context("Read CurseForge manifest.json")?
-        .context("CurseForge manifest.json exceeds the size limit")?;
-    // Some pack tools write a UTF-8 BOM, which serde_json rejects.
-    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    serde_json::from_slice(json).context("Failed to parse CurseForge manifest.json")
 }
 
 #[cfg(test)]
@@ -1685,19 +1581,6 @@ mod tests {
     }
 
     #[test]
-    fn download_counts_accept_integer_and_float_forms() {
-        let parse = |count: &str| -> u64 {
-            let item: FlameSearchItem =
-                serde_json::from_str(&format!(r#"{{"id":1,"name":"P","downloadCount":{count}}}"#))
-                    .unwrap();
-            item.download_count
-        };
-        assert_eq!(parse("1234"), 1234);
-        assert_eq!(parse("1.5E7"), 15_000_000);
-        assert_eq!(parse("-3"), 0);
-    }
-
-    #[test]
     fn text_sorts_ascend_and_the_rest_descend() {
         assert_eq!(FlameSort::Name.order(), "asc");
         assert_eq!(FlameSort::Author.order(), "asc");
@@ -1760,19 +1643,6 @@ mod tests {
         assert_eq!(read_limited(&b"abcd"[..], 4)?, Some(b"abcd".to_vec()));
         assert_eq!(read_limited(&b"abcde"[..], 4)?, None);
         assert_eq!(read_limited(io::repeat(7), 1024)?, None);
-        let error = parse_manifest(io::repeat(b' ')).unwrap_err();
-        assert!(error.to_string().contains("size limit"));
-        Ok(())
-    }
-
-    #[test]
-    fn manifest_parsing_tolerates_a_utf8_bom() -> Result<()> {
-        let mut bytes = b"\xEF\xBB\xBF".to_vec();
-        bytes.extend_from_slice(br#"{"minecraft":{"version":"1.20.1"},"name":"P","version":"1"}"#);
-        let manifest = parse_manifest(&bytes[..])?;
-        assert_eq!(manifest.name, "P");
-        assert_eq!(manifest.overrides, "overrides");
-        assert!(parse_manifest(&b"not json"[..]).is_err());
         Ok(())
     }
 
@@ -1796,34 +1666,6 @@ mod tests {
             &cdn_client(Cdn::Artwork)?
         ));
         Ok(())
-    }
-
-    #[test]
-    fn parses_curseforge_manifest_json() {
-        let json = r#"{
-            "minecraft": {
-                "version": "1.20.1",
-                "modLoaders": [
-                    { "id": "forge-47.2.0", "primary": true }
-                ]
-            },
-            "manifestType": "minecraftModpack",
-            "manifestVersion": 1,
-            "name": "Test Pack",
-            "version": "1.0",
-            "author": "Author",
-            "files": [
-                { "projectID": 238222, "fileID": 4811029, "required": true }
-            ],
-            "overrides": "overrides"
-        }"#;
-
-        let m: FlameManifest = serde_json::from_str(json).unwrap();
-        assert_eq!(m.name, "Test Pack");
-        assert_eq!(m.minecraft.version, "1.20.1");
-        assert_eq!(m.minecraft.mod_loaders[0].id, "forge-47.2.0");
-        assert_eq!(m.files.len(), 1);
-        assert_eq!(m.files[0].project_id, 238222);
     }
 
     #[test]
@@ -1859,7 +1701,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(item.name, "Pack");
-        assert_eq!(item.download_count, 0);
         assert!(item.authors.is_empty());
 
         let file: FlameFileMetadata = serde_json::from_str(

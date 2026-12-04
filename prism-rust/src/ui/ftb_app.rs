@@ -41,6 +41,16 @@ impl FtbAppBrowser {
             .find(|pack| Some(&pack.path) == self.selected.as_ref())
     }
 
+    pub(super) fn loading_status(&self) -> Option<&'static str> {
+        matches!(self.packs, Request::Idle | Request::Loading(_))
+            .then_some("Finding FTB App instances…")
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_loading_for_test(&mut self) {
+        self.packs = Request::Loading(999);
+    }
+
     pub(super) fn receive(&mut self, event: FtbAppEvent, ctx: &Context) {
         match event {
             FtbAppEvent::Scanned(id, result) => self.packs.receive(id, result),
@@ -88,44 +98,52 @@ impl FtbAppBrowser {
         ui.add_space(4.0);
 
         let btn_w = 28.0_f32;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let search_w = (ui.available_width() - btn_w - 6.0).max(80.0);
-            super::browser_ui::search_input(ui, query, search_w, "Search and filter...");
-            let btn = match folder_icon {
-                Some(tex) => ui.add_sized(
-                    [btn_w, 22.0],
-                    egui::Button::image(egui::Image::new((tex.id(), egui::vec2(16.0, 16.0)))),
-                ),
-                None => ui.add_sized([btn_w, 22.0], egui::Button::new("📁")),
-            };
-            let tooltip = match configured.as_deref().or_else(|| {
-                self.packs
-                    .ready()
-                    .and_then(|scan| scan.default_root.as_deref())
-            }) {
-                Some(folder) => format!("Select FTBApp instances directory\n{}", folder.display()),
-                None => "Select FTBApp instances directory".to_owned(),
-            };
-            if btn.on_hover_text(tooltip).clicked() {
-                let folder = configured.as_deref().or_else(|| {
+        let row_w = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(row_w, 24.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_height(24.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let search_w = (row_w - btn_w - 6.0).max(80.0);
+                super::browser_ui::search_input(ui, query, search_w, "Search and filter...");
+                let btn = match folder_icon {
+                    Some(tex) => ui.add_sized(
+                        [btn_w, 22.0],
+                        egui::Button::image(egui::Image::new((tex.id(), egui::vec2(16.0, 16.0)))),
+                    ),
+                    None => ui.add_sized([btn_w, 22.0], egui::Button::new("📁")),
+                };
+                let tooltip = match configured.as_deref().or_else(|| {
                     self.packs
                         .ready()
                         .and_then(|scan| scan.default_root.as_deref())
-                });
-                let dialog =
-                    rfd::FileDialog::new().set_title("Select FTB App instances directory");
-                let dialog = match folder {
-                    Some(folder) => dialog.set_directory(folder),
-                    None => dialog,
+                }) {
+                    Some(folder) => {
+                        format!("Select FTBApp instances directory\n{}", folder.display())
+                    }
+                    None => "Select FTBApp instances directory".to_owned(),
                 };
-                if let Some(path) = dialog.pick_folder() {
-                    *configured = Some(path);
-                    changed = true;
-                    rescan = true;
+                if btn.on_hover_text(tooltip).clicked() {
+                    let folder = configured.as_deref().or_else(|| {
+                        self.packs
+                            .ready()
+                            .and_then(|scan| scan.default_root.as_deref())
+                    });
+                    let dialog =
+                        rfd::FileDialog::new().set_title("Select FTB App instances directory");
+                    let dialog = match folder {
+                        Some(folder) => dialog.set_directory(folder),
+                        None => dialog,
+                    };
+                    if let Some(path) = dialog.pick_folder() {
+                        *configured = Some(path);
+                        changed = true;
+                        rescan = true;
+                    }
                 }
-            }
-        });
+            },
+        );
         ui.add_space(4.0);
 
         let pattern = query.trim().to_lowercase();
@@ -139,12 +157,7 @@ impl FtbAppBrowser {
             pane_height,
             egui::Margin::same(2),
             |ui| match &self.packs {
-                Request::Idle | Request::Loading(_) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Finding FTB App instances…");
-                    });
-                }
+                Request::Idle | Request::Loading(_) => {}
                 Request::Failed(error) => {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }

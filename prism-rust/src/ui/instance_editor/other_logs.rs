@@ -475,7 +475,6 @@ impl Launcher {
                 if let Some(cached) = &mut self.editor_tab_caches.instance_tabs(&instance.path).other_logs {
                     cached.dirty = true;
                 }
-                self.io_cache.invalidate();
             }
         }
 
@@ -494,7 +493,6 @@ impl Launcher {
             if let Some(cached) = &mut self.editor_tab_caches.instance_tabs(&instance.path).other_logs {
                 cached.dirty = true;
             }
-            self.io_cache.invalidate();
             if !failures.is_empty() {
                 self.show_error(anyhow::anyhow!(
                     "Some files could not be removed:\n{}",

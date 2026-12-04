@@ -173,65 +173,6 @@ fn preferences_http_config_maps_proxy_and_timeout() {
 }
 
 #[test]
-fn editor_io_cache_prunes_stale_entries_without_dropping_fresh_ones() {
-    let now = Instant::now();
-    let stale_at = now - (IO_CACHE_TTL * 10) - Duration::from_millis(1);
-    let fresh_at = now - Duration::from_secs(1);
-
-    let mut cache = EditorIoCache::default();
-    cache.listings.insert(
-        "stale_mods".into(),
-        FolderListing {
-            instance: PathBuf::from("inst"),
-            path: PathBuf::from("inst/.minecraft/mods"),
-            entries: Arc::new(Vec::new()),
-            at: stale_at,
-        },
-    );
-    cache.listings.insert(
-        "fresh_saves".into(),
-        FolderListing {
-            instance: PathBuf::from("inst"),
-            path: PathBuf::from("inst/.minecraft/saves"),
-            entries: Arc::new(Vec::new()),
-            at: fresh_at,
-        },
-    );
-    cache.components = Some(CachedComponents {
-        instance: PathBuf::from("inst"),
-        at: stale_at,
-        value: vec![("Minecraft".into(), "1.21.1".into())],
-    });
-    cache.loader = Some(CachedLoader {
-        instance: PathBuf::from("inst"),
-        at: fresh_at,
-        value: Ok((true, Some("fabric"))),
-    });
-
-    cache.prune_stale(now);
-
-    assert!(!cache.listings.contains_key("stale_mods"));
-    assert!(cache.listings.contains_key("fresh_saves"));
-    assert!(cache.components.is_none());
-    assert!(cache.loader.is_some());
-
-    // Stale loader is also pruned while fresh components are preserved.
-    cache.components = Some(CachedComponents {
-        instance: PathBuf::from("inst"),
-        at: fresh_at,
-        value: vec![("Minecraft".into(), "1.21.1".into())],
-    });
-    cache.loader = Some(CachedLoader {
-        instance: PathBuf::from("inst"),
-        at: stale_at,
-        value: Ok((false, None)),
-    });
-    cache.prune_stale(now);
-    assert!(cache.components.is_some());
-    assert!(cache.loader.is_none());
-}
-
-#[test]
 fn log_sink_revision_advances_after_ring_saturation() {
     let sink = LogSink::default();
     let mut log = VecDeque::new();

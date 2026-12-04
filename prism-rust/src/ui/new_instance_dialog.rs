@@ -704,6 +704,22 @@ impl Launcher {
                         NewInstanceTab::Technic => form.technic.install_selection().is_some(),
                     };
 
+                    let footer_loading: Option<std::borrow::Cow<'static, str>> = match form.tab {
+                        NewInstanceTab::Modrinth => form.modrinth.loading_status().map(Into::into),
+                        NewInstanceTab::CurseForge => form
+                            .flame
+                            .as_ref()
+                            .ok()
+                            .and_then(FlameBrowser::loading_status)
+                            .map(Into::into),
+                        NewInstanceTab::AtLauncher => form.atl.loading_status().map(Into::into),
+                        NewInstanceTab::Ftb => form.ftb.loading_status().map(Into::into),
+                        NewInstanceTab::FtbLegacy => form.ftb_legacy.loading_status().map(Into::into),
+                        NewInstanceTab::FtbAppImport => form.ftb_app.loading_status().map(Into::into),
+                        NewInstanceTab::Technic => form.technic.loading_status().map(Into::into),
+                        NewInstanceTab::Custom | NewInstanceTab::Import => None,
+                    };
+
                     ui.add_space(5.0);
                     footer_action = ui.allocate_ui_with_layout(
                         vec2(right_width, 24.0),
@@ -721,6 +737,20 @@ impl Launcher {
                                 }).inner;
                                 resp.on_disabled_hover_text("Template directory does not exist.");
                                 selected_template = directory;
+                            } else if let Some(status) = footer_loading.as_deref() {
+                                let buttons_w = 78.0 * 3.0 + 6.0 * 2.0 + 8.0;
+                                let status_w = (right_width - buttons_w).max(40.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(status_w, 24.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(status_w);
+                                        ui.shrink_clip_rect(ui.max_rect());
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.add(egui::Spinner::new().size(15.0));
+                                        ui.add(egui::Label::new(status).truncate());
+                                    },
+                                );
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1223,7 +1253,7 @@ impl Launcher {
         let mut outcome = VersionSelectOutcome::default();
         let search_id = Id::new(format!("{id_salt}_search"));
         let scroll_reset_id = Id::new((id_salt, "scroll_reset"));
-        let mut reset_scroll = ui
+        let reset_scroll = ui
             .ctx()
             .data_mut(|d| d.get_temp::<bool>(scroll_reset_id).unwrap_or(false));
         if reset_scroll {
@@ -1351,9 +1381,7 @@ impl Launcher {
                             .auto_shrink([false, false]);
                         if reset_scroll {
                             scroll = scroll.vertical_scroll_offset(0.0);
-                            reset_scroll = false;
                         }
-                        let _ = reset_scroll;
                         scroll.show_rows(ui, ROW_H, row_count, |ui, range| {
                             ui.set_width(inner_w);
                             for idx in range {

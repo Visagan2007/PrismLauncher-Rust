@@ -4,7 +4,7 @@ use std::fmt::LowerHex;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -24,12 +24,10 @@ use crate::system::http::{self, DynamicClientCache};
 
 use super::library_order::{self, LibraryKind, ordered_libraries};
 use super::models::{
-    AssetIndex, AssetIndexDownload, AssetObject, Download, Library, LoaderProfile, Logging,
-    MavenCoordinate, MavenLibrary, Platform, Rule, RuleAction,
+    AssetIndex, AssetIndexDownload, AssetObject, Download, Library, LibraryDownload, LoaderProfile,
+    Logging, MavenCoordinate, MavenLibrary, Platform, Rule, RuleAction,
 };
-use super::{
-    ASSET_WORKERS, DOWNLOAD_ATTEMPTS, MAVEN_LIBRARY_LIMIT, METADATA_LIMIT, NATIVE_FILE_LIMIT,
-};
+use super::{DOWNLOAD_ATTEMPTS, MAVEN_LIBRARY_LIMIT, METADATA_LIMIT, NATIVE_FILE_LIMIT};
 
 pub(super) fn download_client() -> Result<Client> {
     static CLIENT: DynamicClientCache = DynamicClientCache::new();
@@ -79,18 +77,20 @@ pub(super) fn trusted_download(url: &Url) -> bool {
 }
 
 pub(super) fn get(client: &Client, url: &str) -> Result<Response> {
-    get_within(client, url, None)
+    get_within(client, &parse_download_url(url)?, None)
 }
 
-/// Fetches a trusted URL. `timeout` replaces the client-wide limit, which is
-/// sized for small metadata documents and would abort large files on slow
-/// links.
-fn get_within(client: &Client, url: &str, timeout: Option<Duration>) -> Result<Response> {
+fn parse_download_url(url: &str) -> Result<Url> {
     let url = Url::parse(url).context("Parse Minecraft download URL")?;
     ensure!(
         trusted_download(&url),
         "Unrecognized Minecraft download URL {url}"
     );
+    Ok(url)
+}
+
+/// `timeout` replaces the client-wide limit for large files on slow links.
+fn get_within(client: &Client, url: &Url, timeout: Option<Duration>) -> Result<Response> {
     let mut request = client.get(url.clone());
     if let Some(timeout) = timeout {
         request = request.timeout(timeout);
@@ -171,21 +171,25 @@ pub(super) fn checksum_sidecar(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn install_loader_library(
-    client: &Client,
-    lib: &MavenLibrary,
-    destination: &Path,
-    cancelled: &AtomicBool,
-) -> Result<PathBuf> {
-    check_cancelled(cancelled)?;
-    let coordinate = MavenCoordinate::parse(&lib.name)?;
+fn loader_library_path(coordinate: &MavenCoordinate<'_>, destination: &Path) -> PathBuf {
     let file = coordinate.file_name();
-    let path = destination.join(
+    destination.join(
         coordinate
             .directory_parts()
             .chain([file.as_str()])
             .collect::<PathBuf>(),
-    );
+    )
+}
+
+fn install_loader_library(
+    client: &Client,
+    lib: &MavenLibrary,
+    coordinate: &MavenCoordinate<'_>,
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    check_cancelled(cancelled)?;
+    let file = coordinate.file_name();
     let raw_url = lib.url.trim();
     let normalized_base = if raw_url.is_empty() {
         crate::build_config::endpoints::minecraft_libraries_cdn()
@@ -220,16 +224,16 @@ fn install_loader_library(
     // Profiles without checksums (Quilt / LiteLoader) would otherwise cost one request
     // per library on every launch, and could not launch offline at all.
     // The checksum fetched at install time is kept beside the jar.
-    let sidecar = checksum_sidecar(&path);
+    let sidecar = checksum_sidecar(path);
     let lite_loader = url.host_str() == Some("dl.liteloader.com");
     if lib.sha1.is_none()
         && (!lite_loader || lib.md5.is_none())
         && let Ok(hash) = File::open(&sidecar)
             .map_err(anyhow::Error::from)
             .and_then(read_maven_sha1)
-        && matching_file::<Sha1>(&path, &hash, lib.size, limit, cancelled)?
+        && matching_file::<Sha1>(path, &hash, lib.size, limit, cancelled)?
     {
-        return Ok(path);
+        return Ok(());
     }
     if lite_loader && lib.sha1.is_none() {
         let expected_md5 = lib
@@ -237,8 +241,8 @@ fn install_loader_library(
             .as_deref()
             .filter(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
             .with_context(|| format!("LiteLoader artifact {} has no MD5 checksum", lib.name))?;
-        if matching_file::<Md5>(&path, expected_md5, lib.size, limit, cancelled)? {
-            return Ok(path);
+        if matching_file::<Md5>(path, expected_md5, lib.size, limit, cancelled)? {
+            return Ok(());
         }
         let computed_sha1 = verified_download_md5(
             client,
@@ -246,12 +250,12 @@ fn install_loader_library(
             expected_md5,
             lib.size,
             limit,
-            &path,
+            path,
             cancelled,
         )
         .with_context(|| format!("Install LiteLoader library {}", lib.name))?;
         let _ = fs::write(&sidecar, &computed_sha1);
-        return Ok(path);
+        return Ok(());
     }
     let hash = match &lib.sha1 {
         Some(hash) => Cow::Borrowed(hash.as_str()),
@@ -266,7 +270,7 @@ fn install_loader_library(
         &hash,
         lib.size,
         limit,
-        &path,
+        path,
         cancelled,
     )
     .with_context(|| format!("Install loader library {}", lib.name))?;
@@ -275,7 +279,7 @@ fn install_loader_library(
         // a request next launch, nothing more.
         let _ = fs::write(&sidecar, hash.as_bytes());
     }
-    Ok(path)
+    Ok(())
 }
 
 pub(super) fn segment(value: &str) -> Result<&str> {
@@ -329,7 +333,7 @@ where
     Ok(size.is_none_or(|size| size == length) && actual_hash.eq_ignore_ascii_case(hash))
 }
 
-pub(super) fn copy_hash(
+pub(crate) fn copy_hash(
     reader: &mut impl Read,
     writer: &mut impl Write,
     limit: u64,
@@ -352,7 +356,10 @@ where
     let mut buffer = [0u8; 64 * 1024];
     loop {
         check_cancelled(cancelled)?;
-        let read = reader.read(&mut buffer)?;
+        let read = match reader.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if read == 0 {
             break;
         }
@@ -398,6 +405,20 @@ pub(crate) fn verified_download(
     if matching_file::<Sha1>(path, hash, size, limit, cancelled)? {
         return Ok(());
     }
+    fetch_and_publish(client, url, hash, size, limit, path, cancelled)
+}
+
+fn fetch_and_publish(
+    client: &Client,
+    url: &str,
+    hash: &str,
+    size: Option<u64>,
+    limit: u64,
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    check_cancelled(cancelled)?;
+    let url = parse_download_url(url)?;
     let parent = path
         .parent()
         .context("Minecraft download path has no parent")?;
@@ -407,9 +428,14 @@ pub(crate) fn verified_download(
     // lives in a temporary file that is removed on failure.
     let mut attempt = 1;
     let file = loop {
-        match fetch_verified(client, url, hash, size, limit, parent, cancelled) {
+        check_cancelled(cancelled)?;
+        match fetch_verified(client, &url, hash, size, limit, parent, cancelled) {
             Ok(file) => break file,
-            Err(error) if attempt >= DOWNLOAD_ATTEMPTS || cancelled.load(Ordering::Relaxed) => {
+            Err(error)
+                if attempt >= DOWNLOAD_ATTEMPTS
+                    || cancelled.load(Ordering::Relaxed)
+                    || permanent_http_error(&error) =>
+            {
                 return Err(error);
             }
             Err(_) => {
@@ -418,16 +444,30 @@ pub(crate) fn verified_download(
             }
         }
     };
+    check_cancelled(cancelled)?;
     file.persist(path)
         .with_context(|| format!("Store {}", path.display()))?;
     Ok(())
+}
+
+fn permanent_http_error(error: &anyhow::Error) -> bool {
+    use reqwest::StatusCode;
+
+    error
+        .downcast_ref::<reqwest::Error>()
+        .and_then(reqwest::Error::status)
+        .is_some_and(|status| {
+            status.is_client_error()
+                && status != StatusCode::REQUEST_TIMEOUT
+                && status != StatusCode::TOO_MANY_REQUESTS
+        })
 }
 
 /// Downloads `url` into a new temporary file in `dir` and checks it against
 /// the expected size and SHA-1.
 fn fetch_verified(
     client: &Client,
-    url: &str,
+    url: &Url,
     hash: &str,
     size: Option<u64>,
     limit: u64,
@@ -459,12 +499,13 @@ fn verified_download_md5(
     cancelled: &AtomicBool,
 ) -> Result<String> {
     check_cancelled(cancelled)?;
+    let url = parse_download_url(url)?;
     let parent = path
         .parent()
         .context("Minecraft download path has no parent")?;
     fs::create_dir_all(parent)?;
     let mut file = NamedTempFile::new_in(parent)?;
-    let mut body = get_within(client, url, Some(transfer_timeout(limit)))?;
+    let mut body = get_within(client, &url, Some(transfer_timeout(limit)))?;
     ensure!(
         body.status().is_success(),
         "Unexpected download response for {url}"
@@ -475,7 +516,10 @@ fn verified_download_md5(
     let mut buffer = [0u8; 64 * 1024];
     loop {
         check_cancelled(cancelled)?;
-        let read = body.read(&mut buffer)?;
+        let read = match body.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if read == 0 {
             break;
         }
@@ -491,6 +535,7 @@ fn verified_download_md5(
         "Minecraft download failed its MD5 integrity check: {url}"
     );
     let actual_sha1 = format!("{:x}", sha1.finalize());
+    check_cancelled(cancelled)?;
     file.persist(path)
         .with_context(|| format!("Store {}", path.display()))?;
     Ok(actual_sha1)
@@ -608,7 +653,7 @@ pub(super) fn install_patch_libraries(
     client: &Client,
     libraries: &[PatchLibrary],
     destination: &Path,
-    natives: &Path,
+    natives: Option<&Path>,
     platform: &Platform,
     cancelled: &AtomicBool,
 ) -> Result<Vec<PathBuf>> {
@@ -638,7 +683,9 @@ pub(super) fn install_patch_libraries(
                     if let Some(artifact) = library.downloads.classifiers.get(&classifier) {
                         let path = destination.join(relative(&artifact.path)?);
                         download(client, &artifact.file, &path, cancelled)?;
-                        extract_natives(&path, natives, &library.extract.exclude, cancelled)?;
+                        if let Some(natives) = natives {
+                            extract_natives(&path, natives, &library.extract.exclude, cancelled)?;
+                        }
                     }
                 }
             }
@@ -646,7 +693,9 @@ pub(super) fn install_patch_libraries(
                 if !allowed(library.rules.as_deref(), platform)? {
                     continue;
                 }
-                let path = install_loader_library(client, library, destination, cancelled)?;
+                let coordinate = MavenCoordinate::parse(&library.name)?;
+                let path = loader_library_path(&coordinate, destination);
+                install_loader_library(client, library, &coordinate, &path, cancelled)?;
                 paths.push(path);
             }
             PatchLibrary::Local(path) => {
@@ -708,11 +757,19 @@ pub(super) fn install_libraries(
     libraries: library_order::LibraryOrder<LaunchLibrary<'_>>,
     platform: &Platform,
     destination: &Path,
-    natives: &Path,
+    natives: Option<&Path>,
     cancelled: &AtomicBool,
+    workers: usize,
 ) -> Result<Vec<PathBuf>> {
+    enum Payload<'a> {
+        Mojang(&'a Download),
+        Loader(&'a MavenLibrary, MavenCoordinate<'a>),
+    }
+
     let mut paths = Vec::with_capacity(libraries.regular.len());
     let mut added_paths = HashSet::new();
+    let mut transfers = Vec::new();
+    let mut extractions = Vec::new();
     let mut has_lwjgl = false;
     let mut has_lwjgl_native = false;
     let is_lwjgl = |name: &str| {
@@ -731,13 +788,16 @@ pub(super) fn install_libraries(
                     .as_ref()
                     .context("A classpath library has no artifact")?;
                 let path = destination.join(relative(&artifact.path)?);
-                download(client, &artifact.file, &path, cancelled)?;
+                transfers.push((path.clone(), Payload::Mojang(&artifact.file)));
                 path
             }
             LaunchLibrary::Loader(library) => {
                 has_lwjgl |= is_lwjgl(&library.name);
                 has_lwjgl_native |= is_lwjgl(&library.name) && library.name.contains(":natives-");
-                install_loader_library(client, library, destination, cancelled)?
+                let coordinate = MavenCoordinate::parse(&library.name)?;
+                let path = loader_library_path(&coordinate, destination);
+                transfers.push((path.clone(), Payload::Loader(library, coordinate)));
+                path
             }
             LaunchLibrary::Prepared(path) => path.to_path_buf(),
         };
@@ -768,16 +828,16 @@ pub(super) fn install_libraries(
                     "Minecraft supplies only Intel native libraries for this release. Select an x86-64 Java runtime"
                 );
             }
-            let artifact = library
+            let LibraryDownload { path, file } = library
                 .downloads
                 .classifiers
                 .get(&classifier)
                 .with_context(|| {
                     format!("Minecraft library {} lacks {classifier}", library.name)
                 })?;
-            let path = destination.join(relative(&artifact.path)?);
-            download(client, &artifact.file, &path, cancelled)?;
-            extract_natives(&path, natives, &library.extract.exclude, cancelled)?;
+            let path = destination.join(relative(path)?);
+            transfers.push((path.clone(), Payload::Mojang(file)));
+            extractions.push((path, &library.extract.exclude));
             has_lwjgl_native |= lwjgl;
         }
     }
@@ -787,6 +847,44 @@ pub(super) fn install_libraries(
         platform.arch,
         platform.name
     );
+
+    // Coordinates can share a destination, including on a case-insensitive
+    // filesystem. Keep those profiles in metadata order to avoid racing writes.
+    let mut destinations = HashSet::new();
+    let unique_destinations = transfers
+        .iter()
+        .all(|(path, _)| destinations.insert(path.to_string_lossy().to_lowercase()));
+    let transfer = |(path, payload): &(PathBuf, Payload<'_>)| match payload {
+        Payload::Mojang(file) => download(client, file, path, cancelled),
+        Payload::Loader(library, coordinate) => {
+            install_loader_library(client, library, coordinate, path, cancelled)
+        }
+    };
+    if let Some(natives) = natives.filter(|_| !unique_destinations) {
+        // Older profiles can also reuse a native archive path. Extract it
+        // immediately after its transfer, before a later entry can replace it.
+        let regular_count = transfers.len() - extractions.len();
+        for job in &transfers[..regular_count] {
+            transfer(job)?;
+        }
+        for (job, (path, excludes)) in transfers[regular_count..].iter().zip(extractions) {
+            transfer(job)?;
+            extract_natives(&path, natives, excludes, cancelled)?;
+        }
+    } else {
+        http::download_batch(
+            &transfers,
+            if unique_destinations { workers } else { 1 },
+            transfer,
+            |_| {},
+        )?;
+        if let Some(natives) = natives {
+            for (path, excludes) in extractions {
+                extract_natives(&path, natives, excludes, cancelled)?;
+            }
+        }
+    }
+    check_cancelled(cancelled)?;
     Ok(paths)
 }
 
@@ -839,6 +937,8 @@ pub(super) fn install_assets(
     assets: &Path,
     game_dir: &Path,
     cancelled: &AtomicBool,
+    workers: usize,
+    mut progress: impl FnMut(usize, usize),
 ) -> Result<Option<PathBuf>> {
     let id = segment(&source.id)?;
     let index_path = assets.join("indexes").join(format!("{id}.json"));
@@ -848,51 +948,19 @@ pub(super) fn install_assets(
         read_json_file(&index_path, METADATA_LIMIT).context("Read Minecraft asset index")?;
     let objects = assets.join("objects");
     let mut hashes = HashSet::new();
-    let unique: Vec<_> = index
+    let mut unique: Vec<_> = index
         .objects
         .values()
         .filter(|object| hashes.insert(&object.hash))
         .collect();
-    // Workers take the next object from a shared counter, so a few large files
-    // cannot leave the other workers idle, and the first failure stops the
-    // rest instead of letting them download everything else first.
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    thread::scope(|scope| -> Result<()> {
-        let jobs: Vec<_> = (0..unique.len().min(ASSET_WORKERS))
-            .map(|_| {
-                scope.spawn(|| -> Result<()> {
-                    while !failed.load(Ordering::Relaxed) {
-                        let Some(object) = unique.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                            break;
-                        };
-                        if let Err(error) =
-                            install_asset_object(client, &objects, object, cancelled)
-                        {
-                            failed.store(true, Ordering::Relaxed);
-                            return Err(error);
-                        }
-                    }
-                    Ok(())
-                })
-            })
-            .collect();
-        let mut first_error = None;
-        for job in jobs {
-            match job.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    first_error.get_or_insert(error);
-                }
-                Err(_) => {
-                    first_error.get_or_insert_with(|| {
-                        anyhow::anyhow!("Minecraft asset download worker failed")
-                    });
-                }
-            }
-        }
-        first_error.map_or(Ok(()), Err)
-    })?;
+    unique.sort_unstable_by_key(|object| std::cmp::Reverse(object.size));
+    http::download_batch(
+        &unique,
+        workers,
+        |object| install_asset_object(client, &objects, object, cancelled),
+        |completed| progress(completed, unique.len()),
+    )?;
+    check_cancelled(cancelled)?;
     let virtual_path = index
         .virtual_assets
         .then(|| assets.join("virtual").join(id));
@@ -917,6 +985,7 @@ pub(super) fn install_assets(
             }
         }
     }
+    check_cancelled(cancelled)?;
     Ok(virtual_path.or(resources))
 }
 
@@ -931,6 +1000,7 @@ pub(super) fn install_asset_object(
     object: &AssetObject,
     cancelled: &AtomicBool,
 ) -> Result<()> {
+    check_cancelled(cancelled)?;
     check_hash(&object.hash)?;
     let prefix = &object.hash[..2];
     let path = objects.join(prefix).join(&object.hash);
@@ -944,7 +1014,7 @@ pub(super) fn install_asset_object(
         "https://resources.download.minecraft.net/{prefix}/{}",
         object.hash
     );
-    verified_download(
+    fetch_and_publish(
         client,
         &url,
         &object.hash,
@@ -1020,7 +1090,9 @@ mod tests {
                 md5,
                 rules: None,
             };
-            let result = install_loader_library(&client, &library, cache.path(), &cancelled);
+            let coordinate = MavenCoordinate::parse(&library.name)?;
+            let result =
+                install_loader_library(&client, &library, &coordinate, &cached, &cancelled);
             let error = result.expect_err("the previous checksum cannot validate the new release");
             assert!(format!("{error:#}").contains("Unrecognized Minecraft download URL"));
             assert_eq!(fs::read(&cached)?, b"old");

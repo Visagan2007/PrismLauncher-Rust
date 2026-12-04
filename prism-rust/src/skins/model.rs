@@ -58,7 +58,6 @@ pub struct SkinModel {
     pub path: PathBuf,
     pub texture: RgbaImage,
     pub preview: RgbaImage,
-    pub face: RgbaImage,
     pub cape_id: String,
     pub model: SkinArmModel,
     pub url: String,
@@ -69,12 +68,10 @@ impl SkinModel {
         let texture = load_skin_image(&path)?;
         let model = SkinArmModel::Classic;
         let preview = generate_preview(&texture, model);
-        let face = generate_face(&texture);
         Ok(Self {
             path,
             texture,
             preview,
-            face,
             cape_id: String::new(),
             model,
             url: String::new(),
@@ -87,12 +84,10 @@ impl SkinModel {
         let texture = load_skin_image(&path)?;
         let model = SkinArmModel::from_api_str(&entry.model);
         let preview = generate_preview(&texture, model);
-        let face = generate_face(&texture);
         Ok(Self {
             path,
             texture,
             preview,
-            face,
             cape_id: entry.cape_id.clone(),
             model,
             url: entry.url.clone(),
@@ -116,13 +111,6 @@ impl SkinModel {
             self.model = model;
             self.preview = generate_preview(&self.texture, model);
         }
-    }
-
-    pub fn refresh(&mut self) -> Result<()> {
-        self.texture = load_skin_image(&self.path)?;
-        self.preview = generate_preview(&self.texture, self.model);
-        self.face = generate_face(&self.texture);
-        Ok(())
     }
 
     pub fn rename(&mut self, new_name: &str) -> Result<()> {

@@ -20,9 +20,7 @@ const REVERTIBLE_META_UIDS: &[&str] = &[
     "net.fabricmc.intermediary",
     "org.quiltmc.hashed",
     "net.fabricmc.fabric-loader",
-    "net.fabricmc.intermediary",
     "org.quiltmc.quilt-loader",
-    "org.quiltmc.hashed",
     "net.minecraftforge",
     "net.neoforged",
     "com.mumfrey.liteloader",
@@ -71,7 +69,6 @@ pub struct ProfileComponent {
     pub severity: ComponentSeverity,
     pub problems: Vec<String>,
     pub is_local_jarmod: bool,
-    pub is_main_jar: bool,
     pub is_local_agent: bool,
 }
 
@@ -514,9 +511,6 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
         let important = uid == "net.minecraft" || entry["important"].as_bool() == Some(true);
         let dependency_only = entry["dependencyOnly"].as_bool() == Some(true);
         let is_local_jarmod = super::is_local_jar_mod(&uid);
-        let is_main_jar = patch_value
-            .as_ref()
-            .is_some_and(|v| v.get("mainJar").is_some_and(|m| !m.is_null()));
         let is_local_agent = is_local_agent_uid(&uid)
             || patch_value
                 .as_ref()
@@ -607,7 +601,6 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
             severity,
             problems,
             is_local_jarmod,
-            is_main_jar,
             is_local_agent,
         });
     }
@@ -991,16 +984,6 @@ impl Store {
         Ok(())
     }
 
-    /// Installs or updates any supported mod loader (`Fabric`, `Quilt`, `Forge`, `NeoForge`, `LiteLoader`).
-    pub fn install_loader_component(
-        &self,
-        instance: &Instance,
-        uid: &str,
-        version: &str,
-    ) -> Result<()> {
-        self.install_loader_component_with_conflicts(instance, uid, version, false)
-    }
-
     /// Installs or updates a mod loader after any UI conflict resolution has already completed.
     pub fn install_loader_component_allowing_conflicts(
         &self,
@@ -1008,38 +991,12 @@ impl Store {
         uid: &str,
         version: &str,
     ) -> Result<()> {
-        self.install_loader_component_with_conflicts(instance, uid, version, true)
-    }
-
-    fn install_loader_component_with_conflicts(
-        &self,
-        instance: &Instance,
-        uid: &str,
-        version: &str,
-        allow_conflicts: bool,
-    ) -> Result<()> {
         ensure!(ALL_LOADER_UIDS.contains(&uid), "Unsupported loader {uid}");
         ensure!(!version.trim().is_empty(), "Specify a loader version");
         let _lock = self.lock()?;
         let dir = self.checked_instance(instance)?;
         let mut pack = read_pack_json(&dir)?;
         let components = pack["components"].as_array_mut().context("Missing components")?;
-
-        if !allow_conflicts
-            && let Some(conflict) = components.iter().find_map(|c| {
-                let candidate = c["uid"].as_str()?;
-                (ALL_LOADER_UIDS.contains(&candidate)
-                    && candidate != uid
-                    && c["disabled"].as_bool() != Some(true))
-                .then_some(candidate)
-            })
-        {
-            bail!(
-                "Remove or disable {} before installing {}",
-                friendly_component_name(conflict),
-                friendly_component_name(uid)
-            );
-        }
 
         if let Some(entry) = components
             .iter_mut()
@@ -1220,7 +1177,11 @@ mod component_tests {
     #[test]
     fn customize_and_revert_component_lifecycle() -> Result<()> {
         let (_root, store, instance) = test_store_with_instance()?;
-        store.install_loader_component(&instance, "net.fabricmc.fabric-loader", "0.16.10")?;
+        store.install_loader_component_allowing_conflicts(
+            &instance,
+            "net.fabricmc.fabric-loader",
+            "0.16.10",
+        )?;
         let comps = load_instance_components(&instance)?;
         let fabric_idx = comps
             .iter()

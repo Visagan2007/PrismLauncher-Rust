@@ -28,61 +28,79 @@ pub(super) struct Artwork {
 impl Artwork {
     pub(super) fn glyphs() -> &'static [(&'static str, &'static [u8])] {
         &[
-            ("new", include_bytes!("../../assets/icons/new.svg")),
+            ("new", include_bytes!("../../assets/icon-themes/pe_colored/scalable/new.svg")),
             (
                 "viewfolder",
-                include_bytes!("../../assets/icons/viewfolder.svg"),
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/viewfolder.svg"),
             ),
-            ("settings", include_bytes!("../../assets/icons/settings.svg")),
-            ("help", include_bytes!("../../assets/icons/help.svg")),
-            ("accounts", include_bytes!("../../assets/icons/accounts.svg")),
-            ("news", include_bytes!("../../assets/icons/news.svg")),
-            ("launch", include_bytes!("../../assets/icons/launch.svg")),
-            ("about", include_bytes!("../../assets/icons/about.svg")),
+            (
+                "settings",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/settings.svg"),
+            ),
+            ("help", include_bytes!("../../assets/icon-themes/pe_colored/scalable/help.svg")),
+            (
+                "accounts",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/accounts.svg"),
+            ),
+            ("news", include_bytes!("../../assets/icon-themes/pe_colored/scalable/news.svg")),
+            ("launch", include_bytes!("../../assets/icon-themes/pe_colored/scalable/launch.svg")),
+            ("about", include_bytes!("../../assets/icon-themes/pe_colored/scalable/about.svg")),
             (
                 "custom-commands",
                 include_bytes!("../../assets/icon-themes/pe_colored/scalable/custom-commands.svg"),
             ),
             (
                 "instance-settings",
-                include_bytes!("../../assets/icons/instance-settings.svg"),
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/instance-settings.svg"),
             ),
-            ("tag", include_bytes!("../../assets/icons/tag.svg")),
-            ("export", include_bytes!("../../assets/icons/export.svg")),
-            ("copy", include_bytes!("../../assets/icons/copy.svg")),
-            ("delete", include_bytes!("../../assets/icons/delete.svg")),
-            ("log", include_bytes!("../../assets/icons/log.svg")),
-            ("notes", include_bytes!("../../assets/icons/notes.svg")),
+            ("tag", include_bytes!("../../assets/icon-themes/pe_colored/scalable/tag.svg")),
+            ("export", include_bytes!("../../assets/icon-themes/pe_colored/scalable/export.svg")),
+            ("copy", include_bytes!("../../assets/icon-themes/pe_colored/scalable/copy.svg")),
+            ("delete", include_bytes!("../../assets/icon-themes/pe_colored/scalable/delete.svg")),
+            ("log", include_bytes!("../../assets/icon-themes/pe_colored/scalable/log.svg")),
+            ("notes", include_bytes!("../../assets/icon-themes/pe_colored/scalable/notes.svg")),
             (
                 "screenshots",
-                include_bytes!("../../assets/icons/screenshots.svg"),
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/screenshots.svg"),
             ),
             (
                 "resourcepacks",
-                include_bytes!("../../assets/icons/resourcepacks.svg"),
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/resourcepacks.svg"),
             ),
             (
                 "shaderpacks",
-                include_bytes!("../../assets/icons/shaderpacks.svg"),
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/shaderpacks.svg"),
             ),
             (
                 "loadermods",
-                include_bytes!("../../assets/icons/loadermods.svg"),
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/loadermods.svg"),
             ),
-            ("worlds", include_bytes!("../../assets/icons/worlds.svg")),
-            ("java", include_bytes!("../../assets/icons/java.svg")),
+            ("worlds", include_bytes!("../../assets/icon-themes/pe_colored/scalable/worlds.svg")),
+            ("java", include_bytes!("../../assets/icon-themes/pe_colored/scalable/java.svg")),
             (
                 "appearance",
-                include_bytes!("../../assets/icons/appearance.svg"),
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/appearance.svg"),
             ),
-            ("refresh", include_bytes!("../../assets/icons/refresh.svg")),
-            ("shortcut", include_bytes!("../../assets/icons/shortcut.svg")),
-            ("checkupdate", include_bytes!("../../assets/icons/checkupdate.svg")),
-            ("rename", include_bytes!("../../assets/icons/rename.svg")),
-            ("centralmods", include_bytes!("../../assets/icons/centralmods.svg")),
-            ("minecraft", include_bytes!("../../assets/icons/minecraft.svg")),
-            ("default", include_bytes!("../../assets/icons/prismlauncher.svg")),
-            ("prismlauncher", include_bytes!("../../assets/icons/prismlauncher.svg")),
+            ("refresh", include_bytes!("../../assets/icon-themes/pe_colored/scalable/refresh.svg")),
+            (
+                "shortcut",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/shortcut.svg"),
+            ),
+            (
+                "checkupdate",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/checkupdate.svg"),
+            ),
+            ("rename", include_bytes!("../../assets/icon-themes/pe_colored/scalable/rename.svg")),
+            (
+                "centralmods",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/centralmods.svg"),
+            ),
+            (
+                "minecraft",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/minecraft.svg"),
+            ),
+            ("default", include_bytes!("../../assets/app-icon.svg")),
+            ("prismlauncher", include_bytes!("../../assets/app-icon.svg")),
             ("grass", include_bytes!("../../assets/icons/grass.svg")),
             ("dirt", include_bytes!("../../assets/icons/dirt.svg")),
             ("stone", include_bytes!("../../assets/icons/stone.svg")),
@@ -114,29 +132,62 @@ impl Artwork {
             ("modrinth", include_bytes!("../../assets/icons/modrinth.svg")),
             ("flame", include_bytes!("../../assets/icons/flame.svg")),
             ("ftb_logo", include_bytes!("../../assets/icons/ftb_logo.svg")),
-            ("atlauncher", include_bytes!("../../assets/icons/atlauncher.svg")),
-            ("technic", include_bytes!("../../assets/icons/technic.svg")),
-            ("star", include_bytes!("../../assets/icons/star.svg")),
-            ("cat", include_bytes!("../../assets/icons/cat.svg")),
-            ("language", include_bytes!("../../assets/icons/language.svg")),
-            ("externaltools", include_bytes!("../../assets/icons/externaltools.svg")),
-            ("proxy", include_bytes!("../../assets/icons/proxy.svg")),
-            ("status-bad", include_bytes!("../../assets/icons/status-bad.svg")),
-            ("status-good", include_bytes!("../../assets/icons/status-good.svg")),
-            ("status-yellow", include_bytes!("../../assets/icons/status-yellow.svg")),
-            ("bug", include_bytes!("../../assets/icons/bug.svg")),
-            ("server", include_bytes!("../../assets/icons/server.svg")),
-            ("datapacks", include_bytes!("../../assets/icons/datapacks.svg")),
-            ("coremods", include_bytes!("../../assets/icons/coremods.svg")),
-            ("status-linked", include_bytes!("../../assets/icons/status-linked.svg")),
-            ("status-locked", include_bytes!("../../assets/icons/status-locked.svg")),
+            (
+                "atlauncher",
+                include_bytes!("../../assets/icon-themes/multimc/scalable/atlauncher.svg"),
+            ),
+            ("technic", include_bytes!("../../assets/icon-themes/multimc/scalable/technic.svg")),
+            ("star", include_bytes!("../../assets/icon-themes/pe_colored/scalable/star.svg")),
+            ("cat", include_bytes!("../../assets/icon-themes/flat/scalable/cat.svg")),
+            (
+                "language",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/language.svg"),
+            ),
+            (
+                "externaltools",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/externaltools.svg"),
+            ),
+            ("proxy", include_bytes!("../../assets/icon-themes/pe_colored/scalable/proxy.svg")),
+            (
+                "status-bad",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/status-bad.svg"),
+            ),
+            (
+                "status-good",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/status-good.svg"),
+            ),
+            (
+                "status-yellow",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/status-yellow.svg"),
+            ),
+            ("bug", include_bytes!("../../assets/icon-themes/pe_colored/scalable/bug.svg")),
+            ("server", include_bytes!("../../assets/icon-themes/pe_colored/scalable/server.svg")),
+            (
+                "datapacks",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/datapacks.svg"),
+            ),
+            (
+                "coremods",
+                include_bytes!("../../assets/icon-themes/pe_colored/scalable/coremods.svg"),
+            ),
+            (
+                "status-linked",
+                include_bytes!("../../assets/icon-themes/multimc/scalable/status-linked.svg"),
+            ),
+            (
+                "status-locked",
+                include_bytes!("../../assets/icon-themes/multimc/scalable/status-locked.svg"),
+            ),
             (
                 "screenshot-placeholder",
-                include_bytes!("../../assets/icons/screenshot-placeholder.svg"),
+                include_bytes!("../../assets/icon-themes/multimc/scalable/screenshot-placeholder.svg"),
             ),
-            ("discord", include_bytes!("../../assets/icons/discord.svg")),
-            ("reddit-alien", include_bytes!("../../assets/icons/reddit-alien.svg")),
-            ("matrix", include_bytes!("../../assets/icons/matrix.svg")),
+            ("discord", include_bytes!("../../assets/icon-themes/multimc/scalable/discord.svg")),
+            (
+                "reddit-alien",
+                include_bytes!("../../assets/icon-themes/multimc/scalable/reddit-alien.svg"),
+            ),
+            ("matrix", include_bytes!("../../assets/icon-themes/breeze_dark/scalable/matrix.svg")),
         ]
     }
 
@@ -170,7 +221,10 @@ impl Artwork {
                 "status-running",
                 include_bytes!("../../assets/icon-themes/status-running.png"),
             ),
-            ("unknown_server", include_bytes!("../../assets/icons/unknown_server.png")),
+            (
+                "unknown_server",
+                include_bytes!("../../assets/icon-themes/multimc/128x128/unknown_server.png"),
+            ),
         ];
         for &(name, bytes) in PIXEL_GLYPHS {
             if let Ok(img) = image::load_from_memory(bytes) {
@@ -422,17 +476,18 @@ impl Artwork {
         account: &Account,
     ) -> Option<egui::TextureId> {
         let skin = account.skin.as_ref()?;
+        let acct_key = account.account_key();
         let path_hint = skin.path.as_deref().unwrap_or_default();
         if path_hint.is_empty() && skin.name.is_empty() {
             return None;
         }
         let cache_key = format!("{}|{}|{}", skin.name, path_hint, skin.url);
-        if let Some((stored_key, tex)) = self.account_faces.get(&account.uuid)
+        if let Some((stored_key, tex)) = self.account_faces.get(acct_key)
             && stored_key == &cache_key
         {
             return Some(tex.id());
         }
-        if self.failed_account_faces.get(&account.uuid) == Some(&cache_key) {
+        if self.failed_account_faces.get(acct_key) == Some(&cache_key) {
             return None;
         }
 
@@ -448,13 +503,13 @@ impl Artwork {
             });
         let Some(path) = resolved else {
             self.failed_account_faces
-                .insert(account.uuid.clone(), cache_key);
+                .insert(acct_key.to_owned(), cache_key);
             return None;
         };
 
         let Ok(skin_img) = crate::skins::model::load_skin_image(&path) else {
             self.failed_account_faces
-                .insert(account.uuid.clone(), cache_key);
+                .insert(acct_key.to_owned(), cache_key);
             return None;
         };
         let face = crate::skins::model::generate_face(&skin_img);
@@ -463,13 +518,13 @@ impl Artwork {
             face.as_raw(),
         );
         let tex = ctx.load_texture(
-            format!("account_face_{}", account.uuid),
+            format!("account_face_{acct_key}"),
             color,
             egui::TextureOptions::NEAREST,
         );
         let id = tex.id();
         self.account_faces
-            .insert(account.uuid.clone(), (cache_key, tex));
+            .insert(acct_key.to_owned(), (cache_key, tex));
         Some(id)
     }
 

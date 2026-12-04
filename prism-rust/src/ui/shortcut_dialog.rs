@@ -319,7 +319,12 @@ impl ShortcutDraft {
             return None;
         }
         let profile = if self.override_account {
-            Some(accounts.get(self.account_index)?.username.clone())
+            let acct = accounts.get(self.account_index)?;
+            Some(if acct.username.trim().is_empty() {
+                acct.account_key().to_owned()
+            } else {
+                acct.username.clone()
+            })
         } else {
             None
         };
@@ -409,15 +414,24 @@ impl ShortcutDraft {
         ui.group(|ui| {
             ui.set_min_width(ui.available_width());
             ui.add_enabled_ui(self.override_account && !accounts.is_empty(), |ui| {
-                let label = accounts
-                    .get(self.account_index)
-                    .map_or("", |account| account.username.as_str());
+                let label = accounts.get(self.account_index).map_or("", |account| {
+                    if account.username.trim().is_empty() {
+                        "No Minecraft profile"
+                    } else {
+                        account.username.as_str()
+                    }
+                });
                 egui::ComboBox::from_id_salt("shortcut_account")
                     .width(ui.available_width())
                     .selected_text(label)
                     .show_ui(ui, |ui| {
                         for (index, account) in accounts.iter().enumerate() {
-                            ui.selectable_value(&mut self.account_index, index, &account.username);
+                            let item_label = if account.username.trim().is_empty() {
+                                "No Minecraft profile"
+                            } else {
+                                account.username.as_str()
+                            };
+                            ui.selectable_value(&mut self.account_index, index, item_label);
                         }
                     });
             });

@@ -51,6 +51,18 @@ pub(super) struct TechnicBrowser {
 }
 
 impl TechnicBrowser {
+    pub(super) fn loading_status(&self) -> Option<&'static str> {
+        matches!(self.search, Request::Idle | Request::Loading(_))
+            .then_some("Loading Technic packs…")
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_loading_for_test(&mut self) {
+        self.query = Some(String::new());
+        self.deadline = None;
+        self.search = Request::Loading(999);
+    }
+
     pub(super) fn apply_event(&mut self, event: TechnicBrowserEvent, ctx: &Context) {
         match event {
             TechnicBrowserEvent::Search(id, result) => self.search.receive(id, result),
@@ -139,10 +151,9 @@ impl TechnicBrowser {
         client_id: &str,
         _height: f32,
     ) {
-        let search_field = super::browser_ui::search_input(
+        let search_field = super::browser_ui::search_row(
             ui,
             query,
-            ui.available_width(),
             "Search and filter...",
         );
         ui.add_space(4.0);
@@ -174,12 +185,7 @@ impl TechnicBrowser {
                 panes.pane_height,
                 egui::Margin::same(2),
                 |ui| match &self.search {
-                    Request::Idle | Request::Loading(_) => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Loading Technic packs…");
-                        });
-                    }
+                    Request::Idle | Request::Loading(_) => {}
                     Request::Failed(error) => {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                         retry_search = ui.button("Retry").clicked();
@@ -334,7 +340,7 @@ fn show_pack_rows(
     picked: &mut Option<String>,
     artwork: &mut Vec<(String, Url)>,
 ) {
-    for pack in packs {
+    for (row_idx, pack) in packs.iter().enumerate() {
         let selected = current_selection.is_some_and(|selected| selected.slug == pack.slug);
         let logo = pack.logo.as_ref().or_else(|| {
             current_selection
@@ -357,7 +363,9 @@ fn show_pack_rows(
             icon,
             egui::vec2(48.0, 48.0),
             selected,
-        );
+        )
+        .with_alternate_row(row_idx % 2 == 1)
+        .with_sharp_selection(true);
         let row = item.show(ui);
         if row.clicked() && !selected {
             *picked = Some(pack.slug.clone());

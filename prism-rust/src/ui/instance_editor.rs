@@ -356,10 +356,7 @@ impl Launcher {
         }
         let running = self.is_instance_running(instance);
         if running {
-            ui.ctx().request_repaint_after(IO_CACHE_TTL);
-        }
-        if !self.io_cache.is_empty() {
-            self.io_cache.prune_stale(Instant::now());
+            ui.ctx().request_repaint_after(EDITOR_REPAINT_INTERVAL);
         }
         if running && !self.editor_page_state.was_running
             && (!notes.dirty() || self.save_notes(instance, notes))
@@ -394,7 +391,7 @@ impl Launcher {
                 const PAGE_LIST_WIDTH: f32 = 138.0;
                 const PAGE_ROW_HEIGHT: f32 = 38.0;
 
-                let sidebar_resp = ui.allocate_ui_with_layout(
+                ui.allocate_ui_with_layout(
                     vec2(PAGE_LIST_WIDTH, container_height),
                     Layout::top_down(Align::Min),
                     |ui| {
@@ -518,7 +515,6 @@ impl Launcher {
                             });
                     },
                 );
-                let _ = sidebar_resp;
 
                 ui.add_space(8.0);
                 let right_width = (ui.available_width() - 6.0).max(240.0);

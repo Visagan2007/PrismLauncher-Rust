@@ -8,7 +8,7 @@ use eframe::egui::{
 pub struct ProjectItemResponse {
     pub row: Response,
     pub checkbox_clicked: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub checkbox_rect: Option<Rect>,
 }
 
@@ -24,6 +24,7 @@ pub struct ProjectItem<'a> {
     pub installed: bool,
     pub multiline_description: bool,
     pub sharp_selection: bool,
+    pub alternate_row: bool,
     pub height: f32,
 }
 
@@ -47,6 +48,7 @@ impl<'a> ProjectItem<'a> {
             installed: false,
             multiline_description: false,
             sharp_selection: false,
+            alternate_row: false,
             height: 58.0,
         }
     }
@@ -74,6 +76,11 @@ impl<'a> ProjectItem<'a> {
 
     pub fn with_sharp_selection(mut self, sharp: bool) -> Self {
         self.sharp_selection = sharp;
+        self
+    }
+
+    pub fn with_alternate_row(mut self, alternate: bool) -> Self {
+        self.alternate_row = alternate;
         self
     }
 
@@ -115,6 +122,8 @@ impl<'a> ProjectItem<'a> {
                 painter.rect_filled(rect, corner_radius, visuals.selection.bg_fill);
             } else if response.hovered() {
                 painter.rect_filled(rect, corner_radius, visuals.widgets.hovered.bg_fill);
+            } else if self.alternate_row {
+                painter.rect_filled(rect, corner_radius, visuals.faint_bg_color);
             }
 
             if let Some(cb_rect) = cb_rect {
@@ -276,6 +285,7 @@ impl<'a> ProjectItem<'a> {
         ProjectItemResponse {
             row,
             checkbox_clicked,
+            #[cfg(test)]
             checkbox_rect: cb_rect,
         }
     }

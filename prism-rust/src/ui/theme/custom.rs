@@ -6,20 +6,18 @@ use eframe::egui::Color32;
 
 use crate::minecraft::LogLevel;
 
-use super::{LogColors, PaletteRoles, ThemeColorScheme, fade_inactive, rainbow};
+use super::{LogColors, PaletteRoles, ThemeColorScheme, rainbow};
 
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct CustomThemeEntry {
     pub(in crate::ui) id: String,
     pub(in crate::ui) name: String,
-    pub(in crate::ui) qt_style: String,
     pub(in crate::ui) tooltip: String,
     pub(in crate::ui) active: PaletteRoles,
     pub(in crate::ui) fade_color: Color32,
     pub(in crate::ui) fade_amount: f64,
     pub(in crate::ui) log_colors: LogColors,
     pub(in crate::ui) color_scheme: ThemeColorScheme,
-    pub(in crate::ui) resource_paths: Vec<PathBuf>,
 }
 
 pub(in crate::ui) fn parse_qcolor(value: &str) -> Option<Color32> {
@@ -267,11 +265,6 @@ fn load_manifest_theme(
         .map(str::to_owned)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| id.clone());
-    let qt_style = obj
-        .get("widgets")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Fusion")
-        .to_owned();
     let tooltip = obj
         .get("tooltip")
         .and_then(|v| v.as_str())
@@ -364,32 +357,21 @@ fn load_manifest_theme(
         rainbow::default_log_colors(active.base, active.text)
     };
 
-    let mut resource_paths = Vec::new();
-    let res_dir = theme_dir.join("resources");
-    if res_dir.is_dir() {
-        resource_paths.push(res_dir);
-    }
-
     let color_scheme = if rainbow::luma(active.window) < 0.5 {
         ThemeColorScheme::Dark
     } else {
         ThemeColorScheme::Light
     };
 
-    // Ensure fade_inactive validates disabled roles consistently when constructing ResolvedTheme
-    let _ = fade_inactive(&active, fade_amount, fade_color);
-
     Some(CustomThemeEntry {
         id,
         name,
-        qt_style,
         tooltip,
         active,
         fade_color,
         fade_amount,
         log_colors,
         color_scheme,
-        resource_paths,
     })
 }
 
@@ -414,14 +396,12 @@ fn load_qss_theme(path: &Path, dark_base: &PaletteRoles) -> Option<CustomThemeEn
     Some(CustomThemeEntry {
         id,
         name,
-        qt_style: "Fusion".to_owned(),
         tooltip: String::new(),
         active,
         fade_color,
         fade_amount,
         log_colors,
         color_scheme,
-        resource_paths: Vec::new(),
     })
 }
 
@@ -594,7 +574,7 @@ mod tests {
     fn loads_custom_theme_json_with_dark_inheritance_and_custom_log_colors() {
         let dir = tempfile::tempdir().expect("tempdir");
         let theme_dir = dir.path().join("catppuccin");
-        std::fs::create_dir_all(theme_dir.join("resources")).expect("create theme dir");
+        std::fs::create_dir_all(&theme_dir).expect("create theme dir");
         std::fs::write(
             theme_dir.join("theme.json"),
             r##"{
@@ -623,7 +603,6 @@ mod tests {
         let entry = &entries[0];
         assert_eq!(entry.id, "catppuccin");
         assert_eq!(entry.name, "Catppuccin Mocha");
-        assert_eq!(entry.qt_style, "Fusion");
         assert_eq!(entry.active.window, Color32::from_rgb(30, 30, 46));
         assert_eq!(entry.active.base, Color32::from_rgb(24, 24, 37));
         assert_eq!(entry.active.highlight, Color32::from_rgb(203, 166, 247));
@@ -637,7 +616,6 @@ mod tests {
             Some(Color32::from_rgb(69, 18, 27))
         );
         assert_eq!(entry.log_colors.foreground(LogLevel::Launcher), None);
-        assert_eq!(entry.resource_paths, vec![theme_dir.join("resources")]);
     }
 
     #[test]

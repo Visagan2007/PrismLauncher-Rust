@@ -1,7 +1,7 @@
 pub(in crate::ui) mod custom;
 pub(in crate::ui) mod rainbow;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use eframe::egui::{self, Color32, Stroke};
 
@@ -47,11 +47,6 @@ impl LogColors {
     pub(in crate::ui) fn set_foreground(&mut self, level: LogLevel, color: Option<Color32>) {
         self.foreground[log_level_index(level)] = color;
     }
-
-    #[allow(dead_code)]
-    pub(in crate::ui) fn default_for_palette(base: Color32, fg: Color32) -> Self {
-        rainbow::default_log_colors(base, fg)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,34 +73,22 @@ pub(in crate::ui) struct PaletteRoles {
     pub(in crate::ui) placeholder_text: Color32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct ThemeDescriptor {
     pub(in crate::ui) id: String,
     pub(in crate::ui) name: String,
     pub(in crate::ui) tooltip: String,
-    pub(in crate::ui) is_custom: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct ResolvedTheme {
     pub(in crate::ui) id: String,
     pub(in crate::ui) name: String,
-    pub(in crate::ui) tooltip: String,
-    pub(in crate::ui) qt_style: String,
     pub(in crate::ui) color_scheme: ThemeColorScheme,
     pub(in crate::ui) active: PaletteRoles,
     pub(in crate::ui) disabled: PaletteRoles,
-    pub(in crate::ui) fade_color: Color32,
-    pub(in crate::ui) fade_amount: f64,
-    pub(in crate::ui) light: Color32,
-    pub(in crate::ui) midlight: Color32,
     pub(in crate::ui) mid: Color32,
-    pub(in crate::ui) dark: Color32,
-    pub(in crate::ui) shadow: Color32,
     pub(in crate::ui) log_colors: LogColors,
-    pub(in crate::ui) resource_paths: Vec<PathBuf>,
 }
 
 pub(in crate::ui) fn fade_inactive(roles: &PaletteRoles, bias: f64, fade_color: Color32) -> PaletteRoles {
@@ -128,24 +111,6 @@ pub(in crate::ui) fn fade_inactive(roles: &PaletteRoles, bias: f64, fade_color: 
     }
 }
 
-fn scale_rgb(color: Color32, factor_pct: i32) -> Color32 {
-    let [r, g, b, a] = color.to_srgba_unmultiplied();
-    let scale = |c: u8| -> u8 {
-        if factor_pct >= 100 {
-            let v = (f64::from(c) * f64::from(factor_pct) / 100.0).round();
-            v.clamp(0.0, 255.0) as u8
-        } else {
-            c
-        }
-    };
-    let scale_dark = |c: u8| -> u8 {
-        let div = (factor_pct.max(100)) as f64 / 100.0;
-        (f64::from(c) / div).round().clamp(0.0, 255.0) as u8
-    };
-    let _ = scale_dark;
-    Color32::from_rgba_unmultiplied(scale(r), scale(g), scale(b), a)
-}
-
 fn darker_rgb(color: Color32, factor_pct: i32) -> Color32 {
     let [r, g, b, a] = color.to_srgba_unmultiplied();
     let div = f64::from(factor_pct.max(1)) / 100.0;
@@ -156,39 +121,23 @@ fn darker_rgb(color: Color32, factor_pct: i32) -> Color32 {
 struct ThemeBuildSpec<'a> {
     id: &'a str,
     name: &'a str,
-    tooltip: &'a str,
-    qt_style: &'a str,
     color_scheme: ThemeColorScheme,
     active: PaletteRoles,
     disabled: PaletteRoles,
-    fade_color: Color32,
-    fade_amount: f64,
     log_colors: LogColors,
-    resource_paths: Vec<PathBuf>,
 }
 
 fn build_with_bevels(spec: ThemeBuildSpec<'_>) -> ResolvedTheme {
-    let light = scale_rgb(spec.active.button, 150);
-    let midlight = rainbow::mix(spec.active.button, light, 0.5);
     let dark = darker_rgb(spec.active.button, 200);
     let mid = rainbow::mix(spec.active.button, dark, 0.5);
     ResolvedTheme {
         id: spec.id.to_owned(),
         name: spec.name.to_owned(),
-        tooltip: spec.tooltip.to_owned(),
-        qt_style: spec.qt_style.to_owned(),
         color_scheme: spec.color_scheme,
         active: spec.active,
         disabled: spec.disabled,
-        fade_color: spec.fade_color,
-        fade_amount: spec.fade_amount,
-        light,
-        midlight,
         mid,
-        dark,
-        shadow: Color32::BLACK,
         log_colors: spec.log_colors,
-        resource_paths: spec.resource_paths,
     }
 }
 
@@ -217,15 +166,10 @@ impl ResolvedTheme {
         build_with_bevels(ThemeBuildSpec {
             id: "dark",
             name: "Dark",
-            tooltip: "",
-            qt_style: "Fusion",
             color_scheme: ThemeColorScheme::Dark,
             active,
             disabled,
-            fade_color,
-            fade_amount,
             log_colors,
-            resource_paths: Vec::new(),
         })
     }
 
@@ -253,28 +197,20 @@ impl ResolvedTheme {
         build_with_bevels(ThemeBuildSpec {
             id: "bright",
             name: "Bright",
-            tooltip: "",
-            qt_style: "Fusion",
             color_scheme: ThemeColorScheme::Light,
             active,
             disabled,
-            fade_color,
-            fade_amount,
             log_colors,
-            resource_paths: Vec::new(),
         })
     }
 
     pub(in crate::ui) fn fusion(os_dark: bool) -> Self {
         // Exact qt_fusionPalette() from qtbase qplatformtheme.cpp
-        let (active, mut disabled, fade_color, light, midlight, mid, dark, scheme) = if os_dark {
+        let (active, disabled, mid, scheme) = if os_dark {
             let window = Color32::from_rgb(50, 50, 50);
             let window_text = Color32::from_rgb(240, 240, 240);
-            let light = Color32::from_rgb(75, 75, 75);
             let mid = Color32::from_rgb(38, 38, 38);
-            let midlight = Color32::from_rgb(41, 41, 41);
             let base = Color32::from_rgb(35, 35, 35);
-            let dark = Color32::from_rgb(33, 33, 33);
             let highlight = Color32::from_rgb(48, 140, 198);
             let disabled_text = Color32::from_rgb(130, 130, 130);
             let active = PaletteRoles {
@@ -300,15 +236,12 @@ impl ResolvedTheme {
             disabled.base = window;
             disabled.highlight = Color32::from_rgb(145, 145, 145);
             disabled.highlighted_text = disabled_text;
-            (active, disabled, window, light, midlight, mid, dark, ThemeColorScheme::Dark)
+            (active, disabled, mid, ThemeColorScheme::Dark)
         } else {
             let window = Color32::from_rgb(239, 239, 239);
             let window_text = Color32::BLACK;
-            let light = Color32::WHITE;
             let mid = Color32::from_rgb(184, 184, 184);
-            let midlight = Color32::from_rgb(202, 202, 202);
             let base = Color32::WHITE;
-            let dark = Color32::from_rgb(159, 159, 159);
             let highlight = Color32::from_rgb(48, 140, 198);
             let disabled_text = Color32::from_rgb(190, 190, 190);
             let active = PaletteRoles {
@@ -334,27 +267,17 @@ impl ResolvedTheme {
             disabled.base = window;
             disabled.highlight = Color32::from_rgb(145, 145, 145);
             disabled.highlighted_text = Color32::WHITE;
-            (active, disabled, window, light, midlight, mid, dark, ThemeColorScheme::Light)
+            (active, disabled, mid, ThemeColorScheme::Light)
         };
-        disabled.placeholder_text = active.placeholder_text;
         let log_colors = rainbow::default_log_colors(active.base, active.text);
         ResolvedTheme {
             id: "fusion".to_owned(),
             name: "Fusion".to_owned(),
-            tooltip: "The default Qt widget style".to_owned(),
-            qt_style: "Fusion".to_owned(),
             color_scheme: scheme,
             active,
             disabled,
-            fade_color,
-            fade_amount: 0.5,
-            light,
-            midlight,
             mid,
-            dark,
-            shadow: Color32::BLACK,
             log_colors,
-            resource_paths: Vec::new(),
         }
     }
 
@@ -409,15 +332,10 @@ impl ResolvedTheme {
         build_with_bevels(ThemeBuildSpec {
             id: "windows11",
             name: "Windows 11",
-            tooltip: "WinUI 3 inspired Qt widget style",
-            qt_style: "windows11",
             color_scheme: scheme,
             active,
             disabled,
-            fade_color,
-            fade_amount: 0.5,
             log_colors,
-            resource_paths: Vec::new(),
         })
     }
 
@@ -448,15 +366,10 @@ impl ResolvedTheme {
         build_with_bevels(ThemeBuildSpec {
             id: "windowsvista",
             name: "Windows Vista",
-            tooltip: "Widget style trying to look like your win32 theme",
-            qt_style: "windowsvista",
             color_scheme: ThemeColorScheme::Light,
             active,
             disabled,
-            fade_color: window,
-            fade_amount: 0.5,
             log_colors,
-            resource_paths: Vec::new(),
         })
     }
 
@@ -487,20 +400,11 @@ impl ResolvedTheme {
         ResolvedTheme {
             id: "windows".to_owned(),
             name: "Windows 9x".to_owned(),
-            tooltip: "Windows 9x inspired widget style".to_owned(),
-            qt_style: "windows".to_owned(),
             color_scheme: ThemeColorScheme::Light,
             active,
             disabled,
-            fade_color: window,
-            fade_amount: 0.5,
-            light: Color32::WHITE,
-            midlight: Color32::from_rgb(233, 231, 227),
             mid: Color32::from_rgb(160, 160, 160),
-            dark: Color32::from_rgb(106, 104, 100),
-            shadow: Color32::BLACK,
             log_colors,
-            resource_paths: Vec::new(),
         }
     }
 
@@ -555,19 +459,14 @@ impl ResolvedTheme {
             };
             let disabled = fade_inactive(&active, 0.5, fade_color);
             let log_colors = rainbow::default_log_colors(active.base, active.text);
-            build_with_bevels(
-                "system",
-                "System",
-                "",
-                "",
-                scheme,
+            build_with_bevels(ThemeBuildSpec {
+                id: "system",
+                name: "System",
+                color_scheme: scheme,
                 active,
                 disabled,
-                fade_color,
-                0.5,
                 log_colors,
-                Vec::new(),
-            )
+            })
         };
 
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -575,8 +474,6 @@ impl ResolvedTheme {
 
         theme.id = "system".to_owned();
         theme.name = "System".to_owned();
-        theme.tooltip.clear();
-        theme.qt_style.clear();
         theme
     }
 
@@ -585,15 +482,10 @@ impl ResolvedTheme {
         build_with_bevels(ThemeBuildSpec {
             id: &entry.id,
             name: &entry.name,
-            tooltip: &entry.tooltip,
-            qt_style: &entry.qt_style,
             color_scheme: entry.color_scheme,
             active: entry.active.clone(),
             disabled,
-            fade_color: entry.fade_color,
-            fade_amount: entry.fade_amount,
             log_colors: entry.log_colors.clone(),
-            resource_paths: entry.resource_paths.clone(),
         })
     }
 
@@ -797,43 +689,36 @@ impl ThemeRegistry {
                 id: "system".to_owned(),
                 name: "System".to_owned(),
                 tooltip: String::new(),
-                is_custom: false,
             },
             ThemeDescriptor {
                 id: "dark".to_owned(),
                 name: "Dark".to_owned(),
                 tooltip: String::new(),
-                is_custom: false,
             },
             ThemeDescriptor {
                 id: "bright".to_owned(),
                 name: "Bright".to_owned(),
                 tooltip: String::new(),
-                is_custom: false,
             },
             ThemeDescriptor {
                 id: "windows11".to_owned(),
                 name: "Windows 11".to_owned(),
                 tooltip: "WinUI 3 inspired Qt widget style".to_owned(),
-                is_custom: false,
             },
             ThemeDescriptor {
                 id: "windowsvista".to_owned(),
                 name: "Windows Vista".to_owned(),
                 tooltip: "Widget style trying to look like your win32 theme".to_owned(),
-                is_custom: false,
             },
             ThemeDescriptor {
                 id: "windows".to_owned(),
                 name: "Windows 9x".to_owned(),
                 tooltip: "Windows 9x inspired widget style".to_owned(),
-                is_custom: false,
             },
             ThemeDescriptor {
                 id: "fusion".to_owned(),
                 name: "Fusion".to_owned(),
                 tooltip: "The default Qt widget style".to_owned(),
-                is_custom: false,
             },
         ]
     }
@@ -850,7 +735,6 @@ impl ThemeRegistry {
                 id: entry.id.clone(),
                 name: entry.name.clone(),
                 tooltip: entry.tooltip.clone(),
-                is_custom: true,
             });
         }
     }

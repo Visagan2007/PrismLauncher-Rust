@@ -53,7 +53,6 @@ use groups::GROUPS;
 use ini::{CONFIG, Ini, quote_ini, read_config, read_optional, write_atomic, write_config_value};
 #[cfg(test)]
 use ini::MAX_TEXT_FILE;
-#[allow(unused_imports)]
 pub(crate) use jarmods::{
     add_jar_mod, is_local_jar_mod, merge_local_jar_mods, replace_minecraft_jar, resolve_jar_mods,
 };
@@ -224,9 +223,10 @@ impl Instance {
             } else {
                 ini.enabled("MCWindowMaximize")
             };
+            let (default_width, default_height) = crate::system::display::default_window_size();
             GameWindow {
-                width: dimension("MinecraftWinWidth", "MCWindowWidth", 854),
-                height: dimension("MinecraftWinHeight", "MCWindowHeight", 480),
+                width: dimension("MinecraftWinWidth", "MCWindowWidth", default_width),
+                height: dimension("MinecraftWinHeight", "MCWindowHeight", default_height),
                 maximized,
             }
         });
@@ -806,63 +806,6 @@ impl Store {
             &directory.join(CONFIG),
             (ini.lines.join("\n") + "\n").as_bytes(),
         )
-    }
-
-    pub fn set_loader(&self, instance: &Instance, loader: Option<(&str, &str)>) -> Result<()> {
-        let _lock = self.lock()?;
-        let path = self.checked_instance(instance)?.join(PACK);
-        let raw = read_optional(&path)?.context("Instance component profile is missing")?;
-        let mut pack: Value = serde_json::from_str(&raw).context("Read instance components")?;
-        ensure!(
-            pack["formatVersion"].as_u64() == Some(1),
-            "Unsupported instance component format"
-        );
-        let components = pack["components"]
-            .as_array_mut()
-            .context("Instance components must be an array")?;
-
-        if let Some((uid, version)) = loader {
-            ensure!(SUPPORTED_LOADERS.contains(&uid), "Unsupported loader {uid}");
-            ensure!(is_loader_version(version), "Specify an exact {uid} version",);
-            if let Some(other) = components.iter().find_map(|component| {
-                let candidate = component["uid"].as_str()?;
-                (OTHER_LOADERS.contains(&candidate)
-                    && component["disabled"].as_bool() != Some(true))
-                .then_some(candidate)
-            }) {
-                bail!("This instance already uses {other}");
-            }
-            let mut matches = components
-                .iter_mut()
-                .filter(|entry| entry["uid"].as_str() == Some(uid))
-                .filter_map(Value::as_object_mut);
-            if let Some(entry) = matches.next() {
-                ensure!(matches.next().is_none(), "Duplicate {uid} components");
-                if entry.get("version").and_then(Value::as_str) != Some(version) {
-                    for field in [
-                        "cachedVersion",
-                        "cachedName",
-                        "cachedRequires",
-                        "cachedConflicts",
-                        "cachedVolatile",
-                    ] {
-                        entry.remove(field);
-                    }
-                    entry.insert("version".into(), json!(version));
-                }
-                entry.remove("disabled");
-                entry.remove("dependencyOnly");
-            } else {
-                components.push(json!({"uid": uid, "version": version}));
-            }
-        }
-        components.retain(|component| {
-            let Some(uid) = component["uid"].as_str() else {
-                return true;
-            };
-            !SUPPORTED_LOADERS.contains(&uid) || loader.is_some_and(|(selected, _)| selected == uid)
-        });
-        write_atomic(&path, &serde_json::to_vec_pretty(&pack)?)
     }
 
     pub fn copy(&self, instance: &Instance, name: &str) -> Result<Instance> {

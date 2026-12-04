@@ -260,8 +260,15 @@ mod tests {
             let selected = select_libraries(&libraries, None, None, &platform)?;
             let natives = temp.path().join(os);
             fs::create_dir(&natives)?;
-            let classpath =
-                install_libraries(&client, selected, &platform, &cache, &natives, &cancelled)?;
+            let classpath = install_libraries(
+                &client,
+                selected,
+                &platform,
+                &cache,
+                Some(&natives),
+                &cancelled,
+                crate::system::http::DEFAULT_DOWNLOAD_WORKERS,
+            )?;
             assert_eq!(classpath.len(), 4);
             assert!(classpath.iter().all(|path| path.is_file()));
             assert!(names.iter().all(|name| natives.join(name).is_file()));

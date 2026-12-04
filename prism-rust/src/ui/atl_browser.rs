@@ -79,6 +79,16 @@ impl AtlBrowser {
             .map(|cached| std::sync::Arc::clone(&cached.image))
     }
 
+    pub(super) fn loading_status(&self) -> Option<&'static str> {
+        matches!(self.catalog, Request::Loading(_) | Request::Idle)
+            .then_some("Loading ATLauncher packs…")
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_loading_for_test(&mut self) {
+        self.catalog = Request::Loading(999);
+    }
+
     pub(super) fn install_selection(&self) -> Option<(&AtlPack, &AtlRelease, &AtlContentSource)> {
         let (pack, release) = self.selection()?;
         Some((pack, release, self.source.as_ref().ok()?.as_ref()?))
@@ -96,8 +106,7 @@ impl AtlBrowser {
             "Warning: This is still a work in progress. If you run into issues with the imported modpack, it may be a bug.",
         );
         ui.add_space(4.0);
-        let search_w = ui.available_width();
-        super::browser_ui::search_input(ui, search, search_w, "Search and filter...");
+        super::browser_ui::search_row(ui, search, "Search and filter...");
         ui.add_space(4.0);
 
         let mut refresh = matches!(self.catalog, Request::Idle);
@@ -114,12 +123,7 @@ impl AtlBrowser {
                         panes.list_w,
                         panes.pane_height,
                         egui::Margin::same(2),
-                        |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Loading ATLauncher packs…");
-                            });
-                        },
+                        |_| {},
                     );
                     super::browser_ui::single_pane_frame(
                         ui,
@@ -224,7 +228,7 @@ impl AtlBrowser {
                             if entries.is_empty() {
                                 ui.label("No modpacks found.");
                             }
-                            for pack in entries {
+                            for (row_idx, pack) in entries.into_iter().enumerate() {
                                 let texture = self
                                     .icons
                                     .get(&pack.id)
@@ -237,7 +241,9 @@ impl AtlBrowser {
                                     texture,
                                     egui::vec2(96.0, 48.0),
                                     self.selected_pack == Some(pack.id),
-                                );
+                                )
+                                .with_alternate_row(row_idx % 2 == 1)
+                                .with_sharp_selection(true);
                                 let row = item.show(ui);
                                 if row.clicked() && self.selected_pack != Some(pack.id) {
                                     self.selected_pack = Some(pack.id);

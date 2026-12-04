@@ -33,7 +33,7 @@ use super::launch::{
 use super::DEFAULT_JAVA_EXECUTABLE;
 use super::loaders::{
     direct_loader_infos_from_entries, enrich_loader_versions_with_meta, fetch_manifest,
-    filter_forge_versions, launch_manifest, liteloader_infos_from_manifest, loader_versions,
+    filter_forge_versions, launch_manifest, liteloader_infos_from_manifest, loader_version_details,
     neoforge_version_matches, parse_maven_metadata_versions, read_loader_profile,
     sort_loader_version_entries, version_details,
 };
@@ -118,7 +118,11 @@ fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
             "inheritsFrom":game_version, "mainClass":"fixture.Minecraft", "libraries":overlay
         }))?,
     )?;
-    store.set_loader(&instance, Some((MinecraftLoader::Fabric.uid(), fabric_version)))?;
+    store.install_loader_component_allowing_conflicts(
+        &instance,
+        MinecraftLoader::Fabric.uid(),
+        fabric_version,
+    )?;
     let mut index_download = artifact(asset_index, "fixture-index.json");
     index_download["id"] = "fixture-assets".into();
     let metadata = serde_json::to_vec(&serde_json::json!({
@@ -256,6 +260,7 @@ fn main() -> std::io::Result<()> {
         username: "Fixture".into(),
         uuid: "123456781234423482341234567890ab".into(),
         skin: None,
+        ..Default::default()
     };
     let expected = [0, 3, 2, 4]
         .into_iter()
@@ -639,6 +644,7 @@ fn launch_accepts_offline_identity_without_online_credentials() {
         username: "OfflinePlayer".into(),
         uuid: "123456781234423482341234567890ab".into(),
         skin: None,
+        ..Default::default()
     };
     // Cancellation stops the launch before filesystem, Java, or network access.
     let cancelled = AtomicBool::new(true);
@@ -796,14 +802,14 @@ fn installs_verified_libraries_from_fabric_and_quilt_profiles() {
         (MinecraftLoader::Fabric, "net.fabricmc.fabric-loader"),
         (MinecraftLoader::Quilt, "org.quiltmc.quilt-loader"),
     ] {
-        let available = loader_versions(uid, game).unwrap();
+        let available = loader_version_details(uid, game).unwrap();
         let cache = TempDir::new().unwrap();
         let profile = read_loader_profile(
             &client,
             cache.path(),
             loader,
             game,
-            &available[0],
+            &available[0].version,
             &cancelled,
         )
         .unwrap();
@@ -813,8 +819,9 @@ fn installs_verified_libraries_from_fabric_and_quilt_profiles() {
             libraries,
             &platform,
             cache.path(),
-            cache.path(),
+            Some(cache.path()),
             &cancelled,
+            crate::system::http::DEFAULT_DOWNLOAD_WORKERS,
         )
         .unwrap();
         assert!(!paths.is_empty());
@@ -1761,5 +1768,129 @@ fn detects_pre_1_6_applets_and_parses_liteloader_and_patch_overrides() -> Result
     assert_eq!(reloaded.last_launch_time, 1_700_000_000_000);
     assert_eq!(reloaded.last_time_played, 18);
     assert_eq!(reloaded.total_time_played, 60);
+    Ok(())
+}
+
+#[test]
+fn online_msa_launch_passes_tokens_skips_local_skin_server_and_redacts_logs() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = crate::instances::Store::new(root.path().to_path_buf())?;
+    let version = "msa-fixture";
+    let instance = store.create("OnlineMSA", "", version, "grass")?;
+    let version_dir = store.root.join("versions").join(version);
+    let indexes = store.root.join("assets").join("indexes");
+    fs::create_dir_all(&version_dir)?;
+    fs::create_dir_all(&indexes)?;
+
+    let asset_index = br#"{"objects":{}}"#;
+    fs::write(indexes.join("msa-assets.json"), asset_index)?;
+    let client_bytes = b"Disposable msa client fixture";
+    fs::write(version_dir.join(format!("{version}.jar")), client_bytes)?;
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "id": version,
+        "type": "release",
+        "mainClass": "fixture.Minecraft",
+        "javaVersion": { "majorVersion": 21 },
+        "assetIndex": {
+            "id": "msa-assets",
+            "url": "https://piston-meta.mojang.com/msa-assets.json",
+            "sha1": format!("{:x}", Sha1::digest(asset_index)),
+            "size": asset_index.len()
+        },
+        "downloads": {
+            "client": {
+                "url": "https://piston-data.mojang.com/msa-client.jar",
+                "sha1": format!("{:x}", Sha1::digest(client_bytes)),
+                "size": client_bytes.len()
+            }
+        },
+        "libraries": [],
+        "minecraftArguments": "--username ${auth_player_name} --uuid ${auth_uuid} --accessToken ${auth_access_token} --session ${auth_session} --userType ${user_type} --xuid ${auth_xuid}"
+    }))?;
+    fs::write(version_dir.join(format!("{version}.json")), &metadata)?;
+    fs::write(
+        store.root.join("versions/version_manifest_v2.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "versions": [{
+                "id": version,
+                "type": "release",
+                "url": "https://piston-meta.mojang.com/msa-version.json",
+                "sha1": format!("{:x}", Sha1::digest(&metadata))
+            }]
+        }))?,
+    )?;
+
+    let stub_src = root.path().join("msa_stub.rs");
+    fs::write(
+        &stub_src,
+        r#"
+use std::{env, fs, io::Write};
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "-XshowSettings:properties") {
+        eprintln!("java.version = 21.0.1\njava.vendor = Prism fixture\nos.arch = x86_64");
+        return;
+    }
+    let _ = fs::write("msa.argv", args.join("\0") + "\0");
+    println!("Auth line: token:secret-msa-jwt:11223344556677889900aabbccddeeff access=secret-msa-jwt uuid=11223344556677889900aabbccddeeff");
+    let _ = std::io::stdout().flush();
+}
+"#,
+    )?;
+    let java = root.path().join(format!("msa-stub{}", std::env::consts::EXE_SUFFIX));
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    ensure!(Command::new(compiler).arg(&stub_src).arg("-o").arg(&java).status()?.success());
+
+    let settings = LaunchSettings {
+        java: java.to_string_lossy().into_owned(),
+        min_mb: 512,
+        max_mb: 1024,
+        ignore_java_compatibility: true,
+        ..Default::default()
+    };
+    let session = Session {
+        username: "OnlinePlayer".into(),
+        uuid: "11223344556677889900aabbccddeeff".into(),
+        access_token: "secret-msa-jwt".into(),
+        session: "token:secret-msa-jwt:11223344556677889900aabbccddeeff".into(),
+        user_type: "msa".into(),
+        skin: Some(crate::minecraft::LaunchSkin {
+            skin_png: vec![137, 80, 78, 71, 13, 10, 26, 10],
+            skin_sha256: "a".repeat(64),
+            slim: true,
+            cape_png: None,
+            cape_sha256: None,
+        }),
+    };
+    let notified = std::sync::Mutex::new(Vec::new());
+    launch(
+        &store.root,
+        &instance,
+        &settings,
+        &session,
+        &AtomicBool::new(false),
+        |line| notified.lock().unwrap().push(line),
+    )?;
+
+    let raw_argv = fs::read(instance.game_dir().join("msa.argv"))?;
+    let argv: Vec<_> = std::str::from_utf8(&raw_argv)?.split_terminator('\0').collect();
+    assert!(argv.windows(2).any(|w| w == ["--accessToken", "secret-msa-jwt"]), "{argv:?}");
+    assert!(argv.windows(2).any(|w| w == ["--userType", "msa"]), "{argv:?}");
+    assert!(argv.windows(2).any(|w| w == ["--xuid", ""]), "{argv:?}");
+    assert!(
+        !argv.iter().any(|a| a.starts_with("-Dminecraft.api.discovery.host=")),
+        "LocalSkinServer must be skipped for online MSA sessions: {argv:?}"
+    );
+
+    let log_text = fs::read_to_string(instance.path.join("prism-rust-launch.log"))?;
+    assert!(!log_text.contains("secret-msa-jwt"), "{log_text}");
+    assert!(!log_text.contains("11223344556677889900aabbccddeeff"), "{log_text}");
+    assert!(log_text.contains("<SESSION ID>"), "{log_text}");
+    assert!(log_text.contains("<ACCESS TOKEN>"), "{log_text}");
+    assert!(log_text.contains("<PROFILE ID>"), "{log_text}");
+
+    let ui_lines = notified.lock().unwrap().join("\n");
+    assert!(!ui_lines.contains("secret-msa-jwt"), "{ui_lines}");
+    assert!(!ui_lines.contains("11223344556677889900aabbccddeeff"), "{ui_lines}");
     Ok(())
 }

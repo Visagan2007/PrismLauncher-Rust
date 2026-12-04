@@ -143,6 +143,17 @@ impl ModpackBrowser {
         });
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_loading_for_test(&mut self) {
+        self.query = Some(String::new());
+        self.deadline = None;
+        self.search = Request::Loading(999);
+    }
+
+    pub(super) fn loading_status(&self) -> Option<&'static str> {
+        matches!(self.search, Request::Loading(_)).then_some("Searching Modrinth…")
+    }
+
     pub(super) fn receive(&mut self, event: BrowserEvent, ctx: &Context, tx: &mpsc::Sender<Event>) {
         match event {
             BrowserEvent::Search(id, result) if matches!(self.search, Request::Loading(expected) if expected == id) =>
@@ -196,22 +207,13 @@ impl ModpackBrowser {
         let ctx = ui.ctx().clone();
         let old_sort = self.sort;
         let old_filters = self.filters.clone();
-        let mut submit_query = false;
-        let filter_btn_w = 92.0_f32;
-        let row_w = ui.available_width();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if ui
-                .add_sized([filter_btn_w, 22.0], egui::Button::new("Filter options"))
-                .clicked()
-            {
-                self.filters_open = !self.filters_open;
-            }
-            let search_w = (row_w - filter_btn_w - 6.0).max(80.0);
-            let search =
-                super::browser_ui::search_input(ui, query, search_w, "Search and filter...");
-            submit_query = pressed_enter(ui, &search);
-        });
+        let (_, search) = super::browser_ui::filter_search_row(
+            ui,
+            query,
+            &mut self.filters_open,
+            "Search and filter...",
+        );
+        let submit_query = pressed_enter(ui, &search);
         ui.add_space(4.0);
 
         let panes = super::browser_ui::split_pane_layout(ui, self.filters_open);
@@ -242,12 +244,6 @@ impl ModpackBrowser {
                         self.project_rows(ui, &mut picked, &mut visible_icons);
                     }
                     match &self.search {
-                        Request::Loading(_) => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Searching Modrinth…");
-                            });
-                        }
                         Request::Failed(error) => {
                             ui.label(error);
                             fetch_next = ui.button("Retry").clicked();
@@ -403,7 +399,7 @@ impl ModpackBrowser {
         picked: &mut Option<String>,
         visible_icons: &mut Vec<String>,
     ) {
-        for pack in &self.packs {
+        for (row_idx, pack) in self.packs.iter().enumerate() {
             let selected = self
                 .selection
                 .as_ref()
@@ -426,7 +422,9 @@ impl ModpackBrowser {
                     icon,
                     egui::vec2(48.0, 48.0),
                     selected,
-                );
+                )
+                .with_alternate_row(row_idx % 2 == 1)
+                .with_sharp_selection(true);
                 let row = item.show(ui);
                 if row.clicked() && !selected {
                     *picked = Some(pack.id.clone());

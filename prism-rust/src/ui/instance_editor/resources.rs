@@ -24,10 +24,10 @@ use crate::curseforge::CurseForgeClient;
 use crate::instances::Instance;
 use crate::instances::components::load_instance_components;
 use crate::instances::resources::{
-    CachedResourceRecord, ExportListFormat, ExportListOptions, ResourceColumn, ResourceEntry,
-    ResourceKind, add_resource_files, export_mod_list, read_column_sizes, read_column_visibility,
-    remove_resources, reset_update_metadata, scan_resources_cached, set_update_lock,
-    toggle_resource_enabled, write_column_sizes, write_column_visibility,
+    ExportListFormat, ExportListOptions, ResourceColumn, ResourceEntry, ResourceKind,
+    ResourceScanCache, add_resource_files, export_mod_list, read_column_sizes,
+    read_column_visibility, remove_resources, reset_update_metadata, scan_resources_cached,
+    set_update_lock, toggle_resource_enabled, write_column_sizes, write_column_visibility,
 };
 
 const MAX_SYNC_PARSE_COLD: usize = 8;
@@ -50,7 +50,6 @@ struct MemoizedResourceView {
 #[derive(Default)]
 pub(in crate::ui) struct ResourcesPageState {
     cached_key: Option<(PathBuf, ResourceKind)>,
-    cached_at: Option<Instant>,
     entries: Arc<Vec<ResourceEntry>>,
     symlink_paths: Arc<HashSet<PathBuf>>,
     active_revision: u64,
@@ -65,7 +64,6 @@ pub(in crate::ui) struct ResourcesPageState {
     show_images: bool,
     hidden_cols: HashSet<String>,
     column_sizes: HashMap<String, f32>,
-    local_tabs: HashMap<(PathBuf, ResourceKind), CachedResourceTab>,
     dirty_keys: HashSet<(PathBuf, ResourceKind)>,
     view_cache: Option<MemoizedResourceView>,
     next_revision: u64,
@@ -127,7 +125,7 @@ impl ResourceInfoPopup {
     }
 }
 
-fn icon_key_for_entry(folder: &Path, entry: &ResourceEntry) -> ResourceIconKey {
+fn icon_key_for_entry(folder: &Path, entry: &ResourceEntry, bytes: &[u8]) -> ResourceIconKey {
     let base_name_lower = entry
         .file_name
         .strip_suffix(".disabled")
@@ -136,8 +134,7 @@ fn icon_key_for_entry(folder: &Path, entry: &ResourceEntry) -> ResourceIconKey {
     ResourceIconKey {
         folder: folder.to_path_buf(),
         base_name_lower,
-        modified_epoch: entry.modified_epoch,
-        size_bytes: entry.size_bytes,
+        icon_hash: egui::util::hash(bytes),
     }
 }
 
@@ -149,7 +146,7 @@ fn resource_icon(
     remaining_decodes: &mut usize,
 ) -> Option<egui::TextureHandle> {
     let bytes = entry.icon_png.as_ref()?;
-    let key = icon_key_for_entry(folder, entry);
+    let key = icon_key_for_entry(folder, entry, bytes);
     if let Some(texture) = caches.resource_icons.get(&key) {
         return Some(texture.clone());
     }
@@ -174,24 +171,13 @@ fn resource_icon(
 
 impl ResourcesPageState {
     pub(in crate::ui) fn invalidate(&mut self) {
-        self.cached_at = None;
         if let Some(key) = self.cached_key.clone() {
-            if let Some(tab) = self.local_tabs.get_mut(&key) {
-                tab.dirty = true;
-            }
             self.dirty_keys.insert(key);
         }
     }
 
     pub(in crate::ui) fn invalidate_key(&mut self, folder: &Path, kind: ResourceKind) {
-        let key = (folder.to_path_buf(), kind);
-        if self.cached_key.as_ref() == Some(&key) {
-            self.cached_at = None;
-        }
-        if let Some(tab) = self.local_tabs.get_mut(&key) {
-            tab.dirty = true;
-        }
-        self.dirty_keys.insert(key);
+        self.dirty_keys.insert((folder.to_path_buf(), kind));
     }
 
     pub(in crate::ui) fn clear_selection_and_modals(&mut self) {
@@ -214,12 +200,10 @@ impl ResourcesPageState {
     pub(in crate::ui) fn reset_view(&mut self) {
         self.cached_key = None;
         self.col_visibility_scope = None;
-        self.cached_at = None;
         self.entries = Arc::default();
         self.symlink_paths = Arc::default();
         self.view_cache = None;
         self.clear_selection_and_modals();
-        self.local_tabs.clear();
         self.dirty_keys.clear();
     }
 
@@ -230,7 +214,6 @@ impl ResourcesPageState {
 
     fn apply_tab_snapshot(&mut self, key: (PathBuf, ResourceKind), tab: &CachedResourceTab) {
         self.cached_key = Some(key);
-        self.cached_at = Some(tab.last_checked);
         self.entries = Arc::clone(&tab.entries);
         self.symlink_paths = Arc::clone(&tab.symlink_paths);
         self.active_revision = tab.revision;
@@ -247,28 +230,16 @@ impl ResourcesPageState {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
     fn ensure_loaded(
         &mut self,
         folder: &Path,
         kind: ResourceKind,
         instance: &Instance,
         global_visibility: Option<&HashMap<String, bool>>,
-    ) {
-        self.ensure_loaded_with_caches(folder, kind, instance, global_visibility, None, None, None, None);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn ensure_loaded_with_caches(
-        &mut self,
-        folder: &Path,
-        kind: ResourceKind,
-        instance: &Instance,
-        global_visibility: Option<&HashMap<String, bool>>,
-        mut caches: Option<&mut EditorTabCaches>,
+        caches: &mut EditorTabCaches,
         cache_root: Option<&Path>,
         async_sender: Option<(&Context, &mpsc::Sender<Event>, u64)>,
-        previous_page_changed: Option<bool>,
     ) {
         if !self.col_visibility_scope.as_ref().is_some_and(|(path, loaded_kind)| {
             path == &instance.path && *loaded_kind == kind
@@ -306,24 +277,12 @@ impl ResourcesPageState {
 
         let key = (folder.to_path_buf(), kind);
         let key_changed = self.cached_key.as_ref() != Some(&key);
-        let explicitly_dirty = self.dirty_keys.remove(&key);
-        if explicitly_dirty {
-            if let Some(c) = caches.as_deref_mut() {
-                c.mark_resource_dirty(folder, kind);
-            }
-            if let Some(t) = self.local_tabs.get_mut(&key) {
-                t.dirty = true;
-            }
+        if self.dirty_keys.remove(&key) {
+            caches.mark_resource_dirty(folder, kind);
         }
 
-        let existing_tab: Option<CachedResourceTab> = match caches.as_deref_mut() {
-            Some(c) => c.touch_resource_tab(&key).cloned(),
-            None => self.local_tabs.get(&key).cloned(),
-        };
-
-        if let Some(mut tab) = existing_tab {
-            let opened = previous_page_changed.unwrap_or(key_changed);
-            let bg_due = opened && tab.last_checked.elapsed() >= RESOURCE_BG_REVALIDATE_AGE;
+        if let Some(mut tab) = caches.touch_resource_tab(&key).cloned() {
+            let bg_due = key_changed && tab.last_checked.elapsed() >= RESOURCE_BG_REVALIDATE_AGE;
 
             if !tab.dirty && !tab.has_unresolved && !bg_due {
                 if key_changed || self.active_revision != tab.revision {
@@ -336,13 +295,13 @@ impl ResourcesPageState {
             // (parsing only new/modified archives) unless background already handles large unresolved cold batches.
             if tab.dirty {
                 let sync_cap = async_sender.as_ref().map(|_| MAX_SYNC_PARSE_COLD);
-                match scan_resources_cached(folder, kind, cache_root, Some(&tab.records), sync_cap) {
+                match scan_resources_cached(folder, kind, cache_root, Some(&tab.cache), sync_cap) {
                     Ok(outcome) => {
                         let rev = self.bump_revision();
                         let scan_count = tab.scan_count.saturating_add(1);
                         tab = CachedResourceTab {
                             entries: Arc::new(outcome.entries),
-                            records: Arc::new(outcome.records),
+                            cache: Arc::new(outcome.cache),
                             symlink_paths: Arc::new(outcome.symlink_paths),
                             scan_error: None,
                             last_checked: Instant::now(),
@@ -384,16 +343,12 @@ impl ResourcesPageState {
                     folder.to_path_buf(),
                     kind,
                     cache_root.map(Path::to_path_buf),
-                    Some(Arc::clone(&tab.records)),
+                    Some(Arc::clone(&tab.cache)),
                 );
             }
 
             self.apply_tab_snapshot(key.clone(), &tab);
-            if let Some(c) = caches {
-                c.upsert_resource_tab(key, tab);
-            } else {
-                self.local_tabs.insert(key, tab);
-            }
+            caches.upsert_resource_tab(key, tab);
             return;
         }
 
@@ -405,7 +360,7 @@ impl ResourcesPageState {
                 let has_unresolved = !outcome.unresolved_paths.is_empty();
                 CachedResourceTab {
                     entries: Arc::new(outcome.entries),
-                    records: Arc::new(outcome.records),
+                    cache: Arc::new(outcome.cache),
                     symlink_paths: Arc::new(outcome.symlink_paths),
                     scan_error: None,
                     last_checked: Instant::now(),
@@ -422,7 +377,7 @@ impl ResourcesPageState {
                 let rev = self.bump_revision();
                 CachedResourceTab {
                     entries: Arc::default(),
-                    records: Arc::default(),
+                    cache: Arc::default(),
                     symlink_paths: Arc::default(),
                     scan_error: Some(format!("{err:#}")),
                     last_checked: Instant::now(),
@@ -448,16 +403,12 @@ impl ResourcesPageState {
                 folder.to_path_buf(),
                 kind,
                 cache_root.map(Path::to_path_buf),
-                Some(Arc::clone(&new_tab.records)),
+                Some(Arc::clone(&new_tab.cache)),
             );
         }
 
         self.apply_tab_snapshot(key.clone(), &new_tab);
-        if let Some(c) = caches {
-            c.upsert_resource_tab(key, new_tab);
-        } else {
-            self.local_tabs.insert(key, new_tab);
-        }
+        caches.upsert_resource_tab(key, new_tab);
     }
 }
 
@@ -468,14 +419,21 @@ fn spawn_resource_tab_scan(
     folder: PathBuf,
     kind: ResourceKind,
     cache_root: Option<PathBuf>,
-    previous: Option<Arc<Vec<CachedResourceRecord>>>,
+    previous: Option<Arc<ResourceScanCache>>,
 ) {
     let ctx = ctx.clone();
     let tx = tx.clone();
     thread::spawn(move || {
-        let prev_slice = previous.as_deref().map(Vec::as_slice);
-        let result = scan_resources_cached(&folder, kind, cache_root.as_deref(), prev_slice, None)
-            .map_err(|err| format!("{err:#}"));
+        let result = super::run_guarded(|| {
+            scan_resources_cached(
+                &folder,
+                kind,
+                cache_root.as_deref(),
+                previous.as_deref(),
+                None,
+            )
+        })
+        .map_err(|err| format!("{err:#}"));
         let _ = tx.send(Event::ResourceTabScanned {
             folder,
             kind,
@@ -651,15 +609,14 @@ impl Launcher {
         let cache_root = self.store.root.join("cache");
         self.editor_page_state
             .resource_page
-            .ensure_loaded_with_caches(
+            .ensure_loaded(
                 &folder,
                 kind,
                 instance,
                 self.preferences.resource_column_visibility.get(kind.column_settings_id()),
-                Some(&mut self.editor_tab_caches),
+                &mut self.editor_tab_caches,
                 Some(&cache_root),
                 Some((ui.ctx(), &self.tx, request_id)),
-                None,
             );
 
         let all_cols = kind.all_columns();
@@ -968,9 +925,7 @@ impl Launcher {
             }
         }
 
-        let (_hi_bg, _hi_fg, cb_fill) = self.editor_accent_colors(ui.visuals());
-        let hi_bg = _hi_bg;
-        let hi_fg = _hi_fg;
+        let (hi_bg, hi_fg, cb_fill) = self.editor_accent_colors(ui.visuals());
 
         let mut resized_column = None;
         let mut hidden_cols_dirty = false;
@@ -1434,7 +1389,7 @@ impl Launcher {
             );
         }
 
-        self.render_resource_modals(ui.ctx(), instance, kind, &folder);
+        self.render_resource_modals(ui.ctx(), instance);
     }
 
     fn invalidate_resource_folder(&mut self, folder: &Path, kind: ResourceKind) {
@@ -1475,7 +1430,7 @@ impl Launcher {
                 existing.last_cached_count = outcome.cached_count;
                 if outcome.cache_dirty || existing.has_unresolved || existing.entries.len() != outcome.entries.len() {
                     existing.entries = Arc::new(outcome.entries);
-                    existing.records = Arc::new(outcome.records);
+                    existing.cache = Arc::new(outcome.cache);
                     existing.symlink_paths = Arc::new(outcome.symlink_paths);
                     existing.revision = self.editor_page_state.resource_page.bump_revision();
                 }
@@ -1517,8 +1472,7 @@ impl Launcher {
                             e.enabled = enable;
                         }
                     }
-                    let mut records = (*tab.records).clone();
-                    for r in &mut records {
+                    for r in &mut Arc::make_mut(&mut tab.cache).records {
                         if r.entry.path == path {
                             r.stamp.file_name = fname.clone();
                             r.stamp.enabled = enable;
@@ -1528,7 +1482,6 @@ impl Launcher {
                         }
                     }
                     tab.entries = Arc::new(entries);
-                    tab.records = Arc::new(records);
                     if tab.symlink_paths.contains(path) {
                         let mut syms = (*tab.symlink_paths).clone();
                         syms.remove(path);
@@ -2080,13 +2033,7 @@ impl Launcher {
         );
     }
 
-    fn render_resource_modals(
-        &mut self,
-        ctx: &Context,
-        instance: &Instance,
-        _kind: ResourceKind,
-        _folder: &Path,
-    ) {
+    fn render_resource_modals(&mut self, ctx: &Context, instance: &Instance) {
         if let Some(mut pending) = self.editor_page_state.resource_page.confirm_dependencies.take() {
             let mut enable_lines = Vec::new();
             let mut disable_lines = Vec::new();
@@ -2187,19 +2134,13 @@ impl Launcher {
 
         // 1. Download / Change Version browser modal
         if let Some(mut browser) = self.resource_browser.take() {
-            let mut override_pref = self.preferences.override_mod_download_loaders;
             let action = browser.show(
                 ctx,
                 &self.tx,
                 &mut self.artwork,
                 &self.store.root,
-                &mut override_pref,
                 self.preferences.mod_dependencies_disabled,
             );
-            if override_pref != self.preferences.override_mod_download_loaders {
-                self.preferences.override_mod_download_loaders = override_pref;
-                let _ = self.preferences.write(&self.store.root);
-            }
             if matches!(action, BrowserAction::KeepOpen) {
                 self.resource_browser = Some(browser);
             }
@@ -3028,19 +2969,44 @@ mod tests {
         write_column_sizes(&first, ResourceKind::Mods, &sizes)?;
 
         let mut state = ResourcesPageState::default();
-        state.ensure_loaded(&first.game_dir().join("coremods"), ResourceKind::CoreMods, &first, Some(&global));
+        let mut caches = EditorTabCaches::default();
+        state.ensure_loaded(
+            &first.game_dir().join("coremods"),
+            ResourceKind::CoreMods,
+            &first,
+            Some(&global),
+            &mut caches,
+            None,
+            None,
+        );
         assert!(state.override_columns && state.show_images);
         assert!(state.hidden_cols.contains("Version"));
         assert!(!state.hidden_cols.contains("Size"));
         assert_eq!(state.column_sizes, sizes);
 
-        state.ensure_loaded(&second.game_dir().join("mods"), ResourceKind::Mods, &second, Some(&global));
+        state.ensure_loaded(
+            &second.game_dir().join("mods"),
+            ResourceKind::Mods,
+            &second,
+            Some(&global),
+            &mut caches,
+            None,
+            None,
+        );
         assert!(!state.override_columns && !state.show_images);
         assert!(!state.hidden_cols.contains("Version"));
         assert!(state.column_sizes.is_empty());
 
         write_column_visibility(&first, ResourceKind::Mods, None)?;
-        state.ensure_loaded(&first.game_dir().join("mods"), ResourceKind::Mods, &first, Some(&global));
+        state.ensure_loaded(
+            &first.game_dir().join("mods"),
+            ResourceKind::Mods,
+            &first,
+            Some(&global),
+            &mut caches,
+            None,
+            None,
+        );
         assert!(!state.override_columns && !state.show_images);
         assert_eq!(state.column_sizes, sizes);
         Ok(())

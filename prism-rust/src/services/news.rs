@@ -3,8 +3,6 @@ use regex::Regex;
 use reqwest::Url;
 use std::sync::LazyLock;
 
-pub const DEFAULT_NEWS_FEED: &str = "https://prismlauncher.org/feed/feed.xml";
-pub const DEFAULT_NEWS_URL: &str = "https://prismlauncher.org/news/";
 const NEWS_FEED_LIMIT: u64 = 4 * 1024 * 1024;
 
 static ENTRY_RE: LazyLock<Regex> =
@@ -17,23 +15,17 @@ static ATTR_HREF_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
 static ATTR_REL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\brel\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
-static ATOM_DATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"<updated>(.*?)</updated>|<published>(.*?)</published>").unwrap());
-
 static ITEM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<item\b[^>]*>(.*?)</item>").unwrap());
 static RSS_TITLE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<title\b[^>]*>(.*?)</title>").unwrap());
 static RSS_LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<link\b[^>]*>(.*?)</link>").unwrap());
-static RSS_DATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<pubDate\b[^>]*>(.*?)</pubDate>").unwrap());
 
 #[derive(Debug, Clone)]
 pub struct NewsItem {
     pub title: String,
     pub link: String,
-    pub date: String,
 }
 
 pub struct NewsService {
@@ -83,14 +75,8 @@ pub fn parse_feed(xml: &str) -> Vec<NewsItem> {
             .unwrap_or_default();
         let link = extract_atom_link(block)
             .unwrap_or_else(crate::build_config::endpoints::news_page);
-        let date = ATOM_DATE_RE
-            .captures(block)
-            .and_then(|c| c.get(1).or_else(|| c.get(2)))
-            .map(|m| m.as_str().split('T').next().unwrap_or(m.as_str()).to_string())
-            .unwrap_or_default();
-
         if !title.is_empty() {
-            items.push(NewsItem { title, link, date });
+            items.push(NewsItem { title, link });
         }
     }
 
@@ -107,13 +93,8 @@ pub fn parse_feed(xml: &str) -> Vec<NewsItem> {
                 .map(|c| clean_xml(&c[1]))
                 .filter(|url| is_http_or_https(url))
                 .unwrap_or_else(crate::build_config::endpoints::news_page);
-            let date = RSS_DATE_RE
-                .captures(block)
-                .map(|c| clean_xml(&c[1]))
-                .unwrap_or_default();
-
             if !title.is_empty() {
-                items.push(NewsItem { title, link, date });
+                items.push(NewsItem { title, link });
             }
         }
     }
@@ -242,7 +223,6 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "Prism Launcher 11.1.1 Released");
         assert_eq!(items[0].link, "https://prismlauncher.org/news/release-11-1-1/");
-        assert_eq!(items[0].date, "2026-11-10");
     }
 
     #[test]

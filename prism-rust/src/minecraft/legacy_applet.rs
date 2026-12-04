@@ -33,7 +33,9 @@ pub(super) fn arguments(
     let (width, height) = if settings.window_maximized {
         (854, 480)
     } else {
-        settings.window_size.unwrap_or((854, 480))
+        settings
+            .window_size
+            .unwrap_or_else(crate::system::display::default_window_size)
     };
     [
         title.to_owned(),
@@ -92,6 +94,7 @@ mod tests {
             username: "LocalPlayer".into(),
             uuid: "123456781234423482341234567890ab".into(),
             skin: None,
+            ..Default::default()
         };
         let args = ["LocalPlayer", "-", "--gameDir", "One Game"];
         let target = ResolvedLaunchTarget::Server {
@@ -121,6 +124,23 @@ mod tests {
             .into_iter()
             .chain(args)
             .collect::<Vec<_>>()
+        );
+
+        settings.window_size = None;
+        let (expected_w, expected_h) = crate::system::display::default_window_size();
+        assert_eq!(
+            arguments("App Window", &settings, &player, None, Vec::new()),
+            [
+                "App Window".to_owned(),
+                "LocalPlayer".to_owned(),
+                "-".to_owned(),
+                expected_w.to_string(),
+                expected_h.to_string(),
+                "false".to_owned(),
+                String::new(),
+                String::new(),
+                "false".to_owned(),
+            ]
         );
 
         settings.demo = true;
