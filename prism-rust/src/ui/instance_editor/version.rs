@@ -42,6 +42,15 @@ pub(in crate::ui) struct VersionPageState {
 }
 
 impl VersionPageState {
+    pub(in crate::ui) fn has_modal(&self) -> bool {
+        self.change_version.is_some()
+            || self.install_loader.is_some()
+            || self.add_empty.is_some()
+            || self.confirm_remove.is_some()
+            || self.confirm_revert.is_some()
+            || self.warning_popup.is_some()
+    }
+
     pub(in crate::ui) fn invalidate(&mut self) {
         self.cached_at = None;
         self.dirty = true;
@@ -844,7 +853,9 @@ impl Launcher {
 
         });
 
-        if pending_action.is_none()
+        if ui.is_enabled()
+            && !self.editor_page_state.version_page.has_modal()
+            && pending_action.is_none()
             && !ui.ctx().wants_keyboard_input()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
             && let Some(idx) = self.editor_selected_component
@@ -1013,6 +1024,14 @@ impl Launcher {
                     ));
                 } else if can_download && self.instance_downloads.insert(instance.id.clone()) {
                     self.flash = "Downloading instance files…".into();
+                    let progress = self.begin_active_progress(
+                        ui.ctx(),
+                        "Please wait...",
+                        format!("Downloading files for {}...", instance.name),
+                    );
+                    progress.set_abortable(true, true);
+                    self.active_download_all_instance = Some(instance.id.clone());
+                    let cancel = progress.cancelled_arc();
                     let workers = self.preferences.concurrent_downloads as usize;
                     let (root, inst, tx, ctx) = (
                         self.store.root.clone(),
@@ -1021,14 +1040,14 @@ impl Launcher {
                         ui.ctx().clone(),
                     );
                     thread::spawn(move || {
-                        let cancel = AtomicBool::new(false);
                         let result = super::run_guarded(|| {
-                            minecraft::download_instance_files(
+                            minecraft::download_instance_files_with_progress(
                                 &root,
                                 &inst,
                                 &cancel,
                                 workers,
                                 |_| {},
+                                Some(&progress),
                             )
                         });
                         let _ = tx.send(Event::DownloadAllFinished(inst.id, result));
@@ -1040,7 +1059,13 @@ impl Launcher {
         }
 
         // Subdialogs
-        self.render_version_subdialogs(ui.ctx(), instance, &comps, &mc_version);
+        self.render_version_subdialogs_with_enabled(
+            ui.ctx(),
+            instance,
+            &comps,
+            &mc_version,
+            ui.is_enabled(),
+        );
     }
 
     fn resolve_loader_conflict_action(
@@ -1107,12 +1132,24 @@ impl Launcher {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn render_version_subdialogs(
         &mut self,
         ctx: &Context,
         instance: &Instance,
         comps: &[ProfileComponent],
         mc_version: &str,
+    ) {
+        self.render_version_subdialogs_with_enabled(ctx, instance, comps, mc_version, true);
+    }
+
+    pub(super) fn render_version_subdialogs_with_enabled(
+        &mut self,
+        ctx: &Context,
+        instance: &Instance,
+        comps: &[ProfileComponent],
+        mc_version: &str,
+        parent_enabled: bool,
     ) {
         if let Some((idx, name, mut msg_state)) =
             self.editor_page_state.version_page.confirm_remove.take()
@@ -1123,12 +1160,13 @@ impl Launcher {
             let spec = MessageBoxSpec::warning("confirm_remove_component", "Confirm Deletion", body)
                 .with_buttons([MessageButton::yes(), MessageButton::no()])
                 .with_default("no");
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                parent_enabled,
             ) {
                 MessageBoxResult::Pending => {
                     self.editor_page_state.version_page.confirm_remove =
@@ -1156,12 +1194,13 @@ impl Launcher {
             let spec = MessageBoxSpec::warning("confirm_revert_component", "Confirm Reversion", body)
                 .with_buttons([MessageButton::yes(), MessageButton::no()])
                 .with_default("no");
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                parent_enabled,
             ) {
                 MessageBoxResult::Pending => {
                     self.editor_page_state.version_page.confirm_revert =
@@ -1186,12 +1225,13 @@ impl Launcher {
             let spec = MessageBoxSpec::new("version_download_no_account", &title, icon, &body)
                 .with_buttons([MessageButton::ok()])
                 .with_default("ok");
-            if show_embedded_message_modal(
+            if show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                parent_enabled,
             ) == MessageBoxResult::Pending
             {
                 self.editor_page_state.version_page.warning_popup =
@@ -1205,7 +1245,18 @@ impl Launcher {
             let valid = !uid_trimmed.is_empty()
                 && !existing_uids.iter().any(|u| u == &uid_trimmed)
                 && crate::instances::components::is_local_agent_uid(&format!("custom.agent.{uid_trimmed}"));
-            let modal = egui::Modal::new(Id::new("new_empty_component_dialog")).show(ctx, |ui| {
+            let modal_id = Id::new("new_empty_component_dialog");
+            let modal = widgets::show_modal_with_enabled(
+                ctx,
+                modal_id,
+                egui::Modal::default_area(modal_id).interactable(parent_enabled),
+                None,
+                None,
+                parent_enabled,
+                |ui| {
+                if !parent_enabled {
+                    ui.disable();
+                }
                 ui.set_width(360.0);
                 ui.heading("Add Empty Component");
                 ui.separator();
@@ -1214,7 +1265,7 @@ impl Launcher {
                         .hint_text("Name")
                         .desired_width(340.0),
                 );
-                if modal_state.focus && !ui.is_sizing_pass() {
+                if parent_enabled && modal_state.focus && !ui.is_sizing_pass() {
                     name_resp.request_focus();
                     modal_state.focus = false;
                 }
@@ -1246,14 +1297,25 @@ impl Launcher {
                     }
                     Err(error) => self.show_error(error),
                 }
-            } else if !modal.inner.1 && !widgets::dialog_escape(ctx, &modal) {
+            } else if !modal.inner.1 && !(parent_enabled && widgets::dialog_escape(ctx, &modal)) {
                 self.editor_page_state.version_page.add_empty = Some(modal_state);
             }
         }
 
         if let Some(mut modal_state) = self.editor_page_state.version_page.change_version.take() {
             let mut commit_version: Option<String> = None;
-            let modal = egui::Modal::new(Id::new("change_component_version_dialog")).show(ctx, |ui| {
+            let modal_id = Id::new("change_component_version_dialog");
+            let modal = widgets::show_modal_with_enabled(
+                ctx,
+                modal_id,
+                egui::Modal::default_area(modal_id).interactable(parent_enabled),
+                None,
+                None,
+                parent_enabled,
+                |ui| {
+                if !parent_enabled {
+                    ui.disable();
+                }
                 ui.set_width(480.0);
                 ui.heading(format!("Change {} version", modal_state.component_name));
                 ui.separator();
@@ -1384,7 +1446,7 @@ impl Launcher {
                     }
                     Err(error) => self.show_error(error),
                 }
-            } else if !modal.inner.1 && !widgets::dialog_escape(ctx, &modal) {
+            } else if !modal.inner.1 && !(parent_enabled && widgets::dialog_escape(ctx, &modal)) {
                 self.editor_page_state.version_page.change_version = Some(modal_state);
             }
         }
@@ -1393,8 +1455,16 @@ impl Launcher {
             let has_conflict = modal_state.conflict.is_some();
             let mut next_choice: Option<ModLoaderChoice> = None;
             let mut confirm_install = false;
-            let modal = egui::Modal::new(Id::new("install_loader_dialog")).show(ctx, |ui| {
-                if has_conflict {
+            let modal_id = Id::new("install_loader_dialog");
+            let modal = widgets::show_modal_with_enabled(
+                ctx,
+                modal_id,
+                egui::Modal::default_area(modal_id).interactable(parent_enabled && !has_conflict),
+                None,
+                None,
+                parent_enabled && !has_conflict,
+                |ui| {
+                if !parent_enabled || has_conflict {
                     ui.disable();
                 }
                 ui.set_width(480.0);
@@ -1517,12 +1587,13 @@ impl Launcher {
                     )
                     .with_buttons(buttons)
                     .with_default("cancel");
-                    match show_embedded_message_modal(
+                    match show_embedded_message_modal_with_enabled(
                         ctx,
                         &mut self.artwork,
                         &self.store.root,
                         &spec,
                         &mut conflict_state.msg_state,
+                        parent_enabled,
                     ) {
                         MessageBoxResult::Pending => {
                             modal_state.conflict = Some(conflict_state);
@@ -1569,7 +1640,7 @@ impl Launcher {
                     );
                 }
             } else {
-                if modal.inner.0 {
+                if parent_enabled && modal.inner.0 {
                     confirm_install = true;
                 }
                 if let Some(choice) = next_choice {
@@ -1609,7 +1680,7 @@ impl Launcher {
                         });
                         self.editor_page_state.version_page.install_loader = Some(modal_state);
                     }
-                } else if !modal.inner.1 && !widgets::dialog_escape(ctx, &modal) {
+                } else if !modal.inner.1 && !(parent_enabled && widgets::dialog_escape(ctx, &modal)) {
                     self.editor_page_state.version_page.install_loader = Some(modal_state);
                 }
             }

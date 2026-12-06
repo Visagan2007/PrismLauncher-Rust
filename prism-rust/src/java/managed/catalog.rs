@@ -8,8 +8,11 @@ use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
-use crate::meta::{MetaIndex, PRISM_META_BASE};
+use crate::meta::MetaIndex;
+#[cfg(not(test))]
+use crate::meta::PRISM_META_BASE;
 use crate::system::http::{self, DynamicClientCache};
+use crate::system::progress::TaskProgress;
 
 const COMPONENT: &str = "net.minecraft.java";
 const INDEX_LIMIT: u64 = 512 * 1024;
@@ -61,20 +64,54 @@ struct RuntimeVersion {
     name: Option<String>,
 }
 
+#[cfg(test)]
+pub(super) fn is_test_loopback(url: &Url) -> bool {
+    url.scheme() == "http"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
+#[cfg(test)]
 pub(super) fn discover(
     major: u32,
     requested_name: Option<&str>,
     cancelled: &AtomicBool,
 ) -> Result<RuntimeRelease> {
-    check_cancelled(cancelled)?;
+    discover_with_progress(major, requested_name, cancelled, None)
+}
+
+pub(super) fn discover_with_progress(
+    major: u32,
+    requested_name: Option<&str>,
+    cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<RuntimeRelease> {
+    check_cancelled(cancelled, progress)?;
     ensure!(
         requested_name.is_none_or(valid_runtime_name),
         "Invalid Mojang Java component name"
     );
     let client = metadata_client()?;
-    let root = Url::parse(PRISM_META_BASE)?.join(&format!("{COMPONENT}/"))?;
-    let index = read_metadata(&client, &root.join("index.json")?, INDEX_LIMIT, cancelled)
-        .context("Download the Prism Java runtime index")?;
+    let root = {
+        #[cfg(test)]
+        {
+            Url::parse(&crate::build_config::endpoints::meta_base())?
+        }
+        #[cfg(not(test))]
+        {
+            Url::parse(PRISM_META_BASE)?
+        }
+    }
+    .join(&format!("{COMPONENT}/"))?;
+    let index = read_metadata(
+        &client,
+        &root.join("index.json")?,
+        INDEX_LIMIT,
+        cancelled,
+        progress,
+    )
+    .context("Download the Prism Java runtime index")?;
     let component = format!("java{major}");
     let digest = component_digest(&index, &component)?;
     let bytes = read_metadata(
@@ -82,19 +119,30 @@ pub(super) fn discover(
         &root.join(&format!("{component}.json"))?,
         COMPONENT_LIMIT,
         cancelled,
+        progress,
     )
     .with_context(|| format!("Download the Prism Java {major} component"))?;
     select_runtime(major, &component, &digest, &bytes, requested_name)
 }
 
+#[cfg(test)]
 pub(super) fn read_manifest(release: &RuntimeRelease, cancelled: &AtomicBool) -> Result<Vec<u8>> {
-    check_cancelled(cancelled)?;
+    read_manifest_with_progress(release, cancelled, None)
+}
+
+pub(super) fn read_manifest_with_progress(
+    release: &RuntimeRelease,
+    cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<Vec<u8>> {
+    check_cancelled(cancelled, progress)?;
     let client = metadata_client()?;
     let bytes = read_metadata(
         &client,
         &release.manifest_url,
         MANIFEST_LIMIT,
         cancelled,
+        progress,
     )
     .with_context(|| format!("Download the Mojang {} runtime manifest", release.name))?;
     verify_manifest(release, &bytes)?;
@@ -191,8 +239,13 @@ fn select_runtime(
     ))?;
     let manifest_url = Url::parse(&record.url)
         .map_err(|_| anyhow::anyhow!("Invalid Mojang runtime manifest URL"))?;
+    #[cfg(test)]
+    let loopback_manifest = is_test_loopback(&manifest_url)
+        && manifest_url.path() == format!("/v1/packages/{manifest_sha1}/manifest.json");
+    #[cfg(not(test))]
+    let loopback_manifest = false;
     ensure!(
-        manifest_url == expected_url,
+        manifest_url == expected_url || loopback_manifest,
         "Mojang runtime manifest URL does not match its content-addressed package"
     );
     Ok(RuntimeRelease {
@@ -231,8 +284,12 @@ fn verify_manifest(release: &RuntimeRelease, bytes: &[u8]) -> Result<()> {
 fn metadata_client() -> Result<Arc<Client>> {
     static CLIENT: DynamicClientCache = DynamicClientCache::new();
     CLIENT.get_or_init(|| {
-        http::client_builder(http::configured_timeout().max(Duration::from_secs(20)))?
-            .https_only(true)
+        #[cfg(not(test))]
+        let builder = http::client_builder(http::configured_timeout().max(Duration::from_secs(20)))?
+            .https_only(true);
+        #[cfg(test)]
+        let builder = http::client_builder(http::configured_timeout().max(Duration::from_secs(20)))?;
+        builder
             .redirect(Policy::none())
             .build()
             .context("Initialize managed Java metadata downloads")
@@ -244,25 +301,34 @@ fn read_metadata(
     url: &Url,
     limit: u64,
     cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<Vec<u8>> {
-    check_cancelled(cancelled)?;
+    check_cancelled(cancelled, progress)?;
     let response = client
         .get(url.clone())
         .send()
         .map_err(reqwest::Error::without_url)
         .context("Request managed Java metadata")?;
+    check_cancelled(cancelled, progress)?;
     ensure!(
         response.status().is_success(),
         "Managed Java metadata server returned HTTP {}",
         response.status()
     );
-    crate::system::http::read_limited_bytes(response, limit, Some(cancelled))
-        .context("Read managed Java metadata")
+    let active_cancel = if cancelled.load(Ordering::Relaxed) {
+        cancelled
+    } else {
+        progress.map_or(cancelled, |p| p.cancelled_flag())
+    };
+    let bytes = crate::system::http::read_limited_bytes(response, limit, Some(active_cancel))
+        .context("Read managed Java metadata")?;
+    check_cancelled(cancelled, progress)?;
+    Ok(bytes)
 }
 
-fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+fn check_cancelled(cancelled: &AtomicBool, progress: Option<&Arc<TaskProgress>>) -> Result<()> {
     ensure!(
-        !cancelled.load(Ordering::Relaxed),
+        !cancelled.load(Ordering::Relaxed) && !progress.is_some_and(|p| p.is_cancelled()),
         "Java installation cancelled"
     );
     Ok(())

@@ -1,10 +1,24 @@
+use std::sync::Arc;
+
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Ui};
+use egui::cache::{ComputerMut, FrameCache};
 
 use super::parser::parse;
 use super::{Block, ImageStatus, InlineSpan, get_or_load_image};
 
+#[derive(Default)]
+struct ParseRichText;
+
+impl ComputerMut<&str, Arc<[Block]>> for ParseRichText {
+    fn compute(&mut self, input: &str) -> Arc<[Block]> {
+        parse(input).into()
+    }
+}
+
 pub fn render(ui: &mut Ui, input: &str) {
-    let blocks = parse(input);
+    let blocks = ui.ctx().memory_mut(|memory| {
+        memory.caches.cache::<FrameCache<Arc<[Block]>, ParseRichText>>().get(input)
+    });
     render_blocks(ui, &blocks);
 }
 
@@ -26,7 +40,7 @@ pub fn render_blocks(ui: &mut Ui, blocks: &[Block]) {
                     let Block::Image { url, .. } = b else {
                         return false;
                     };
-                    match get_or_load_image(ui.ctx(), url) {
+                    match get_or_load_image(ui.ctx(), url, false) {
                         ImageStatus::Ready(tex) => {
                             let sz = tex.size_vec2();
                             sz.y <= 56.0 && sz.x <= avail_w * 0.75
@@ -246,7 +260,10 @@ pub fn render_image(
     if url.trim().is_empty() {
         return;
     }
-    let status = get_or_load_image(ui.ctx(), url);
+    let y = ui.next_widget_position().y;
+    let clip = ui.clip_rect();
+    let visible = y + 30.0 >= clip.top() && y <= clip.bottom() && !ui.is_sizing_pass();
+    let status = get_or_load_image(ui.ctx(), url, visible);
     match status {
         ImageStatus::Ready(texture) => {
             let tex_size = texture.size_vec2();

@@ -168,7 +168,7 @@ impl AtlContentSource {
         }
     }
 
-    fn new(value: &str) -> Result<Self> {
+    pub(crate) fn new(value: &str) -> Result<Self> {
         let mut base = Url::parse(value).context("Invalid ATLauncher content source URL")?;
         ensure!(
             is_web_url(&base) && (base.scheme() == "https" || is_loopback(&base)),
@@ -184,6 +184,10 @@ impl AtlContentSource {
                 .push("");
         }
         Ok(Self { base })
+    }
+
+    pub(crate) fn base_url(&self) -> &Url {
+        &self.base
     }
 
     pub(crate) fn file_url(&self, path: &str) -> Result<Url> {

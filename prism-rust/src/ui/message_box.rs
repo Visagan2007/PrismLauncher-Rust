@@ -898,13 +898,18 @@ pub(in crate::ui) fn show_embedded_message_modal_with_enabled(
         .stroke(modal_stroke)
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::ZERO);
-    let modal_area = egui::Modal::default_area(Id::new(spec.id)).constrain(true);
+    let modal_area = egui::Modal::default_area(Id::new(spec.id))
+        .constrain(true)
+        .interactable(enabled);
 
-    let modal = egui::Modal::new(Id::new(spec.id))
-        .area(modal_area)
-        .backdrop_color(backdrop)
-        .frame(modal_frame)
-        .show(ctx, |ui| {
+    let modal = super::widgets::show_modal_with_enabled(
+        ctx,
+        Id::new(spec.id),
+        modal_area,
+        Some(backdrop),
+        Some(modal_frame),
+        enabled,
+        |ui| {
             if !enabled {
                 ui.disable();
             }

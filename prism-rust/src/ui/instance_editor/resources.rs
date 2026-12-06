@@ -11,14 +11,14 @@ use eframe::egui::{self, Align, Color32, Context, Id, Layout, Sense, Ui, Vec2, p
 use super::resource_browser::{
     BrowserAction, ChangingResource, ProviderTab, ResourceBrowserEvent, ResourceBrowserModal,
     ResourceUpdateCheckEvent, ResourceUpdateDialog, UpdateChannel, UpdateDialogAction,
-    spawn_update_check,
+    spawn_update_check_with_progress,
 };
 use super::state::{CachedResourceTab, EditorTabCaches, RESOURCE_BG_REVALIDATE_AGE, ResourceIconKey};
 use super::widgets;
 use super::{
     Event, Launcher, MessageBoxIcon, MessageBoxResult, MessageBoxSpec, MessageBoxState,
-    MessageButton, MessageButtonRole, contains_ignore_ascii_case, show_embedded_message_modal,
-    trash_display_name,
+    MessageButton, MessageButtonRole, contains_ignore_ascii_case,
+    show_embedded_message_modal_with_enabled, trash_display_name,
 };
 use crate::curseforge::CurseForgeClient;
 use crate::instances::Instance;
@@ -170,6 +170,19 @@ fn resource_icon(
 }
 
 impl ResourcesPageState {
+    pub(in crate::ui) fn has_modal(&self) -> bool {
+        self.confirm_remove.is_some()
+            || self.confirm_dependencies.is_some()
+            || self.confirm_toggle.is_some()
+            || self.confirm_reset_meta.is_some()
+            || self.confirm_missing_loader.is_some()
+            || self.confirm_update.is_some()
+            || self.confirm_change_version.is_some()
+            || self.export_dialog.is_some()
+            || self.info_popup.is_some()
+            || self.full_text_popup.is_some()
+    }
+
     pub(in crate::ui) fn invalidate(&mut self) {
         if let Some(key) = self.cached_key.clone() {
             self.dirty_keys.insert(key);
@@ -902,11 +915,10 @@ impl Launcher {
             picked
         };
         let draw_folder_actions = |ui: &mut Ui, width| {
-            let mut action = draw_button(ui, width, "View Folder", true).then_some(ResourceAction::ViewFolder);
-            if kind.is_mod_like() && draw_button(ui, width, "View Configs", true) {
-                action = Some(ResourceAction::ViewConfigs);
-            }
-            action
+            let view_folder = draw_button(ui, width, "View Folder", true).then_some(ResourceAction::ViewFolder);
+            let view_configs = (kind.is_mod_like() && draw_button(ui, width, "View Configs", true))
+                .then_some(ResourceAction::ViewConfigs);
+            view_configs.or(view_folder)
         };
 
         let mut pending_action: Option<ResourceAction> = None;
@@ -917,7 +929,10 @@ impl Launcher {
         let mut table_drop_rect = None;
 
         // Keyboard shortcuts: Delete -> Remove, '+' -> Add File (when search lacks focus)
-        if !ui.ctx().wants_keyboard_input() {
+        let has_modal = self.resource_browser.is_some()
+            || self.resource_update_dialog.is_some()
+            || self.editor_page_state.resource_page.has_modal();
+        if ui.is_enabled() && !has_modal && !ui.ctx().wants_keyboard_input() {
             if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) && has_sel {
                 pending_action = Some(ResourceAction::Remove);
             } else if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)) {
@@ -1262,7 +1277,7 @@ impl Launcher {
 
         });
 
-        if let Some(rect) = table_drop_rect && !ui.is_sizing_pass() {
+        if ui.is_enabled() && !has_modal && let Some(rect) = table_drop_rect && !ui.is_sizing_pass() {
             let dropped = ui.ctx().input(|input| {
                 if input.pointer.hover_pos().is_none_or(|pos| rect.contains(pos)) {
                     input.raw.dropped_files.iter().filter_map(|file| file.path.clone()).collect::<Vec<_>>()
@@ -1389,7 +1404,7 @@ impl Launcher {
             );
         }
 
-        self.render_resource_modals(ui.ctx(), instance);
+        self.render_resource_modals(ui.ctx(), instance, ui.is_enabled());
     }
 
     fn invalidate_resource_folder(&mut self, folder: &Path, kind: ResourceKind) {
@@ -1485,7 +1500,7 @@ impl Launcher {
                     if tab.symlink_paths.contains(path) {
                         let mut syms = (*tab.symlink_paths).clone();
                         syms.remove(path);
-                        syms.insert(new_path.clone());
+                        syms.insert(new_path);
                         tab.symlink_paths = Arc::new(syms);
                     }
                     tab.last_parsed_count = 0;
@@ -1551,14 +1566,7 @@ impl Launcher {
     ) {
         let is_running = self.is_instance_running(instance);
         let loaders = self.instance_loaders_for_mods(instance);
-        let flame_client = self
-            .preferences
-            .flame_key_override
-            .trim()
-            .is_empty()
-            .then(CurseForgeClient::from_config)
-            .unwrap_or_else(|| CurseForgeClient::new(self.preferences.flame_key_override.trim()))
-            .ok();
+        let flame_client = self.curseforge_client().ok();
 
         match action {
             ResourceAction::Download => {
@@ -1818,6 +1826,18 @@ impl Launcher {
         ctx: &Context,
         event: ResourceBrowserEvent,
     ) {
+        let finishes_progress = self
+            .resource_browser
+            .as_ref()
+            .is_some_and(|browser| browser.finishes_active_progress(&event));
+        let aborted = finishes_progress
+            && self
+                .active_progress
+                .as_ref()
+                .is_some_and(|state| state.progress.is_cancelled());
+        if finishes_progress {
+            self.clear_active_progress();
+        }
         let Some(browser) = &mut self.resource_browser else {
             return;
         };
@@ -1856,13 +1876,19 @@ impl Launcher {
                     }
                     self.flash = format!("Downloaded {} resource(s).", report.installed);
                 }
+                Err(_) if aborted => {
+                    self.flash = "Download aborted.".into();
+                }
                 Err(err) => self.show_error(err),
             }
         }
     }
 
     pub(in crate::ui) fn receive_resource_update_event(&mut self, event: ResourceUpdateCheckEvent) {
-        let ResourceUpdateCheckEvent::Completed(id, mut report) = event;
+        let (id, report_opt) = match event {
+            ResourceUpdateCheckEvent::Completed(id, report) => (id, Some(report)),
+            ResourceUpdateCheckEvent::Cancelled(id) => (id, None),
+        };
         let expected = self
             .editor_page_state
             .resource_page
@@ -1873,7 +1899,21 @@ impl Launcher {
             return;
         }
         self.editor_page_state.resource_page.update_check_request = None;
+        let aborted = self
+            .active_progress
+            .as_ref()
+            .is_some_and(|state| state.progress.is_cancelled());
+        self.clear_active_progress();
         self.flash.clear();
+
+        if aborted {
+            self.flash = "Update check aborted.".into();
+            return;
+        }
+        let Some(mut report) = report_opt else {
+            self.flash = "Update check aborted.".into();
+            return;
+        };
 
         let warnings = std::mem::take(&mut report.warnings);
         if report.updates.is_empty() && report.failed_checks.is_empty() {
@@ -1914,6 +1954,11 @@ impl Launcher {
     }
 
     pub(in crate::ui) fn receive_resource_update_applied(&mut self, result: Result<(String, Vec<String>)>) {
+        let aborted = self
+            .active_progress
+            .as_ref()
+            .is_some_and(|state| state.progress.is_cancelled());
+        self.clear_active_progress();
         self.resource_update_dialog = None;
         self.invalidate_active_resource_folder();
         self.reload();
@@ -1928,12 +1973,15 @@ impl Launcher {
                     ));
                 }
             }
+            Err(_) if aborted => {
+                self.flash = "Update aborted.".into();
+            }
             Err(err) => self.show_error(err),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start_resource_update_check(
+    pub(in crate::ui) fn start_resource_update_check(
         &mut self,
         ctx: &Context,
         instance: &Instance,
@@ -1956,7 +2004,9 @@ impl Launcher {
         self.editor_page_state.resource_page.update_check_request =
             Some((req_id, folder.to_path_buf(), kind));
         self.flash = "Checking for updates…".into();
-        spawn_update_check(
+        let progress = self.begin_active_progress(ctx, "Please wait...", "Checking for updates...");
+        progress.set_abortable(true, true);
+        spawn_update_check_with_progress(
             ctx,
             &self.tx,
             req_id,
@@ -1970,6 +2020,7 @@ impl Launcher {
             channel,
             include_deps,
             flame_client,
+            Some(progress),
         );
     }
 
@@ -2033,7 +2084,7 @@ impl Launcher {
         );
     }
 
-    fn render_resource_modals(&mut self, ctx: &Context, instance: &Instance) {
+    fn render_resource_modals(&mut self, ctx: &Context, instance: &Instance, parent_enabled: bool) {
         if let Some(mut pending) = self.editor_page_state.resource_page.confirm_dependencies.take() {
             let mut enable_lines = Vec::new();
             let mut disable_lines = Vec::new();
@@ -2077,12 +2128,13 @@ impl Launcher {
                 .with_default("no")
                 .with_details(details)
                 .with_min_width(480.0);
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut pending.msg_state,
+                parent_enabled,
             ) {
                 MessageBoxResult::Pending => {
                     self.editor_page_state.resource_page.confirm_dependencies = Some(pending);
@@ -2112,12 +2164,13 @@ impl Launcher {
             )
             .with_buttons([MessageButton::yes(), MessageButton::no()])
             .with_default("no");
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                parent_enabled,
             ) {
                 MessageBoxResult::Pending => {
                     self.editor_page_state.resource_page.confirm_toggle =
@@ -2134,13 +2187,17 @@ impl Launcher {
 
         // 1. Download / Change Version browser modal
         if let Some(mut browser) = self.resource_browser.take() {
-            let action = browser.show(
+            let action = browser.show_with_enabled(
                 ctx,
                 &self.tx,
                 &mut self.artwork,
                 &self.store.root,
                 self.preferences.mod_dependencies_disabled,
+                parent_enabled,
             );
+            if let Some(progress) = browser.take_pending_progress() {
+                self.attach_active_progress(ctx, progress);
+            }
             if matches!(action, BrowserAction::KeepOpen) {
                 self.resource_browser = Some(browser);
             }
@@ -2148,15 +2205,18 @@ impl Launcher {
 
         // 2. ResourceUpdateDialog
         if let Some(mut upd_dlg) = self.resource_update_dialog.take() {
-            let flame_client = self
-                .preferences
-                .flame_key_override
-                .trim()
-                .is_empty()
-                .then(CurseForgeClient::from_config)
-                .unwrap_or_else(|| CurseForgeClient::new(self.preferences.flame_key_override.trim()))
-                .ok();
-            let act = upd_dlg.show(ctx, &mut self.artwork, &self.store.root, &self.tx, flame_client);
+            let flame_client = self.curseforge_client().ok();
+            let act = upd_dlg.show_with_enabled(
+                ctx,
+                &mut self.artwork,
+                &self.store.root,
+                &self.tx,
+                flame_client,
+                parent_enabled,
+            );
+            if let Some(progress) = upd_dlg.take_pending_progress() {
+                self.attach_active_progress(ctx, progress);
+            }
             match act {
                 UpdateDialogAction::KeepOpen => {
                     self.resource_update_dialog = Some(upd_dlg);
@@ -2214,12 +2274,13 @@ impl Launcher {
                 .with_default("cancel")
                 .with_details(details.join("\n")),
             };
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut modal_state.msg_state,
+                parent_enabled,
             ) {
                 MessageBoxResult::Pending => {
                     self.editor_page_state.resource_page.confirm_remove = Some(modal_state);
@@ -2280,12 +2341,13 @@ impl Launcher {
             )
             .with_buttons([MessageButton::yes(), MessageButton::no()])
             .with_default("no");
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                parent_enabled,
             ) {
                 MessageBoxResult::Pending => {
                     self.editor_page_state.resource_page.confirm_reset_meta =
@@ -2316,12 +2378,13 @@ impl Launcher {
             )
             .with_buttons([MessageButton::yes(), MessageButton::no()])
             .with_default("yes");
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                parent_enabled,
             ) {
                 MessageBoxResult::Pending => {
                     self.editor_page_state.resource_page.confirm_missing_loader =
@@ -2336,7 +2399,13 @@ impl Launcher {
         // Keep Version's InstallLoader modal functional even from Mods tab
         if self.editor_page_state.version_page.install_loader.is_some() {
             let comps = load_instance_components(instance).unwrap_or_default();
-            self.render_version_subdialogs(ctx, instance, &comps, &instance.version);
+            self.render_version_subdialogs_with_enabled(
+                ctx,
+                instance,
+                &comps,
+                &instance.version,
+                parent_enabled,
+            );
         }
 
         // 5b. Confirm Update while game is running
@@ -2348,12 +2417,13 @@ impl Launcher {
             )
             .with_buttons([MessageButton::yes(), MessageButton::no()])
             .with_default("no");
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut pending.msg_state,
+                parent_enabled,
             ) {
                 MessageBoxResult::Pending => {
                     self.editor_page_state.resource_page.confirm_update = Some(pending);
@@ -2390,12 +2460,13 @@ impl Launcher {
             )
             .with_buttons([MessageButton::yes(), MessageButton::no()])
             .with_default("no");
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut pending.msg_state,
+                parent_enabled,
             ) {
                 MessageBoxResult::Pending => {
                     self.editor_page_state.resource_page.confirm_change_version = Some(pending);
@@ -2418,7 +2489,18 @@ impl Launcher {
         // 6. Export To Mod List dialog (`ExportToModListDialog`)
         if let Some(mut exp) = self.editor_page_state.resource_page.export_dialog.take() {
             let mut keep = true;
-            let modal = egui::Modal::new(Id::new("export_mod_list_modal")).show(ctx, |ui| {
+            let modal_id = Id::new("export_mod_list_modal");
+            let modal = widgets::show_modal_with_enabled(
+                ctx,
+                modal_id,
+                egui::Modal::default_area(modal_id).interactable(parent_enabled),
+                None,
+                None,
+                parent_enabled,
+                |ui| {
+                if !parent_enabled {
+                    ui.disable();
+                }
                 ui.set_width(600.0);
                 ui.heading("Export Pack to ModList");
                 ui.separator();
@@ -2524,7 +2606,7 @@ impl Launcher {
                     });
                 });
             });
-            if keep && !widgets::dialog_escape(ctx, &modal) {
+            if keep && !(parent_enabled && widgets::dialog_escape(ctx, &modal)) {
                 self.editor_page_state.resource_page.export_dialog = Some(exp);
             }
         }
@@ -2539,12 +2621,13 @@ impl Launcher {
             )
             .with_buttons([MessageButton::ok()])
             .with_default("ok");
-            if show_embedded_message_modal(
+            if show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut popup.state,
+                parent_enabled,
             ) == MessageBoxResult::Pending
             {
                 self.editor_page_state.resource_page.info_popup = Some(popup);
@@ -2568,12 +2651,13 @@ impl Launcher {
             )])
             .with_default("close")
             .with_min_width(480.0);
-            if show_embedded_message_modal(
+            if show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                parent_enabled,
             ) == MessageBoxResult::Pending
             {
                 self.editor_page_state.resource_page.full_text_popup = Some((full, msg_state));
@@ -3257,13 +3341,13 @@ mod tests {
         };
 
         render(&mut launcher, &mut page);
-        let mods_key = (mods_dir.clone(), ResourceKind::Mods);
+        let mods_key = (mods_dir, ResourceKind::Mods);
         assert_eq!(launcher.editor_tab_caches.resources.get(&mods_key).unwrap().last_parsed_count, 1);
         assert_eq!(launcher.editor_tab_caches.resource_icons.len(), 1);
 
         page = crate::ui::instance_editor::EditPage::ResourcePacks;
         render(&mut launcher, &mut page);
-        let rp_key = (rp_dir.clone(), ResourceKind::ResourcePacks);
+        let rp_key = (rp_dir, ResourceKind::ResourcePacks);
         assert!(launcher.editor_tab_caches.resources.contains_key(&mods_key));
         assert!(launcher.editor_tab_caches.resources.contains_key(&rp_key));
 

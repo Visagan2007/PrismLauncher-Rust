@@ -15,6 +15,7 @@ use eframe::egui;
 use super::browser_ui::IconCache;
 
 pub(crate) const MAX_RICH_TEXT_IMAGES: usize = 128;
+const MAX_RICH_TEXT_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_WORKERS: usize = 6;
 const MAX_IMAGE_SIDE: u32 = 1_200;
 const MAX_RASTER_INPUT_SIDE: u32 = 16_384;
@@ -56,11 +57,13 @@ pub enum ImageStatus {
 struct CachedImage {
     status: ImageStatus,
     retry_after: Option<Instant>,
+    bytes: usize,
 }
 
 /// Bounded LRU cache for rich-text remote image textures and load states.
 pub(crate) struct LruImageCache {
     inner: IconCache<String, CachedImage>,
+    bytes: usize,
 }
 
 impl Default for LruImageCache {
@@ -74,6 +77,7 @@ impl LruImageCache {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             inner: IconCache::new(capacity),
+            bytes: 0,
         }
     }
 
@@ -94,7 +98,9 @@ impl LruImageCache {
     }
 
     pub(crate) fn remove(&mut self, url: &str) -> Option<ImageStatus> {
-        self.inner.remove(url).map(|entry| entry.status)
+        let entry = self.inner.remove(url)?;
+        self.bytes -= entry.bytes;
+        Some(entry.status)
     }
 
     /// Inserts or updates `url` while enforcing `len() <= capacity`, evicting
@@ -104,18 +110,41 @@ impl LruImageCache {
     }
 
     fn insert_at(&mut self, url: String, status: ImageStatus, now: Instant) -> Option<ImageStatus> {
-        if self.inner.capacity() > 0 && !self.inner.contains_key(&url) {
-            while self.len() >= self.inner.capacity() {
-                if !self
-                    .inner
-                    .evict_oldest(|entry| matches!(entry.status, ImageStatus::Loading))
-                {
-                    break;
+        if self.inner.capacity() == 0 {
+            return None;
+        }
+        let (status, bytes) = match status {
+            ImageStatus::Ready(texture) => {
+                let bytes = texture.byte_size();
+                if bytes <= MAX_RICH_TEXT_IMAGE_BYTES {
+                    (ImageStatus::Ready(texture), bytes)
+                } else {
+                    (ImageStatus::Failed, 0)
                 }
             }
+            status => (status, 0),
+        };
+        let old = self.remove(&url);
+        loop {
+            let over_size = self.bytes + bytes > MAX_RICH_TEXT_IMAGE_BYTES;
+            if !over_size && self.len() < self.inner.capacity() {
+                break;
+            }
+            let Some(evicted) = self.inner.remove_oldest(|entry| {
+                if over_size {
+                    entry.bytes == 0
+                } else {
+                    matches!(entry.status, ImageStatus::Loading)
+                }
+            }) else {
+                break;
+            };
+            self.bytes -= evicted.bytes;
         }
         let retry_after = matches!(status, ImageStatus::Failed).then(|| now + FAILED_IMAGE_RETRY);
-        self.inner.insert(url, CachedImage { status, retry_after }).map(|entry| entry.status)
+        self.inner.insert(url, CachedImage { status, retry_after, bytes });
+        self.bytes += bytes;
+        old
     }
 }
 
@@ -153,8 +182,11 @@ fn image_cache() -> &'static Mutex<LruImageCache> {
     IMAGE_CACHE.get_or_init(|| Mutex::new(LruImageCache::default()))
 }
 
-pub fn get_or_load_image(ctx: &egui::Context, url: &str) -> ImageStatus {
+fn get_or_load_image(ctx: &egui::Context, url: &str, visible: bool) -> ImageStatus {
     let mut cache = image_cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !visible {
+        return cache.inner.peek(url).map_or(ImageStatus::Loading, |entry| entry.status.clone());
+    }
     if let Some(status) = cache.get(url) {
         return status.clone();
     }

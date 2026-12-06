@@ -173,18 +173,29 @@ impl ManifestDownload {
         let sha1 = raw.sha1.to_ascii_lowercase();
         let url = Url::parse(&raw.url)
             .with_context(|| format!("Invalid download URL for managed Java file {name:?}"))?;
+        #[cfg(test)]
+        let loopback_download = super::catalog::is_test_loopback(&url)
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url
+                .path()
+                .strip_prefix(&format!("/v1/objects/{sha1}/"))
+                .is_some_and(|suffix| !suffix.is_empty());
+        #[cfg(not(test))]
+        let loopback_download = false;
         ensure!(
-            url.scheme() == "https"
-                && url.host_str() == Some("piston-data.mojang.com")
-                && url.port_or_known_default() == Some(443)
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-                && url
-                    .path()
-                    .strip_prefix(&format!("/v1/objects/{sha1}/"))
-                    .is_some_and(|suffix| !suffix.is_empty()),
+            loopback_download
+                || (url.scheme() == "https"
+                    && url.host_str() == Some("piston-data.mojang.com")
+                    && url.port_or_known_default() == Some(443)
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && url
+                        .path()
+                        .strip_prefix(&format!("/v1/objects/{sha1}/"))
+                        .is_some_and(|suffix| !suffix.is_empty())),
             "Invalid download URL for managed Java file {name:?}"
         );
         ensure!(

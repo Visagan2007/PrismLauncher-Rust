@@ -10,7 +10,7 @@ use super::managed_pack::plain_html;
 use super::modpack_browser::{Request, spawn_request};
 use super::{
     Artwork, Event, MessageBoxResult, MessageBoxSpec, MessageBoxState, MessageButton, Result, Ui,
-    egui, mpsc, show_embedded_message_modal,
+    egui, mpsc, show_embedded_message_modal_with_enabled,
 };
 
 pub(super) enum LegacyFtbBrowserEvent {
@@ -102,6 +102,21 @@ impl LegacyFtbBrowser {
     pub(super) fn seed_loading_for_test(&mut self) {
         self.catalog = Request::Loading(999);
         self.saved_codes_loaded = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_private_pack_for_test(&mut self, code: &str) {
+        self.catalog = Request::Ready(LegacyFtbLists {
+            public: Vec::new(),
+            third_party: Vec::new(),
+        });
+        self.active = LegacyFtbKind::Private;
+        self.saved_codes_loaded = true;
+        self.private_requests
+            .insert(code.to_owned(), Request::Ready(()));
+        let pack = tests::fixture_pack(code);
+        self.selected = Some(SelectedPack::new(&pack));
+        self.private_packs = vec![pack];
     }
 
     pub(super) fn apply_event(&mut self, event: LegacyFtbBrowserEvent, ctx: &egui::Context) {
@@ -460,13 +475,14 @@ impl LegacyFtbBrowser {
                 });
             }
         });
-        let failed = self
+        let mut retry_code: Option<String> = None;
+        let mut remove_code: Option<String> = None;
+        for (index, (code, _)) in self
             .private_requests
             .iter()
             .filter(|(_, request)| matches!(request, Request::Failed(_)))
-            .map(|(code, _)| code.clone())
-            .collect::<Vec<_>>();
-        for (index, code) in failed.into_iter().enumerate() {
+            .enumerate()
+        {
             ui.push_id(index, |ui| {
                 ui.horizontal(|ui| {
                     ui.colored_label(
@@ -474,17 +490,23 @@ impl LegacyFtbBrowser {
                         "Failed to download private pack information.",
                     );
                     if ui.button("Retry").clicked() {
-                        self.fetch_private(ui.ctx(), tx, code.clone());
+                        retry_code = Some(code.clone());
                     }
                     if ui.button("Remove code").clicked() {
-                        self.private_action_error = None;
-                        self.private_dialog = Some(PrivateDialog::Remove {
-                            code,
-                            pack_name: None,
-                            msg_state: MessageBoxState::default(),
-                        });
+                        remove_code = Some(code.clone());
                     }
                 })
+            });
+        }
+        if let Some(code) = retry_code {
+            self.fetch_private(ui.ctx(), tx, code);
+        }
+        if let Some(code) = remove_code {
+            self.private_action_error = None;
+            self.private_dialog = Some(PrivateDialog::Remove {
+                code,
+                pack_name: None,
+                msg_state: MessageBoxState::default(),
             });
         }
     }
@@ -499,6 +521,7 @@ impl LegacyFtbBrowser {
         let Some(mut dialog) = self.private_dialog.take() else {
             return;
         };
+        let parent_enabled = ui.is_enabled();
         match &mut dialog {
             PrivateDialog::Remove {
                 code,
@@ -518,7 +541,14 @@ impl LegacyFtbBrowser {
                 )
                 .with_buttons([MessageButton::yes(), MessageButton::no()])
                 .with_default("no");
-                match show_embedded_message_modal(ui.ctx(), artwork, root, &spec, msg_state) {
+                match show_embedded_message_modal_with_enabled(
+                    ui.ctx(),
+                    artwork,
+                    root,
+                    &spec,
+                    msg_state,
+                    parent_enabled,
+                ) {
                     MessageBoxResult::Pending => {
                         self.private_dialog = Some(dialog);
                     }
@@ -533,14 +563,24 @@ impl LegacyFtbBrowser {
                 }
             }
             PrivateDialog::Add(code) => {
-                let modal = egui::Modal::new(egui::Id::new("legacy_ftb_private_code")).show(
+                let modal_id = egui::Id::new("legacy_ftb_private_code");
+                let modal = super::widgets::show_modal_with_enabled(
                     ui.ctx(),
+                    modal_id,
+                    egui::Modal::default_area(modal_id).interactable(parent_enabled),
+                    None,
+                    None,
+                    parent_enabled,
                     |ui| {
+                        if !parent_enabled {
+                            ui.disable();
+                        }
                         ui.heading("Add FTB pack");
                         ui.label("Enter pack code:");
                         let response = ui.add(egui::TextEdit::singleline(code).password(true));
                         let can_accept = !code.trim().is_empty();
-                        let enter = response.lost_focus()
+                        let enter = parent_enabled
+                            && response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter));
                         if let Some(error) = &self.private_action_error {
                             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -556,7 +596,7 @@ impl LegacyFtbBrowser {
                     },
                 );
                 let (accept, cancel) = modal.inner;
-                if accept {
+                if parent_enabled && accept {
                     let result = match &dialog {
                         PrivateDialog::Add(code) => self.add_code(ui.ctx(), tx, root, code.trim()),
                         PrivateDialog::Remove { .. } => unreachable!(),
@@ -565,7 +605,9 @@ impl LegacyFtbBrowser {
                     if self.private_action_error.is_some() {
                         self.private_dialog = Some(dialog);
                     }
-                } else if !cancel && !modal.should_close() {
+                } else if !(parent_enabled
+                    && (cancel || super::widgets::dialog_escape(ui.ctx(), &modal)))
+                {
                     self.private_dialog = Some(dialog);
                 } else {
                     self.private_action_error = None;
@@ -863,7 +905,7 @@ mod tests {
         Ok(())
     }
 
-    fn fixture_pack(code: &str) -> LegacyFtbPack {
+    pub(super) fn fixture_pack(code: &str) -> LegacyFtbPack {
         LegacyFtbPack {
             name: "Fixture pack".into(),
             description: "Example".into(),

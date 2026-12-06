@@ -6,13 +6,18 @@ use reqwest::{
 };
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+#[cfg(test)]
+use std::io::Read;
+use std::io::{self, Seek, Write};
 use std::path::Path;
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering as AtomicOrdering},
 };
 use std::time::Duration;
+
+use crate::system::http;
+use crate::system::progress::{TaskProgress, truncate_url_human_friendly};
 
 fn cdn_base() -> String {
     crate::build_config::endpoints::ftb_legacy_cdn()
@@ -316,75 +321,114 @@ fn archive_from(base: &Url, pack: &LegacyFtbPack, version: &str) -> Result<Url> 
     )
 }
 
-pub(crate) fn download_archive(
+struct LegacyFtbProgressWriter<W, F> {
+    inner: W,
+    written: u64,
+    total: u64,
+    on_progress: F,
+}
+
+impl<W: Write, F: FnMut(u64, u64)> Write for LegacyFtbProgressWriter<W, F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(count as u64);
+        (self.on_progress)(self.written, self.total);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub(crate) fn download_archive_with_progress(
     pack: &LegacyFtbPack,
     version: &str,
     cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
     on_progress: impl FnMut(u64, u64),
 ) -> Result<File> {
     let base = Url::parse(&cdn_base())?;
     let url = archive_from(&base, pack, version)?;
-    download_from(&client(&base)?, url, cancelled, on_progress)
+    download_from_with_progress(&client(&base)?, url, cancelled, progress, on_progress)
 }
 
+#[cfg(test)]
 fn download_from(
     client: &Client,
     url: Url,
     cancelled: &AtomicBool,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<File> {
+    download_from_with_progress(client, url, cancelled, None, on_progress)
+}
+
+fn download_from_with_progress(
+    client: &Client,
+    url: Url,
+    cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<File> {
     let check_cancelled = || {
         ensure!(
-            !cancelled.load(AtomicOrdering::Relaxed),
+            !cancelled.load(AtomicOrdering::Relaxed)
+                && !progress.is_some_and(|p| p.is_cancelled()),
             "FTB Legacy archive download cancelled"
         );
         Ok(())
     };
     check_cancelled()?;
-    let mut response = send(
-        client,
-        url,
-        "Download FTB Legacy archive",
-        Duration::from_secs(300),
-    )?;
-    const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-    let expected_size = response.content_length();
-    ensure!(
-        expected_size.is_none_or(|expected| expected <= MAX_ARCHIVE_BYTES),
-        "FTB Legacy archive exceeds the {MAX_ARCHIVE_BYTES}-byte size limit"
-    );
-    let mut file = tempfile::tempfile().context("Stage FTB Legacy archive")?;
-    let mut buffer = [0; 64 * 1024];
-    let mut size = 0_u64;
-    loop {
-        check_cancelled()?;
-        on_progress(size, expected_size.unwrap_or(0));
-        let count = match response.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => anyhow::bail!("Could not read the FTB Legacy archive response"),
-        };
-        size = size
-            .checked_add(count as u64)
-            .context("FTB Legacy archive size overflow")?;
+    let step = progress.map(|p| {
+        p.set_status_if_empty("Downloading modpack...");
+        p.begin_step(format!(
+            "Requesting {}",
+            truncate_url_human_friendly(&url, 80, false)
+        ))
+    });
+    let result = (|| -> Result<File> {
+        let response = send(
+            client,
+            url,
+            "Download FTB Legacy archive",
+            None,
+        )?;
+        const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+        let expected_size = response.content_length();
         ensure!(
-            size <= MAX_ARCHIVE_BYTES,
+            expected_size.is_none_or(|expected| expected <= MAX_ARCHIVE_BYTES),
             "FTB Legacy archive exceeds the {MAX_ARCHIVE_BYTES}-byte size limit"
         );
-        ensure!(
-            expected_size.is_none_or(|expected| size <= expected),
-            "FTB Legacy archive exceeds its declared size"
-        );
-        file.write_all(&buffer[..count])?;
+        let mut file = tempfile::tempfile().context("Stage FTB Legacy archive")?;
+        on_progress(0, expected_size.unwrap_or(0));
+        let mut writer = LegacyFtbProgressWriter {
+            inner: http::buffered_download_writer(&mut file, expected_size),
+            written: 0,
+            total: expected_size.unwrap_or(0),
+            on_progress,
+        };
+        let size = http::stream_to_writer(
+            response,
+            &mut writer,
+            MAX_ARCHIVE_BYTES,
+            expected_size,
+            None,
+            Some(cancelled),
+            step.as_ref(),
+        )?;
+        check_cancelled()?;
+        ensure!(size > 0, "FTB Legacy archive download is incomplete");
+        writer.flush().context("Write FTB Legacy archive")?;
+        drop(writer);
+        file.rewind()?;
+        Ok(file)
+    })();
+    match (step, &result) {
+        (Some(step), Ok(_)) => step.finish_ok(),
+        (Some(step), Err(_)) => step.finish_err(),
+        (None, _) => {}
     }
-    check_cancelled()?;
-    ensure!(
-        size > 0 && expected_size.is_none_or(|expected| size == expected),
-        "FTB Legacy archive download is incomplete"
-    );
-    file.rewind()?;
-    Ok(file)
+    result
 }
 
 pub(crate) fn pack_icon(pack: &LegacyFtbPack) -> Result<image::RgbaImage> {
@@ -422,9 +466,7 @@ fn client(base: &Url) -> Result<Client> {
         return Ok(cached.clone());
     }
     let scope = base.clone();
-    let built = crate::system::http::client_builder(
-        crate::system::http::configured_timeout().max(Duration::from_secs(30)),
-    )?
+    let built = http::download_client_builder()?
     .referer(false)
     .redirect(redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() < 5 && allows_redirect(&scope, attempt.url()) {
@@ -448,10 +490,12 @@ fn allows_redirect(base: &Url, url: &Url) -> bool {
         && url.password().is_none()
 }
 
-fn send(client: &Client, url: Url, action: &str, timeout: Duration) -> Result<Response> {
-    let response = client
-        .get(url)
-        .timeout(timeout)
+fn send(client: &Client, url: Url, action: &str, deadline: Option<Duration>) -> Result<Response> {
+    let mut request = client.get(url);
+    if let Some(deadline) = deadline {
+        request = request.timeout(deadline);
+    }
+    let response = request
         .send()
         .map_err(reqwest::Error::without_url)
         .with_context(|| action.to_owned())?;
@@ -469,7 +513,7 @@ fn send(client: &Client, url: Url, action: &str, timeout: Duration) -> Result<Re
 }
 
 fn get_bytes(client: &Client, url: Url, action: &str, limit: u64) -> Result<Vec<u8>> {
-    let response = send(client, url, action, Duration::from_secs(30))?;
+    let response = send(client, url, action, Some(Duration::from_secs(30)))?;
     crate::system::http::read_limited_bytes(response, limit, None)
         .context("Could not read the FTB Legacy response")
 }
@@ -677,6 +721,73 @@ mod tests {
                 .contains("cancelled")
         );
         assert_eq!(requests.join().unwrap().len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn download_from_with_progress_interrupts_mid_stream_on_task_progress_abort() -> Result<()> {
+        use crate::system::progress::TaskStepState;
+        use std::io::BufRead;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = Url::parse(&format!("http://{}/FTB2/", listener.local_addr()?))?;
+        let (abort_tx, abort_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let part1 = vec![b'a'; 2048];
+            let total = part1.len() + 2048;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            stream.write_all(&part1).unwrap();
+            stream.flush().unwrap();
+            let _ = abort_rx.recv_timeout(Duration::from_secs(5));
+            let _ = stream.write_all(&[b'b'; 2048]);
+            let _ = stream.flush();
+        });
+
+        let client = client(&base)?;
+        let url = base.join("modpacks/archive.zip")?;
+        let independent_cancel = AtomicBool::new(false);
+        let progress = TaskProgress::noop();
+        let mut abort_tx = Some(abort_tx);
+        let err = download_from_with_progress(
+            &client,
+            url,
+            &independent_cancel,
+            Some(&progress),
+            |written, _| {
+                if written > 0 {
+                    progress.abort();
+                    if let Some(tx) = abort_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            },
+        )
+        .unwrap_err();
+        server.join().unwrap();
+
+        assert!(!independent_cancel.load(AtomicOrdering::Relaxed));
+        assert!(progress.is_cancelled());
+        assert!(err.to_string().contains("cancelled"));
+        let snap = progress.snapshot();
+        assert_eq!(snap.steps.len(), 1);
+        assert_eq!(snap.steps[0].state, TaskStepState::Failed);
         Ok(())
     }
 

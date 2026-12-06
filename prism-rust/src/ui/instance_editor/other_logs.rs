@@ -384,7 +384,7 @@ impl Launcher {
         );
         if find_fwd || find_back {
             log_view.search.update(lines, 0, &self.editor_other_log_search);
-            if log_view.search.find(find_back) {
+            if log_view.search.find(lines, find_back) {
                 self.editor_other_log_scroll_to_match = true;
                 ui.ctx().request_repaint();
             }
@@ -407,12 +407,13 @@ impl Launcher {
             let spec = MessageBoxSpec::question("confirm_delete_one_log", "Confirm Deletion", body)
                 .with_buttons([MessageButton::yes(), MessageButton::no()])
                 .with_default("no");
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ui.ctx(),
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                ui.is_enabled(),
             ) {
                 MessageBoxResult::Pending => {
                     self.editor_other_log_confirm_delete_one = Some((target, msg_state));
@@ -447,12 +448,13 @@ impl Launcher {
             spec = spec
                 .with_buttons([MessageButton::ok(), MessageButton::cancel()])
                 .with_default("ok");
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ui.ctx(),
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                ui.is_enabled(),
             ) {
                 MessageBoxResult::Pending => {
                     self.editor_other_log_confirm_delete_all = Some((targets, msg_state));

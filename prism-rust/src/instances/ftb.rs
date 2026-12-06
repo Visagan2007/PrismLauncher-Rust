@@ -1,16 +1,15 @@
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{
-    Url,
-    blocking::{Client, Response},
-    redirect::Policy,
-};
+use reqwest::{Url, blocking::Client, redirect::Policy};
 use sha1::{Digest, Sha1};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -21,8 +20,11 @@ use super::{
 use crate::{
     curseforge::{self, FlameFileRef, FlameResolvedFile},
     ftb::{FtbFile, FtbManifest, FtbPack, FtbRelease},
+    system::http::{self, DigestKind, DownloadJobOptions, ExpectedHash, TransferError},
+    system::progress::{TaskProgress, TaskStepHandle},
 };
 
+#[derive(Clone, Copy)]
 pub(crate) enum FtbAsset<'a> {
     Direct(&'a str),
     CurseForge(&'a FlameResolvedFile),
@@ -48,7 +50,11 @@ impl FtbDownloads {
             crate::system::http::configured_timeout().max(Duration::from_secs(300)),
         )?
         .redirect(Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 || !valid_download_url(attempt.url()) {
+            let downgrade = attempt
+                .previous()
+                .last()
+                .is_some_and(|prior| prior.scheme() == "https" && attempt.url().scheme() != "https");
+            if attempt.previous().len() >= 5 || downgrade || !valid_download_url(attempt.url()) {
                 attempt.error("FTB download redirected outside HTTPS")
             } else {
                 attempt.follow()
@@ -58,46 +64,146 @@ impl FtbDownloads {
         Ok(Self { client })
     }
 
-    pub(crate) fn fetch(
+    pub(crate) fn download_for_job(
         &self,
         asset: FtbAsset<'_>,
-        cancelled: Option<&AtomicBool>,
-    ) -> Result<Box<dyn Read>> {
-        check_cancelled(cancelled)?;
+        stage_dir: &Path,
+        expected_size: Option<u64>,
+        expected_sha1: Option<&str>,
+        cancelled: &AtomicBool,
+        step: Option<&TaskStepHandle>,
+    ) -> std::result::Result<tempfile::TempPath, TransferError> {
+        if cancelled.load(Ordering::Relaxed) || step.is_some_and(|s| s.is_cancelled()) {
+            return Err(TransferError::cancelled(None));
+        }
+        let expected_sha1 = expected_sha1.filter(|hash| !hash.is_empty());
         match asset {
-            FtbAsset::Direct(url) => {
-                let url =
-                    Url::parse(url).map_err(|_| anyhow::anyhow!("Invalid FTB download URL"))?;
-                ensure!(
-                    valid_download_url(&url),
-                    "FTB download URL must use HTTPS without credentials"
-                );
+            FtbAsset::Direct(raw_url) => {
+                let url = Url::parse(raw_url)
+                    .map_err(|_| TransferError::new(None, "Invalid FTB download URL"))?;
+                if !valid_download_url(&url) {
+                    return Err(TransferError::new(
+                        Some(&url),
+                        "FTB download URL must use HTTPS without credentials",
+                    ));
+                }
                 let response = self
                     .client
-                    .get(url)
+                    .get(url.clone())
                     .send()
-                    .and_then(Response::error_for_status)
-                    .map_err(reqwest::Error::without_url)
-                    .context("Request FTB pack file")?;
-                Ok(Box::new(response))
+                    .map_err(|err| TransferError::from_reqwest(Some(&url), err))?;
+                let status = response.status();
+                if !status.is_success() {
+                    let retry_after = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        response
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(http::parse_retry_after)
+                    } else {
+                        None
+                    };
+                    return Err(TransferError::from_http_status(Some(&url), status, retry_after));
+                }
+                if let (Some(expected), Some(actual)) = (expected_size, response.content_length())
+                    && actual != expected
+                {
+                    return Err(TransferError::new(
+                        Some(&url),
+                        "FTB file size does not match provider metadata",
+                    ));
+                }
+                let mut file = tempfile::NamedTempFile::new_in(stage_dir)
+                    .map_err(|err| TransferError::from_anyhow(Some(&url), err.into()))?;
+                let expected_hash = expected_sha1.map(|hex| ExpectedHash {
+                    kind: DigestKind::Sha1,
+                    hex,
+                });
+                http::stream_to_file(
+                    response,
+                    &mut file,
+                    1024 * 1024 * 1024,
+                    expected_size,
+                    expected_hash,
+                    Some(cancelled),
+                    step,
+                )
+                .map_err(|err| TransferError::from_anyhow(Some(&url), err))?;
+                if cancelled.load(Ordering::Relaxed) || step.is_some_and(|s| s.is_cancelled()) {
+                    return Err(TransferError::cancelled(Some(&url)));
+                }
+                file.flush()
+                    .map_err(|err| TransferError::from_anyhow(Some(&url), err.into()))?;
+                Ok(file.into_temp_path())
             }
-            FtbAsset::CurseForge(file) => {
-                let no_cancel = AtomicBool::new(false);
-                Ok(Box::new(curseforge::download_file(
-                    file,
-                    cancelled.unwrap_or(&no_cancel),
-                    |_, _| {},
-                )?))
+            FtbAsset::CurseForge(resolved) => {
+                let temp_path =
+                    curseforge::download_file_for_job(resolved, stage_dir, cancelled, step)?;
+                if let Some(expected) = expected_size {
+                    let actual = fs::metadata(&temp_path)
+                        .map_err(|err| TransferError::from_anyhow(None, err.into()))?
+                        .len();
+                    if actual != expected {
+                        return Err(TransferError::new(
+                            None,
+                            "FTB file size does not match provider metadata",
+                        ));
+                    }
+                }
+                if let Some(expected) = expected_sha1
+                    && !resolved
+                        .sha1
+                        .as_deref()
+                        .is_some_and(|cf_sha1| cf_sha1.eq_ignore_ascii_case(expected))
+                {
+                    let mut file = File::open(&temp_path)
+                        .map_err(|err| TransferError::from_anyhow(None, err.into()))?;
+                    let mut hasher = Sha1::new();
+                    let mut buf = [0_u8; 64 * 1024];
+                    loop {
+                        if cancelled.load(Ordering::Relaxed)
+                            || step.is_some_and(|s| s.is_cancelled())
+                        {
+                            return Err(TransferError::cancelled(None));
+                        }
+                        let count = file
+                            .read(&mut buf)
+                            .map_err(|err| TransferError::from_anyhow(None, err.into()))?;
+                        if count == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..count]);
+                    }
+                    if !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected) {
+                        return Err(TransferError::new(
+                            None,
+                            "FTB file checksum does not match provider metadata",
+                        ));
+                    }
+                }
+                Ok(temp_path)
             }
         }
     }
 }
 
+#[cfg(test)]
+fn is_test_loopback(url: &Url) -> bool {
+    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
 fn valid_download_url(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.has_host()
-        && url.username().is_empty()
-        && url.password().is_none()
+    let scheme_ok = {
+        #[cfg(test)]
+        {
+            url.scheme() == "https" || is_test_loopback(url)
+        }
+        #[cfg(not(test))]
+        {
+            url.scheme() == "https"
+        }
+    };
+    scheme_ok && url.has_host() && url.username().is_empty() && url.password().is_none()
 }
 
 pub(crate) fn ftb_curseforge_references(manifest: &FtbManifest) -> Result<Vec<FlameFileRef>> {
@@ -151,6 +257,7 @@ struct PlannedFile<'a> {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) fn install_ftb_pack<R: Read>(
         &self,
         pack: &FtbPack,
@@ -160,7 +267,293 @@ impl Store {
         options: FtbInstallOptions<'_>,
         mut fetch: impl FnMut(FtbAsset<'_>) -> Result<R>,
     ) -> Result<Instance> {
-        check_cancelled(options.cancelled)?;
+        self.install_ftb_pack_inner(
+            pack,
+            release,
+            manifest,
+            resolved,
+            &options,
+            None,
+            &mut |files, game| {
+                let total = files.len();
+                if let Some(progress) = options.on_progress {
+                    progress(0, total);
+                }
+                for (idx, file) in files.into_iter().enumerate() {
+                    check_cancelled(options.cancelled)?;
+                    let destination = game.join(&file.path);
+                    fs::create_dir_all(destination.parent().context("FTB file has no parent")?)?;
+                    let mut output = File::options()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&destination)?;
+                    let mut install = || -> Result<()> {
+                        match file.source {
+                            FileSource::Download(asset) => {
+                                let curse = match &asset {
+                                    FtbAsset::CurseForge(file) => Some(*file),
+                                    _ => None,
+                                };
+                                copy_file(
+                                    fetch(asset)?,
+                                    &mut output,
+                                    file.manifest,
+                                    options.cancelled,
+                                )?;
+                                if let Some(curse) = curse {
+                                    curseforge::verify_file(curse, &mut output, options.cancelled)?;
+                                }
+                            }
+                            FileSource::Manual {
+                                file: metadata,
+                                path,
+                            } => {
+                                validate_flame_file(metadata, path, options.cancelled)?;
+                                copy_file(
+                                    File::open(path)?,
+                                    &mut output,
+                                    file.manifest,
+                                    options.cancelled,
+                                )?;
+                                curseforge::verify_file(metadata, &mut output, options.cancelled)?;
+                            }
+                        }
+                        Ok(())
+                    };
+                    install()
+                        .with_context(|| format!("Install FTB file {}", file.path.display()))?;
+                    if let Some(progress) = options.on_progress {
+                        progress(idx + 1, total);
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_ftb_pack_with_progress(
+        &self,
+        pack: &FtbPack,
+        release: &FtbRelease,
+        manifest: &FtbManifest,
+        resolved: &[FlameResolvedFile],
+        options: FtbInstallOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+        fetch: impl Fn(
+                FtbAsset<'_>,
+                &Path,
+                Option<u64>,
+                Option<&str>,
+                &TaskStepHandle,
+                &AtomicBool,
+            ) -> std::result::Result<tempfile::TempPath, TransferError>
+            + Sync,
+    ) -> Result<Instance> {
+        self.install_ftb_pack_inner(
+            pack,
+            release,
+            manifest,
+            resolved,
+            &options,
+            progress,
+            &mut |files, game| {
+                enum StagedFtbSource {
+                    Downloaded(tempfile::TempPath),
+                    Manual(PathBuf),
+                }
+
+                let total = files.len();
+                if let Some(cb) = options.on_progress {
+                    cb(0, total);
+                }
+                let download_stage = tempfile::tempdir_in(game.parent().unwrap_or(game))?;
+                let slots: Vec<Mutex<Option<StagedFtbSource>>> =
+                    (0..total).map(|_| Mutex::new(None)).collect();
+                let mut remote_indices = Vec::new();
+                let mut manual_indices = Vec::new();
+                for (idx, file) in files.iter().enumerate() {
+                    match file.source {
+                        FileSource::Download(_) => remote_indices.push(idx),
+                        FileSource::Manual { .. } => manual_indices.push(idx),
+                    }
+                }
+                let dummy_cancel = AtomicBool::new(false);
+                let cancel_flag = options
+                    .cancelled
+                    .or_else(|| progress.map(|p| p.cancelled_flag()))
+                    .unwrap_or(&dummy_cancel);
+                let mut done_so_far = if !remote_indices.is_empty() {
+                    if let Some(prog) = progress {
+                        prog.set_status("Downloading mods...");
+                    }
+                    let completed = AtomicUsize::new(0);
+                    let run_job = |tx: Option<std::sync::mpsc::Sender<usize>>| -> Result<()> {
+                        let _tx_guard = tx;
+                        http::run_download_job(
+                            &remote_indices,
+                            DownloadJobOptions::new("Download FTB mods", progress.is_some()),
+                            progress,
+                            cancel_flag,
+                            |&idx| match files[idx].source {
+                                FileSource::Download(FtbAsset::Direct(raw)) => Url::parse(raw).ok(),
+                                FileSource::Download(FtbAsset::CurseForge(cf)) => cf
+                                    .download_url
+                                    .as_deref()
+                                    .and_then(|raw| Url::parse(raw).ok()),
+                                FileSource::Manual { .. } => None,
+                            },
+                            |&idx, step, worker_cancel| {
+                                if worker_cancel.load(Ordering::Relaxed)
+                                    || progress.is_some_and(|p| p.is_cancelled())
+                                {
+                                    return Err(TransferError::cancelled(None));
+                                }
+                                let planned = &files[idx];
+                                let asset = match planned.source {
+                                    FileSource::Download(a) => a,
+                                    FileSource::Manual { .. } => unreachable!(),
+                                };
+                                let expected_sha1 = (!planned.manifest.sha1.is_empty())
+                                    .then_some(planned.manifest.sha1.as_str());
+                                let temp_path = fetch(
+                                    asset,
+                                    download_stage.path(),
+                                    planned.manifest.size,
+                                    expected_sha1,
+                                    step,
+                                    worker_cancel,
+                                )?;
+                                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(StagedFtbSource::Downloaded(temp_path));
+                                let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                                if let Some(sender) = _tx_guard.as_ref() {
+                                    let _ = sender.send(count);
+                                }
+                                Ok(())
+                            },
+                        )
+                    };
+                    if let Some(cb) = options.on_progress {
+                        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+                        std::thread::scope(|scope| {
+                            let worker = scope.spawn(move || run_job(Some(tx)));
+                            for done in rx {
+                                cb(done, total);
+                            }
+                            worker
+                                .join()
+                                .map_err(|_| anyhow::anyhow!("FTB download worker panicked"))?
+                        })?;
+                    } else {
+                        run_job(None)?;
+                    }
+                    remote_indices.len()
+                } else {
+                    0usize
+                };
+
+                if !manual_indices.is_empty() {
+                    if let Some(prog) = progress {
+                        prog.set_status("Copying Blocked Mods...");
+                    }
+                    for idx in manual_indices {
+                        check_cancelled_with_progress(options.cancelled, progress)?;
+                        let planned = &files[idx];
+                        let (metadata, path) = match planned.source {
+                            FileSource::Manual { file, path } => (file, path),
+                            FileSource::Download(_) => unreachable!(),
+                        };
+                        let eff_cancel = options
+                            .cancelled
+                            .or_else(|| progress.map(|p| p.cancelled_flag()));
+                        validate_flame_file(metadata, path, eff_cancel)?;
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(StagedFtbSource::Manual(path.to_path_buf()));
+                        done_so_far += 1;
+                        if let Some(cb) = options.on_progress {
+                            cb(done_so_far, total);
+                        }
+                    }
+                }
+
+                let eff_cancel = options
+                    .cancelled
+                    .or_else(|| progress.map(|p| p.cancelled_flag()));
+                for (planned, slot) in files.into_iter().zip(slots) {
+                    check_cancelled_with_progress(options.cancelled, progress)?;
+                    let staged = slot
+                        .into_inner()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .with_context(|| {
+                            format!("Missing staged FTB file {}", planned.path.display())
+                        })?;
+                    let source_file = match &staged {
+                        StagedFtbSource::Downloaded(path) => File::open(path)?,
+                        StagedFtbSource::Manual(path) => File::open(path)?,
+                    };
+                    let destination = game.join(&planned.path);
+                    fs::create_dir_all(
+                        destination
+                            .parent()
+                            .context("FTB file has no parent")?,
+                    )?;
+                    let mut output = File::options()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&destination)?;
+                    let install = || -> Result<()> {
+                        match (&staged, planned.source) {
+                            (StagedFtbSource::Downloaded(_), FileSource::Download(_)) => {
+                                // Staged downloads were already size- and hash-verified during fetch.
+                                copy_file_with_options(
+                                    source_file,
+                                    &mut output,
+                                    planned.manifest,
+                                    false,
+                                    eff_cancel,
+                                )?;
+                            }
+                            (
+                                StagedFtbSource::Manual(_),
+                                FileSource::Manual { file: metadata, .. },
+                            ) => {
+                                copy_file_with_options(
+                                    source_file,
+                                    &mut output,
+                                    planned.manifest,
+                                    true,
+                                    eff_cancel,
+                                )?;
+                                curseforge::verify_file(metadata, &mut output, eff_cancel)?;
+                            }
+                            _ => unreachable!(),
+                        }
+                        Ok(())
+                    };
+                    install().with_context(|| {
+                        format!("Install FTB file {}", planned.path.display())
+                    })?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_ftb_pack_inner(
+        &self,
+        pack: &FtbPack,
+        release: &FtbRelease,
+        manifest: &FtbManifest,
+        resolved: &[FlameResolvedFile],
+        options: &FtbInstallOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+        acquire: &mut dyn FnMut(Vec<PlannedFile<'_>>, &Path) -> Result<()>,
+    ) -> Result<Instance> {
+        check_cancelled_with_progress(options.cancelled, progress)?;
         ensure!(
             pack.id > 0
                 && release.id > 0
@@ -172,7 +565,7 @@ impl Store {
         validate_label("FTB pack name", name)?;
         validate_label("FTB pack version", &manifest.name)?;
         let (minecraft, loader) = components(manifest)?;
-        let files = plan_files(manifest, resolved, &options)?;
+        let files = plan_files(manifest, resolved, options)?;
         let stage = self.stage()?;
         let icon = if matches!(options.icon, "" | "default") {
             "ftb_logo"
@@ -184,57 +577,24 @@ impl Store {
         fs::rename(stage.path().join("minecraft"), &game)?;
         record_pack_settings(stage.path(), pack, manifest)?;
 
-        let total = files.len();
-        if let Some(progress) = options.on_progress {
-            progress(0, total);
-        }
-        for (idx, file) in files.into_iter().enumerate() {
-            check_cancelled(options.cancelled)?;
-            let destination = game.join(&file.path);
-            fs::create_dir_all(destination.parent().context("FTB file has no parent")?)?;
-            let mut output = File::options()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&destination)?;
-            let install = || -> Result<()> {
-                match file.source {
-                    FileSource::Download(asset) => {
-                        let curse = match &asset {
-                            FtbAsset::CurseForge(file) => Some(*file),
-                            _ => None,
-                        };
-                        copy_file(fetch(asset)?, &mut output, file.manifest, options.cancelled)?;
-                        if let Some(curse) = curse {
-                            curseforge::verify_file(curse, &mut output, options.cancelled)?;
-                        }
-                    }
-                    FileSource::Manual {
-                        file: metadata,
-                        path,
-                    } => {
-                        validate_flame_file(metadata, path, options.cancelled)?;
-                        copy_file(
-                            File::open(path)?,
-                            &mut output,
-                            file.manifest,
-                            options.cancelled,
-                        )?;
-                        curseforge::verify_file(metadata, &mut output, options.cancelled)?;
-                    }
-                }
-                Ok(())
-            };
-            install().with_context(|| format!("Install FTB file {}", file.path.display()))?;
-            if let Some(progress) = options.on_progress {
-                progress(idx + 1, total);
-            }
-        }
-        check_cancelled(options.cancelled)?;
+        acquire(files, &game)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         let _lock = self.lock()?;
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         self.commit(stage.path(), name, options.group)
     }
+}
+
+fn check_cancelled_with_progress(
+    cancelled: Option<&AtomicBool>,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<()> {
+    ensure!(
+        !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            && !progress.is_some_and(|p| p.is_cancelled()),
+        "FTB installation cancelled"
+    );
+    Ok(())
 }
 
 type Loader<'a> = (&'static str, &'a str);
@@ -401,14 +761,25 @@ fn relative_path(input: &str, directory: bool) -> Result<PathBuf> {
     Ok(output)
 }
 
+#[cfg(test)]
 fn copy_file(
-    mut input: impl Read,
-    mut output: impl Write,
+    input: impl Read,
+    output: impl Write,
     metadata: &FtbFile,
     cancelled: Option<&AtomicBool>,
 ) -> Result<()> {
+    copy_file_with_options(input, output, metadata, true, cancelled)
+}
+
+fn copy_file_with_options(
+    mut input: impl Read,
+    mut output: impl Write,
+    metadata: &FtbFile,
+    verify_sha1: bool,
+    cancelled: Option<&AtomicBool>,
+) -> Result<()> {
     const MAX_FTB_FILE_BYTES: u64 = 1024 * 1024 * 1024;
-    let mut checksum = (!metadata.sha1.is_empty()).then(Sha1::new);
+    let mut checksum = (verify_sha1 && !metadata.sha1.is_empty()).then(Sha1::new);
     let mut size = 0_u64;
     let mut buffer = [0; 64 * 1024];
     loop {
@@ -659,5 +1030,132 @@ mod tests {
             download_url: url.map(str::to_owned),
             browser_download_url: None,
         }
+    }
+
+    #[test]
+    fn install_ftb_pack_with_progress_downloads_concurrently_and_stages_manual_mods() -> Result<()>
+    {
+        use crate::system::progress::{TaskProgress, TaskStepState};
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::thread;
+
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().join("launcher"))?;
+        let (pack, mut manifest) = fixture()?;
+
+        let body_a = b"ftb-direct-a";
+        let body_b = b"ftb-direct-b";
+        let body_manual = b"ftb-manual-mod";
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let arrivals = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let arrivals_srv = Arc::clone(&arrivals);
+        let server = thread::spawn(move || -> Result<()> {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept()?;
+                let arr = Arc::clone(&arrivals_srv);
+                handlers.push(thread::spawn(move || -> Result<()> {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut req = String::new();
+                    reader.read_line(&mut req)?;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line)? > 0 {
+                        if line == "\r\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let (lock, cv) = &*arr;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    cv.notify_all();
+                    let (guard, _) = cv
+                        .wait_timeout_while(count, Duration::from_secs(3), |c| *c < 2)
+                        .unwrap();
+                    ensure!(*guard >= 2, "Expected 2 concurrent FTB download workers");
+                    drop(guard);
+
+                    let body = if req.contains("/a.jar") {
+                        body_a.as_slice()
+                    } else {
+                        body_b.as_slice()
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )?;
+                    stream.write_all(body)?;
+                    Ok(())
+                }));
+            }
+            for h in handlers {
+                h.join().unwrap()?;
+            }
+            Ok(())
+        });
+
+        let f_a = file(
+            "./mods",
+            "a.jar",
+            Some(&format!("http://{addr}/a.jar")),
+            body_a,
+        );
+        let f_b = file(
+            "./mods",
+            "b.jar",
+            Some(&format!("http://{addr}/b.jar")),
+            body_b,
+        );
+        let mut f_manual = file("./mods", "manual.jar", None, body_manual);
+        f_manual.curseforge = Some(crate::ftb::FtbCurseForge {
+            project_id: 10,
+            file_id: 77,
+        });
+        manifest.files = vec![f_a, f_b, f_manual];
+
+        let manual_path = root.path().join("manual.jar");
+        fs::write(&manual_path, body_manual)?;
+        let manual_map = BTreeMap::from([(77, manual_path)]);
+        let cf_resolved = [resolved(77, body_manual, None)];
+
+        let progress = TaskProgress::noop();
+        let downloader = FtbDownloads::new()?;
+        let installed = store.install_ftb_pack_with_progress(
+            &pack,
+            &pack.versions[0],
+            &manifest,
+            &cf_resolved,
+            FtbInstallOptions {
+                name: Some("FTB Concurrent"),
+                group: "",
+                icon: "default",
+                manual_files: &manual_map,
+                skipped_blocked: &[],
+                cancelled: Some(progress.cancelled_flag()),
+                on_progress: None,
+            },
+            Some(&progress),
+            |asset, stage_dir, size, sha1, step, cancel| {
+                downloader.download_for_job(asset, stage_dir, size, sha1, cancel, Some(step))
+            },
+        )?;
+        server.join().unwrap()?;
+
+        assert_eq!(fs::read(installed.game_dir().join("mods/a.jar"))?, body_a);
+        assert_eq!(fs::read(installed.game_dir().join("mods/b.jar"))?, body_b);
+        assert_eq!(
+            fs::read(installed.game_dir().join("mods/manual.jar"))?,
+            body_manual
+        );
+        let snap = progress.snapshot();
+        assert!(snap.is_multi_step);
+        assert_eq!(snap.details, "2 out of 2 complete");
+        assert!(snap.steps.iter().all(|s| s.state == TaskStepState::Succeeded));
+        Ok(())
     }
 }

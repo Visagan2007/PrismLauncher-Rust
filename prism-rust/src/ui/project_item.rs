@@ -12,6 +12,8 @@ pub struct ProjectItemResponse {
     pub checkbox_rect: Option<Rect>,
 }
 
+pub(super) const PROJECT_ROW_HEIGHT: f32 = 58.0;
+
 pub struct ProjectItem<'a> {
     pub title: &'a str,
     pub description: &'a str,
@@ -49,7 +51,7 @@ impl<'a> ProjectItem<'a> {
             multiline_description: false,
             sharp_selection: false,
             alternate_row: false,
-            height: 58.0,
+            height: PROJECT_ROW_HEIGHT,
         }
     }
 
@@ -277,7 +279,9 @@ impl<'a> ProjectItem<'a> {
         }
 
         let row = if !self.description.is_empty() {
-            response.on_hover_text(format_tooltip_description(self.description))
+            response.on_hover_ui(|ui| {
+                ui.label(format_tooltip_description(self.description));
+            })
         } else {
             response
         };

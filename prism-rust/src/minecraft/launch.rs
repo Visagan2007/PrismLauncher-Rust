@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -12,16 +13,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use tempfile::{NamedTempFile, TempDir};
 
-use crate::forge::{prepare_forge, prepare_legacy_fml};
+use crate::forge::{prepare_forge_with_progress, prepare_legacy_fml_with_progress};
 use crate::instances::{
     Instance, components::patch_jvm_agent_args, is_local_jar_mod, merge_local_jar_mods,
     resolve_jar_mods,
 };
 use crate::java_detector::{JavaRuntime, discover_java_runtimes, launch_java_properties};
+use crate::system::progress::TaskProgress;
 
 use super::assets_libs::{
-    allowed, allowed_with_features, check_cancelled, download, download_client, install_assets,
-    install_libraries, install_log_configuration, read_json_file, segment, select_libraries,
+    allowed, allowed_with_features, check_cancelled, download_client, download_with_progress,
+    install_assets_with_progress, install_libraries_with_progress,
+    install_log_configuration_with_progress, read_json_file, segment, select_libraries,
 };
 use super::custom_commands::{CommandContext, CommandPhase};
 use super::loaders::{read_loader_profile, version_details};
@@ -193,12 +196,21 @@ pub(crate) fn supports_world_join(root: &Path, version: &str) -> Result<bool> {
     )
 }
 
-pub(crate) fn download_instance_files(
+fn set_phase_status(progress: Option<&Arc<TaskProgress>>, status: impl Into<String>) {
+    if let Some(p) = progress {
+        p.set_status(status);
+        p.set_details("");
+        p.set_progress(0, None);
+    }
+}
+
+pub(crate) fn download_instance_files_with_progress(
     root: &Path,
     instance: &Instance,
     cancelled: &AtomicBool,
     workers: usize,
     notify: impl Fn(String),
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<()> {
     check_cancelled(cancelled)?;
     let root = strip_windows_verbatim(root.canonicalize().context("Open launcher data folder")?);
@@ -213,6 +225,10 @@ pub(crate) fn download_instance_files(
         version: String::new(),
     };
     notify(format!("Reading Minecraft {} metadata…", instance.version));
+    set_phase_status(
+        progress,
+        format!("Reading Minecraft {} metadata...", instance.version),
+    );
     let mut details = version_details(&client, &root, &instance.version, cancelled)?;
     let legacy_applet = is_legacy_applet(&details, &components);
     if legacy_applet {
@@ -221,13 +237,21 @@ pub(crate) fn download_instance_files(
     let libraries = root.join("libraries");
     let assets = root.join("assets");
     notify("Downloading Minecraft client and libraries…".into());
-    let base_jar = install_client(&client, &root, &details, components.main_jar, cancelled)?;
+    set_phase_status(progress, "Downloading Minecraft client and libraries...");
+    let base_jar = install_client_with_progress(
+        &client,
+        &root,
+        &details,
+        components.main_jar,
+        cancelled,
+        progress,
+    )?;
     let mut loader_profile = None;
     let mut forge_profile = None;
     if !legacy_applet && let Some((loader, version)) = &components.loader {
         notify(format!("Checking {} {version} libraries…", loader.name()));
         if let Some(forge) = loader.forge_loader() {
-            forge_profile = Some(prepare_forge(
+            forge_profile = Some(prepare_forge_with_progress(
                 forge,
                 version,
                 &details.id,
@@ -235,8 +259,13 @@ pub(crate) fn download_instance_files(
                 &base_jar,
                 cancelled,
                 workers,
+                progress,
             )?);
         } else if matches!(loader, MinecraftLoader::LiteLoader) {
+            set_phase_status(
+                progress,
+                format!("Checking {} {version} libraries...", loader.name()),
+            );
             loader_profile = Some(super::loaders::read_liteloader_profile(
                 &client,
                 &root,
@@ -245,6 +274,10 @@ pub(crate) fn download_instance_files(
                 cancelled,
             )?);
         } else {
+            set_phase_status(
+                progress,
+                format!("Checking {} {version} libraries...", loader.name()),
+            );
             loader_profile = Some(read_loader_profile(
                 &client,
                 &root,
@@ -257,7 +290,15 @@ pub(crate) fn download_instance_files(
     } else if legacy_applet
         && let Some((MinecraftLoader::Forge, version)) = &components.loader
     {
-        prepare_legacy_fml(version, &details.id, &libraries, &game_dir, cancelled)?;
+        notify(format!("Checking Forge {version} legacy FML libraries…"));
+        prepare_legacy_fml_with_progress(
+            version,
+            &details.id,
+            &libraries,
+            &game_dir,
+            cancelled,
+            progress,
+        )?;
     }
     let selected_libraries = select_libraries(
         &details.libraries,
@@ -265,7 +306,7 @@ pub(crate) fn download_instance_files(
         forge_profile.as_ref(),
         &platform,
     )?;
-    let _ = install_libraries(
+    let _ = install_libraries_with_progress(
         &client,
         selected_libraries,
         &platform,
@@ -273,23 +314,25 @@ pub(crate) fn download_instance_files(
         None,
         cancelled,
         workers,
+        progress,
     )?;
     if !components.patch_overrides.libraries.is_empty() {
         let patch_libs = super::assets_libs::parse_patch_libraries(
             &components.patch_overrides.libraries,
             &instance.path.join("libraries"),
         )?;
-        let _ = super::assets_libs::install_patch_libraries(
+        let _ = super::assets_libs::install_patch_libraries_with_progress(
             &client,
             &patch_libs,
             &libraries,
             None,
             &platform,
             cancelled,
+            progress,
         )?;
     }
     notify("Downloading Minecraft assets…".into());
-    install_assets(
+    install_assets_with_progress(
         &client,
         &details.asset_index,
         &assets,
@@ -297,18 +340,26 @@ pub(crate) fn download_instance_files(
         cancelled,
         workers,
         asset_progress(&notify),
+        progress,
     )?;
-    let _ = install_log_configuration(&client, details.logging.as_ref(), &assets, cancelled)?;
+    let _ = install_log_configuration_with_progress(
+        &client,
+        details.logging.as_ref(),
+        &assets,
+        cancelled,
+        progress,
+    )?;
     notify("All instance files downloaded.".into());
     Ok(())
 }
 
-fn install_client(
+fn install_client_with_progress(
     client: &reqwest::blocking::Client,
     root: &Path,
     details: &VersionDetails,
     custom_jar: Option<PathBuf>,
     cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<PathBuf> {
     check_cancelled(cancelled)?;
     if let Some(jar) = custom_jar {
@@ -319,8 +370,15 @@ fn install_client(
         .join("versions")
         .join(version)
         .join(format!("{version}.jar"));
-    download(client, &details.downloads.client, &jar, cancelled)
-        .context("Install Minecraft client")?;
+    download_with_progress(
+        client,
+        &details.downloads.client,
+        &jar,
+        cancelled,
+        progress,
+        "Minecraft client",
+    )
+    .context("Install Minecraft client")?;
     Ok(jar)
 }
 
@@ -355,6 +413,7 @@ pub(crate) enum GameProcessState {
     Exited { success: bool },
 }
 
+#[cfg(test)]
 pub(crate) fn launch_with_game_state(
     root: &Path,
     instance: &Instance,
@@ -364,12 +423,36 @@ pub(crate) fn launch_with_game_state(
     notify: impl Fn(String),
     game_state: impl Fn(GameProcessState),
 ) -> Result<()> {
+    launch_with_progress(
+        root,
+        instance,
+        settings,
+        session,
+        cancelled,
+        notify,
+        game_state,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_with_progress(
+    root: &Path,
+    instance: &Instance,
+    settings: &LaunchSettings,
+    session: &Session,
+    cancelled: &AtomicBool,
+    notify: impl Fn(String),
+    game_state: impl Fn(GameProcessState),
+    progress: Option<Arc<TaskProgress>>,
+) -> Result<()> {
     let result = launch_with_java_discovery(
         LaunchRequest {
             root,
             instance,
             settings,
             session,
+            progress,
         },
         cancelled,
         &notify,
@@ -387,6 +470,7 @@ pub(super) struct LaunchRequest<'a> {
     pub(super) instance: &'a Instance,
     pub(super) settings: &'a LaunchSettings,
     pub(super) session: &'a Session,
+    pub(super) progress: Option<Arc<TaskProgress>>,
 }
 
 pub(super) fn launch_with_java_discovery(
@@ -401,7 +485,9 @@ pub(super) fn launch_with_java_discovery(
         instance,
         settings,
         session,
+        progress,
     } = request;
+    let progress = progress.as_ref();
     ensure!(
         !session.username.trim().is_empty() && !session.uuid.trim().is_empty(),
         "Add an offline account before launching"
@@ -483,6 +569,10 @@ pub(super) fn launch_with_java_discovery(
             let client = download_client()?;
 
             preparing(format!("Reading Minecraft {} metadata…", instance.version));
+            set_phase_status(
+                progress,
+                format!("Reading Minecraft {} metadata...", instance.version),
+            );
             let mut details = version_details(&client, &root, &instance.version, cancelled)?;
             let legacy_applet = is_legacy_applet(&details, &components);
             let required_java = details.java_version.as_ref().map_or(8, |v| v.major_version);
@@ -516,7 +606,10 @@ pub(super) fn launch_with_java_discovery(
                     settings,
                 },
                 cancelled,
-                &preparing,
+                &|msg| {
+                    set_phase_status(progress, msg.replace('…', "..."));
+                    preparing(msg);
+                },
                 discover_java,
                 |root, cancelled| {
                     install_launch_java_for_majors(
@@ -527,6 +620,7 @@ pub(super) fn launch_with_java_discovery(
                         cancelled,
                         settings.download_workers,
                         &preparing,
+                        progress,
                     )
                 },
                 inspect_java,
@@ -577,15 +671,28 @@ pub(super) fn launch_with_java_discovery(
             let libraries = root.join("libraries");
             let assets = root.join("assets");
             preparing("Checking Minecraft client and libraries…".into());
-            let base_jar =
-                install_client(&client, &root, &details, components.main_jar, cancelled)?;
+            set_phase_status(progress, "Checking Minecraft client and libraries...");
+            let base_jar = install_client_with_progress(
+                &client,
+                &root,
+                &details,
+                components.main_jar,
+                cancelled,
+                progress,
+            )?;
             let mut jar_mods = components.jar_mods;
             if legacy_applet
                 && let Some((MinecraftLoader::Forge, version)) = &components.loader
             {
                 preparing(format!("Checking Forge {version} legacy FML libraries…"));
-                let prepared =
-                    prepare_legacy_fml(version, &details.id, &libraries, &game_dir, cancelled)?;
+                let prepared = prepare_legacy_fml_with_progress(
+                    version,
+                    &details.id,
+                    &libraries,
+                    &game_dir,
+                    cancelled,
+                    progress,
+                )?;
                 #[cfg(debug_assertions)]
                 debug_assert_eq!(prepared.lib_dir, game_dir.join("lib"));
                 jar_mods.insert(0, prepared.jar_mod);
@@ -595,6 +702,7 @@ pub(super) fn launch_with_java_discovery(
                 base_jar
             } else {
                 preparing("Applying Minecraft jar mods…".into());
+                set_phase_status(progress, "Applying Minecraft jar mods...");
                 let patched = natives_dir.join("minecraft-patched.jar");
                 merge_local_jar_mods(&base_jar, &patched, &jar_mods, cancelled)?;
                 patched
@@ -606,7 +714,7 @@ pub(super) fn launch_with_java_discovery(
             {
                 preparing(format!("Checking {} {version} libraries…", loader.name()));
                 if let Some(forge) = loader.forge_loader() {
-                    forge_profile = Some(prepare_forge(
+                    forge_profile = Some(prepare_forge_with_progress(
                         forge,
                         &version,
                         &details.id,
@@ -614,8 +722,13 @@ pub(super) fn launch_with_java_discovery(
                         &client_jar,
                         cancelled,
                         settings.download_workers,
+                        progress,
                     )?);
                 } else if matches!(loader, MinecraftLoader::LiteLoader) {
+                    set_phase_status(
+                        progress,
+                        format!("Checking {} {version} libraries...", loader.name()),
+                    );
                     loader_profile = Some(super::loaders::read_liteloader_profile(
                         &client,
                         &root,
@@ -624,6 +737,10 @@ pub(super) fn launch_with_java_discovery(
                         cancelled,
                     )?);
                 } else {
+                    set_phase_status(
+                        progress,
+                        format!("Checking {} {version} libraries...", loader.name()),
+                    );
                     loader_profile = Some(read_loader_profile(
                         &client,
                         &root,
@@ -640,7 +757,7 @@ pub(super) fn launch_with_java_discovery(
                 forge_profile.as_ref(),
                 &platform,
             )?;
-            let mut classpath = install_libraries(
+            let mut classpath = install_libraries_with_progress(
                 &client,
                 selected_libraries,
                 &platform,
@@ -648,19 +765,21 @@ pub(super) fn launch_with_java_discovery(
                 Some(&natives_dir),
                 cancelled,
                 settings.download_workers,
+                progress,
             )?;
             if !components.patch_overrides.libraries.is_empty() {
                 let patch_libs = super::assets_libs::parse_patch_libraries(
                     &components.patch_overrides.libraries,
                     &instance_dir.join("libraries"),
                 )?;
-                let patch_paths = super::assets_libs::install_patch_libraries(
+                let patch_paths = super::assets_libs::install_patch_libraries_with_progress(
                     &client,
                     &patch_libs,
                     &libraries,
                     Some(&natives_dir),
                     &platform,
                     cancelled,
+                    progress,
                 )?;
                 classpath.extend(patch_paths);
             }
@@ -677,7 +796,7 @@ pub(super) fn launch_with_java_discovery(
                 .collect();
 
             preparing("Checking Minecraft assets…".into());
-            let virtual_assets = install_assets(
+            let virtual_assets = install_assets_with_progress(
                 &client,
                 &details.asset_index,
                 &assets,
@@ -685,6 +804,7 @@ pub(super) fn launch_with_java_discovery(
                 cancelled,
                 settings.download_workers,
                 asset_progress(&preparing),
+                progress,
             )?;
             let classpath =
                 std::env::join_paths(classpath).context("Build Minecraft classpath")?;
@@ -800,9 +920,14 @@ pub(super) fn launch_with_java_discovery(
                     target,
                 )?;
             }
-            let log_arg =
-                install_log_configuration(&client, details.logging.as_ref(), &assets, cancelled)?
-                    .map(|arg| strip_verbatim_prefix_in_arg(&arg));
+            let log_arg = install_log_configuration_with_progress(
+                &client,
+                details.logging.as_ref(),
+                &assets,
+                cancelled,
+                progress,
+            )?
+            .map(|arg| strip_verbatim_prefix_in_arg(&arg));
             check_cancelled(cancelled)?;
             let legacy_services = legacy_applet
                 || components
@@ -869,6 +994,7 @@ pub(super) fn launch_with_java_discovery(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             preparing(format!("Launching Minecraft {}…", details.id));
+            set_phase_status(progress, format!("Launching Minecraft {}...", details.id));
             (command, java, skin_server)
         };
         let redactor = SessionRedactor::new(session);
@@ -1167,6 +1293,7 @@ pub(super) fn select_launch_java_with(
     checked
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_launch_java_for_majors(
     root: &Path,
     major: u32,
@@ -1175,14 +1302,17 @@ fn install_launch_java_for_majors(
     cancelled: &AtomicBool,
     workers: usize,
     notify: &impl Fn(String),
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<Option<JavaRuntime>> {
-    if let Some(found) = install_launch_java(root, major, component, cancelled, workers, notify)? {
+    if let Some(found) =
+        install_launch_java(root, major, component, cancelled, workers, notify, progress)?
+    {
         return Ok(Some(found));
     }
     for &candidate in compatible_majors {
         if candidate != major
             && let Some(found) =
-                install_launch_java(root, candidate, None, cancelled, workers, notify)?
+                install_launch_java(root, candidate, None, cancelled, workers, notify, progress)?
         {
             return Ok(Some(found));
         }
@@ -1197,33 +1327,41 @@ fn install_launch_java(
     cancelled: &AtomicBool,
     workers: usize,
     notify: &impl Fn(String),
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<Option<JavaRuntime>> {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         use crate::managed_java::{self, InstallProgress};
         if managed_java::SUPPORTED_MAJORS.contains(&major) {
-            let progress = |phase| match phase {
+            let progress_cb = |phase| match phase {
                 InstallProgress::ReadingMetadata => {
                     notify(format!("Reading managed Java {major} metadata…"));
                 }
-                InstallProgress::Downloading { completed, total }
-                    if completed == 0 || completed == total || completed % 50 == 0 =>
-                {
-                    notify(format!(
-                        "Downloading Java {major} ({completed}/{total} files)…"
-                    ));
+                InstallProgress::Downloading { completed, total } => {
+                    if completed == 0 || completed == total || completed % 50 == 0 {
+                        notify(format!(
+                            "Downloading Java {major} ({completed}/{total} files)…"
+                        ));
+                    }
                 }
-                InstallProgress::Verifying => notify(format!("Verifying Java {major}…")),
-                InstallProgress::Downloading { .. } => {}
+                InstallProgress::Verifying => {
+                    notify(format!("Verifying Java {major}…"));
+                }
             };
-            return managed_java::install_for_launch(
-                root, major, component, cancelled, workers, progress,
+            return managed_java::install_for_launch_with_progress(
+                root,
+                major,
+                component,
+                cancelled,
+                workers,
+                progress_cb,
+                progress,
             )
             .map(Some)
             .context("Automatically install Mojang Java");
         }
     }
-    let _ = (root, major, component, cancelled, workers, notify);
+    let _ = (root, major, component, cancelled, workers, notify, progress);
     Ok(None)
 }
 

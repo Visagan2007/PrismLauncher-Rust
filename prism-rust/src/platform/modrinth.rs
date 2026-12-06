@@ -1,18 +1,25 @@
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::{Client, ClientBuilder, RequestBuilder, Response};
-use reqwest::{StatusCode, Url, redirect};
+use reqwest::{StatusCode, Url, header, redirect};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use sha1::{Digest, Sha1};
-use sha2::Sha512;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-fn api_base() -> String {
+#[cfg(test)]
+use sha2::Sha512;
+
+use crate::system::http::{self, DigestKind, ExpectedHash, TransferError};
+use crate::system::progress::{TaskProgress, TaskStepHandle, truncate_url_human_friendly};
+
+pub(crate) fn api_base() -> String {
     crate::build_config::endpoints::modrinth_api()
 }
 const PACK_SEARCH_LIMIT: usize = 25;
@@ -24,7 +31,6 @@ const PACK_ICON_MAX_BYTES: u64 = 16 * 1024 * 1024;
 // Upper bound for any JSON body read into memory (search pages, version lists).
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
 // Slowest transfer rate a download must sustain before its timeout expires.
-const MIN_DOWNLOAD_BYTES_PER_SECOND: u64 = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PackSort {
@@ -390,15 +396,30 @@ pub fn search_resources(
     search_typed_at(&client()?, &api_base(), project_type, query, sort, filters, offset)
 }
 
+#[cfg(test)]
 pub fn check_updates_by_hash(
     hashes: &[String],
     algorithm: &str,
     loaders: &[String],
     game_versions: &[String],
 ) -> Result<HashMap<String, PackVersion>> {
+    check_updates_by_hash_cancellable(hashes, algorithm, loaders, game_versions, None)
+}
+
+pub(crate) fn check_updates_by_hash_cancellable(
+    hashes: &[String],
+    algorithm: &str,
+    loaders: &[String],
+    game_versions: &[String],
+    cancelled: Option<&AtomicBool>,
+) -> Result<HashMap<String, PackVersion>> {
     if hashes.is_empty() {
         return Ok(HashMap::new());
     }
+    ensure!(
+        !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+        "Modrinth update check cancelled"
+    );
     let mapped_versions: Vec<String> = game_versions
         .iter()
         .map(|v| modrinth_game_version(v))
@@ -415,7 +436,7 @@ pub fn check_updates_by_hash(
         .map_err(reqwest::Error::without_url)
         .context("Check Modrinth updates")?;
     let raw: HashMap<String, serde_json::Value> =
-        decode_pack_search(response, "Modrinth update check")?;
+        decode_pack_search_with_cancel(response, "Modrinth update check", cancelled)?;
     let mut parsed = HashMap::new();
     for (hash, val) in raw {
         if let Ok(ver) = serde_json::from_value::<PackVersion>(val)
@@ -479,18 +500,38 @@ fn search_typed_at(
 }
 
 fn decode_pack_search<T: DeserializeOwned>(response: Response, action: &str) -> Result<T> {
+    decode_pack_search_with_cancel(response, action, None)
+}
+
+fn decode_pack_search_with_cancel<T: DeserializeOwned>(
+    response: Response,
+    action: &str,
+    cancelled: Option<&AtomicBool>,
+) -> Result<T> {
     ensure!(
         response.status() != StatusCode::CONFLICT,
         "Modrinth API version too old!\nPlease update Prism Launcher (Rust)!"
     );
-    decode_json(response, action)
+    decode_json_with_cancel(response, action, cancelled)
 }
 
 pub fn pack_details(project_id: &str) -> Result<PackProject> {
+    pack_details_cancellable(project_id, None)
+}
+
+pub(crate) fn pack_details_cancellable(
+    project_id: &str,
+    cancelled: Option<&AtomicBool>,
+) -> Result<PackProject> {
     validate_identifier(project_id)?;
-    decode_json(
+    ensure!(
+        !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+        "Modrinth modpack details cancelled"
+    );
+    decode_json_with_cancel(
         request_pack_details(&client()?, &api_base(), project_id)?,
         "Modrinth modpack details",
+        cancelled,
     )
 }
 
@@ -503,8 +544,20 @@ fn request_pack_details(client: &Client, api: &str, project_id: &str) -> Result<
 }
 
 pub fn pack_versions(project_id: &str, filters: &PackFilters) -> Result<Vec<PackVersion>> {
+    pack_versions_cancellable(project_id, filters, None)
+}
+
+pub(crate) fn pack_versions_cancellable(
+    project_id: &str,
+    filters: &PackFilters,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<PackVersion>> {
     validate_identifier(project_id)?;
-    pack_versions_at(&client()?, &api_base(), project_id, filters)
+    ensure!(
+        !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+        "Modrinth modpack versions cancelled"
+    );
+    pack_versions_at_with_cancel(&client()?, &api_base(), project_id, filters, cancelled)
 }
 
 pub fn managed_pack_versions(project_id: &str) -> Result<Vec<PackVersion>> {
@@ -516,11 +569,22 @@ pub fn managed_pack_versions(project_id: &str) -> Result<Vec<PackVersion>> {
     Ok(parse_pack_versions(results, project_id, &PackFilters::default()))
 }
 
+#[cfg(test)]
 fn pack_versions_at(
     client: &Client,
     api: &str,
     project_id: &str,
     filters: &PackFilters,
+) -> Result<Vec<PackVersion>> {
+    pack_versions_at_with_cancel(client, api, project_id, filters, None)
+}
+
+fn pack_versions_at_with_cancel(
+    client: &Client,
+    api: &str,
+    project_id: &str,
+    filters: &PackFilters,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Vec<PackVersion>> {
     let response = client
         .get(format!("{api}/project/{project_id}/version"))
@@ -529,7 +593,7 @@ fn pack_versions_at(
         .map_err(reqwest::Error::without_url)
         .context("Modrinth modpack versions")?;
     let results: Vec<serde_json::Value> =
-        decode_pack_search(response, "Modrinth modpack versions")?;
+        decode_pack_search_with_cancel(response, "Modrinth modpack versions", cancelled)?;
     Ok(parse_pack_versions(results, project_id, filters))
 }
 
@@ -628,77 +692,299 @@ fn decode_pack_icon(source: impl Read) -> Result<image::RgbaImage> {
     )
 }
 
+struct ModrinthVerifyWriter<W, F> {
+    inner: W,
+    secondary_sha1: Option<Sha1>,
+    written: u64,
+    expected_size: u64,
+    on_progress: F,
+}
+
+impl<W: Write, F: FnMut(u64, u64)> Write for ModrinthVerifyWriter<W, F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buf)?;
+        if let Some(sha1) = self.secondary_sha1.as_mut() {
+            sha1.update(&buf[..count]);
+        }
+        self.written = self.written.saturating_add(count as u64);
+        (self.on_progress)(self.written, self.expected_size);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+enum StagedModrinthDownload {
+    File(File),
+    Path(tempfile::TempPath),
+}
+
+enum ModrinthTargetWriter {
+    File(File),
+    Named(tempfile::NamedTempFile),
+}
+
+impl Write for ModrinthTargetWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::File(file) => file.write(buf),
+            Self::Named(named) => named.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::File(file) => file.flush(),
+            Self::Named(named) => named.flush(),
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn download_pack_archive(
     archive: &PackArchive,
     cancelled: &AtomicBool,
-    mut progress: impl FnMut(u64, u64),
+    progress: impl FnMut(u64, u64),
 ) -> Result<File> {
-    let check_cancelled = || {
-        ensure!(
-            !cancelled.load(Ordering::Relaxed),
-            "Modrinth modpack download cancelled"
-        );
-        Ok(())
-    };
-    check_cancelled()?;
+    download_pack_archive_with_progress(archive, cancelled, None, progress)
+}
+
+pub(crate) fn download_pack_archive_with_progress(
+    archive: &PackArchive,
+    cancelled: &AtomicBool,
+    task_progress: Option<&Arc<TaskProgress>>,
+    progress: impl FnMut(u64, u64),
+) -> Result<File> {
+    ensure!(
+        !cancelled.load(Ordering::Relaxed) && !task_progress.is_some_and(|p| p.is_cancelled()),
+        "Modrinth modpack download cancelled"
+    );
     let url =
         Url::parse(&archive.url).context("Modrinth returned an invalid modpack archive URL")?;
     ensure!(
         is_pack_cdn(&url),
         "Modrinth modpack archive URL is outside the download origin"
     );
-    ensure!(
-        archive.size > 0,
-        "Modrinth did not supply a valid modpack archive size"
-    );
+    let step = task_progress.map(|p| {
+        p.set_status_if_empty("Downloading modpack...");
+        p.begin_step(format!(
+            "Requesting {}",
+            truncate_url_human_friendly(&url, 80, false)
+        ))
+    });
+    let result = match download_pack_archive_inner(
+        archive,
+        None,
+        cancelled,
+        task_progress,
+        step.as_ref(),
+        progress,
+    ) {
+        Ok(StagedModrinthDownload::File(file)) => Ok(file),
+        Ok(StagedModrinthDownload::Path(_)) => unreachable!(),
+        Err(err) => Err(anyhow::Error::from(err)),
+    };
+    match (step, &result) {
+        (Some(step), Ok(_)) => step.finish_ok(),
+        (Some(step), Err(_)) => step.finish_err(),
+        (None, _) => {}
+    }
+    result
+}
+
+pub(crate) fn download_pack_archive_for_job(
+    archive: &PackArchive,
+    stage_dir: &Path,
+    cancelled: &AtomicBool,
+    step: Option<&TaskStepHandle>,
+) -> std::result::Result<tempfile::TempPath, TransferError> {
+    match download_pack_archive_inner(archive, Some(stage_dir), cancelled, None, step, |_, _| {})? {
+        StagedModrinthDownload::Path(path) => Ok(path),
+        StagedModrinthDownload::File(_) => unreachable!(),
+    }
+}
+
+fn validate_pack_archive_metadata(url: &Url, archive: &PackArchive) -> std::result::Result<(), TransferError> {
+    if archive.size == 0 {
+        return Err(TransferError::new(
+            Some(url),
+            "Modrinth did not supply a valid modpack archive size",
+        ));
+    }
     let sha1 = archive.sha1.as_deref();
     let sha512 = archive.sha512.as_deref();
-    ensure!(
-        (sha1.is_some() || sha512.is_some())
-            && sha1.is_none_or(|hash| hex_digest(hash, 40))
-            && sha512.is_none_or(|hash| hex_digest(hash, 128)),
-        "Modrinth did not supply valid modpack archive hashes"
-    );
-    let response = pack_cdn_client()?
-        .get(url)
-        .timeout(download_timeout(Duration::from_secs(300), archive.size))
+    if !((sha1.is_some() || sha512.is_some())
+        && sha1.is_none_or(|hash| hex_digest(hash, 40))
+        && sha512.is_none_or(|hash| hex_digest(hash, 128)))
+    {
+        return Err(TransferError::new(
+            Some(url),
+            "Modrinth did not supply valid modpack archive hashes",
+        ));
+    }
+    Ok(())
+}
+
+fn download_pack_archive_inner(
+    archive: &PackArchive,
+    stage_dir: Option<&Path>,
+    cancelled: &AtomicBool,
+    task_progress: Option<&Arc<TaskProgress>>,
+    step: Option<&TaskStepHandle>,
+    mut progress: impl FnMut(u64, u64),
+) -> std::result::Result<StagedModrinthDownload, TransferError> {
+    let is_cancelled = || {
+        cancelled.load(Ordering::Relaxed)
+            || task_progress.is_some_and(|p| p.is_cancelled())
+            || step.is_some_and(|s| s.is_cancelled())
+    };
+    if is_cancelled() {
+        return Err(TransferError::cancelled(None));
+    }
+    let url = Url::parse(&archive.url)
+        .context("Modrinth returned an invalid modpack archive URL")
+        .map_err(|err| TransferError::from_anyhow(None, err))?;
+    if !is_pack_cdn(&url) {
+        return Err(TransferError::new(
+            Some(&url),
+            "Modrinth modpack archive URL is outside the download origin",
+        ));
+    }
+    validate_pack_archive_metadata(&url, archive)?;
+    if stage_dir.is_some()
+        && let Some(step_handle) = step
+    {
+        step_handle.set_status(format!(
+            "Requesting {}",
+            truncate_url_human_friendly(&url, 80, true)
+        ));
+    }
+    let client = pack_cdn_client_for_url(&url)
+        .map_err(|err| TransferError::from_anyhow(Some(&url), err))?;
+    let response = client
+        .get(url.clone())
         .send()
-        .map_err(reqwest::Error::without_url)
-        .context("Download Modrinth modpack archive")?;
-    ensure!(
-        response.status().is_success(),
-        "Modrinth archive download returned {}",
-        response.status()
-    );
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|size| size == archive.size),
-        "Modrinth archive download reported a different size"
-    );
-    let mut temporary =
-        tempfile::tempfile().context("Create temporary Modrinth modpack archive")?;
-    verify_download(
+        .map_err(|err| TransferError::from_reqwest(Some(&url), err))?;
+    let status = response.status();
+    if !status.is_success() {
+        let retry_after = if status == StatusCode::TOO_MANY_REQUESTS {
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(http::parse_retry_after)
+        } else {
+            None
+        };
+        return Err(TransferError::from_http_status(
+            Some(&url),
+            status,
+            retry_after,
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|size| size != archive.size)
+    {
+        return Err(TransferError::new(
+            Some(&url),
+            "Modrinth archive download reported a different size",
+        ));
+    }
+    let mut downloaded = match stage_dir {
+        Some(dir) => ModrinthTargetWriter::Named(
+            tempfile::NamedTempFile::new_in(dir)
+                .context("Create staged Modrinth archive")
+                .map_err(|err| TransferError::from_anyhow(Some(&url), err))?,
+        ),
+        None => ModrinthTargetWriter::File(
+            tempfile::tempfile()
+                .context("Create temporary Modrinth modpack archive")
+                .map_err(|err| TransferError::from_anyhow(Some(&url), err))?,
+        ),
+    };
+    progress(0, archive.size);
+    let sha1 = archive.sha1.as_deref();
+    let sha512 = archive.sha512.as_deref();
+    let (primary_hash, secondary_sha1) = match (sha512, sha1) {
+        (Some(s512), secondary) => (
+            Some(ExpectedHash {
+                kind: DigestKind::Sha512,
+                hex: s512,
+            }),
+            secondary.map(|expected| (Sha1::new(), expected)),
+        ),
+        (None, Some(s1)) => (
+            Some(ExpectedHash {
+                kind: DigestKind::Sha1,
+                hex: s1,
+            }),
+            None,
+        ),
+        (None, None) => (None, None),
+    };
+    let (secondary_hasher, secondary_expected) = match secondary_sha1 {
+        Some((h, e)) => (Some(h), Some(e)),
+        None => (None, None),
+    };
+    let mut writer = ModrinthVerifyWriter {
+        inner: http::buffered_download_writer(&mut downloaded, Some(archive.size)),
+        secondary_sha1: secondary_hasher,
+        written: 0,
+        expected_size: archive.size,
+        on_progress: progress,
+    };
+    http::stream_to_writer(
         response,
-        &mut temporary,
+        &mut writer,
         archive.size,
-        sha1,
-        sha512,
-        "Modpack archive",
-        |downloaded| {
-            check_cancelled()?;
-            progress(downloaded, archive.size);
-            Ok(())
-        },
-    )?;
-    check_cancelled()?;
-    temporary
-        .rewind()
-        .context("Rewind the Modrinth modpack archive")?;
-    Ok(temporary)
+        Some(archive.size),
+        primary_hash,
+        Some(cancelled),
+        step,
+    )
+    .map_err(|err| TransferError::from_anyhow(Some(&url), err))?;
+    if is_cancelled() {
+        return Err(TransferError::cancelled(Some(&url)));
+    }
+    if let (Some(sha1_hasher), Some(expected)) = (writer.secondary_sha1.take(), secondary_expected)
+        && !format!("{:x}", sha1_hasher.finalize()).eq_ignore_ascii_case(expected)
+    {
+        return Err(TransferError::new(
+            Some(&url),
+            "Modpack archive file size or hash does not match Modrinth metadata",
+        ));
+    }
+    writer
+        .flush()
+        .map_err(|err| TransferError::from_anyhow(Some(&url), err.into()))?;
+    drop(writer);
+    match downloaded {
+        ModrinthTargetWriter::File(mut file) => {
+            file.rewind()
+                .context("Rewind the Modrinth modpack archive")
+                .map_err(|err| TransferError::from_anyhow(Some(&url), err))?;
+            Ok(StagedModrinthDownload::File(file))
+        }
+        ModrinthTargetWriter::Named(named) => Ok(StagedModrinthDownload::Path(named.into_temp_path())),
+    }
+}
+
+#[cfg(test)]
+fn is_test_loopback(url: &Url) -> bool {
+    url.scheme() == "http"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 fn is_pack_cdn(url: &Url) -> bool {
+    #[cfg(test)]
+    if is_test_loopback(url) {
+        return true;
+    }
     url.scheme() == "https"
         && url.host_str() == Some("cdn.modrinth.com")
         && url.port().is_none()
@@ -706,18 +992,40 @@ fn is_pack_cdn(url: &Url) -> bool {
         && url.password().is_none()
 }
 
-fn pack_cdn_client() -> Result<Client> {
-    shared_client(&CDN_CLIENT, "Set up the Modrinth CDN client", |builder| {
-        builder.redirect(redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 || !is_pack_cdn(attempt.url()) {
-                attempt.error(
-                    "Modrinth redirect left the download origin or exceeded the redirect limit",
-                )
-            } else {
-                attempt.follow()
-            }
-        }))
+fn pack_cdn_redirect_policy() -> redirect::Policy {
+    redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 || !is_pack_cdn(attempt.url()) {
+            attempt.error(
+                "Modrinth redirect left the download origin or exceeded the redirect limit",
+            )
+        } else {
+            attempt.follow()
+        }
     })
+}
+
+fn pack_cdn_client() -> Result<Client> {
+    let client = CDN_CLIENT.get_or_init(|| {
+        let builder = http::download_client_builder()?;
+        #[cfg(not(test))]
+        let builder = builder.https_only(true);
+        builder
+            .redirect(pack_cdn_redirect_policy())
+            .build()
+            .context("Set up the Modrinth CDN client")
+    })?;
+    Ok((*client).clone())
+}
+
+fn pack_cdn_client_for_url(_url: &Url) -> Result<Client> {
+    #[cfg(test)]
+    if is_test_loopback(_url) {
+        return http::direct_test_client_builder(http::configured_timeout())
+        .redirect(pack_cdn_redirect_policy())
+        .build()
+        .context("Set up the Modrinth test CDN client");
+    }
+    pack_cdn_client()
 }
 
 fn validate_identifier(id: &str) -> Result<()> {
@@ -735,6 +1043,7 @@ fn hex_digest(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+#[cfg(test)]
 fn verify_download(
     mut source: impl Read,
     mut output: impl Write,
@@ -799,6 +1108,17 @@ static CDN_CLIENT: crate::system::http::DynamicClientCache =
 /// handshake for every request (once per pack icon, for example), so each client
 /// is built once and shared.
 fn client() -> Result<Client> {
+    #[cfg(test)]
+    if let Ok(url) = Url::parse(&api_base())
+        && is_test_loopback(&url)
+    {
+        return crate::system::http::direct_test_client_builder(
+            crate::system::http::configured_timeout().max(Duration::from_secs(30)),
+        )
+        .redirect(redirect::Policy::none())
+        .build()
+        .context("Set up the Modrinth test client");
+    }
     shared_client(&API_CLIENT, "Set up the Modrinth client", |builder| {
         builder.redirect(redirect::Policy::none())
     })
@@ -814,17 +1134,12 @@ fn shared_client(
 }
 
 fn client_builder() -> Result<ClientBuilder> {
-    Ok(crate::system::http::client_builder(
+    let builder = crate::system::http::client_builder(
         crate::system::http::configured_timeout().max(Duration::from_secs(30)),
-    )?
-    .https_only(true))
-}
-
-/// `base` plus enough time to move `size` bytes at `MIN_DOWNLOAD_BYTES_PER_SECOND`.
-/// reqwest's per-request timeout covers the whole body, so a flat limit would
-/// abort large downloads on slow connections.
-fn download_timeout(base: Duration, size: u64) -> Duration {
-    base.saturating_add(Duration::from_secs(size / MIN_DOWNLOAD_BYTES_PER_SECOND))
+    )?;
+    #[cfg(not(test))]
+    let builder = builder.https_only(true);
+    Ok(builder)
 }
 
 fn get_json<T: DeserializeOwned>(request: RequestBuilder, action: &str) -> Result<T> {
@@ -836,9 +1151,17 @@ fn get_json<T: DeserializeOwned>(request: RequestBuilder, action: &str) -> Resul
 }
 
 fn decode_json<T: DeserializeOwned>(response: Response, action: &str) -> Result<T> {
+    decode_json_with_cancel(response, action, None)
+}
+
+fn decode_json_with_cancel<T: DeserializeOwned>(
+    response: Response,
+    action: &str,
+    cancelled: Option<&AtomicBool>,
+) -> Result<T> {
     let status = response.status();
     ensure!(status.is_success(), "{action} failed ({status})");
-    let body = crate::system::http::read_limited_bytes(response, MAX_JSON_BYTES, None)
+    let body = crate::system::http::read_limited_bytes(response, MAX_JSON_BYTES, cancelled)
         .with_context(|| format!("Read response for {action}"))?;
     serde_json::from_slice(&body).with_context(|| format!("Read response for {action}"))
 }
@@ -1219,12 +1542,88 @@ mod tests {
     }
 
     #[test]
-    fn download_timeout_grows_with_size() {
-        let base = Duration::from_secs(300);
-        assert_eq!(download_timeout(base, 0), base);
-        assert_eq!(
-            download_timeout(base, 100 * MIN_DOWNLOAD_BYTES_PER_SECOND),
-            Duration::from_secs(400)
+    fn download_pack_archive_for_job_stages_temp_path_and_maps_rate_limit_and_origin_errors() -> Result<()> {
+        let payload = b"modrinth-jar-contents";
+        let sha512 = format!("{:x}", Sha512::digest(payload));
+        let sha1 = format!("{:x}", Sha1::digest(payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                if idx == 0 {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(payload);
+                }
+            }
+        });
+
+        let stage_dir = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let progress = TaskProgress::noop();
+        let step_err = progress.begin_step("");
+        let rate_limited = PackArchive {
+            url: format!("http://{addr}/limited.jar"),
+            filename: "limited.jar".into(),
+            size: payload.len() as u64,
+            sha1: Some(sha1.clone()),
+            sha512: Some(sha512.clone()),
+        };
+        let err = download_pack_archive_for_job(&rate_limited, stage_dir.path(), &cancel, Some(&step_err))
+            .unwrap_err();
+        step_err.finish_err();
+        assert_eq!(err.http_status, Some(429));
+        assert_eq!(err.retry_after_secs, Some(7));
+
+        let step_ok = progress.begin_step("");
+        let valid = PackArchive {
+            url: format!("http://{addr}/ok.jar"),
+            filename: "ok.jar".into(),
+            size: payload.len() as u64,
+            sha1: Some(sha1),
+            sha512: Some(sha512.clone()),
+        };
+        let temp_path = download_pack_archive_for_job(&valid, stage_dir.path(), &cancel, Some(&step_ok))?;
+        step_ok.finish_ok();
+        assert_eq!(temp_path.parent(), Some(stage_dir.path()));
+        assert_eq!(std::fs::read(&temp_path)?, payload);
+        let snap = progress.snapshot();
+        assert!(
+            snap.steps[1].status.starts_with("Requesting http://"),
+            "step status should record Requesting URL, got {:?}",
+            snap.steps[1].status
         );
+        drop(temp_path);
+
+        let untrusted = PackArchive {
+            url: "https://cdn.modrinth.com.example.com/bad.jar".into(),
+            filename: "bad.jar".into(),
+            size: payload.len() as u64,
+            sha1: None,
+            sha512: Some(sha512),
+        };
+        let origin_err =
+            download_pack_archive_for_job(&untrusted, stage_dir.path(), &cancel, None).unwrap_err();
+        assert!(origin_err.message.contains("outside the download origin"));
+
+        server.join().unwrap();
+        Ok(())
     }
 }

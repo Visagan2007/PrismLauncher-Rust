@@ -14,6 +14,12 @@ static USER_AGENT: OnceLock<String> = OnceLock::new();
 pub const APP_DISPLAY_NAME: &str = "Prism Launcher (Rust)";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROJECT_REPOSITORY: &str = "https://github.com/Visagan2007/PrismLauncher-Rust";
+const PROJECT_RELEASES: &str = "https://github.com/Visagan2007/PrismLauncher-Rust/releases";
+const PROJECT_RELEASE_FEED: &str = "https://github.com/Visagan2007/PrismLauncher-Rust/releases.atom";
+
+pub(crate) fn app_window_title() -> String {
+    format!("{APP_DISPLAY_NAME} {APP_VERSION}")
+}
 
 /// Returns the standardized application User-Agent for all outgoing HTTP requests.
 pub fn user_agent() -> &'static str {
@@ -162,11 +168,11 @@ pub mod endpoints {
     }
 
     pub fn news_feed() -> String {
-        env_or("PRISM_NEWS_FEED_URL", "https://prismlauncher.org/feed/feed.xml")
+        env_or("PRISM_NEWS_FEED_URL", super::PROJECT_RELEASE_FEED)
     }
 
     pub fn news_page() -> String {
-        env_or("PRISM_NEWS_PAGE_URL", "https://prismlauncher.org/news/")
+        env_or("PRISM_NEWS_PAGE_URL", super::PROJECT_RELEASES)
     }
 
     pub fn mclogs_api() -> String {
@@ -396,8 +402,8 @@ pub(crate) mod tests {
         ("PRISM_MODRINTH_API_URL", "https://api.modrinth.com/v2", endpoints::modrinth_api),
         ("PRISM_CURSEFORGE_API_URL", "https://api.curseforge.com/v1", endpoints::curseforge_api),
         ("PRISM_META_URL", "https://meta.prismlauncher.org/v1/", endpoints::meta_base),
-        ("PRISM_NEWS_FEED_URL", "https://prismlauncher.org/feed/feed.xml", endpoints::news_feed),
-        ("PRISM_NEWS_PAGE_URL", "https://prismlauncher.org/news/", endpoints::news_page),
+        ("PRISM_NEWS_FEED_URL", PROJECT_RELEASE_FEED, endpoints::news_feed),
+        ("PRISM_NEWS_PAGE_URL", PROJECT_RELEASES, endpoints::news_page),
         ("PRISM_MCLOGS_API_URL", "https://api.mclo.gs/1/log", endpoints::mclogs_api),
         (
             "PRISM_MOJANG_MANIFEST_URL",

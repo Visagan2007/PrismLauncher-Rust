@@ -650,13 +650,17 @@ impl Launcher {
                     );
 
                     ui.add_space(6.0);
+                    let parent_enabled = ui.is_enabled();
                     let is_running = self.is_instance_running(instance);
-                    if is_running
+                    if parent_enabled
+                        && is_running
                         && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
                     {
                         self.trigger_edit_kill(ui.ctx(), instance, notes);
                     }
-                    if !is_running && self.launcher_cancel.is_none()
+                    if parent_enabled
+                        && !is_running
+                        && self.launcher_cancel.is_none()
                         && !ui.ctx().memory(|memory| memory.any_popup_open())
                     {
                         let launch_mode = ui.input_mut(|input| {
@@ -752,6 +756,7 @@ impl Launcher {
             },
         );
 
+        let parent_enabled = ui.is_enabled();
         if let Some(mut pending) = self.editor_page_state.confirm_log_upload.take() {
             match pending.stage {
                 log::LogUploadStage::ConfirmUpload => {
@@ -770,12 +775,13 @@ impl Launcher {
                     )
                     .with_buttons([MessageButton::yes(), MessageButton::no()])
                     .with_default("no");
-                    match show_embedded_message_modal(
+                    match show_embedded_message_modal_with_enabled(
                         ui.ctx(),
                         &mut self.artwork,
                         &self.store.root,
                         &spec,
                         &mut pending.msg_state,
+                        parent_enabled,
                     ) {
                         MessageBoxResult::Pending => {
                             self.editor_page_state.confirm_log_upload = Some(pending);
@@ -820,12 +826,13 @@ impl Launcher {
                         MessageButton::cancel(),
                     ])
                     .with_default("no");
-                    match show_embedded_message_modal(
+                    match show_embedded_message_modal_with_enabled(
                         ui.ctx(),
                         &mut self.artwork,
                         &self.store.root,
                         &spec,
                         &mut pending.msg_state,
+                        parent_enabled,
                     ) {
                         MessageBoxResult::Pending => {
                             self.editor_page_state.confirm_log_upload = Some(pending);
@@ -866,12 +873,13 @@ impl Launcher {
                 ])
                 .with_buttons([MessageButton::ok()])
                 .with_default("ok");
-            if show_embedded_message_modal(
+            if show_embedded_message_modal_with_enabled(
                 ui.ctx(),
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut state,
+                parent_enabled,
             ) == MessageBoxResult::Pending
             {
                 self.editor_page_state.log_upload_result = Some((id, url, state));

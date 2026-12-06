@@ -348,6 +348,71 @@ pub(super) fn dialog_escape<T>(ctx: &Context, modal: &egui::ModalResponse<T>) ->
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 }
 
+/// Shows an [`egui::Modal`] when `enabled` is true, or renders the equivalent
+/// non-interactive modal area and backdrop without claiming `top_modal_layer`
+/// when disabled by an overlapping dialog.
+pub(super) fn show_modal_with_enabled<T>(
+    ctx: &Context,
+    modal_id: Id,
+    area: egui::Area,
+    backdrop_color: Option<Color32>,
+    frame: Option<egui::Frame>,
+    enabled: bool,
+    content: impl FnOnce(&mut Ui) -> T,
+) -> egui::ModalResponse<T> {
+    if enabled {
+        let mut modal = egui::Modal::new(modal_id).area(area);
+        if let Some(color) = backdrop_color {
+            modal = modal.backdrop_color(color);
+        }
+        if let Some(frame) = frame {
+            modal = modal.frame(frame);
+        }
+        return modal.show(ctx, content);
+    }
+
+    // Disabled lower modals must not call `egui::Modal::show`: `Modal::show`
+    // unconditionally calls `Memory::set_modal_layer`, which keeps the lower
+    // modal as `top_modal_layer` during the frame a new upper modal opens (not
+    // yet in `order_map`), letting clicks outside the upper modal's box raise
+    // the disabled modal on top on the next frame.
+    let backdrop_color = backdrop_color.unwrap_or_else(|| Color32::from_black_alpha(100));
+    let egui::InnerResponse {
+        inner: (inner, backdrop_response),
+        response,
+    } = area.interactable(false).show(ctx, |ui| {
+        let bg_rect = ui.ctx().screen_rect();
+        let mut backdrop = ui.new_child(
+            egui::UiBuilder::new()
+                .sense(Sense::hover())
+                .max_rect(bg_rect),
+        );
+        backdrop.set_min_size(bg_rect.size());
+        ui.painter().rect_filled(bg_rect, 0.0, backdrop_color);
+        let backdrop_response = backdrop.response();
+        let frame = frame.unwrap_or_else(|| egui::Frame::popup(ui.style()));
+        let inner = ui
+            .scope_builder(egui::UiBuilder::new().sense(Sense::hover()), |ui| {
+                frame
+                    .show(ui, |ui| {
+                        ui.disable();
+                        content(ui)
+                    })
+                    .inner
+            })
+            .inner;
+        (inner, backdrop_response)
+    });
+
+    egui::ModalResponse {
+        response,
+        backdrop_response,
+        inner,
+        is_top_modal: false,
+        any_popup_open: ctx.memory(|m| m.any_popup_open()),
+    }
+}
+
 pub(super) fn group_box<R>(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
     let margin = egui::Margin {
         left: 12,
@@ -1909,11 +1974,12 @@ pub(super) fn checkable_settings_group_box<R>(
         ui.make_persistent_id(("chk_group_box", title, left_x as i32, top_y as i32)),
         if parent_enabled { Sense::click() } else { Sense::hover() },
     );
-    let mut toggled = false;
-    if parent_enabled && check_resp.clicked() {
+    let toggled = if parent_enabled && check_resp.clicked() {
         *checked = !*checked;
-        toggled = true;
-    }
+        true
+    } else {
+        false
+    };
     check_resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, parent_enabled, *checked, title));
 
     ui.add_space(header_h + 2.0);
@@ -2488,6 +2554,176 @@ pub(super) fn data_table_frame(
     resized
 }
 
+pub(in crate::ui) fn prism_progress_bar(
+    ui: &mut Ui,
+    ctx: &Context,
+    progress: Option<(u64, u64)>,
+    height: f32,
+    font_size: f32,
+    animate: bool,
+) -> egui::Response {
+    use super::theme::{ResolvedTheme, ThemeColorScheme};
+
+    let theme = ResolvedTheme::from_ctx(ctx);
+    let determinate = progress.filter(|&(_, total)| total > 0);
+    let width = ui.available_width().max(1.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+
+    let painter = ui.painter();
+    if theme.uses_windows11_controls() {
+        let font_id = FontId::proportional(font_size);
+        let track_right = if let Some((current, total)) = determinate {
+            let pct = ((current.min(total) as u128 * 100) / (total as u128)) as u32;
+            let pct_text = format!("{pct}%");
+            let max_label_w = painter
+                .layout_no_wrap("100%".to_owned(), font_id.clone(), theme.active.text)
+                .size()
+                .x
+                .ceil();
+            let pct_galley = painter.layout_no_wrap(pct_text, font_id, theme.active.text);
+            let label_w = pct_galley.size().x.ceil().max(max_label_w);
+            let trailing_inset = 8.0_f32.min(rect.width() * 0.1);
+            let gap = 8.0;
+            let reserved = (label_w + gap + trailing_inset).min(rect.width());
+            let text_pos = pos2(
+                rect.right() - trailing_inset - pct_galley.size().x,
+                rect.center().y - pct_galley.size().y * 0.5,
+            );
+            painter.with_clip_rect(rect).galley(text_pos, pct_galley, theme.active.text);
+            rect.right() - reserved
+        } else {
+            rect.right()
+        };
+
+        let track = match theme.color_scheme {
+            ThemeColorScheme::Dark => Color32::from_gray(114),
+            ThemeColorScheme::Light => Color32::from_gray(138),
+        };
+        let track_width = (track_right - rect.left()).max(0.0);
+        painter.rect_filled(
+            egui::Rect::from_min_size(pos2(rect.left(), rect.center().y - 0.5), vec2(track_width, 1.0)),
+            1.0,
+            track,
+        );
+
+        let accent = match theme.color_scheme {
+            ThemeColorScheme::Dark => Color32::from_rgb(76, 194, 255),
+            ThemeColorScheme::Light => theme.active.highlight,
+        };
+        let fill_top = rect.center().y - 1.5;
+
+        if let Some((current, total)) = determinate {
+            let frac = (current as f64 / total as f64).clamp(0.0, 1.0) as f32;
+            if frac > 0.0 && track_width > 0.0 {
+                let fill_w = (track_width * frac).clamp(3.0_f32.min(track_width), track_width);
+                let fill_rect =
+                    egui::Rect::from_min_size(pos2(rect.left(), fill_top), vec2(fill_w, 3.0));
+                painter.rect_filled(fill_rect, 2.0, accent);
+            }
+        } else {
+            if animate {
+                ctx.request_repaint();
+            }
+            if track_width > 0.0 {
+                let pill_w = (track_width * 0.28).clamp(12.0_f32.min(track_width), track_width);
+                let time = ctx.input(|i| i.time);
+                let phase = (0.5 - 0.5 * ((time / 1.4) * std::f64::consts::TAU).cos()) as f32;
+                let x = rect.left() + (track_width - pill_w) * phase;
+                let pill_rect = egui::Rect::from_min_size(
+                    pos2(x, fill_top),
+                    vec2(pill_w, 3.0),
+                );
+                painter.rect_filled(pill_rect, 2.0, accent);
+            }
+        }
+    } else {
+        let radius = if matches!(theme.id.as_str(), "windows" | "windows9x") {
+            1.0
+        } else if theme.id == "windowsvista" {
+            2.0
+        } else {
+            3.0
+        };
+        painter.rect(
+            rect,
+            radius,
+            theme.active.base,
+            Stroke::new(1.0_f32, theme.control_border_color()),
+            egui::StrokeKind::Inside,
+        );
+
+        let inner_rect = rect.shrink(1.0);
+        let inner_radius = (radius - 1.0).max(0.0);
+
+        if let Some((current, total)) = determinate {
+            let frac = (current as f64 / total as f64).clamp(0.0, 1.0) as f32;
+            let pct = ((current.min(total) as u128 * 100) / (total as u128)) as u32;
+            let pct_text = format!("{pct}%");
+
+            let fill_w = (inner_rect.width() * frac).clamp(0.0, inner_rect.width());
+            let fill_rect =
+                egui::Rect::from_min_size(inner_rect.min, vec2(fill_w, inner_rect.height()));
+            let unfilled_rect = egui::Rect::from_min_max(
+                pos2(fill_rect.right(), inner_rect.top()),
+                inner_rect.max,
+            );
+
+            if fill_rect.width() > 0.0 {
+                painter.with_clip_rect(fill_rect).rect_filled(
+                    inner_rect,
+                    inner_radius,
+                    theme.active.highlight,
+                );
+            }
+
+            let font_id = FontId::proportional(font_size);
+            if unfilled_rect.width() > 0.0 {
+                painter.with_clip_rect(unfilled_rect).text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    &pct_text,
+                    font_id.clone(),
+                    theme.active.text,
+                );
+            }
+            if fill_rect.width() > 0.0 {
+                painter.with_clip_rect(fill_rect).text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    &pct_text,
+                    font_id,
+                    theme.active.highlighted_text,
+                );
+            }
+        } else {
+            if animate {
+                ctx.request_repaint();
+            }
+            let inner_w = inner_rect.width();
+            if inner_w > 0.0 {
+                let block_w = (inner_w * 0.28).clamp(12.0_f32.min(inner_w), inner_w);
+                let time = ctx.input(|i| i.time);
+                let phase = (0.5 - 0.5 * ((time / 1.4) * std::f64::consts::TAU).cos()) as f32;
+                let x = inner_rect.left() + (inner_w - block_w) * phase;
+                let block_rect = egui::Rect::from_min_size(
+                    pos2(x, inner_rect.top()),
+                    vec2(block_w, inner_rect.height()),
+                );
+                painter.with_clip_rect(inner_rect).rect_filled(
+                    block_rect,
+                    inner_radius,
+                    theme.active.highlight,
+                );
+            }
+        }
+    }
+
+    resp
+}
+
 #[cfg(test)]
 mod widget_parity_tests {
     use super::*;
@@ -2553,6 +2789,263 @@ mod widget_parity_tests {
             },
         );
         assert!(drawn > 0 && drawn <= 20, "Expected only visible window rows drawn, got {drawn}");
+    }
+
+    fn collect_shapes_recursive<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        out.push(shape);
+        if let egui::Shape::Vec(children) = shape {
+            for child in children {
+                collect_shapes_recursive(child, out);
+            }
+        }
+    }
+
+    fn all_shapes(output: &egui::FullOutput) -> Vec<&egui::Shape> {
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            collect_shapes_recursive(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn prism_progress_bar_determinate_floors_percentage_and_renders_win11_dark_and_light() {
+        use super::theme::{ResolvedTheme, ThemeColorScheme};
+
+        for (dark, expected_accent) in [
+            (true, Color32::from_rgb(76, 194, 255)),
+            (false, Color32::from_rgb(0, 120, 212)),
+        ] {
+            let ctx = Context::default();
+            let theme = ResolvedTheme::windows11(dark);
+            assert_eq!(
+                theme.color_scheme,
+                if dark { ThemeColorScheme::Dark } else { ThemeColorScheme::Light }
+            );
+            theme.store_in_ctx(&ctx);
+
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(400.0, 120.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = prism_progress_bar(ui, ctx, Some((12, 164)), 24.0, 12.5, true);
+                        let _ = prism_progress_bar(ui, ctx, Some((29, 100)), 24.0, 12.5, true);
+                    });
+                },
+            );
+
+            let shapes = all_shapes(&output);
+            assert!(
+                shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.job.text == "7%")),
+                "Expected floored 7% text for 12/164"
+            );
+            assert!(
+                shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.job.text == "29%")),
+                "Expected exact 29% text for 29/100"
+            );
+
+            assert!(shapes.iter().any(|s| matches!(
+                s, egui::Shape::Rect(r) if r.fill == expected_accent && r.rect.height() == 3.0
+            )), "Expected Windows 11 accent pill {expected_accent:?}");
+            let track = if dark { Color32::from_gray(114) } else { Color32::from_gray(138) };
+            assert!(shapes.iter().any(|s| matches!(
+                s, egui::Shape::Rect(r) if r.fill == track && r.rect.height() == 1.0
+            )));
+        }
+    }
+
+    #[test]
+    fn prism_progress_bar_fusion_and_dark_themes_render_contrast_split_text() {
+        use super::theme::ResolvedTheme;
+
+        for (theme, expected_radius) in [
+            (ResolvedTheme::fusion(false), CornerRadius::same(3)),
+            (ResolvedTheme::fusion(true), CornerRadius::same(3)),
+            (ResolvedTheme::dark(), CornerRadius::same(3)),
+            (ResolvedTheme::windows_vista(), CornerRadius::same(2)),
+            (ResolvedTheme::windows_9x(), CornerRadius::same(1)),
+        ] {
+            let ctx = Context::default();
+            theme.store_in_ctx(&ctx);
+
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(400.0, 80.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = prism_progress_bar(ui, ctx, Some((50, 100)), 24.0, 12.5, true);
+                    });
+                },
+            );
+
+            let shapes = all_shapes(&output);
+            assert!(
+                shapes.iter().any(|s| matches!(
+                    s,
+                    egui::Shape::Rect(r)
+                        if r.fill == theme.active.base
+                            && r.stroke.color == theme.control_border_color()
+                            && r.corner_radius == expected_radius
+                )),
+                "Missing framed box for theme {}",
+                theme.id
+            );
+            assert!(
+                shapes.iter().any(|s| matches!(
+                    s,
+                    egui::Shape::Rect(r) if r.fill == theme.active.highlight
+                )),
+                "Missing highlight fill for theme {}",
+                theme.id
+            );
+            let has_unfilled_text = output.shapes.iter().any(|clipped| {
+                let mut found = false;
+                let mut all = Vec::new();
+                collect_shapes_recursive(&clipped.shape, &mut all);
+                for s in all {
+                    if let egui::Shape::Text(t) = s
+                        && t.galley.job.text == "50%"
+                        && t.fallback_color == theme.active.text
+                        && clipped.clip_rect.left() >= 190.0
+                    {
+                        found = true;
+                    }
+                }
+                found
+            });
+            let has_filled_text = output.shapes.iter().any(|clipped| {
+                let mut found = false;
+                let mut all = Vec::new();
+                collect_shapes_recursive(&clipped.shape, &mut all);
+                for s in all {
+                    if let egui::Shape::Text(t) = s
+                        && t.galley.job.text == "50%"
+                        && t.fallback_color == theme.active.highlighted_text
+                        && clipped.clip_rect.right() <= 210.0
+                    {
+                        found = true;
+                    }
+                }
+                found
+            });
+            assert!(
+                has_unfilled_text && has_filled_text,
+                "Expected split contrast percentage labels for theme {}",
+                theme.id
+            );
+        }
+    }
+
+    #[test]
+    fn prism_progress_bar_indeterminate_omits_percentage_and_requests_repaint_only_when_animated() {
+        use super::theme::ResolvedTheme;
+
+        for theme in [ResolvedTheme::fusion(false), ResolvedTheme::windows11(true)] {
+            let ctx = Context::default();
+            theme.store_in_ctx(&ctx);
+
+            let animated_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(320.0, 60.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = prism_progress_bar(ui, ctx, None, 16.0, 10.5, true);
+                    });
+                },
+            );
+            let shapes = all_shapes(&animated_out);
+            assert!(
+                !shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.job.text.contains('%'))),
+                "Indeterminate bar must not show percentage text"
+            );
+            assert_eq!(
+                animated_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::ZERO,
+                "Animated indeterminate bar must request immediate repaint"
+            );
+
+            let paused_ctx = Context::default();
+            theme.store_in_ctx(&paused_ctx);
+            let run_paused = || {
+                paused_ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(320.0, 60.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = prism_progress_bar(ui, ctx, Some((10, 0)), 16.0, 10.5, false);
+                        });
+                    },
+                )
+            };
+            let _ = run_paused();
+            let paused_out = run_paused();
+            let paused_shapes = all_shapes(&paused_out);
+            assert!(
+                !paused_shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.job.text.contains('%'))),
+                "Zero-total bar must be indeterminate without percentage text"
+            );
+            assert!(
+                paused_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay > Duration::ZERO,
+                "Paused indeterminate bar must not request continuous immediate repaints"
+            );
+        }
+    }
+
+    #[test]
+    fn prism_progress_bar_offscreen_indeterminate_does_not_busy_repaint() {
+        use super::theme::ResolvedTheme;
+
+        for theme in [ResolvedTheme::fusion(false), ResolvedTheme::windows11(true)] {
+            let ctx = Context::default();
+            theme.store_in_ctx(&ctx);
+
+            let run_offscreen = |time: f64| {
+                let mut bar_visible = None;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(320.0, 80.0))),
+                        time: Some(time),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(40.0)
+                                .show(ui, |ui| {
+                                    ui.add_space(200.0);
+                                    let resp =
+                                        prism_progress_bar(ui, ctx, None, 16.0, 10.5, true);
+                                    bar_visible = Some(ui.is_rect_visible(resp.rect));
+                                });
+                        });
+                    },
+                );
+                (output, bar_visible)
+            };
+
+            let _ = run_offscreen(0.0);
+            let _ = run_offscreen(5.0);
+            let (output, bar_visible) = run_offscreen(10.0);
+            assert_eq!(
+                bar_visible,
+                Some(false),
+                "Progress bar must be clipped below the visible ScrollArea bounds"
+            );
+            assert!(
+                output.viewport_output[&egui::ViewportId::ROOT].repaint_delay > Duration::ZERO,
+                "Offscreen animated indeterminate bar must not request immediate repaints for theme {}",
+                theme.id
+            );
+        }
     }
 }
 

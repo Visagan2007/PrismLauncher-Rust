@@ -413,7 +413,7 @@ impl Launcher {
         #[cfg(all(windows, target_arch = "x86_64"))]
         self.managed_java_install.close();
 
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(crate::APP_TITLE.into()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(crate::build_config::app_window_title()));
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(620.0, 430.0)));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(800.0, 600.0)));
         ctx.request_repaint();
@@ -425,7 +425,12 @@ impl Launcher {
     pub(super) fn show_setup_wizard(&mut self, ctx: &Context) -> WizardOutcome {
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self.error.is_none() {
+            if self.error.is_none()
+                && self
+                    .active_progress
+                    .as_ref()
+                    .is_none_or(|p| p.progress.is_finished())
+            {
                 return WizardOutcome::Dismissed;
             }
         }
@@ -442,7 +447,10 @@ impl Launcher {
             wizard.viewport_configured = true;
         }
 
-        let enabled = wizard.modal.is_none() && self.error.is_none() && self.msa_login.is_none();
+        let enabled = wizard.modal.is_none()
+            && self.error.is_none()
+            && self.msa_login.is_none()
+            && self.active_progress.is_none();
         let page = wizard.current_page();
         let mut action = WizardAction::None;
         egui::TopBottomPanel::bottom("setup_wizard_footer")
@@ -567,7 +575,11 @@ impl Launcher {
         if !matches!(action, WizardAction::None) || account_added {
             ctx.request_repaint();
         }
-        let outcome = if self.error.is_none() && self.render_wizard_modal(ctx, &mut wizard) {
+        let outcome = if self.error.is_none()
+            && self.active_progress.is_none()
+            && self.msa_login.is_none()
+            && self.render_wizard_modal(ctx, &mut wizard)
+        {
             wizard.java.apply(&mut self.preferences, false);
             ctx.request_repaint();
             wizard.advance()

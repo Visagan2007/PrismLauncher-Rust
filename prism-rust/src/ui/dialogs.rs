@@ -24,6 +24,7 @@ pub(super) struct CopyForm {
     pub(super) copy_game_options: bool,
     pub(super) copy_servers: bool,
     pub(super) copy_screenshots: bool,
+    pub(super) working: bool,
 }
 
 impl CopyForm {
@@ -43,21 +44,7 @@ impl CopyForm {
             copy_game_options: true,
             copy_servers: true,
             copy_screenshots: true,
-        }
-    }
-
-    pub(super) fn options(&self) -> crate::instances::InstanceCopyOptions<'_> {
-        crate::instances::InstanceCopyOptions {
-            group: self.group.trim(),
-            icon: if self.icon.is_empty() { "default" } else { self.icon.as_str() },
-            keep_playtime: self.keep_playtime,
-            copy_game_options: self.copy_game_options,
-            copy_saves: self.copy_saves,
-            copy_resource_packs: self.copy_respacks,
-            copy_shader_packs: self.copy_shaderpacks,
-            copy_servers: self.copy_servers,
-            copy_mods: self.copy_mods,
-            copy_screenshots: self.copy_screenshots,
+            working: false,
         }
     }
 
@@ -116,8 +103,6 @@ pub(super) enum Dialog {
     Export(PackExportForm),
     Skins(Box<SkinManageState>),
     UpdateAvailable(Box<crate::services::updater::AvailableUpdate>),
-    UpdateCheck,
-    UpdateProgress,
 }
 
 pub(super) struct IconPickerDraft {
@@ -198,14 +183,46 @@ pub(super) struct DemoNameDraft {
 
 
 impl Launcher {
+    pub(super) fn has_unfinished_progress(&self) -> bool {
+        self.active_progress
+            .as_ref()
+            .is_some_and(|p| !p.progress.is_finished())
+            || self
+                .modpack_install
+                .as_ref()
+                .is_some_and(super::modpack_install::PackInstall::has_unfinished_progress)
+    }
+
+    /// Processes a detached viewport `close_requested` event.
+    /// Vetoes with `CancelClose` if blocked, active progress is unfinished, or an
+    /// active error overlay was dismissed; returns `true` when the dialog may close.
+    pub(in crate::ui) fn should_close_detached_dialog(
+        &mut self,
+        vp_ctx: &Context,
+        allow_error_host: bool,
+        background_disabled: bool,
+    ) -> bool {
+        if !allow_error_host
+            || background_disabled
+            || self.has_unfinished_progress()
+            || self.clear_error()
+        {
+            vp_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            false
+        } else {
+            true
+        }
+    }
+
     pub(super) fn protect_dialog_on_close(&mut self, ctx: &Context) {
         if self.updater.exiting {
             return;
         }
-        if ctx.input(|input| input.viewport().close_requested()) {
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if close_requested {
             self.flush_pending_saves(ctx, true);
         }
-        if ctx.input(|input| input.viewport().close_requested()) && self.request_close_dialog(ctx) {
+        if close_requested && (self.request_close_dialog(ctx) || self.has_unfinished_progress()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
     }
@@ -280,6 +297,9 @@ impl Launcher {
         if self.clear_error() {
             return true;
         }
+        if self.has_unfinished_progress() {
+            return false;
+        }
         if let Some(job) = &self.modpack_install {
             if job.request_close() {
                 self.modpack_install = None;
@@ -290,11 +310,8 @@ impl Launcher {
             return true;
         }
         match &mut self.dialog {
-            Some(Dialog::UpdateProgress) => {
-                self.updater.cancel_download();
-                true
-            }
-            Some(Dialog::Export(form)) if form.cancel_if_working() => true,
+            Some(Dialog::Export(form)) if form.is_working() => true,
+            Some(Dialog::Copy(form)) if form.working => true,
             Some(Dialog::Edit(..)) => {
                 let Some(Dialog::Edit(instance, page, mut notes)) = self.dialog.take() else {
                     return false;
@@ -349,14 +366,6 @@ impl Launcher {
     ) -> bool {
         match dialog {
             Dialog::UpdateAvailable(update) => self.render_update_available(ui, update, body_height),
-            Dialog::UpdateCheck => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Checking for updates...");
-                });
-                true
-            }
-            Dialog::UpdateProgress => self.render_update_progress(ui),
             Dialog::New(form) => self.new_instance(ui, form, body_height),
             Dialog::Export(form) => self.pack_export_dialog(ui, form, body_height),
             Dialog::Demo(instance, draft) => {
@@ -559,7 +568,7 @@ impl Launcher {
                         ui.hyperlink_to("Prism Launcher (Rust) on GitHub", PROJECT_REPOSITORY);
                         ui.hyperlink_to("Upstream Prism Launcher", "https://prismlauncher.org/");
                         ui.hyperlink_to("Upstream wiki", WIKI);
-                        ui.hyperlink_to("Upstream news", NEWS);
+                        ui.hyperlink_to("Upstream news", "https://prismlauncher.org/news/");
                         ui.hyperlink_to("Upstream Discord", "https://discord.gg/prismlauncher");
                     }
                     AboutTab::Credits => {
@@ -616,15 +625,33 @@ impl Launcher {
                         true
                     }
                     SkinDialogOutcome::ImportUrl { request_id, url } => {
+                        let progress =
+                            self.begin_active_progress(ui.ctx(), "Please wait...", "Download skin");
+                        progress.set_abortable(true, true);
+                        let worker_progress = Arc::clone(&progress);
                         let tx = self.tx.clone();
                         let ctx = ui.ctx().clone();
-                        thread::spawn(move || {
-                            let result = run_guarded(|| {
-                                crate::skins::requests::download_skin_from_url(&url)
-                            });
-                            let _ = tx.send(Event::SkinUrlImported { request_id, result });
-                            ctx.request_repaint();
-                        });
+                        if let Err(err) = thread::Builder::new()
+                            .name("skin-import-url".into())
+                            .spawn(move || {
+                                let result = run_guarded(|| {
+                                    crate::skins::requests::download_skin_from_url_with_progress(
+                                        &url,
+                                        Some(&worker_progress),
+                                    )
+                                });
+                                let _ = tx.send(Event::SkinUrlImported { request_id, result });
+                                ctx.request_repaint();
+                            })
+                        {
+                            state.clear_busy_request();
+                            self.clear_active_progress();
+                            self.show_error_box(
+                                "URL is not a valid skin",
+                                MessageBoxIcon::Critical,
+                                format!("Failed to start download: {err}"),
+                            );
+                        }
                         true
                     }
                     SkinDialogOutcome::ImportUser {
@@ -632,22 +659,41 @@ impl Launcher {
                         username,
                         capes_dir,
                     } => {
+                        let progress = self.begin_active_progress(
+                            ui.ctx(),
+                            "Please wait...",
+                            "Download user skin",
+                        );
+                        progress.set_abortable(true, true);
+                        let worker_progress = Arc::clone(&progress);
                         let tx = self.tx.clone();
                         let ctx = ui.ctx().clone();
-                        thread::spawn(move || {
-                            let result = run_guarded(|| {
-                                crate::skins::requests::lookup_player_skin(
-                                    &username,
-                                    Some(&capes_dir),
-                                )
-                            });
-                            let _ = tx.send(Event::SkinUserImported {
-                                request_id,
-                                username,
-                                result,
-                            });
-                            ctx.request_repaint();
-                        });
+                        if let Err(err) = thread::Builder::new()
+                            .name("skin-import-user".into())
+                            .spawn(move || {
+                                let result = run_guarded(|| {
+                                    crate::skins::requests::lookup_player_skin_with_progress(
+                                        &username,
+                                        Some(&capes_dir),
+                                        Some(&worker_progress),
+                                    )
+                                });
+                                let _ = tx.send(Event::SkinUserImported {
+                                    request_id,
+                                    username,
+                                    result,
+                                });
+                                ctx.request_repaint();
+                            })
+                        {
+                            state.clear_busy_request();
+                            self.clear_active_progress();
+                            self.show_error_box(
+                                "Username not found",
+                                MessageBoxIcon::Critical,
+                                format!("Failed to start lookup: {err}"),
+                            );
+                        }
                         true
                     }
                     SkinDialogOutcome::SyncMsa {
@@ -657,57 +703,32 @@ impl Launcher {
                         model,
                         cape_id,
                     } => {
-                        let tx = self.tx.clone();
-                        let ctx = ui.ctx().clone();
-                        let root = self.store.root.clone();
-                        let http = self.preferences.http_config();
-                        let client_id = crate::build_config::msa_client_id(Some(
-                            &self.preferences.msa_client_id_override,
-                        ));
-                        thread::spawn(move || {
-                            let cancel = AtomicBool::new(false);
-                            let op = crate::system::msa::MsaSkinSyncOp::Upload {
+                        self.spawn_msa_skin_sync(
+                            ui.ctx(),
+                            state,
+                            request_id,
+                            account_key,
+                            "Change skin",
+                            crate::system::msa::MsaSkinSyncOp::Upload {
                                 png_bytes,
                                 model,
                                 cape_id,
-                            };
-                            let result = crate::system::msa::execute_msa_skin_sync(
-                                &root,
-                                &http,
-                                client_id.as_deref(),
-                                &account_key,
-                                op,
-                                &cancel,
-                            );
-                            let _ = tx.send(Event::MsaSkinSynced { request_id, result });
-                            ctx.request_repaint();
-                        });
+                            },
+                        );
                         true
                     }
                     SkinDialogOutcome::ResetMsa {
                         request_id,
                         account_key,
                     } => {
-                        let tx = self.tx.clone();
-                        let ctx = ui.ctx().clone();
-                        let root = self.store.root.clone();
-                        let http = self.preferences.http_config();
-                        let client_id = crate::build_config::msa_client_id(Some(
-                            &self.preferences.msa_client_id_override,
-                        ));
-                        thread::spawn(move || {
-                            let cancel = AtomicBool::new(false);
-                            let result = crate::system::msa::execute_msa_skin_sync(
-                                &root,
-                                &http,
-                                client_id.as_deref(),
-                                &account_key,
-                                crate::system::msa::MsaSkinSyncOp::Reset,
-                                &cancel,
-                            );
-                            let _ = tx.send(Event::MsaSkinSynced { request_id, result });
-                            ctx.request_repaint();
-                        });
+                        self.spawn_msa_skin_sync(
+                            ui.ctx(),
+                            state,
+                            request_id,
+                            account_key,
+                            "Reset skin",
+                            crate::system::msa::MsaSkinSyncOp::Reset,
+                        );
                         true
                     }
                     SkinDialogOutcome::Error { title, icon, error } => {
@@ -719,12 +740,78 @@ impl Launcher {
         }
     }
 
+    fn spawn_msa_skin_sync(
+        &mut self,
+        ctx: &Context,
+        state: &mut SkinManageState,
+        request_id: u64,
+        account_key: String,
+        status: &'static str,
+        op: crate::system::msa::MsaSkinSyncOp,
+    ) {
+        let progress = self.begin_active_progress(ctx, "Please wait...", status);
+        progress.set_abortable(true, true);
+        let worker_progress = Arc::clone(&progress);
+        let cancel = progress.cancelled_arc();
+        let tx = self.tx.clone();
+        let worker_ctx = ctx.clone();
+        let root = self.store.root.clone();
+        let http = self.preferences.http_config();
+        let client_id =
+            crate::build_config::msa_client_id(Some(&self.preferences.msa_client_id_override));
+        if let Err(err) = thread::Builder::new()
+            .name("msa-skin-sync".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::system::msa::execute_msa_skin_sync_with_progress(
+                        &root,
+                        &http,
+                        client_id.as_deref(),
+                        &account_key,
+                        op,
+                        &cancel,
+                        Some(&worker_progress),
+                    )
+                }))
+                .unwrap_or_else(|_| {
+                    Err(crate::system::msa::MsaSkinSyncError {
+                        message:
+                            "A background task stopped unexpectedly. See the launcher log for details."
+                                .into(),
+                        hard_failure: false,
+                        network_error: false,
+                    })
+                });
+                let _ = tx.send(Event::MsaSkinSynced { request_id, result });
+                worker_ctx.request_repaint();
+            })
+        {
+            state.clear_busy_request();
+            self.clear_active_progress();
+            self.show_error_box(
+                "Skin Upload",
+                MessageBoxIcon::Warning,
+                format!("Failed to start skin update: {err}"),
+            );
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn show_dialog(&mut self, ctx: &Context) -> bool {
+        self.show_dialog_layered(ctx, true, false)
+    }
+
+    pub(super) fn show_dialog_layered(
+        &mut self,
+        ctx: &Context,
+        allow_error_host: bool,
+        background_disabled: bool,
+    ) -> bool {
         let Some(mut dialog) = self.dialog.take() else {
             return false;
         };
         if dialog.is_message_box() {
-            return self.show_message_dialog(ctx, dialog);
+            return self.show_message_dialog(ctx, dialog, allow_error_host, background_disabled);
         }
         if let Dialog::Edit(instance, _, _) = &mut dialog
             && let Some(current) = self.instances.iter().find(|current| current.id == instance.id)
@@ -736,8 +823,6 @@ impl Launcher {
         }
         let (label, id, wide) = match &dialog {
             Dialog::UpdateAvailable(_) => ("Update Available".into(), "update-available", true),
-            Dialog::UpdateCheck => ("Check for Updates".into(), "update-check", false),
-            Dialog::UpdateProgress => ("Install Update".into(), "update-progress", false),
             Dialog::New(_) => ("New Instance".into(), "new-instance", true),
             Dialog::Settings(_) => ("Settings".into(), "settings", true),
             Dialog::Edit(instance, _, _) => (
@@ -802,8 +887,6 @@ impl Launcher {
         };
         let target_body_height = match &dialog {
             Dialog::UpdateAvailable(_) => 300.0,
-            Dialog::UpdateCheck => 42.0,
-            Dialog::UpdateProgress => 110.0,
             Dialog::GroupIcon(..) | Dialog::InstanceIcon(..) => 475.0,
             Dialog::Copy(_) => 312.0,
             Dialog::Shortcut(..) => 290.0,
@@ -822,6 +905,12 @@ impl Launcher {
         let mut escape_requested = false;
         let mut error_shown = false;
 
+        let overlay_disabled = background_disabled
+            || self.error.is_some()
+            || self.msa_login.is_some()
+            || self.active_progress.is_some()
+            || self.modpack_install.is_some();
+
         let detach_dialog = match (&dialog, &self.settings_backup) {
             (Dialog::Settings(_), Some(backup)) => backup.detach_dialogs,
             _ => self.preferences.detach_dialogs,
@@ -830,8 +919,6 @@ impl Launcher {
             let vp_id = egui::ViewportId::from_hash_of(id);
             let inner_size = match &dialog {
                 Dialog::UpdateAvailable(_) => [636.0, 352.0],
-                Dialog::UpdateCheck => [392.0, 105.0],
-                Dialog::UpdateProgress => [392.0, 160.0],
                 Dialog::New(_) => {
                     let max_h = ctx
                         .input(|i| i.viewport().monitor_size)
@@ -863,8 +950,6 @@ impl Launcher {
             };
             let min_size = if matches!(dialog, Dialog::Edit(..)) {
                 [680.0, 480.0]
-            } else if matches!(dialog, Dialog::UpdateCheck | Dialog::UpdateProgress) {
-                [320.0, 100.0]
             } else {
                 [380.0, 260.0]
             };
@@ -901,15 +986,26 @@ impl Launcher {
                 if gone {
                     keep_open = false;
                 } else if close_requested {
-                    keep_open = self.handle_detached_dialog_close(vp_ctx, &mut dialog);
+                    keep_open = if !allow_error_host
+                        || background_disabled
+                        || self.has_unfinished_progress()
+                    {
+                        true
+                    } else {
+                        self.handle_detached_dialog_close(vp_ctx, &mut dialog)
+                    };
                     if keep_open {
                         vp_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     }
                 }
+                let panel_disabled = background_disabled
+                    || self.error.is_some()
+                    || self.msa_login.is_some()
+                    || self.active_progress.is_some()
+                    || self.modpack_install.is_some();
                 if keep_open
                     && !close_requested
-                    && self.error.is_none()
-                    && self.msa_login.is_none()
+                    && !panel_disabled
                     && !vp_ctx.memory(|memory| memory.any_popup_open() || memory.top_modal_layer().is_some())
                     && vp_ctx.input_mut(|input| {
                         input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
@@ -917,8 +1013,8 @@ impl Launcher {
                     && !dialog.cancel_nested_icon_picker()
                 {
                     match &mut dialog {
-                        Dialog::UpdateProgress => self.updater.cancel_download(),
-                        Dialog::Export(form) if form.cancel_if_working() => {}
+                        Dialog::Export(form) if form.is_working() => {}
+                        Dialog::Copy(form) if form.working => {}
                         Dialog::Edit(instance, _, notes) => {
                             if self.finish_edit_instance_close(instance, notes) {
                                 keep_open = false;
@@ -972,7 +1068,7 @@ impl Launcher {
                             .inner_margin(panel_margin),
                     )
                     .show(vp_ctx, |ui| {
-                        if self.error.is_some() || self.msa_login.is_some() {
+                        if panel_disabled {
                             ui.disable();
                         }
                         let is_multipane = matches!(
@@ -1006,7 +1102,7 @@ impl Launcher {
                 if !keep_open && matches!(dialog, Dialog::Edit(..)) {
                     self.save_console_window(vp_ctx);
                 }
-                if keep_open && self.error.is_some() {
+                if keep_open && allow_error_host && self.error.is_some() {
                     error_shown = true;
                     self.show_error_dialog(vp_ctx);
                 }
@@ -1043,15 +1139,20 @@ impl Launcher {
                 .stroke(modal_stroke)
                 .corner_radius(8)
                 .inner_margin(modal_margin);
-            let modal_area = egui::Modal::default_area(Id::new(id)).constrain(true);
-            let modal = egui::Modal::new(Id::new(id))
-                .area(modal_area)
-                .backdrop_color(backdrop)
-                .frame(modal_frame)
-                .show(ctx, |ui| {
+            let modal_area = egui::Modal::default_area(Id::new(id))
+                .constrain(true)
+                .interactable(!overlay_disabled);
+            let modal = show_modal_with_enabled(
+                ctx,
+                Id::new(id),
+                modal_area,
+                Some(backdrop),
+                Some(modal_frame),
+                !overlay_disabled,
+                |ui| {
                     ui.set_width(width);
                     ui.set_max_width(width);
-                    if self.error.is_some() || self.msa_login.is_some() {
+                    if overlay_disabled {
                         ui.disable();
                     }
                     if matches!(dialog, Dialog::RenameGroup { .. }) {
@@ -1085,7 +1186,7 @@ impl Launcher {
                 });
 
             escape_requested =
-                keep_open && self.error.is_none() && self.msa_login.is_none() && dialog_escape(ctx, &modal);
+                keep_open && !overlay_disabled && dialog_escape(ctx, &modal);
         }
 
         if keep_open && self.dialog.is_none() {
@@ -1169,15 +1270,19 @@ impl Launcher {
 
     /// Resolves a detached viewport close request while keeping the dialog open for active overlays or dirty state.
     pub(super) fn handle_detached_dialog_close(&mut self, vp_ctx: &Context, dialog: &mut Dialog) -> bool {
+        if self
+            .active_progress
+            .as_ref()
+            .is_some_and(|p| !p.progress.is_finished())
+        {
+            return true;
+        }
         if self.clear_error() || dialog.cancel_nested_icon_picker() {
             return true;
         }
         match dialog {
-            Dialog::UpdateProgress => {
-                self.updater.cancel_download();
-                true
-            }
-            Dialog::Export(form) if form.cancel_if_working() => true,
+            Dialog::Export(form) if form.is_working() => true,
+            Dialog::Copy(form) if form.working => true,
             Dialog::Edit(instance, _, notes) => !self.finish_edit_instance_close(instance, notes),
             Dialog::ProfileSetup(state) if state.submitting => true,
             Dialog::Skins(state) if state.busy_request.is_some() => true,
@@ -1221,7 +1326,13 @@ impl Launcher {
         }
     }
 
-    fn show_message_dialog(&mut self, ctx: &Context, mut dialog: Dialog) -> bool {
+    fn show_message_dialog(
+        &mut self,
+        ctx: &Context,
+        mut dialog: Dialog,
+        allow_error_host: bool,
+        background_disabled: bool,
+    ) -> bool {
         let (spec, mut state) = Self::message_dialog_parts(&dialog);
         let mut result = MessageBoxResult::Pending;
         let mut error_shown = false;
@@ -1240,19 +1351,26 @@ impl Launcher {
 
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
                 let close_requested = vp_ctx.input(|i| i.viewport().close_requested());
-                if close_requested {
-                    if self.clear_error() {
-                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    } else {
-                        result = escape_result_for_spec(&spec);
-                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        return;
-                    }
+                if close_requested
+                    && self.should_close_detached_dialog(
+                        vp_ctx,
+                        allow_error_host,
+                        background_disabled,
+                    )
+                {
+                    result = escape_result_for_spec(&spec);
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
                 }
 
                 let style = vp_ctx.style();
                 let fill = style.visuals.window_fill;
                 let has_error = self.error.is_some();
+                let panel_disabled = background_disabled
+                    || has_error
+                    || self.msa_login.is_some()
+                    || self.active_progress.is_some()
+                    || self.modpack_install.is_some();
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::central_panel(&style)
@@ -1260,26 +1378,31 @@ impl Launcher {
                             .inner_margin(Margin::symmetric(16, 14)),
                     )
                     .show(vp_ctx, |ui| {
-                        if has_error {
+                        if panel_disabled {
                             ui.disable();
                         }
                         result = show_message_box_contents(ui, &spec, &mut state);
                     });
                 if result != MessageBoxResult::Pending {
                     vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                } else if has_error {
+                } else if allow_error_host && has_error {
                     error_shown = true;
                     self.show_error_dialog(vp_ctx);
                 }
             });
         } else {
+            let enabled = !background_disabled
+                && self.error.is_none()
+                && self.msa_login.is_none()
+                && self.active_progress.is_none()
+                && self.modpack_install.is_none();
             result = show_embedded_message_modal_with_enabled(
                 ctx,
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut state,
-                self.error.is_none(),
+                enabled,
             );
         }
 
@@ -1577,6 +1700,10 @@ impl Launcher {
             return true;
         }
 
+        if form.working {
+            ui.disable();
+        }
+
         let enter = dialog_body(ui, (body_height - 46.0).max(90.0), |ui| {
             ui.vertical_centered(|ui| {
                 let (rect, button) = ui.allocate_exact_size(vec2(86.0, 86.0), Sense::click());
@@ -1648,22 +1775,108 @@ impl Launcher {
                 (ui.add_enabled(ready, egui::Button::new("OK")).clicked(), cancel, help)
             }
         });
+        if form.working {
+            return true;
+        }
         if help {
             ui.ctx().open_url(egui::OpenUrl::new_tab("https://prismlauncher.org/wiki/help-pages/instance-copy"));
         }
         if cancel { return false; }
         if !ready || !(ok || enter) || ui.is_sizing_pass() { return true; }
-        match self.store.copy_with_options(&form.instance, name, form.options()) {
+
+        let name = name.to_owned();
+        let instance = form.instance.clone();
+        let group = form.group.trim().to_owned();
+        let icon = if form.icon.is_empty() {
+            "default".to_owned()
+        } else {
+            form.icon.clone()
+        };
+        let keep_playtime = form.keep_playtime;
+        let copy_game_options = form.copy_game_options;
+        let copy_saves = form.copy_saves;
+        let copy_resource_packs = form.copy_respacks;
+        let copy_shader_packs = form.copy_shaderpacks;
+        let copy_servers = form.copy_servers;
+        let copy_mods = form.copy_mods;
+        let copy_screenshots = form.copy_screenshots;
+
+        form.working = true;
+        let progress = self.begin_active_progress(
+            ui.ctx(),
+            "Please wait...",
+            format!("Copying instance {}", form.instance.name),
+        );
+        progress.set_abortable(true, true);
+        let cancel_flag = progress.cancelled_arc();
+        let worker_progress = Arc::clone(&progress);
+        let (tx, worker_ctx, root) = (
+            self.tx.clone(),
+            ui.ctx().clone(),
+            self.store.root.clone(),
+        );
+        if let Err(error) = thread::Builder::new()
+            .name("instance-copy".into())
+            .spawn(move || {
+                let result = run_guarded(|| {
+                    Store::new(root).and_then(|store| {
+                        store.copy_with_options_with_progress(
+                            &instance,
+                            &name,
+                            crate::instances::InstanceCopyOptions {
+                                group: &group,
+                                icon: &icon,
+                                keep_playtime,
+                                copy_game_options,
+                                copy_saves,
+                                copy_resource_packs,
+                                copy_shader_packs,
+                                copy_servers,
+                                copy_mods,
+                                copy_screenshots,
+                            },
+                            Some(&worker_progress),
+                            &cancel_flag,
+                        )
+                    })
+                });
+                let _ = tx.send(Event::InstanceCopied(result));
+                worker_ctx.request_repaint();
+            })
+        {
+            form.working = false;
+            self.clear_active_progress();
+            self.show_error(error.into());
+        }
+        true
+    }
+
+    pub(super) fn finish_instance_copy(&mut self, result: Result<Instance>) {
+        {
+            let Some(Dialog::Copy(form)) = &mut self.dialog else {
+                return;
+            };
+            if !form.working {
+                return;
+            }
+            form.working = false;
+        }
+        let aborted = self
+            .active_progress
+            .as_ref()
+            .is_some_and(|state| state.progress.is_cancelled());
+        self.clear_active_progress();
+        match result {
             Ok(instance) => {
                 self.reload();
                 self.select(instance.id);
                 self.flash = format!("Copied to {}.", instance.name);
-                false
+                self.dialog = None;
             }
-            Err(error) => {
-                self.show_error(error);
-                true
+            Err(_) if aborted => {
+                self.flash = "Instance copy cancelled.".into();
             }
+            Err(error) => self.show_error(error),
         }
     }
 

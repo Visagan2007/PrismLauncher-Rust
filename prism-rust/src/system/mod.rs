@@ -2,11 +2,14 @@ pub mod archive_input;
 pub mod auth;
 pub mod commandline;
 pub mod display;
+#[cfg(all(windows, not(test)))]
+pub(crate) mod efficiency;
 pub(crate) mod filesystem;
 pub mod http;
 pub mod local_peer;
 #[cfg(target_os = "macos")]
 pub mod macos_menu;
 pub mod msa;
+pub mod progress;
 pub mod shortcut;
 pub(crate) mod self_update;

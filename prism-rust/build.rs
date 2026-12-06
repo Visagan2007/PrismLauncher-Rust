@@ -166,11 +166,12 @@ fn find_windres() -> Option<PathBuf> {
 }
 
 fn find_rc_exe() -> Option<PathBuf> {
-    if cfg!(windows) {
-        if let Some(found) = find_in_path(&["rc.exe", "llvm-rc.exe"]) {
-            return Some(found);
-        }
-    } else if let Some(found) = find_in_path(&["llvm-rc"]) {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["rc.exe", "llvm-rc.exe"]
+    } else {
+        &["llvm-rc"]
+    };
+    if let Some(found) = find_in_path(candidates) {
         return Some(found);
     }
 

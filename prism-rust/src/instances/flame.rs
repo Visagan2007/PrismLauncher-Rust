@@ -5,9 +5,12 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::{NamedTempFile, TempDir, TempPath};
 use zip::ZipArchive;
 
 use crate::curseforge::{
@@ -15,6 +18,8 @@ use crate::curseforge::{
     WORLD_CLASS_ID, verify_file,
 };
 use crate::meta::MetaClient;
+use crate::system::http::{self, DownloadJobOptions, TransferError};
+use crate::system::progress::{TaskProgress, TaskStepHandle};
 
 use super::{
     CONFIG, Instance, Store, components::update_profile_version_and_loader, copy_directory,
@@ -185,6 +190,8 @@ struct InstallFile<'a> {
     manual: Option<&'a Path>,
 }
 
+type FlameAcquire<'a> = dyn FnMut(Vec<InstallFile<'_>>, &Path, &mut BTreeSet<PathBuf>, &mut String) -> Result<()> + 'a;
+
 impl Store {
     pub(crate) fn prepare_flame_pack(source: &Path) -> Result<PreparedFlamePack> {
         Self::prepare_flame_pack_file(File::open(source)?)
@@ -194,22 +201,78 @@ impl Store {
         PreparedFlamePack::open(source)
     }
 
+    #[cfg(test)]
     pub(crate) fn install_flame_pack(
         &self,
-        mut pack: PreparedFlamePack,
+        pack: PreparedFlamePack,
         files: &[FlameResolvedFile],
         options: FlameInstallOptions<'_>,
         mut fetch: impl FnMut(&FlameResolvedFile) -> Result<File>,
     ) -> Result<Instance> {
-        check_cancelled(options.cancelled)?;
+        self.install_flame_pack_inner(pack, files, &options, None, &mut |install, game_dir, destinations, installed_rel| {
+            acquire_flame_files_sequential(
+                install,
+                game_dir,
+                destinations,
+                installed_rel,
+                false,
+                false,
+                options.cancelled,
+                options.on_progress,
+                &mut fetch,
+            )
+        })
+    }
+
+    pub(crate) fn install_flame_pack_with_progress(
+        &self,
+        pack: PreparedFlamePack,
+        files: &[FlameResolvedFile],
+        options: FlameInstallOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+        fetch: impl Fn(&FlameResolvedFile, &Path, &TaskStepHandle, &AtomicBool) -> std::result::Result<TempPath, TransferError>
+            + Sync,
+    ) -> Result<Instance> {
+        self.install_flame_pack_inner(
+            pack,
+            files,
+            &options,
+            progress,
+            &mut |install, game_dir, destinations, installed_rel| {
+                acquire_flame_files_concurrent(
+                    install,
+                    game_dir,
+                    destinations,
+                    installed_rel,
+                    false,
+                    false,
+                    options.cancelled,
+                    options.on_progress,
+                    progress,
+                    &fetch,
+                )
+            },
+        )
+    }
+
+    fn install_flame_pack_inner(
+        &self,
+        mut pack: PreparedFlamePack,
+        files: &[FlameResolvedFile],
+        options: &FlameInstallOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+        acquire: &mut FlameAcquire<'_>,
+    ) -> Result<Instance> {
+        check_cancelled_with_progress(options.cancelled, progress)?;
         ensure!(
             options.allow_untrusted || pack.untrusted_files().is_empty(),
             "The CurseForge pack contains bundled mods that require approval"
         );
+        let cancel_flag = effective_cancelled(options.cancelled, progress);
         let name = options.name.unwrap_or(&pack.manifest.name).to_owned();
         validate_label("CurseForge pack name", &name)?;
-        let install = plan_files(&pack.manifest, files, &options)?;
-        let loader = resolve_loader(&pack.manifest.minecraft, options.cancelled)?;
+        let install = plan_files(&pack.manifest, files, options)?;
+        let loader = resolve_loader(&pack.manifest.minecraft, cancel_flag)?;
         let icon = if !matches!(options.icon, "" | "default") {
             options.icon.to_owned()
         } else {
@@ -258,55 +321,100 @@ impl Store {
             &pack.manifest,
             options.managed.as_ref(),
         )?;
-        pack.stage_overrides(&stage, options.cancelled)?;
+        pack.stage_overrides(&stage, cancel_flag)?;
 
-        let total = install.len();
-        if let Some(progress) = options.on_progress {
-            progress(0, total);
-        }
         let game_dir = stage.path().join("minecraft");
         let mut destinations = BTreeSet::new();
         let mut installed_rel = String::new();
-        for (index, item) in install.into_iter().enumerate() {
-            check_cancelled(options.cancelled)?;
-            let mut source = match item.manual {
-                Some(path) => open_manual_file(item.metadata, path),
-                None => fetch(item.metadata),
-            }
-            .with_context(|| format!("Acquire {}", item.metadata.file_name))?;
-            install_file(
-                &item,
-                &mut source,
-                &game_dir,
-                &mut destinations,
-                options.cancelled,
-            )?;
-            installed_rel.push_str(&item.destination.to_string_lossy().replace('\\', "/"));
-            installed_rel.push('\n');
-            if let Some(progress) = options.on_progress {
-                progress(index + 1, total);
-            }
-        }
+        acquire(install, &game_dir, &mut destinations, &mut installed_rel)?;
         fs::write(stage.path().join("flame/installed-files.txt"), installed_rel)?;
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         let _lock = self.lock()?;
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         self.commit(stage.path(), &name, options.group)
     }
 
+    #[cfg(test)]
     pub(crate) fn update_flame_pack(
         &self,
         instance: &Instance,
-        mut pack: PreparedFlamePack,
+        pack: PreparedFlamePack,
         files: &[FlameResolvedFile],
         options: FlameUpdateOptions<'_>,
         mut fetch: impl FnMut(&FlameResolvedFile) -> Result<File>,
     ) -> Result<Instance> {
-        check_cancelled(options.cancelled)?;
+        let keep_saves = options.keep_saves;
+        self.update_flame_pack_inner(
+            instance,
+            pack,
+            files,
+            &options,
+            None,
+            &mut |install, game_dir, destinations, installed_rel| {
+                acquire_flame_files_sequential(
+                    install,
+                    game_dir,
+                    destinations,
+                    installed_rel,
+                    true,
+                    keep_saves,
+                    options.cancelled,
+                    options.on_progress,
+                    &mut fetch,
+                )
+            },
+        )
+    }
+
+    pub(crate) fn update_flame_pack_with_progress(
+        &self,
+        instance: &Instance,
+        pack: PreparedFlamePack,
+        files: &[FlameResolvedFile],
+        options: FlameUpdateOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+        fetch: impl Fn(&FlameResolvedFile, &Path, &TaskStepHandle, &AtomicBool) -> std::result::Result<TempPath, TransferError>
+            + Sync,
+    ) -> Result<Instance> {
+        let keep_saves = options.keep_saves;
+        self.update_flame_pack_inner(
+            instance,
+            pack,
+            files,
+            &options,
+            progress,
+            &mut |install, game_dir, destinations, installed_rel| {
+                acquire_flame_files_concurrent(
+                    install,
+                    game_dir,
+                    destinations,
+                    installed_rel,
+                    true,
+                    keep_saves,
+                    options.cancelled,
+                    options.on_progress,
+                    progress,
+                    &fetch,
+                )
+            },
+        )
+    }
+
+    fn update_flame_pack_inner(
+        &self,
+        instance: &Instance,
+        mut pack: PreparedFlamePack,
+        files: &[FlameResolvedFile],
+        options: &FlameUpdateOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+        acquire: &mut FlameAcquire<'_>,
+    ) -> Result<Instance> {
+        check_cancelled_with_progress(options.cancelled, progress)?;
         ensure!(
             options.allow_untrusted || pack.untrusted_files().is_empty(),
             "The CurseForge pack contains bundled mods that require approval"
         );
+        let cancel_flag = effective_cancelled(options.cancelled, progress);
         let _lock = self.lock()?;
         let source = self.checked_instance(instance)?;
         let group = self.read_groups()?.group_for(&instance.id);
@@ -335,15 +443,15 @@ impl Store {
             manual_files: options.manual_files,
             skipped_blocked: options.skipped_blocked,
             allow_untrusted: options.allow_untrusted,
-            cancelled: options.cancelled,
+            cancelled: cancel_flag,
             on_progress: options.on_progress,
         };
         let install = plan_files(&pack.manifest, files, &install_opts)?;
-        let loader = resolve_loader(&pack.manifest.minecraft, options.cancelled)?;
+        let loader = resolve_loader(&pack.manifest.minecraft, cancel_flag)?;
 
         let replacement = self.stage()?;
         copy_directory(&source, replacement.path())?;
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
 
         let game_name = original
             .checked_game_dir()?
@@ -385,7 +493,7 @@ impl Store {
         let mut override_inv = String::new();
         if pack.overrides_present {
             for (relative, override_entry) in &pack.overrides {
-                check_cancelled(options.cancelled)?;
+                check_cancelled_with_progress(options.cancelled, progress)?;
                 if options.keep_saves
                     && relative
                         .components()
@@ -412,7 +520,7 @@ impl Store {
                 }
                 let output = File::create_new(&target)?;
                 let size =
-                    copy_checked(src.take(expected.saturating_add(1)), output, options.cancelled)?;
+                    copy_checked(src.take(expected.saturating_add(1)), output, cancel_flag)?;
                 ensure!(
                     size == expected,
                     "ZIP size mismatch for {}",
@@ -424,46 +532,9 @@ impl Store {
         }
         fs::write(provenance.join("overrides.txt"), override_inv)?;
 
-        let total = install.len();
-        if let Some(progress) = options.on_progress {
-            progress(0, total);
-        }
         let mut destinations = BTreeSet::new();
         let mut installed_rel = String::new();
-        for (index, item) in install.into_iter().enumerate() {
-            check_cancelled(options.cancelled)?;
-            if options.keep_saves
-                && item
-                    .destination
-                    .components()
-                    .next()
-                    .and_then(|c| c.as_os_str().to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("saves"))
-            {
-                continue;
-            }
-            let mut src = match item.manual {
-                Some(path) => open_manual_file(item.metadata, path),
-                None => fetch(item.metadata),
-            }
-            .with_context(|| format!("Acquire {}", item.metadata.file_name))?;
-            let existing = game_dir.join(&item.destination);
-            if existing.exists() {
-                let _ = fs::remove_file(&existing);
-            }
-            install_file(
-                &item,
-                &mut src,
-                &game_dir,
-                &mut destinations,
-                options.cancelled,
-            )?;
-            installed_rel.push_str(&item.destination.to_string_lossy().replace('\\', "/"));
-            installed_rel.push('\n');
-            if let Some(progress) = options.on_progress {
-                progress(index + 1, total);
-            }
-        }
+        acquire(install, &game_dir, &mut destinations, &mut installed_rel)?;
         fs::write(provenance.join("installed-files.txt"), installed_rel)?;
 
         update_profile_version_and_loader(
@@ -491,7 +562,7 @@ impl Store {
             replacement.path().to_owned(),
             original.group,
         )?;
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         self.replace_instance_stage(replacement.path(), &source, "CurseForge")?;
         Ok(Instance {
             path: source,
@@ -952,6 +1023,223 @@ fn copy_checked(
     }
 }
 
+fn is_saved_destination(path: &Path) -> bool {
+    path.components()
+        .next()
+        .and_then(|c| c.as_os_str().to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("saves"))
+}
+
+fn check_cancelled_with_progress(
+    cancelled: Option<&AtomicBool>,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<()> {
+    ensure!(
+        !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            && !progress.is_some_and(|p| p.is_cancelled()),
+        "CurseForge pack operation cancelled"
+    );
+    Ok(())
+}
+
+fn effective_cancelled<'a>(
+    cancelled: Option<&'a AtomicBool>,
+    progress: Option<&'a Arc<TaskProgress>>,
+) -> Option<&'a AtomicBool> {
+    cancelled.or_else(|| progress.map(|p| p.cancelled_flag()))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn acquire_flame_files_sequential(
+    install: Vec<InstallFile<'_>>,
+    game_dir: &Path,
+    destinations: &mut BTreeSet<PathBuf>,
+    installed_rel: &mut String,
+    remove_existing: bool,
+    keep_saves: bool,
+    cancelled: Option<&AtomicBool>,
+    on_progress: Option<&dyn Fn(usize, usize)>,
+    mut fetch: impl FnMut(&FlameResolvedFile) -> Result<File>,
+) -> Result<()> {
+    let total = install.len();
+    if let Some(progress) = on_progress {
+        progress(0, total);
+    }
+    for (index, item) in install.into_iter().enumerate() {
+        check_cancelled(cancelled)?;
+        if keep_saves && is_saved_destination(&item.destination) {
+            continue;
+        }
+        let mut src = match item.manual {
+            Some(path) => open_manual_file(item.metadata, path),
+            None => fetch(item.metadata),
+        }
+        .with_context(|| format!("Acquire {}", item.metadata.file_name))?;
+        if remove_existing {
+            let existing = game_dir.join(&item.destination);
+            if existing.exists() {
+                let _ = fs::remove_file(&existing);
+            }
+        }
+        install_file(&item, &mut src, game_dir, destinations, cancelled)?;
+        installed_rel.push_str(&item.destination.to_string_lossy().replace('\\', "/"));
+        installed_rel.push('\n');
+        if let Some(progress) = on_progress {
+            progress(index + 1, total);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_flame_files_concurrent(
+    install: Vec<InstallFile<'_>>,
+    game_dir: &Path,
+    destinations: &mut BTreeSet<PathBuf>,
+    installed_rel: &mut String,
+    remove_existing: bool,
+    keep_saves: bool,
+    cancelled: Option<&AtomicBool>,
+    on_progress: Option<&dyn Fn(usize, usize)>,
+    progress: Option<&Arc<TaskProgress>>,
+    fetch: &(impl Fn(&FlameResolvedFile, &Path, &TaskStepHandle, &AtomicBool) -> std::result::Result<TempPath, TransferError>
+          + Sync),
+) -> Result<()> {
+    enum StagedFlameSource {
+        Downloaded(TempPath),
+        Manual(PathBuf),
+    }
+
+    let active: Vec<InstallFile<'_>> = install
+        .into_iter()
+        .filter(|item| !(keep_saves && is_saved_destination(&item.destination)))
+        .collect();
+    let total = active.len();
+    if let Some(cb) = on_progress {
+        cb(0, total);
+    }
+    let download_stage = tempfile::tempdir_in(game_dir.parent().unwrap_or(game_dir))?;
+    let slots: Vec<Mutex<Option<StagedFlameSource>>> =
+        (0..active.len()).map(|_| Mutex::new(None)).collect();
+    let mut remote_indices = Vec::new();
+    let mut manual_indices = Vec::new();
+    for (idx, item) in active.iter().enumerate() {
+        if item.manual.is_some() {
+            manual_indices.push(idx);
+        } else {
+            remote_indices.push(idx);
+        }
+    }
+
+    let mut done_so_far = 0usize;
+    let dummy_cancel = AtomicBool::new(false);
+    let cancel_flag = cancelled
+        .or_else(|| progress.map(|p| p.cancelled_flag()))
+        .unwrap_or(&dummy_cancel);
+
+    if !remote_indices.is_empty() {
+        if let Some(prog) = progress {
+            prog.set_status("Downloading mods...");
+        }
+        let completed = AtomicUsize::new(0);
+        let run_job = |tx: Option<std::sync::mpsc::Sender<usize>>| -> Result<()> {
+            let _tx_guard = tx;
+            http::run_download_job(
+                &remote_indices,
+                DownloadJobOptions::new("Download CurseForge mods", progress.is_some()),
+                progress,
+                cancel_flag,
+                |&idx| {
+                    active[idx]
+                        .metadata
+                        .download_url
+                        .as_deref()
+                        .and_then(|raw| reqwest::Url::parse(raw).ok())
+                },
+                |&idx, step, worker_cancel| {
+                    if worker_cancel.load(Ordering::Relaxed)
+                        || progress.is_some_and(|p| p.is_cancelled())
+                    {
+                        return Err(TransferError::cancelled(None));
+                    }
+                    let temp_path = fetch(
+                        active[idx].metadata,
+                        download_stage.path(),
+                        step,
+                        worker_cancel,
+                    )?;
+                    *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(StagedFlameSource::Downloaded(temp_path));
+                    let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(sender) = _tx_guard.as_ref() {
+                        let _ = sender.send(count);
+                    }
+                    Ok(())
+                },
+            )
+        };
+        if let Some(cb) = on_progress {
+            let (tx, rx) = std::sync::mpsc::channel::<usize>();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(move || run_job(Some(tx)));
+                for done in rx {
+                    cb(done, total);
+                }
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("CurseForge download worker panicked"))?
+            })?;
+        } else {
+            run_job(None)?;
+        }
+        done_so_far = remote_indices.len();
+    }
+
+    if !manual_indices.is_empty() {
+        if let Some(prog) = progress {
+            prog.set_status("Copying Blocked Mods...");
+        }
+        for idx in manual_indices {
+            check_cancelled_with_progress(cancelled, progress)?;
+            let item = &active[idx];
+            let path = item.manual.expect("manual index");
+            open_manual_file(item.metadata, path)
+                .with_context(|| format!("Acquire {}", item.metadata.file_name))?;
+            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(StagedFlameSource::Manual(path.to_path_buf()));
+            done_so_far += 1;
+            if let Some(cb) = on_progress {
+                cb(done_so_far, total);
+            }
+        }
+    }
+
+    let eff_cancel = effective_cancelled(cancelled, progress);
+    for (item, slot) in active.into_iter().zip(slots) {
+        check_cancelled_with_progress(cancelled, progress)?;
+        let staged = slot
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_context(|| format!("Missing acquired file {}", item.metadata.file_name))?;
+        let mut src = match &staged {
+            StagedFlameSource::Downloaded(path) => File::open(path)?,
+            StagedFlameSource::Manual(path) => open_manual_file(item.metadata, path)
+                .with_context(|| format!("Acquire {}", item.metadata.file_name))?,
+        };
+        if remove_existing {
+            let existing = game_dir.join(&item.destination);
+            if existing.exists() {
+                let _ = fs::remove_file(&existing);
+            }
+        }
+        install_file(&item, &mut src, game_dir, destinations, eff_cancel)?;
+        installed_rel.push_str(&item.destination.to_string_lossy().replace('\\', "/"));
+        installed_rel.push('\n');
+    }
+    Ok(())
+}
+
 fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<()> {
     ensure!(
         !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)),
@@ -1404,7 +1692,7 @@ mod tests {
             profile["components"][1],
             json!({"uid": "net.fabricmc.fabric-loader", "version": "0.16.14"})
         );
-        let reloaded = Store::new(store.root.clone())?.list()?;
+        let reloaded = Store::new(store.root)?.list()?;
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].id, installed.id);
         assert_eq!(reloaded[0].group, installed.group);
@@ -1993,6 +2281,237 @@ mod tests {
             fs::read(icons_dir.join("Flame_Flame Dot Minecraft_Icon.png"))?,
             dot_mc_png
         );
+        Ok(())
+    }
+
+    #[test]
+    fn install_flame_pack_with_progress_downloads_concurrently_and_handles_retry_and_abort()
+    -> Result<()> {
+        use crate::system::http::{self, DigestKind, ExpectedHash, TransferError};
+        use crate::system::progress::{RetryDecision, TaskProgress, TaskStepState};
+        use reqwest::Url;
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().join("launcher"))?;
+
+        let bytes_1 = b"flame-mod-1";
+        let bytes_2 = b"flame-mod-2";
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let arrivals = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let arrivals_srv = Arc::clone(&arrivals);
+        let retry_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retry_hits_srv = Arc::clone(&retry_hits);
+
+        let server = thread::spawn(move || -> Result<()> {
+            // 2 concurrent hits for mod 1 & mod 2, plus 4 hits for transient 500 -> 200 retry test.
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept()?;
+                let arr = Arc::clone(&arrivals_srv);
+                handlers.push(thread::spawn(move || -> Result<()> {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut req = String::new();
+                    reader.read_line(&mut req)?;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line)? > 0 {
+                        if line == "\r\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let (lock, cv) = &*arr;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    cv.notify_all();
+                    let (guard, _) = cv
+                        .wait_timeout_while(count, Duration::from_secs(3), |c| *c < 2)
+                        .unwrap();
+                    ensure!(*guard >= 2, "Expected 2 concurrent Flame download workers");
+                    drop(guard);
+
+                    let body = if req.contains("/1.jar") {
+                        bytes_1.as_slice()
+                    } else {
+                        bytes_2.as_slice()
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )?;
+                    stream.write_all(body)?;
+                    Ok(())
+                }));
+            }
+            for h in handlers {
+                h.join().unwrap()?;
+            }
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept()?;
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line)? > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let hit = retry_hits_srv.fetch_add(1, Ordering::Relaxed);
+                if hit < 3 {
+                    stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )?;
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes_1.len()
+                    )?;
+                    stream.write_all(bytes_1)?;
+                }
+            }
+            Ok(())
+        });
+
+        let client = http::direct_test_client(Duration::from_secs(5));
+        let fetch_http = |file: &FlameResolvedFile,
+                          stage_dir: &Path,
+                          step: &crate::system::progress::TaskStepHandle,
+                          cancel: &AtomicBool|
+         -> std::result::Result<TempPath, TransferError> {
+            let url_str = file
+                .download_url
+                .as_deref()
+                .ok_or_else(|| TransferError::new(None, "Missing URL"))?;
+            let url = Url::parse(url_str).map_err(|e| TransferError::new(None, e.to_string()))?;
+            let resp = client
+                .get(url.clone())
+                .send()
+                .map_err(|e| TransferError::from_reqwest(Some(&url), e))?;
+            if !resp.status().is_success() {
+                return Err(TransferError::from_http_status(
+                    Some(&url),
+                    resp.status(),
+                    None,
+                ));
+            }
+            let mut tmp = NamedTempFile::new_in(stage_dir)
+                .map_err(|e| TransferError::from_anyhow(Some(&url), e.into()))?;
+            http::stream_to_file(
+                resp,
+                &mut tmp,
+                file.size,
+                Some(file.size),
+                file.sha1.as_deref().map(|hex| ExpectedHash {
+                    kind: DigestKind::Sha1,
+                    hex,
+                }),
+                Some(cancel),
+                Some(step),
+            )
+            .map_err(|e| TransferError::from_anyhow(Some(&url), e))?;
+            tmp.flush()
+                .map_err(|e| TransferError::from_anyhow(Some(&url), e.into()))?;
+            Ok(tmp.into_temp_path())
+        };
+
+        let m1 = json!({
+            "manifestVersion": 1,
+            "manifestType": "minecraftModpack",
+            "minecraft": {"version": "1.20.1"},
+            "name": "FlameConcurrent",
+            "version": "1.0",
+            "files": [
+                {"projectID": 10, "fileID": 1, "required": true},
+                {"projectID": 10, "fileID": 2, "required": true},
+            ]
+        });
+        let f1 = resolved_file(1, "1.jar", Some(&format!("http://{addr}/1.jar")), bytes_1);
+        let f2 = resolved_file(2, "2.jar", Some(&format!("http://{addr}/2.jar")), bytes_2);
+        let prog_a = TaskProgress::noop();
+        let installed = store.install_flame_pack_with_progress(
+            PreparedFlamePack::open(pack_archive(&m1, &[])?)?,
+            &[f1, f2],
+            FlameInstallOptions {
+                name: Some("FlameConcurrent"),
+                group: "",
+                icon: "flame",
+                managed: None,
+                enabled_optional: &[],
+                manual_files: &BTreeMap::new(),
+                skipped_blocked: &[],
+                allow_untrusted: false,
+                cancelled: Some(prog_a.cancelled_flag()),
+                on_progress: None,
+            },
+            Some(&prog_a),
+            fetch_http,
+        )?;
+        let snap_a = prog_a.snapshot();
+        assert!(snap_a.is_multi_step);
+        assert_eq!(snap_a.details, "2 out of 2 complete");
+        assert!(
+            snap_a
+                .steps
+                .iter()
+                .all(|s| s.state == TaskStepState::Succeeded)
+        );
+        assert_eq!(fs::read(installed.game_dir().join("mods/1.jar"))?, bytes_1);
+        assert_eq!(fs::read(installed.game_dir().join("mods/2.jar"))?, bytes_2);
+
+        let m2 = json!({
+            "manifestVersion": 1,
+            "manifestType": "minecraftModpack",
+            "minecraft": {"version": "1.20.1"},
+            "name": "FlameRetry",
+            "version": "1.0",
+            "files": [{"projectID": 10, "fileID": 1, "required": true}]
+        });
+        let f_retry = resolved_file(1, "1.jar", Some(&format!("http://{addr}/retry.jar")), bytes_1);
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+        let prog_b = TaskProgress::with_wake(Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
+        let prog_b_ui = Arc::clone(&prog_b);
+        let ui = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if prog_b_ui.snapshot().retry_prompt.is_some() {
+                    prog_b_ui.resolve_retry(RetryDecision::Retry);
+                    return true;
+                }
+                let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+            }
+            false
+        });
+        let retried = store.install_flame_pack_with_progress(
+            PreparedFlamePack::open(pack_archive(&m2, &[])?)?,
+            &[f_retry],
+            FlameInstallOptions {
+                name: Some("FlameRetry"),
+                group: "",
+                icon: "flame",
+                managed: None,
+                enabled_optional: &[],
+                manual_files: &BTreeMap::new(),
+                skipped_blocked: &[],
+                allow_untrusted: false,
+                cancelled: Some(prog_b.cancelled_flag()),
+                on_progress: None,
+            },
+            Some(&prog_b),
+            fetch_http,
+        )?;
+        assert!(ui.join().unwrap());
+        server.join().unwrap()?;
+        assert_eq!(fs::read(retried.game_dir().join("mods/1.jar"))?, bytes_1);
         Ok(())
     }
 }

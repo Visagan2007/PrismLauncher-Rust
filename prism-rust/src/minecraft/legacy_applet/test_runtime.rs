@@ -216,6 +216,7 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
                         instance: &instance,
                         settings: &settings,
                         session: &session,
+                        progress: None,
                     },
                     &cancelled,
                     |line| {

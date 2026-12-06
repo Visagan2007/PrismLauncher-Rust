@@ -6,8 +6,6 @@ use std::sync::{
 use crate::java_detector::{JavaRuntime, discover_java_runtimes};
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::managed_java;
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
-use crate::managed_java::InstallProgress;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::run_guarded;
@@ -59,7 +57,6 @@ pub(super) struct ManagedJavaInstall {
 struct InstallJob {
     id: u64,
     cancelled: Arc<AtomicBool>,
-    progress: InstallProgress,
 }
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
@@ -92,10 +89,14 @@ impl ManagedJavaInstall {
         }
     }
 
-    pub(super) fn progress(&mut self, id: u64, progress: InstallProgress) {
-        if let Some(job) = self.job.as_mut().filter(|job| job.id == id) {
-            job.progress = progress;
-        }
+    pub(super) fn is_active_job(&self, id: u64) -> bool {
+        self.job.as_ref().is_some_and(|job| job.id == id)
+    }
+
+    pub(super) fn is_job_cancelled(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.cancelled.load(Ordering::Relaxed))
     }
 
     /// Returns whether a runtime was published and discovery needs a refresh.
@@ -335,40 +336,17 @@ impl Launcher {
         if !panel.open && panel.job.is_none() {
             return;
         }
+        let installing = panel.job.is_some();
         let mut start = false;
         ui.group(|ui| {
             ui.strong("Install Java");
-            if let Some(job) = &panel.job {
-                if job.cancelled.load(Ordering::Relaxed) {
-                    ui.spinner();
-                    ui.label("Cancelling Java installation…");
-                    return;
-                }
-                match &job.progress {
-                    InstallProgress::ReadingMetadata => {
-                        ui.label("Reading Mojang Java metadata…");
-                    }
-                    InstallProgress::Downloading { completed, total } => {
-                        let progress = *completed as f32 / (*total).max(1) as f32;
-                        ui.add(
-                            egui::ProgressBar::new(progress)
-                                .text(format!("Downloading Java files ({completed}/{total})")),
-                        );
-                    }
-                    InstallProgress::Verifying => {
-                        ui.label("Verifying Java installation…");
-                    }
-                }
-                if ui.button("Cancel").clicked() {
-                    job.cancelled.store(true, Ordering::Relaxed);
-                }
-                return;
-            }
             ui.label("Mojang · Windows x64");
-            ui.horizontal(|ui| {
-                for major in managed_java::SUPPORTED_MAJORS {
-                    prism_radio(ui, &mut panel.major, major, &format!("Java {major}"));
-                }
+            ui.add_enabled_ui(!installing, |ui| {
+                ui.horizontal(|ui| {
+                    for major in managed_java::SUPPORTED_MAJORS {
+                        prism_radio(ui, &mut panel.major, major, &format!("Java {major}"));
+                    }
+                });
             });
             if let Some(message) = &panel.message {
                 match message {
@@ -381,8 +359,8 @@ impl Launcher {
                 }
             }
             ui.horizontal(|ui| {
-                start = ui.button("Install").clicked();
-                if ui.button("Close").clicked() {
+                start = ui.add_enabled(!installing, egui::Button::new("Install")).clicked();
+                if ui.add_enabled(!installing, egui::Button::new("Close")).clicked() {
                     panel.close();
                 }
             });
@@ -398,40 +376,44 @@ impl Launcher {
         let major = self.managed_java_install.major;
         let workers = self.preferences.concurrent_downloads as usize;
         let directory = self.preferences.java_managed_directory(&self.store.root);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let (tx, ctx, worker_cancelled) = (self.tx.clone(), ctx.clone(), cancelled.clone());
         if matches!(self.java_discovery, JavaDiscovery::Searching { .. }) {
             self.java_discovery = JavaDiscovery::Idle;
         }
         self.managed_java_install.message = None;
+        let progress = self.begin_active_progress(
+            ctx,
+            "Please wait...",
+            "Reading Mojang Java metadata...",
+        );
+        progress.set_abortable(true, true);
+        let cancelled = progress.cancelled_arc();
+        let worker_progress = Arc::clone(&progress);
+        let tx_worker = self.tx.clone();
+        let worker_ctx = ctx.clone();
+        let worker_cancelled = Arc::clone(&cancelled);
         match thread::Builder::new()
             .name("managed-java-install".into())
             .spawn(move || {
                 let result = run_guarded(|| {
-                    managed_java::install(
+                    managed_java::install_with_progress(
                         &directory,
                         major,
                         &worker_cancelled,
                         workers,
-                        |progress| {
-                            let _ = tx.send(Event::ManagedJavaProgress(id, progress));
-                            ctx.request_repaint();
-                        },
+                        |_| {},
+                        Some(&worker_progress),
                     )
                 });
-                let _ = tx.send(Event::ManagedJavaFinished(id, result));
-                ctx.request_repaint();
+                let _ = tx_worker.send(Event::ManagedJavaFinished(id, result));
+                worker_ctx.request_repaint();
             }) {
             Ok(_) => {
-                self.managed_java_install.job = Some(InstallJob {
-                    id,
-                    cancelled,
-                    progress: InstallProgress::ReadingMetadata,
-                })
+                self.managed_java_install.job = Some(InstallJob { id, cancelled });
             }
             Err(error) => {
+                self.clear_active_progress();
                 self.managed_java_install.message =
-                    Some(Err(format!("Could not start Java installation. {error}")))
+                    Some(Err(format!("Could not start Java installation. {error}")));
             }
         }
     }
@@ -490,7 +472,6 @@ mod tests {
             job: Some(InstallJob {
                 id: 2,
                 cancelled: cancelled.clone(),
-                progress: InstallProgress::ReadingMetadata,
             }),
             ..Default::default()
         };
@@ -501,21 +482,15 @@ mod tests {
             arch: "amd64".into(),
             vendor: "Mojang".into(),
         };
-        install.progress(1, InstallProgress::Verifying);
+        assert!(!install.is_active_job(1));
+        assert!(install.is_active_job(2));
         assert!(!install.finish(1, Ok(runtime())));
-        assert!(matches!(
-            install.job.as_ref().unwrap().progress,
-            InstallProgress::ReadingMetadata
-        ));
+        assert!(install.is_active_job(2));
         assert!(!cancelled.load(Ordering::Relaxed));
-        install.progress(2, InstallProgress::Verifying);
-        assert!(matches!(
-            install.job.as_ref().unwrap().progress,
-            InstallProgress::Verifying
-        ));
 
         install.close();
         assert!(cancelled.load(Ordering::Relaxed));
+        assert!(install.is_job_cancelled());
         assert!(install.job.is_some());
         assert!(!install.finish(2, Err(anyhow::anyhow!("Cancelled worker"))));
         assert!(install.job.is_none());
@@ -530,7 +505,6 @@ mod tests {
             job: Some(InstallJob {
                 id: 1,
                 cancelled: Arc::new(AtomicBool::new(false)),
-                progress: InstallProgress::Verifying,
             }),
             ..Default::default()
         };

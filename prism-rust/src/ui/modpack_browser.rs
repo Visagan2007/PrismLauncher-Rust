@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::browser_ui::{CachedIcon, IconCache, insert_icon_request};
+use super::browser_ui::{CachedIcon, IconCache, end_of_results_visible, insert_icon_request};
 use super::{Context, Event, RichText, Ui, egui, mpsc, pressed_enter, thread};
 use crate::modrinth::{self, PackFilters, PackProject, PackSearchPage, PackSort, PackVersion};
 
@@ -134,13 +134,18 @@ impl ModpackBrowser {
         self.query = Some(query.to_owned());
         self.search = Request::Ready(());
         self.packs = packs;
-        self.next_offset = Some(20);
+        self.next_offset = None;
         self.selection = selected_id.map(|project_id| Selection {
             project_id,
             details: Request::Idle,
             versions,
             version_index: 0,
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_next_page_for_test(&mut self, offset: usize) {
+        self.next_offset = Some(offset);
     }
 
     #[cfg(test)]
@@ -151,7 +156,11 @@ impl ModpackBrowser {
     }
 
     pub(super) fn loading_status(&self) -> Option<&'static str> {
-        matches!(self.search, Request::Loading(_)).then_some("Searching Modrinth…")
+        match self.search {
+            Request::Loading(_) if self.search_offset == 0 => Some("Searching Modrinth…"),
+            Request::Loading(_) => Some("Loading more modpacks…"),
+            _ => None,
+        }
     }
 
     pub(super) fn receive(&mut self, event: BrowserEvent, ctx: &Context, tx: &mpsc::Sender<Event>) {
@@ -159,8 +168,7 @@ impl ModpackBrowser {
             BrowserEvent::Search(id, result) if matches!(self.search, Request::Loading(expected) if expected == id) =>
             {
                 let packs = result.map(|page| {
-                    let next_offset = page.next_offset;
-                    let total = page.total;
+                    let previous_count = self.packs.len();
                     for pack in page.packs {
                         if !self.packs.iter().any(|old| old.id == pack.id) {
                             self.packs.push(pack);
@@ -169,7 +177,11 @@ impl ModpackBrowser {
                     if page.direct_match && self.packs.len() == 1 {
                         self.select(ctx, tx, self.packs[0].id.clone());
                     }
-                    self.next_offset = next_offset.filter(|_| self.packs.len() < total);
+                    self.next_offset = page.next_offset.filter(|&offset| {
+                        offset > self.search_offset
+                            && self.packs.len() < page.total
+                            && self.packs.len() > previous_count
+                    });
                 });
                 self.search.receive(id, packs);
             }
@@ -241,7 +253,9 @@ impl ModpackBrowser {
                 egui::Margin::same(2),
                 |ui| {
                     if !query_changed {
-                        self.project_rows(ui, &mut picked, &mut visible_icons);
+                        super::browser_ui::show_project_rows(ui, self.packs.len(), |ui, rows| {
+                            self.project_rows(ui, rows, &mut picked, &mut visible_icons);
+                        });
                     }
                     match &self.search {
                         Request::Failed(error) => {
@@ -251,8 +265,8 @@ impl ModpackBrowser {
                         Request::Ready(()) if self.packs.is_empty() => {
                             ui.label("No modpacks found.");
                         }
-                        Request::Ready(()) if self.next_offset.is_some() => {
-                            fetch_next = ui.button("Load more").clicked();
+                        Request::Ready(()) if !query_changed && self.next_offset.is_some() => {
+                            fetch_next = end_of_results_visible(ui);
                         }
                         _ => {}
                     }
@@ -350,11 +364,14 @@ impl ModpackBrowser {
             self.start_search(&ctx, tx, 0);
         } else if let Some(deadline) = self.deadline {
             ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
-        } else if fetch_next {
-            let offset = self.next_offset.unwrap_or(self.search_offset);
-            self.start_search(&ctx, tx, offset);
-        } else if let Some(project) = picked {
-            self.select(&ctx, tx, project);
+        } else {
+            if fetch_next {
+                let offset = self.next_offset.unwrap_or(self.search_offset);
+                self.start_search(&ctx, tx, offset);
+            }
+            if let Some(project) = picked {
+                self.select(&ctx, tx, project);
+            }
         }
     }
 
@@ -396,10 +413,12 @@ impl ModpackBrowser {
     fn project_rows(
         &mut self,
         ui: &mut Ui,
+        rows: std::ops::Range<usize>,
         picked: &mut Option<String>,
         visible_icons: &mut Vec<String>,
     ) {
-        for (row_idx, pack) in self.packs.iter().enumerate() {
+        for row_idx in rows {
+            let pack = &self.packs[row_idx];
             let selected = self
                 .selection
                 .as_ref()

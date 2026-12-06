@@ -1,7 +1,6 @@
 use super::*;
 
 pub(super) const WIKI: &str = "https://prismlauncher.org/wiki/";
-pub(super) const NEWS: &str = "https://prismlauncher.org/news/";
 pub(super) const MAX_LOG_LINES: usize = 2000;
 pub(super) const TOOLBAR_ROW_HEIGHT: f32 = 30.0;
 pub(super) const FOOTER_ROW_HEIGHT: f32 = 22.0;
@@ -21,7 +20,7 @@ const MAX_CACHED_RESOURCE_ICONS: usize = 2048;
 const MAX_CACHED_WORLD_TABS: usize = 8;
 const MAX_CACHED_WORLD_ICONS: usize = 256;
 const MAX_CACHED_SCREENSHOT_TABS: usize = 12;
-const MAX_CACHED_SCREENSHOT_THUMBS: usize = 512;
+const MAX_CACHED_SCREENSHOT_THUMBS: usize = 128;
 const MAX_CACHED_INSTANCE_TABS: usize = 16;
 
 #[derive(Clone, Hash, Eq, PartialEq)]
@@ -83,6 +82,27 @@ pub(in crate::ui) struct CachedScreenshotsTab {
     pub(in crate::ui) dirty: bool,
 }
 
+#[derive(Clone, Hash, Eq, PartialEq)]
+pub(in crate::ui) struct ScreenshotThumbKey {
+    pub(in crate::ui) path: PathBuf,
+    pub(in crate::ui) modified: std::time::SystemTime,
+    pub(in crate::ui) size_bytes: u64,
+}
+
+pub(in crate::ui) struct ScreenshotThumbnails {
+    pub(in crate::ui) images: super::browser_ui::IconCache<ScreenshotThumbKey, Option<TextureHandle>>,
+    pub(in crate::ui) loading: HashSet<ScreenshotThumbKey>,
+}
+
+impl Default for ScreenshotThumbnails {
+    fn default() -> Self {
+        Self {
+            images: super::browser_ui::IconCache::new(MAX_CACHED_SCREENSHOT_THUMBS),
+            loading: HashSet::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::ui) struct CachedInstanceTraitsEntry {
     pub(in crate::ui) mmc_pack_stamp: (u64, u32, u64),
@@ -139,8 +159,7 @@ pub(in crate::ui) struct EditorTabCaches {
     pub(super) world_icon_lru: VecDeque<WorldIconKey>,
     pub(in crate::ui) screenshots: HashMap<PathBuf, CachedScreenshotsTab>,
     pub(super) screenshot_lru: VecDeque<PathBuf>,
-    pub(in crate::ui) screenshot_thumbs: HashMap<(PathBuf, u64, u32, u64), egui::TextureHandle>,
-    pub(super) screenshot_thumb_lru: VecDeque<(PathBuf, u64, u32, u64)>,
+    pub(in crate::ui) screenshot_thumbs: ScreenshotThumbnails,
     instance_tabs: HashMap<PathBuf, CachedInstanceTabs>,
     instance_tab_lru: VecDeque<PathBuf>,
 }
@@ -302,24 +321,6 @@ impl EditorTabCaches {
         }
     }
 
-    pub(super) fn insert_screenshot_thumb(
-        &mut self,
-        key: (PathBuf, u64, u32, u64),
-        tex: egui::TextureHandle,
-    ) {
-        self.screenshot_thumbs.insert(key.clone(), tex);
-        if let Some(pos) = self.screenshot_thumb_lru.iter().position(|k| k == &key) {
-            self.screenshot_thumb_lru.remove(pos);
-        }
-        self.screenshot_thumb_lru.push_back(key);
-        while self.screenshot_thumbs.len() > MAX_CACHED_SCREENSHOT_THUMBS {
-            if let Some(oldest) = self.screenshot_thumb_lru.pop_front() {
-                self.screenshot_thumbs.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-    }
 }
 
 /// How long a directory listing or parsed `mmc-pack.json` is reused by the editor tabs.
@@ -391,6 +392,7 @@ pub(super) struct LogSinkState {
 }
 
 impl LogSink {
+    /// Returns whether the UI needs to be woken for this batch of game output.
     pub(super) fn push(&self, line: String) -> bool {
         self.push_line(line, false)
     }
@@ -404,6 +406,7 @@ impl LogSink {
         if state.paused && !launcher_line {
             return false;
         }
+        let needs_repaint = state.queue.is_empty();
         if line.len() > MAX_LOG_LINE_BYTES {
             let mut end = MAX_LOG_LINE_BYTES;
             while !line.is_char_boundary(end) {
@@ -420,7 +423,7 @@ impl LogSink {
         }
         state.queue.push_back(line);
         state.revision = state.revision.wrapping_add(1);
-        true
+        needs_repaint
     }
 
     /// Moves every queued line into `target`, keeping at most `MAX_LOG_LINES` there.
@@ -541,6 +544,12 @@ pub(super) fn set_resource_enabled(path: &Path, enable: bool) -> Result<PathBuf>
 }
 
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WorldTaskKind {
+    Import,
+    Copy,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ComponentVersionEntry {
     pub(super) version: String,
@@ -577,6 +586,7 @@ pub(super) enum Event {
     AtlBrowser(AtlBrowserEvent),
     AtlReview(AtlReviewEvent),
     FlameBrowser(FlameBrowserEvent),
+    CurseForgeKeyChecked(u64, Result<()>),
     FtbApp(FtbAppEvent),
     FtbBrowser(FtbBrowserEvent),
     LegacyFtbBrowser(LegacyFtbBrowserEvent),
@@ -587,6 +597,7 @@ pub(super) enum Event {
     ModpackPrepared(Result<PreparedArchive>),
     ModpackInstalled(Result<Instance>),
     PackExported(Result<()>),
+    InstanceCopied(Result<Instance>),
     NewsLoaded(Result<Option<crate::news::NewsItem>>),
     UpdateChecked(Result<Option<crate::services::updater::AvailableUpdate>>),
     UpdateDownloaded(Result<crate::system::self_update::UpdateInstall>),
@@ -597,8 +608,6 @@ pub(super) enum Event {
         bool,
     ),
     JavaDiscovered(u64, DiscoveryResult),
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    ManagedJavaProgress(u64, crate::managed_java::InstallProgress),
     #[cfg(all(windows, target_arch = "x86_64"))]
     ManagedJavaFinished(u64, Result<crate::java_detector::JavaRuntime>),
     LogUploaded {
@@ -613,7 +622,7 @@ pub(super) enum Event {
         online: Option<u32>,
     },
     ScreenshotThumbReady {
-        path: PathBuf,
+        key: ScreenshotThumbKey,
         rgba: std::result::Result<(Vec<u8>, u32, u32), String>,
     },
     ScreenshotsUploaded(Result<String>),
@@ -635,6 +644,14 @@ pub(super) enum Event {
         cape_id: String,
         path: PathBuf,
         image: image::RgbaImage,
+    },
+    CapesFetchFinished,
+    WorldTaskFinished {
+        saves_dir: PathBuf,
+        kind: WorldTaskKind,
+        imported: Vec<PathBuf>,
+        errors: Vec<String>,
+        aborted: bool,
     },
     MsaLoginProgress {
         branch_id: u64,
@@ -981,7 +998,7 @@ mod account_scheduler_tests {
             not_after: now_unix + 48 * 3600,
             ..Default::default()
         });
-        let accounts_fresh = vec![msa1.clone(), msa_def];
+        let accounts_fresh = vec![msa1, msa_def];
         // Manual request jumps to front and runs even when ygg token isn't near expiry, after 20s wait.
         sched.request_manual("msa-1", &states);
         assert_eq!(

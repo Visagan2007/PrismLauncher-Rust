@@ -1,12 +1,10 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use super::modpack_install::Progress;
 use super::{
-    dialog_buttons, egui, thread, Arc, Artwork, AtomicBool, Color32, Dialog, Event, FontId,
-    Instance, Launcher, Ordering, Pos2, Result, Sense, Store, Stroke, Ui, pos2, vec2,
+    dialog_buttons, egui, thread, Arc, Artwork, Color32, Dialog, Event, FontId, Instance,
+    Launcher, Pos2, Result, Sense, Store, Stroke, Ui, pos2, vec2,
 };
 use egui::Rect;
 use crate::instances::MrpackExportOptions;
@@ -408,11 +406,6 @@ fn render_tree_node(
     }
 }
 
-struct ExportTask {
-    cancelled: Arc<AtomicBool>,
-    progress: Arc<Progress>,
-}
-
 pub(super) struct PackExportForm {
     instance: Instance,
     format: Format,
@@ -425,7 +418,9 @@ pub(super) struct PackExportForm {
     optional_files: bool,
     files: Option<Vec<(PathBuf, bool)>>,
     tree: Option<Vec<ExportTreeNode>>,
-    job: Option<ExportTask>,
+    pub(super) working: bool,
+    #[cfg(test)]
+    pub(super) test_destination: Option<PathBuf>,
 }
 
 impl PackExportForm {
@@ -448,7 +443,9 @@ impl PackExportForm {
             format,
             files: None,
             tree: Some(tree),
-            job: None,
+            working: false,
+            #[cfg(test)]
+            test_destination: None,
         }
     }
 
@@ -456,14 +453,37 @@ impl PackExportForm {
         self.format
     }
 
-    pub(super) fn cancel_if_working(&self) -> bool {
-        if let Some(job) = &self.job {
-            job.cancelled.store(true, Ordering::Relaxed);
-            true
-        } else {
-            false
-        }
+    pub(super) fn is_working(&self) -> bool {
+        self.working
     }
+}
+
+fn pick_export_destination(
+    form: &mut PackExportForm,
+    title: String,
+    filter_name: &str,
+    extensions: &[&str],
+    default_file_name: String,
+    default_extension: &str,
+) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(mut destination) = form.test_destination.take() {
+        if destination.extension().is_none() {
+            destination.set_extension(default_extension);
+        }
+        return Some(destination);
+    }
+    #[cfg(not(test))]
+    let _ = form;
+    let mut destination = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter(filter_name, extensions)
+        .set_file_name(default_file_name)
+        .save_file()?;
+    if destination.extension().is_none() {
+        destination.set_extension(default_extension);
+    }
+    Some(destination)
 }
 
 impl Launcher {
@@ -473,35 +493,15 @@ impl Launcher {
         form: &mut PackExportForm,
         _height: f32,
     ) -> bool {
-        if let Some(job) = &form.job {
-            let cancelling = job.cancelled.load(Ordering::Relaxed);
-            ui.label(if cancelling {
-                "Cancelling…"
-            } else {
-                "Exporting modpack…"
-            });
-            let (done, total) = job.progress.counts();
-            if total == 0 {
-                ui.spinner();
-            } else {
-                ui.add(egui::ProgressBar::new(done as f32 / total as f32).show_percentage());
-            }
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
-            let cancel = dialog_buttons(ui, |ui| {
-                ui.add_enabled(!cancelling, egui::Button::new("Cancel"))
-                    .clicked()
-            });
-            if cancel {
-                form.cancel_if_working();
-            }
-            return true;
+        if form.working {
+            ui.disable();
         }
-
-        match form.format {
+        let keep_open = match form.format {
             Format::PrismZip => self.render_export_instance_zip(ui, form),
             Format::Modrinth => self.render_export_modrinth_pack(ui, form),
             Format::CurseForge => self.render_export_curseforge_pack(ui, form),
-        }
+        };
+        form.working || keep_open
     }
 
     fn render_export_instance_zip(&mut self, ui: &mut Ui, form: &mut PackExportForm) -> bool {
@@ -538,6 +538,9 @@ impl Launcher {
             (ok, cancel)
         });
 
+        if form.working {
+            return true;
+        }
         if cancel {
             return false;
         }
@@ -559,28 +562,19 @@ impl Launcher {
             }
         }
 
-        let Some(mut destination) = rfd::FileDialog::new()
-            .set_title(format!("Export {}", form.instance.name))
-            .add_filter("Zip (*.zip)", &["zip"])
-            .set_file_name(format!("{}.zip", form.instance.name))
-            .save_file()
-        else {
+        let Some(destination) = pick_export_destination(
+            form,
+            format!("Export {}", form.instance.name),
+            "Zip (*.zip)",
+            &["zip"],
+            format!("{}.zip", form.instance.name),
+            "zip",
+        ) else {
             return true;
         };
-        if destination.extension().is_none() {
-            destination.set_extension("zip");
-        }
 
-        match self.store.export_zip_filtered(&form.instance, &destination, Some(&included)) {
-            Ok(()) => {
-                self.flash = format!("Exported {}.", form.instance.name);
-                false
-            }
-            Err(error) => {
-                self.show_error(error);
-                true
-            }
-        }
+        self.start_zip_export(ui.ctx(), form, destination, included);
+        true
     }
 
     fn render_export_modrinth_pack(&mut self, ui: &mut Ui, form: &mut PackExportForm) -> bool {
@@ -659,6 +653,9 @@ impl Launcher {
             (ok, cancel)
         });
 
+        if form.working {
+            return true;
+        }
         if cancel {
             return false;
         }
@@ -671,17 +668,16 @@ impl Launcher {
         } else {
             form.name.trim().to_string()
         };
-        let Some(mut destination) = rfd::FileDialog::new()
-            .set_title(format!("Export {name}"))
-            .add_filter("Modrinth pack (*.mrpack *.zip)", &["mrpack", "zip"])
-            .set_file_name(format!("{name}.mrpack"))
-            .save_file()
-        else {
+        let Some(destination) = pick_export_destination(
+            form,
+            format!("Export {name}"),
+            "Modrinth pack (*.mrpack *.zip)",
+            &["mrpack", "zip"],
+            format!("{name}.mrpack"),
+            "mrpack",
+        ) else {
             return true;
         };
-        if destination.extension().is_none() {
-            destination.set_extension("mrpack");
-        }
         let Some(files) = &form.files else {
             return true;
         };
@@ -690,42 +686,7 @@ impl Launcher {
             .filter(|(_, selected)| *selected)
             .map(|(path, _)| path.clone())
             .collect::<Vec<_>>();
-        let (tx, ctx, root) = (self.tx.clone(), ui.ctx().clone(), self.store.root.clone());
-        let instance = form.instance.clone();
-        let (version, summary, optional) = (
-            form.version.clone(),
-            form.summary.clone(),
-            form.optional_files,
-        );
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Progress::default());
-        form.job = Some(ExportTask {
-            cancelled: cancelled.clone(),
-            progress: progress.clone(),
-        });
-        thread::spawn(move || {
-            let result = super::run_guarded(|| {
-                Store::new(root).and_then(|store| {
-                    store.export_mrpack(
-                        &instance,
-                        &destination,
-                        MrpackExportOptions {
-                            name: name.trim(),
-                            version: version.trim(),
-                            summary: summary.trim(),
-                            optional_files: optional,
-                            included_files: &included,
-                            cancelled: Some(&cancelled),
-                            on_progress: Some(&|done, total| {
-                                progress.set(done as u64, total as u64);
-                            }),
-                        },
-                    )
-                })
-            });
-            let _ = tx.send(Event::PackExported(result));
-            ctx.request_repaint();
-        });
+        self.start_mrpack_export(ui.ctx(), form, destination, name, included);
         true
     }
 
@@ -803,6 +764,9 @@ impl Launcher {
             (ok, cancel)
         });
 
+        if form.working {
+            return true;
+        }
         if cancel {
             return false;
         }
@@ -828,41 +792,132 @@ impl Launcher {
         } else {
             form.name.trim().to_string()
         };
-        let Some(mut destination) = rfd::FileDialog::new()
-            .set_title(format!("Export {name}"))
-            .add_filter("CurseForge pack (*.zip)", &["zip"])
-            .set_file_name(format!("{name}.zip"))
-            .save_file()
-        else {
+        let Some(destination) = pick_export_destination(
+            form,
+            format!("Export {name}"),
+            "CurseForge pack (*.zip)",
+            &["zip"],
+            format!("{name}.zip"),
+            "zip",
+        ) else {
             return true;
         };
-        if destination.extension().is_none() {
-            destination.set_extension("zip");
-        }
 
-        match self.store.export_zip_filtered(&form.instance, &destination, Some(&included)) {
-            Ok(()) => {
-                self.flash = format!("Exported {}.", form.instance.name);
-                false
-            }
-            Err(error) => {
-                self.show_error(error);
-                true
-            }
+        self.start_zip_export(ui.ctx(), form, destination, included);
+        true
+    }
+
+    fn start_zip_export(
+        &mut self,
+        ctx: &egui::Context,
+        form: &mut PackExportForm,
+        destination: PathBuf,
+        included: Vec<PathBuf>,
+    ) {
+        form.working = true;
+        let progress = self.begin_active_progress(ctx, "Please wait...", "Searching for files...");
+        progress.set_abortable(true, true);
+        let cancelled = progress.cancelled_arc();
+        let worker_progress = Arc::clone(&progress);
+        let (tx, worker_ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
+        let instance = form.instance.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("pack-export-zip".into())
+            .spawn(move || {
+                let result = super::run_guarded(|| {
+                    Store::new(root).and_then(|store| {
+                        store.export_zip_filtered_with_progress(
+                            &instance,
+                            &destination,
+                            Some(&included),
+                            Some(&worker_progress),
+                            &cancelled,
+                        )
+                    })
+                });
+                let _ = tx.send(Event::PackExported(result));
+                worker_ctx.request_repaint();
+            })
+        {
+            form.working = false;
+            self.clear_active_progress();
+            self.show_error(error.into());
+        }
+    }
+
+    fn start_mrpack_export(
+        &mut self,
+        ctx: &egui::Context,
+        form: &mut PackExportForm,
+        destination: PathBuf,
+        name: String,
+        included: Vec<PathBuf>,
+    ) {
+        form.working = true;
+        let progress = self.begin_active_progress(ctx, "Please wait...", "Searching for files...");
+        progress.set_abortable(true, true);
+        let cancelled = progress.cancelled_arc();
+        let worker_progress = Arc::clone(&progress);
+        let (tx, worker_ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
+        let instance = form.instance.clone();
+        let (version, summary, optional) = (
+            form.version.clone(),
+            form.summary.clone(),
+            form.optional_files,
+        );
+        if let Err(error) = thread::Builder::new()
+            .name("pack-export-mrpack".into())
+            .spawn(move || {
+                let result = super::run_guarded(|| {
+                    Store::new(root).and_then(|store| {
+                        store.export_mrpack_with_progress(
+                            &instance,
+                            &destination,
+                            MrpackExportOptions {
+                                name: name.trim(),
+                                version: version.trim(),
+                                summary: summary.trim(),
+                                optional_files: optional,
+                                included_files: &included,
+                                cancelled: Some(&cancelled),
+                                on_progress: None,
+                            },
+                            Some(&worker_progress),
+                        )
+                    })
+                });
+                let _ = tx.send(Event::PackExported(result));
+                worker_ctx.request_repaint();
+            })
+        {
+            form.working = false;
+            self.clear_active_progress();
+            self.show_error(error.into());
         }
     }
 
     pub(super) fn finish_pack_export(&mut self, result: Result<()>) {
-        let Some(Dialog::Export(form)) = &mut self.dialog else {
-            return;
+        let instance_name = {
+            let Some(Dialog::Export(form)) = &mut self.dialog else {
+                return;
+            };
+            if !form.working {
+                return;
+            }
+            form.working = false;
+            form.instance.name.clone()
         };
-        let Some(job) = form.job.take() else { return };
+        let aborted = self
+            .active_progress
+            .as_ref()
+            .is_some_and(|state| state.progress.is_cancelled());
+        self.clear_active_progress();
         match result {
             Ok(()) => {
-                self.flash = format!("Exported {}.", form.instance.name);
+                self.flash = format!("Exported {instance_name}.");
                 self.dialog = None;
             }
-            Err(_) if job.cancelled.load(Ordering::Relaxed) => {
+            Err(_) if aborted => {
                 self.flash = "Export cancelled.".into();
             }
             Err(error) => self.show_error(error),

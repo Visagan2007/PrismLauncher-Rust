@@ -196,6 +196,11 @@ mod tests {
             "name": "Forge fixture",
             "order": 5,
             "requires": [{"uid": "net.minecraft", "equals": MINECRAFT}],
+            "conflicts": [
+                {"uid": "net.neoforged"},
+                {"uid": "net.fabricmc.fabric-loader"},
+                {"uid": "org.quiltmc.quilt-loader"},
+            ],
             "mainClass": MAIN_CLASS,
             "+tweakers": [TWEAKER],
             "libraries": [
@@ -268,6 +273,7 @@ mod tests {
             ("+traits", json!(["legacyFML"])),
             ("+jvmArgs", json!(["-javaagent:/other.jar"])),
             ("minecraftArguments", json!("--username override")),
+            ("conflicts", json!([{"equals": "1.0"}])),
             ("version", json!("14.23.5.2847")),
         ] {
             let mut profile = fixture()?;

@@ -1041,3 +1041,115 @@ fn launch_overrides_uses_calculated_default_only_when_override_window_enabled() 
     );
     Ok(())
 }
+
+#[test]
+fn copy_with_options_with_progress_reports_progress_and_aborts_without_staging_leak() -> Result<()> {
+    use crate::system::progress::TaskProgress;
+    use std::sync::{Arc, Mutex, atomic::Ordering};
+
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().to_owned())?;
+    let source = store.create("Source Pack", "Orig", "1.21.1", "grass")?;
+    let game = source.game_dir();
+    fs::create_dir_all(game.join("saves/world"))?;
+    fs::create_dir_all(game.join("mods"))?;
+    fs::write(game.join("options.txt"), b"fov:90")?;
+    fs::write(game.join("saves/world/region.mca"), vec![b'r'; 80 * 1024])?;
+    fs::write(game.join("mods/skipped.jar"), b"skip-me")?;
+
+    let seen = Arc::new(Mutex::new(Vec::<(String, String, u64, Option<u64>)>::new()));
+    let seen_wake = Arc::clone(&seen);
+    let prog_cell = Arc::new(Mutex::new(None::<Arc<TaskProgress>>));
+    let prog_wake = Arc::clone(&prog_cell);
+    let progress = TaskProgress::with_wake(Arc::new(move || {
+        let p = prog_wake.lock().unwrap().clone();
+        if let Some(p) = p {
+            let s = p.snapshot();
+            seen_wake
+                .lock()
+                .unwrap()
+                .push((s.status, s.details, s.current, s.total));
+        }
+    }));
+    *prog_cell.lock().unwrap() = Some(Arc::clone(&progress));
+
+    let cancel = progress.cancelled_arc();
+    let copied = store.copy_with_options_with_progress(
+        &source,
+        "Copied Pack",
+        InstanceCopyOptions {
+            group: "Copies",
+            icon: "diamond",
+            keep_playtime: true,
+            copy_game_options: true,
+            copy_saves: true,
+            copy_resource_packs: true,
+            copy_shader_packs: true,
+            copy_servers: true,
+            copy_mods: false,
+            copy_screenshots: true,
+        },
+        Some(&progress),
+        &cancel,
+    )?;
+    assert_eq!(copied.name, "Copied Pack");
+    assert_eq!(copied.group, "Copies");
+    assert!(!copied.game_dir().join("mods/skipped.jar").exists());
+    assert!(copied.game_dir().join("saves/world/region.mca").is_file());
+
+    let events = seen.lock().unwrap().clone();
+    assert!(
+        events
+            .iter()
+            .any(|(s, _, _, _)| s == "Copying instance Source Pack")
+    );
+    let snap = progress.snapshot();
+    let total = snap.total.expect("total copied files");
+    assert!(total >= 4);
+    assert_eq!(snap.current, total);
+    assert_eq!(snap.details, format!("{total} out of {total} complete"));
+    assert!(events.iter().any(|(_, d, _, _)| d == &format!("0 out of {total} complete")));
+
+    // Aborting mid-copy drops TempDir staging without publishing a partial instance.
+    let abort_cell = Arc::new(Mutex::new(None::<Arc<TaskProgress>>));
+    let abort_wake = Arc::clone(&abort_cell);
+    let abort_progress = TaskProgress::with_wake(Arc::new(move || {
+        let p = abort_wake.lock().unwrap().clone();
+        if let Some(p) = p
+            && !p.is_cancelled()
+            && p.snapshot().current >= 1
+        {
+            p.abort();
+        }
+    }));
+    *abort_cell.lock().unwrap() = Some(Arc::clone(&abort_progress));
+    let abort_cancel = abort_progress.cancelled_arc();
+    let err = store
+        .copy_with_options_with_progress(
+            &source,
+            "Aborted Copy",
+            InstanceCopyOptions {
+                group: "Copies",
+                icon: "diamond",
+                keep_playtime: true,
+                copy_game_options: true,
+                copy_saves: true,
+                copy_resource_packs: true,
+                copy_shader_packs: true,
+                copy_servers: true,
+                copy_mods: false,
+                copy_screenshots: true,
+            },
+            Some(&abort_progress),
+            &abort_cancel,
+        )
+        .unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("cancel"));
+    assert!(abort_cancel.load(Ordering::Relaxed));
+    assert_eq!(store.list()?.len(), 2);
+    for entry in fs::read_dir(store.instances_dir())? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".prism-rust-stage-"), "leftover stage dir {name}");
+    }
+    Ok(())
+}

@@ -13,13 +13,14 @@ use super::state::{CachedWorldsTab, EditorTabCaches, RESOURCE_BG_REVALIDATE_AGE,
 use super::widgets;
 use super::{
     Dialog, EditPage, Event, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
-    MessageButton, SettingPage, show_embedded_message_modal, spawn_request,
+    MessageButton, SettingPage, show_embedded_message_modal_with_enabled, spawn_request,
 };
 use crate::instances::{Instance, resources::ResourceKind};
 use crate::minecraft::{self, LaunchTarget};
 use crate::worlds::{
-    CachedWorldRecord, WorldInfo, WorldScanOutcome, copy_world_with_name, delete_world,
-    install_world_zip, list_worlds_incremental, rename_world, reset_world_icon,
+    CachedWorldRecord, WorldInfo, WorldScanOutcome, copy_world_with_name_with_progress,
+    delete_world, install_world_zips_with_progress, list_worlds_incremental, rename_world,
+    reset_world_icon,
 };
 
 #[derive(Default)]
@@ -37,6 +38,10 @@ pub(in crate::ui) struct WorldsPageState {
 }
 
 impl WorldsPageState {
+    pub(in crate::ui) fn has_modal(&self) -> bool {
+        self.modal.is_some() || self.data_packs_world.is_some()
+    }
+
     pub(in crate::ui) fn invalidate(&mut self) {
         self.dirty = true;
     }
@@ -280,6 +285,92 @@ impl Launcher {
         self.editor_tab_caches.upsert_worlds_tab(saves_dir, existing);
     }
 
+    fn spawn_world_import(&mut self, ctx: &Context, saves_dir: PathBuf, zip_paths: Vec<PathBuf>) {
+        if zip_paths.is_empty() {
+            return;
+        }
+        let status = if zip_paths.len() > 1 {
+            "Importing worlds..."
+        } else {
+            "Importing world..."
+        };
+        let progress = self.begin_active_progress(ctx, "Please wait...", status);
+        progress.set_abortable(true, true);
+        let worker_progress = Arc::clone(&progress);
+        let tx = self.tx.clone();
+        let worker_ctx = ctx.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("world-import".into())
+            .spawn(move || {
+                let res = super::run_guarded(|| {
+                    install_world_zips_with_progress(&saves_dir, &zip_paths, Some(&worker_progress))
+                });
+                let (imported, errors, aborted) = match res {
+                    Ok(batch) => (batch.imported, batch.errors, batch.aborted),
+                    Err(err) => (
+                        Vec::new(),
+                        vec![format!("{err:#}")],
+                        worker_progress.is_cancelled(),
+                    ),
+                };
+                let _ = tx.send(Event::WorldTaskFinished {
+                    saves_dir,
+                    kind: super::WorldTaskKind::Import,
+                    imported,
+                    errors,
+                    aborted,
+                });
+                worker_ctx.request_repaint();
+            })
+        {
+            self.clear_active_progress();
+            self.show_error(err.into());
+        }
+    }
+
+    fn spawn_world_copy(&mut self, ctx: &Context, world_path: PathBuf, target_name: String) {
+        let saves_dir = world_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let progress = self.begin_active_progress(ctx, "Please wait...", "Copying world...");
+        progress.set_abortable(true, true);
+        let worker_progress = Arc::clone(&progress);
+        let tx = self.tx.clone();
+        let worker_ctx = ctx.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("world-copy".into())
+            .spawn(move || {
+                let res = super::run_guarded(|| {
+                    copy_world_with_name_with_progress(
+                        &world_path,
+                        &target_name,
+                        Some(&worker_progress),
+                    )
+                });
+                let (imported, errors, aborted) = match res {
+                    Ok(dest) => (vec![dest], Vec::new(), false),
+                    Err(err) => (
+                        Vec::new(),
+                        vec![format!("{err:#}")],
+                        worker_progress.is_cancelled(),
+                    ),
+                };
+                let _ = tx.send(Event::WorldTaskFinished {
+                    saves_dir,
+                    kind: super::WorldTaskKind::Copy,
+                    imported,
+                    errors,
+                    aborted,
+                });
+                worker_ctx.request_repaint();
+            })
+        {
+            self.clear_active_progress();
+            self.show_error(err.into());
+        }
+    }
+
     pub(super) fn editor_worlds_tab(
         &mut self,
         ui: &mut Ui,
@@ -327,30 +418,24 @@ impl Launcher {
             req_id,
         );
 
-        // Handle dropped .zip files
-        let dropped_zips: Vec<PathBuf> = ui.ctx().input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|d| d.path.clone())
-                .filter(|p| {
-                    p.extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-                })
-                .collect()
-        });
-        if !dropped_zips.is_empty() {
-            let mut imported = 0usize;
-            for zip_path in dropped_zips {
-                match install_world_zip(&saves_dir, &zip_path) {
-                    Ok(_) => imported += 1,
-                    Err(err) => self.show_error(err.context("Import world zip")),
-                }
-            }
-            if imported > 0 {
-                self.editor_tab_caches.mark_worlds_dirty(&saves_dir, false);
-                self.editor_page_state.worlds_page.invalidate();
-                self.flash = format!("Imported {imported} world(s).");
+        // Handle dropped .zip files only when the tab is active, enabled, and modal-free.
+        if ui.is_enabled()
+            && !self.editor_page_state.worlds_page.has_modal()
+            && self.active_progress.is_none()
+        {
+            let dropped_zips: Vec<PathBuf> = ui.ctx().input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|d| d.path.clone())
+                    .filter(|p| {
+                        p.extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                    })
+                    .collect()
+            });
+            if !dropped_zips.is_empty() {
+                self.spawn_world_import(ui.ctx(), saves_dir.clone(), dropped_zips);
             }
         }
 
@@ -404,8 +489,8 @@ impl Launcher {
         let mut triggered_open_folder = false;
         let mut triggered_open_tools_settings = false;
 
-        if self.editor_page_state.worlds_page.modal.is_none()
-            && self.editor_page_state.worlds_page.data_packs_world.is_none()
+        if ui.is_enabled()
+            && !self.editor_page_state.worlds_page.has_modal()
             && !ui.ctx().wants_keyboard_input()
         {
             if ui
@@ -915,16 +1000,7 @@ impl Launcher {
                 .add_filter("Minecraft World Zip File", &["zip"])
                 .pick_file()
         {
-            match install_world_zip(&saves_dir, &picked) {
-                Ok(dest) => {
-                    self.editor_page_state.worlds_page.invalidate();
-                    self.flash = format!(
-                        "Imported world '{}'.",
-                        dest.file_name().and_then(|s| s.to_str()).unwrap_or("world")
-                    );
-                }
-                Err(err) => self.show_error(err.context("Install world zip")),
-            }
+            self.spawn_world_import(ui.ctx(), saves_dir.clone(), vec![picked]);
         }
 
         if triggered_reset_icon {
@@ -982,8 +1058,9 @@ impl Launcher {
         }
 
         // Modals
-        self.render_worlds_modals(ui.ctx());
-        self.render_world_datapacks_modal(ui.ctx(), instance);
+        let parent_enabled = ui.is_enabled();
+        self.render_worlds_modals(ui.ctx(), parent_enabled);
+        self.render_world_datapacks_modal(ui.ctx(), instance, parent_enabled);
     }
 
     fn start_world_action(&mut self, action: PendingWorldAction) {
@@ -1034,7 +1111,7 @@ impl Launcher {
         }
     }
 
-    fn render_worlds_modals(&mut self, ctx: &Context) {
+    fn render_worlds_modals(&mut self, ctx: &Context, parent_enabled: bool) {
         let mut next_action: Option<PendingWorldAction> = None;
         let Some(mut modal) = self.editor_page_state.worlds_page.modal.take() else {
             return;
@@ -1049,12 +1126,13 @@ impl Launcher {
                 )
                 .with_buttons([MessageButton::yes(), MessageButton::no()])
                 .with_default("no");
-                match show_embedded_message_modal(
+                match show_embedded_message_modal_with_enabled(
                     ctx,
                     &mut self.artwork,
                     &self.store.root,
                     &spec,
                     msg_state,
+                    parent_enabled,
                 ) {
                     MessageBoxResult::Pending => {}
                     MessageBoxResult::Triggered("yes") => {
@@ -1074,8 +1152,18 @@ impl Launcher {
                 is_copy,
                 world,
             } => {
-                let resp = egui::Modal::new(Id::new("worlds_input_name_modal"))
-                    .show(ctx, |ui| {
+                let modal_id = Id::new("worlds_input_name_modal");
+                let resp = widgets::show_modal_with_enabled(
+                    ctx,
+                    modal_id,
+                    egui::Modal::default_area(modal_id).interactable(parent_enabled),
+                    None,
+                    None,
+                    parent_enabled,
+                    |ui| {
+                        if !parent_enabled {
+                            ui.disable();
+                        }
                         ui.set_width(360.0);
                         ui.heading(title.as_str());
                         ui.separator();
@@ -1084,27 +1172,26 @@ impl Launcher {
                         let edit = ui.add(
                             egui::TextEdit::singleline(buffer).desired_width(f32::INFINITY),
                         );
-                        if *focus_requested {
+                        if parent_enabled && *focus_requested {
                             edit.request_focus();
                             *focus_requested = false;
                         }
-                        let submit = widgets::pressed_enter(ui, &edit);
+                        let submit = parent_enabled && widgets::pressed_enter(ui, &edit);
                         ui.add_space(10.0);
                         let valid = !buffer.trim().is_empty();
                         ui.horizontal(|ui| {
                             if (ui.add_enabled(valid, egui::Button::new("OK")).clicked() || submit)
                                 && valid
                             {
-                                let res = if *is_copy {
-                                    copy_world_with_name(&world.path, buffer).map(|_| ())
+                                if *is_copy {
+                                    self.spawn_world_copy(ctx, world.path.clone(), buffer.clone());
                                 } else {
-                                    rename_world(&world.path, buffer)
-                                };
-                                match res {
-                                    Ok(()) => {
-                                        self.editor_page_state.worlds_page.invalidate();
+                                    match rename_world(&world.path, buffer) {
+                                        Ok(()) => {
+                                            self.editor_page_state.worlds_page.invalidate();
+                                        }
+                                        Err(err) => self.show_error(err),
                                     }
-                                    Err(err) => self.show_error(err),
                                 }
                                 keep = false;
                             }
@@ -1113,7 +1200,7 @@ impl Launcher {
                             }
                         });
                     });
-                if widgets::dialog_escape(ctx, &resp) {
+                if parent_enabled && widgets::dialog_escape(ctx, &resp) {
                     keep = false;
                 }
             }
@@ -1132,12 +1219,13 @@ impl Launcher {
                 let spec = MessageBoxSpec::warning("worlds_confirm_delete", "Confirm Deletion", text)
                     .with_buttons([MessageButton::yes(), MessageButton::no()])
                     .with_default("no");
-                match show_embedded_message_modal(
+                match show_embedded_message_modal_with_enabled(
                     ctx,
                     &mut self.artwork,
                     &self.store.root,
                     &spec,
                     msg_state,
+                    parent_enabled,
                 ) {
                     MessageBoxResult::Pending => {}
                     MessageBoxResult::Triggered("yes") => {
@@ -1163,7 +1251,12 @@ impl Launcher {
         }
     }
 
-    fn render_world_datapacks_modal(&mut self, ctx: &Context, instance: &Instance) {
+    fn render_world_datapacks_modal(
+        &mut self,
+        ctx: &Context,
+        instance: &Instance,
+        parent_enabled: bool,
+    ) {
         let Some((world_name, folder)) = self
             .editor_page_state
             .worlds_page
@@ -1176,7 +1269,18 @@ impl Launcher {
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() * 0.72).clamp(520.0, 920.0);
         let modal_h = (screen.height() * 0.75).clamp(400.0, 680.0);
-        let resp = egui::Modal::new(Id::new(("world_datapacks_modal", &folder))).show(ctx, |ui| {
+        let modal_id = Id::new(("world_datapacks_modal", &folder));
+        let resp = widgets::show_modal_with_enabled(
+            ctx,
+            modal_id,
+            egui::Modal::default_area(modal_id).interactable(parent_enabled),
+            None,
+            None,
+            parent_enabled,
+            |ui| {
+            if !parent_enabled {
+                ui.disable();
+            }
             ui.set_width(modal_w);
             ui.heading(format!("Data packs for {world_name}"));
             ui.separator();
@@ -1206,7 +1310,7 @@ impl Launcher {
                 });
             });
         });
-        if widgets::dialog_escape(ctx, &resp) || !keep {
+        if (parent_enabled && widgets::dialog_escape(ctx, &resp)) || !keep {
             self.editor_page_state.worlds_page.data_packs_world = None;
             self.editor_page_state.resource_page.clear_selection_and_modals();
         }

@@ -497,6 +497,10 @@ impl ResolvedTheme {
         (self.active.highlight, self.active.highlighted_text)
     }
 
+    pub(in crate::ui) fn uses_windows11_controls(&self) -> bool {
+        self.id == "windows11" || (self.id == "system" && cfg!(target_os = "windows"))
+    }
+
     pub(in crate::ui) fn hover_fill(&self) -> Color32 {
         let amount = if self.color_scheme == ThemeColorScheme::Dark {
             0.14

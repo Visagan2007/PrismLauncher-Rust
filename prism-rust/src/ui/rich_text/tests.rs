@@ -346,6 +346,28 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
     }
 
     #[test]
+    fn rich_text_image_cache_evicts_by_texture_bytes() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "budget fixture",
+            egui::ColorImage::new([1024, 1024], egui::Color32::BLACK),
+            egui::TextureOptions::LINEAR,
+        );
+        let image_count = MAX_RICH_TEXT_IMAGE_BYTES / texture.byte_size();
+        assert!(image_count < MAX_RICH_TEXT_IMAGES);
+        let mut cache = LruImageCache::default();
+        for index in 0..=image_count {
+            cache.insert(index.to_string(), ImageStatus::Ready(texture.clone()));
+        }
+        assert_eq!(cache.bytes, MAX_RICH_TEXT_IMAGE_BYTES);
+        assert_eq!(cache.len(), image_count);
+        assert!(cache.get("0").is_none());
+        assert!(matches!(cache.get("1"), Some(ImageStatus::Ready(_))));
+        cache.insert("1".to_owned(), ImageStatus::Failed);
+        assert_eq!(cache.bytes, MAX_RICH_TEXT_IMAGE_BYTES - texture.byte_size());
+    }
+
+    #[test]
     fn failed_image_is_cached_only_until_its_retry_deadline() {
         let url = "https://example.invalid/badge.png";
         let now = Instant::now();

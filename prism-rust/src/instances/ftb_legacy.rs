@@ -352,7 +352,7 @@ mod tests {
         let paths = super::super::jarmods::jar_mod_paths(&installed.path, &uids)?;
         assert_eq!(fs::read(&paths[0])?, first_jar);
         assert_eq!(fs::read(&paths[1])?, last_jar);
-        assert_eq!(Store::new(store.root.clone())?.list()?[0].id, installed.id);
+        assert_eq!(Store::new(store.root)?.list()?[0].id, installed.id);
         Ok(())
     }
 

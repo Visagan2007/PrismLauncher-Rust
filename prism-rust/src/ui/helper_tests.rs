@@ -179,7 +179,7 @@ fn log_sink_revision_advances_after_ring_saturation() {
     let mut log_revision = 0;
 
     for i in 0..MAX_LOG_LINES {
-        assert!(sink.push(format!("[INFO] line {i}")));
+        assert_eq!(sink.push(format!("[INFO] line {i}")), i == 0);
     }
     if let Some(rev) = sink.drain_into(&mut log) {
         log_revision = rev;
@@ -224,6 +224,7 @@ impl Launcher {
                 break;
             }
         }
+        self.clear_active_progress();
     }
 }
 

@@ -48,12 +48,7 @@ impl DockToolbar {
     pub(super) fn allowed_areas(self) -> &'static [ToolbarArea] {
         match self {
             Self::Main | Self::News => &[ToolbarArea::Top, ToolbarArea::Bottom],
-            Self::Instance => &[
-                ToolbarArea::Top,
-                ToolbarArea::Bottom,
-                ToolbarArea::Left,
-                ToolbarArea::Right,
-            ],
+            Self::Instance => &[ToolbarArea::Left, ToolbarArea::Right],
         }
     }
 
@@ -739,6 +734,7 @@ impl Preferences {
             &self.proxy_pass,
             self.request_timeout_secs,
         )
+        .with_transfer_limits(self.network_retry_limit, self.concurrent_downloads)
     }
 }
 
@@ -1000,19 +996,20 @@ mod tests {
     fn toolbar_area_and_order_validate_reorder_and_persist() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("prism-rust.json");
-        fs::write(&path, r#"{"main_toolbar_area":"left","news_toolbar_area":"right"}"#)?;
+        fs::write(
+            &path,
+            r#"{"main_toolbar_area":"left","news_toolbar_area":"right","instance_toolbar_area":"top"}"#,
+        )?;
         let mut prefs = Preferences::read(root.path())?;
         assert_eq!(prefs.toolbar_area(DockToolbar::Main), ToolbarArea::Top);
         assert_eq!(prefs.toolbar_area(DockToolbar::News), ToolbarArea::Bottom);
         assert_eq!(prefs.toolbar_area(DockToolbar::Instance), ToolbarArea::Right);
         assert!(!prefs.move_toolbar(DockToolbar::Main, ToolbarArea::Left, None));
+        assert!(!prefs.move_toolbar(DockToolbar::Instance, ToolbarArea::Top, None));
+        assert!(!prefs.move_toolbar(DockToolbar::Instance, ToolbarArea::Bottom, None));
 
         assert!(prefs.move_toolbar(DockToolbar::News, ToolbarArea::Top, Some((DockToolbar::Main, true))));
-        assert!(prefs.move_toolbar(
-            DockToolbar::Instance,
-            ToolbarArea::Top,
-            Some((DockToolbar::Main, false)),
-        ));
+        assert!(prefs.move_toolbar(DockToolbar::Instance, ToolbarArea::Left, None));
         assert_eq!(
             prefs.normalized_toolbar_order(),
             [DockToolbar::News, DockToolbar::Main, DockToolbar::Instance]
@@ -1021,7 +1018,7 @@ mod tests {
 
         let reloaded = Preferences::read(root.path())?;
         assert_eq!(reloaded.toolbar_area(DockToolbar::News), ToolbarArea::Top);
-        assert_eq!(reloaded.toolbar_area(DockToolbar::Instance), ToolbarArea::Top);
+        assert_eq!(reloaded.toolbar_area(DockToolbar::Instance), ToolbarArea::Left);
         assert_eq!(
             reloaded.normalized_toolbar_order(),
             [DockToolbar::News, DockToolbar::Main, DockToolbar::Instance]
@@ -1135,5 +1132,30 @@ mod tests {
             "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb"
         );
         assert_eq!(prefs.last_offline_player_name, "AlexPlayer");
+    }
+
+    #[test]
+    fn http_config_maps_transfer_limits_and_clamps_concurrent_downloads() {
+        let default_cfg = Preferences::default().http_config();
+        assert_eq!(default_cfg.retry_limit, 2);
+        assert_eq!(default_cfg.concurrent_downloads, 6);
+
+        let low_cfg = Preferences {
+            network_retry_limit: 5,
+            concurrent_downloads: 0,
+            ..Default::default()
+        }
+        .http_config();
+        assert_eq!(low_cfg.retry_limit, 5);
+        assert_eq!(low_cfg.concurrent_downloads, 1);
+
+        let high_cfg = Preferences {
+            network_retry_limit: 0,
+            concurrent_downloads: 99,
+            ..Default::default()
+        }
+        .http_config();
+        assert_eq!(high_cfg.retry_limit, 0);
+        assert_eq!(high_cfg.concurrent_downloads, 50);
     }
 }

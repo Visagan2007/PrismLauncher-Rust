@@ -3,6 +3,8 @@ use regex::Regex;
 use reqwest::Url;
 use std::sync::LazyLock;
 
+use crate::build_config::{APP_DISPLAY_NAME, PROJECT_REPOSITORY};
+
 const NEWS_FEED_LIMIT: u64 = 4 * 1024 * 1024;
 
 static ENTRY_RE: LazyLock<Regex> =
@@ -76,6 +78,7 @@ pub fn parse_feed(xml: &str) -> Vec<NewsItem> {
         let link = extract_atom_link(block)
             .unwrap_or_else(crate::build_config::endpoints::news_page);
         if !title.is_empty() {
+            let title = release_headline(title, &link);
             items.push(NewsItem { title, link });
         }
     }
@@ -100,6 +103,18 @@ pub fn parse_feed(xml: &str) -> Vec<NewsItem> {
     }
 
     items
+}
+
+fn release_headline(title: String, link: &str) -> String {
+    let version = title.strip_prefix(['v', 'V']).unwrap_or(&title);
+    let is_project_release = link
+        .strip_prefix(PROJECT_REPOSITORY)
+        .is_some_and(|path| path.starts_with("/releases/tag/"));
+    if is_project_release && semver::Version::parse(version).is_ok() {
+        format!("{APP_DISPLAY_NAME} {version} is available")
+    } else {
+        title
+    }
 }
 
 fn extract_atom_link(block: &str) -> Option<String> {
@@ -208,21 +223,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_atom_feed() {
+    fn parses_github_release_feed() {
         let xml = r#"<?xml version="1.0" encoding="utf-8"?>
         <feed xmlns="http://www.w3.org/2005/Atom">
-          <title>Prism Launcher</title>
+          <title>Release notes from PrismLauncher-Rust</title>
           <entry>
-            <title>Prism Launcher 11.1.1 Released</title>
-            <link href="https://prismlauncher.org/news/release-11-1-1/"/>
-            <updated>2026-11-10T00:00:00Z</updated>
+            <link rel="alternate" type="text/html" href="https://github.com/Visagan2007/PrismLauncher-Rust/releases/tag/v0.5.1"/>
+            <title>v0.5.1</title>
+            <content type="html">&lt;p&gt;Release notes&lt;/p&gt;</content>
           </entry>
         </feed>"#;
 
         let items = parse_feed(xml);
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].title, "Prism Launcher 11.1.1 Released");
-        assert_eq!(items[0].link, "https://prismlauncher.org/news/release-11-1-1/");
+        assert_eq!(items[0].title, "Prism Launcher (Rust) 0.5.1 is available");
+        assert_eq!(
+            items[0].link,
+            "https://github.com/Visagan2007/PrismLauncher-Rust/releases/tag/v0.5.1"
+        );
+    }
+
+    #[test]
+    fn release_headline_preserves_custom_titles_and_other_projects() {
+        let release_url = format!("{PROJECT_REPOSITORY}/releases/tag/v0.5.1");
+        assert_eq!(
+            release_headline("Maintenance release".into(), &release_url),
+            "Maintenance release"
+        );
+        assert_eq!(
+            release_headline(
+                "v1.0.0".into(),
+                "https://github.com/other/project/releases/tag/v1.0.0"
+            ),
+            "v1.0.0"
+        );
     }
 
     #[test]

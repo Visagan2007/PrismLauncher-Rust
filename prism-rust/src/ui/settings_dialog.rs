@@ -1,4 +1,5 @@
 use super::*;
+use crate::curseforge::{FlameFilters, FlameSort};
 
 pub(in crate::ui) enum SettingsMessageModal {
     RemoveAccount {
@@ -284,7 +285,7 @@ impl Launcher {
                 Err(error) => self.show_error(error.context("Saving launcher settings")),
             }
         }
-        self.render_settings_modal(ui.ctx(), page);
+        self.render_settings_modal(ui.ctx(), page, ui.is_enabled());
         true
     }
 
@@ -356,7 +357,7 @@ impl Launcher {
                     }
                 })
                 .response
-                .on_hover_text("Set to 0 to only check on launch");
+                .on_hover_text("Checks on every launch. Set to 0 to turn off repeat checks while the launcher is open.");
             });
         });
         ui.add_space(8.0);
@@ -1687,7 +1688,7 @@ impl Launcher {
                 ui.add_space(2.0);
                 if widebar_btn(ui, can_manage_skins, "Manage Skins") {
                     let target_key = skin_target.map(|acc| acc.account_key().to_owned());
-                    self.open_skin_manager(target_key, true);
+                    self.open_skin_manager(ui.ctx(), target_key, true);
                 }
             });
         });
@@ -1797,12 +1798,26 @@ impl Launcher {
             ui.add_space(6.0);
 
             ui.label("CurseForge");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.preferences.flame_key_override)
-                    .password(true)
-                    .hint_text("Enter your CurseForge API key")
-                    .desired_width(ui.available_width()),
-            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let test = ui.add_enabled(
+                    !matches!(self.curseforge_key_check, Request::Loading(_)),
+                    egui::Button::new("Test CurseForge Key"),
+                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.preferences.flame_key_override)
+                            .password(true)
+                            .hint_text("Enter your CurseForge API key")
+                            .desired_width(ui.available_width()),
+                    )
+                    .changed()
+                {
+                    self.curseforge_key_check = Request::Idle;
+                }
+                if test.clicked() && !ui.is_sizing_pass() {
+                    self.test_curseforge_key(ui.ctx());
+                }
+            });
             ui.label(
                 RichText::new("CurseForge browsing and downloads require an approved API key.")
                     .color(ui.visuals().weak_text_color()),
@@ -1811,6 +1826,18 @@ impl Launcher {
                 "How to apply for a CurseForge API key",
                 "https://support.curseforge.com/support/solutions/articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key",
             );
+            match &self.curseforge_key_check {
+                Request::Idle => {}
+                Request::Loading(_) => {
+                    ui.label("Checking CurseForge…");
+                }
+                Request::Ready(()) => {
+                    ui.label("CurseForge modpack search works with this key.");
+                }
+                Request::Failed(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            }
             prism_checkbox(
                 ui,
                 &mut self.preferences.fallback_mr_blocked_mods,
@@ -1846,6 +1873,23 @@ impl Launcher {
                     "Invalid Client ID: expected lowercase UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).",
                 );
             }
+        });
+    }
+
+    fn test_curseforge_key(&mut self, ctx: &Context) {
+        let client = match self.curseforge_client() {
+            Ok(client) => client,
+            Err(error) => {
+                self.curseforge_key_check = Request::Failed(format!("{error:#}"));
+                return;
+            }
+        };
+        self.curseforge_key_check = spawn_request(ctx, &self.tx, move |id| {
+            let result = run_guarded(|| {
+                client.search_packs("", FlameSort::Featured, &FlameFilters::default(), 0)?;
+                Ok(())
+            });
+            Event::CurseForgeKeyChecked(id, result)
         });
     }
 
@@ -2107,7 +2151,12 @@ impl Launcher {
         });
     }
 
-    fn render_settings_modal(&mut self, ctx: &Context, page: &mut SettingPage) {
+    fn render_settings_modal(
+        &mut self,
+        ctx: &Context,
+        page: &mut SettingPage,
+        parent_enabled: bool,
+    ) {
         let Some(mut modal) = self.pending_settings_modal.take() else {
             return;
         };
@@ -2120,12 +2169,13 @@ impl Launcher {
                 )
                 .with_buttons([MessageButton::yes(), MessageButton::no()])
                 .with_default("no");
-                match show_embedded_message_modal(
+                match show_embedded_message_modal_with_enabled(
                     ctx,
                     &mut self.artwork,
                     &self.store.root,
                     &spec,
                     state,
+                    parent_enabled,
                 ) {
                     MessageBoxResult::Pending => {
                         self.pending_settings_modal = Some(modal);
@@ -2160,12 +2210,13 @@ impl Launcher {
                     MessageButton::cancel(),
                 ])
                 .with_default("services");
-                match show_embedded_message_modal(
+                match show_embedded_message_modal_with_enabled(
                     ctx,
                     &mut self.artwork,
                     &self.store.root,
                     &spec,
                     state,
+                    parent_enabled,
                 ) {
                     MessageBoxResult::Pending => {
                         self.pending_settings_modal = Some(modal);
@@ -2186,12 +2237,13 @@ impl Launcher {
                 let spec = MessageBoxSpec::new(id, title.as_str(), *icon, body.as_str())
                     .with_buttons([MessageButton::ok()])
                     .with_default("ok");
-                if show_embedded_message_modal(
+                if show_embedded_message_modal_with_enabled(
                     ctx,
                     &mut self.artwork,
                     &self.store.root,
                     &spec,
                     state,
+                    parent_enabled,
                 ) == MessageBoxResult::Pending
                 {
                     self.pending_settings_modal = Some(modal);

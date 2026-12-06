@@ -10,7 +10,7 @@ use super::widgets::{
 };
 use super::{
     Dialog, EditPage, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState, MessageButton,
-    SettingPage, show_embedded_message_modal, spawn_request,
+    SettingPage, show_embedded_message_modal_with_enabled, spawn_request,
 };
 use crate::instances::Instance;
 use crate::instances::config_overrides::{
@@ -52,6 +52,17 @@ pub(in crate::ui) struct SettingsPageState {
 }
 
 impl SettingsPageState {
+    fn has_modal(&self) -> bool {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let downloader = self.java_downloader_open;
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let downloader = false;
+        self.java_picker_open
+            || downloader
+            || self.java_32_bit_warning.is_some()
+            || self.java_jvm_args_warning.is_some()
+    }
+
     pub(in crate::ui) fn select_java_runtime(&mut self, runtime: &crate::java_detector::JavaRuntime) {
         self.draft.java.java_path = Some(runtime.path.to_string_lossy().into_owned());
         self.draft.java.override_location = true;
@@ -1142,7 +1153,9 @@ impl Launcher {
                                 }
                             });
                         });
-                        if state.draft.override_env
+                        if ui.is_enabled()
+                            && state.draft.override_env
+                            && !state.has_modal()
                             && !ui.ctx().wants_keyboard_input()
                             && ui.ctx().input_mut(|i| {
                                 i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
@@ -1278,8 +1291,20 @@ impl Launcher {
             self.start_java_discovery(ui.ctx());
             self.editor_page_state.settings_page.java_picker_open = true;
         }
+        let parent_enabled = ui.is_enabled();
         if self.editor_page_state.settings_page.java_picker_open {
-            let modal = egui::Modal::new(egui::Id::new("instance_java_picker")).show(ui.ctx(), |ui| {
+            let modal_id = egui::Id::new("instance_java_picker");
+            let modal = super::widgets::show_modal_with_enabled(
+                ui.ctx(),
+                modal_id,
+                egui::Modal::default_area(modal_id).interactable(parent_enabled),
+                None,
+                None,
+                parent_enabled,
+                |ui| {
+                if !parent_enabled {
+                    ui.disable();
+                }
                 ui.set_width(530.0);
                 ui.heading("Select a Java version");
                 ui.separator();
@@ -1313,7 +1338,7 @@ impl Launcher {
                 self.editor_page_state.settings_page.select_java_runtime(&runtime);
                 self.editor_page_state.settings_page.java_picker_open = false;
                 self.save_edit_page_settings();
-            } else if modal.inner.1 || super::widgets::dialog_escape(ui.ctx(), &modal) {
+            } else if modal.inner.1 || (parent_enabled && super::widgets::dialog_escape(ui.ctx(), &modal)) {
                 self.editor_page_state.settings_page.java_picker_open = false;
                 self.java_discovery = super::JavaDiscovery::default();
             }
@@ -1326,11 +1351,24 @@ impl Launcher {
                 self.managed_java_install.open = true;
             }
             if self.editor_page_state.settings_page.java_downloader_open {
-                let modal = egui::Modal::new(egui::Id::new("instance_java_downloader")).show(ui.ctx(), |ui| {
+                let modal_id = egui::Id::new("instance_java_downloader");
+                let modal = super::widgets::show_modal_with_enabled(
+                    ui.ctx(),
+                    modal_id,
+                    egui::Modal::default_area(modal_id).interactable(parent_enabled),
+                    None,
+                    None,
+                    parent_enabled,
+                    |ui| {
+                    if !parent_enabled {
+                        ui.disable();
+                    }
                     ui.set_width(400.0);
                     self.managed_java_controls(ui);
                 });
-                if !self.managed_java_install.open || super::widgets::dialog_escape(ui.ctx(), &modal) {
+                if !self.managed_java_install.open
+                    || (parent_enabled && super::widgets::dialog_escape(ui.ctx(), &modal))
+                {
                     self.managed_java_install.close();
                     self.editor_page_state.settings_page.java_downloader_open = false;
                 }
@@ -1343,12 +1381,13 @@ impl Launcher {
             let spec = MessageBoxSpec::warning("instance_jvm_args_warning", &title, &body)
                 .with_buttons([MessageButton::ok()])
                 .with_default("ok");
-            if show_embedded_message_modal(
+            if show_embedded_message_modal_with_enabled(
                 ui.ctx(),
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                parent_enabled,
             ) == MessageBoxResult::Pending
             {
                 self.editor_page_state.settings_page.java_jvm_args_warning =
@@ -1365,12 +1404,13 @@ impl Launcher {
             )
             .with_buttons([MessageButton::ok()])
             .with_default("ok");
-            if show_embedded_message_modal(
+            if show_embedded_message_modal_with_enabled(
                 ui.ctx(),
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                parent_enabled,
             ) == MessageBoxResult::Pending
             {
                 self.editor_page_state.settings_page.java_32_bit_warning = Some(msg_state);

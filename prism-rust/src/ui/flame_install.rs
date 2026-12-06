@@ -150,14 +150,18 @@ impl FlameManual {
                 self.next_scan = Instant::now();
             }
         });
-        let dropped = ui.input(|input| {
-            input
-                .raw
-                .dropped_files
-                .iter()
-                .filter_map(|file| file.path.clone())
-                .collect::<Vec<_>>()
-        });
+        let dropped = if ui.is_enabled() {
+            ui.input(|input| {
+                input
+                    .raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|file| file.path.clone())
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            Vec::new()
+        };
         if !dropped.is_empty() && !ui.is_sizing_pass() {
             for path in dropped {
                 if path.is_dir() {

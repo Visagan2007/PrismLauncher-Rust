@@ -751,8 +751,8 @@ mod tests {
             MsaLoginContext::SettingsAccounts,
             1,
             2,
-            b_cancel.clone(),
-            d_cancel.clone(),
+            b_cancel,
+            d_cancel,
         );
 
         let qr_img = build_qr_color_image("https://www.microsoft.com/link?otc=ABCD-EFGH", QR_IMAGE_PX)

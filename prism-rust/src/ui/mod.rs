@@ -17,6 +17,7 @@ pub(in crate::ui) use eframe::egui::{
 
 pub(in crate::ui) use crate::archive_input::ArchiveInput;
 pub(in crate::ui) use crate::auth::{self, Account};
+use crate::build_config::endpoints;
 pub(in crate::ui) use crate::commandline::{self, StartupAction};
 pub(in crate::ui) use crate::curseforge::{CurseForgeClient, FlameApiError, FlameResolvedFile};
 pub(in crate::ui) use crate::instances::{GameWindow, Instance, PreparedFlamePack, Store};
@@ -25,6 +26,7 @@ pub(in crate::ui) use crate::local_peer::LocalPeer;
 pub(in crate::ui) use crate::macos_menu::NativeMenu;
 pub(in crate::ui) use crate::minecraft::{self, GameProcessState, LaunchCommands, LaunchSettings, LaunchTarget, Version};
 pub(in crate::ui) use crate::shortcut;
+pub(in crate::ui) use crate::system::progress::TaskProgress;
 
 mod appearance_preview;
 mod artwork;
@@ -57,6 +59,7 @@ mod new_instance_dialog;
 mod pack_export;
 mod preferences;
 mod profile_setup_dialog;
+mod progress_dialog;
 mod project_item;
 mod resource_browser;
 pub(super) mod rich_text;
@@ -96,6 +99,7 @@ pub(in crate::ui) use modpack_install::{PackInstall, PreparedArchive};
 pub(in crate::ui) use new_instance_dialog::*;
 pub(in crate::ui) use pack_export::PackExportForm;
 pub(in crate::ui) use preferences::*;
+pub(in crate::ui) use progress_dialog::{ProgressDialogUiState, show_progress_dialog};
 pub(crate) use project_item::ProjectItem;
 pub(in crate::ui) use settings_dialog::*;
 use setup_wizard::{SetupWizardState, WizardOutcome};
@@ -161,32 +165,41 @@ struct ActiveLaunchSession {
     minimized_by_launch: bool,
 }
 
-const TOOLBAR_POP_DURATION_SECS: f32 = 0.16;
-const TOOLBAR_SETTLE_DURATION_SECS: f32 = 0.16;
+const TOOLBAR_POP_DURATION_SECS: f32 = 0.19;
+const TOOLBAR_SETTLE_DURATION_SECS: f32 = 0.22;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 struct ToolbarDropTarget {
     area: ToolbarArea,
     anchor: Option<(DockToolbar, bool)>,
     preview_rect: egui::Rect,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ToolbarPreviewIcon {
+    texture: egui::TextureId,
+    label: &'static str,
+}
+
 #[derive(Clone, Debug)]
 struct ToolbarDragState {
     toolbar: DockToolbar,
+    grip_pos: Pos2,
     pointer_pos: Pos2,
     original_area: ToolbarArea,
-    source_rect: egui::Rect,
     started_at: Instant,
     last_frame_at: Instant,
     animated_preview: Option<egui::Rect>,
-    preview: Option<ToolbarDropTarget>,
+    preview_opacity: f32,
+    icons: Vec<ToolbarPreviewIcon>,
 }
 
 #[derive(Clone, Debug)]
 struct ToolbarSettleState {
     toolbar: DockToolbar,
     from_rect: egui::Rect,
+    lift: f32,
+    icons: Vec<ToolbarPreviewIcon>,
     started_at: Instant,
 }
 
@@ -227,6 +240,11 @@ pub struct Launcher {
     log_sink: LogSink,
     launcher_cancel: Option<Arc<AtomicBool>>,
     active_launch: Option<ActiveLaunchSession>,
+    #[cfg(all(windows, not(test)))]
+    background_efficiency: crate::system::efficiency::BackgroundEfficiency,
+    pub(in crate::ui) active_progress: Option<ProgressDialogUiState>,
+    pub(in crate::ui) active_launch_progress_instance: Option<String>,
+    pub(in crate::ui) active_download_all_instance: Option<String>,
     instance_downloads: HashSet<String>,
     instance_badges: HashMap<String, TileBadge>,
     selected_editor: Option<String>,
@@ -275,6 +293,7 @@ pub struct Launcher {
     java_test_status: Option<String>,
     java_test_ok: bool,
     java_test_request: Option<u64>,
+    curseforge_key_check: Request<()>,
     pub(in crate::ui) pending_settings_modal: Option<SettingsMessageModal>,
     java_discovery: JavaDiscovery,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -353,6 +372,11 @@ impl Launcher {
             log_sink: LogSink::default(),
             launcher_cancel: None,
             active_launch: None,
+            #[cfg(all(windows, not(test)))]
+            background_efficiency: Default::default(),
+            active_progress: None,
+            active_launch_progress_instance: None,
+            active_download_all_instance: None,
             instance_downloads: HashSet::new(),
             instance_badges: HashMap::new(),
             selected_editor: None,
@@ -401,6 +425,7 @@ impl Launcher {
             java_test_status: None,
             java_test_ok: true,
             java_test_request: None,
+            curseforge_key_check: Request::Idle,
             pending_settings_modal: None,
             java_discovery: JavaDiscovery::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
@@ -436,7 +461,11 @@ impl Launcher {
         }
         launcher.reload_theme_registry();
         launcher.apply_icons_folder();
-        launcher.apply_http_config();
+        if !cfg!(test)
+            || launcher.preferences.http_config() != crate::system::http::HttpConfig::default()
+        {
+            launcher.apply_http_config();
+        }
         launcher.selected = (!launcher.preferences.last_instance.is_empty())
             .then(|| launcher.preferences.last_instance.clone());
         launcher.reload();
@@ -645,6 +674,7 @@ impl Launcher {
             }
             if self.launcher_cancel.is_none()
                 && self.modpack_install.is_none()
+                && self.active_progress.is_none()
                 && !self
                     .resource_browser
                     .as_ref()
@@ -999,6 +1029,7 @@ impl Launcher {
         self.java_test_status = None;
         self.java_test_ok = true;
         self.java_test_request = None;
+        self.curseforge_key_check = Request::Idle;
         self.pending_settings_modal = None;
         self.java_discovery = JavaDiscovery::default();
         #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1150,17 +1181,19 @@ impl Launcher {
             Ok(renamed) => {
                 let old_id = &instance.id;
                 let new_id = &renamed.id;
-                let mut prefs_dirty = false;
-                if self.preferences.last_instance == *old_id {
+                let renamed_last = self.preferences.last_instance == *old_id;
+                if renamed_last {
                     self.preferences.last_instance.clone_from(new_id);
-                    prefs_dirty = true;
                 }
-                if let Some(cmds) = self.preferences.applied_instance_commands.remove(old_id) {
-                    self.preferences
-                        .applied_instance_commands
-                        .insert(new_id.clone(), cmds);
-                    prefs_dirty = true;
-                }
+                let moved_cmds =
+                    if let Some(cmds) = self.preferences.applied_instance_commands.remove(old_id) {
+                        self.preferences
+                            .applied_instance_commands
+                            .insert(new_id.clone(), cmds);
+                        true
+                    } else {
+                        false
+                    };
                 if let Some(backup) = &mut self.settings_backup {
                     if backup.last_instance == *old_id {
                         backup.last_instance.clone_from(new_id);
@@ -1169,7 +1202,7 @@ impl Launcher {
                         backup.applied_instance_commands.insert(new_id.clone(), cmds);
                     }
                 }
-                if prefs_dirty {
+                if renamed_last || moved_cmds {
                     self.save_preferences();
                 }
                 if let Some(badge) = self.instance_badges.remove(old_id) {
@@ -1425,6 +1458,8 @@ impl Launcher {
         {
             return;
         }
+        #[cfg(all(windows, not(test)))]
+        self.background_efficiency.restore();
         let PendingLaunch {
             instance,
             resolved,
@@ -1436,9 +1471,16 @@ impl Launcher {
             auto_close_console,
             record_game_time,
         } = pending;
+        let progress = self.begin_active_progress(
+            ctx,
+            "Please wait...",
+            format!("Preparing to launch {}...", instance.name),
+        );
+        progress.set_abortable(true, true);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = progress.cancelled_arc();
         self.launcher_cancel = Some(cancelled.clone());
+        self.active_launch_progress_instance = Some(instance.id.clone());
         let claimed_key = match &resolved {
             ResolvedLaunchAccount::Stored { uuid } => Some(uuid.clone()),
             ResolvedLaunchAccount::Temporary { .. } => None,
@@ -1482,7 +1524,7 @@ impl Launcher {
                     ResolvedLaunchAccount::Stored { uuid } => auth::session(&root, &uuid),
                 };
                 match session {
-                    Ok(session) => minecraft::launch_with_game_state(
+                    Ok(session) => minecraft::launch_with_progress(
                         &root,
                         &instance,
                         &settings,
@@ -1497,6 +1539,7 @@ impl Launcher {
                             let _ = tx.send(Event::GameProcess(instance.id.clone(), state));
                             ctx.request_repaint();
                         },
+                        Some(progress),
                     ),
                     Err(error) => {
                         if sink.push(format!("Launch failed: {error:#}")) {
@@ -1612,8 +1655,21 @@ impl Launcher {
                     if !self.instance_downloads.remove(&instance_id) {
                         continue;
                     }
+                    let aborted = if self.active_download_all_instance.as_deref()
+                        == Some(instance_id.as_str())
+                    {
+                        let cancelled = self
+                            .active_progress
+                            .as_ref()
+                            .is_some_and(|state| state.progress.is_cancelled());
+                        self.clear_active_progress();
+                        cancelled
+                    } else {
+                        false
+                    };
                     match result {
                         Ok(()) => self.flash = "All instance files downloaded.".into(),
+                        Err(_) if aborted => self.flash = "Download aborted.".into(),
                         Err(error) => self.show_error(error),
                     }
                 }
@@ -1649,6 +1705,9 @@ impl Launcher {
                     }
                 }
                 Event::AtlReview(event) => self.receive_atlauncher_review(event),
+                Event::CurseForgeKeyChecked(id, result) => {
+                    self.curseforge_key_check.receive(id, result);
+                }
                 Event::FlameResolved(result) => self.finish_curseforge_resolution(ctx, result),
                 Event::FlameManualMatches(id, found) => self.receive_curseforge_matches(id, found),
                 Event::FtbApp(event) => {
@@ -1707,6 +1766,7 @@ impl Launcher {
                 Event::ModpackPrepared(result) => self.finish_archive_preparation(ctx, result),
                 Event::ModpackInstalled(result) => self.finish_modpack_install(result),
                 Event::PackExported(result) => self.finish_pack_export(result),
+                Event::InstanceCopied(result) => self.finish_instance_copy(result),
                 Event::NewsLoaded(res) => {
                     self.news_loading = false;
                     match res {
@@ -1747,13 +1807,24 @@ impl Launcher {
                 }
                 Event::JavaDiscovered(id, result) => self.java_discovery.finish(id, result),
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                Event::ManagedJavaProgress(id, progress) => self.managed_java_install.progress(id, progress),
-                #[cfg(all(windows, target_arch = "x86_64"))]
                 Event::ManagedJavaFinished(id, result) => {
+                    if !self.managed_java_install.is_active_job(id) {
+                        continue;
+                    }
+                    let aborted = self.managed_java_install.is_job_cancelled()
+                        || self
+                            .active_progress
+                            .as_ref()
+                            .is_some_and(|state| state.progress.is_cancelled());
+                    self.clear_active_progress();
                     let installed_runtime = result.as_ref().ok().cloned();
+                    let err_to_show = (!aborted)
+                        .then(|| result.as_ref().err().map(|err| anyhow::anyhow!("{err:#}")))
+                        .flatten();
                     if self.managed_java_install.finish(id, result) {
                         self.java_discovery = JavaDiscovery::default();
                         if let Some(runtime) = installed_runtime {
+                            self.flash = format!("Installed Java {}.", runtime.version);
                             if self.setup_wizard.is_some() {
                                 self.select_wizard_installed_java(ctx, &runtime);
                             } else if self.editor_page_state.settings_page.java_downloader_open {
@@ -1761,6 +1832,10 @@ impl Launcher {
                                 self.save_edit_page_settings();
                             }
                         }
+                    } else if aborted {
+                        self.flash = "Java installation aborted.".into();
+                    } else if let Some(error) = err_to_show {
+                        self.show_error(error.context("Install Java"));
                     }
                 }
                 Event::LogUploaded {
@@ -1797,24 +1872,40 @@ impl Launcher {
                         .servers_page
                         .apply_ping_result(&instance_id, request_id, row, online);
                 }
-                Event::ScreenshotThumbReady { path, rgba } => {
-                    self.editor_page_state
-                        .screenshots_page
-                        .on_thumb_ready(ctx, path, rgba, &mut self.editor_tab_caches);
+                Event::ScreenshotThumbReady { key, rgba } => {
+                    self.receive_screenshot_thumb(ctx, key, rgba);
                 }
                 Event::ScreenshotsUploaded(result) => {
                     self.editor_page_state.screenshots_upload_active = false;
-                    self.editor_page_state
-                        .screenshots_page
-                        .on_upload_finished(ctx, result);
+                    let aborted = self
+                        .active_progress
+                        .as_ref()
+                        .is_some_and(|s| s.progress.is_cancelled());
+                    self.clear_active_progress();
+                    if aborted && result.is_err() {
+                        self.flash = "Screenshot upload cancelled.".into();
+                    } else {
+                        self.editor_page_state
+                            .screenshots_page
+                            .on_upload_finished(ctx, result);
+                    }
+                    ctx.request_repaint();
                 }
                 Event::SkinUrlImported { request_id, result } => {
+                    let aborted = self
+                        .active_progress
+                        .as_ref()
+                        .is_some_and(|s| s.progress.is_cancelled());
+                    self.clear_active_progress();
+                    let is_err = result.is_err();
                     let err = if let Some(Dialog::Skins(state)) = &mut self.dialog {
                         state.on_url_imported(request_id, result)
                     } else {
                         None
                     };
-                    if let Some(error) = err {
+                    if aborted && is_err {
+                        self.flash = "Skin import cancelled.".into();
+                    } else if let Some(error) = err {
                         let text = format!("{error:#}");
                         let title = if text.contains("Invalid skin URL") {
                             "Invalid url"
@@ -1823,12 +1914,19 @@ impl Launcher {
                         };
                         self.show_error_box(title, MessageBoxIcon::Critical, text);
                     }
+                    ctx.request_repaint();
                 }
                 Event::SkinUserImported {
                     request_id,
                     username,
                     result,
                 } => {
+                    let aborted = self
+                        .active_progress
+                        .as_ref()
+                        .is_some_and(|s| s.progress.is_cancelled());
+                    self.clear_active_progress();
+                    let is_err = result.is_err();
                     let err = if let Some(Dialog::Skins(state)) = &mut self.dialog {
                         let account = state
                             .account_key
@@ -1838,15 +1936,23 @@ impl Launcher {
                     } else {
                         None
                     };
-                    if let Some(error) = err {
+                    if aborted && is_err {
+                        self.flash = "Skin import cancelled.".into();
+                    } else if let Some(error) = err {
                         self.show_error_box(
                             "Username not found",
                             MessageBoxIcon::Critical,
                             format!("{error:#}"),
                         );
                     }
+                    ctx.request_repaint();
                 }
                 Event::MsaSkinSynced { request_id, result } => {
+                    let aborted = self
+                        .active_progress
+                        .as_ref()
+                        .is_some_and(|s| s.progress.is_cancelled());
+                    self.clear_active_progress();
                     let outcome = if let Some(Dialog::Skins(state)) = &mut self.dialog {
                         state.on_msa_skin_synced(request_id, result)
                     } else {
@@ -1887,6 +1993,9 @@ impl Launcher {
                                 {
                                     self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
                                 }
+                            }
+                            Err(_) if aborted => {
+                                self.flash = "Skin update cancelled.".into();
                             }
                             Err(err) => {
                                 if let Some(Dialog::Skins(state)) = &self.dialog
@@ -1952,6 +2061,65 @@ impl Launcher {
                         && state.account_key.as_deref() == Some(account_key.as_str())
                     {
                         state.on_cape_downloaded(&cape_id, path, image);
+                    }
+                    ctx.request_repaint();
+                }
+                Event::CapesFetchFinished => {
+                    self.clear_active_progress();
+                    ctx.request_repaint();
+                }
+                Event::WorldTaskFinished {
+                    saves_dir,
+                    kind,
+                    imported,
+                    errors,
+                    aborted: task_aborted,
+                } => {
+                    let aborted = task_aborted
+                        || self
+                            .active_progress
+                            .as_ref()
+                            .is_some_and(|s| s.progress.is_cancelled());
+                    self.clear_active_progress();
+                    if !imported.is_empty() || !aborted {
+                        self.editor_tab_caches.mark_worlds_dirty(&saves_dir, false);
+                        self.editor_page_state.worlds_page.invalidate();
+                    }
+                    if aborted {
+                        self.flash = if imported.is_empty() {
+                            "World operation cancelled.".into()
+                        } else {
+                            match kind {
+                                WorldTaskKind::Import => format!(
+                                    "Imported {} world(s); remaining import cancelled.",
+                                    imported.len()
+                                ),
+                                WorldTaskKind::Copy => format!(
+                                    "Copied world '{}'.",
+                                    imported[0]
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("world")
+                                ),
+                            }
+                        };
+                    } else if !errors.is_empty() {
+                        let ctx_label = match kind {
+                            WorldTaskKind::Import => "Import world zip",
+                            WorldTaskKind::Copy => "Copy world",
+                        };
+                        self.show_error(anyhow::anyhow!(errors.join("\n")).context(ctx_label));
+                    } else if let [only] = imported.as_slice() {
+                        let name = only
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("world");
+                        self.flash = match kind {
+                            WorldTaskKind::Import => format!("Imported world '{name}'."),
+                            WorldTaskKind::Copy => format!("Copied world '{name}'."),
+                        };
+                    } else if !imported.is_empty() {
+                        self.flash = format!("Imported {} world(s).", imported.len());
                     }
                     ctx.request_repaint();
                 }
@@ -2032,6 +2200,10 @@ impl Launcher {
                         }
                     }
                     GameProcessState::Started => {
+                        if self.active_launch_progress_instance.as_deref() == Some(instance.as_str())
+                        {
+                            self.clear_active_progress();
+                        }
                         self.instance_badges
                             .insert(instance.clone(), TileBadge::Running);
                         let mut should_minimize = false;
@@ -2077,6 +2249,9 @@ impl Launcher {
                     }
                 },
                 Event::Exited(instance, result) => {
+                    if self.active_launch_progress_instance.as_deref() == Some(instance.as_str()) {
+                        self.clear_active_progress();
+                    }
                     if self.instance_badges.get(&instance) == Some(&TileBadge::Running) {
                         self.instance_badges.remove(&instance);
                     }
@@ -2216,6 +2391,7 @@ impl Launcher {
 
     pub(super) fn open_skin_manager(
         &mut self,
+        ctx: &Context,
         account_key: Option<String>,
         return_to_settings: bool,
     ) {
@@ -2227,31 +2403,73 @@ impl Launcher {
         match SkinManageState::open(skins_dir, account.as_ref(), return_to_settings) {
             Ok(state) => {
                 if let Some(key) = state.account_key.clone() {
-                    let missing_capes: Vec<(String, String)> = state
+                    let capes_dir = state.list.capes_dir();
+                    let missing_capes: Vec<(String, String, PathBuf)> = state
                         .capes
                         .iter()
                         .filter(|c| c.image.is_none() && !c.url.trim().is_empty())
-                        .map(|c| (c.id.clone(), c.url.clone()))
+                        .map(|c| {
+                            let cape_file = crate::system::auth::cape_cache_filename(&c.id);
+                            (c.id.clone(), c.url.clone(), capes_dir.join(cape_file))
+                        })
                         .collect();
                     if !missing_capes.is_empty() {
-                        let capes_dir = state.list.capes_dir();
+                        let progress = self.begin_active_progress(
+                            ctx,
+                            "Please wait...",
+                            "Fetching capes...",
+                        );
+                        progress.set_abortable(true, true);
+                        let worker_progress = Arc::clone(&progress);
+                        let cancel = progress.cancelled_arc();
                         let tx = self.tx.clone();
-                        thread::spawn(move || {
-                            for (cape_id, url) in missing_capes {
-                                let cape_file = crate::system::auth::cape_cache_filename(&cape_id);
-                                let dest = capes_dir.join(cape_file);
-                                if let Ok(image) =
-                                    crate::skins::requests::download_cape_to_path(&url, &dest)
-                                {
-                                    let _ = tx.send(Event::CapeImageDownloaded {
-                                        account_key: key.clone(),
-                                        cape_id,
-                                        path: dest,
-                                        image,
-                                    });
-                                }
-                            }
-                        });
+                        let worker_ctx = ctx.clone();
+                        if let Err(err) = thread::Builder::new()
+                            .name("fetch-capes".into())
+                            .spawn(move || {
+                                let _ = run_guarded(|| {
+                                    let client = crate::system::http::asset_client()?;
+                                    let options = crate::system::http::DownloadJobOptions::new(
+                                        "Fetching capes...",
+                                        true,
+                                    );
+                                    crate::system::http::run_download_job(
+                                        &missing_capes,
+                                        options,
+                                        Some(&worker_progress),
+                                        &cancel,
+                                        |(_, url, _)| {
+                                            reqwest::Url::parse(
+                                                &crate::skins::requests::normalize_minecraft_texture_url(url),
+                                            )
+                                            .ok()
+                                        },
+                                        |(cape_id, url, dest), step, item_cancel| {
+                                            let image = crate::skins::requests::download_cape_to_path_with_step(
+                                                &client,
+                                                url,
+                                                dest,
+                                                Some(step),
+                                                item_cancel,
+                                            )?;
+                                            let _ = tx.send(Event::CapeImageDownloaded {
+                                                account_key: key.clone(),
+                                                cape_id: cape_id.clone(),
+                                                path: dest.clone(),
+                                                image,
+                                            });
+                                            worker_ctx.request_repaint();
+                                            Ok(())
+                                        },
+                                    )
+                                });
+                                let _ = tx.send(Event::CapesFetchFinished);
+                                worker_ctx.request_repaint();
+                            })
+                        {
+                            self.clear_active_progress();
+                            self.show_error(err.into());
+                        }
                     }
                 }
                 self.dialog = Some(Dialog::Skins(Box::new(state)));
@@ -2626,6 +2844,7 @@ impl Launcher {
             || self.launch_refresh_wait.is_some()
             || self.error.is_some()
             || self.modpack_install.is_some()
+            || self.active_progress.is_some()
             || self.updater.download.is_some()
             || self.updater.exiting
     }
@@ -3022,7 +3241,7 @@ impl Launcher {
             .inner;
         if skins_resp.clicked() && skins_enabled {
             let key = active_acct.map(|acc| acc.account_key().to_owned());
-            self.open_skin_manager(key, false);
+            self.open_skin_manager(ui.ctx(), key, false);
             ui.close_menu();
         }
     }
@@ -3102,7 +3321,7 @@ impl Launcher {
         }
         menu_separator(ui);
         if self.menu_action(ui, Some("news"), "More News...").clicked() {
-            ui.ctx().open_url(egui::OpenUrl::new_tab(NEWS));
+            ui.ctx().open_url(egui::OpenUrl::new_tab(endpoints::news_page()));
             ui.close_menu();
         }
         if self.menu_action(ui, Some("help"), "Prism Launcher Wiki").clicked() {
@@ -3174,17 +3393,18 @@ impl Launcher {
                 .or_else(|| ui.ctx().pointer_latest_pos())
                 .unwrap_or_else(|| grip_resp.rect.center());
             let now = Instant::now();
-            let source_rect = self.last_toolbar_rects[toolbar.index()].unwrap_or(grip_resp.rect);
+            let icons = self.floating_toolbar_icons(toolbar);
             self.toolbar_settle = None;
             self.toolbar_drag = Some(ToolbarDragState {
                 toolbar,
+                grip_pos: grip_resp.rect.center(),
                 pointer_pos,
                 original_area: self.preferences.toolbar_area(toolbar),
-                source_rect,
                 started_at: now,
                 last_frame_at: now,
                 animated_preview: None,
-                preview: None,
+                preview_opacity: 0.0,
+                icons,
             });
         }
     }
@@ -3304,9 +3524,9 @@ impl Launcher {
         }
         let bg_resp = ui.interact(ui.max_rect(), ui.id().with("sidebar_bg"), Sense::click());
         bg_resp.context_menu(|ui| self.toolbar_context_menu(ui));
+        ui.spacing_mut().item_spacing.y = 0.0;
         if !self.preferences.lock_toolbars {
             self.render_toolbar_grip(ui, DockToolbar::Instance, false);
-            ui.add_space(2.0);
         }
         egui::ScrollArea::vertical()
             .id_salt("instance_actions")
@@ -3318,7 +3538,6 @@ impl Launcher {
                 ui.style_mut()
                     .text_styles
                     .insert(egui::TextStyle::Button, FontId::proportional(12.5));
-                ui.spacing_mut().item_spacing.y = 0.0;
                 let selected = self.selected_instance().cloned();
                 ui.vertical_centered(|ui| {
                     ui.add_space(2.0);
@@ -3827,6 +4046,7 @@ impl Launcher {
                         |ui| {
                             if self.launcher_cancel.is_some()
                                 || self.modpack_install.is_some()
+                                || self.active_progress.is_some()
                                 || self
                                     .resource_browser
                                     .as_ref()
@@ -3903,7 +4123,7 @@ impl Launcher {
                     headline.context_menu(|ui| self.toolbar_context_menu(ui));
                     let more = icon_button(ui, &self.artwork, "news", "More News", vec2(more_width, 24.0), 16.0);
                     if more.clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(NEWS));
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(endpoints::news_page()));
                     }
                     more.context_menu(|ui| self.toolbar_context_menu(ui));
                 } else if self.news_failed {
@@ -4041,6 +4261,8 @@ impl Launcher {
     }
 
     fn instance_tile(&mut self, ui: &mut Ui, index: usize, tile_width: f32) {
+        const ICON_HEIGHT: f32 = 53.0;
+        const LABEL_HEIGHT: f32 = 22.0;
         let Some(instance) = self.instances.get(index).cloned() else {
             return;
         };
@@ -4060,25 +4282,28 @@ impl Launcher {
         } else {
             (tile_width - 6.0).max(1.0)
         };
-        let mut name_layout = egui::text::LayoutJob::simple(
-            display_name.to_owned(),
-            egui::TextStyle::Body.resolve(ui.style()),
-            Color32::PLACEHOLDER,
-            wrap_width,
+        let tile_bounds = egui::Rect::from_min_size(
+            ui.next_widget_position(),
+            vec2(tile_width, ICON_HEIGHT + LABEL_HEIGHT),
         );
-        name_layout.halign = Align::Center;
-        if !renaming {
-            name_layout.wrap.max_rows = 1;
-            name_layout.wrap.break_anywhere = true;
-            name_layout.wrap.overflow_character = Some('…');
-        }
-        let name = ui.fonts(|fonts| fonts.layout_job(name_layout));
-        let label_height = if renaming && name.rows.len() > 1 {
-            (name.size().y + 6.0).max(22.0)
-        } else {
-            22.0
-        };
-        let (_, rect) = ui.allocate_space(vec2(tile_width, 53.0 + label_height));
+        let name = (renaming || ui.is_rect_visible(tile_bounds)).then(|| {
+            let mut layout = egui::text::LayoutJob::simple(
+                display_name.to_owned(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                Color32::PLACEHOLDER,
+                wrap_width,
+            );
+            layout.halign = Align::Center;
+            if !renaming {
+                layout.wrap.max_rows = 1;
+                layout.wrap.break_anywhere = true;
+                layout.wrap.overflow_character = Some('…');
+            }
+            ui.fonts(|fonts| fonts.layout_job(layout))
+        });
+        let label_height = name.as_ref().filter(|name| renaming && name.rows.len() > 1)
+            .map_or(LABEL_HEIGHT, |name| (name.size().y + 6.0).max(LABEL_HEIGHT));
+        let (_, rect) = ui.allocate_space(vec2(tile_width, ICON_HEIGHT + label_height));
         if renaming
             && let Some(rename) = &mut self.inline_rename
             && rename.scroll_to
@@ -4088,7 +4313,7 @@ impl Launcher {
         }
         let id = Id::new(("instance_tile", &instance.id));
         let hit_rect = if renaming {
-            egui::Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + 53.0))
+            egui::Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + ICON_HEIGHT))
         } else {
             rect
         };
@@ -4096,7 +4321,7 @@ impl Launcher {
         let selected = self.selected.as_ref() == Some(&instance.id);
         // Tiles scrolled out of view are still registered above (so keyboard focus keeps
         // working) but are not painted, which also avoids decoding their icons.
-        if ui.is_rect_visible(rect) || renaming {
+        if let Some(name) = name {
             // Drawing the tile contents must not advance the grid cursor a second time.
             let mut content = ui.new_child(
                 egui::UiBuilder::new()
@@ -4107,7 +4332,7 @@ impl Launcher {
             content.set_clip_rect(ui.clip_rect().intersect(rect));
             self.artwork
                 .instance_icon(&mut content, &self.store.root, &instance.icon, 48.0);
-            let label_rect = egui::Rect::from_min_max(rect.min + vec2(0.0, 53.0), rect.max);
+            let label_rect = egui::Rect::from_min_max(rect.min + vec2(0.0, ICON_HEIGHT), rect.max);
             if renaming {
                 let editor_fill = self.active_theme.active.base;
                 let (focus_accent, _, _) = self.editor_accent_colors(content.visuals());
@@ -4160,23 +4385,27 @@ impl Launcher {
                             ui.ctx().request_repaint();
                         }
                     }
-                    let escaped = (output.response.has_focus() || output.response.lost_focus())
-                        && ui.input_mut(|input| {
-                            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                        });
-                    let enter = (output.response.has_focus() || output.response.lost_focus())
-                        && ui.input_mut(|input| {
-                            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                        });
-                    if escaped {
-                        // Pressing Escape cancels inline editing without changing the name.
-                    } else if enter || (rename.focus_seen && output.response.lost_focus()) {
-                        let trimmed = rename.text.trim();
-                        if !trimmed.is_empty() && trimmed != instance.name {
-                            self.apply_text(Action::Rename, &instance, trimmed);
-                        }
-                    } else {
+                    if !editor_ui.is_enabled() {
                         self.inline_rename = Some(rename);
+                    } else {
+                        let escaped = (output.response.has_focus() || output.response.lost_focus())
+                            && ui.input_mut(|input| {
+                                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                            });
+                        let enter = (output.response.has_focus() || output.response.lost_focus())
+                            && ui.input_mut(|input| {
+                                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            });
+                        if escaped {
+                            // Pressing Escape cancels inline editing without changing the name.
+                        } else if enter || (rename.focus_seen && output.response.lost_focus()) {
+                            let trimmed = rename.text.trim();
+                            if !trimmed.is_empty() && trimmed != instance.name {
+                                self.apply_text(Action::Rename, &instance, trimmed);
+                            }
+                        } else {
+                            self.inline_rename = Some(rename);
+                        }
                     }
                 }
             } else {
@@ -4370,7 +4599,12 @@ impl Launcher {
     }
 
     fn handle_archive_input(&mut self, ctx: &Context) {
-        if self.dialog.as_ref().is_some_and(Dialog::is_picking_icon) {
+        if self
+            .dialog
+            .as_ref()
+            .is_some_and(|d| d.is_picking_icon() || matches!(d, Dialog::Edit(..) | Dialog::Skins(..)))
+            || self.active_progress.is_some()
+        {
             return;
         }
         let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
@@ -4403,7 +4637,7 @@ impl Launcher {
         );
         for id in menu.events() {
             if id == "close" {
-                if !self.request_close_dialog(ctx) {
+                if !self.has_unfinished_progress() && !self.request_close_dialog(ctx) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 continue;
@@ -4483,11 +4717,12 @@ impl Launcher {
                     None
                 }
                 "wiki" | "news" => {
-                    ctx.open_url(egui::OpenUrl::new_tab(if id == "wiki" {
-                        WIKI
+                    let url = if id == "wiki" {
+                        WIKI.to_owned()
                     } else {
-                        NEWS
-                    }));
+                        endpoints::news_page()
+                    };
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
                     None
                 }
                 "about" => {
@@ -4508,6 +4743,13 @@ impl Launcher {
 
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(all(windows, not(test)))]
+        {
+            // Preparing a game can start Java and helper processes. Keep the
+            // original launcher policy until the game process has started.
+            let preparing_game = self.active_launch.as_ref().is_some_and(|launch| launch.started_at.is_none());
+            self.background_efficiency.sync(!preparing_game && !self.updater.exiting);
+        }
         self.update_shell(ctx);
     }
 }
@@ -4526,10 +4768,16 @@ impl Launcher {
         }
         self.pump_account_refresh(ctx);
         if self.setup_wizard.is_some() {
+            if !ctx.input(|input| input.viewport().close_requested()) {
+                self.tick_updater(ctx);
+            }
             match self.show_setup_wizard(ctx) {
                 WizardOutcome::Active => {
-                    self.show_msa_login_dialog(ctx);
-                    self.show_error_dialog(ctx);
+                    let mut error_shown = self.show_active_progress(ctx, self.msa_login.is_none());
+                    error_shown |= self.show_msa_login_dialog_layered(ctx, true);
+                    if !error_shown {
+                        self.show_error_dialog(ctx);
+                    }
                 }
                 WizardOutcome::Completed => self.finish_setup_wizard(ctx, true),
                 WizardOutcome::Dismissed => {
@@ -4625,18 +4873,13 @@ impl Launcher {
                     )
                     .show(ctx, |ui| {
                         self.disable_shell_input(ui);
+                        ui.multiply_opacity(self.docked_toolbar_opacity(ctx, DockToolbar::Instance));
                         self.instance_tools(ui, inst_area);
                     });
                 next_toolbar_rects[DockToolbar::Instance.index()] = Some(resp.response.rect);
             }
         }
         self.last_toolbar_rects = next_toolbar_rects;
-        if let Some(drag) = &mut self.toolbar_drag
-            && drag.source_rect.width() <= 16.0
-            && let Some(rect) = self.last_toolbar_rects[drag.toolbar.index()]
-        {
-            drag.source_rect = rect;
-        }
 
         self.handle_toolbar_drag(ctx, screen, dock_bounds, &top_bars, &bottom_bars);
         self.handle_toolbar_settle(ctx, screen);
@@ -4648,10 +4891,22 @@ impl Launcher {
                 self.instance_grid(ui);
             });
         self.shortcuts(ctx);
-        let error_shown = self.show_dialog(ctx);
-        self.show_msa_login_dialog(ctx);
-        self.show_launch_refresh_wait(ctx);
-        self.show_modpack_install(ctx);
+        let dialog_child_active = self.active_progress.is_some()
+            || self.modpack_install.is_some()
+            || self.msa_login.is_some();
+        let mut error_shown =
+            self.show_dialog_layered(ctx, !dialog_child_active, dialog_child_active);
+        error_shown |= self.show_msa_login_dialog_layered(
+            ctx,
+            self.active_progress.is_none() && self.modpack_install.is_none(),
+        );
+        error_shown |= self.show_modpack_install_layered(
+            ctx,
+            self.active_progress.is_none(),
+            self.active_progress.is_some(),
+        );
+        error_shown |= self.show_active_progress(ctx, true);
+        self.poll_launch_refresh_abort();
         if !error_shown {
             self.show_error_dialog(ctx);
         }
@@ -4663,6 +4918,71 @@ impl Launcher {
         {
             ctx.request_repaint();
         }
+    }
+
+    pub(in crate::ui) fn begin_active_progress(
+        &mut self,
+        ctx: &Context,
+        title: impl Into<String>,
+        status: impl Into<String>,
+    ) -> Arc<TaskProgress> {
+        let wake_ctx = ctx.clone();
+        let wake = Arc::new(move || wake_ctx.request_repaint());
+        let progress = TaskProgress::new(title, wake);
+        let status = status.into();
+        if !status.is_empty() {
+            progress.set_status(status);
+        }
+        self.attach_active_progress(ctx, Arc::clone(&progress));
+        progress
+    }
+
+    pub(in crate::ui) fn attach_active_progress(
+        &mut self,
+        ctx: &Context,
+        progress: Arc<TaskProgress>,
+    ) {
+        self.active_launch_progress_instance = None;
+        self.active_download_all_instance = None;
+        if let Some(prev) = self.active_progress.take() {
+            prev.progress.finish();
+        }
+        self.active_progress = Some(ProgressDialogUiState::new(progress));
+        ctx.request_repaint();
+    }
+
+    pub(in crate::ui) fn clear_active_progress(&mut self) {
+        self.active_launch_progress_instance = None;
+        self.active_download_all_instance = None;
+        if let Some(state) = self.active_progress.take() {
+            state.progress.finish();
+        }
+    }
+
+    fn show_active_progress(&mut self, ctx: &Context, allow_error_host: bool) -> bool {
+        let Some(mut state) = self.active_progress.take() else {
+            return false;
+        };
+        let detach = self.preferences.detach_dialogs;
+        let app_icon = self.artwork.app_window_icon();
+        let mut hosted_error = false;
+        show_progress_dialog(
+            ctx,
+            &mut state,
+            detach,
+            allow_error_host,
+            app_icon,
+            |vp_ctx| {
+                if self.error.is_some() {
+                    self.show_error_dialog(vp_ctx);
+                    hosted_error = true;
+                }
+            },
+        );
+        if self.active_progress.is_none() {
+            self.active_progress = Some(state);
+        }
+        hosted_error
     }
 
     pub(in crate::ui) fn start_msa_login(
@@ -4690,11 +5010,20 @@ impl Launcher {
         ctx.request_repaint();
     }
 
+    #[cfg(test)]
     fn show_msa_login_dialog(&mut self, ctx: &Context) {
+        let _ = self.show_msa_login_dialog_layered(
+            ctx,
+            self.active_progress.is_none() && self.modpack_install.is_none(),
+        );
+    }
+
+    fn show_msa_login_dialog_layered(&mut self, ctx: &Context, allow_error_host: bool) -> bool {
         let Some(mut login) = self.msa_login.take() else {
-            return;
+            return false;
         };
         let mut result = msa_login_dialog::MsaLoginResult::Active;
+        let mut error_shown = false;
         if self.preferences.detach_dialogs {
             let vp_id = egui::ViewportId::from_hash_of("msa-login-dialog");
             let builder = egui::ViewportBuilder::default()
@@ -4704,10 +5033,18 @@ impl Launcher {
                 .with_resizable(true);
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
                 let close_requested = vp_ctx.input(|i| i.viewport().close_requested());
-                let escape_requested = self.error.is_none()
+                if close_requested
+                    && self.should_close_detached_dialog(vp_ctx, allow_error_host, false)
+                {
+                    login.cancel();
+                    result = msa_login_dialog::MsaLoginResult::Cancelled;
+                    return;
+                }
+                let overlay_disabled = !allow_error_host || self.error.is_some();
+                let escape_requested = !overlay_disabled
                     && !vp_ctx.memory(|m| m.any_popup_open() || m.top_modal_layer().is_some())
                     && vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-                if close_requested || escape_requested {
+                if escape_requested {
                     login.cancel();
                     result = msa_login_dialog::MsaLoginResult::Cancelled;
                     return;
@@ -4726,7 +5063,7 @@ impl Launcher {
                     )
                     .show_separator_line(false)
                     .show(vp_ctx, |ui| {
-                        if self.error.is_some() {
+                        if overlay_disabled {
                             ui.disable();
                         }
                         result = login.show_footer(ui);
@@ -4743,7 +5080,7 @@ impl Launcher {
                             }),
                     )
                     .show(vp_ctx, |ui| {
-                        if self.error.is_some() {
+                        if overlay_disabled {
                             ui.disable();
                         }
                         egui::ScrollArea::vertical()
@@ -4754,9 +5091,13 @@ impl Launcher {
                     });
                 if !matches!(result, msa_login_dialog::MsaLoginResult::Active) {
                     vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if allow_error_host && self.error.is_some() {
+                    error_shown = true;
+                    self.show_error_dialog(vp_ctx);
                 }
             });
         } else {
+            let overlay_disabled = !allow_error_host || self.error.is_some();
             let backdrop = if ctx.style().visuals.dark_mode {
                 Color32::from_black_alpha(180)
             } else {
@@ -4769,14 +5110,19 @@ impl Launcher {
                 .stroke(ctx.style().visuals.window_stroke)
                 .corner_radius(8)
                 .inner_margin(Margin::same(16));
-            let modal = egui::Modal::new(Id::new("msa-login-dialog"))
-                .area(egui::Modal::default_area(Id::new("msa-login-dialog")).constrain(true))
-                .backdrop_color(backdrop)
-                .frame(modal_frame)
-                .show(ctx, |ui| {
+            let modal = show_modal_with_enabled(
+                ctx,
+                Id::new("msa-login-dialog"),
+                egui::Modal::default_area(Id::new("msa-login-dialog"))
+                    .constrain(true)
+                    .interactable(!overlay_disabled),
+                Some(backdrop),
+                Some(modal_frame),
+                !overlay_disabled,
+                |ui| {
                     ui.set_width(width);
                     ui.set_max_width(width);
-                    if self.error.is_some() {
+                    if overlay_disabled {
                         ui.disable();
                     }
                     ui.heading("Add Microsoft Account");
@@ -4791,7 +5137,7 @@ impl Launcher {
                     result = login.show_footer(ui);
                 });
             if matches!(result, msa_login_dialog::MsaLoginResult::Active)
-                && self.error.is_none()
+                && !overlay_disabled
                 && dialog_escape(ctx, &modal)
             {
                 login.cancel();
@@ -4812,6 +5158,7 @@ impl Launcher {
                 self.finish_msa_login(ctx, login.origin, *account);
             }
         }
+        error_shown
     }
 
     fn finish_msa_login(
@@ -4923,7 +5270,10 @@ impl Launcher {
             if let Some(client_id) = crate::build_config::msa_client_id(Some(
                 &self.preferences.msa_client_id_override,
             )) {
-                let cancel = Arc::new(AtomicBool::new(false));
+                let progress =
+                    self.begin_active_progress(ctx, "Please wait...", "Refreshing Account...");
+                progress.set_abortable(true, true);
+                let cancel = progress.cancelled_arc();
                 if runtime.state != auth::AccountState::Working {
                     self.spawn_account_refresh(ctx, account.clone(), client_id, cancel.clone());
                 }
@@ -5202,9 +5552,10 @@ impl Launcher {
             .is_some_and(|wait| wait.account_key == key)
         {
             let wait = self.launch_refresh_wait.take().unwrap();
-            if !wait.cancel.load(Ordering::Relaxed)
-                && let Some(acct) = self.accounts.iter().find(|a| a.matches_key(key)).cloned()
-            {
+            self.clear_active_progress();
+            if wait.cancel.load(Ordering::Relaxed) {
+                self.flash = "Launch aborted.".into();
+            } else if let Some(acct) = self.accounts.iter().find(|a| a.matches_key(key)).cloned() {
                 let runtime = self.account_states.get(key).cloned().unwrap_or_default();
                 if self.finish_msa_launch_checks(
                     ctx,
@@ -5219,45 +5570,16 @@ impl Launcher {
         }
     }
 
-    fn show_launch_refresh_wait(&mut self, ctx: &Context) {
-        let Some(wait) = self.launch_refresh_wait.take() else {
-            return;
-        };
-        let mut aborted = false;
-        let backdrop = if ctx.style().visuals.dark_mode {
-            Color32::from_black_alpha(180)
-        } else {
-            Color32::from_black_alpha(110)
-        };
-        let modal = egui::Modal::new(Id::new("launch-refresh-wait"))
-            .backdrop_color(backdrop)
-            .show(ctx, |ui| {
-                ui.set_width(340.0);
-                ui.heading("Refreshing Account");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Updating Microsoft account session...");
-                });
-                ui.add_space(10.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(egui::Button::new("Abort").min_size(vec2(78.0, 24.0)))
-                        .clicked()
-                    {
-                        aborted = true;
-                    }
-                });
-            });
-        if !aborted && dialog_escape(ctx, &modal) {
-            aborted = true;
-        }
-        if aborted {
-            wait.cancel.store(true, Ordering::Relaxed);
+    fn poll_launch_refresh_abort(&mut self) {
+        if self
+            .launch_refresh_wait
+            .as_ref()
+            .is_some_and(|wait| wait.cancel.load(Ordering::Relaxed))
+            && let Some(wait) = self.launch_refresh_wait.take()
+        {
             self.account_refresh.cancel_active(&wait.account_key);
+            self.clear_active_progress();
             self.flash = "Launch aborted.".into();
-        } else {
-            self.launch_refresh_wait = Some(wait);
         }
     }
 
@@ -5298,6 +5620,7 @@ impl Launcher {
             .frame(frame)
             .show(ctx, |ui| {
                 self.disable_shell_input(ui);
+                ui.multiply_opacity(self.docked_toolbar_opacity(ctx, toolbar));
                 match toolbar {
                     DockToolbar::Main => self.toolbars(ui),
                     DockToolbar::News => self.news_toolbar(ui),
@@ -5306,6 +5629,21 @@ impl Launcher {
             })
             .response
             .rect
+    }
+
+    fn docked_toolbar_opacity(&self, ctx: &Context, toolbar: DockToolbar) -> f32 {
+        if self.preferences.lock_toolbars || self.shell_busy() {
+            return 1.0;
+        }
+        let lift = if let Some(drag) = self.toolbar_drag.as_ref().filter(|drag| drag.toolbar == toolbar) {
+            ease_out_cubic(toolbar_animation_progress(ctx, drag.started_at, TOOLBAR_POP_DURATION_SECS))
+        } else if let Some(settle) = self.toolbar_settle.as_ref().filter(|settle| settle.toolbar == toolbar) {
+            let t = toolbar_animation_progress(ctx, settle.started_at, TOOLBAR_SETTLE_DURATION_SECS);
+            settle.lift * ease_out_cubic(1.0 - t)
+        } else {
+            0.0
+        };
+        1.0 - 0.86 * lift
     }
 
     fn handle_toolbar_drag(
@@ -5326,9 +5664,7 @@ impl Launcher {
         let now = Instant::now();
         let dt = now.saturating_duration_since(drag.last_frame_at).as_secs_f32().clamp(0.0, 0.1);
         drag.last_frame_at = now;
-        let pop_t = (now.saturating_duration_since(drag.started_at).as_secs_f32()
-            / TOOLBAR_POP_DURATION_SECS)
-            .clamp(0.0, 1.0);
+        let pop_t = toolbar_animation_progress(ctx, drag.started_at, TOOLBAR_POP_DURATION_SECS);
 
         let (pointer_pos, primary_down, canceled) = ctx.input(|input| {
             let primary = egui::PointerButton::Primary;
@@ -5345,62 +5681,59 @@ impl Launcher {
                 || (!released && !primary_down);
             (pointer_pos, primary_down, canceled)
         });
-        if canceled {
-            let card_rect = floating_toolbar_card_rect(
-                screen,
-                drag.pointer_pos,
-                drag.source_rect,
-                drag.toolbar,
-                pop_t,
-            );
-            self.toolbar_settle = Some(ToolbarSettleState {
-                toolbar: drag.toolbar,
-                from_rect: card_rect,
-                started_at: now,
-            });
-            ctx.request_repaint();
-            return;
-        }
         if let Some(pos) = pointer_pos {
             drag.pointer_pos = pos;
         }
-        drag.preview = compute_toolbar_drop_target(
-            drag.toolbar,
-            drag.pointer_pos,
-            dock_bounds,
-            top_bars,
-            bottom_bars,
-            drag.original_area,
-        );
-        if let Some(target) = drag.preview {
-            let factor = if dt > 0.0 {
-                1.0 - (-24.0 * dt).exp()
-            } else {
-                1.0
-            };
-            drag.animated_preview = Some(match drag.animated_preview {
-                Some(prev) => lerp_rect(prev, target.preview_rect, factor),
-                None if drag.source_rect.intersect(dock_bounds).area() > 0.0 => drag.source_rect,
-                None => target.preview_rect,
-            });
-        } else {
-            drag.animated_preview = None;
-        }
-
         let card_rect = floating_toolbar_card_rect(
             screen,
             drag.pointer_pos,
-            drag.source_rect,
+            drag.grip_pos,
             drag.toolbar,
             pop_t,
         );
-        if primary_down {
-            let preview_icons = self.floating_toolbar_icons(ctx, drag.toolbar);
-            render_toolbar_drag_overlay(ctx, screen, &drag, card_rect, pop_t, &preview_icons);
-            self.toolbar_drag = Some(drag);
-            ctx.request_repaint();
+        let target = if canceled {
+            None
         } else {
-            if let Some(target) = drag.preview
+            compute_toolbar_drop_target(
+                drag.toolbar,
+                drag.pointer_pos,
+                dock_bounds,
+                top_bars,
+                bottom_bars,
+                drag.original_area,
+            )
+        };
+        let lift = ease_out_cubic(pop_t);
+        if primary_down && !canceled {
+            let factor = if ctx.style().animation_time <= 0.0 {
+                1.0
+            } else {
+                1.0 - (-26.0 * dt.max(0.001)).exp()
+            };
+            let target_opacity = if target.is_some() { 1.0 } else { 0.0 };
+            drag.preview_opacity += (target_opacity - drag.preview_opacity) * factor;
+            if let Some(target) = target {
+                let previous = drag.animated_preview.unwrap_or(target.preview_rect);
+                drag.animated_preview = Some(lerp_rect(previous, target.preview_rect, factor));
+            } else if drag.preview_opacity < 0.01 {
+                drag.animated_preview = None;
+            }
+            let painter = toolbar_overlay_painter(ctx, screen);
+            if let Some(rect) = drag.animated_preview {
+                paint_toolbar_drop_preview(&painter, rect, drag.preview_opacity);
+            }
+            paint_floating_toolbar(&painter, drag.toolbar, &drag.icons, card_rect, lift, 1.0);
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            let preview_moving = target.zip(drag.animated_preview).is_some_and(|(target, current)| {
+                current.min.distance(target.preview_rect.min) > 0.5
+                    || current.max.distance(target.preview_rect.max) > 0.5
+            });
+            if pop_t < 1.0 || (target_opacity - drag.preview_opacity).abs() >= 0.01 || preview_moving {
+                ctx.request_repaint();
+            }
+            self.toolbar_drag = Some(drag);
+        } else {
+            if let Some(target) = target
                 && self
                     .preferences
                     .move_toolbar(drag.toolbar, target.area, target.anchor)
@@ -5410,47 +5743,30 @@ impl Launcher {
             self.toolbar_settle = Some(ToolbarSettleState {
                 toolbar: drag.toolbar,
                 from_rect: card_rect,
+                lift,
+                icons: drag.icons,
                 started_at: now,
             });
             ctx.request_repaint();
         }
     }
 
-    fn floating_toolbar_icons(&mut self, ctx: &Context, toolbar: DockToolbar) -> Vec<egui::TextureId> {
-        match toolbar {
-            DockToolbar::Main => ["new", "viewfolder", "settings", "help", "checkupdate"]
-                .into_iter()
-                .filter_map(|key| self.artwork.glyphs.get(key).map(TextureHandle::id))
-                .collect(),
-            DockToolbar::News => ["news"]
-                .into_iter()
-                .filter_map(|key| self.artwork.glyphs.get(key).map(TextureHandle::id))
-                .collect(),
-            DockToolbar::Instance => {
-                let mut icons = Vec::new();
-                let icon_key = self
-                    .selected_instance()
-                    .map_or_else(
-                        || "grass-disabled".to_owned(),
-                        |inst| match inst.icon.as_str() {
-                            "" | "default" => "grass".to_owned(),
-                            key => key.to_owned(),
-                        },
-                    );
-                if let Some(inst_tex) =
-                    self.artwork
-                        .instance_icon_texture(ctx, &self.store.root, &icon_key, 16.0)
-                {
-                    icons.push(inst_tex);
-                }
-                for key in ["launch", "settings", "viewfolder", "delete"] {
-                    if let Some(tex) = self.artwork.glyphs.get(key) {
-                        icons.push(tex.id());
-                    }
-                }
-                icons
-            }
-        }
+    fn floating_toolbar_icons(&self, toolbar: DockToolbar) -> Vec<ToolbarPreviewIcon> {
+        let actions: &[(&str, &str)] = match toolbar {
+            DockToolbar::Main => &[
+                ("new", "Add Instance"), ("viewfolder", "Folders"), ("settings", "Settings"),
+                ("help", "Help"), ("checkupdate", "Update"),
+            ],
+            DockToolbar::News => &[("news", "News")],
+            DockToolbar::Instance => &[
+                ("launch", "Launch"), ("settings", "Edit"), ("viewfolder", "Folder"),
+                ("export", "Export"), ("copy", "Copy"),
+            ],
+        };
+        actions.iter().filter_map(|&(key, label)| {
+            let texture = self.artwork.glyphs.get(key)?.id();
+            Some(ToolbarPreviewIcon { texture, label })
+        }).collect()
     }
 
     fn handle_toolbar_settle(&mut self, ctx: &Context, screen: egui::Rect) {
@@ -5461,15 +5777,24 @@ impl Launcher {
         let Some(settle) = self.toolbar_settle.take() else {
             return;
         };
-        let raw_t = (settle.started_at.elapsed().as_secs_f32() / TOOLBAR_SETTLE_DURATION_SECS)
-            .clamp(0.0, 1.0);
+        let raw_t = toolbar_animation_progress(ctx, settle.started_at, TOOLBAR_SETTLE_DURATION_SECS);
         if raw_t >= 1.0 {
             return;
         }
         let Some(dest_rect) = self.last_toolbar_rects[settle.toolbar.index()] else {
             return;
         };
-        render_toolbar_settle_overlay(ctx, screen, &settle, dest_rect, raw_t);
+        let size = settle.from_rect.size() * 0.84;
+        let landing_min = if settle.toolbar == DockToolbar::Instance {
+            pos2(dest_rect.center().x - size.x * 0.5, dest_rect.top() + 4.0)
+        } else {
+            pos2(dest_rect.left() + 4.0, dest_rect.center().y - size.y * 0.5)
+        };
+        let landing = toolbar_card_at(screen, landing_min, size);
+        let rect = lerp_rect(settle.from_rect, landing, ease_out_cubic(raw_t));
+        let opacity = 1.0 - ease_out_cubic(raw_t * raw_t);
+        let painter = toolbar_overlay_painter(ctx, screen);
+        paint_floating_toolbar(&painter, settle.toolbar, &settle.icons, rect, settle.lift * (1.0 - raw_t), opacity);
         self.toolbar_settle = Some(settle);
         ctx.request_repaint();
     }
@@ -5666,209 +5991,146 @@ fn lerp_rect(a: egui::Rect, b: egui::Rect, t: f32) -> egui::Rect {
     egui::Rect::from_min_max(lerp_pos2(a.min, b.min, t), lerp_pos2(a.max, b.max, t))
 }
 
+fn toolbar_animation_progress(ctx: &Context, started_at: Instant, duration: f32) -> f32 {
+    if ctx.style().animation_time <= 0.0 {
+        return 1.0;
+    }
+    (started_at.elapsed().as_secs_f32() / duration).clamp(0.0, 1.0)
+}
+
 fn toolbar_floating_card_size(toolbar: DockToolbar) -> Vec2 {
     match toolbar {
-        DockToolbar::Main => vec2(258.0, 36.0),
-        DockToolbar::Instance => vec2(264.0, 34.0),
-        DockToolbar::News => vec2(180.0, 30.0),
+        DockToolbar::Main => vec2(252.0, 38.0),
+        DockToolbar::Instance => vec2(INSTANCE_TOOLBAR_WIDTH, 168.0),
+        DockToolbar::News => vec2(144.0, 34.0),
     }
+}
+
+fn toolbar_card_at(screen: egui::Rect, min: Pos2, size: Vec2) -> egui::Rect {
+    let inset = (screen.width().min(screen.height()) * 0.5).clamp(0.0, 3.0);
+    let bounds = screen.shrink(inset);
+    let size = size.min(bounds.size()).max(Vec2::ZERO);
+    let max = (bounds.max - size).max(bounds.min);
+    let min = egui::Rect::from_min_max(bounds.min, max).clamp(min);
+    egui::Rect::from_min_size(min, size)
 }
 
 fn floating_toolbar_card_rect(
     screen: egui::Rect,
     pointer_pos: Pos2,
-    source_rect: egui::Rect,
+    grip_pos: Pos2,
     toolbar: DockToolbar,
     pop_t: f32,
 ) -> egui::Rect {
-    let base_size = toolbar_floating_card_size(toolbar);
-    let pop_t = pop_t.clamp(0.0, 1.0);
     let move_t = ease_out_cubic(pop_t);
-    let scale = 0.92 + 0.10 * ease_out_back(pop_t);
-    let max_x = (screen.right() - base_size.x - 6.0).max(screen.left() + 6.0);
-    let max_y = (screen.bottom() - base_size.y - 6.0).max(screen.top() + 6.0);
-    let target_min = pos2(
-        (pointer_pos.x - 12.0).clamp(screen.left() + 6.0, max_x),
-        (pointer_pos.y - base_size.y * 0.5).clamp(screen.top() + 6.0, max_y),
-    );
-    let origin_min = if source_rect.is_positive() && source_rect.width() > 0.0 && source_rect.height() > 0.0 {
-        if source_rect.width() >= source_rect.height() {
-            pos2(
-                source_rect.left().clamp(screen.left() + 6.0, max_x),
-                (source_rect.center().y - base_size.y * 0.5).clamp(screen.top() + 6.0, max_y),
-            )
-        } else {
-            pos2(
-                (source_rect.center().x - base_size.x * 0.5).clamp(screen.left() + 6.0, max_x),
-                source_rect.top().clamp(screen.top() + 6.0, max_y),
-            )
-        }
+    let size = toolbar_floating_card_size(toolbar) * (0.86 + 0.14 * ease_out_back(pop_t));
+    let anchor = lerp_pos2(grip_pos, pointer_pos, move_t);
+    let min = if toolbar == DockToolbar::Instance {
+        anchor - vec2(size.x * 0.5, 10.0 + move_t * 5.0)
     } else {
-        target_min
+        anchor - vec2(12.0, size.y * 0.5 + move_t * 5.0)
     };
-    let origin_center = origin_min + base_size * 0.5;
-    let target_center = target_min + base_size * 0.5;
-    let center = lerp_pos2(origin_center, target_center, move_t);
-    egui::Rect::from_center_size(center, base_size * scale)
+    toolbar_card_at(screen, min, size)
 }
 
-fn render_toolbar_drag_overlay(
-    ctx: &Context,
-    screen: egui::Rect,
-    drag: &ToolbarDragState,
-    card_rect: egui::Rect,
-    pop_t: f32,
-    icons: &[egui::TextureId],
-) {
-    let pop_alpha = ease_out_cubic(pop_t);
-    egui::Area::new(Id::new("toolbar_dock_preview_overlay"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .interactable(false)
-        .show(ctx, |ui| {
-            ui.set_clip_rect(screen);
-            let painter = ui.painter();
-
-            // Dim original slot slightly while toolbar is popped out.
-            if drag.source_rect.is_positive() && pop_alpha > 0.01 {
-                let mut scrim = ui.visuals().extreme_bg_color;
-                scrim = scrim.gamma_multiply(0.55 * pop_alpha);
-                painter.rect(
-                    drag.source_rect.shrink(1.0),
-                    3.0,
-                    scrim,
-                    Stroke::new(
-                        1.0_f32,
-                        ui.visuals().weak_text_color().gamma_multiply(0.35 * pop_alpha),
-                    ),
-                    egui::StrokeKind::Inside,
-                );
-            }
-
-            // Smoothly interpolated dock target band.
-            if let Some(preview_rect) = drag
-                .animated_preview
-                .or_else(|| drag.preview.map(|target| target.preview_rect))
-            {
-                let accent = ui.visuals().selection.bg_fill;
-                painter.rect(
-                    preview_rect.shrink(1.0),
-                    4.0,
-                    accent.gamma_multiply(0.28 * pop_alpha),
-                    Stroke::new(2.0_f32, accent.gamma_multiply(pop_alpha.max(0.4))),
-                    egui::StrokeKind::Inside,
-                );
-            }
-
-            // Elevated pop-out shadow layers under floating toolbar card.
-            let lift_scale = 0.85 + 0.15 * ease_out_back(pop_t);
-            for (expand, y_off, alpha) in [(9.0_f32, 6.0_f32, 16_u8), (5.0, 3.5, 24), (2.0, 1.5, 32)] {
-                let shadow_alpha = ((f32::from(alpha) * pop_alpha).round() as u8).max(1);
-                let shadow_rect = card_rect
-                    .expand(expand * lift_scale)
-                    .translate(vec2(0.0, y_off * pop_alpha));
-                painter.rect_filled(shadow_rect, 8.0, Color32::from_black_alpha(shadow_alpha));
-            }
-
-            // Lifted floating toolbar surface.
-            let card_bg = if ui.visuals().dark_mode {
-                ui.visuals().panel_fill.gamma_multiply(0.98)
-            } else {
-                ui.visuals().panel_fill
-            };
-            let accent_border = ui.visuals().selection.bg_fill.gamma_multiply(0.85);
-            painter.rect(
-                card_rect,
-                6.0,
-                card_bg,
-                Stroke::new(1.25_f32, accent_border),
-                egui::StrokeKind::Inside,
-            );
-
-            // Grip dots inside popped-out card.
-            let dot_color = ui.visuals().weak_text_color();
-            let grip_cx = (card_rect.left() + 10.0).round();
-            let grip_cy = card_rect.center().y.round();
-            for dx in [-2.5_f32, 0.5] {
-                for dy in [-5.5_f32, -2.5, 0.5, 3.5] {
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(pos2(grip_cx + dx, grip_cy + dy), Vec2::splat(2.0)),
-                        1.0,
-                        dot_color,
-                    );
-                }
-            }
-
-            // Measure label first so it never truncates regardless of icon count.
-            let title_galley = egui::WidgetText::from(RichText::new(drag.toolbar.label()).strong())
-                .into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Truncate),
-                    (card_rect.width() - 32.0).max(1.0),
-                    egui::TextStyle::Body,
-                );
-            let title_reserve = title_galley.size().x + 18.0;
-
-            // Preview icons + toolbar label.
-            let mut cursor_x = card_rect.left() + 18.0;
-            let icon_uv = egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-            let mut drew_icon = false;
-            for &tex_id in icons {
-                if cursor_x + 22.0 > card_rect.right() - title_reserve {
-                    break;
-                }
-                let icon_rect = egui::Rect::from_min_size(
-                    pos2(cursor_x, card_rect.center().y - 8.0),
-                    Vec2::splat(16.0),
-                );
-                painter.image(tex_id, icon_rect, icon_uv, Color32::WHITE);
-                cursor_x += 19.0;
-                drew_icon = true;
-            }
-            if drew_icon {
-                cursor_x += 2.0;
-                painter.vline(
-                    cursor_x,
-                    (card_rect.top() + 7.0)..=(card_rect.bottom() - 7.0),
-                    Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
-                );
-                cursor_x += 7.0;
-            }
-            let text_rect = egui::Rect::from_min_max(
-                pos2(cursor_x, card_rect.top()),
-                pos2((card_rect.right() - 6.0).max(cursor_x + 1.0), card_rect.bottom()),
-            );
-            painter.with_clip_rect(text_rect).galley(
-                pos2(text_rect.left(), text_rect.center().y - title_galley.size().y * 0.5),
-                title_galley,
-                ui.visuals().text_color(),
-            );
-        });
+fn toolbar_overlay_painter(ctx: &Context, screen: egui::Rect) -> egui::Painter {
+    let layer = egui::LayerId::new(egui::Order::Foreground, Id::new("toolbar-drag-overlay"));
+    ctx.layer_painter(layer).with_clip_rect(screen)
 }
 
-fn render_toolbar_settle_overlay(
-    ctx: &Context,
-    screen: egui::Rect,
-    settle: &ToolbarSettleState,
-    dest_rect: egui::Rect,
-    raw_t: f32,
+fn paint_toolbar_drop_preview(painter: &egui::Painter, rect: egui::Rect, opacity: f32) {
+    let accent = painter.ctx().style().visuals.selection.bg_fill;
+    painter.rect(
+        rect.shrink(1.0),
+        4.0,
+        accent.gamma_multiply(0.16 * opacity),
+        Stroke::new(1.5_f32, accent.gamma_multiply(0.84 * opacity)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn paint_floating_toolbar(
+    painter: &egui::Painter,
+    toolbar: DockToolbar,
+    icons: &[ToolbarPreviewIcon],
+    rect: egui::Rect,
+    lift: f32,
+    opacity: f32,
 ) {
-    let eased = ease_out_cubic(raw_t);
-    let fade = 1.0 - eased;
-    let rect = lerp_rect(settle.from_rect, dest_rect, eased);
-    egui::Area::new(Id::new("toolbar_settle_overlay"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .interactable(false)
-        .show(ctx, |ui| {
-            ui.set_clip_rect(screen);
-            let accent = ui.visuals().selection.bg_fill;
-            ui.painter().rect(
-                rect,
-                4.0,
-                ui.visuals().panel_fill.gamma_multiply(0.35 * fade),
-                Stroke::new(1.5_f32, accent.gamma_multiply(fade)),
-                egui::StrokeKind::Inside,
+    let style = painter.ctx().style();
+    let visuals = &style.visuals;
+    let mut painter = painter.clone();
+    painter.multiply_opacity(opacity);
+    for (spread, offset, alpha) in [(9.0, 6.0, 18), (5.0, 4.0, 23), (2.0, 2.0, 38)] {
+        let shadow = rect.expand(spread * lift).translate(vec2(0.0, offset * lift));
+        painter.rect_filled(shadow, 6.0, Color32::from_black_alpha(alpha).gamma_multiply(lift));
+    }
+    painter.rect(
+        rect,
+        4.0,
+        visuals.panel_fill,
+        Stroke::new(1.0_f32, visuals.widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
+    let painter = painter.with_clip_rect(rect);
+    let uv = egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    let horizontal = toolbar != DockToolbar::Instance;
+    let grip = if horizontal {
+        pos2(rect.left() + 11.0, rect.center().y)
+    } else {
+        pos2(rect.center().x, rect.top() + 8.0)
+    };
+    for row in [-4.5, -1.5, 1.5, 4.5] {
+        for col in [-1.5, 1.5] {
+            let offset = if horizontal { vec2(col, row) } else { vec2(row, col) };
+            painter.circle_filled(grip + offset, 0.85, visuals.weak_text_color());
+        }
+    }
+
+    if horizontal {
+        let mut x = rect.left() + 23.0;
+        for icon in icons {
+            painter.image(
+                icon.texture,
+                egui::Rect::from_center_size(pos2(x + 8.0, rect.center().y), Vec2::splat(16.0)),
+                uv,
+                Color32::WHITE,
             );
-        });
+            x += 20.0;
+        }
+        painter.text(
+            pos2(x + 2.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            toolbar.label(),
+            FontId::proportional(12.0),
+            visuals.text_color(),
+        );
+    } else {
+        let header_y = rect.top() + 22.0;
+        painter.text(
+            pos2(rect.center().x, header_y),
+            egui::Align2::CENTER_CENTER,
+            toolbar.label(),
+            FontId::proportional(12.0),
+            visuals.text_color(),
+        );
+        let actions_top = rect.top() + 33.0;
+        let row_height = ((rect.bottom() - actions_top - 5.0) / icons.len().max(1) as f32).clamp(0.0, 25.0);
+        for (row, icon) in icons.iter().enumerate() {
+            let y = actions_top + (row as f32 + 0.5) * row_height;
+            painter.image(
+                icon.texture,
+                egui::Rect::from_center_size(pos2(rect.left() + 18.0, y), Vec2::splat(16.0)),
+                uv,
+                Color32::WHITE,
+            );
+            painter.text(
+                pos2(rect.left() + 32.0, y),
+                egui::Align2::LEFT_CENTER,
+                icon.label,
+                FontId::proportional(12.0),
+                visuals.text_color(),
+            );
+        }
+    }
 }

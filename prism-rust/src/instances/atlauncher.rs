@@ -1,19 +1,17 @@
 use anyhow::{Context, Result, bail, ensure};
 use md5::Md5;
-use reqwest::{
-    Url,
-    blocking::{Client, Response},
-    redirect::Policy,
-};
-use sha1::{Digest, Sha1};
+use reqwest::{Url, blocking::Client, redirect::Policy};
+use sha1::Digest;
+#[cfg(test)]
+use sha1::Sha1;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -28,8 +26,11 @@ use crate::{
         AtlContentSource, AtlDownload, AtlLoader, AtlManifest, AtlMod, AtlPack, AtlRelease,
     },
     meta::MetaClient,
+    system::http::{self, DigestKind, DownloadJobOptions, ExpectedHash, TransferError},
+    system::progress::{TaskProgress, TaskStepHandle, truncate_url_human_friendly},
 };
 
+#[derive(Clone, Copy)]
 pub(crate) enum AtlAsset<'a> {
     ConfigArchive,
     ServerFile(&'a str),
@@ -62,10 +63,15 @@ enum ArchiveEntries<'a> {
 enum Integrity<'a> {
     None,
     Md5(&'a str),
+    #[cfg(test)]
     Sha1(&'a str),
 }
 
+type AtlPlannedMod<'a> = (&'a AtlMod, Placement, Option<&'a Path>);
+type AtlAcquire<'a> = dyn FnMut(&AtlManifest, Vec<AtlPlannedMod<'_>>, &Path) -> Result<()> + 'a;
+
 impl Store {
+    #[cfg(test)]
     pub(crate) fn install_atlauncher_pack<R: Read>(
         &self,
         pack: &AtlPack,
@@ -74,7 +80,373 @@ impl Store {
         options: AtlInstallOptions<'_>,
         mut fetch: impl FnMut(AtlAsset<'_>) -> Result<R>,
     ) -> Result<Instance> {
-        check_cancelled(options.cancelled)?;
+        self.install_atlauncher_pack_inner(
+            pack,
+            release,
+            manifest,
+            &options,
+            None,
+            &mut |manifest, resources, game| {
+                let total = resources.len() + usize::from(!manifest.no_configs);
+                let mut completed = 0;
+                let report = |completed| {
+                    if let Some(progress) = options.on_progress {
+                        progress(completed, total);
+                    }
+                };
+                report(completed);
+                if !manifest.no_configs {
+                    check_cancelled(options.cancelled)?;
+                    let size = manifest
+                        .configs
+                        .as_ref()
+                        .map(|configs| configs.filesize)
+                        .filter(|size| *size != 0);
+                    let checksum = manifest
+                        .configs
+                        .as_ref()
+                        .map(|configs| configs.sha1.as_str())
+                        .filter(|hash| !hash.is_empty());
+                    if let Some(hash) = checksum {
+                        ensure!(valid_hex(hash, 40), "Invalid ATLauncher SHA-1 checksum");
+                    }
+                    let input =
+                        fetch(AtlAsset::ConfigArchive).context("Download ATLauncher configs")?;
+                    let archive = stage_archive(
+                        input,
+                        size,
+                        checksum.map_or(Integrity::None, Integrity::Sha1),
+                        options.cancelled,
+                    )?;
+                    extract_archive(
+                        archive,
+                        game,
+                        ArchiveEntries::Tree(Path::new("")),
+                        options.cancelled,
+                    )
+                    .context("Extract ATLauncher configs")?;
+                    completed += 1;
+                    report(completed);
+                }
+                for (item, placement, manual) in resources {
+                    check_cancelled(options.cancelled)?;
+                    let result = (|| match item.download {
+                        AtlDownload::Browser => install_asset(
+                            open_manual_file(item, manual.context("Missing manual file")?)?,
+                            game,
+                            placement,
+                            item,
+                            options.cancelled,
+                        ),
+                        AtlDownload::Server => install_asset(
+                            fetch(AtlAsset::ServerFile(&item.url))?,
+                            game,
+                            placement,
+                            item,
+                            options.cancelled,
+                        ),
+                        AtlDownload::Direct => install_asset(
+                            fetch(AtlAsset::DirectFile(&item.url))?,
+                            game,
+                            placement,
+                            item,
+                            options.cancelled,
+                        ),
+                        AtlDownload::Unknown => {
+                            bail!("Unknown download type for ATLauncher mod {}", item.name)
+                        }
+                    })();
+                    result.with_context(|| format!("Install ATLauncher mod {}", item.name))?;
+                    completed += 1;
+                    report(completed);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_atlauncher_pack_with_progress(
+        &self,
+        pack: &AtlPack,
+        release: &AtlRelease,
+        manifest: &AtlManifest,
+        options: AtlInstallOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+        item_url: impl Fn(AtlAsset<'_>) -> Option<Url> + Sync,
+        fetch: impl Fn(
+                AtlAsset<'_>,
+                &Path,
+                Option<u64>,
+                Option<ExpectedHash<'_>>,
+                &TaskStepHandle,
+                &AtomicBool,
+            ) -> std::result::Result<tempfile::TempPath, TransferError>
+            + Sync,
+    ) -> Result<Instance> {
+        self.install_atlauncher_pack_inner(
+            pack,
+            release,
+            manifest,
+            &options,
+            progress,
+            &mut |manifest, resources, game| {
+                let total = resources.len() + usize::from(!manifest.no_configs);
+                let mut completed_count = 0usize;
+                if let Some(cb) = options.on_progress {
+                    cb(0, total);
+                }
+                if let Some(prog) = progress
+                    && total > 1
+                {
+                    prog.set_multi_step(true);
+                    prog.set_progress(0, Some(total as u64));
+                    prog.set_details(format!("0 out of {total} complete"));
+                }
+                let dummy_cancel = AtomicBool::new(false);
+                let cancel_flag = options
+                    .cancelled
+                    .or_else(|| progress.map(|p| p.cancelled_flag()))
+                    .unwrap_or(&dummy_cancel);
+                let eff_cancel = effective_cancelled(options.cancelled, progress);
+                let download_stage = tempfile::tempdir_in(game.parent().unwrap_or(game))?;
+
+                if !manifest.no_configs {
+                    check_cancelled_with_progress(options.cancelled, progress)?;
+                    if let Some(prog) = progress {
+                        prog.set_status("Downloading configs...");
+                    }
+                    let size = manifest
+                        .configs
+                        .as_ref()
+                        .map(|configs| configs.filesize)
+                        .filter(|size| *size != 0);
+                    let checksum = manifest
+                        .configs
+                        .as_ref()
+                        .map(|configs| configs.sha1.as_str())
+                        .filter(|hash| !hash.is_empty());
+                    if let Some(hash) = checksum {
+                        ensure!(valid_hex(hash, 40), "Invalid ATLauncher SHA-1 checksum");
+                    }
+                    let staged_cfg: Mutex<Option<tempfile::TempPath>> = Mutex::new(None);
+                    let marker = [()];
+                    http::run_download_job(
+                        &marker,
+                        DownloadJobOptions::new("Download ATLauncher configs", progress.is_some()),
+                        progress,
+                        cancel_flag,
+                        |_| item_url(AtlAsset::ConfigArchive),
+                        |_, step, worker_cancel| {
+                            if worker_cancel.load(Ordering::Relaxed)
+                                || progress.is_some_and(|p| p.is_cancelled())
+                            {
+                                return Err(TransferError::cancelled(None));
+                            }
+                            let expected_hash = checksum.map(|hex| ExpectedHash {
+                                kind: DigestKind::Sha1,
+                                hex,
+                            });
+                            let staged_path = fetch(
+                                AtlAsset::ConfigArchive,
+                                download_stage.path(),
+                                size,
+                                expected_hash,
+                                step,
+                                worker_cancel,
+                            )?;
+                            *staged_cfg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(staged_path);
+                            Ok(())
+                        },
+                    )
+                    .context("Download ATLauncher configs")?;
+                    check_cancelled_with_progress(options.cancelled, progress)?;
+                    if let Some(prog) = progress {
+                        prog.set_status("Extracting configs...");
+                    }
+                    let cfg_path = staged_cfg
+                        .into_inner()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .context("Missing staged ATLauncher configs")?;
+                    let cfg_file =
+                        File::open(&cfg_path).context("Reopen staged ATLauncher configs")?;
+                    // Already size- and SHA-1-verified by stream_to_file into download_stage.
+                    extract_archive(
+                        cfg_file,
+                        game,
+                        ArchiveEntries::Tree(Path::new("")),
+                        eff_cancel,
+                    )
+                    .context("Extract ATLauncher configs")?;
+                    drop(cfg_path);
+                    completed_count += 1;
+                    if let Some(cb) = options.on_progress {
+                        cb(completed_count, total);
+                    }
+                }
+
+                enum StagedAtlSource {
+                    Downloaded(tempfile::TempPath),
+                    Manual(PathBuf),
+                }
+
+                let mod_count = resources.len();
+                let slots: Vec<Mutex<Option<StagedAtlSource>>> =
+                    (0..mod_count).map(|_| Mutex::new(None)).collect();
+                let mut remote_indices = Vec::new();
+                let mut manual_indices = Vec::new();
+                for (idx, (item, _, _)) in resources.iter().enumerate() {
+                    match item.download {
+                        AtlDownload::Server | AtlDownload::Direct => {
+                            if !item.md5.is_empty() {
+                                ensure!(
+                                    valid_hex(&item.md5, 32),
+                                    "Invalid ATLauncher MD5 checksum"
+                                );
+                            }
+                            remote_indices.push(idx);
+                        }
+                        AtlDownload::Browser => manual_indices.push(idx),
+                        AtlDownload::Unknown => {
+                            bail!("Unknown download type for ATLauncher mod {}", item.name)
+                        }
+                    }
+                }
+
+                if !remote_indices.is_empty() {
+                    if let Some(prog) = progress {
+                        prog.set_status("Downloading mods...");
+                    }
+                    let base = completed_count;
+                    let atomic_done = AtomicUsize::new(0);
+                    let run_job = |tx: Option<std::sync::mpsc::Sender<usize>>| -> Result<()> {
+                        let _tx_guard = tx;
+                        http::run_download_job(
+                            &remote_indices,
+                            DownloadJobOptions::new("Download ATLauncher mods", progress.is_some()),
+                            progress,
+                            cancel_flag,
+                            |&idx| {
+                                let item = resources[idx].0;
+                                let asset = match item.download {
+                                    AtlDownload::Server => AtlAsset::ServerFile(&item.url),
+                                    AtlDownload::Direct => AtlAsset::DirectFile(&item.url),
+                                    AtlDownload::Browser | AtlDownload::Unknown => return None,
+                                };
+                                item_url(asset)
+                            },
+                            |&idx, step, worker_cancel| {
+                                if worker_cancel.load(Ordering::Relaxed)
+                                    || progress.is_some_and(|p| p.is_cancelled())
+                                {
+                                    return Err(TransferError::cancelled(None));
+                                }
+                                let (item, _, _) = &resources[idx];
+                                let asset = match item.download {
+                                    AtlDownload::Server => AtlAsset::ServerFile(&item.url),
+                                    AtlDownload::Direct => AtlAsset::DirectFile(&item.url),
+                                    AtlDownload::Browser | AtlDownload::Unknown => unreachable!(),
+                                };
+                                let expected_hash =
+                                    (!item.md5.is_empty()).then_some(ExpectedHash {
+                                        kind: DigestKind::Md5,
+                                        hex: item.md5.as_str(),
+                                    });
+                                let staged_path = fetch(
+                                    asset,
+                                    download_stage.path(),
+                                    None,
+                                    expected_hash,
+                                    step,
+                                    worker_cancel,
+                                )?;
+                                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(StagedAtlSource::Downloaded(staged_path));
+                                let done = base + atomic_done.fetch_add(1, Ordering::Relaxed) + 1;
+                                if let Some(sender) = _tx_guard.as_ref() {
+                                    let _ = sender.send(done);
+                                }
+                                Ok(())
+                            },
+                        )
+                    };
+                    if let Some(cb) = options.on_progress {
+                        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+                        std::thread::scope(|scope| {
+                            let worker = scope.spawn(move || run_job(Some(tx)));
+                            for done in rx {
+                                cb(done, total);
+                            }
+                            worker
+                                .join()
+                                .map_err(|_| anyhow::anyhow!("ATLauncher download worker panicked"))?
+                        })?;
+                    } else {
+                        run_job(None)?;
+                    }
+                    completed_count += remote_indices.len();
+                }
+
+                if !manual_indices.is_empty() {
+                    if let Some(prog) = progress {
+                        prog.set_status("Copying Blocked Mods...");
+                    }
+                    for idx in manual_indices {
+                        check_cancelled_with_progress(options.cancelled, progress)?;
+                        let (item, _, manual) = &resources[idx];
+                        let path = manual.context("Missing manual file")?;
+                        open_manual_file(item, path)
+                            .with_context(|| format!("Install ATLauncher mod {}", item.name))?;
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(StagedAtlSource::Manual(path.to_path_buf()));
+                        completed_count += 1;
+                        if let Some(cb) = options.on_progress {
+                            cb(completed_count, total);
+                        }
+                    }
+                }
+
+                if !resources.is_empty() {
+                    if let Some(prog) = progress {
+                        prog.set_status("Extracting mods...");
+                    }
+                    for ((item, placement, _), slot) in resources.into_iter().zip(slots) {
+                        check_cancelled_with_progress(options.cancelled, progress)?;
+                        let staged = slot
+                            .into_inner()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .with_context(|| {
+                                format!("Missing staged ATLauncher mod {}", item.name)
+                            })?;
+                        match &staged {
+                            StagedAtlSource::Downloaded(path) => {
+                                // Already MD5-verified (and bounded) while streaming into download_stage.
+                                commit_staged_asset(File::open(path)?, game, placement, eff_cancel)
+                            }
+                            StagedAtlSource::Manual(path) => {
+                                let file = open_manual_file(item, path)?;
+                                install_asset(file, game, placement, item, eff_cancel)
+                            }
+                        }
+                        .with_context(|| format!("Install ATLauncher mod {}", item.name))?;
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn install_atlauncher_pack_inner(
+        &self,
+        pack: &AtlPack,
+        release: &AtlRelease,
+        manifest: &AtlManifest,
+        options: &AtlInstallOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+        acquire: &mut AtlAcquire<'_>,
+    ) -> Result<Instance> {
+        check_cancelled_with_progress(options.cancelled, progress)?;
         validate_label("ATLauncher pack ID", &pack.safe_name())?;
         validate_label("ATLauncher version", &release.version)?;
         validate_label("Minecraft version", &manifest.minecraft)?;
@@ -127,7 +499,8 @@ impl Store {
             Placement::Exact { .. } => 1,
             Placement::Copy(_) => 2,
         });
-        let loader = resolve_loader(manifest, options.loader_version, options.cancelled)?;
+        let eff_cancel = effective_cancelled(options.cancelled, progress);
+        let loader = resolve_loader(manifest, options.loader_version, eff_cancel)?;
         let icon = if matches!(options.icon, "" | "default") {
             "atlauncher"
         } else {
@@ -145,80 +518,31 @@ impl Store {
         )?;
         record_pack(stage.path(), pack, release)?;
         let game = stage.path().join("minecraft");
-        let total = resources.len() + usize::from(!manifest.no_configs);
-        let mut completed = 0;
-        let report = |completed| {
-            if let Some(progress) = options.on_progress {
-                progress(completed, total);
-            }
-        };
-        report(completed);
-        if !manifest.no_configs {
-            check_cancelled(options.cancelled)?;
-            let size = manifest
-                .configs
-                .as_ref()
-                .map(|configs| configs.filesize)
-                .filter(|size| *size != 0);
-            let checksum = manifest
-                .configs
-                .as_ref()
-                .map(|configs| configs.sha1.as_str())
-                .filter(|hash| !hash.is_empty());
-            let input = fetch(AtlAsset::ConfigArchive).context("Download ATLauncher configs")?;
-            let archive = stage_archive(
-                input,
-                size,
-                checksum.map_or(Integrity::None, Integrity::Sha1),
-                options.cancelled,
-            )?;
-            extract_archive(
-                archive,
-                &game,
-                ArchiveEntries::Tree(Path::new("")),
-                options.cancelled,
-            )
-            .context("Extract ATLauncher configs")?;
-            completed += 1;
-            report(completed);
-        }
-        for (item, placement, manual) in resources {
-            check_cancelled(options.cancelled)?;
-            let result = (|| match item.download {
-                AtlDownload::Browser => install_asset(
-                    open_manual_file(item, manual.context("Missing manual file")?)?,
-                    &game,
-                    placement,
-                    item,
-                    options.cancelled,
-                ),
-                AtlDownload::Server => install_asset(
-                    fetch(AtlAsset::ServerFile(&item.url))?,
-                    &game,
-                    placement,
-                    item,
-                    options.cancelled,
-                ),
-                AtlDownload::Direct => install_asset(
-                    fetch(AtlAsset::DirectFile(&item.url))?,
-                    &game,
-                    placement,
-                    item,
-                    options.cancelled,
-                ),
-                AtlDownload::Unknown => {
-                    bail!("Unknown download type for ATLauncher mod {}", item.name)
-                }
-            })();
-            result.with_context(|| format!("Install ATLauncher mod {}", item.name))?;
-            completed += 1;
-            report(completed);
-        }
-        check_cancelled(options.cancelled)?;
+        acquire(manifest, resources, &game)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         let _lock = self.lock()?;
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         self.commit(stage.path(), name, options.group)
     }
+}
+
+fn effective_cancelled<'a>(
+    cancelled: Option<&'a AtomicBool>,
+    progress: Option<&'a Arc<TaskProgress>>,
+) -> Option<&'a AtomicBool> {
+    cancelled.or_else(|| progress.map(|p| p.cancelled_flag()))
+}
+
+fn check_cancelled_with_progress(
+    cancelled: Option<&AtomicBool>,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<()> {
+    ensure!(
+        !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            && !progress.is_some_and(|p| p.is_cancelled()),
+        "ATLauncher installation cancelled"
+    );
+    Ok(())
 }
 
 pub(crate) fn atlauncher_selected_mods<'a>(
@@ -495,23 +819,75 @@ fn atl_asset_client(source: &AtlContentSource) -> Result<Client> {
     Ok(built)
 }
 
-pub(crate) fn fetch_atlauncher_asset(
+pub(crate) fn download_atlauncher_asset_for_job(
     url: Url,
     source: &AtlContentSource,
-    cancelled: Option<&AtomicBool>,
-) -> Result<Response> {
-    check_cancelled(cancelled)?;
-    ensure!(
-        source.allows_download_url(&url),
-        "This ATLauncher asset is outside the authorized content source"
-    );
-    let client = atl_asset_client(source)?;
-    client
-        .get(url)
+    stage_dir: &Path,
+    expected_size: Option<u64>,
+    expected_hash: Option<ExpectedHash<'_>>,
+    cancelled: &AtomicBool,
+    step: Option<&TaskStepHandle>,
+) -> std::result::Result<tempfile::TempPath, TransferError> {
+    if cancelled.load(Ordering::Relaxed) || step.is_some_and(|s| s.is_cancelled()) {
+        return Err(TransferError::cancelled(Some(&url)));
+    }
+    if !source.allows_download_url(&url) {
+        return Err(TransferError::new(
+            Some(&url),
+            "This ATLauncher asset is outside the authorized content source",
+        ));
+    }
+    if let Some(step) = step {
+        step.set_status(format!(
+            "Requesting {}",
+            truncate_url_human_friendly(&url, 80, true)
+        ));
+    }
+    let client = atl_asset_client(source)
+        .map_err(|err| TransferError::from_anyhow(Some(&url), err))?;
+    let response = client
+        .get(url.clone())
         .send()
-        .and_then(Response::error_for_status)
-        .map_err(reqwest::Error::without_url)
-        .context("Request ATLauncher asset")
+        .map_err(|err| TransferError::from_reqwest(Some(&url), err))?;
+    let status = response.status();
+    if !status.is_success() {
+        let retry_after = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(http::parse_retry_after)
+        } else {
+            None
+        };
+        return Err(TransferError::from_http_status(Some(&url), status, retry_after));
+    }
+    if let (Some(expected), Some(actual)) = (expected_size, response.content_length())
+        && actual != expected
+    {
+        return Err(TransferError::new(
+            Some(&url),
+            format!("Expected {expected} bytes, server returned {actual}"),
+        ));
+    }
+    let mut file = tempfile::NamedTempFile::new_in(stage_dir)
+        .map_err(|err| TransferError::from_anyhow(Some(&url), err.into()))?;
+    http::stream_to_file(
+        response,
+        &mut file,
+        1024 * 1024 * 1024,
+        expected_size,
+        expected_hash,
+        Some(cancelled),
+        step,
+    )
+    .map_err(|err| TransferError::from_anyhow(Some(&url), err))?;
+    if cancelled.load(Ordering::Relaxed) || step.is_some_and(|s| s.is_cancelled()) {
+        return Err(TransferError::cancelled(Some(&url)));
+    }
+    file.flush()
+        .map_err(|err| TransferError::from_anyhow(Some(&url), err.into()))?;
+    Ok(file.into_temp_path())
 }
 
 fn open_manual_file(item: &AtlMod, path: &Path) -> Result<File> {
@@ -564,6 +940,37 @@ fn stage_archive(
     copy_asset(source, &mut file, size, checksum, cancelled)?;
     file.rewind()?;
     Ok(file)
+}
+
+fn commit_staged_asset(
+    file: File,
+    game: &Path,
+    placement: Placement,
+    cancelled: Option<&AtomicBool>,
+) -> Result<()> {
+    match placement {
+        Placement::Copy(path) => {
+            let path = game.join(path);
+            fs::create_dir_all(path.parent().context("ATLauncher file has no parent")?)?;
+            copy_asset(file, File::create(path)?, None, Integrity::None, cancelled)?;
+            Ok(())
+        }
+        Placement::Extract { directory, prefix } => extract_archive(
+            file,
+            &game.join(directory),
+            ArchiveEntries::Tree(&prefix),
+            cancelled,
+        ),
+        Placement::Exact {
+            directory,
+            file: entry,
+        } => extract_archive(
+            file,
+            &game.join(directory),
+            ArchiveEntries::File(&entry),
+            cancelled,
+        ),
+    }
 }
 
 fn install_asset(
@@ -674,16 +1081,18 @@ fn copy_asset(
     integrity: Integrity<'_>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<u64> {
-    let (mut md5, mut sha1) = match integrity {
-        Integrity::None => (None, None),
-        Integrity::Md5(hash) => {
-            ensure!(valid_hex(hash, 32), "Invalid ATLauncher MD5 checksum");
-            (Some((Md5::new(), hash)), None)
-        }
-        Integrity::Sha1(hash) => {
-            ensure!(valid_hex(hash, 40), "Invalid ATLauncher SHA-1 checksum");
-            (None, Some((Sha1::new(), hash)))
-        }
+    let mut md5 = if let Integrity::Md5(hash) = integrity {
+        ensure!(valid_hex(hash, 32), "Invalid ATLauncher MD5 checksum");
+        Some((Md5::new(), hash))
+    } else {
+        None
+    };
+    #[cfg(test)]
+    let mut sha1 = if let Integrity::Sha1(hash) = integrity {
+        ensure!(valid_hex(hash, 40), "Invalid ATLauncher SHA-1 checksum");
+        Some((Sha1::new(), hash))
+    } else {
+        None
     };
     const MAX_ATL_FILE_BYTES: u64 = 1024 * 1024 * 1024;
     let mut buffer = [0; 32 * 1024];
@@ -711,6 +1120,7 @@ fn copy_asset(
         if let Some((digest, _)) = &mut md5 {
             digest.update(bytes);
         }
+        #[cfg(test)]
         if let Some((digest, _)) = &mut sha1 {
             digest.update(bytes);
         }
@@ -727,6 +1137,7 @@ fn copy_asset(
             "ATLauncher MD5 does not match provider metadata"
         );
     }
+    #[cfg(test)]
     if let Some((digest, expected)) = sha1 {
         ensure!(
             format!("{:x}", digest.finalize()).eq_ignore_ascii_case(expected),
@@ -939,7 +1350,7 @@ mod tests {
             profile["components"][1],
             json!({"uid": "net.fabricmc.fabric-loader", "version": "0.16.14"})
         );
-        assert_eq!(Store::new(store.root.clone())?.list()?[0].id, installed.id);
+        assert_eq!(Store::new(store.root)?.list()?[0].id, installed.id);
         Ok(())
     }
 
@@ -1059,5 +1470,351 @@ mod tests {
     ) -> Value {
         json!({"name":name, "version":"1", "type":kind, "download":mode, "url":url,
             "file":file, "client":true, "md5":format!("{:x}", Md5::digest(content)),})
+    }
+
+    #[test]
+    fn install_atlauncher_pack_with_progress_emits_phased_statuses_and_downloads_concurrently()
+    -> Result<()> {
+        use crate::system::http::ExpectedHash;
+        use crate::system::progress::{TaskProgress, TaskStepState};
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::thread;
+
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().join("launcher"))?;
+        let pack = pack()?;
+        let release = &pack.versions[0];
+        let configs = zip(&[("config/settings.txt", "cfg")])?;
+        let mod_a = b"atl-mod-a";
+        let mod_b = b"atl-mod-b";
+        let manifest: AtlManifest = serde_json::from_value(json!({
+            "version": "fixture-1",
+            "minecraft": "1.21.1",
+            "configs": {"filesize": configs.len(), "sha1": format!("{:x}", Sha1::digest(&configs))},
+            "mods": [
+                resource("ModA", "mods", "server", "modA.jar", "modA.jar", mod_a),
+                resource("ModB", "mods", "server", "modB.jar", "modB.jar", mod_b),
+            ]
+        }))?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let arrivals = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let arrivals_srv = Arc::clone(&arrivals);
+        let cfg_srv = configs;
+        let server = thread::spawn(move || -> Result<()> {
+            // 1. Configs.zip
+            {
+                let (mut stream, _) = listener.accept()?;
+                let mut reader = BufReader::new(&mut stream);
+                let mut req = String::new();
+                reader.read_line(&mut req)?;
+                ensure!(
+                    req.contains("/packs/ExamplePack/versions/fixture-1/Configs.zip"),
+                    "unexpected config request: {req}"
+                );
+                let mut line = String::new();
+                while reader.read_line(&mut line)? > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    cfg_srv.len()
+                )?;
+                stream.write_all(&cfg_srv)?;
+            }
+            // 2. Concurrent modA + modB
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept()?;
+                let arr = Arc::clone(&arrivals_srv);
+                handlers.push(thread::spawn(move || -> Result<()> {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut req = String::new();
+                    reader.read_line(&mut req)?;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line)? > 0 {
+                        if line == "\r\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let (lock, cv) = &*arr;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    cv.notify_all();
+                    let (guard, _) = cv
+                        .wait_timeout_while(count, Duration::from_secs(3), |c| *c < 2)
+                        .unwrap();
+                    ensure!(*guard >= 2, "Expected 2 concurrent ATLauncher mod workers");
+                    drop(guard);
+
+                    let body = if req.contains("modA.jar") {
+                        mod_a.as_slice()
+                    } else {
+                        mod_b.as_slice()
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )?;
+                    stream.write_all(body)?;
+                    Ok(())
+                }));
+            }
+            for h in handlers {
+                h.join().unwrap()?;
+            }
+            Ok(())
+        });
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_wake = Arc::clone(&seen);
+        let prog_cell = Arc::new(Mutex::new(None::<Arc<TaskProgress>>));
+        let prog_cell_wake = Arc::clone(&prog_cell);
+        let progress = TaskProgress::with_wake(Arc::new(move || {
+            if let Some(p) = prog_cell_wake.lock().unwrap().as_ref() {
+                let s = p.snapshot().status;
+                if !s.is_empty() {
+                    let mut list = seen_wake.lock().unwrap();
+                    if list.last() != Some(&s) {
+                        list.push(s);
+                    }
+                }
+            }
+        }));
+        *prog_cell.lock().unwrap() = Some(Arc::clone(&progress));
+
+        let source = AtlContentSource::new(&format!("http://{addr}"))?;
+        let resolve_url = |asset: AtlAsset<'_>| -> Option<Url> {
+            match asset {
+                AtlAsset::ConfigArchive => source.config_archive_url(&pack, release).ok(),
+                AtlAsset::ServerFile(path) => source.file_url(path).ok(),
+                AtlAsset::DirectFile(url) => source.direct_url(url).ok(),
+            }
+        };
+        let installed = store.install_atlauncher_pack_with_progress(
+            &pack,
+            release,
+            &manifest,
+            AtlInstallOptions {
+                name: Some("ATL Concurrent"),
+                group: "",
+                icon: "default",
+                enabled_optional: &[],
+                loader_version: None,
+                manual_files: &BTreeMap::new(),
+                skipped_browser: &[],
+                cancelled: Some(progress.cancelled_flag()),
+                on_progress: None,
+            },
+            Some(&progress),
+            resolve_url,
+            |asset, stage_dir, expected_size, expected_hash: Option<ExpectedHash<'_>>, step, cancel| {
+                let url = match asset {
+                    AtlAsset::ConfigArchive => source.config_archive_url(&pack, release),
+                    AtlAsset::ServerFile(path) => source.file_url(path),
+                    AtlAsset::DirectFile(url) => source.direct_url(url),
+                }
+                .map_err(|e| TransferError::from_anyhow(None, e))?;
+                download_atlauncher_asset_for_job(
+                    url,
+                    &source,
+                    stage_dir,
+                    expected_size,
+                    expected_hash,
+                    cancel,
+                    Some(step),
+                )
+            },
+        )?;
+        server.join().unwrap()?;
+
+        assert_eq!(
+            fs::read(installed.game_dir().join("config/settings.txt"))?,
+            b"cfg"
+        );
+        assert_eq!(
+            fs::read(installed.game_dir().join("mods/modA.jar"))?,
+            mod_a
+        );
+        assert_eq!(
+            fs::read(installed.game_dir().join("mods/modB.jar"))?,
+            mod_b
+        );
+        let snap = progress.snapshot();
+        assert!(snap.is_multi_step);
+        assert_eq!(snap.steps.len(), 3);
+        assert!(snap.steps.iter().all(|s| s.state == TaskStepState::Succeeded));
+        assert!(
+            snap.steps
+                .iter()
+                .all(|s| s.status.starts_with("Requesting http://")),
+            "expected non-empty 'Requesting ...' step statuses for configs and Server mods, got {:?}",
+            snap.steps
+                .iter()
+                .map(|s| s.status.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            snap.steps[0].status.contains("Configs.zip"),
+            "expected config step status to reference Configs.zip, got {:?}",
+            snap.steps[0].status
+        );
+        assert!(
+            snap.steps[1..].iter().any(|s| s.status.contains("modA.jar"))
+                && snap.steps[1..].iter().any(|s| s.status.contains("modB.jar")),
+            "expected Server mod step statuses to reference modA.jar and modB.jar, got {:?}",
+            snap.steps[1..]
+                .iter()
+                .map(|s| s.status.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        let statuses = seen.lock().unwrap().clone();
+        for expected in [
+            "Downloading configs...",
+            "Extracting configs...",
+            "Downloading mods...",
+            "Extracting mods...",
+        ] {
+            assert!(
+                statuses.iter().any(|s| s == expected),
+                "missing ATLauncher phase {expected:?} in {statuses:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn install_atlauncher_pack_with_progress_pre_enables_multi_step_for_config_plus_single_mod()
+    -> Result<()> {
+        use crate::system::http::ExpectedHash;
+        use crate::system::progress::TaskProgress;
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().join("launcher"))?;
+        let pack = pack()?;
+        let release = &pack.versions[0];
+        let configs = zip(&[("config/settings.txt", "cfg")])?;
+        let mod_a = b"atl-single-mod";
+        let manifest: AtlManifest = serde_json::from_value(json!({
+            "version": "fixture-1",
+            "minecraft": "1.21.1",
+            "configs": {"filesize": configs.len(), "sha1": format!("{:x}", Sha1::digest(&configs))},
+            "mods": [
+                resource("ModA", "mods", "server", "modA.jar", "modA.jar", mod_a),
+            ]
+        }))?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let cfg_srv = configs;
+        let server = thread::spawn(move || -> Result<()> {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept()?;
+                let mut reader = BufReader::new(&mut stream);
+                let mut req = String::new();
+                reader.read_line(&mut req)?;
+                let mut line = String::new();
+                while reader.read_line(&mut line)? > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let body = if idx == 0 {
+                    ensure!(req.contains("Configs.zip"), "expected Configs.zip first: {req}");
+                    cfg_srv.as_slice()
+                } else {
+                    ensure!(req.contains("modA.jar"), "expected modA.jar second: {req}");
+                    mod_a.as_slice()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )?;
+                stream.write_all(body)?;
+            }
+            Ok(())
+        });
+
+        let multi_step_flags = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        let flags_wake = Arc::clone(&multi_step_flags);
+        let prog_cell = Arc::new(Mutex::new(None::<Arc<TaskProgress>>));
+        let prog_cell_wake = Arc::clone(&prog_cell);
+        let progress = TaskProgress::with_wake(Arc::new(move || {
+            if let Some(p) = prog_cell_wake.lock().unwrap().as_ref() {
+                let snap = p.snapshot();
+                flags_wake.lock().unwrap().push((snap.status, snap.is_multi_step));
+            }
+        }));
+        *prog_cell.lock().unwrap() = Some(Arc::clone(&progress));
+
+        let source = AtlContentSource::new(&format!("http://{addr}"))?;
+        let resolve_url = |asset: AtlAsset<'_>| -> Option<Url> {
+            match asset {
+                AtlAsset::ConfigArchive => source.config_archive_url(&pack, release).ok(),
+                AtlAsset::ServerFile(path) => source.file_url(path).ok(),
+                AtlAsset::DirectFile(url) => source.direct_url(url).ok(),
+            }
+        };
+        store.install_atlauncher_pack_with_progress(
+            &pack,
+            release,
+            &manifest,
+            AtlInstallOptions {
+                name: Some("ATL Config Plus One Mod"),
+                group: "",
+                icon: "default",
+                enabled_optional: &[],
+                loader_version: None,
+                manual_files: &BTreeMap::new(),
+                skipped_browser: &[],
+                cancelled: Some(progress.cancelled_flag()),
+                on_progress: None,
+            },
+            Some(&progress),
+            resolve_url,
+            |asset, stage_dir, expected_size, expected_hash: Option<ExpectedHash<'_>>, step, cancel| {
+                let url = match asset {
+                    AtlAsset::ConfigArchive => source.config_archive_url(&pack, release),
+                    AtlAsset::ServerFile(path) => source.file_url(path),
+                    AtlAsset::DirectFile(url) => source.direct_url(url),
+                }
+                .map_err(|e| TransferError::from_anyhow(None, e))?;
+                download_atlauncher_asset_for_job(
+                    url,
+                    &source,
+                    stage_dir,
+                    expected_size,
+                    expected_hash,
+                    cancel,
+                    Some(step),
+                )
+            },
+        )?;
+        server.join().unwrap()?;
+
+        let flags = multi_step_flags.lock().unwrap();
+        assert!(!flags.is_empty());
+        assert!(
+            flags.iter().all(|(_, multi)| *multi),
+            "1 config + 1 mod ATLauncher pack must start in multi-step mode without mid-pack resize: {flags:?}"
+        );
+        assert!(progress.snapshot().is_multi_step);
+        Ok(())
     }
 }

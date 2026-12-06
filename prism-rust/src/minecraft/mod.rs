@@ -21,15 +21,14 @@ mod server_ping;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use assets_libs::verified_download;
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 pub(crate) use assets_libs::copy_hash;
 pub(crate) use custom_commands::LaunchCommands;
 #[cfg(test)]
 pub(crate) use launch::java_executable_with_path;
 pub(crate) use launch::{
-    DEFAULT_JAVA_EXECUTABLE, GameProcessState, download_instance_files, launch_with_game_state,
-    supports_world_join,
+    DEFAULT_JAVA_EXECUTABLE, GameProcessState, download_instance_files_with_progress,
+    launch_with_progress, supports_world_join,
 };
 pub use loaders::{loader_version_details, versions};
 pub(crate) use log_format::LogLevel;

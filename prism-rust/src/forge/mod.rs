@@ -23,12 +23,15 @@ use std::{
 use tempfile::NamedTempFile;
 
 use crate::meta::{MetaIndex, MetaRequirement};
-use crate::system::http::{self, DynamicClientCache};
+use crate::system::http::{
+    self, DigestKind, DownloadJobOptions, DynamicClientCache, ExpectedHash, TransferError,
+};
+use crate::system::progress::{TaskProgress, TaskStepHandle};
 
 mod fml;
 mod legacy;
 
-pub(crate) use fml::prepare_legacy_fml;
+pub(crate) use fml::prepare_legacy_fml_with_progress;
 
 const METADATA_LIMIT: u64 = 32 * 1024 * 1024;
 const WRAPPER_CLASS: &str = "io.github.zekerzhayard.forgewrapper.installer.Main";
@@ -100,6 +103,9 @@ struct Profile {
     maven_files: Vec<Library>,
     #[serde(default)]
     requires: Vec<MetaRequirement>,
+    // Component compatibility metadata is separate from launch arguments.
+    #[serde(default, rename = "conflicts")]
+    _conflicts: Vec<MetaRequirement>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -164,6 +170,7 @@ enum MetadataError {
     Rejected(anyhow::Error),
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_forge(
     loader: ForgeLoader,
     loader_version: &str,
@@ -173,9 +180,37 @@ pub(crate) fn prepare_forge(
     cancelled: &AtomicBool,
     workers: usize,
 ) -> Result<PreparedForge> {
+    prepare_forge_with_progress(
+        loader,
+        loader_version,
+        minecraft_version,
+        library_root,
+        client_jar,
+        cancelled,
+        workers,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_forge_with_progress(
+    loader: ForgeLoader,
+    loader_version: &str,
+    minecraft_version: &str,
+    library_root: &Path,
+    client_jar: &Path,
+    cancelled: &AtomicBool,
+    workers: usize,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<PreparedForge> {
     check_cancelled(cancelled)?;
     validate_segment(loader_version)?;
     validate_segment(minecraft_version)?;
+    if let Some(p) = progress {
+        p.set_status("Downloading required Forge files...");
+        p.set_details("");
+        p.set_progress(0, None);
+    }
     let base = meta_base_url()?.join(&format!("{}/", loader.uid()))?;
     let metadata_client = metadata_client()?;
     let index_url = base.join("index.json")?;
@@ -202,14 +237,24 @@ pub(crate) fn prepare_forge(
             Duration::from_secs(300),
         )?,
     };
-    let prepared = plan.materialize_with_checksum(
-        library_root,
-        client_jar,
-        cancelled,
-        workers,
-        |artifact| request_artifact(&downloads, artifact),
-        |url| read_maven_sha1(&downloads, url),
-    )?;
+    let prepared = match progress {
+        Some(p) => plan.materialize_with_progress(
+            library_root,
+            client_jar,
+            cancelled,
+            workers,
+            &downloads,
+            p,
+        )?,
+        None => plan.materialize_with_checksum(
+            library_root,
+            client_jar,
+            cancelled,
+            workers,
+            |artifact| request_artifact(&downloads, artifact),
+            |url| read_maven_sha1(&downloads, url),
+        )?,
+    };
     if let Some(metadata) = metadata
         && let Err(error) = metadata.save(&cache)
     {
@@ -567,32 +612,115 @@ impl ForgePlan {
             |_| {},
         )?;
         check_cancelled(cancelled)?;
-        let classpath = self
-            .classpath
-            .into_iter()
-            .map(|(name, path)| (name, libraries.join(path)))
-            .collect();
-        let (main_class, append_game_arguments, jvm_args) = match self.launch {
-            ForgeLaunch::Wrapper(installer) => (
-                WRAPPER_CLASS,
-                false,
-                vec![
-                    property("forgewrapper.librariesDir", &libraries),
-                    property("forgewrapper.installer", &libraries.join(installer)),
-                    property("forgewrapper.minecraft", &client_jar),
-                    OsString::from("-Dforgewrapper.skipHashCheck=false"),
-                ],
-            ),
-            ForgeLaunch::LaunchWrapper => (legacy::MAIN_CLASS, true, Vec::new()),
-        };
-        Ok(PreparedForge {
-            classpath,
-            main_class: main_class.into(),
-            game_arguments: self.game_arguments,
-            append_game_arguments,
-            jvm_args,
-        })
+        let (classpath, launch, game_arguments) = (self.classpath, self.launch, self.game_arguments);
+        build_prepared_forge(&libraries, &client_jar, classpath, launch, game_arguments)
     }
+
+    fn materialize_with_progress(
+        self,
+        libraries: &Path,
+        client_jar: &Path,
+        cancelled: &AtomicBool,
+        workers: usize,
+        client: &Client,
+        progress: &Arc<TaskProgress>,
+    ) -> Result<PreparedForge> {
+        check_cancelled(cancelled)?;
+        let client_jar = client_jar
+            .canonicalize()
+            .context("Open verified Minecraft client JAR")?;
+        ensure!(
+            local_regular_file(&fs::symlink_metadata(&client_jar)?),
+            "Minecraft client JAR is not a regular file"
+        );
+        fs::create_dir_all(libraries)?;
+        let libraries = libraries.canonicalize()?;
+        ensure!(
+            local_directory(&fs::symlink_metadata(&libraries)?),
+            "Invalid Forge libraries cache directory"
+        );
+        let mut destinations = BTreeSet::new();
+        let unique_destinations = self
+            .artifacts
+            .iter()
+            .all(|artifact| destinations.insert(artifact.path.to_string_lossy().to_lowercase()));
+        let mut pending = Vec::new();
+        for artifact in &self.artifacts {
+            check_cancelled(cancelled)?;
+            let path = checked_destination(&libraries, &artifact.path)?;
+            if artifact_is_cached(artifact, &path, cancelled)? {
+                continue;
+            }
+            pending.push((artifact, path));
+        }
+        if !pending.is_empty() {
+            progress.set_status("Downloading required Forge files...");
+            progress.set_details("");
+            progress.set_progress(0, None);
+            if progress.has_started_steps() {
+                progress.set_multi_step(true);
+            }
+            let mut options = DownloadJobOptions::new("Forge files", true);
+            options.workers = if !unique_destinations {
+                1
+            } else if workers > 0 {
+                workers.clamp(1, 50)
+            } else {
+                http::configured_concurrent_downloads()
+            };
+            http::run_download_job(
+                &pending,
+                options,
+                Some(progress),
+                cancelled,
+                |(artifact, _)| Some(artifact.url.clone()),
+                |(artifact, path), step, cancel| {
+                    stream_cached_artifact_with_step(client, artifact, path, cancel, step)
+                },
+            )?;
+        }
+        check_cancelled(cancelled)?;
+        build_prepared_forge(
+            &libraries,
+            &client_jar,
+            self.classpath,
+            self.launch,
+            self.game_arguments,
+        )
+    }
+}
+
+fn build_prepared_forge(
+    libraries: &Path,
+    client_jar: &Path,
+    classpath: Vec<(String, PathBuf)>,
+    launch: ForgeLaunch,
+    game_arguments: Vec<String>,
+) -> Result<PreparedForge> {
+    let classpath = classpath
+        .into_iter()
+        .map(|(name, path)| (name, libraries.join(path)))
+        .collect();
+    let (main_class, append_game_arguments, jvm_args) = match launch {
+        ForgeLaunch::Wrapper(installer) => (
+            WRAPPER_CLASS,
+            false,
+            vec![
+                property("forgewrapper.librariesDir", libraries),
+                property("forgewrapper.installer", &libraries.join(installer)),
+                property("forgewrapper.minecraft", client_jar),
+                OsString::from("-Dforgewrapper.skipHashCheck=false"),
+            ],
+        ),
+        ForgeLaunch::LaunchWrapper => (legacy::MAIN_CLASS, true, Vec::new()),
+    };
+    Ok(PreparedForge {
+        classpath,
+        main_class: main_class.into(),
+        game_arguments,
+        append_game_arguments,
+        jvm_args,
+    })
 }
 
 impl Artifact {
@@ -827,6 +955,65 @@ fn request_artifact(client: &Client, artifact: &Artifact) -> Result<Response> {
     Ok(response)
 }
 
+fn read_maven_sha1_transfer(
+    client: &Client,
+    artifact_url: &Url,
+) -> std::result::Result<String, TransferError> {
+    let checksum_url = Url::parse(&format!("{artifact_url}.sha1"))
+        .map_err(|_| TransferError::new(Some(artifact_url), "Invalid Forge checksum URL"))?;
+    let response = client
+        .get(checksum_url.clone())
+        .send()
+        .map_err(|err| TransferError::from_reqwest(Some(&checksum_url), err))?;
+    let status = response.status();
+    if !status.is_success() {
+        let retry_after = (status.as_u16() == 429)
+            .then(|| {
+                response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(http::parse_retry_after)
+            })
+            .flatten();
+        return Err(TransferError::from_http_status(
+            Some(&checksum_url),
+            status,
+            retry_after,
+        ));
+    }
+    if let Some(len) = response.content_length()
+        && len > 1024
+    {
+        return Err(TransferError::new(
+            Some(&checksum_url),
+            "Forge Maven checksum is too large",
+        ));
+    }
+    let mut body = String::new();
+    response
+        .take(1025)
+        .read_to_string(&mut body)
+        .map_err(|err| TransferError::from_anyhow(Some(&checksum_url), err.into()))?;
+    if body.len() > 1024 {
+        return Err(TransferError::new(
+            Some(&checksum_url),
+            "Forge Maven checksum is too large",
+        ));
+    }
+    let hash = body
+        .split_ascii_whitespace()
+        .next()
+        .filter(|hash| valid_digest(hash, 40))
+        .ok_or_else(|| {
+            TransferError::new(
+                Some(&checksum_url),
+                "Forge Maven checksum is missing or invalid",
+            )
+        })?;
+    Ok(hash.to_ascii_lowercase())
+}
+
 fn read_maven_sha1(client: &Client, artifact_url: &Url) -> Result<String> {
     let checksum_url = Url::parse(&format!("{artifact_url}.sha1"))
         .map_err(|_| anyhow::anyhow!("Invalid Forge checksum URL"))?;
@@ -1029,6 +1216,188 @@ fn artifact_matches(artifact: &Artifact, path: &Path, cancelled: &AtomicBool) ->
     )
 }
 
+fn artifact_is_cached(artifact: &Artifact, path: &Path, cancelled: &AtomicBool) -> Result<bool> {
+    let sidecar = checksum_sidecar(path);
+    let expected_size = (artifact.size > 0).then_some(artifact.size);
+    if !artifact.sha1.is_empty() {
+        artifact_matches_with_sha1(
+            &artifact.sha1,
+            artifact.sha256.as_deref(),
+            expected_size,
+            path,
+            cancelled,
+        )
+    } else if let Some(cached_sha1) = fs::read_to_string(&sidecar)
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| valid_digest(s, 40))
+    {
+        artifact_matches_with_sha1(
+            &cached_sha1,
+            artifact.sha256.as_deref(),
+            expected_size,
+            path,
+            cancelled,
+        )
+    } else {
+        Ok(false)
+    }
+}
+
+fn stream_cached_artifact_with_step(
+    client: &Client,
+    artifact: &Artifact,
+    path: &Path,
+    cancelled: &AtomicBool,
+    step: &TaskStepHandle,
+) -> std::result::Result<(), TransferError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(TransferError::cancelled(Some(&artifact.url)));
+    }
+    let sidecar = checksum_sidecar(path);
+    let expected_size = (artifact.size > 0).then_some(artifact.size);
+    let resolved_sha1 = if !artifact.sha1.is_empty() {
+        artifact.sha1.clone()
+    } else {
+        let fetched = read_maven_sha1_transfer(client, &artifact.url)?;
+        let normalized = fetched.trim().to_ascii_lowercase();
+        if !valid_digest(&normalized, 40) {
+            return Err(TransferError::new(
+                Some(&artifact.url),
+                "Forge artifact checksum sidecar is not a valid SHA-1 digest",
+            ));
+        }
+        normalized
+    };
+    let parent = path
+        .parent()
+        .context("Forge artifact has no parent folder")
+        .map_err(|err| TransferError::from_anyhow(Some(&artifact.url), err))?;
+    let mut output = NamedTempFile::new_in(parent)
+        .map_err(|err| TransferError::from_anyhow(Some(&artifact.url), err.into()))?;
+    let response = client
+        .get(artifact.url.clone())
+        .send()
+        .map_err(|err| TransferError::from_reqwest(Some(&artifact.url), err))?;
+    let status = response.status();
+    if !status.is_success() {
+        let retry_after = (status.as_u16() == 429)
+            .then(|| {
+                response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(http::parse_retry_after)
+            })
+            .flatten();
+        return Err(TransferError::from_http_status(
+            Some(&artifact.url),
+            status,
+            retry_after,
+        ));
+    }
+    const MAX_MAVEN_SIZE: u64 = 256 * 1024 * 1024;
+    if let Some(len) = response.content_length() {
+        if artifact.size > 0 && len != artifact.size {
+            return Err(TransferError::new(
+                Some(&artifact.url),
+                format!(
+                    "Forge artifact {} declared size {len} does not match expected {}",
+                    artifact.path.display(),
+                    artifact.size
+                ),
+            ));
+        }
+        if artifact.size == 0 && len > MAX_MAVEN_SIZE {
+            return Err(TransferError::new(
+                Some(&artifact.url),
+                format!(
+                    "Forge artifact {} exceeds maximum size ({len} bytes)",
+                    artifact.path.display()
+                ),
+            ));
+        }
+    }
+    let max_size = if artifact.size > 0 {
+        artifact.size
+    } else {
+        MAX_MAVEN_SIZE
+    };
+    let written = http::stream_to_file(
+        response,
+        &mut output,
+        max_size,
+        expected_size,
+        Some(ExpectedHash {
+            kind: DigestKind::Sha1,
+            hex: &resolved_sha1,
+        }),
+        Some(cancelled),
+        Some(step),
+    )
+    .map_err(|err| TransferError::from_anyhow(Some(&artifact.url), err))?;
+    if written == 0 {
+        return Err(TransferError::new(
+            Some(&artifact.url),
+            format!(
+                "Forge artifact failed its SHA-1, pinned SHA-256, or size check: {}",
+                artifact.path.display()
+            ),
+        ));
+    }
+    if let Some(expected_sha256) = &artifact.sha256 {
+        use std::io::{Seek, SeekFrom};
+        output
+            .as_file_mut()
+            .flush()
+            .map_err(|err| TransferError::from_anyhow(Some(&artifact.url), err.into()))?;
+        output
+            .as_file_mut()
+            .seek(SeekFrom::Start(0))
+            .map_err(|err| TransferError::from_anyhow(Some(&artifact.url), err.into()))?;
+        let mut sha256 = Sha256::new();
+        let mut buf = [0_u8; 64 * 1024];
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(TransferError::cancelled(Some(&artifact.url)));
+            }
+            let n = match output.as_file_mut().read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(TransferError::from_anyhow(Some(&artifact.url), err.into()));
+                }
+            };
+            sha256.update(&buf[..n]);
+        }
+        let actual_sha256 = format!("{:x}", sha256.finalize());
+        if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+            return Err(TransferError::new(
+                Some(&artifact.url),
+                format!(
+                    "Forge artifact failed its SHA-1, pinned SHA-256, or size check: {}",
+                    artifact.path.display()
+                ),
+            ));
+        }
+    }
+    output
+        .as_file()
+        .sync_all()
+        .map_err(|err| TransferError::from_anyhow(Some(&artifact.url), err.into()))?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(TransferError::cancelled(Some(&artifact.url)));
+    }
+    output
+        .persist(path)
+        .map_err(|err| TransferError::from_anyhow(Some(&artifact.url), err.into()))?;
+    if artifact.sha1.is_empty() {
+        let _ = fs::write(&sidecar, &resolved_sha1);
+    }
+    Ok(())
+}
+
 fn ensure_cached_artifact<R: Read>(
     root: &Path,
     artifact: &Artifact,
@@ -1186,6 +1555,7 @@ mod tests {
     #[test]
     #[ignore = "Contacts the official Prism metadata host without downloading JARs"]
     fn live_prism_forge_metadata_preparation() -> Result<()> {
+        let _env = crate::build_config::EnvVarGuard::remove("PRISM_META_URL");
         let client = http_client(metadata_url_allowed, Duration::from_secs(20))?;
         let cancelled = AtomicBool::new(false);
         for (loader, version, minecraft) in [

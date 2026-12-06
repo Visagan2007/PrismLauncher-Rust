@@ -1138,7 +1138,7 @@ fn inspect_uncached_resource(
             } else {
                 (
                     stem.clone(),
-                    stem.clone(),
+                    stem,
                     String::new(),
                     String::new(),
                     Vec::new(),
@@ -1154,7 +1154,7 @@ fn inspect_uncached_resource(
         } else {
             (
                 stem.clone(),
-                stem.clone(),
+                stem,
                 String::new(),
                 String::new(),
                 Vec::new(),
@@ -1171,7 +1171,7 @@ fn inspect_uncached_resource(
         let (desc, pfmt, icon, hard_linked) = inspect_pack_archive(&path, stamp.is_dir);
         (
             stem.clone(),
-            stem.clone(),
+            stem,
             String::new(),
             pfmt,
             Vec::new(),

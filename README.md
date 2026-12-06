@@ -97,7 +97,7 @@ jar --create --file "$source_dir/legacy-applet.jar" --date=2022-01-01T00:00:00Z 
 
 ### Optional service credentials
 
-- **CurseForge** requires an approved API key. Enter it under **Settings → Services → API Keys → CurseForge** or set `PRISM_CURSEFORGE_API_KEY` before starting the launcher. [How to apply for a key](https://support.curseforge.com/support/solutions/articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key)
+- **CurseForge** requires an approved API key. Enter it under **Settings → Services → API Keys → CurseForge** or set `PRISM_CURSEFORGE_API_KEY` before starting the launcher. Use **Test CurseForge Key** to verify modpack search access. [How to apply for a key](https://support.curseforge.com/support/solutions/articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key)
 - **Imgur** screenshot uploads require your own app’s client ID. Set `PRISM_IMGUR_CLIENT_ID` before starting the launcher.
 - **Microsoft Authentication** supports an optional OAuth client ID override under **Settings → Services → API Keys → Microsoft Authentication** or through `PRISM_MSA_CLIENT_ID`.
 
@@ -112,7 +112,7 @@ jar --create --file "$source_dir/legacy-applet.jar" --date=2022-01-01T00:00:00Z 
 - **Hardware-Accelerated GUI**: Powered by `egui` and `glow` OpenGL rendering across Windows, macOS, and Linux.
 - **Appearance** supports built-in and custom widget and icon themes, with scalable SVG icons rendered via `resvg` and `tiny-skia`.
 - **Single-Instance IPC**: Forwards archive imports and `--show` / launch intents to an already-running launcher process via `local_peer`.
-- **Launcher Updates** can check for new GitHub releases, verify the executable’s SHA-256 checksum, and restart into the update on supported standalone installations.
+- **Launcher Updates** checks for new GitHub releases in the background on each launch when automatic checks are enabled. It can verify the executable’s SHA-256 checksum and restart into the update on supported standalone installations.
 
 </td>
 <td width="50%" valign="top">
@@ -238,7 +238,7 @@ The main window, Settings dialog, New Instance wizard, and 16-page Edit Instance
 | ② | **Right-Aligned Account Pill** | Displays the player's head avatar, username, and dropdown selector. |
 | ③ | **Categorized Instance Grid** | Instance tiles organized into custom groups with collapsible accordion headers and status/crash badges. |
 | ④ | **Instance Actions** | **Launch**, **Kill**, **Edit...**, **Rename**, **Change Icon...**, **Change Group...**, **Folder**, **Export...**, **Copy...**, **Delete**, and **Create Shortcut**. |
-| ⑤ | **Status Bar** | Status text/runtime summary on the left, news link to `prismlauncher.org` on the right. |
+| ⑤ | **Status Bar and News Toolbar** | Status text and runtime summary, plus headlines and links from the Rust project's GitHub releases. |
 | | **Edit Instance Dialog** | 16 upstream pages (`Log`, `Version`, `Managed Pack`, `Mods`, `Core Mods`, `Nil Mods`, `Resource Packs`, `Data Packs`, `Texture Packs`, `Shader Packs`, `Notes`, `Worlds`, `Servers`, `Screenshots`, `Settings`, `Other Logs`) with Qt-matched `WideBar`, `InfoFrame`, `DataTableFrame`, and `QGroupBox` widgets. |
 | | **Modal Dialogs** | *New Instance*, *Settings*, *Edit Instance*, *Resource Downloader / Updater*, *Account Manager*, *Export*, and *Shortcuts*. |
 
@@ -261,7 +261,7 @@ The main window, Settings dialog, New Instance wizard, and 16-page Edit Instance
 |                                                                     | [D] Delete              |
 |                                                                     | [S] Create Shortcut     |
 +-----------------------------------------------------------------------------------------------+
-| Status: Ready                                                             News: prismlauncher.org |
+| Status: Ready                                                      Release headline | More News |
 +-----------------------------------------------------------------------------------------------+
 ```
 

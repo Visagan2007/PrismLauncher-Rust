@@ -91,8 +91,11 @@ impl UpdaterState {
         if !enabled {
             return None;
         }
+        if !checked_this_run {
+            return Some(Duration::ZERO);
+        }
         if interval_hours == 0 {
-            return (!checked_this_run).then_some(Duration::ZERO);
+            return None;
         }
         let interval = u64::from(interval_hours) * 3600;
         let remaining = self.last_check_epoch_secs.map_or(0, |last| {
@@ -427,6 +430,7 @@ mod tests {
         let mut state = UpdaterState::load(dir.path())?;
         assert_eq!(state.skipped_tags, ["v2.0.0"]);
         assert!(state.allow_prereleases);
+        assert_eq!(state.check_delay(true, 1, false, now), Some(Duration::ZERO));
         assert!(!state.finish_startup(dir.path(), &dir.path().join("other-launcher"), "2.0.0")?);
         assert!(state.pending_result.is_some());
         assert!(state.finish_startup(dir.path(), &dir.path().join("launcher"), "2.0.0")?);
@@ -439,11 +443,11 @@ mod tests {
             Some(Duration::from_secs(600))
         );
         assert_eq!(
-            state.check_delay(true, 1, false, 8_600),
+            state.check_delay(true, 1, true, 8_600),
             Some(Duration::ZERO)
         );
         assert_eq!(
-            state.check_delay(true, 1, false, 4_000),
+            state.check_delay(true, 1, true, 4_000),
             Some(Duration::from_secs(3_600))
         );
         state.set_skipped("v2.0.0", false);

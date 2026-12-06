@@ -3,7 +3,10 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +28,7 @@ use crate::system::auth::{
     Validity, msa_skin_cache_path,
 };
 use crate::system::http::{HttpConfig, read_limited_bytes, streaming_client};
+use crate::system::progress::TaskProgress;
 
 const MSA_SCOPE: &str = "XboxLive.SignIn XboxLive.offline_access";
 const MAX_MSA_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
@@ -485,10 +489,7 @@ pub(crate) fn acquire_msa_token_device_code(
 
         let started_at = Instant::now();
         let expires_dur = Duration::from_secs(dc.expires_in);
-        let mut interval_secs = dc.interval.max(1);
-        if dc.interval == 0 {
-            interval_secs = 5;
-        }
+        let mut interval_secs = if dc.interval == 0 { 5 } else { dc.interval };
         notify(MsaProgress::DeviceCodeReady {
             verification_uri: dc.verification_uri.clone(),
             user_code: dc.user_code.clone(),
@@ -679,6 +680,14 @@ pub struct MsaSkinSyncError {
 }
 
 impl MsaSkinSyncError {
+    fn canceled() -> Self {
+        Self {
+            message: "Skin update cancelled.".into(),
+            hard_failure: false,
+            network_error: false,
+        }
+    }
+
     fn from_msg(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -696,50 +705,111 @@ impl MsaSkinSyncError {
     }
 }
 
-pub fn execute_msa_skin_sync(
+enum SkinOpError {
+    Cancelled,
+    Msg(String),
+}
+
+pub fn execute_msa_skin_sync_with_progress(
     root: &Path,
     http: &HttpConfig,
     client_id: Option<&str>,
     account_key: &str,
     op: MsaSkinSyncOp,
     cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<Account, MsaSkinSyncError> {
+    execute_msa_skin_sync_with_client_and_progress(
+        root,
+        None,
+        http,
+        client_id,
+        account_key,
+        op,
+        cancelled,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_msa_skin_sync_with_client_and_progress(
+    root: &Path,
+    client_override: Option<&Client>,
+    http: &HttpConfig,
+    client_id: Option<&str>,
+    account_key: &str,
+    op: MsaSkinSyncOp,
+    cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<Account, MsaSkinSyncError> {
+    let cancelled_flag = progress.map_or(cancelled, |p| p.cancelled_flag());
+    let is_cancelled =
+        || cancelled.load(Ordering::Relaxed) || cancelled_flag.load(Ordering::Relaxed);
+
+    if is_cancelled() {
+        return Err(MsaSkinSyncError::canceled());
+    }
+
     let mut account = crate::system::auth::accounts(root)
         .map_err(|e| MsaSkinSyncError::from_msg(format!("Failed reading accounts: {e:#}")))?
         .into_iter()
         .find(|a| a.matches_key(account_key))
         .ok_or_else(|| MsaSkinSyncError::from_msg("Microsoft account was not found."))?;
 
+    let refresh_session =
+        |acct: &Account, fallback: &str| -> Result<Account, MsaSkinSyncError> {
+            if is_cancelled() {
+                return Err(MsaSkinSyncError::canceled());
+            }
+            if let Some(p) = progress {
+                p.set_status("Refreshing Microsoft session...");
+            }
+            let cid = client_id.ok_or_else(|| MsaSkinSyncError::from_msg(fallback))?;
+            let refreshed = match client_override {
+                Some(client) => execute_auth_flow_with_client(
+                    root,
+                    client,
+                    cid,
+                    MsaFlowAction::Refresh(Box::new(acct.clone())),
+                    cancelled_flag,
+                    |_| {},
+                ),
+                None => execute_auth_flow(
+                    root,
+                    http,
+                    cid,
+                    MsaFlowAction::Refresh(Box::new(acct.clone())),
+                    cancelled_flag,
+                    |_| {},
+                ),
+            };
+            if is_cancelled() {
+                return Err(MsaSkinSyncError::canceled());
+            }
+            if refreshed.state != AccountState::Online {
+                if refreshed.state == AccountState::Expired {
+                    let _ = crate::system::auth::clear_msa_tokens_on_hard_failure(
+                        root,
+                        acct.account_key(),
+                    );
+                }
+                return Err(MsaSkinSyncError::from_flow(&refreshed, fallback));
+            }
+            Ok(refreshed.account)
+        };
+
     let now = now_unix_secs();
     let needs_proactive_refresh = account
         .yggdrasil_token
         .as_ref()
         .is_none_or(|t| t.token.trim().is_empty() || (t.not_after > 0 && t.not_after <= now + 300));
-    if needs_proactive_refresh && let Some(cid) = client_id {
-        let refreshed = execute_auth_flow(
-            root,
-            http,
-            cid,
-            MsaFlowAction::Refresh(Box::new(account.clone())),
-            cancelled,
-            |_| {},
-        );
-        if refreshed.state != AccountState::Online {
-            if refreshed.state == AccountState::Expired {
-                let _ = crate::system::auth::clear_msa_tokens_on_hard_failure(
-                    root,
-                    account.account_key(),
-                );
-            }
-            return Err(MsaSkinSyncError::from_flow(
-                &refreshed,
-                "Failed refreshing Microsoft session.",
-            ));
-        }
-        account = refreshed.account;
+    if needs_proactive_refresh && client_id.is_some() {
+        account = refresh_session(&account, "Failed refreshing Microsoft session.")?;
     }
 
-    let run_op = |token: &str| -> Result<(), String> {
+    let run_op = |token: &str| -> Result<(), SkinOpError> {
+        let base_profile = endpoints::minecraft_profile_url();
+        let base_profile = base_profile.trim_end_matches('/');
         match &op {
             MsaSkinSyncOp::Upload {
                 png_bytes,
@@ -747,17 +817,94 @@ pub fn execute_msa_skin_sync(
                 cape_id,
             } => {
                 if let Some(bytes) = png_bytes {
-                    crate::skins::requests::upload_skin(token, bytes, *model)
-                        .map_err(|e| format!("{e:#}"))?;
+                    if is_cancelled() {
+                        return Err(SkinOpError::Cancelled);
+                    }
+                    if let Some(p) = progress {
+                        p.set_status("Uploading skin...");
+                    }
+                    let res = match client_override {
+                        Some(client) => crate::skins::requests::upload_skin_with_url_and_cancel(
+                            client,
+                            &format!("{base_profile}/skins"),
+                            token,
+                            bytes,
+                            *model,
+                            cancelled_flag,
+                        ),
+                        None => crate::skins::requests::upload_skin_with_cancel(
+                            token,
+                            bytes,
+                            *model,
+                            cancelled_flag,
+                        ),
+                    };
+                    if let Err(e) = res {
+                        return Err(if is_cancelled() {
+                            SkinOpError::Cancelled
+                        } else {
+                            SkinOpError::Msg(format!("{e:#}"))
+                        });
+                    }
                 }
                 if let Some(cid) = cape_id {
-                    crate::skins::requests::change_active_cape(token, cid)
-                        .map_err(|e| format!("{e:#}"))?;
+                    if is_cancelled() {
+                        return Err(SkinOpError::Cancelled);
+                    }
+                    if let Some(p) = progress {
+                        p.set_status("Changing active cape...");
+                    }
+                    let res = match client_override {
+                        Some(client) => {
+                            crate::skins::requests::change_active_cape_with_url_and_cancel(
+                                client,
+                                &format!("{base_profile}/capes/active"),
+                                token,
+                                cid,
+                                cancelled_flag,
+                            )
+                        }
+                        None => crate::skins::requests::change_active_cape_with_cancel(
+                            token,
+                            cid,
+                            cancelled_flag,
+                        ),
+                    };
+                    if let Err(e) = res {
+                        return Err(if is_cancelled() {
+                            SkinOpError::Cancelled
+                        } else {
+                            SkinOpError::Msg(format!("{e:#}"))
+                        });
+                    }
                 }
                 Ok(())
             }
             MsaSkinSyncOp::Reset => {
-                crate::skins::requests::delete_active_skin(token).map_err(|e| format!("{e:#}"))
+                if is_cancelled() {
+                    return Err(SkinOpError::Cancelled);
+                }
+                if let Some(p) = progress {
+                    p.set_status("Deleting active skin...");
+                }
+                let res = match client_override {
+                    Some(client) => crate::skins::requests::delete_active_skin_with_url_and_cancel(
+                        client,
+                        &format!("{base_profile}/skins/active"),
+                        token,
+                        cancelled_flag,
+                    ),
+                    None => {
+                        crate::skins::requests::delete_active_skin_with_cancel(token, cancelled_flag)
+                    }
+                };
+                res.map_err(|e| {
+                    if is_cancelled() {
+                        SkinOpError::Cancelled
+                    } else {
+                        SkinOpError::Msg(format!("{e:#}"))
+                    }
+                })
             }
         }
     };
@@ -769,42 +916,52 @@ pub fn execute_msa_skin_sync(
         .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| MsaSkinSyncError::from_msg("Missing Minecraft services token."))?;
 
-    if let Err(err) = run_op(&token) {
-        if err.contains("401") && let Some(cid) = client_id {
-            let refreshed = execute_auth_flow(
-                root,
-                http,
-                cid,
-                MsaFlowAction::Refresh(Box::new(account.clone())),
-                cancelled,
-                |_| {},
-            );
-            if refreshed.state != AccountState::Online {
-                if refreshed.state == AccountState::Expired {
-                    let _ = crate::system::auth::clear_msa_tokens_on_hard_failure(
-                        root,
-                        account.account_key(),
-                    );
+    match run_op(&token) {
+        Ok(()) => {}
+        Err(SkinOpError::Cancelled) => return Err(MsaSkinSyncError::canceled()),
+        Err(SkinOpError::Msg(err)) => {
+            if err.contains("401") && client_id.is_some() {
+                account = refresh_session(&account, &err)?;
+                let retry_token = account
+                    .yggdrasil_token
+                    .as_ref()
+                    .map(|t| t.token.clone())
+                    .ok_or_else(|| {
+                        MsaSkinSyncError::from_msg("Missing refreshed Minecraft token.")
+                    })?;
+                match run_op(&retry_token) {
+                    Ok(()) => {}
+                    Err(SkinOpError::Cancelled) => return Err(MsaSkinSyncError::canceled()),
+                    Err(SkinOpError::Msg(retry_err)) => {
+                        return Err(MsaSkinSyncError::from_msg(retry_err));
+                    }
                 }
-                return Err(MsaSkinSyncError::from_flow(&refreshed, err));
+            } else {
+                return Err(MsaSkinSyncError::from_msg(err));
             }
-            account = refreshed.account;
-            let retry_token = account
-                .yggdrasil_token
-                .as_ref()
-                .map(|t| t.token.clone())
-                .ok_or_else(|| MsaSkinSyncError::from_msg("Missing refreshed Minecraft token."))?;
-            run_op(&retry_token).map_err(MsaSkinSyncError::from_msg)?;
-        } else {
-            return Err(MsaSkinSyncError::from_msg(err));
         }
     }
 
+    if is_cancelled() {
+        return Err(MsaSkinSyncError::canceled());
+    }
     if matches!(op, MsaSkinSyncOp::Reset) {
         let cache = msa_skin_cache_path(root, account.account_key());
         let _ = fs::remove_file(cache);
     }
-    fetch_profile_and_skin(root, http, &mut account, cancelled).map_err(|e| MsaSkinSyncError {
+    if let Some(p) = progress {
+        p.set_status("Refreshing Minecraft profile...");
+    }
+    let fetch_res = match client_override {
+        Some(client) => {
+            fetch_profile_and_skin_with_client(root, client, &mut account, cancelled_flag)
+        }
+        None => fetch_profile_and_skin(root, http, &mut account, cancelled_flag),
+    };
+    if is_cancelled() {
+        return Err(MsaSkinSyncError::canceled());
+    }
+    fetch_res.map_err(|e| MsaSkinSyncError {
         message: e.message,
         hard_failure: e.kind == MsaFailureKind::FailedHard,
         network_error: e.network_error,
@@ -1621,7 +1778,7 @@ mod tests {
         let ent_url = format!("http://{addr}/entitlements/license");
         let prof_url = format!("http://{addr}/minecraft/profile");
         let skin_url = format!("http://{addr}/texture/hero.png");
-        let skin_url_clone = skin_url.clone();
+        let skin_url_clone = skin_url;
 
         let _env = EnvVarGuard::set_many(&[
             ("PRISM_MSA_DEVICECODE_URL", Some(dc_url.as_str())),
@@ -1922,5 +2079,188 @@ mod tests {
         assert!(outcome.account.owns_minecraft());
         assert_eq!(outcome.account.entitlement.validity, Validity::Assumed);
         assert!(!outcome.account.has_profile());
+    }
+
+    #[test]
+    fn execute_msa_skin_sync_with_progress_updates_stages_and_aborts_cleanly() {
+        use image::{ImageFormat, Rgba, RgbaImage};
+        use std::sync::atomic::AtomicUsize;
+
+        let mut skin_png = Vec::new();
+        RgbaImage::from_pixel(64, 64, Rgba([40, 160, 220, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut skin_png), ImageFormat::Png)
+            .unwrap();
+
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let prof_url = format!("http://{addr}/minecraft/profile");
+        let _env = EnvVarGuard::set("PRISM_MC_PROFILE_URL", &prof_url);
+
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let cape_hits = Arc::new(AtomicUsize::new(0));
+        let prof_hits = Arc::new(AtomicUsize::new(0));
+        let post_s = Arc::clone(&post_hits);
+        let cape_s = Arc::clone(&cape_hits);
+        let prof_s = Arc::clone(&prof_hits);
+
+        let progress = crate::system::progress::TaskProgress::noop();
+        let progress_srv = Arc::clone(&progress);
+        let srv_handle = std::thread::spawn(move || {
+            let (mut s, _) = srv.accept().unwrap();
+            let (line, _p, _b) = read_http_request(&mut s);
+            assert!(line.starts_with("POST /minecraft/profile/skins"));
+            post_s.fetch_add(1, Ordering::Relaxed);
+            // Trigger abort right after skin upload succeeds so cape & profile are skipped.
+            progress_srv.abort();
+            write_http_response(&mut s, "200 OK", "{}");
+
+            srv.set_nonblocking(true).unwrap();
+            if let Ok((mut extra, _)) = srv.accept() {
+                let (line, _, _) = read_http_request(&mut extra);
+                if line.contains("/capes/") {
+                    cape_s.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    prof_s.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let msa = Account {
+            id: "msa-sync-abort".into(),
+            account_type: AccountType::Msa,
+            uuid: "0123456789abcdef0123456789abcdef".into(),
+            username: "SyncHero".into(),
+            validity: Validity::Certain,
+            yggdrasil_token: Some(StoredToken {
+                token: "mc-tok".into(),
+                not_after: i64::MAX / 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        crate::system::auth::upsert_msa(dir.path(), msa).unwrap();
+
+        let client = direct_test_client(Duration::from_secs(3));
+        let http_cfg = HttpConfig {
+            proxy_mode: crate::system::http::ProxyMode::None,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let err = execute_msa_skin_sync_with_client_and_progress(
+            dir.path(),
+            Some(&client),
+            &http_cfg,
+            None,
+            "msa-sync-abort",
+            MsaSkinSyncOp::Upload {
+                png_bytes: Some(skin_png.clone()),
+                model: crate::skins::model::SkinArmModel::Classic,
+                cape_id: Some("cape-1".into()),
+            },
+            &cancel,
+            Some(&progress),
+        )
+        .unwrap_err();
+        srv_handle.join().unwrap();
+
+        assert!(!err.hard_failure);
+        assert!(!err.network_error);
+        assert!(err.message.to_ascii_lowercase().contains("cancel"), "got {:?}", err);
+        assert_eq!(post_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(cape_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(prof_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(progress.snapshot().status, "Uploading skin...");
+        drop(_env);
+
+        // Happy path records expected stage statuses through completion (Upload + Cape + Profile, then Reset).
+        let srv2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = srv2.local_addr().unwrap();
+        let prof_url2 = format!("http://{addr2}/minecraft/profile");
+        let _env2 = EnvVarGuard::set("PRISM_MC_PROFILE_URL", &prof_url2);
+        let stages = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let stages_s = Arc::clone(&stages);
+        let prog2 = crate::system::progress::TaskProgress::noop();
+        let p2_srv = Arc::clone(&prog2);
+        let skin_url2 = format!("http://{addr2}/skin.png");
+        let skin_png_srv = skin_png.clone();
+        let srv2_handle = std::thread::spawn(move || {
+            let mut deleted = false;
+            for step in 0..6 {
+                let (mut s, _) = srv2.accept().unwrap();
+                let (line, _, _) = read_http_request(&mut s);
+                stages_s.lock().unwrap().push(p2_srv.snapshot().status);
+                if line.starts_with("POST /minecraft/profile/skins")
+                    || line.starts_with("PUT /minecraft/profile/capes/active")
+                {
+                    write_http_response(&mut s, "200 OK", "{}");
+                } else if line.starts_with("DELETE /minecraft/profile/skins/active") {
+                    deleted = true;
+                    write_http_response(&mut s, "200 OK", "{}");
+                } else if line.starts_with("GET /minecraft/profile ") {
+                    let skins = if deleted {
+                        serde_json::json!([])
+                    } else {
+                        serde_json::json!([{ "id": "s1", "state": "ACTIVE", "url": skin_url2, "variant": "CLASSIC" }])
+                    };
+                    let body = serde_json::json!({
+                        "id": "0123456789abcdef0123456789abcdef",
+                        "name": "SyncHero",
+                        "skins": skins,
+                        "capes": []
+                    })
+                    .to_string();
+                    write_http_response(&mut s, "200 OK", &body);
+                } else if line.starts_with("GET /skin.png ") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        skin_png_srv.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&skin_png_srv);
+                    let _ = s.flush();
+                } else {
+                    panic!("Unexpected request {step}: {line}");
+                }
+            }
+        });
+
+        let synced = execute_msa_skin_sync_with_client_and_progress(
+            dir.path(),
+            Some(&client),
+            &http_cfg,
+            None,
+            "msa-sync-abort",
+            MsaSkinSyncOp::Upload {
+                png_bytes: Some(skin_png),
+                model: crate::skins::model::SkinArmModel::Classic,
+                cape_id: Some("cape-1".into()),
+            },
+            &cancel,
+            Some(&prog2),
+        )
+        .unwrap();
+        assert_eq!(synced.username, "SyncHero");
+
+        // Also test Reset stage status.
+        let _ = execute_msa_skin_sync_with_client_and_progress(
+            dir.path(),
+            Some(&client),
+            &http_cfg,
+            None,
+            "msa-sync-abort",
+            MsaSkinSyncOp::Reset,
+            &cancel,
+            Some(&prog2),
+        )
+        .unwrap();
+        srv2_handle.join().unwrap();
+
+        let observed = stages.lock().unwrap().clone();
+        assert!(observed.contains(&"Uploading skin...".to_owned()), "stages: {observed:?}");
+        assert!(observed.contains(&"Changing active cape...".to_owned()), "stages: {observed:?}");
+        assert!(observed.contains(&"Deleting active skin...".to_owned()), "stages: {observed:?}");
+        assert!(observed.contains(&"Refreshing Minecraft profile...".to_owned()), "stages: {observed:?}");
+        assert_eq!(prog2.snapshot().status, "Refreshing Minecraft profile...");
     }
 }

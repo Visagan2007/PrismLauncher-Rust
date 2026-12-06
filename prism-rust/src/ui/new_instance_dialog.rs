@@ -378,6 +378,7 @@ impl Launcher {
             visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
             visuals.widgets.active.corner_radius = CornerRadius::same(2);
         }
+        let parent_enabled = ui.is_enabled();
         let modal_open = form.dir_unavailable_modal.is_some();
         if modal_open {
             ui.disable();
@@ -814,22 +815,21 @@ impl Launcher {
             return false;
         }
         let mut keep_open = true;
-        if !modal_open && (ok || ready && enter) && !ui.is_sizing_pass() {
+        if parent_enabled && !modal_open && (ok || ready && enter) && !ui.is_sizing_pass() {
             let custom_dir = form.selected_inst_dir.trim();
             if !custom_dir.is_empty() && !Path::new(custom_dir).is_dir() {
                 form.dir_unavailable_modal =
                     Some((custom_dir.to_owned(), MessageBoxState::default()));
             } else {
-                let mut prefs_dirty = false;
-                if self.preferences.last_new_instance_group != form.group {
+                let group_changed = self.preferences.last_new_instance_group != form.group;
+                if group_changed {
                     self.preferences.last_new_instance_group.clone_from(&form.group);
-                    prefs_dirty = true;
                 }
-                if self.preferences.last_used_inst_dir != form.selected_inst_dir {
+                let dir_changed = self.preferences.last_used_inst_dir != form.selected_inst_dir;
+                if dir_changed {
                     self.preferences.last_used_inst_dir.clone_from(&form.selected_inst_dir);
-                    prefs_dirty = true;
                 }
-                if prefs_dirty {
+                if group_changed || dir_changed {
                     self.save_preferences();
                 }
 
@@ -1002,12 +1002,13 @@ impl Launcher {
             )
             .with_buttons([MessageButton::ok()])
             .with_default("ok");
-            if show_embedded_message_modal(
+            if show_embedded_message_modal_with_enabled(
                 ui.ctx(),
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                parent_enabled,
             ) == MessageBoxResult::Pending
             {
                 form.dir_unavailable_modal = Some((dir, msg_state));
@@ -1261,7 +1262,7 @@ impl Launcher {
         }
 
         let mut key_selected: Option<String> = None;
-        if row_count > 0 && ui.ctx().memory(|m| m.has_focus(search_id)) {
+        if ui.is_enabled() && row_count > 0 && ui.ctx().memory(|m| m.has_focus(search_id)) {
             let mut arrow_delta: isize = 0;
             ui.ctx().input_mut(|i| {
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {

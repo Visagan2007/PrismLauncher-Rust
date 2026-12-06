@@ -1,6 +1,7 @@
 use super::*;
 use crate::build_config::{APP_DISPLAY_NAME, APP_VERSION};
-use crate::services::updater::{self, AvailableUpdate, DownloadProgress};
+use crate::services::updater::{self, AvailableUpdate};
+use crate::system::progress::TaskProgress;
 use crate::system::self_update::{self, PendingUpdateResult, UpdateInstall, UpdaterState};
 
 const RUNNING: &str = "Wait for Minecraft to finish before updating the launcher.";
@@ -19,7 +20,7 @@ pub(super) struct LauncherUpdater {
 pub(super) struct UpdateDownloadJob {
     version: String,
     releases_url: String,
-    progress: Arc<DownloadProgress>,
+    progress: Arc<TaskProgress>,
 }
 
 impl LauncherUpdater {
@@ -42,12 +43,6 @@ impl LauncherUpdater {
 
     pub(super) fn can_check(&self) -> bool {
         self.check.is_none() && self.download.is_none() && !self.exiting
-    }
-
-    pub(super) fn cancel_download(&self) {
-        if let Some(job) = &self.download {
-            job.progress.cancel.store(true, Ordering::Relaxed);
-        }
     }
 }
 
@@ -133,9 +128,14 @@ impl Launcher {
     fn start_update_check(&mut self, ctx: &Context, manual: bool) {
         self.updater.check = Some(manual);
         self.updater.checked_this_run = true;
-        if manual {
-            self.dialog = Some(Dialog::UpdateCheck);
-        }
+        let cancel = if manual {
+            let progress =
+                self.begin_active_progress(ctx, "Please wait...", "Checking for updates...");
+            progress.set_abortable(true, true);
+            progress.cancelled_arc()
+        } else {
+            Arc::new(AtomicBool::new(false))
+        };
         let allow_prereleases = self.updater.state.allow_prereleases;
         let skipped = if manual {
             Vec::new()
@@ -146,7 +146,13 @@ impl Launcher {
         if let Err(error) = thread::Builder::new()
             .name("launcher-update-check".into())
             .spawn(move || {
-                let result = run_guarded(|| updater::check(allow_prereleases, &skipped));
+                let result = run_guarded(|| {
+                    if manual {
+                        updater::check_cancellable(allow_prereleases, &skipped, &cancel)
+                    } else {
+                        updater::check(allow_prereleases, &skipped)
+                    }
+                });
                 let _ = tx.send(Event::UpdateChecked(result));
                 worker_ctx.request_repaint_of(egui::ViewportId::ROOT);
             })
@@ -160,8 +166,16 @@ impl Launcher {
         let Some(manual) = self.updater.check.take() else {
             return;
         };
-        if matches!(self.dialog, Some(Dialog::UpdateCheck)) {
-            self.dialog = None;
+        if manual {
+            let aborted = self
+                .active_progress
+                .as_ref()
+                .is_some_and(|state| state.progress.is_cancelled());
+            self.clear_active_progress();
+            if aborted {
+                self.flash = "Update check aborted.".into();
+                return;
+            }
         }
         self.updater.state.record_check();
         if let Err(error) = self.updater.state.save(&self.store.root) {
@@ -201,57 +215,81 @@ impl Launcher {
         update: &AvailableUpdate,
         height: f32,
     ) -> bool {
-        ui.horizontal_top(|ui| {
-            self.artwork.glyph(ui, "checkupdate", 64.0);
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width());
-                ui.strong(format!("A new version of {APP_DISPLAY_NAME} is available!"));
-                ui.label(format!(
-                    "Version {} is now available - you have {APP_VERSION}. Would you like to download it now?",
-                    update.version
-                ));
-                ui.add_space(8.0);
-                ui.strong("Release Notes:");
-                Frame::new()
-                    .fill(ui.visuals().extreme_bg_color)
-                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
-                        let notes_height = (height - 111.0).max(52.0);
-                        egui::ScrollArea::vertical().id_salt("update-release-notes")
-                            .max_height(notes_height).auto_shrink([false, false]).show(ui, |ui| {
-                                ui.set_min_height(notes_height);
-                                if update.body.trim().is_empty() {
-                                    ui.label("No release notes provided.");
-                                } else {
-                                    rich_text::render(ui, &update.body);
-                                }
-                            });
-                    });
-            });
-        });
-        ui.add_space(8.0);
         let (skip, remind, install) = ui
-            .horizontal(|ui| {
-                ui.spacing_mut().button_padding = vec2(10.0, 4.0);
-                let skip = ui.button("Skip This Version").clicked();
-                let (remind, install) = ui
-                    .with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let install = ui.add(
-                            egui::Button::new("Install Update")
-                                .stroke(ui.visuals().selection.stroke),
-                        );
-                        let default_enter = !ui.ctx().wants_keyboard_input()
-                            && ui.input_mut(|input| {
-                                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                            });
-                        (
-                            ui.button("Remind Me Later").clicked(),
-                            install.clicked() || default_enter,
-                        )
+            .allocate_ui(vec2(ui.available_width(), height), |ui| {
+                ui.set_height(height);
+                let button_padding = vec2(10.0, 4.0);
+                let footer_gap = 8;
+                let button_height = (ui.text_style_height(&egui::TextStyle::Button)
+                    + 2.0 * button_padding.y)
+                    .max(ui.spacing().interact_size.y);
+                let actions = egui::TopBottomPanel::bottom("update-available-actions")
+                    .exact_height((button_height + f32::from(footer_gap)).ceil())
+                    .show_separator_line(false)
+                    .frame(Frame::new().inner_margin(Margin {
+                        top: footer_gap,
+                        ..Margin::ZERO
+                    }))
+                    .show_inside(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().button_padding = button_padding;
+                            let skip = ui.button("Skip This Version").clicked();
+                            let (remind, install) = ui
+                                .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let install = ui.add(
+                                        egui::Button::new("Install Update")
+                                            .stroke(ui.visuals().selection.stroke),
+                                    );
+                                    let default_enter = !ui.ctx().wants_keyboard_input()
+                                        && ui.input_mut(|input| {
+                                            input.consume_key(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::Enter,
+                                            )
+                                        });
+                                    (
+                                        ui.button("Remind Me Later").clicked(),
+                                        install.clicked() || default_enter,
+                                    )
+                                })
+                                .inner;
+                            (skip, remind, install)
+                        })
+                        .inner
                     })
                     .inner;
-                (skip, remind, install)
+
+                ui.horizontal_top(|ui| {
+                    self.artwork.glyph(ui, "checkupdate", 64.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.strong(format!("A new version of {APP_DISPLAY_NAME} is available!"));
+                        ui.label(format!(
+                            "Version {} is now available - you have {APP_VERSION}. Would you like to download it now?",
+                            update.version
+                        ));
+                        ui.add_space(8.0);
+                        ui.strong("Release Notes:");
+                        Frame::new()
+                            .fill(ui.visuals().extreme_bg_color)
+                            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("update-release-notes")
+                                    .max_height(ui.available_height())
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        if update.body.trim().is_empty() {
+                                            ui.label("No release notes provided.");
+                                        } else {
+                                            rich_text::render(ui, &update.body);
+                                        }
+                                    });
+                            });
+                    });
+                });
+                actions
             })
             .inner;
         if ui.is_sizing_pass() || !(skip || remind || install) {
@@ -268,42 +306,6 @@ impl Launcher {
         false
     }
 
-    pub(super) fn render_update_progress(&self, ui: &mut Ui) -> bool {
-        let Some(job) = &self.updater.download else {
-            return false;
-        };
-        let bytes = job.progress.bytes.load(Ordering::Relaxed);
-        let total = job.progress.total.load(Ordering::Relaxed);
-        let cancelled = job.progress.cancel.load(Ordering::Relaxed);
-        ui.label(if cancelled {
-            "Cancelling update…".into()
-        } else {
-            format!("Downloading {APP_DISPLAY_NAME} {}...", job.version)
-        });
-        if total == 0 {
-            ui.add(egui::ProgressBar::new(0.0).animate(!cancelled));
-        } else {
-            ui.add(egui::ProgressBar::new(bytes as f32 / total as f32).show_percentage());
-        }
-        const MIB: f64 = 1024.0 * 1024.0;
-        ui.label(if total == 0 {
-            format!("{:.1} MiB", bytes as f64 / MIB)
-        } else {
-            format!(
-                "{:.1} MiB / {:.1} MiB",
-                bytes as f64 / MIB,
-                total as f64 / MIB
-            )
-        });
-        if dialog_buttons(ui, |ui| {
-            ui.add_enabled(!cancelled, egui::Button::new("Cancel"))
-                .clicked()
-        }) {
-            self.updater.cancel_download();
-        }
-        true
-    }
-
     fn start_update_download(&mut self, ctx: &Context, update: &AvailableUpdate) {
         if self.launcher_cancel.is_some() {
             self.warn_update_game_running();
@@ -317,26 +319,25 @@ impl Launcher {
                 return;
             }
         };
-        let progress = Arc::new(DownloadProgress::default());
+        let progress = self.begin_active_progress(
+            ctx,
+            "Please wait...",
+            format!("Downloading {APP_DISPLAY_NAME} {}...", update.version),
+        );
+        progress.set_abortable(true, true);
+        let cancel = progress.cancelled_arc();
         self.updater.download = Some(UpdateDownloadJob {
             version: update.version.to_string(),
             releases_url: url,
             progress: Arc::clone(&progress),
         });
-        self.dialog = Some(Dialog::UpdateProgress);
         let (tx, worker_ctx, update) = (self.tx.clone(), ctx.clone(), update.clone());
         if let Err(error) = thread::Builder::new()
             .name("launcher-update-download".into())
             .spawn(move || {
-                let progress_ctx = worker_ctx.clone();
                 let result = run_guarded(move || {
                     install.stage(|file| {
-                        update.download(file, &progress, || {
-                            progress_ctx.request_repaint_of(egui::ViewportId::ROOT);
-                            progress_ctx.request_repaint_of(egui::ViewportId::from_hash_of(
-                                "update-progress",
-                            ));
-                        })
+                        update.download_with_progress(file, Some(&progress), &cancel, |_, _| {})
                     })?;
                     Ok(install)
                 });
@@ -352,12 +353,16 @@ impl Launcher {
         let Some(job) = self.updater.download.take() else {
             return;
         };
-        if matches!(self.dialog, Some(Dialog::UpdateProgress)) {
-            self.dialog = None;
-        }
-        if job.progress.cancel.load(Ordering::Relaxed)
-            || ctx.input(|input| input.viewport().close_requested())
-        {
+        let aborted = job.progress.is_cancelled()
+            || self
+                .active_progress
+                .as_ref()
+                .is_some_and(|state| state.progress.is_cancelled());
+        self.clear_active_progress();
+        if aborted || ctx.input(|input| input.viewport().close_requested()) {
+            if aborted {
+                self.flash = "Update download aborted.".into();
+            }
             return;
         }
         if self.launcher_cancel.is_some() {
@@ -553,6 +558,41 @@ mod tests {
     }
 
     #[test]
+    fn update_actions_stay_inside_the_dialog_when_notes_overflow() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().into())?);
+        let mut update = updater::test_update();
+        update.body = "A long release note with several details for the launcher.\n\n".repeat(50);
+
+        for size in [vec2(636.0, 352.0), vec2(380.0, 260.0)] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::new().inner_margin(Margin::same(14)))
+                        .show(ctx, |ui| {
+                            let height = ui.available_height();
+                            assert!(launcher.render_update_available(ui, &update, height));
+                        });
+                },
+            );
+
+            let skip = text_position(&output, "Skip This Version")?;
+            let remind = text_position(&output, "Remind Me Later")?;
+            let install = text_position(&output, "Install Update")?;
+            assert!(skip.x < remind.x && remind.x < install.x);
+            for button in [skip, remind, install] {
+                assert!((size.y - 36.0..=size.y - 23.0).contains(&button.y));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn update_checks_defer_automatic_results_and_report_manual_outcomes() -> Result<()> {
         let root = tempfile::tempdir()?;
         let ctx = Context::default();
@@ -567,24 +607,51 @@ mod tests {
         launcher.tick_updater(&ctx);
         assert!(matches!(&launcher.dialog, Some(Dialog::UpdateAvailable(_))));
 
+        launcher.dialog = None;
+        for result in [Ok(None), Err(anyhow::anyhow!("test failure"))] {
+            launcher.updater.check = Some(false);
+            launcher.finish_update_check(result);
+            launcher.tick_updater(&ctx);
+            assert!(launcher.dialog.is_none());
+            assert!(launcher.updater.deferred.is_none());
+        }
+
         launcher.updater.check = Some(true);
-        launcher.dialog = Some(Dialog::UpdateCheck);
+        let check_prog = launcher.begin_active_progress(&ctx, "Please wait...", "Checking for updates...");
         launcher.finish_update_check(Ok(None));
+        assert!(launcher.active_progress.is_none());
+        assert!(check_prog.is_finished());
         launcher.tick_updater(&ctx);
         let _ = frame(&ctx, &mut launcher, Vec::new());
         let output = frame(&ctx, &mut launcher, Vec::new());
         text_position(&output, &message_viewport_title("No Update Available"))?;
         text_position(&output, "You are running the latest version.")?;
 
+        launcher.dialog = None;
         launcher.updater.check = Some(true);
-        launcher.dialog = Some(Dialog::UpdateCheck);
+        let err_prog = launcher.begin_active_progress(&ctx, "Please wait...", "Checking for updates...");
         launcher.finish_update_check(Err(anyhow::anyhow!("test failure")));
+        assert!(launcher.active_progress.is_none());
+        assert!(err_prog.is_finished());
         launcher.tick_updater(&ctx);
         let Some(Dialog::Message(message)) = &launcher.dialog else {
             anyhow::bail!("Missing update error");
         };
         assert_eq!(message.spec.title, "Update Check Error");
         assert_eq!(message.spec.detailed_text.as_deref(), Some("test failure"));
+
+        // Aborted manual check clears active_progress, suppresses error modal, and sets flash.
+        launcher.dialog = None;
+        launcher.updater.check = Some(true);
+        let abort_prog =
+            launcher.begin_active_progress(&ctx, "Please wait...", "Checking for updates...");
+        abort_prog.abort();
+        launcher.finish_update_check(Err(anyhow::anyhow!("Update check cancelled")));
+        assert!(launcher.active_progress.is_none());
+        assert!(abort_prog.is_finished());
+        assert!(launcher.dialog.is_none());
+        assert!(launcher.updater.deferred.is_none());
+        assert_eq!(launcher.flash, "Update check aborted.");
         Ok(())
     }
 

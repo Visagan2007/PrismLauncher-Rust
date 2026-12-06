@@ -2,12 +2,12 @@ use std::{
     fs::{self},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::Url;
+use reqwest::{Url, blocking::Client};
 use serde::Deserialize;
 use tempfile::NamedTempFile;
 
@@ -15,11 +15,12 @@ use super::{
     Artifact, ForgeLoader, Library, artifact_matches, cached_http_client, check_cancelled,
     checked_destination, coordinate_path, digest_stream, ensure_cached_artifact, load_verified_plan,
     local_directory, meta_base_url, metadata_cache_path, metadata_client, open_regular_file,
-    read_metadata, release_digest, request_artifact, trusted_https, valid_digest, validate_segment,
-    verify_minecraft, verify_profile_digest,
+    read_metadata, release_digest, request_artifact, stream_cached_artifact_with_step,
+    trusted_https, valid_digest, validate_segment, verify_minecraft, verify_profile_digest,
 };
 use crate::meta::MetaRequirement;
-use crate::system::http::DynamicClientCache;
+use crate::system::http::{self, DownloadJobOptions, DynamicClientCache};
+use crate::system::progress::TaskProgress;
 
 static FML_DOWNLOAD_CLIENT: DynamicClientCache = DynamicClientCache::new();
 
@@ -160,6 +161,9 @@ struct FmlProfile {
     #[serde(rename = "+traits")]
     traits: Vec<String>,
     requires: Vec<MetaRequirement>,
+    // Component compatibility metadata is separate from the FML launch plan.
+    #[serde(default, rename = "conflicts")]
+    _conflicts: Vec<MetaRequirement>,
     jar_mods: Vec<Library>,
     #[serde(rename = "name")]
     _name: Option<String>,
@@ -171,6 +175,7 @@ struct FmlProfile {
 
 /// Prepares legacy Forge archives without modifying the client JAR or starting
 /// the legacy Java bootstrap.
+#[cfg(test)]
 pub(crate) fn prepare_legacy_fml(
     forge_version: &str,
     minecraft: &str,
@@ -178,8 +183,32 @@ pub(crate) fn prepare_legacy_fml(
     game_dir: &Path,
     cancelled: &AtomicBool,
 ) -> Result<PreparedLegacyFml> {
+    prepare_legacy_fml_with_progress(
+        forge_version,
+        minecraft,
+        cache_root,
+        game_dir,
+        cancelled,
+        None,
+    )
+}
+
+/// Prepares legacy Forge archives while reporting progress to `TaskProgress`.
+pub(crate) fn prepare_legacy_fml_with_progress(
+    forge_version: &str,
+    minecraft: &str,
+    cache_root: &Path,
+    game_dir: &Path,
+    cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<PreparedLegacyFml> {
     check_cancelled(cancelled)?;
     validate_segment(forge_version)?;
+    if let Some(p) = progress {
+        p.set_status("Checking/Downloading FML libraries...");
+        p.set_details("");
+        p.set_progress(0, None);
+    }
     let pinned = pinned_libraries(minecraft)?;
     let loader = ForgeLoader::Forge;
     let base = meta_base_url()?.join(&format!("{}/", loader.uid()))?;
@@ -204,9 +233,12 @@ pub(crate) fn prepare_legacy_fml(
         artifact_url_allowed,
         Duration::from_secs(120),
     )?;
-    let prepared = plan.materialize(cache_root, game_dir, cancelled, |artifact| {
-        request_artifact(&downloads, artifact)
-    })?;
+    let prepared = match progress {
+        Some(p) => plan.materialize_with_progress(cache_root, game_dir, cancelled, &downloads, p)?,
+        None => plan.materialize(cache_root, game_dir, cancelled, |artifact| {
+            request_artifact(&downloads, artifact)
+        })?,
+    };
     if let Some(metadata) = metadata
         && let Err(error) = metadata.save(&cache_path)
     {
@@ -348,38 +380,132 @@ impl Plan {
             let cache_path = ensure_cached_artifact(&cache_root, artifact, cancelled, &mut fetch)?;
             sources.push((artifact, cache_path, destination));
         }
-        for (artifact, cache_path, destination) in sources {
-            check_cancelled(cancelled)?;
-            let relative = destination.strip_prefix(&game_dir)?;
-            let destination = checked_destination(&game_dir, relative)?;
-            ensure!(
-                local_directory(&fs::symlink_metadata(&lib_dir)?),
-                "Invalid instance FML library folder"
-            );
-            let mut output = NamedTempFile::new_in(&lib_dir)?;
-            ensure!(
-                digest_stream(open_regular_file(&cache_path)?, &mut output, artifact, cancelled)?,
-                "Cached FML library changed before copying: {}",
-                destination.display()
-            );
-            output.as_file().sync_all()?;
-            check_cancelled(cancelled)?;
-            match output.persist_noclobber(&destination) {
-                Ok(_) => {}
-                Err(error) if error.error.kind() == ErrorKind::AlreadyExists => ensure!(
-                    artifact_matches(artifact, &destination, cancelled)?,
-                    "An existing instance FML library differs from the pinned file: {}",
-                    destination.display()
-                ),
-                Err(error) => return Err(error.into()),
-            }
-        }
+        stage_fml_sources(&game_dir, &lib_dir, &sources, cancelled)?;
         Ok(PreparedLegacyFml {
             jar_mod,
             #[cfg(any(test, debug_assertions))]
             lib_dir,
         })
     }
+
+    fn materialize_with_progress(
+        &self,
+        cache_root: &Path,
+        game_dir: &Path,
+        cancelled: &AtomicBool,
+        client: &Client,
+        progress: &Arc<TaskProgress>,
+    ) -> Result<PreparedLegacyFml> {
+        check_cancelled(cancelled)?;
+        ensure!(
+            local_directory(&fs::symlink_metadata(game_dir)?),
+            "Expected a local directory for the Minecraft instance"
+        );
+        let game_dir = game_dir.canonicalize()?;
+        let lib_dir = game_dir.join("lib");
+        let mut missing = Vec::new();
+        match fs::symlink_metadata(&lib_dir) {
+            Ok(metadata) => ensure!(
+                local_directory(&metadata),
+                "Invalid instance FML library folder"
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        // Check all existing files before downloading or adding anything to the instance.
+        for artifact in &self.libraries {
+            let name = artifact
+                .path
+                .file_name()
+                .context("No FML library filename")?;
+            let path = lib_dir.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => ensure!(
+                    artifact_matches(artifact, &path, cancelled)?,
+                    "Existing instance FML library differs from the pinned file: {}",
+                    path.display()
+                ),
+                Err(error) if error.kind() == ErrorKind::NotFound => missing.push((artifact, path)),
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        fs::create_dir_all(cache_root)?;
+        let cache_root = cache_root.canonicalize()?;
+        let jar_mod = checked_destination(&cache_root, &self.jar_mod.path)?;
+        let mut pending = Vec::new();
+        if !artifact_matches(&self.jar_mod, &jar_mod, cancelled)? {
+            pending.push((&self.jar_mod, jar_mod.clone()));
+        }
+        let mut sources = Vec::new();
+        for (artifact, destination) in missing {
+            let cache_path = checked_destination(&cache_root, &artifact.path)?;
+            if !artifact_matches(artifact, &cache_path, cancelled)? {
+                pending.push((artifact, cache_path.clone()));
+            }
+            sources.push((artifact, cache_path, destination));
+        }
+        if !pending.is_empty() {
+            progress.set_status("Checking/Downloading FML libraries...");
+            progress.set_details("");
+            progress.set_progress(0, None);
+            if progress.has_started_steps() {
+                progress.set_multi_step(true);
+            }
+            let options = DownloadJobOptions::new("FML libraries", true);
+            http::run_download_job(
+                &pending,
+                options,
+                Some(progress),
+                cancelled,
+                |(artifact, _)| Some(artifact.url.clone()),
+                |(artifact, path), step, cancel| {
+                    stream_cached_artifact_with_step(client, artifact, path, cancel, step)
+                },
+            )?;
+        }
+        stage_fml_sources(&game_dir, &lib_dir, &sources, cancelled)?;
+        Ok(PreparedLegacyFml {
+            jar_mod,
+            #[cfg(any(test, debug_assertions))]
+            lib_dir,
+        })
+    }
+}
+
+fn stage_fml_sources(
+    game_dir: &Path,
+    lib_dir: &Path,
+    sources: &[(&Artifact, PathBuf, PathBuf)],
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    for (artifact, cache_path, destination) in sources {
+        check_cancelled(cancelled)?;
+        let relative = destination.strip_prefix(game_dir)?;
+        let destination = checked_destination(game_dir, relative)?;
+        ensure!(
+            local_directory(&fs::symlink_metadata(lib_dir)?),
+            "Invalid instance FML library folder"
+        );
+        let mut output = NamedTempFile::new_in(lib_dir)?;
+        ensure!(
+            digest_stream(open_regular_file(cache_path)?, &mut output, artifact, cancelled)?,
+            "Cached FML library changed before copying: {}",
+            destination.display()
+        );
+        output.as_file().sync_all()?;
+        check_cancelled(cancelled)?;
+        match output.persist_noclobber(&destination) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => ensure!(
+                artifact_matches(artifact, &destination, cancelled)?,
+                "An existing instance FML library differs from the pinned file: {}",
+                destination.display()
+            ),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 fn artifact_url_allowed(url: &Url) -> bool {
@@ -433,6 +559,11 @@ mod tests {
             "order": 5,
             "+traits": ["legacyFML"],
             "requires": [{"uid":"net.minecraft","equals":MINECRAFT}],
+            "conflicts": [
+                {"uid":"net.neoforged"},
+                {"uid":"net.fabricmc.fabric-loader"},
+                {"uid":"org.quiltmc.quilt-loader"}
+            ],
             "jarMods": [{
                 "name": format!("net.minecraftforge:forge:{version}:universal"),
                 "downloads": {"artifact": {
@@ -553,6 +684,9 @@ mod tests {
         changed["mainClass"] = json!("some.EntryPoint");
         assert!(plan(&changed).is_err());
         let mut changed = fixture();
+        changed["conflicts"] = json!([{"equals":"1.0"}]);
+        assert!(plan(&changed).is_err());
+        let mut changed = fixture();
         changed["jarMods"][0]["downloads"]["artifact"]["url"] = json!(
             "https://maven.minecraftforge.net/net/minecraftforge/forge/other/forge-other-universal.zip"
         );
@@ -574,6 +708,7 @@ mod tests {
     #[test]
     #[ignore = "Downloads official legacy Forge preparation files into an isolated directory"]
     fn live_official_fml_and_universal_zip_preparation() -> Result<()> {
+        let _env = crate::build_config::EnvVarGuard::remove("PRISM_META_URL");
         let temp = tempfile::tempdir()?;
         let game = temp.path().join("minecraft");
         fs::create_dir(&game)?;

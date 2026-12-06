@@ -82,10 +82,13 @@ pub(super) struct LogMatch {
 #[derive(Default)]
 pub(super) struct LogSearch {
     revision: Option<u64>,
-    line_count: usize,
     query: String,
-    matches: Vec<LogMatch>,
+    matcher: Option<regex::Regex>,
+    // Cumulative match counts keep the index proportional to lines, even for a short query.
+    ends: VecDeque<u64>,
+    first_match: u64,
     cursor: Option<usize>,
+    active: Option<LogMatch>,
 }
 
 impl LogSearch {
@@ -94,52 +97,101 @@ impl LogSearch {
             return false;
         }
 
-        let previous = if self.query == query {
-            self.active().cloned().and_then(|mut found| {
-                let added = revision.wrapping_sub(self.revision?) as usize;
-                let discarded = self.line_count.saturating_add(added).saturating_sub(lines.len());
-                found.row = found.row.checked_sub(discarded)?;
-                Some(found)
-            })
-        } else {
-            None
-        };
-
+        let same_query = self.query == query;
+        let retained = same_query.then(|| self.revision.and_then(|prior| {
+            let added = usize::try_from(revision.wrapping_sub(prior)).ok()?;
+            lines.len().checked_sub(added).filter(|&count| count <= self.ends.len())
+        })).flatten();
         self.revision = Some(revision);
-        self.line_count = lines.len();
-        self.query.clear();
-        self.query.push_str(query);
-        self.matches.clear();
-        if !query.is_empty()
-            && let Ok(matcher) = regex::RegexBuilder::new(&regex::escape(query)).case_insensitive(true).build()
-        {
-            for (row, line) in lines.iter().enumerate() {
-                self.matches.extend(matcher.find_iter(line).map(|found| LogMatch {
-                    row,
-                    bytes: found.range(),
-                }));
+        if !same_query {
+            self.query.clear();
+            self.query.push_str(query);
+            self.matcher = (!query.is_empty()).then(|| {
+                regex::RegexBuilder::new(&regex::escape(query)).case_insensitive(true).build().ok()
+            }).flatten();
+        }
+        if self.matcher.is_none() {
+            self.ends = VecDeque::new();
+            self.first_match = 0;
+            self.reset_cursor();
+            return true;
+        }
+
+        let retained = retained.unwrap_or_default();
+        if retained == 0 {
+            self.ends.clear();
+            self.first_match = 0;
+            self.reset_cursor();
+        } else {
+            let discarded = self.ends.len() - retained;
+            if discarded > 0 {
+                let first_match = self.ends[discarded - 1];
+                let removed = (first_match - self.first_match) as usize;
+                self.first_match = first_match;
+                self.ends.drain(..discarded);
+                if let (Some(cursor), Some(active)) = (&mut self.cursor, &mut self.active) {
+                    if active.row >= discarded {
+                        *cursor -= removed;
+                        active.row -= discarded;
+                    } else {
+                        self.reset_cursor();
+                    }
+                }
             }
         }
-        self.cursor = previous.and_then(|found| self.matches.binary_search_by_key(
-            &(found.row, found.bytes.start), |hit| (hit.row, hit.bytes.start),
-        ).ok());
+
+        let matcher = self.matcher.as_ref().expect("nonempty search has a matcher");
+        let ascii_needle = match query.as_bytes() {
+            [byte] if byte.is_ascii() => Some(*byte),
+            _ => None,
+        };
+        let mut end = self.ends.back().copied().unwrap_or(self.first_match);
+        for line in lines.iter().skip(retained) {
+            let count = match ascii_needle {
+                Some(needle) if line.is_ascii() => line.as_bytes().iter()
+                    .filter(|byte| byte.eq_ignore_ascii_case(&needle)).count(),
+                _ => matcher.find_iter(line).count(),
+            };
+            end += count as u64;
+            self.ends.push_back(end);
+        }
         true
     }
 
     pub(super) fn active(&self) -> Option<&LogMatch> {
-        self.cursor.and_then(|index| self.matches.get(index))
+        self.active.as_ref()
     }
 
     pub(super) fn count(&self) -> usize {
-        self.matches.len()
+        (self.ends.back().copied().unwrap_or(self.first_match) - self.first_match) as usize
     }
 
-    pub(super) fn find(&mut self, reverse: bool) -> bool {
-        step_find_cursor(&mut self.cursor, self.matches.len(), reverse).is_some()
+    pub(super) fn find(&mut self, lines: LogLines<'_>, reverse: bool) -> bool {
+        let count = self.count();
+        let previous = self.cursor;
+        let Some(index) = step_find_cursor(&mut self.cursor, count, reverse) else {
+            self.active = None;
+            return false;
+        };
+        let target = self.first_match + index as u64;
+        let row = self.ends.partition_point(|&end| end <= target);
+        let preceding = if row == 0 { self.first_match } else { self.ends[row - 1] };
+        let line = lines.get(row);
+        let matcher = self.matcher.as_ref().expect("matches have a matcher");
+        let found = if !reverse && previous.is_some_and(|old| old + 1 == index)
+            && let Some(active) = self.active.as_ref().filter(|active| active.row == row)
+        {
+            matcher.find_at(line, active.bytes.end)
+        } else {
+            matcher.find_iter(line).nth((target - preceding) as usize)
+        };
+        self.active = found.map(|found| LogMatch { row, bytes: found.range() });
+        true
     }
 
     pub(super) fn reset_cursor(&mut self) {
         self.cursor = None;
+        self.active = None;
     }
 }
 
@@ -405,14 +457,23 @@ pub(super) fn render_search_footer(
     let mut find_backward = false;
     let mut scroll_bottom = false;
 
-    let ctrl_f = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+    let input_enabled = ui.is_enabled()
+        && !ui.ctx().memory(|m| {
+            m.any_popup_open()
+                || m.top_modal_layer()
+                    .is_some_and(|top| top != ui.layer_id())
+        });
+    let ctrl_f = input_enabled
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
     if ctrl_f {
         *focus_search = true;
     }
-    let shift_f3 = ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3));
+    let shift_f3 = input_enabled
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3));
     if shift_f3 {
         find_backward = true;
-    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
+    } else if input_enabled && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3))
+    {
         find_forward = true;
     }
 
@@ -432,7 +493,7 @@ pub(super) fn render_search_footer(
                 .return_key(None)
                 .desired_width(search_w)
                 .show(ui);
-            if *focus_search {
+            if input_enabled && *focus_search {
                 search.response.request_focus();
                 search.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
                     egui::text::CCursor::new(0),
@@ -441,11 +502,13 @@ pub(super) fn render_search_footer(
                 search.state.store(ui.ctx(), search_id);
                 *focus_search = false;
             }
-            if search.response.has_focus()
+            if input_enabled
+                && search.response.has_focus()
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter))
             {
                 find_backward = true;
-            } else if search.response.has_focus()
+            } else if input_enabled
+                && search.response.has_focus()
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
             {
                 find_forward = true;
@@ -649,7 +712,7 @@ impl Launcher {
         );
         if find_fwd || find_back {
             log_view.search.update(lines, self.log_revision, &self.editor_log_search);
-            if log_view.search.find(find_back) {
+            if log_view.search.find(lines, find_back) {
                 self.editor_log_scroll_to_match = true;
                 ui.ctx().request_repaint();
             }
@@ -667,6 +730,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_counts_ascii_and_unicode_and_keeps_only_one_index_entry_per_line() {
+        let text = ["Kk".repeat(4000), "K k".to_owned()];
+        let lines = LogLines { first: &text, second: &[] };
+        let mut search = LogSearch::default();
+        assert!(search.update(lines, 2, "k"));
+        assert_eq!(search.ends.len(), 2);
+        assert_eq!(search.count(), 8002);
+        assert!(search.find(lines, true));
+        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 4..5 }));
+        assert!(search.find(lines, true));
+        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
+
+        let new = ["k!".to_owned()];
+        let lines = LogLines { first: &text[1..], second: &new };
+        assert!(search.update(lines, 3, "k"));
+        assert_eq!(search.count(), 3);
+        assert_eq!(search.active(), Some(&LogMatch { row: 0, bytes: 0..3 }));
+        assert!(search.find(lines, true));
+        assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..1 }));
+        assert!(search.update(lines, 3, ""));
+        assert_eq!(search.ends.capacity(), 0);
+    }
+
+    #[test]
     fn search_finds_each_occurrence_and_preserves_selection_when_the_live_buffer_rolls() {
         let first = ["other".to_owned(), "Ä[ Ä[".to_owned(), "Ä[".to_owned()];
         let mut search = LogSearch::default();
@@ -675,19 +762,20 @@ mod tests {
         assert!(!search.update(lines, 3, "ä["));
         assert_eq!(search.count(), 3);
 
-        assert!(search.find(false));
+        assert!(search.find(lines, false));
         assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
-        assert!(search.find(false));
+        assert!(search.find(lines, false));
         assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 4..7 }));
 
         let later = ["new message".to_owned()];
-        assert!(search.update(LogLines { first: &first[1..], second: &later }, 4, "ä["));
+        let lines = LogLines { first: &first[1..], second: &later };
+        assert!(search.update(lines, 4, "ä["));
         assert_eq!(search.active(), Some(&LogMatch { row: 0, bytes: 4..7 }));
-        assert!(search.find(false));
+        assert!(search.find(lines, false));
         assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
-        assert!(search.find(false));
+        assert!(search.find(lines, false));
         assert_eq!(search.active(), Some(&LogMatch { row: 0, bytes: 0..3 }));
-        assert!(search.find(true));
+        assert!(search.find(lines, true));
         assert_eq!(search.active(), Some(&LogMatch { row: 1, bytes: 0..3 }));
         assert!(search.update(LogLines { first: &first[1..], second: &later }, 4, "message"));
         assert_eq!(search.count(), 1);
@@ -701,7 +789,7 @@ mod tests {
         let lines = LogLines { first: &text, second: &[] };
         let mut view = LogViewLayout::default();
         view.search.update(lines, 1, "needle");
-        assert!(view.search.find(false));
+        assert!(view.search.find(lines, false));
         let hit = view.search.active().cloned();
         let mut measured = Vec2::ZERO;
         let mut offset = Vec2::ZERO;

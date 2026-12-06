@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,30 +7,23 @@ use std::time::{Instant, SystemTime};
 use eframe::egui::{self, Align, Color32, Context, Layout, Margin, Sense, Ui, pos2, vec2};
 
 use super::screenshot;
-use super::state::{CachedScreenshotEntry, CachedScreenshotsTab, EditorTabCaches};
+use super::state::{CachedScreenshotEntry, CachedScreenshotsTab, EditorTabCaches, ScreenshotThumbKey};
 use super::widgets;
 use super::{
-    Event, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
-    MessageButton, MessageButtonRole, MessageSegment, show_embedded_message_modal,
-    trash_display_name,
+    Event, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState, MessageButton,
+    MessageButtonRole, MessageSegment, show_embedded_message_modal_with_enabled, trash_display_name,
 };
 use crate::instances::Instance;
 use crate::services::imgur;
 
-#[derive(Clone)]
-struct ScreenshotItem {
-    path: PathBuf,
-    stem: String,
-    modified: SystemTime,
-    size_bytes: u64,
-}
+const MAX_THUMBNAIL_WORKERS: usize = 2;
 
-fn screenshot_thumb_key(item: &ScreenshotItem) -> (PathBuf, u64, u32, u64) {
-    let (secs, nanos) = item
-        .modified
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
-    (item.path.clone(), secs, nanos, item.size_bytes)
+fn screenshot_thumb_key(item: &CachedScreenshotEntry) -> ScreenshotThumbKey {
+    ScreenshotThumbKey {
+        path: item.path.clone(),
+        modified: item.modified,
+        size_bytes: item.size_bytes,
+    }
 }
 
 fn dir_modified_stamp(folder: &Path) -> (u64, u32) {
@@ -39,12 +32,6 @@ fn dir_modified_stamp(folder: &Path) -> (u64, u32) {
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
-}
-
-enum ThumbState {
-    Loading,
-    Ready(egui::TextureHandle),
-    Failed,
 }
 
 enum ScreenshotsModal {
@@ -57,47 +44,27 @@ enum ScreenshotsModal {
 pub(in crate::ui) struct ScreenshotsPageState {
     folder: Option<PathBuf>,
     last_scan: Option<Instant>,
-    entries: Vec<ScreenshotItem>,
+    entries: Arc<Vec<CachedScreenshotEntry>>,
     scan_error: Option<String>,
     selected_paths: BTreeSet<PathBuf>,
     last_clicked: Option<PathBuf>,
-    thumbnails: HashMap<PathBuf, ThumbState>,
     inline_rename: Option<(PathBuf, String, bool)>,
     modal: Option<ScreenshotsModal>,
 }
 
 impl ScreenshotsPageState {
-    pub(in crate::ui) fn invalidate(&mut self) {
-        self.last_scan = None;
+    #[cfg(test)]
+    pub(in crate::ui) fn has_modal(&self) -> bool {
+        self.modal.is_some()
     }
 
-    pub(in crate::ui) fn on_thumb_ready(
-        &mut self,
-        ctx: &Context,
-        path: PathBuf,
-        rgba: std::result::Result<(Vec<u8>, u32, u32), String>,
-        caches: &mut EditorTabCaches,
-    ) {
-        match rgba {
-            Ok((pixels, w, h)) if w > 0 && h > 0 => {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [w as usize, h as usize],
-                    &pixels,
-                );
-                let tex = ctx.load_texture(
-                    format!("shot_thumb:{}", path.display()),
-                    image,
-                    egui::TextureOptions::LINEAR,
-                );
-                if let Some(item) = self.entries.iter().find(|item| item.path == path) {
-                    caches.insert_screenshot_thumb(screenshot_thumb_key(item), tex.clone());
-                }
-                self.thumbnails.insert(path, ThumbState::Ready(tex));
-            }
-            _ => {
-                self.thumbnails.insert(path, ThumbState::Failed);
-            }
-        }
+    #[cfg(test)]
+    pub(in crate::ui) fn has_inline_rename(&self) -> bool {
+        self.inline_rename.is_some()
+    }
+
+    pub(in crate::ui) fn invalidate(&mut self) {
+        self.last_scan = None;
     }
 
     pub(in crate::ui) fn on_upload_finished(
@@ -126,119 +93,80 @@ impl ScreenshotsPageState {
         let changed_folder = self.folder.as_deref() != Some(folder);
         let dir_stamp = dir_modified_stamp(folder);
 
-        if let Some(cached) = caches.screenshots.get(folder).cloned()
-            && !cached.dirty
-            && self.last_scan.is_some()
-            && !changed_folder
-            && cached.dir_stamp == dir_stamp
-        {
+        let cached = caches.screenshots.get(folder)
+            .filter(|cached| !cached.dirty && cached.dir_stamp == dir_stamp);
+        if cached.is_some() && self.last_scan.is_some() && !changed_folder {
             return;
         }
 
-        if let Some(cached) = caches.screenshots.get(folder).cloned()
-            && !cached.dirty
-            && cached.dir_stamp == dir_stamp
-        {
-            let items: Vec<ScreenshotItem> = cached
-                .entries
-                .iter()
-                .map(|c| ScreenshotItem {
-                    path: c.path.clone(),
-                    stem: c.stem.clone(),
-                    modified: c.modified,
-                    size_bytes: c.size_bytes,
-                })
-                .collect();
-            self.folder = Some(folder.to_path_buf());
-            self.last_scan = Some(Instant::now());
-            self.scan_error = cached.scan_error;
-            if changed_folder {
-                self.thumbnails.clear();
-                self.inline_rename = None;
+        let cached = match cached {
+            Some(cached) => cached.clone(),
+            None => {
+                let (entries, scan_error) = match scan_screenshots(folder) {
+                    Ok(items) => (Arc::new(items), None),
+                    Err(error) => (Arc::default(), Some(format!("{error:#}"))),
+                };
+                let cached = CachedScreenshotsTab { entries, scan_error, dir_stamp, dirty: false };
+                caches.upsert_screenshots_tab(folder.to_path_buf(), cached.clone());
+                cached
             }
-            for item in &items {
-                if !self.thumbnails.contains_key(&item.path)
-                    && let Some(tex) = caches.screenshot_thumbs.get(&screenshot_thumb_key(item))
-                {
-                    self.thumbnails.insert(item.path.clone(), ThumbState::Ready(tex.clone()));
-                }
-            }
-            let existing: HashSet<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
-            self.thumbnails.retain(|p, _| existing.contains(p));
-            self.selected_paths.retain(|p| existing.contains(p));
-            if let Some(last) = &self.last_clicked
-                && !existing.contains(last)
-            {
-                self.last_clicked = None;
-            }
-            self.entries = items;
-            return;
-        }
+        };
 
-        if changed_folder {
-            self.thumbnails.clear();
-            self.inline_rename = None;
-        }
         self.folder = Some(folder.to_path_buf());
         self.last_scan = Some(Instant::now());
-
-        match scan_screenshots(folder) {
-            Ok(items) => {
-                let cached_entries: Vec<CachedScreenshotEntry> = items
-                    .iter()
-                    .map(|i| CachedScreenshotEntry {
-                        path: i.path.clone(),
-                        stem: i.stem.clone(),
-                        modified: i.modified,
-                        size_bytes: i.size_bytes,
-                    })
-                    .collect();
-                caches.upsert_screenshots_tab(
-                    folder.to_path_buf(),
-                    CachedScreenshotsTab {
-                        entries: Arc::new(cached_entries),
-                        scan_error: None,
-                        dir_stamp,
-                        dirty: false,
-                    },
-                );
-                for item in &items {
-                    if !self.thumbnails.contains_key(&item.path)
-                        && let Some(tex) = caches.screenshot_thumbs.get(&screenshot_thumb_key(item))
-                    {
-                        self.thumbnails.insert(item.path.clone(), ThumbState::Ready(tex.clone()));
-                    }
-                }
-                let existing: HashSet<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
-                self.thumbnails.retain(|p, _| existing.contains(p));
-                self.selected_paths.retain(|p| existing.contains(p));
-                if let Some(last) = &self.last_clicked
-                    && !existing.contains(last)
-                {
-                    self.last_clicked = None;
-                }
-                self.entries = items;
-                self.scan_error = None;
-            }
-            Err(err) => {
-                let err_str = format!("{err:#}");
-                caches.upsert_screenshots_tab(
-                    folder.to_path_buf(),
-                    CachedScreenshotsTab {
-                        entries: Arc::default(),
-                        scan_error: Some(err_str.clone()),
-                        dir_stamp,
-                        dirty: false,
-                    },
-                );
-                self.entries.clear();
-                self.scan_error = Some(err_str);
-            }
+        self.scan_error = cached.scan_error;
+        self.entries = cached.entries;
+        let existing: HashSet<&Path> = self.entries.iter().map(|item| item.path.as_path()).collect();
+        self.selected_paths.retain(|path| existing.contains(path.as_path()));
+        if self.last_clicked.as_ref().is_some_and(|path| !existing.contains(path.as_path())) {
+            self.last_clicked = None;
+        }
+        if changed_folder || self.inline_rename.as_ref().is_some_and(|(path, _, _)| !existing.contains(path.as_path())) {
+            self.inline_rename = None;
         }
     }
 }
 
 impl Launcher {
+    fn load_screenshot_thumbnails(&mut self, ctx: &Context, keys: Vec<ScreenshotThumbKey>) {
+        let thumbs = &mut self.editor_tab_caches.screenshot_thumbs;
+        for key in keys {
+            if !thumbs.loading.insert(key.clone()) {
+                continue;
+            }
+            let worker_key = key.clone();
+            let tx = self.tx.clone();
+            let repaint = ctx.clone();
+            if std::thread::Builder::new().name("screenshot-thumbnail".into()).spawn(move || {
+                let rgba = super::run_guarded(|| screenshot::decode_thumbnail_rgba(&worker_key.path, 256))
+                    .map_err(|error| format!("{error:#}"));
+                let _ = tx.send(Event::ScreenshotThumbReady { key: worker_key, rgba });
+                repaint.request_repaint_of(egui::ViewportId::ROOT);
+            }).is_err() {
+                thumbs.loading.remove(&key);
+                thumbs.images.insert(key, None);
+            }
+        }
+    }
+
+    pub(in crate::ui) fn receive_screenshot_thumb(
+        &mut self,
+        ctx: &Context,
+        key: ScreenshotThumbKey,
+        rgba: std::result::Result<(Vec<u8>, u32, u32), String>,
+    ) {
+        let thumbs = &mut self.editor_tab_caches.screenshot_thumbs;
+        if !thumbs.loading.remove(&key) {
+            return;
+        }
+        let texture = rgba.ok().filter(|(_, w, h)| *w > 0 && *h > 0)
+            .map(|(pixels, w, h)| {
+                let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels);
+                ctx.load_texture(format!("shot_thumb:{}", key.path.display()), image, egui::TextureOptions::LINEAR)
+            });
+        thumbs.images.insert(key, texture);
+    }
+
     pub(super) fn editor_screenshots_tab(
         &mut self,
         ui: &mut Ui,
@@ -259,39 +187,11 @@ impl Launcher {
             .screenshots_page
             .ensure_loaded(&shots_path, &mut self.editor_tab_caches);
 
-        // Enqueue thumbnail decoding for visible PNGs not yet loaded
-        let to_load: Vec<PathBuf> = self
-            .editor_page_state
-            .screenshots_page
-            .entries
-            .iter()
-            .filter(|item| {
-                screenshot::is_png(&item.path)
-                    && !self
-                        .editor_page_state
-                        .screenshots_page
-                        .thumbnails
-                        .contains_key(&item.path)
-            })
-            .take(8)
-            .map(|item| item.path.clone())
-            .collect();
-        for path in to_load {
-            self.editor_page_state
-                .screenshots_page
-                .thumbnails
-                .insert(path.clone(), ThumbState::Loading);
-            let tx = self.tx.clone();
-            let repaint_ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
-                let res = screenshot::decode_thumbnail_rgba(&path, 256)
-                    .map_err(|err| format!("{err:#}"));
-                let _ = tx.send(Event::ScreenshotThumbReady { path, rgba: res });
-                repaint_ctx.request_repaint();
-            });
-        }
-
-        let entries: Vec<ScreenshotItem> = self.editor_page_state.screenshots_page.entries.clone();
+        let entries = Arc::clone(&self.editor_page_state.screenshots_page.entries);
+        let slots = MAX_THUMBNAIL_WORKERS.saturating_sub(
+            self.editor_tab_caches.screenshot_thumbs.loading.len(),
+        );
+        let mut to_load = Vec::with_capacity(slots);
         let selected_list: Vec<PathBuf> = entries
             .iter()
             .filter(|item| {
@@ -321,7 +221,8 @@ impl Launcher {
 
         // Keyboard shortcuts when neither modal nor inline rename owns keyboard focus
         let renaming = self.editor_page_state.screenshots_page.inline_rename.is_some();
-        if !renaming
+        if ui.is_enabled()
+            && !renaming
             && self.editor_page_state.screenshots_page.modal.is_none()
             && !ui.ctx().wants_keyboard_input()
         {
@@ -368,10 +269,14 @@ impl Launcher {
                 .show(ui, |ui| {
                     let inner_w = (left_w - 4.0).max(160.0);
                     let inner_h = (height - 4.0).max(100.0);
-                    ui.set_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    ui.set_min_height(inner_h);
-                    ui.set_max_height(inner_h);
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, inner_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.set_min_height(inner_h);
+                            ui.set_max_height(inner_h);
 
                     if let Some(err) = &self.editor_page_state.screenshots_page.scan_error {
                         ui.colored_label(ui.visuals().error_fg_color, err);
@@ -405,201 +310,216 @@ impl Launcher {
                             let rows = entries.len().div_ceil(cols);
 
                             ui.add_space(6.0);
-                            for row in 0..rows {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(6.0);
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for col in 0..cols {
-                                        let idx = row * cols + col;
-                                        if idx >= entries.len() {
-                                            break;
-                                        }
-                                        let item = &entries[idx];
-                                        let is_sel = self
-                                            .editor_page_state
-                                            .screenshots_page
-                                            .selected_paths
-                                            .contains(&item.path);
-                                        let is_renaming = self
-                                            .editor_page_state
-                                            .screenshots_page
-                                            .inline_rename
-                                            .as_ref()
-                                            .is_some_and(|(p, _, _)| p == &item.path);
-
-                                        let (cell_rect, cell_resp) = ui.allocate_exact_size(
-                                            vec2(cell_w, cell_h),
-                                            Sense::click(),
-                                        );
-
-                                        if is_sel {
-                                            ui.painter().rect_filled(cell_rect, 3.0, hi_bg);
-                                        } else if cell_resp.hovered() {
-                                            ui.painter().rect_filled(
-                                                cell_rect,
-                                                3.0,
-                                                ui.visuals().widgets.hovered.bg_fill,
-                                            );
-                                        }
-
-                                        if cell_resp.double_clicked() && !is_renaming {
-                                            double_clicked_path = Some(item.path.clone());
-                                        } else if (cell_resp.clicked() && !is_renaming)
-                                            || (cell_resp.secondary_clicked() && !is_sel)
-                                        {
-                                            clicked_cell = Some((idx, item.path.clone()));
-                                        }
-
-                                        // 128x128 centered thumbnail slot
-                                        let thumb_box = egui::Rect::from_center_size(
-                                            pos2(cell_rect.center().x, cell_rect.top() + 70.0),
-                                            vec2(128.0, 128.0),
-                                        );
-                                        let ready_tex = match self
-                                            .editor_page_state
-                                            .screenshots_page
-                                            .thumbnails
-                                            .get(&item.path)
-                                        {
-                                            Some(ThumbState::Ready(t)) => Some(t),
-                                            _ => None,
-                                        };
-                                        if let Some(tex) = ready_tex {
-                                            let [tw, th] = tex.size();
-                                            let fit = aspect_fit_rect(thumb_box, tw as f32, th as f32);
-                                            ui.painter().image(
-                                                tex.id(),
-                                                fit,
-                                                egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                                Color32::WHITE,
-                                            );
-                                        } else if let Some(ph) = &placeholder_tex {
-                                            let ph_rect = egui::Rect::from_center_size(
-                                                thumb_box.center(),
-                                                vec2(72.0, 72.0),
-                                            );
-                                            ui.painter().image(
-                                                ph.id(),
-                                                ph_rect,
-                                                egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                                Color32::WHITE,
-                                            );
-                                        }
-
-                                        // Bottom centered filename without `.png` or inline TextEdit
-                                        let label_rect = egui::Rect::from_min_max(
-                                            pos2(cell_rect.left() + 4.0, cell_rect.top() + 138.0),
-                                            pos2(cell_rect.right() - 4.0, cell_rect.bottom() - 2.0),
-                                        );
-                                        if is_renaming {
-                                            if let Some((rpath, buf, focus_req)) = &mut self
+                            let mut draw_rows = |ui: &mut Ui, visible_rows: std::ops::Range<usize>| {
+                                for row in visible_rows {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(6.0);
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        for col in 0..cols {
+                                            let idx = row * cols + col;
+                                            if idx >= entries.len() {
+                                                break;
+                                            }
+                                            let item = &entries[idx];
+                                            let is_sel = self
+                                                .editor_page_state
+                                                .screenshots_page
+                                                .selected_paths
+                                                .contains(&item.path);
+                                            let is_renaming = self
                                                 .editor_page_state
                                                 .screenshots_page
                                                 .inline_rename
-                                                && rpath == &item.path
-                                            {
-                                                let mut edit_ui = ui.new_child(
-                                                    egui::UiBuilder::new()
-                                                        .max_rect(label_rect)
-                                                        .layout(
-                                                            egui::Layout::centered_and_justified(
-                                                                egui::Direction::TopDown,
-                                                            ),
-                                                        ),
-                                                );
-                                                edit_ui.set_clip_rect(
-                                                    ui.clip_rect().intersect(label_rect),
-                                                );
-                                                let edit = edit_ui.add(
-                                                    egui::TextEdit::singleline(buf)
-                                                        .horizontal_align(Align::Center),
-                                                );
-                                                if *focus_req {
-                                                    edit.request_focus();
-                                                    *focus_req = false;
-                                                }
-                                                if ui.ctx().input_mut(|i| {
-                                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                                                }) {
-                                                    cancel_rename = true;
-                                                } else if widgets::pressed_enter(ui, &edit)
-                                                    || edit.lost_focus()
-                                                {
-                                                    commit_rename = Some((rpath.clone(), buf.clone()));
-                                                }
-                                            }
-                                        } else {
-                                            let fg = if is_sel {
-                                                hi_fg
-                                            } else {
-                                                ui.visuals().text_color()
-                                            };
-                                            let shown = elide_center(&item.stem, 24);
-                                            ui.painter().with_clip_rect(label_rect).text(
-                                                label_rect.center(),
-                                                egui::Align2::CENTER_CENTER,
-                                                shown,
-                                                egui::FontId::proportional(12.0),
-                                                fg,
-                                            );
-                                        }
+                                                .as_ref()
+                                                .is_some_and(|(p, _, _)| p == &item.path);
 
-                                        cell_resp.context_menu(|menu_ui| {
-                                            if menu_ui
-                                                .add_enabled(
-                                                    has_sel && !upload_busy,
-                                                    egui::Button::new("Upload"),
-                                                )
-                                                .clicked()
-                                            {
-                                                act_upload = true;
-                                                menu_ui.close_menu();
+                                            let (cell_rect, cell_resp) = ui.allocate_exact_size(
+                                                vec2(cell_w, cell_h),
+                                                Sense::click(),
+                                            );
+                                            if !is_renaming && !ui.is_rect_visible(cell_rect) {
+                                                continue;
                                             }
-                                            if selected_list.len() == 1
-                                                && menu_ui
+
+                                            if is_sel {
+                                                ui.painter().rect_filled(cell_rect, 3.0, hi_bg);
+                                            } else if cell_resp.hovered() {
+                                                ui.painter().rect_filled(
+                                                    cell_rect,
+                                                    3.0,
+                                                    ui.visuals().widgets.hovered.bg_fill,
+                                                );
+                                            }
+
+                                            if cell_resp.double_clicked() && !is_renaming {
+                                                double_clicked_path = Some(item.path.clone());
+                                            } else if (cell_resp.clicked() && !is_renaming)
+                                                || (cell_resp.secondary_clicked() && !is_sel)
+                                            {
+                                                clicked_cell = Some((idx, item.path.clone()));
+                                            }
+
+                                            // 128x128 centered thumbnail slot
+                                            let thumb_box = egui::Rect::from_center_size(
+                                                pos2(cell_rect.center().x, cell_rect.top() + 70.0),
+                                                vec2(128.0, 128.0),
+                                            );
+                                            let key = screenshot_thumb_key(item);
+                                            let thumbs = &mut self.editor_tab_caches.screenshot_thumbs;
+                                            let cached = thumbs.images.get(&key);
+                                            if cached.is_none()
+                                                && to_load.len() < slots
+                                                && !thumbs.loading.contains(&key)
+                                                && !ui.is_sizing_pass()
+                                                && ui.is_rect_visible(cell_rect)
+                                            {
+                                                to_load.push(key);
+                                            }
+                                            let ready_tex = cached.and_then(Option::as_ref);
+                                            if let Some(tex) = ready_tex {
+                                                let [tw, th] = tex.size();
+                                                let fit = aspect_fit_rect(thumb_box, tw as f32, th as f32);
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    fit,
+                                                    egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                            } else if let Some(ph) = &placeholder_tex {
+                                                let ph_rect = egui::Rect::from_center_size(
+                                                    thumb_box.center(),
+                                                    vec2(72.0, 72.0),
+                                                );
+                                                ui.painter().image(
+                                                    ph.id(),
+                                                    ph_rect,
+                                                    egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                            }
+
+                                            // Bottom centered filename without `.png` or inline TextEdit
+                                            let label_rect = egui::Rect::from_min_max(
+                                                pos2(cell_rect.left() + 4.0, cell_rect.top() + 138.0),
+                                                pos2(cell_rect.right() - 4.0, cell_rect.bottom() - 2.0),
+                                            );
+                                            if is_renaming {
+                                                if let Some((rpath, buf, focus_req)) = &mut self
+                                                    .editor_page_state
+                                                    .screenshots_page
+                                                    .inline_rename
+                                                    && rpath == &item.path
+                                                {
+                                                    let mut edit_ui = ui.new_child(
+                                                        egui::UiBuilder::new()
+                                                            .max_rect(label_rect)
+                                                            .layout(
+                                                                egui::Layout::centered_and_justified(
+                                                                    egui::Direction::TopDown,
+                                                                ),
+                                                            ),
+                                                    );
+                                                    edit_ui.set_clip_rect(
+                                                        ui.clip_rect().intersect(label_rect),
+                                                    );
+                                                    let edit = edit_ui.add(
+                                                        egui::TextEdit::singleline(buf)
+                                                            .horizontal_align(Align::Center),
+                                                    );
+                                                    if ui.is_enabled() {
+                                                        if *focus_req {
+                                                            edit.request_focus();
+                                                            *focus_req = false;
+                                                        }
+                                                        if ui.ctx().input_mut(|i| {
+                                                            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                                                        }) {
+                                                            cancel_rename = true;
+                                                        } else if widgets::pressed_enter(ui, &edit)
+                                                            || edit.lost_focus()
+                                                        {
+                                                            commit_rename = Some((rpath.clone(), buf.clone()));
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                let fg = if is_sel {
+                                                    hi_fg
+                                                } else {
+                                                    ui.visuals().text_color()
+                                                };
+                                                let shown = elide_center(&item.stem, 24);
+                                                ui.painter().with_clip_rect(label_rect).text(
+                                                    label_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    shown,
+                                                    egui::FontId::proportional(12.0),
+                                                    fg,
+                                                );
+                                            }
+
+                                            cell_resp.context_menu(|menu_ui| {
+                                                if menu_ui
                                                     .add_enabled(
-                                                        single_png.is_some(),
-                                                        egui::Button::new("Copy Image"),
+                                                        has_sel && !upload_busy,
+                                                        egui::Button::new("Upload"),
                                                     )
                                                     .clicked()
-                                            {
-                                                act_copy_image = true;
-                                                menu_ui.close_menu();
-                                            }
-                                            if menu_ui
-                                                .add_enabled(
-                                                    has_sel,
-                                                    egui::Button::new("Copy File(s)"),
-                                                )
-                                                .clicked()
-                                            {
-                                                act_copy_files = true;
-                                                menu_ui.close_menu();
-                                            }
-                                            menu_ui.separator();
-                                            if menu_ui
-                                                .add_enabled(has_sel, egui::Button::new("Delete"))
-                                                .clicked()
-                                            {
-                                                act_delete = true;
-                                                menu_ui.close_menu();
-                                            }
-                                            if menu_ui
-                                                .add_enabled(has_sel, egui::Button::new("Rename"))
-                                                .clicked()
-                                            {
-                                                act_rename = true;
-                                                menu_ui.close_menu();
-                                            }
-                                            menu_ui.separator();
-                                            if menu_ui.button("View Folder").clicked() {
-                                                act_view_folder = true;
-                                                menu_ui.close_menu();
-                                            }
-                                        });
-                                    }
-                                });
-                                ui.add_space(gap);
+                                                {
+                                                    act_upload = true;
+                                                    menu_ui.close_menu();
+                                                }
+                                                if selected_list.len() == 1
+                                                    && menu_ui
+                                                        .add_enabled(
+                                                            single_png.is_some(),
+                                                            egui::Button::new("Copy Image"),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    act_copy_image = true;
+                                                    menu_ui.close_menu();
+                                                }
+                                                if menu_ui
+                                                    .add_enabled(
+                                                        has_sel,
+                                                        egui::Button::new("Copy File(s)"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    act_copy_files = true;
+                                                    menu_ui.close_menu();
+                                                }
+                                                menu_ui.separator();
+                                                if menu_ui
+                                                    .add_enabled(has_sel, egui::Button::new("Delete"))
+                                                    .clicked()
+                                                {
+                                                    act_delete = true;
+                                                    menu_ui.close_menu();
+                                                }
+                                                if menu_ui
+                                                    .add_enabled(has_sel, egui::Button::new("Rename"))
+                                                    .clicked()
+                                                {
+                                                    act_rename = true;
+                                                    menu_ui.close_menu();
+                                                }
+                                                menu_ui.separator();
+                                                if menu_ui.button("View Folder").clicked() {
+                                                    act_view_folder = true;
+                                                    menu_ui.close_menu();
+                                                }
+                                            });
+                                        }
+                                    });
+                                    ui.add_space(gap);
+                                }
+                            };
+                            if renaming {
+                                draw_rows(ui, 0..rows);
+                            } else {
+                                super::browser_ui::show_fixed_rows(ui, cell_h + gap, rows, draw_rows);
                             }
 
                             let rem_h = ui.available_height();
@@ -611,6 +531,8 @@ impl Launcher {
                                 }
                             }
                         });
+                        },
+                    );
                 });
 
             widgets::widebar_split_panel(
@@ -658,6 +580,8 @@ impl Launcher {
                 },
             );
         });
+
+        self.load_screenshot_thumbnails(ui.ctx(), to_load);
 
         // Apply click / inline rename / actions
         if clear_selection {
@@ -710,7 +634,9 @@ impl Launcher {
                             if state.last_clicked.as_ref() == Some(&path) {
                                 state.last_clicked = Some(dest.clone());
                             }
-                            state.thumbnails.remove(&path);
+                            if let Some(item) = entries.iter().find(|item| item.path == path) {
+                                self.editor_tab_caches.screenshot_thumbs.images.remove(&screenshot_thumb_key(item));
+                            }
                             self.editor_tab_caches.mark_screenshots_dirty(&shots_path);
                             state.invalidate();
                         }
@@ -762,10 +688,10 @@ impl Launcher {
             ));
         }
 
-        self.render_screenshots_modals(ui.ctx());
+        self.render_screenshots_modals(ui.ctx(), ui.is_enabled());
     }
 
-    fn render_screenshots_modals(&mut self, ctx: &Context) {
+    fn render_screenshots_modals(&mut self, ctx: &Context, parent_enabled: bool) {
         let Some(mut modal) = self.editor_page_state.screenshots_page.modal.take() else {
             return;
         };
@@ -790,12 +716,13 @@ impl Launcher {
                 )
                 .with_buttons([MessageButton::yes(), MessageButton::no()])
                 .with_default("no");
-                match show_embedded_message_modal(
+                match show_embedded_message_modal_with_enabled(
                     ctx,
                     &mut self.artwork,
                     &self.store.root,
                     &spec,
                     msg_state,
+                    parent_enabled,
                 ) {
                     MessageBoxResult::Pending => {}
                     MessageBoxResult::Triggered("yes") => {
@@ -803,10 +730,11 @@ impl Launcher {
                             let res = trash::delete(p).or_else(|_| fs::remove_file(p));
                             match res {
                                 Ok(()) => {
-                                    self.editor_page_state
-                                        .screenshots_page
-                                        .thumbnails
-                                        .remove(p);
+                                    if let Some(item) = self.editor_page_state.screenshots_page.entries
+                                        .iter().find(|item| &item.path == p)
+                                    {
+                                        self.editor_tab_caches.screenshot_thumbs.images.remove(&screenshot_thumb_key(item));
+                                    }
                                     self.editor_page_state
                                         .screenshots_page
                                         .selected_paths
@@ -842,24 +770,45 @@ impl Launcher {
                 )
                 .with_buttons([MessageButton::yes(), MessageButton::no()])
                 .with_default("no");
-                match show_embedded_message_modal(
+                match show_embedded_message_modal_with_enabled(
                     ctx,
                     &mut self.artwork,
                     &self.store.root,
                     &spec,
                     msg_state,
+                    parent_enabled,
                 ) {
                     MessageBoxResult::Pending => {}
                     MessageBoxResult::Triggered("yes") => {
                         self.editor_page_state.screenshots_upload_active = true;
+                        let status = if paths.len() > 1 {
+                            "Uploading screenshots..."
+                        } else {
+                            "Uploading screenshot..."
+                        };
+                        let progress = self.begin_active_progress(ctx, "Please wait...", status);
+                        progress.set_abortable(true, true);
+                        let worker_progress = Arc::clone(&progress);
                         let upload_paths = paths.clone();
                         let tx = self.tx.clone();
                         let repaint_ctx = ctx.clone();
-                        std::thread::spawn(move || {
-                            let result = imgur::upload_screenshots(&upload_paths);
-                            let _ = tx.send(Event::ScreenshotsUploaded(result));
-                            repaint_ctx.request_repaint();
-                        });
+                        if let Err(err) = std::thread::Builder::new()
+                            .name("imgur-upload".into())
+                            .spawn(move || {
+                                let result = super::run_guarded(|| {
+                                    imgur::upload_screenshots_with_progress(
+                                        &upload_paths,
+                                        Some(&worker_progress),
+                                    )
+                                });
+                                let _ = tx.send(Event::ScreenshotsUploaded(result));
+                                repaint_ctx.request_repaint();
+                            })
+                        {
+                            self.editor_page_state.screenshots_upload_active = false;
+                            self.clear_active_progress();
+                            self.show_error(err.into());
+                        }
                         keep = false;
                     }
                     MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {
@@ -897,12 +846,13 @@ impl Launcher {
                     .with_buttons([MessageButton::ok()])
                     .with_default("ok"),
                 };
-                match show_embedded_message_modal(
+                match show_embedded_message_modal_with_enabled(
                     ctx,
                     &mut self.artwork,
                     &self.store.root,
                     &spec,
                     msg_state,
+                    parent_enabled,
                 ) {
                     MessageBoxResult::Pending => {}
                     MessageBoxResult::Triggered("copy") => {
@@ -935,7 +885,7 @@ fn rename_screenshot(source: &Path, destination: &Path, stem: &str) -> anyhow::R
     Ok(())
 }
 
-fn scan_screenshots(folder: &Path) -> anyhow::Result<Vec<ScreenshotItem>> {
+fn scan_screenshots(folder: &Path) -> anyhow::Result<Vec<CachedScreenshotEntry>> {
     let entries = match fs::read_dir(folder) {
         Ok(dir) => dir,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -961,7 +911,7 @@ fn scan_screenshots(folder: &Path) -> anyhow::Result<Vec<ScreenshotItem>> {
             .to_owned();
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let size_bytes = meta.len();
-        items.push(ScreenshotItem {
+        items.push(CachedScreenshotEntry {
             path,
             stem,
             modified,
@@ -998,6 +948,56 @@ fn elide_center(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_gallery_loads_visible_thumbnails_and_bounds_retained_textures() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(temp.path().to_owned())?;
+        let instance = store.create("Screenshot cache", "", "1.21.1", "grass")?;
+        let folder = instance.game_dir().join("screenshots");
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let entries = Arc::new((0..300).map(|i| CachedScreenshotEntry {
+            path: folder.join(format!("{i}.png")),
+            stem: i.to_string(),
+            modified: SystemTime::UNIX_EPOCH,
+            size_bytes: 0,
+        }).collect::<Vec<_>>());
+        launcher.editor_tab_caches.upsert_screenshots_tab(folder.clone(), CachedScreenshotsTab {
+            entries: Arc::clone(&entries),
+            scan_error: None,
+            dir_stamp: dir_modified_stamp(&folder),
+            dirty: false,
+        });
+        for _ in 0..4 {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 700.0))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    launcher.editor_screenshots_tab(ui, &instance, 980.0, 670.0);
+                });
+            });
+        }
+        let pending = &launcher.editor_tab_caches.screenshot_thumbs.loading;
+        assert_eq!(pending.len(), MAX_THUMBNAIL_WORKERS);
+        assert!(pending.contains(&screenshot_thumb_key(&entries[0])));
+        assert!(pending.contains(&screenshot_thumb_key(&entries[1])));
+
+        let last = screenshot_thumb_key(entries.last().unwrap());
+        launcher.receive_screenshot_thumb(&ctx, last.clone(), Ok((vec![255; 4], 1, 1)));
+        assert!(!launcher.editor_tab_caches.screenshot_thumbs.images.contains_key(&last));
+        for key in entries.iter().map(screenshot_thumb_key) {
+            launcher.editor_tab_caches.screenshot_thumbs.loading.insert(key.clone());
+            launcher.receive_screenshot_thumb(&ctx, key, Ok((vec![255; 4], 1, 1)));
+        }
+        let cache = &launcher.editor_tab_caches.screenshot_thumbs;
+        assert!(cache.loading.is_empty());
+        assert_eq!(cache.images.len(), cache.images.capacity());
+        assert!(!cache.images.contains_key(&screenshot_thumb_key(&entries[0])));
+        assert!(cache.images.contains_key(&last));
+        Ok(())
+    }
 
     #[test]
     fn scans_png_screenshots_sorted_newest_first_without_extension() -> anyhow::Result<()> {
@@ -1062,7 +1062,7 @@ mod tests {
         assert!(base_second.x > base_first.x + 100.0, "Expected tiles side-by-side in one row");
 
         launcher.editor_page_state.screenshots_page.inline_rename =
-            Some((first.path.clone(), first.stem.clone(), true));
+            Some((first.path, first.stem, true));
         let renaming = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                 assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, 746.0));

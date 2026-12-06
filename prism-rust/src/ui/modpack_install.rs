@@ -1,15 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::sync::atomic::AtomicU64;
-use std::time::Duration;
 
 use anyhow::Context as _;
 
 use super::atl_install::{AtlInstall, AtlReview, AtlReviewEvent};
 use super::flame_install::{FlameManual, FlameReview};
 use super::{
-    Arc, AtomicBool, Context, Event, Instance, Launcher, Ordering, PathBuf, Result, Store,
-    dialog_buttons, egui, thread,
+    Arc, AtomicBool, Context, Event, Instance, Launcher, Ordering, PathBuf,
+    ProgressDialogUiState, Result, Store, TaskProgress, dialog_buttons, egui,
+    show_progress_dialog, thread,
 };
 use crate::archive_input;
 use crate::atlauncher::{self, AtlContentSource, AtlDownload, AtlPack, AtlRelease};
@@ -19,12 +18,14 @@ use crate::ftb_legacy::{self, LegacyFtbPack};
 use crate::instances::{
     ArchiveKind, AtlAsset, AtlInstallOptions, FlameInstallOptions, FlameOrigin, FlameUpdateOptions,
     FtbAppPack, MrpackInstallOptions, MrpackOrigin, MrpackUpdateOptions, PreparedFlamePack,
-    PreparedMrpack, atlauncher_loader_choices, atlauncher_selected_mods, fetch_atlauncher_asset,
-    install_icon_from_raw_bytes, install_icon_image, sanitize_icon_key,
+    PreparedMrpack, atlauncher_loader_choices, atlauncher_selected_mods,
+    download_atlauncher_asset_for_job, install_icon_from_raw_bytes, install_icon_image,
+    sanitize_icon_key,
 };
 use crate::instances::{FtbDownloads, FtbInstallOptions, ftb_curseforge_references};
 use crate::instances::{LegacyFtbInstallOptions, TechnicArchive, TechnicInstallOptions};
 use crate::modrinth::{self, PackProject, PackVersion};
+use crate::system::http::TransferError;
 use crate::technic::{
     SolderMod, TechnicClient, TechnicPackDetails, TechnicSource, public_transport,
 };
@@ -108,24 +109,37 @@ pub(super) struct FlameUpdate {
     pub keep_saves: bool,
 }
 
-#[derive(Default)]
-pub(super) struct Progress {
-    done: AtomicU64,
-    total: AtomicU64,
+fn progress_title(_name: &str) -> String {
+    "Please wait...".to_owned()
 }
 
-impl Progress {
-    pub(super) fn set(&self, done: u64, total: u64) {
-        self.total.store(total, Ordering::Relaxed);
-        self.done.store(done, Ordering::Relaxed);
+fn new_progress_state(
+    ctx: &Context,
+    title: impl Into<String>,
+    status: impl Into<String>,
+    show_abort: bool,
+    can_abort: bool,
+) -> (Arc<TaskProgress>, ProgressDialogUiState, Arc<AtomicBool>) {
+    let wake_ctx = ctx.clone();
+    let progress = TaskProgress::new(title, Arc::new(move || wake_ctx.request_repaint()));
+    let status = status.into();
+    if !status.is_empty() {
+        progress.set_status(status);
     }
+    progress.set_abortable(show_abort, can_abort);
+    let cancelled = progress.cancelled_arc();
+    let state = ProgressDialogUiState::new(Arc::clone(&progress));
+    ctx.request_repaint();
+    (progress, state, cancelled)
+}
 
-    pub(super) fn counts(&self) -> (u64, u64) {
-        (
-            self.done.load(Ordering::Relaxed),
-            self.total.load(Ordering::Relaxed),
-        )
-    }
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InstallStageKindForTest {
+    InspectingLocal,
+    Downloading,
+    ResolvingCurseForge,
+    Installing,
 }
 
 enum InstallStage {
@@ -148,27 +162,90 @@ enum InstallStage {
 pub(super) struct PackInstall {
     target: InstallTarget,
     cancelled: Arc<AtomicBool>,
-    progress: Arc<Progress>,
+    progress: ProgressDialogUiState,
     stage: InstallStage,
 }
 
+impl Drop for PackInstall {
+    fn drop(&mut self) {
+        self.progress.progress.finish();
+    }
+}
+
 impl PackInstall {
+    pub(super) fn is_progress_stage(&self) -> bool {
+        matches!(
+            self.stage,
+            InstallStage::InspectingLocal
+                | InstallStage::Downloading
+                | InstallStage::ResolvingCurseForge
+                | InstallStage::Installing
+        )
+    }
+
+    pub(super) fn has_unfinished_progress(&self) -> bool {
+        self.is_progress_stage() && !self.progress.progress.is_finished()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || self.progress.progress.is_cancelled()
+    }
+
+    fn reset_progress(
+        &mut self,
+        ctx: &Context,
+        status: impl Into<String>,
+        show_abort: bool,
+        can_abort: bool,
+    ) -> Arc<TaskProgress> {
+        self.progress.progress.finish();
+        let (progress, state, cancelled) = new_progress_state(
+            ctx,
+            progress_title(&self.target.name),
+            status,
+            show_abort,
+            can_abort,
+        );
+        self.cancelled = cancelled;
+        self.progress = state;
+        progress
+    }
+
+    fn enter_interactive(&mut self, stage: InstallStage) {
+        self.progress.progress.finish();
+        self.stage = stage;
+    }
+
+    #[cfg(test)]
+    pub(super) fn task_progress(&self) -> Arc<TaskProgress> {
+        Arc::clone(&self.progress.progress)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_cancelled_for_test(&self) -> bool {
+        self.is_cancelled()
+    }
+
     pub(super) fn request_close(&self) -> bool {
         match self.stage {
             InstallStage::ConfirmRemote(..)
             | InstallStage::Selecting { .. }
-            | InstallStage::ReviewingCurseForge(_) => true,
+            | InstallStage::ReviewingCurseForge(_) => {
+                self.progress.progress.finish();
+                true
+            }
             InstallStage::AcquiringCurseForge(..)
             | InstallStage::AcquiringFtb(..)
             | InstallStage::ReviewingAtLauncher(_) => {
                 self.cancelled.store(true, Ordering::Relaxed);
+                self.progress.progress.finish();
                 true
             }
             InstallStage::InspectingLocal => false,
             InstallStage::Downloading
             | InstallStage::ResolvingCurseForge
             | InstallStage::Installing => {
-                self.cancelled.store(true, Ordering::Relaxed);
+                self.progress.progress.abort();
                 false
             }
         }
@@ -264,22 +341,32 @@ impl Launcher {
             trusted_source: true,
             update: None,
         };
-        let cancelled = Arc::<AtomicBool>::default();
-        let progress = Arc::<Progress>::default();
+        let (progress, progress_state, cancelled) = new_progress_state(
+            ctx,
+            progress_title(&target.name),
+            "Downloading modpack...",
+            true,
+            true,
+        );
         self.modpack_install = Some(PackInstall {
             target: target.clone(),
             cancelled: cancelled.clone(),
-            progress: progress.clone(),
+            progress: progress_state,
             stage: InstallStage::Downloading,
         });
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                let archive =
-                    ftb_legacy::download_archive(&pack, &version, &cancelled, |done, total| {
-                        progress.set(done, total);
-                    })?;
-                progress.set(0, 0);
+                let archive = ftb_legacy::download_archive_with_progress(
+                    &pack,
+                    &version,
+                    &cancelled,
+                    Some(&progress),
+                    |_, _| {},
+                )?;
+                progress.set_status("Installing modpack...");
+                progress.set_details("");
+                progress.set_progress(0, None);
                 let store = open_install_store(root, target.icons_dir)?;
                 let mut icon = target.icon;
                 if icon.is_empty() && (!pack.logo.trim().is_empty() || cached_icon.is_some()) {
@@ -308,7 +395,9 @@ impl Launcher {
                         group: &target.group,
                         icon: &icon,
                         cancelled: Some(&cancelled),
-                        on_progress: Some(&|done, total| progress.set(done as u64, total as u64)),
+                        on_progress: Some(&|done, total| {
+                            progress.set_progress(done as u64, Some(total as u64));
+                        }),
                     },
                 )
             });
@@ -334,11 +423,17 @@ impl Launcher {
             trusted_source: false,
             update: None,
         };
-        let cancelled = Arc::<AtomicBool>::default();
+        let (_progress, progress_state, cancelled) = new_progress_state(
+            ctx,
+            progress_title(&target.name),
+            "Downloading modpack...",
+            true,
+            true,
+        );
         self.modpack_install = Some(PackInstall {
             target,
             cancelled: cancelled.clone(),
-            progress: Arc::default(),
+            progress: progress_state,
             stage: InstallStage::Downloading,
         });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -378,9 +473,10 @@ impl Launcher {
     }
 
     fn install_technic(&mut self, ctx: &Context, mut job: PackInstall, install: TechnicInstall) {
+        let progress = job.reset_progress(ctx, "Downloading modpack", true, true);
         job.stage = InstallStage::Installing;
         let target = job.target.clone();
-        let (cancelled, progress) = (job.cancelled.clone(), job.progress.clone());
+        let cancelled = job.cancelled.clone();
         self.modpack_install = Some(job);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
@@ -402,30 +498,18 @@ impl Launcher {
                         icon = installed;
                     }
                 }
-                let archives = install.archives.into_iter().map(|archive| {
-                    let file = archive_input::download_remote_with_url_filter(
-                        &archive.url,
-                        &cancelled,
-                        public_transport,
-                        |_, _| {},
-                    )
-                    .with_context(|| format!("Download {} {}", archive.name, archive.version))?;
-                    Ok(TechnicArchive {
-                        file: file.into_file(),
-                        md5: archive.md5,
-                        expected_size: archive.size,
-                    })
-                });
-                store.install_technic_pack(
-                    archives,
+                store.install_technic_mods_with_progress(
+                    &install.archives,
+                    public_transport,
                     TechnicInstallOptions {
                         name: &target.name,
                         group: &target.group,
                         icon: &icon,
                         minecraft: Some(&install.minecraft),
                         cancelled: Some(&cancelled),
-                        on_progress: Some(&|done, total| progress.set(done as u64, total as u64)),
+                        on_progress: None,
                     },
+                    Some(&progress),
                 )
             });
             let _ = tx.send(Event::ModpackInstalled(result));
@@ -441,19 +525,26 @@ impl Launcher {
         release: FtbRelease,
     ) {
         let PackInstallSelection { name, group, icon, cached_icon } = selection;
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let target = InstallTarget {
+            name,
+            group,
+            icon,
+            icons_dir: Some(self.icons_dir()),
+            origin: None,
+            trusted_source: true,
+            update: None,
+        };
+        let (_progress, progress_state, cancelled) = new_progress_state(
+            ctx,
+            progress_title(&target.name),
+            "Downloading modpack...",
+            true,
+            true,
+        );
         self.modpack_install = Some(PackInstall {
-            target: InstallTarget {
-                name,
-                group,
-                icon,
-                icons_dir: Some(self.icons_dir()),
-                origin: None,
-                trusted_source: true,
-                update: None,
-            },
+            target,
             cancelled: cancelled.clone(),
-            progress: Arc::default(),
+            progress: progress_state,
             stage: InstallStage::Downloading,
         });
         let client = self.curseforge_client();
@@ -490,10 +581,10 @@ impl Launcher {
         install: Box<FtbInstall>,
         manual: BTreeMap<u32, PathBuf>,
     ) {
+        let progress = job.reset_progress(ctx, "Downloading mods...", true, true);
         job.stage = InstallStage::Installing;
-        job.progress.set(0, 0);
         let target = job.target.clone();
-        let (cancelled, progress) = (job.cancelled.clone(), job.progress.clone());
+        let cancelled = job.cancelled.clone();
         self.modpack_install = Some(job);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
@@ -523,7 +614,7 @@ impl Launcher {
                     }
                 }
                 let downloader = FtbDownloads::new()?;
-                store.install_ftb_pack(
+                store.install_ftb_pack_with_progress(
                     &install.pack,
                     &install.release,
                     &install.manifest,
@@ -535,9 +626,19 @@ impl Launcher {
                         manual_files: &manual,
                         skipped_blocked: &skipped,
                         cancelled: Some(&cancelled),
-                        on_progress: Some(&|done, total| progress.set(done as u64, total as u64)),
+                        on_progress: None,
                     },
-                    |asset| downloader.fetch(asset, Some(&cancelled)),
+                    Some(&progress),
+                    |asset, stage_dir, expected_size, expected_sha1, step, worker_cancel| {
+                        downloader.download_for_job(
+                            asset,
+                            stage_dir,
+                            expected_size,
+                            expected_sha1,
+                            worker_cancel,
+                            Some(step),
+                        )
+                    },
                 )
             });
             let _ = tx.send(Event::ModpackInstalled(result));
@@ -552,19 +653,26 @@ impl Launcher {
     ) {
         let icons_dir = self.icons_dir();
         let resolve_icon = request.icon.is_empty();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let target = InstallTarget {
+            name: request.name,
+            group: request.group,
+            icon: request.icon,
+            icons_dir: Some(icons_dir.clone()),
+            origin: None,
+            trusted_source: true,
+            update: None,
+        };
+        let (_progress, progress_state, cancelled) = new_progress_state(
+            ctx,
+            progress_title(&target.name),
+            "Downloading modpack...",
+            true,
+            true,
+        );
         self.modpack_install = Some(PackInstall {
-            target: InstallTarget {
-                name: request.name,
-                group: request.group,
-                icon: request.icon,
-                icons_dir: Some(icons_dir.clone()),
-                origin: None,
-                trusted_source: true,
-                update: None,
-            },
+            target,
             cancelled: cancelled.clone(),
-            progress: Arc::default(),
+            progress: progress_state,
             stage: InstallStage::Downloading,
         });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -609,10 +717,10 @@ impl Launcher {
     }
 
     fn install_atlauncher(&mut self, ctx: &Context, mut job: PackInstall, install: AtlInstall) {
+        let progress = job.reset_progress(ctx, "Installing modpack...", true, true);
         job.stage = InstallStage::Installing;
-        job.progress.set(0, 0);
         let target = job.target.clone();
-        let (cancelled, progress) = (job.cancelled.clone(), job.progress.clone());
+        let cancelled = job.cancelled.clone();
         self.modpack_install = Some(job);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
@@ -640,7 +748,25 @@ impl Launcher {
                         icon = installed;
                     }
                 }
-                store.install_atlauncher_pack(
+                let resolve_display_url = |asset: AtlAsset<'_>| -> Option<reqwest::Url> {
+                    match asset {
+                        AtlAsset::ConfigArchive => install
+                            .source
+                            .config_archive_url(&install.pack, &install.release)
+                            .ok(),
+                        AtlAsset::ServerFile(path) => install
+                            .source
+                            .file_url(path)
+                            .ok()
+                            .or_else(|| install.source.base_url().join(path).ok()),
+                        AtlAsset::DirectFile(raw) => install
+                            .source
+                            .direct_url(raw)
+                            .ok()
+                            .or_else(|| reqwest::Url::parse(raw).ok()),
+                    }
+                };
+                store.install_atlauncher_pack_with_progress(
                     &install.pack,
                     &install.release,
                     &install.manifest,
@@ -653,17 +779,29 @@ impl Launcher {
                         manual_files: &install.manual_files,
                         skipped_browser: &skipped,
                         cancelled: Some(&cancelled),
-                        on_progress: Some(&|done, total| progress.set(done as u64, total as u64)),
+                        on_progress: None,
                     },
-                    |asset| {
+                    Some(&progress),
+                    resolve_display_url,
+                    |asset, stage_dir, expected_size, expected_hash, step, worker_cancel| {
+                        let fallback_url = resolve_display_url(asset);
                         let url = match asset {
                             AtlAsset::ConfigArchive => install
                                 .source
                                 .config_archive_url(&install.pack, &install.release),
                             AtlAsset::ServerFile(path) => install.source.file_url(path),
                             AtlAsset::DirectFile(url) => install.source.direct_url(url),
-                        }?;
-                        fetch_atlauncher_asset(url, &install.source, Some(&cancelled))
+                        }
+                        .map_err(|err| TransferError::from_anyhow(fallback_url.as_ref(), err))?;
+                        download_atlauncher_asset_for_job(
+                            url,
+                            &install.source,
+                            stage_dir,
+                            expected_size,
+                            expected_hash,
+                            worker_cancel,
+                            Some(step),
+                        )
                     },
                 )
             });
@@ -681,6 +819,13 @@ impl Launcher {
         icon: Option<String>,
     ) {
         let icons_dir = self.icons_dir();
+        let (_progress, progress_state, cancelled) = new_progress_state(
+            ctx,
+            progress_title(&name),
+            "Importing instance...",
+            false,
+            false,
+        );
         self.modpack_install = Some(PackInstall {
             target: InstallTarget {
                 name: name.clone(),
@@ -691,8 +836,8 @@ impl Launcher {
                 trusted_source: true,
                 update: None,
             },
-            cancelled: Arc::default(),
-            progress: Arc::default(),
+            cancelled,
+            progress: progress_state,
             stage: InstallStage::InspectingLocal,
         });
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
@@ -724,10 +869,17 @@ impl Launcher {
             trusted_source: false,
             update: None,
         };
+        let (_progress, progress_state, cancelled) = new_progress_state(
+            ctx,
+            progress_title(&target.name),
+            "Importing instance...",
+            false,
+            false,
+        );
         self.modpack_install = Some(PackInstall {
             target: target.clone(),
-            cancelled: Arc::default(),
-            progress: Arc::default(),
+            cancelled,
+            progress: progress_state,
             stage: InstallStage::InspectingLocal,
         });
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
@@ -746,8 +898,13 @@ impl Launcher {
         version: &PackVersion,
     ) {
         let PackInstallSelection { name, group, icon, cached_icon } = selection;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Progress::default());
+        let (progress, progress_state, cancelled) = new_progress_state(
+            ctx,
+            progress_title(&name),
+            "Downloading modpack...",
+            true,
+            true,
+        );
         let icons_dir = self.icons_dir();
         let resolve_icon = icon.is_empty();
         let slug_or_id = project
@@ -778,16 +935,19 @@ impl Launcher {
         self.modpack_install = Some(PackInstall {
             target,
             cancelled: cancelled.clone(),
-            progress: progress.clone(),
+            progress: progress_state,
             stage: InstallStage::Downloading,
         });
         let archive = version.archive.clone();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                let pack = modrinth::download_pack_archive(&archive, &cancelled, |done, total| {
-                    progress.set(done, total);
-                })
+                let pack = modrinth::download_pack_archive_with_progress(
+                    &archive,
+                    &cancelled,
+                    Some(&progress),
+                    |_, _| {},
+                )
                 .with_context(|| format!("Download Modrinth archive {}", archive.filename))
                 .and_then(Store::prepare_mrpack_file)?;
                 let suggested_icon = if resolve_icon && !cancelled.load(Ordering::Relaxed) {
@@ -838,21 +998,29 @@ impl Launcher {
             trusted_source: true,
             update: None,
         };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Progress::default());
+        let (progress, progress_state, cancelled) = new_progress_state(
+            ctx,
+            progress_title(&target.name),
+            "Downloading modpack...",
+            true,
+            true,
+        );
         self.modpack_install = Some(PackInstall {
             target,
             cancelled: cancelled.clone(),
-            progress: progress.clone(),
+            progress: progress_state,
             stage: InstallStage::Downloading,
         });
         let archive = version.archive.clone();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                let pack = curseforge::download_file(&archive, &cancelled, |done, total| {
-                    progress.set(done, total);
-                })
+                let pack = curseforge::download_file_with_progress(
+                    &archive,
+                    &cancelled,
+                    Some(&progress),
+                    |_, _| {},
+                )
                 .and_then(Store::prepare_flame_pack_file)?;
                 let suggested_icon = if resolve_icon && !cancelled.load(Ordering::Relaxed) {
                     resolve_pack_icon(&icons_dir, &icon_key, cached_icon.as_deref(), || {
@@ -877,9 +1045,8 @@ impl Launcher {
         let Some(mut job) = self.modpack_install.take() else {
             return;
         };
-        if job.cancelled.load(Ordering::Relaxed)
-            && !matches!(&result, Ok(PreparedArchive::Imported(_)))
-        {
+        if job.is_cancelled() && !matches!(&result, Ok(PreparedArchive::Imported(_))) {
+            job.progress.progress.finish();
             self.flash = "Modpack installation cancelled.".into();
             return;
         }
@@ -890,7 +1057,7 @@ impl Launcher {
                 {
                     job.target.icon = icon;
                 }
-                job.stage = InstallStage::ReviewingAtLauncher(review);
+                job.enter_interactive(InstallStage::ReviewingAtLauncher(review));
                 self.modpack_install = Some(job);
             }
             Ok(PreparedArchive::Ftb(install)) => {
@@ -900,7 +1067,7 @@ impl Launcher {
                     .any(|file| file.download_url.is_none())
                 {
                     let manual = self.manual_acquisition(&install.resolved);
-                    job.stage = InstallStage::AcquiringFtb(install, manual);
+                    job.enter_interactive(InstallStage::AcquiringFtb(install, manual));
                     self.modpack_install = Some(job);
                 } else {
                     self.install_ftb(ctx, job, install, BTreeMap::new());
@@ -910,6 +1077,7 @@ impl Launcher {
                 self.install_technic(ctx, job, install);
             }
             Ok(PreparedArchive::Imported(instance)) => {
+                job.progress.progress.finish();
                 self.reload();
                 self.select(instance.id);
                 self.flash = format!("Imported {}.", instance.name);
@@ -932,11 +1100,11 @@ impl Launcher {
                     return;
                 }
                 let optional_selected = vec![false; pack.optional_files().len()];
-                job.stage = InstallStage::Selecting {
+                job.enter_interactive(InstallStage::Selecting {
                     pack,
                     optional_selected,
                     needs_approval,
-                };
+                });
                 self.modpack_install = Some(job);
             }
             Ok(PreparedArchive::CurseForge(pack, suggested_icon)) => {
@@ -948,6 +1116,7 @@ impl Launcher {
                 self.resolve_curseforge(ctx, job, pack);
             }
             Err(error) => {
+                job.progress.progress.finish();
                 self.flash = "Instance import failed.".into();
                 self.show_error(error);
             }
@@ -962,10 +1131,15 @@ impl Launcher {
         enabled_optional: Vec<String>,
         approved: bool,
     ) {
+        let initial_status = if job.target.update.is_some() {
+            "Preparing Modrinth pack update..."
+        } else {
+            "Installing Modrinth pack..."
+        };
+        let progress = job.reset_progress(ctx, initial_status, true, true);
         job.stage = InstallStage::Installing;
-        job.progress.set(0, 0);
         let target = job.target.clone();
-        let (cancelled, progress) = (job.cancelled.clone(), job.progress.clone());
+        let cancelled = job.cancelled.clone();
         self.modpack_install = Some(job);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
@@ -983,10 +1157,9 @@ impl Launcher {
                         }),
                         _ => None,
                     };
-                    let on_progress = |done, total| progress.set(done as u64, total as u64);
                     let allow_untrusted = approved || target.trusted_source;
                     if let Some(update) = &target.update {
-                        return store.update_mrpack(
+                        return store.update_mrpack_with_progress(
                             &update.instance,
                             pack,
                             MrpackUpdateOptions {
@@ -997,11 +1170,12 @@ impl Launcher {
                                 keep_saves: update.keep_saves,
                                 allow_missing_index: update.allow_missing_index,
                                 cancelled: Some(&cancelled),
-                                on_progress: Some(&on_progress),
+                                on_progress: None,
                             },
+                            Some(&progress),
                         );
                     }
-                    store.install_mrpack(
+                    store.install_mrpack_with_progress(
                         pack,
                         MrpackInstallOptions {
                             name: Some(&target.name),
@@ -1011,8 +1185,9 @@ impl Launcher {
                             enabled_optional: &enabled_optional,
                             allow_untrusted,
                             cancelled: Some(&cancelled),
-                            on_progress: Some(&on_progress),
+                            on_progress: None,
                         },
+                        Some(&progress),
                     )
                 })
             });
@@ -1025,8 +1200,8 @@ impl Launcher {
         if job.target.name.is_empty() {
             job.target.name = pack.manifest.name.clone();
         }
+        let _progress = job.reset_progress(ctx, "Resolving CurseForge files...", true, true);
         job.stage = InstallStage::ResolvingCurseForge;
-        job.progress.set(0, 0);
         let cancelled = job.cancelled.clone();
         self.modpack_install = Some(job);
         if pack.manifest.files.is_empty() {
@@ -1055,7 +1230,8 @@ impl Launcher {
         let Some(mut job) = self.modpack_install.take() else {
             return;
         };
-        if job.cancelled.load(Ordering::Relaxed) {
+        if job.is_cancelled() {
+            job.progress.progress.finish();
             self.flash = "Modpack installation cancelled.".into();
             return;
         }
@@ -1075,13 +1251,14 @@ impl Launcher {
                     enabled_optional: Default::default(),
                 };
                 if needs_review {
-                    job.stage = InstallStage::ReviewingCurseForge(review);
+                    job.enter_interactive(InstallStage::ReviewingCurseForge(review));
                     self.modpack_install = Some(job);
                 } else {
                     self.continue_curseforge(ctx, job, review);
                 }
             }
             Err(error) => {
+                job.progress.progress.finish();
                 self.flash = "Modpack installation failed.".into();
                 self.show_error(error.context("Unable to resolve CurseForge file IDs"));
             }
@@ -1106,7 +1283,7 @@ impl Launcher {
     fn continue_curseforge(&mut self, ctx: &Context, mut job: PackInstall, review: FlameReview) {
         if review.has_blocked_files() {
             let manual = self.manual_acquisition(&review.files);
-            job.stage = InstallStage::AcquiringCurseForge(review, manual);
+            job.enter_interactive(InstallStage::AcquiringCurseForge(review, manual));
             self.modpack_install = Some(job);
         } else {
             self.install_curseforge(ctx, job, review, BTreeMap::new());
@@ -1126,10 +1303,10 @@ impl Launcher {
             .filter(|file| file.download_url.is_none() && !manual.contains_key(&file.file_id))
             .map(|file| file.file_id)
             .collect::<Vec<_>>();
+        let progress = job.reset_progress(ctx, "Downloading mods...", true, true);
         job.stage = InstallStage::Installing;
-        job.progress.set(0, 0);
         let target = job.target.clone();
-        let (cancelled, progress) = (job.cancelled.clone(), job.progress.clone());
+        let cancelled = job.cancelled.clone();
         self.modpack_install = Some(job);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
@@ -1140,11 +1317,8 @@ impl Launcher {
                         Some(ManagedOrigin::CurseForge(origin)) => Some(origin),
                         _ => None,
                     };
-                    let on_progress = |done, total| {
-                        progress.set(done as u64, total as u64);
-                    };
                     if let Some(update) = &target.update {
-                        return store.update_flame_pack(
+                        return store.update_flame_pack_with_progress(
                             &update.instance,
                             review.pack,
                             &review.files,
@@ -1156,12 +1330,20 @@ impl Launcher {
                                 allow_untrusted: true,
                                 keep_saves: update.keep_saves,
                                 cancelled: Some(&cancelled),
-                                on_progress: Some(&on_progress),
+                                on_progress: None,
                             },
-                            |file| curseforge::download_file(file, &cancelled, |_, _| {}),
+                            Some(&progress),
+                            |file, stage_dir, step, worker_cancel| {
+                                curseforge::download_file_for_job(
+                                    file,
+                                    stage_dir,
+                                    worker_cancel,
+                                    Some(step),
+                                )
+                            },
                         );
                     }
-                    store.install_flame_pack(
+                    store.install_flame_pack_with_progress(
                         review.pack,
                         &review.files,
                         FlameInstallOptions {
@@ -1174,9 +1356,17 @@ impl Launcher {
                             skipped_blocked: &skipped,
                             allow_untrusted: true,
                             cancelled: Some(&cancelled),
-                            on_progress: Some(&on_progress),
+                            on_progress: None,
                         },
-                        |file| curseforge::download_file(file, &cancelled, |_, _| {}),
+                        Some(&progress),
+                        |file, stage_dir, step, worker_cancel| {
+                            curseforge::download_file_for_job(
+                                file,
+                                stage_dir,
+                                worker_cancel,
+                                Some(step),
+                            )
+                        },
                     )
                 })
             });
@@ -1189,6 +1379,7 @@ impl Launcher {
         let Some(job) = self.modpack_install.take() else {
             return;
         };
+        job.progress.progress.finish();
         match result {
             Ok(instance) => {
                 self.reload();
@@ -1215,7 +1406,7 @@ impl Launcher {
                     self.flash = format!("Added {}.", instance.name);
                 }
             }
-            Err(_) if job.cancelled.load(Ordering::Relaxed) => {
+            Err(_) if job.is_cancelled() => {
                 self.flash = "Modpack installation cancelled.".into();
             }
             Err(error) => {
@@ -1225,10 +1416,89 @@ impl Launcher {
         }
     }
 
-    pub(super) fn show_modpack_install(&mut self, ctx: &Context) {
-        let Some(mut job) = self.modpack_install.take() else {
-            return;
+    #[cfg(test)]
+    pub(super) fn seed_modpack_progress_for_test(
+        &mut self,
+        ctx: &Context,
+        name: &str,
+        kind: InstallStageKindForTest,
+    ) {
+        let (status, show_abort, can_abort, stage) = match kind {
+            InstallStageKindForTest::InspectingLocal => {
+                ("Importing instance...", false, false, InstallStage::InspectingLocal)
+            }
+            InstallStageKindForTest::Downloading => {
+                ("Downloading modpack...", true, true, InstallStage::Downloading)
+            }
+            InstallStageKindForTest::ResolvingCurseForge => (
+                "Resolving CurseForge files...",
+                true,
+                true,
+                InstallStage::ResolvingCurseForge,
+            ),
+            InstallStageKindForTest::Installing => {
+                ("Installing modpack...", true, true, InstallStage::Installing)
+            }
         };
+        let (_progress, progress_state, cancelled) =
+            new_progress_state(ctx, progress_title(name), status, show_abort, can_abort);
+        self.modpack_install = Some(PackInstall {
+            target: InstallTarget {
+                name: name.to_owned(),
+                group: String::new(),
+                icon: String::new(),
+                icons_dir: None,
+                origin: None,
+                trusted_source: true,
+                update: None,
+            },
+            cancelled,
+            progress: progress_state,
+            stage,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn show_modpack_install(&mut self, ctx: &Context) {
+        let _ = self.show_modpack_install_layered(
+            ctx,
+            self.active_progress.is_none(),
+            self.active_progress.is_some(),
+        );
+    }
+
+    pub(super) fn show_modpack_install_layered(
+        &mut self,
+        ctx: &Context,
+        allow_error_host: bool,
+        background_disabled: bool,
+    ) -> bool {
+        let Some(mut job) = self.modpack_install.take() else {
+            return false;
+        };
+        let detach = self.preferences.detach_dialogs;
+        let app_icon = self.artwork.app_window_icon();
+
+        if job.is_progress_stage() {
+            let mut error_shown = false;
+            show_progress_dialog(
+                ctx,
+                &mut job.progress,
+                detach,
+                allow_error_host && !background_disabled,
+                app_icon,
+                |vp_ctx| {
+                    if self.error.is_some() {
+                        self.show_error_dialog(vp_ctx);
+                        error_shown = true;
+                    }
+                },
+            );
+            self.modpack_install = Some(job);
+            return error_shown;
+        }
+
+        let disabled = background_disabled || self.active_progress.is_some() || self.error.is_some();
         if let InstallStage::ConfirmRemote(url, msg_state) = &mut job.stage {
             let spec = super::MessageBoxSpec::question(
                 "confirm_remote_import",
@@ -1247,13 +1517,64 @@ impl Launcher {
                 super::MessageButton::cancel(),
             ])
             .with_default("download");
-            match super::show_embedded_message_modal(
-                ctx,
-                &mut self.artwork,
-                &self.store.root,
-                &spec,
-                msg_state,
-            ) {
+            let mut result = super::MessageBoxResult::Pending;
+            let mut error_shown = false;
+            if detach {
+                let vp_id = egui::ViewportId::from_hash_of(spec.id);
+                let title = super::message_viewport_title(&spec.title);
+                let size = super::detached_message_box_size(ctx, &spec, msg_state);
+                let mut builder = egui::ViewportBuilder::default()
+                    .with_title(&title)
+                    .with_inner_size([size.x, size.y])
+                    .with_resizable(false);
+                if let Some(icon) = app_icon {
+                    builder = builder.with_icon(icon);
+                }
+                ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+                    let close_requested = vp_ctx.input(|i| i.viewport().close_requested());
+                    if close_requested
+                        && self.should_close_detached_dialog(
+                            vp_ctx,
+                            allow_error_host,
+                            background_disabled,
+                        )
+                    {
+                        result = super::escape_result_for_spec(&spec);
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
+                    }
+                    let style = vp_ctx.style();
+                    let fill = style.visuals.window_fill;
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::central_panel(&style)
+                                .fill(fill)
+                                .inner_margin(egui::Margin::symmetric(16, 14)),
+                        )
+                        .show(vp_ctx, |ui| {
+                            if disabled {
+                                ui.disable();
+                            }
+                            result = super::show_message_box_contents(ui, &spec, msg_state);
+                        });
+                    if result != super::MessageBoxResult::Pending {
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else if allow_error_host && self.error.is_some() {
+                        error_shown = true;
+                        self.show_error_dialog(vp_ctx);
+                    }
+                });
+            } else {
+                result = super::show_embedded_message_modal_with_enabled(
+                    ctx,
+                    &mut self.artwork,
+                    &self.store.root,
+                    &spec,
+                    msg_state,
+                    !disabled,
+                );
+            }
+            match result {
                 super::MessageBoxResult::Pending => {
                     self.modpack_install = Some(job);
                 }
@@ -1265,98 +1586,128 @@ impl Launcher {
                     }
                 }
                 super::MessageBoxResult::Triggered(_) | super::MessageBoxResult::Closed => {
+                    job.progress.progress.finish();
                     self.flash = "Modpack installation cancelled.".into();
                 }
             }
-            return;
+            return error_shown;
         }
-        let modal = egui::Modal::new(egui::Id::new("modpack_install")).show(ctx, |ui| {
-            ui.set_width((ctx.screen_rect().width() - 56.0).clamp(150.0, 440.0));
-            ui.heading(&job.target.name);
-            match &mut job.stage {
-                InstallStage::ConfirmRemote(..) => unreachable!("handled above"),
-                InstallStage::Selecting { pack, optional_selected, needs_approval } => {
-                    if *needs_approval {
-                        ui.horizontal_top(|ui| {
-                            super::message_box::paint_status_icon(
-                                ui,
-                                super::MessageBoxIcon::Warning,
-                                36.0,
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    "This pack contains files from outside the Modrinth CDN or files bundled in its overrides.",
-                                )
-                                .wrap(),
-                            );
-                        });
-                        ui.add_space(6.0);
-                    }
-                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                        if *needs_approval {
-                            for path in pack.untrusted_files() {
-                                ui.label(path);
-                            }
-                        }
-                        if !optional_selected.is_empty() {
-                            ui.label("Select optional mods to enable.");
-                        }
-                        for (path, selected) in pack.optional_files().iter().zip(optional_selected) {
-                            ui.checkbox(selected, path);
-                        }
-                    });
-                    let confirm_label = if *needs_approval { "Trust and install" } else { "Install" };
-                    dialog_buttons(ui, |ui| (ui.button(confirm_label).clicked(), ui.button("Cancel").clicked()))
-                }
-                InstallStage::ReviewingCurseForge(review) => review.show(ui),
-                InstallStage::AcquiringCurseForge(_, manual) | InstallStage::AcquiringFtb(_, manual) => {
-                    manual.show(ui, &self.tx, &job.cancelled)
-                }
-                InstallStage::ReviewingAtLauncher(review) => review.show(
-                    ui,
-                    &self.tx,
-                    &job.cancelled,
-                    &self.configured_folder(&self.preferences.downloads_folder, "downloads"),
-                    &self.configured_folder(&self.preferences.mods_folder, "mods"),
-                ),
-                InstallStage::InspectingLocal => {
-                    ui.label("Importing instance…");
-                    ui.spinner();
-                    (false, false)
-                }
-                stage => {
-                    let cancelling = job.cancelled.load(Ordering::Relaxed);
-                    ui.label(if cancelling {
-                        "Cancelling…"
-                    } else {
-                        match stage {
-                            InstallStage::Downloading => "Downloading modpack…",
-                            InstallStage::ResolvingCurseForge => "Resolving CurseForge files…",
-                            _ => "Installing modpack…",
-                        }
-                    });
-                    let (done, total) = job.progress.counts();
-                    if total == 0 {
-                        ui.spinner();
-                    } else {
-                        ui.add(egui::ProgressBar::new(done as f32 / total as f32).show_percentage());
-                    }
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                    let cancel = dialog_buttons(ui, |ui| {
-                        ui.add_enabled(!cancelling, egui::Button::new("Cancel")).clicked()
-                    });
-                    (false, cancel)
-                }
-            }
-        });
 
-        let (confirm, cancel) = modal.inner;
-        if cancel || super::dialog_escape(ctx, &modal) {
+        let downloads_dir = self.configured_folder(&self.preferences.downloads_folder, "downloads");
+        let mods_dir = self.configured_folder(&self.preferences.mods_folder, "mods");
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut error_shown = false;
+
+        if detach {
+            let vp_id = egui::ViewportId::from_hash_of("modpack-install-dialog");
+            let raw_title = if job.target.name.trim().is_empty() {
+                "Install Modpack"
+            } else {
+                job.target.name.as_str()
+            };
+            let title = super::message_viewport_title(raw_title);
+            let mut builder = egui::ViewportBuilder::default()
+                .with_title(&title)
+                .with_inner_size([520.0, 420.0])
+                .with_min_inner_size([380.0, 260.0])
+                .with_resizable(true);
+            if let Some(icon) = app_icon {
+                builder = builder.with_icon(icon);
+            }
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+                let close_requested = vp_ctx.input(|i| i.viewport().close_requested());
+                if close_requested
+                    && self.should_close_detached_dialog(
+                        vp_ctx,
+                        allow_error_host,
+                        background_disabled,
+                    )
+                {
+                    cancel = true;
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                if !close_requested
+                    && !disabled
+                    && !vp_ctx.memory(|m| m.any_popup_open() || m.top_modal_layer().is_some())
+                    && vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    cancel = true;
+                }
+                let style = vp_ctx.style();
+                let fill = style.visuals.window_fill;
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(&style)
+                            .fill(fill)
+                            .inner_margin(egui::Margin {
+                                left: 16,
+                                right: 16,
+                                top: 12,
+                                bottom: 14,
+                            }),
+                    )
+                    .show(vp_ctx, |ui| {
+                        if disabled {
+                            ui.disable();
+                        }
+                        let (c, k) = show_interactive_modpack_contents(
+                            ui,
+                            &job.target.name,
+                            &mut job.stage,
+                            &self.tx,
+                            &job.cancelled,
+                            &downloads_dir,
+                            &mods_dir,
+                        );
+                        if !disabled {
+                            confirm |= c;
+                            cancel |= k;
+                        }
+                    });
+                if cancel {
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if !confirm && allow_error_host && self.error.is_some() {
+                    error_shown = true;
+                    self.show_error_dialog(vp_ctx);
+                }
+            });
+        } else {
+            let modal_id = egui::Id::new("modpack_install");
+            let modal = super::widgets::show_modal_with_enabled(
+                ctx,
+                modal_id,
+                egui::Modal::default_area(modal_id).interactable(!disabled),
+                None,
+                None,
+                !disabled,
+                |ui| {
+                    if disabled {
+                        ui.disable();
+                    }
+                    ui.set_width((ctx.screen_rect().width() - 56.0).clamp(150.0, 440.0));
+                    show_interactive_modpack_contents(
+                        ui,
+                        &job.target.name,
+                        &mut job.stage,
+                        &self.tx,
+                        &job.cancelled,
+                        &downloads_dir,
+                        &mods_dir,
+                    )
+                },
+            );
+            confirm = modal.inner.0;
+            cancel = !disabled && (modal.inner.1 || super::dialog_escape(ctx, &modal));
+        }
+
+        if !disabled && cancel {
             if job.request_close() {
                 self.flash = "Modpack installation cancelled.".into();
-                return;
+                return error_shown;
             }
-        } else if confirm {
+        } else if !disabled && confirm {
             match std::mem::replace(&mut job.stage, InstallStage::Installing) {
                 InstallStage::Selecting {
                     pack,
@@ -1371,28 +1722,29 @@ impl Launcher {
                         .map(|(path, _)| path.clone())
                         .collect();
                     self.install_modrinth(ctx, job, pack, enabled, needs_approval);
-                    return;
+                    return error_shown;
                 }
                 InstallStage::ReviewingCurseForge(review) => {
                     self.continue_curseforge(ctx, job, review);
-                    return;
+                    return error_shown;
                 }
                 InstallStage::AcquiringCurseForge(review, manual) => {
                     self.install_curseforge(ctx, job, review, manual.found);
-                    return;
+                    return error_shown;
                 }
                 InstallStage::AcquiringFtb(install, manual) => {
                     self.install_ftb(ctx, job, install, manual.found);
-                    return;
+                    return error_shown;
                 }
                 InstallStage::ReviewingAtLauncher(review) => {
                     self.install_atlauncher(ctx, job, review.install);
-                    return;
+                    return error_shown;
                 }
                 other => job.stage = other,
             }
         }
         self.modpack_install = Some(job);
+        error_shown
     }
 
     pub(super) fn confirm_remote_import(
@@ -1402,6 +1754,10 @@ impl Launcher {
         group: String,
         icon: String,
     ) {
+        let progress = TaskProgress::noop();
+        progress.finish();
+        let cancelled = progress.cancelled_arc();
+        let progress_state = ProgressDialogUiState::new(progress);
         self.modpack_install = Some(PackInstall {
             target: InstallTarget {
                 name,
@@ -1412,26 +1768,35 @@ impl Launcher {
                 trusted_source: false,
                 update: None,
             },
-            cancelled: Arc::default(),
-            progress: Arc::default(),
+            cancelled,
+            progress: progress_state,
             stage: InstallStage::ConfirmRemote(url, super::MessageBoxState::default()),
         });
     }
 
     fn download_remote_import(&mut self, ctx: &Context, mut job: PackInstall, url: reqwest::Url) {
+        let progress = job.reset_progress(ctx, "Downloading modpack...", true, true);
         let cancelled = job.cancelled.clone();
-        let progress = job.progress.clone();
         let target = job.target.clone();
         job.stage = InstallStage::Downloading;
         self.modpack_install = Some(job);
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                archive_input::download_remote(&url, &cancelled, |done, total| {
-                    progress.set(done, total)
-                })
+                archive_input::download_remote_with_progress(
+                    &url,
+                    &cancelled,
+                    Some(&progress),
+                    |_, _| {},
+                )
                 .and_then(|file| {
-                    anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
+                    anyhow::ensure!(
+                        !cancelled.load(Ordering::Relaxed) && !progress.is_cancelled(),
+                        "Cancelled"
+                    );
+                    progress.set_status("Preparing modpack archive...");
+                    progress.set_details("");
+                    progress.set_progress(0, None);
                     prepare_archive(file.path(), root, &target, Some(&cancelled))
                 })
             });
@@ -1450,8 +1815,13 @@ impl Launcher {
         icon: String,
     ) {
         let client = self.curseforge_client();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Progress::default());
+        let (progress, progress_state, cancelled) = new_progress_state(
+            ctx,
+            progress_title(&name),
+            "Downloading modpack...",
+            true,
+            true,
+        );
         let icons_dir = self.icons_dir();
         let fetch_icon = icon.is_empty();
         self.modpack_install = Some(PackInstall {
@@ -1468,7 +1838,7 @@ impl Launcher {
                 update: None,
             },
             cancelled: cancelled.clone(),
-            progress: progress.clone(),
+            progress: progress_state,
             stage: InstallStage::Downloading,
         });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -1480,9 +1850,12 @@ impl Launcher {
                     archive.download_url.is_some(),
                     "This modpack is blocked for third-party launchers. Download it through CurseForge and import the local archive."
                 );
-                let file = curseforge::download_file(&archive, &cancelled, |done, total| {
-                    progress.set(done, total);
-                })?;
+                let file = curseforge::download_file_with_progress(
+                    &archive,
+                    &cancelled,
+                    Some(&progress),
+                    |_, _| {},
+                )?;
                 let pack = Store::prepare_flame_pack_file(file)?;
                 let suggested_icon = if fetch_icon && !cancelled.load(Ordering::Relaxed) {
                     client.pack_details(project_id).ok().and_then(|details| {
@@ -1537,28 +1910,38 @@ impl Launcher {
                 allow_missing_index,
             }),
         };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Progress::default());
+        let (progress, progress_state, cancelled) = new_progress_state(
+            ctx,
+            progress_title(&target.name),
+            "Downloading modpack...",
+            true,
+            true,
+        );
         self.modpack_install = Some(PackInstall {
             target,
             cancelled: cancelled.clone(),
-            progress: progress.clone(),
+            progress: progress_state,
             stage: InstallStage::Downloading,
         });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            let result = super::run_guarded(|| {
-                let report = |done, total| progress.set(done, total);
-                match source {
-                    ModrinthUpdateSource::File(path) => Store::prepare_mrpack(&path),
-                    ModrinthUpdateSource::Url(url) => {
-                        archive_input::download_remote(&url, &cancelled, report)
-                            .and_then(|file| Store::prepare_mrpack_file(file.into_file()))
-                    }
-                    ModrinthUpdateSource::Release { archive, .. } => {
-                        modrinth::download_pack_archive(&archive, &cancelled, report)
-                            .and_then(Store::prepare_mrpack_file)
-                    }
+            let result = super::run_guarded(|| match source {
+                ModrinthUpdateSource::File(path) => Store::prepare_mrpack(&path),
+                ModrinthUpdateSource::Url(url) => archive_input::download_remote_with_progress(
+                    &url,
+                    &cancelled,
+                    Some(&progress),
+                    |_, _| {},
+                )
+                .and_then(|file| Store::prepare_mrpack_file(file.into_file())),
+                ModrinthUpdateSource::Release { archive, .. } => {
+                    modrinth::download_pack_archive_with_progress(
+                        &archive,
+                        &cancelled,
+                        Some(&progress),
+                        |_, _| {},
+                    )
+                    .and_then(Store::prepare_mrpack_file)
                 }
             });
             let _ = tx.send(Event::ModpackPrepared(
@@ -1600,31 +1983,46 @@ impl Launcher {
                 allow_missing_index: true,
             }),
         };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Progress::default());
+        let (progress, progress_state, cancelled) = new_progress_state(
+            ctx,
+            progress_title(&target.name),
+            "Downloading modpack...",
+            true,
+            true,
+        );
         self.modpack_install = Some(PackInstall {
             target,
             cancelled: cancelled.clone(),
-            progress: progress.clone(),
+            progress: progress_state,
             stage: InstallStage::Downloading,
         });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            let result = super::run_guarded(|| {
-                let report = |done, total| progress.set(done, total);
-                match source {
-                    FlameUpdateSource::File(path) => Store::prepare_flame_pack(&path),
-                    FlameUpdateSource::Url(url) => archive_input::download_remote(&url, &cancelled, report)
-                        .and_then(|file| Store::prepare_flame_pack_file(file.into_file())),
-                    FlameUpdateSource::Release { project_id, file_id } => {
-                        let archive = client?.pack_archive(project_id, file_id)?;
-                        anyhow::ensure!(
-                            archive.download_url.is_some(),
-                            "This modpack is blocked for third-party launchers. Download it through CurseForge and import via Update From File."
-                        );
-                        let file = curseforge::download_file(&archive, &cancelled, report)?;
-                        Store::prepare_flame_pack_file(file)
-                    }
+            let result = super::run_guarded(|| match source {
+                FlameUpdateSource::File(path) => Store::prepare_flame_pack(&path),
+                FlameUpdateSource::Url(url) => archive_input::download_remote_with_progress(
+                    &url,
+                    &cancelled,
+                    Some(&progress),
+                    |_, _| {},
+                )
+                .and_then(|file| Store::prepare_flame_pack_file(file.into_file())),
+                FlameUpdateSource::Release {
+                    project_id,
+                    file_id,
+                } => {
+                    let archive = client?.pack_archive(project_id, file_id)?;
+                    anyhow::ensure!(
+                        archive.download_url.is_some(),
+                        "This modpack is blocked for third-party launchers. Download it through CurseForge and import via Update From File."
+                    );
+                    let file = curseforge::download_file_with_progress(
+                        &archive,
+                        &cancelled,
+                        Some(&progress),
+                        |_, _| {},
+                    )?;
+                    Store::prepare_flame_pack_file(file)
                 }
             });
             let _ = tx.send(Event::ModpackPrepared(
@@ -1632,6 +2030,77 @@ impl Launcher {
             ));
             ctx.request_repaint();
         });
+    }
+}
+
+fn show_interactive_modpack_contents(
+    ui: &mut egui::Ui,
+    title: &str,
+    stage: &mut InstallStage,
+    tx: &std::sync::mpsc::Sender<Event>,
+    cancelled: &Arc<AtomicBool>,
+    downloads_dir: &std::path::Path,
+    mods_dir: &std::path::Path,
+) -> (bool, bool) {
+    ui.heading(title);
+    match stage {
+        InstallStage::Selecting {
+            pack,
+            optional_selected,
+            needs_approval,
+        } => {
+            if *needs_approval {
+                ui.horizontal_top(|ui| {
+                    super::message_box::paint_status_icon(
+                        ui,
+                        super::MessageBoxIcon::Warning,
+                        36.0,
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            "This pack contains files from outside the Modrinth CDN or files bundled in its overrides.",
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(6.0);
+            }
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    if *needs_approval {
+                        for path in pack.untrusted_files() {
+                            ui.label(path);
+                        }
+                    }
+                    if !optional_selected.is_empty() {
+                        ui.label("Select optional mods to enable.");
+                    }
+                    for (path, selected) in pack.optional_files().iter().zip(optional_selected) {
+                        ui.checkbox(selected, path);
+                    }
+                });
+            let confirm_label = if *needs_approval {
+                "Trust and install"
+            } else {
+                "Install"
+            };
+            dialog_buttons(ui, |ui| {
+                (ui.button(confirm_label).clicked(), ui.button("Cancel").clicked())
+            })
+        }
+        InstallStage::ReviewingCurseForge(review) => review.show(ui),
+        InstallStage::AcquiringCurseForge(_, manual) | InstallStage::AcquiringFtb(_, manual) => {
+            manual.show(ui, tx, cancelled)
+        }
+        InstallStage::ReviewingAtLauncher(review) => {
+            review.show(ui, tx, cancelled, downloads_dir, mods_dir)
+        }
+        InstallStage::ConfirmRemote(..)
+        | InstallStage::InspectingLocal
+        | InstallStage::Downloading
+        | InstallStage::ResolvingCurseForge
+        | InstallStage::Installing => unreachable!("progress stage handled before interactive modal"),
     }
 }
 

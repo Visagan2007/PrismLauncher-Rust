@@ -9,11 +9,18 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+use crate::system::http::{self, DigestKind, DownloadJobOptions, ExpectedHash, TransferError};
+use crate::system::progress::{
+    BatchProgressThrottle, TaskProgress, TaskStepHandle, truncate_url_human_friendly,
+};
 
 mod update;
 pub use update::MrpackUpdateOptions;
@@ -140,13 +147,24 @@ impl Store {
         Ok(files)
     }
 
+    #[cfg(test)]
     pub fn export_mrpack(
         &self,
         instance: &Instance,
         destination: &Path,
         options: MrpackExportOptions<'_>,
     ) -> Result<()> {
-        check_cancelled(options.cancelled)?;
+        self.export_mrpack_with_progress(instance, destination, options, None)
+    }
+
+    pub fn export_mrpack_with_progress(
+        &self,
+        instance: &Instance,
+        destination: &Path,
+        options: MrpackExportOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+    ) -> Result<()> {
+        check_cancelled_with_progress(options.cancelled, progress)?;
         let name = if options.name.is_empty() {
             &instance.name
         } else {
@@ -155,6 +173,7 @@ impl Store {
         validate_label("Modrinth pack name", name)?;
         validate_label("Modrinth pack version", options.version)?;
         let _lock = self.lock()?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         let source = self.checked_instance(instance)?;
         let game = instance.checked_game_dir()?.canonicalize()?;
         let parent = destination
@@ -171,11 +190,17 @@ impl Store {
             "Export outside the instance folder"
         );
 
+        if let Some(p) = progress {
+            p.set_details("");
+            p.set_progress(0, None);
+            p.set_status("Searching for files...");
+        }
         let dependencies = export_dependencies(&source)?;
         let references = export_references(&source)?;
         let mut files = BTreeMap::new();
         let mut unique = BTreeSet::new();
         for relative in options.included_files {
+            check_cancelled_with_progress(options.cancelled, progress)?;
             let name = export_path_name(relative)?;
             let path = name.split('/').collect::<PathBuf>();
             ensure!(
@@ -188,16 +213,23 @@ impl Store {
             );
             files.insert(name, path);
         }
+        check_cancelled_with_progress(options.cancelled, progress)?;
 
         let mut manifest_files = Vec::new();
         let mut overrides = Vec::new();
         let mut referenced_paths = BTreeSet::new();
         let total = files.len();
-        if let Some(progress) = options.on_progress {
-            progress(0, total);
+        if let Some(p) = progress {
+            p.set_status("Finding file hashes...");
+            p.set_progress(0, Some(total as u64));
+            p.set_details(format!("0 out of {total} complete"));
         }
-        for (name, relative) in files {
-            check_cancelled(options.cancelled)?;
+        if let Some(cb) = options.on_progress {
+            cb(0, total);
+        }
+        let mut hash_throttle = BatchProgressThrottle::new(total as u64, 0);
+        for (idx, (name, relative)) in files.into_iter().enumerate() {
+            check_cancelled_with_progress(options.cancelled, progress)?;
             let mut file = open_export_file(&game, &relative)?;
             let candidate = if !references.is_empty() && is_export_resource(&name) {
                 export_reference(
@@ -206,6 +238,7 @@ impl Store {
                     &name,
                     options.optional_files,
                     options.cancelled,
+                    progress,
                 )?
             } else {
                 None
@@ -216,11 +249,18 @@ impl Store {
                     "Modrinth export would give two downloads the path {path}"
                 );
                 manifest_files.push(entry);
-                if let Some(progress) = options.on_progress {
-                    progress(manifest_files.len(), total);
+                if let Some(cb) = options.on_progress {
+                    cb(manifest_files.len(), total);
                 }
             } else {
                 overrides.push((name, relative));
+            }
+            let scanned = idx + 1;
+            if let Some(p) = progress
+                && hash_throttle.should_emit_done(scanned as u64, total as u64, false)
+            {
+                p.set_progress(scanned as u64, Some(total as u64));
+                p.set_details(format!("{scanned} out of {total} complete"));
             }
         }
 
@@ -252,8 +292,23 @@ impl Store {
             archive.start_file(INDEX_NAME, compression)?;
             archive.write_all(&index)?;
             let packaged = total - overrides.len();
+            let override_total = overrides.len() as u64;
+            if let Some(p) = progress {
+                p.set_status("Adding files...");
+                p.set_progress(0, Some(override_total));
+                p.set_details(format!("0 out of {override_total} complete"));
+            }
+            let mut compress_throttle = BatchProgressThrottle::new(override_total, 0);
             for (count, (name, relative)) in overrides.into_iter().enumerate() {
-                check_cancelled(options.cancelled)?;
+                check_cancelled_with_progress(options.cancelled, progress)?;
+                let emitted_start = if let Some(p) = progress
+                    && compress_throttle.should_emit_start(count as u64, override_total)
+                {
+                    p.set_status(format!("Compressing: {name}"));
+                    true
+                } else {
+                    false
+                };
                 let file = open_export_file(&game, &relative)?;
                 let snapshot = file.metadata()?;
                 let precompressed = relative
@@ -274,18 +329,32 @@ impl Store {
                     &mut CancellableRead {
                         input: &file,
                         cancelled: options.cancelled,
+                        progress,
                     },
                     &mut archive,
                 )?;
+                check_cancelled_with_progress(options.cancelled, progress)?;
                 verify_export_snapshot(&file, &snapshot, copied, &name)?;
-                if let Some(progress) = options.on_progress {
-                    progress(packaged + count + 1, total);
+                let done_overrides = (count + 1) as u64;
+                if let Some(p) = progress
+                    && compress_throttle.should_emit_done(
+                        done_overrides,
+                        override_total,
+                        emitted_start,
+                    )
+                {
+                    p.set_progress(done_overrides, Some(override_total));
+                    p.set_details(format!("{done_overrides} out of {override_total} complete"));
+                }
+                if let Some(cb) = options.on_progress {
+                    cb(packaged + count + 1, total);
                 }
             }
+            check_cancelled_with_progress(options.cancelled, progress)?;
             archive.finish()?.flush()?;
         }
         output.as_file().sync_all()?;
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         output.persist_noclobber(destination)?;
         Ok(())
     }
@@ -388,10 +457,22 @@ impl Store {
 
     pub fn install_mrpack(
         &self,
-        mut pack: PreparedMrpack,
+        pack: PreparedMrpack,
         options: MrpackInstallOptions<'_>,
     ) -> Result<Instance> {
-        check_cancelled(options.cancelled)?;
+        self.install_mrpack_with_progress(pack, options, None)
+    }
+
+    pub(crate) fn install_mrpack_with_progress(
+        &self,
+        mut pack: PreparedMrpack,
+        options: MrpackInstallOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+    ) -> Result<Instance> {
+        check_cancelled_with_progress(options.cancelled, progress)?;
+        if let Some(prog) = progress {
+            prog.set_status("Installing Modrinth pack...");
+        }
         let name = options.name.unwrap_or(&pack.index.name);
         validate_label("Modrinth pack name", name)?;
         let (version, loader) = pack_dependencies(&pack.index.dependencies)?;
@@ -437,32 +518,66 @@ impl Store {
         fs::create_dir(&provenance)?;
         fs::write(provenance.join(INDEX_NAME), &pack.raw)?;
         for layer in ["overrides", "client-overrides"] {
-            if let Some(paths) =
-                apply_overrides(&mut pack.archive, &minecraft, layer, options.cancelled)?
-            {
+            if let Some(paths) = apply_overrides(
+                &mut pack.archive,
+                &minecraft,
+                layer,
+                options.cancelled,
+                progress,
+            )? {
                 fs::write(provenance.join(format!("{layer}.txt")), paths)?;
             }
         }
 
         let count = pack.downloads.len();
-        if let Some(progress) = options.on_progress {
-            progress(0, count);
+        if let Some(cb) = options.on_progress {
+            cb(0, count);
         }
         if count > 0 {
-            let client = download_client(options.allow_untrusted)?;
-            for (index, (item, path)) in pack.downloads.iter().zip(paths).enumerate() {
-                let target = minecraft.join(&path);
-                download(&client, &target, item, options.cancelled)?;
-                let _ = write_downloaded_pw_toml(&target, item);
-                if let Some(progress) = options.on_progress {
-                    progress(index + 1, count);
+            if let Some(prog) = progress {
+                let download_stage = self.stage()?;
+                let targets: Vec<(&Download, PathBuf)> = pack
+                    .downloads
+                    .iter()
+                    .zip(paths)
+                    .map(|(item, path)| (item, minecraft.join(path)))
+                    .collect();
+                let staged = download_mrpack_items_concurrently(
+                    download_stage.path(),
+                    &targets,
+                    0,
+                    count,
+                    options.allow_untrusted,
+                    prog,
+                    options.cancelled,
+                    options.on_progress,
+                )?;
+                prog.set_status("Finalizing Modrinth pack files...");
+                for ((item, target), temp_file) in targets.into_iter().zip(staged) {
+                    check_cancelled_with_progress(options.cancelled, progress)?;
+                    let parent = target
+                        .parent()
+                        .context("Download file has no parent directory")?;
+                    fs::create_dir_all(parent)?;
+                    temp_file.persist(&target)?;
+                    let _ = write_downloaded_pw_toml(&target, item);
+                }
+            } else {
+                let client = download_client(options.allow_untrusted)?;
+                for (index, (item, path)) in pack.downloads.iter().zip(paths).enumerate() {
+                    let target = minecraft.join(&path);
+                    download(&client, &target, item, options.cancelled)?;
+                    let _ = write_downloaded_pw_toml(&target, item);
+                    if let Some(cb) = options.on_progress {
+                        cb(index + 1, count);
+                    }
                 }
             }
         }
 
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         let _lock = self.lock()?;
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         self.commit(stage.path(), name, options.group)
     }
 }
@@ -568,6 +683,7 @@ fn export_reference(
     name: &str,
     optional_files: bool,
     cancelled: Option<&AtomicBool>,
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<Option<(String, Value)>> {
     let snapshot = file.metadata()?;
     let mut sha1 = Sha1::new();
@@ -575,7 +691,7 @@ fn export_reference(
     let mut size = 0;
     let mut buffer = [0; 32 * 1024];
     loop {
-        check_cancelled(cancelled)?;
+        check_cancelled_with_progress(cancelled, progress)?;
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -584,6 +700,7 @@ fn export_reference(
         sha512.update(&buffer[..count]);
         size += count as u64;
     }
+    check_cancelled_with_progress(cancelled, progress)?;
     verify_export_snapshot(file, &snapshot, size, name)?;
     let sha512 = format!("{:x}", sha512.finalize());
     let Some(reference) = references.get(&sha512) else {
@@ -900,6 +1017,7 @@ fn apply_overrides(
     game_dir: &Path,
     layer: &str,
     cancelled: Option<&AtomicBool>,
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<Option<String>> {
     const MAX_ENTRIES: usize = 50_000;
     const MAX_EXPANDED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -912,7 +1030,7 @@ fn apply_overrides(
     let mut present = false;
     let mut expanded_bytes = 0_u64;
     for index in 0..archive.len() {
-        check_cancelled(cancelled)?;
+        check_cancelled_with_progress(cancelled, progress)?;
         let raw_entry = archive.by_index_raw(index)?;
         let raw_name = raw_entry.name().replace('\\', "/");
         if raw_name.split('/').next() != Some(layer) {
@@ -955,6 +1073,7 @@ fn apply_overrides(
             &mut CancellableRead {
                 input: &mut entry,
                 cancelled,
+                progress,
             }
             .take(size.saturating_add(1)),
             &mut output,
@@ -982,9 +1101,7 @@ fn is_download_url(url: &Url) -> bool {
 }
 
 fn download_client(allow_untrusted: bool) -> Result<Client> {
-    Ok(crate::system::http::client_builder(
-        crate::system::http::configured_timeout().max(Duration::from_secs(300)),
-    )?
+    Ok(http::download_client_builder()?
     .redirect(Policy::custom(move |attempt| {
         let url = attempt.url();
         let downgrade = attempt
@@ -1122,6 +1239,7 @@ fn download(
                 CancellableRead {
                     input: response,
                     cancelled,
+                    progress: None,
                 },
                 &mut output,
                 item.size,
@@ -1185,6 +1303,7 @@ fn copy_verified(
 struct CancellableRead<'a, R> {
     input: R,
     cancelled: Option<&'a AtomicBool>,
+    progress: Option<&'a Arc<TaskProgress>>,
 }
 
 impl<R: Read> Read for CancellableRead<'_, R> {
@@ -1192,6 +1311,7 @@ impl<R: Read> Read for CancellableRead<'_, R> {
         if self
             .cancelled
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self.progress.is_some_and(|p| p.is_cancelled())
         {
             return Err(io::Error::other("Modrinth pack operation cancelled"));
         }
@@ -1207,6 +1327,212 @@ fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<()> {
     Ok(())
 }
 
+fn check_cancelled_with_progress(
+    cancelled: Option<&AtomicBool>,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<()> {
+    ensure!(
+        !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            && !progress.is_some_and(|p| p.is_cancelled()),
+        "Modrinth pack operation cancelled"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_mrpack_items_concurrently(
+    download_stage: &Path,
+    targets: &[(&Download, PathBuf)],
+    base_done: usize,
+    total_count: usize,
+    allow_untrusted: bool,
+    progress: &Arc<TaskProgress>,
+    cancelled: Option<&AtomicBool>,
+    on_progress: Option<&dyn Fn(usize, usize)>,
+) -> Result<Vec<TempPath>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = download_client(allow_untrusted)?;
+    let cancel_flag = cancelled.unwrap_or_else(|| progress.cancelled_flag());
+    let staged: Vec<Mutex<Option<TempPath>>> =
+        (0..targets.len()).map(|_| Mutex::new(None)).collect();
+    let slots: Vec<(&Download, &Mutex<Option<TempPath>>)> = targets
+        .iter()
+        .zip(staged.iter())
+        .map(|((item, _), slot)| (*item, slot))
+        .collect();
+    let completed = AtomicUsize::new(0);
+    progress.set_multi_step(true);
+    progress.set_status("Downloading mods...");
+
+    let run_job = |tx: Option<std::sync::mpsc::Sender<usize>>| -> Result<()> {
+        let _tx_guard = tx;
+        http::run_download_job(
+            &slots,
+            DownloadJobOptions::new("Download Modrinth pack files", true),
+            Some(progress),
+            cancel_flag,
+            |&(item, _)| item.urls.first().cloned(),
+            |&(item, slot), step, worker_cancel| {
+                let temp = download_mrpack_item_to_stage(
+                    &client,
+                    download_stage,
+                    item,
+                    step,
+                    worker_cancel,
+                    progress,
+                )?;
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(temp);
+                let done = base_done + completed.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(sender) = _tx_guard.as_ref() {
+                    let _ = sender.send(done);
+                }
+                Ok(())
+            },
+        )
+    };
+
+    if let Some(cb) = on_progress {
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let job_result = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || run_job(Some(tx)));
+            for done in rx {
+                cb(done, total_count);
+            }
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("Modrinth download worker panicked"))?
+        });
+        job_result?;
+    } else {
+        run_job(None)?;
+    }
+
+    staged
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .context("Missing staged Modrinth download")
+        })
+        .collect()
+}
+
+fn download_mrpack_item_to_stage(
+    client: &Client,
+    download_stage: &Path,
+    item: &Download,
+    step: &TaskStepHandle,
+    cancelled: &AtomicBool,
+    progress: &Arc<TaskProgress>,
+) -> std::result::Result<TempPath, TransferError> {
+    const MAX_MRPACK_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+    let is_cancelled = || cancelled.load(Ordering::Relaxed) || progress.is_cancelled();
+    let mut errors: Vec<TransferError> = Vec::with_capacity(item.urls.len());
+    for (attempt_idx, url) in item.urls.iter().enumerate() {
+        if is_cancelled() {
+            return Err(TransferError::cancelled(Some(url)));
+        }
+        if attempt_idx > 0 {
+            step.set_status(format!(
+                "Requesting {}",
+                truncate_url_human_friendly(url, 80, false)
+            ));
+        }
+        let attempt = (|| -> std::result::Result<TempPath, TransferError> {
+            let response = client
+                .get(url.clone())
+                .send()
+                .map_err(|err| TransferError::from_reqwest(Some(url), err))?;
+            let status = response.status();
+            if !status.is_success() {
+                let retry_after = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(http::parse_retry_after)
+                } else {
+                    None
+                };
+                return Err(TransferError::from_http_status(Some(url), status, retry_after));
+            }
+            if let (Some(expected), Some(size)) = (item.size, response.content_length())
+                && size != expected
+            {
+                return Err(TransferError::new(
+                    Some(url),
+                    format!("Expected {expected} bytes, server returned {size}"),
+                ));
+            }
+            let mut output = NamedTempFile::new_in(download_stage)
+                .map_err(|err| TransferError::from_anyhow(Some(url), err.into()))?;
+            http::stream_to_file(
+                response,
+                &mut output,
+                MAX_MRPACK_FILE_BYTES,
+                item.size,
+                Some(ExpectedHash {
+                    kind: DigestKind::Sha512,
+                    hex: &item.sha512,
+                }),
+                Some(cancelled),
+                Some(step),
+            )
+            .map_err(|err| TransferError::from_anyhow(Some(url), err))?;
+            if is_cancelled() {
+                return Err(TransferError::cancelled(Some(url)));
+            }
+            output
+                .flush()
+                .map_err(|err| TransferError::from_anyhow(Some(url), err.into()))?;
+            Ok(output.into_temp_path())
+        })();
+        match attempt {
+            Ok(file) => return Ok(file),
+            Err(err) => {
+                if err.is_cancelled || is_cancelled() {
+                    return Err(err);
+                }
+                errors.push(err);
+            }
+        }
+    }
+    if is_cancelled() {
+        return Err(TransferError::cancelled(item.urls.first()));
+    }
+    if errors.len() == 1 {
+        return Err(errors.pop().expect("single error"));
+    }
+    let summary = errors
+        .iter()
+        .map(|err| err.message.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let all_404 = !errors.is_empty() && errors.iter().all(|err| err.http_status == Some(404));
+    let http_status = if all_404 {
+        Some(404)
+    } else {
+        errors.last().and_then(|err| err.http_status)
+    };
+    let retry_after_secs = errors.iter().filter_map(|err| err.retry_after_secs).max();
+    let is_network_offline =
+        !errors.is_empty() && errors.iter().all(|err| err.is_network_offline);
+    Err(TransferError {
+        url_for_display: item
+            .urls
+            .first()
+            .map(TransferError::scrub_url)
+            .unwrap_or_default(),
+        message: format!("Could not download {} ({summary})", item.path),
+        http_status,
+        retry_after_secs,
+        is_network_offline,
+        is_cancelled: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1216,7 +1542,7 @@ mod tests {
         io::{BufRead, BufReader},
         net::TcpListener,
         thread,
-        time::Instant,
+        time::{Duration, Instant},
     };
     use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -1961,6 +2287,520 @@ mod tests {
         assert_eq!(
             scanned[0].meta.as_ref().map(|m| m.project_id.as_str()),
             Some("chests123")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn install_mrpack_with_progress_downloads_concurrently_and_handles_retry_and_abort()
+    -> Result<()> {
+        use crate::system::progress::{RetryDecision, TaskProgress, TaskStepState};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().join("launcher"))?;
+
+        let mod_a = b"concurrent-mod-a-payload";
+        let mod_b = b"concurrent-mod-b-payload";
+        let sha_a = format!("{:x}", Sha512::digest(mod_a));
+        let sha_b = format!("{:x}", Sha512::digest(mod_b));
+
+        // Part A: Concurrent downloads populate SubTaskProgressBar telemetry + "{done} out of {total} complete".
+        let server_a = TcpListener::bind("127.0.0.1:0")?;
+        let addr_a = server_a.local_addr()?;
+        let arrivals = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let arrivals_srv = Arc::clone(&arrivals);
+        let srv_a = thread::spawn(move || -> Result<()> {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = server_a.accept()?;
+                let arr = Arc::clone(&arrivals_srv);
+                handlers.push(thread::spawn(move || -> Result<()> {
+                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut req_line = String::new();
+                    reader.read_line(&mut req_line)?;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line)? > 0 {
+                        if line == "\r\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    // Wait for both workers to connect simultaneously to prove concurrency.
+                    let (lock, cv) = &*arr;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    cv.notify_all();
+                    let (guard, _) = cv
+                        .wait_timeout_while(count, Duration::from_secs(3), |c| *c < 2)
+                        .unwrap();
+                    ensure!(*guard >= 2, "Expected 2 concurrent mrpack download workers");
+                    drop(guard);
+
+                    let body = if req_line.contains("/a.jar") {
+                        mod_a.as_slice()
+                    } else {
+                        mod_b.as_slice()
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )?;
+                    stream.write_all(body)?;
+                    Ok(())
+                }));
+            }
+            for h in handlers {
+                h.join().unwrap()?;
+            }
+            Ok(())
+        });
+
+        let pack_a_path = directory.path().join("concurrent.mrpack");
+        make_pack(
+            &pack_a_path,
+            &json!({
+                "formatVersion": 1,
+                "game": "minecraft",
+                "name": "Concurrent Pack",
+                "versionId": "1.0",
+                "dependencies": {"minecraft": "1.21.1"},
+                "files": [
+                    {
+                        "path": "mods/a.jar",
+                        "hashes": {"sha512": sha_a},
+                        "fileSize": mod_a.len(),
+                        "downloads": [format!("http://{addr_a}/a.jar")]
+                    },
+                    {
+                        "path": "mods/b.jar",
+                        "hashes": {"sha512": sha_b},
+                        "fileSize": mod_b.len(),
+                        "downloads": [format!("http://{addr_a}/b.jar")]
+                    }
+                ]
+            }),
+            &[],
+        )?;
+
+        let caller_tid = thread::current().id();
+        let seen_statuses = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_wake = Arc::clone(&seen_statuses);
+        let prog_cell = Arc::new(Mutex::new(None::<Arc<TaskProgress>>));
+        let prog_cell_wake = Arc::clone(&prog_cell);
+        let progress_a = TaskProgress::with_wake(Arc::new(move || {
+            if let Some(p) = prog_cell_wake.lock().unwrap().as_ref() {
+                let s = p.snapshot().status;
+                if !s.is_empty() {
+                    let mut list = seen_wake.lock().unwrap();
+                    if list.last() != Some(&s) {
+                        list.push(s);
+                    }
+                }
+            }
+        }));
+        *prog_cell.lock().unwrap() = Some(Arc::clone(&progress_a));
+        let reported = RefCell::new(Vec::new());
+        let on_progress = |done, total| {
+            assert_eq!(thread::current().id(), caller_tid);
+            reported.borrow_mut().push((done, total));
+        };
+        let installed = store.install_mrpack_with_progress(
+            Store::prepare_mrpack(&pack_a_path)?,
+            MrpackInstallOptions {
+                name: Some("Concurrent Pack"),
+                group: "",
+                icon: "default",
+                managed: None,
+                enabled_optional: &[],
+                allow_untrusted: true,
+                cancelled: Some(progress_a.cancelled_flag()),
+                on_progress: Some(&on_progress),
+            },
+            Some(&progress_a),
+        )?;
+        srv_a.join().unwrap()?;
+        assert_eq!(reported.into_inner(), [(0, 2), (1, 2), (2, 2)]);
+        let snap_a = progress_a.snapshot();
+        assert!(snap_a.is_multi_step);
+        assert_eq!(snap_a.current, 2);
+        assert_eq!(snap_a.total, Some(2));
+        assert_eq!(snap_a.details, "2 out of 2 complete");
+        assert_eq!(snap_a.steps.len(), 2);
+        assert!(
+            snap_a
+                .steps
+                .iter()
+                .all(|s| s.state == TaskStepState::Succeeded && s.status.starts_with("Requesting http://"))
+        );
+        assert!(
+            seen_statuses
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "Downloading mods..."),
+            "expected 'Downloading mods...' status, got {:?}",
+            *seen_statuses.lock().unwrap()
+        );
+        assert_eq!(fs::read(installed.game_dir().join("mods/a.jar"))?, mod_a);
+        assert_eq!(fs::read(installed.game_dir().join("mods/b.jar"))?, mod_b);
+
+        // Part B: Transient 500 exhausts auto-retries -> NetworkJobFailedDialog RetryDecision::Retry heals it.
+        let server_b = TcpListener::bind("127.0.0.1:0")?;
+        let addr_b = server_b.local_addr()?;
+        let srv_b = thread::spawn(move || -> Result<()> {
+            for attempt in 0..4 {
+                let (mut stream, _) = server_b.accept()?;
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line)? > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                if attempt < 3 {
+                    stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )?;
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        mod_a.len()
+                    )?;
+                    stream.write_all(mod_a)?;
+                }
+            }
+            Ok(())
+        });
+
+        let pack_b_path = directory.path().join("retry.mrpack");
+        make_pack(
+            &pack_b_path,
+            &json!({
+                "formatVersion": 1,
+                "game": "minecraft",
+                "name": "Retry Pack",
+                "versionId": "1.0",
+                "dependencies": {"minecraft": "1.21.1"},
+                "files": [
+                    {
+                        "path": "mods/a.jar",
+                        "hashes": {"sha512": sha_a},
+                        "fileSize": mod_a.len(),
+                        "downloads": [format!("http://{addr_b}/a.jar")]
+                    }
+                ]
+            }),
+            &[],
+        )?;
+
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+        let progress_b = TaskProgress::with_wake(Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
+        let prog_b_ui = Arc::clone(&progress_b);
+        let ui_thread_b = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let snapshot = prog_b_ui.snapshot();
+                if let Some(prompt) = snapshot.retry_prompt {
+                    prog_b_ui.resolve_retry(RetryDecision::Retry);
+                    assert_eq!(prompt.failed_requests.len(), 1);
+                    assert!(snapshot.is_multi_step);
+                    assert_eq!(snapshot.status, "Downloading mods...");
+                    assert_eq!(snapshot.details, "0 out of 1 complete");
+                    return true;
+                }
+                let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+            }
+            false
+        });
+        let retried = store.install_mrpack_with_progress(
+            Store::prepare_mrpack(&pack_b_path)?,
+            MrpackInstallOptions {
+                name: Some("Retry Pack"),
+                group: "",
+                icon: "default",
+                managed: None,
+                enabled_optional: &[],
+                allow_untrusted: true,
+                cancelled: Some(progress_b.cancelled_flag()),
+                on_progress: None,
+            },
+            Some(&progress_b),
+        )?;
+        assert!(ui_thread_b.join().unwrap());
+        srv_b.join().unwrap()?;
+        assert_eq!(fs::read(retried.game_dir().join("mods/a.jar"))?, mod_a);
+
+        // Part C: Persistent 500 -> RetryDecision::Abort fails without publishing partial instance.
+        let server_c = TcpListener::bind("127.0.0.1:0")?;
+        let addr_c = server_c.local_addr()?;
+        let srv_c = thread::spawn(move || -> Result<()> {
+            for _ in 0..3 {
+                let (mut stream, _) = server_c.accept()?;
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line)? > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                stream.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )?;
+            }
+            Ok(())
+        });
+
+        let pack_c_path = directory.path().join("abort.mrpack");
+        make_pack(
+            &pack_c_path,
+            &json!({
+                "formatVersion": 1,
+                "game": "minecraft",
+                "name": "Abort Pack",
+                "versionId": "1.0",
+                "dependencies": {"minecraft": "1.21.1"},
+                "files": [
+                    {
+                        "path": "mods/a.jar",
+                        "hashes": {"sha512": sha_a},
+                        "fileSize": mod_a.len(),
+                        "downloads": [format!("http://{addr_c}/a.jar")]
+                    }
+                ]
+            }),
+            &[],
+        )?;
+
+        let (wake_c_tx, wake_c_rx) = std::sync::mpsc::channel::<()>();
+        let progress_c = TaskProgress::with_wake(Arc::new(move || {
+            let _ = wake_c_tx.send(());
+        }));
+        let prog_c_ui = Arc::clone(&progress_c);
+        let ui_thread_c = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if prog_c_ui.snapshot().retry_prompt.is_some() {
+                    prog_c_ui.resolve_retry(RetryDecision::Abort);
+                    return true;
+                }
+                let _ = wake_c_rx.recv_timeout(Duration::from_millis(50));
+            }
+            false
+        });
+        let err = store
+            .install_mrpack_with_progress(
+                Store::prepare_mrpack(&pack_c_path)?,
+                MrpackInstallOptions {
+                    name: Some("Abort Pack"),
+                    group: "",
+                    icon: "default",
+                    managed: None,
+                    enabled_optional: &[],
+                    allow_untrusted: true,
+                    cancelled: Some(progress_c.cancelled_flag()),
+                    on_progress: None,
+                },
+                Some(&progress_c),
+            )
+            .unwrap_err();
+        assert!(ui_thread_c.join().unwrap());
+        srv_c.join().unwrap()?;
+        assert!(err.to_string().contains("500"));
+        assert_eq!(store.list()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn export_mrpack_with_progress_reports_phases_and_aborts_without_publishing() -> Result<()> {
+        use crate::system::progress::TaskProgress;
+        use std::sync::{Arc, Mutex};
+
+        let temp = tempfile::tempdir()?;
+        let store = Store::new(temp.path().join("launcher"))?;
+        let instance = store.create("Mrpack Progress", "", "1.21.1", "default")?;
+        let game = instance.game_dir();
+        let tracked = b"tracked-mod-bytes";
+        let tracked_hash = format!("{:x}", Sha512::digest(tracked));
+        fs::create_dir_all(game.join("mods"))?;
+        fs::create_dir_all(game.join("config"))?;
+        fs::write(game.join("mods/tracked.jar"), tracked)?;
+        fs::write(game.join("mods/override.jar"), vec![b'm'; 72 * 1024])?;
+        fs::write(game.join("config/settings.cfg"), b"cfg=1")?;
+
+        let prior = json!({
+            "formatVersion": 1,
+            "game": "minecraft",
+            "name": "Mrpack Progress",
+            "dependencies": {"minecraft": "1.21.1"},
+            "files": [{
+                "path": "mods/tracked.jar",
+                "hashes": {"sha512": tracked_hash},
+                "downloads": ["https://cdn.modrinth.com/data/proj/versions/v1/tracked.jar"]
+            }]
+        });
+        fs::create_dir_all(instance.path.join("mrpack"))?;
+        fs::write(
+            instance.path.join("mrpack").join(INDEX_NAME),
+            serde_json::to_vec(&prior)?,
+        )?;
+
+        let selected = [
+            "mods/tracked.jar",
+            "mods/override.jar",
+            "config/settings.cfg",
+        ]
+        .map(PathBuf::from);
+
+        let seen = Arc::new(Mutex::new(Vec::<(String, String, u64, Option<u64>)>::new()));
+        let seen_wake = Arc::clone(&seen);
+        let prog_cell = Arc::new(Mutex::new(None::<Arc<TaskProgress>>));
+        let prog_wake = Arc::clone(&prog_cell);
+        let progress = TaskProgress::with_wake(Arc::new(move || {
+            let p = prog_wake.lock().unwrap().clone();
+            if let Some(p) = p {
+                let s = p.snapshot();
+                seen_wake
+                    .lock()
+                    .unwrap()
+                    .push((s.status, s.details, s.current, s.total));
+            }
+        }));
+        *prog_cell.lock().unwrap() = Some(Arc::clone(&progress));
+
+        let dest = temp.path().join("exported.mrpack");
+        let cancel = progress.cancelled_arc();
+        store.export_mrpack_with_progress(
+            &instance,
+            &dest,
+            MrpackExportOptions {
+                name: "Mrpack Progress",
+                version: "1.0.0",
+                summary: "",
+                optional_files: true,
+                included_files: &selected,
+                cancelled: Some(&cancel),
+                on_progress: None,
+            },
+            Some(&progress),
+        )?;
+        assert!(dest.is_file());
+
+        let events = seen.lock().unwrap().clone();
+        assert!(events.iter().any(|(s, _, _, _)| s == "Searching for files..."));
+        assert!(events.iter().any(|(s, _, _, _)| s == "Finding file hashes..."));
+        assert!(events.iter().any(|(_, d, _, t)| d == "3 out of 3 complete" && *t == Some(3)));
+        assert!(events.iter().any(|(s, _, _, _)| s == "Adding files..."));
+        assert!(events.iter().any(|(s, _, _, _)| s == "Compressing: config/settings.cfg"));
+        assert!(events.iter().any(|(s, _, _, _)| s == "Compressing: mods/override.jar"));
+        let snap = progress.snapshot();
+        assert_eq!(snap.current, 2);
+        assert_eq!(snap.total, Some(2));
+        assert_eq!(snap.details, "2 out of 2 complete");
+
+        // Aborting on Compressing drops NamedTempFile cleanly without publishing .mrpack.
+        let abort_dir = temp.path().join("abort-mrpack");
+        fs::create_dir_all(&abort_dir)?;
+        let abort_dest = abort_dir.join("aborted.mrpack");
+        let abort_cell = Arc::new(Mutex::new(None::<Arc<TaskProgress>>));
+        let abort_wake = Arc::clone(&abort_cell);
+        let abort_progress = TaskProgress::with_wake(Arc::new(move || {
+            let p = abort_wake.lock().unwrap().clone();
+            if let Some(p) = p
+                && !p.is_cancelled()
+                && p.snapshot().status.starts_with("Compressing: ")
+            {
+                p.abort();
+            }
+        }));
+        *abort_cell.lock().unwrap() = Some(Arc::clone(&abort_progress));
+        let abort_cancel = abort_progress.cancelled_arc();
+        let err = store
+            .export_mrpack_with_progress(
+                &instance,
+                &abort_dest,
+                MrpackExportOptions {
+                    name: "Mrpack Progress",
+                    version: "1.0.0",
+                    summary: "",
+                    optional_files: true,
+                    included_files: &selected,
+                    cancelled: Some(&abort_cancel),
+                    on_progress: None,
+                },
+                Some(&abort_progress),
+            )
+            .unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("cancel"));
+        assert!(!abort_dest.exists());
+        assert_eq!(fs::read_dir(&abort_dir)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn export_mrpack_with_progress_throttles_intermediate_wakes_on_many_files() -> Result<()> {
+        use crate::system::progress::TaskProgress;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let temp = tempfile::tempdir()?;
+        let store = Store::new(temp.path().join("launcher"))?;
+        let instance = store.create("Mrpack Many", "", "1.21.1", "default")?;
+        let game = instance.game_dir();
+        fs::create_dir_all(game.join("config"))?;
+
+        const FILE_COUNT: usize = 30;
+        let mut selected = Vec::with_capacity(FILE_COUNT);
+        for i in 0..FILE_COUNT {
+            let rel = format!("config/entry-{i:02}.cfg");
+            fs::write(game.join(&rel), b"k=v")?;
+            selected.push(PathBuf::from(rel));
+        }
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let progress = TaskProgress::with_wake(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+        let dest = temp.path().join("many.mrpack");
+        let cancel = progress.cancelled_arc();
+        store.export_mrpack_with_progress(
+            &instance,
+            &dest,
+            MrpackExportOptions {
+                name: "Mrpack Many",
+                version: "1.0.0",
+                summary: "",
+                optional_files: true,
+                included_files: &selected,
+                cancelled: Some(&cancel),
+                on_progress: None,
+            },
+            Some(&progress),
+        )?;
+        assert!(dest.is_file());
+
+        let snap = progress.snapshot();
+        assert_eq!(snap.current, FILE_COUNT as u64);
+        assert_eq!(snap.total, Some(FILE_COUNT as u64));
+        assert_eq!(
+            snap.details,
+            format!("{FILE_COUNT} out of {FILE_COUNT} complete")
+        );
+        let observed_wakes = wakes.load(Ordering::Relaxed);
+        assert!(
+            observed_wakes < (2 * FILE_COUNT),
+            "expected throttled mrpack export wakes < {}, got {observed_wakes}",
+            2 * FILE_COUNT
         );
         Ok(())
     }

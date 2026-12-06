@@ -1,6 +1,7 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::ops::Range;
 
 use eframe::egui::{
     self, AboveOrBelow, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -10,6 +11,47 @@ use eframe::egui::{
 pub(super) const BOTTOM_BAR_HEIGHT: f32 = 24.0;
 pub(super) const BOTTOM_BAR_TOTAL: f32 = 28.0; // 4px spacing + 24px bar height
 pub(super) const MAX_BROWSER_ICONS: usize = 96;
+
+pub(super) fn end_of_results_visible(ui: &mut Ui) -> bool {
+    let (_, end) = ui.allocate_space(vec2(ui.available_width(), 1.0));
+    ui.is_enabled() && !ui.is_sizing_pass() && ui.is_rect_visible(end)
+}
+
+/// Skips layout work for rows outside the existing scroll pane, keeping their scroll space.
+pub(super) fn show_project_rows(
+    ui: &mut Ui,
+    count: usize,
+    draw: impl FnOnce(&mut Ui, Range<usize>),
+) {
+    show_fixed_rows(ui, super::project_item::PROJECT_ROW_HEIGHT, count, draw);
+}
+
+pub(super) fn show_fixed_rows(
+    ui: &mut Ui,
+    row_height: f32,
+    count: usize,
+    draw: impl FnOnce(&mut Ui, Range<usize>),
+) {
+    if count == 0 {
+        return;
+    }
+    let spacing = ui.spacing().item_spacing.y;
+    let stride = row_height + spacing;
+    let top = ui.next_widget_position().y;
+    let clip = ui.clip_rect();
+    let first = (((clip.top() - top) / stride).floor() as usize).min(count);
+    let end = (((clip.bottom() - top) / stride).ceil() as usize).clamp(first, count);
+    if first == end {
+        ui.allocate_space(vec2(0.0, count as f32 * stride - spacing));
+        return;
+    }
+    ui.add_space(first as f32 * stride);
+    ui.skip_ahead_auto_ids(first);
+    draw(ui, first..end);
+    if end < count {
+        ui.allocate_space(vec2(0.0, (count - end) as f32 * stride - spacing));
+    }
+}
 
 /// Bounded LRU cache for browser icon requests and decoded GPU texture handles.
 pub(super) struct IconCache<K, V> {
@@ -111,22 +153,21 @@ impl<K: Eq + Hash + Clone, V> IconCache<K, V> {
     /// Evicts the least-recently-used non-loading entry first, falling back to
     /// the oldest entry overall if every cached item is currently loading.
     pub(super) fn evict_oldest(&mut self, is_loading: impl Fn(&V) -> bool) -> bool {
+        self.remove_oldest(is_loading).is_some()
+    }
+
+    pub(super) fn remove_oldest(&mut self, skip: impl Fn(&V) -> bool) -> Option<V> {
         if self.is_empty() {
-            return false;
+            return None;
         }
         let victim = self
             .entries
             .iter()
-            .filter(|(_, (_, value))| !is_loading(value))
+            .filter(|(_, (_, value))| !skip(value))
             .min_by_key(|(_, (stamp, _))| *stamp)
             .or_else(|| self.entries.iter().min_by_key(|(_, (stamp, _))| *stamp))
-            .map(|(key, _)| key.clone());
-        if let Some(key) = victim {
-            self.entries.remove(&key);
-            true
-        } else {
-            false
-        }
+            .map(|(key, _)| key.clone())?;
+        self.remove(&victim)
     }
 
     /// Inserts or replaces an entry while enforcing the configured capacity bound.
@@ -524,6 +565,43 @@ pub(super) fn safe_http_url(url: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_project_list_keeps_scroll_extent_without_laying_out_offscreen_rows() {
+        use super::super::project_item::PROJECT_ROW_HEIGHT;
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 540.0))),
+            ..Default::default()
+        };
+        let mut rendered = 0..0;
+        let count = 8_000;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let spacing = ui.spacing().item_spacing.y;
+                let result = egui::ScrollArea::vertical()
+                    .max_height(250.0)
+                    .vertical_scroll_offset(60_000.0)
+                    .show(ui, |ui| {
+                        show_project_rows(ui, count, |ui, rows| {
+                            rendered = rows.clone();
+                            for _ in rows {
+                                ui.allocate_space(vec2(10.0, PROJECT_ROW_HEIGHT));
+                            }
+                        });
+                    });
+                let height = count as f32 * (PROJECT_ROW_HEIGHT + spacing) - spacing;
+                assert!(
+                    (result.content_size.y - height).abs() <= 1.0,
+                    "expected scroll extent {height}, got {}",
+                    result.content_size.y
+                );
+            });
+        });
+        assert!(rendered.start > 500);
+        assert!((1..=10).contains(&rendered.len()));
+    }
 
     #[test]
     fn icon_cache_bounds_at_capacity_and_evicts_oldest_untouched() {

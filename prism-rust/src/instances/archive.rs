@@ -3,10 +3,15 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, Read, Seek, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tempfile::NamedTempFile;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+use crate::system::progress::{BatchProgressThrottle, TaskProgress};
 
 use super::{
     CONFIG, Instance, PACK, Store, is_file, load_instance, sorted_entries, validate_label,
@@ -95,20 +100,23 @@ impl Store {
             validate_label("Imported instance icon", icon)?;
             write_config_value(staging.path(), "iconKey", icon)?;
         } else {
-            let mut installed_existing = false;
-            if !matches!(original.icon.as_str(), "" | "default")
-                && let Some(found) = super::icon::find_best_icon_in(staging.path(), &original.icon)
+            let installed_existing = !matches!(original.icon.as_str(), "" | "default")
+                && super::icon::find_best_icon_in(staging.path(), &original.icon)
                     .or_else(|| {
                         super::icon::find_best_icon_in(
                             &staging.path().join("icons"),
                             &original.icon,
                         )
                     })
-            {
-                installed_existing =
-                    super::icon::install_icon_file(self.icons_dir(), &found, &original.icon, true)
-                        .is_ok();
-            }
+                    .is_some_and(|found| {
+                        super::icon::install_icon_file(
+                            self.icons_dir(),
+                            &found,
+                            &original.icon,
+                            true,
+                        )
+                        .is_ok()
+                    });
             if !installed_existing {
                 let target_key = super::icon::sanitize_icon_key(
                     &format!("Zip_{name}_Icon"),
@@ -139,7 +147,34 @@ impl Store {
         destination: &Path,
         included: Option<&[PathBuf]>,
     ) -> Result<()> {
+        self.export_zip_filtered_with_progress(
+            instance,
+            destination,
+            included,
+            None,
+            &AtomicBool::new(false),
+        )
+    }
+
+    pub fn export_zip_filtered_with_progress(
+        &self,
+        instance: &Instance,
+        destination: &Path,
+        included: Option<&[PathBuf]>,
+        progress: Option<&Arc<TaskProgress>>,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        let check_cancelled = || -> Result<()> {
+            ensure!(
+                !cancelled.load(Ordering::Relaxed)
+                    && !progress.is_some_and(|p| p.is_cancelled()),
+                "Instance export cancelled"
+            );
+            Ok(())
+        };
+        check_cancelled()?;
         let _lock = self.lock()?;
+        check_cancelled()?;
         let source = self.checked_instance(instance)?;
         ensure!(!destination.exists(), "The ZIP destination already exists");
         let parent = destination
@@ -151,17 +186,87 @@ impl Store {
             !parent.starts_with(&source),
             "Cannot export into the instance folder itself"
         );
-        let mut temp = NamedTempFile::new_in(parent)?;
-        let mut archive = ZipWriter::new(temp.as_file_mut());
         let included_set = included.map(|files| {
             files
                 .iter()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .collect::<std::collections::HashSet<String>>()
         });
-        export_children(&mut archive, &source, Path::new(""), included_set.as_ref())?;
-        archive.finish()?;
+        if let Some(p) = progress {
+            p.set_details("");
+            p.set_progress(0, None);
+            p.set_status("Searching for files...");
+        }
+        let mut entries = Vec::new();
+        let mut total_files = 0_u64;
+        collect_zip_entries(
+            &source,
+            Path::new(""),
+            included_set.as_ref(),
+            &mut entries,
+            &mut total_files,
+            &check_cancelled,
+        )?;
+        check_cancelled()?;
+        if let Some(p) = progress {
+            p.set_status("Adding files...");
+            p.set_progress(0, Some(total_files));
+            p.set_details(format!("0 out of {total_files} complete"));
+        }
+        let mut temp = NamedTempFile::new_in(parent)?;
+        {
+            let mut archive = ZipWriter::new(temp.as_file_mut());
+            let mut done_files = 0_u64;
+            // Small <=4-file exports emit every entry name without throttling.
+            let mut throttle = BatchProgressThrottle::new(total_files, 4);
+            let mut buffer = [0_u8; 32 * 1024];
+            for entry in entries {
+                check_cancelled()?;
+                match entry {
+                    ZipExportEntry::Dir(dir_name) => {
+                        archive.add_directory(dir_name, SimpleFileOptions::default())?;
+                    }
+                    ZipExportEntry::File { path, name, size } => {
+                        let emitted_start = if let Some(p) = progress
+                            && throttle.should_emit_start(done_files, total_files)
+                        {
+                            p.set_status(format!("Compressing: {name}"));
+                            true
+                        } else {
+                            false
+                        };
+                        let options = file_options(&name, size);
+                        archive.start_file(&name, options)?;
+                        let mut file =
+                            File::open(&path).with_context(|| format!("Read {}", path.display()))?;
+                        loop {
+                            check_cancelled()?;
+                            let count = match file.read(&mut buffer) {
+                                Ok(0) => break,
+                                Ok(n) => n,
+                                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(err) => {
+                                    return Err(err)
+                                        .with_context(|| format!("Read {}", path.display()));
+                                }
+                            };
+                            archive.write_all(&buffer[..count])?;
+                        }
+                        done_files += 1;
+                        if let Some(p) = progress
+                            && throttle.should_emit_done(done_files, total_files, emitted_start)
+                        {
+                            p.set_progress(done_files, Some(total_files));
+                            p.set_details(format!("{done_files} out of {total_files} complete"));
+                        }
+                    }
+                }
+            }
+            check_cancelled()?;
+            archive.finish()?;
+        }
         temp.as_file().sync_all()?;
+        check_cancelled()?;
         temp.persist_noclobber(destination)?;
         Ok(())
     }
@@ -225,16 +330,30 @@ fn extract_prism_zip<R: Read + Seek>(
 }
 
 pub(super) fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
-    copy_directory_filtered(source, destination, Path::new(""), None)
+    copy_directory_filtered_with_progress(
+        source,
+        destination,
+        None,
+        None,
+        &AtomicBool::new(false),
+    )
 }
 
-pub(super) fn copy_directory_filtered(
+enum CopyEntry {
+    Dir(PathBuf),
+    File(PathBuf),
+}
+
+fn collect_copy_entries(
     source: &Path,
-    destination: &Path,
     relative: &Path,
     excluded: Option<&regex::Regex>,
+    entries: &mut Vec<CopyEntry>,
+    total_files: &mut u64,
+    check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<()> {
-    for child in sorted_entries(source)? {
+    for child in sorted_entries(&source.join(relative))? {
+        check_cancelled()?;
         let name = child.file_name();
         let relative = relative.join(&name);
         if let Some(pattern) = excluded {
@@ -246,7 +365,6 @@ pub(super) fn copy_directory_filtered(
             }
         }
         let source_path = child.path();
-        let destination_path = destination.join(name);
         let metadata = child.metadata()?;
         ensure!(
             plain_copy_entry(&metadata),
@@ -254,17 +372,100 @@ pub(super) fn copy_directory_filtered(
             source_path.display()
         );
         if metadata.is_dir() {
-            fs::create_dir(&destination_path)?;
-            copy_directory_filtered(&source_path, &destination_path, &relative, excluded)?;
+            entries.push(CopyEntry::Dir(relative.clone()));
+            collect_copy_entries(
+                source,
+                &relative,
+                excluded,
+                entries,
+                total_files,
+                check_cancelled,
+            )?;
         } else {
             ensure!(
                 metadata.is_file(),
                 "Cannot copy non-regular file {}",
                 source_path.display()
             );
-            fs::copy(&source_path, &destination_path)?;
+            entries.push(CopyEntry::File(relative));
+            *total_files += 1;
         }
     }
+    Ok(())
+}
+
+pub(super) fn copy_directory_filtered_with_progress(
+    source: &Path,
+    destination: &Path,
+    excluded: Option<&regex::Regex>,
+    progress: Option<&Arc<TaskProgress>>,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    let check_cancelled = || -> Result<()> {
+        ensure!(
+            !cancelled.load(Ordering::Relaxed) && !progress.is_some_and(|p| p.is_cancelled()),
+            "Instance copy cancelled"
+        );
+        Ok(())
+    };
+    check_cancelled()?;
+    let mut entries = Vec::new();
+    let mut total_files = 0_u64;
+    collect_copy_entries(
+        source,
+        Path::new(""),
+        excluded,
+        &mut entries,
+        &mut total_files,
+        &check_cancelled,
+    )?;
+    if let Some(p) = progress {
+        p.set_progress(0, Some(total_files));
+        p.set_details(format!("0 out of {total_files} complete"));
+    }
+    let mut done_files = 0_u64;
+    let mut throttle = BatchProgressThrottle::new(total_files, 0);
+    let mut buffer = [0_u8; 32 * 1024];
+    for entry in entries {
+        check_cancelled()?;
+        match entry {
+            CopyEntry::Dir(rel) => {
+                fs::create_dir(destination.join(rel))?;
+            }
+            CopyEntry::File(rel) => {
+                let src_path = source.join(&rel);
+                let dst_path = destination.join(&rel);
+                let mut src = File::open(&src_path)?;
+                let mut dst = File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dst_path)?;
+                loop {
+                    check_cancelled()?;
+                    let count = match src.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    dst.write_all(&buffer[..count])?;
+                }
+                #[cfg(unix)]
+                {
+                    let perms = src.metadata()?.permissions();
+                    fs::set_permissions(&dst_path, perms)?;
+                }
+                done_files += 1;
+                if let Some(p) = progress
+                    && throttle.should_emit_done(done_files, total_files, false)
+                {
+                    p.set_progress(done_files, Some(total_files));
+                    p.set_details(format!("{done_files} out of {total_files} complete"));
+                }
+            }
+        }
+    }
+    check_cancelled()?;
     Ok(())
 }
 
@@ -374,13 +575,25 @@ fn file_options(name: &str, size: u64) -> SimpleFileOptions {
         .large_file(size >= 0x7FFF_FFFF)
 }
 
-fn export_children<W: Write + Seek>(
-    archive: &mut ZipWriter<W>,
+enum ZipExportEntry {
+    Dir(String),
+    File {
+        path: PathBuf,
+        name: String,
+        size: u64,
+    },
+}
+
+fn collect_zip_entries(
     source: &Path,
     relative: &Path,
     included: Option<&std::collections::HashSet<String>>,
+    entries: &mut Vec<ZipExportEntry>,
+    total_files: &mut u64,
+    check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<()> {
     for child in sorted_entries(&source.join(relative))? {
+        check_cancelled()?;
         let rel_child = relative.join(child.file_name());
         let name = zip_name(&rel_child)?;
         let kind = child.file_type()?;
@@ -398,8 +611,15 @@ fn export_children<W: Write + Seek>(
                     "Cannot export linked directory {}",
                     child.path().display()
                 );
-                archive.add_directory(format!("{name}/"), SimpleFileOptions::default())?;
-                export_children(archive, source, &rel_child, included)?;
+                entries.push(ZipExportEntry::Dir(format!("{name}/")));
+                collect_zip_entries(
+                    source,
+                    &rel_child,
+                    included,
+                    entries,
+                    total_files,
+                    check_cancelled,
+                )?;
             }
         } else {
             let file_needed = match included {
@@ -422,11 +642,12 @@ fn export_children<W: Write + Seek>(
                 "Cannot export linked file {}",
                 child.path().display()
             );
-            let options = file_options(&name, metadata.len());
-            archive.start_file(name, options)?;
-            let path = child.path();
-            let mut file = File::open(&path).with_context(|| format!("Read {}", path.display()))?;
-            io::copy(&mut file, archive)?;
+            entries.push(ZipExportEntry::File {
+                path: child.path(),
+                name,
+                size: metadata.len(),
+            });
+            *total_files += 1;
         }
     }
     Ok(())
@@ -458,6 +679,168 @@ mod tests {
         let another_destination = tempfile::tempdir()?;
         extract_prism_zip(&mut archive, another_destination.path(), 2, 14, || Ok(()))?;
         assert_eq!(fs::read(another_destination.path().join(PACK))?, b"example");
+        Ok(())
+    }
+
+    #[test]
+    fn export_zip_filtered_with_progress_reports_phases_and_aborts_without_publishing() -> Result<()> {
+        use crate::system::progress::TaskProgress;
+        use std::sync::{Arc, Mutex};
+
+        let temp = tempfile::tempdir()?;
+        let store = Store::new(temp.path().join("launcher"))?;
+        let instance = store.create("Zip Progress", "", "1.21.1", "default")?;
+        let game = instance.game_dir();
+        fs::create_dir_all(game.join("config"))?;
+        fs::create_dir_all(game.join("mods"))?;
+        fs::write(game.join("config/big.txt"), vec![b'a'; 80 * 1024])?;
+        fs::write(game.join("mods/example.jar"), b"jarbytes")?;
+
+        let seen = Arc::new(Mutex::new(Vec::<(String, String, u64, Option<u64>)>::new()));
+        let seen_wake = Arc::clone(&seen);
+        let prog_cell = Arc::new(Mutex::new(None::<Arc<TaskProgress>>));
+        let prog_wake = Arc::clone(&prog_cell);
+        let progress = TaskProgress::with_wake(Arc::new(move || {
+            let p = prog_wake.lock().unwrap().clone();
+            if let Some(p) = p {
+                let s = p.snapshot();
+                seen_wake
+                    .lock()
+                    .unwrap()
+                    .push((s.status, s.details, s.current, s.total));
+            }
+        }));
+        *prog_cell.lock().unwrap() = Some(Arc::clone(&progress));
+
+        let dest = temp.path().join("exported.zip");
+        let cancel = progress.cancelled_arc();
+        store.export_zip_filtered_with_progress(&instance, &dest, None, Some(&progress), &cancel)?;
+        assert!(dest.is_file());
+
+        let events = seen.lock().unwrap().clone();
+        assert!(events.iter().any(|(s, _, _, _)| s == "Searching for files..."));
+        assert!(events.iter().any(|(s, _, _, _)| s == "Adding files..."));
+        assert!(
+            events
+                .iter()
+                .any(|(s, _, _, _)| s == "Compressing: minecraft/config/big.txt")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(s, _, _, _)| s == "Compressing: minecraft/mods/example.jar")
+        );
+        let snap = progress.snapshot();
+        let total = snap.total.expect("total files");
+        assert!(total >= 4);
+        assert_eq!(snap.current, total);
+        assert_eq!(snap.details, format!("{total} out of {total} complete"));
+        assert!(events.iter().any(|(_, d, _, _)| d == &format!("0 out of {total} complete")));
+
+        // Aborting on Compressing leaves zero destination .zip or leftover temp files.
+        let abort_dir = temp.path().join("abort-out");
+        fs::create_dir_all(&abort_dir)?;
+        let abort_dest = abort_dir.join("aborted.zip");
+        let abort_cell = Arc::new(Mutex::new(None::<Arc<TaskProgress>>));
+        let abort_wake = Arc::clone(&abort_cell);
+        let abort_progress = TaskProgress::with_wake(Arc::new(move || {
+            let p = abort_wake.lock().unwrap().clone();
+            if let Some(p) = p
+                && !p.is_cancelled()
+                && p.snapshot().status.starts_with("Compressing: ")
+            {
+                p.abort();
+            }
+        }));
+        *abort_cell.lock().unwrap() = Some(Arc::clone(&abort_progress));
+        let abort_cancel = abort_progress.cancelled_arc();
+        let err = store
+            .export_zip_filtered_with_progress(
+                &instance,
+                &abort_dest,
+                None,
+                Some(&abort_progress),
+                &abort_cancel,
+            )
+            .unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("cancel"));
+        assert!(!abort_dest.exists());
+        assert_eq!(fs::read_dir(&abort_dir)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn export_zip_and_copy_directory_throttle_intermediate_wakes_on_many_files() -> Result<()> {
+        use crate::system::progress::TaskProgress;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let temp = tempfile::tempdir()?;
+        let store = Store::new(temp.path().join("launcher"))?;
+        let instance = store.create("Many Files", "", "1.21.1", "default")?;
+        let game = instance.game_dir();
+        fs::create_dir_all(game.join("config"))?;
+        const EXTRA_FILES: usize = 30;
+        for i in 0..EXTRA_FILES {
+            fs::write(game.join(format!("config/f{i:02}.txt")), b"payload")?;
+        }
+
+        let zip_wakes = Arc::new(AtomicUsize::new(0));
+        let zip_wakes_cb = Arc::clone(&zip_wakes);
+        let zip_progress = TaskProgress::with_wake(Arc::new(move || {
+            zip_wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+        let zip_dest = temp.path().join("many.zip");
+        let cancel = zip_progress.cancelled_arc();
+        store.export_zip_filtered_with_progress(
+            &instance,
+            &zip_dest,
+            None,
+            Some(&zip_progress),
+            &cancel,
+        )?;
+        let zip_snap = zip_progress.snapshot();
+        let total = zip_snap.total.expect("zip total");
+        assert!(total >= EXTRA_FILES as u64);
+        assert_eq!(zip_snap.current, total);
+        assert_eq!(zip_snap.details, format!("{total} out of {total} complete"));
+        let observed_zip_wakes = zip_wakes.load(Ordering::Relaxed);
+        assert!(
+            observed_zip_wakes < (2 * total as usize),
+            "expected throttled zip export wakes < {}, got {observed_zip_wakes}",
+            2 * total
+        );
+
+        let copy_wakes = Arc::new(AtomicUsize::new(0));
+        let copy_wakes_cb = Arc::clone(&copy_wakes);
+        let copy_progress = TaskProgress::with_wake(Arc::new(move || {
+            copy_wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+        let copy_dest = temp.path().join("copied");
+        fs::create_dir_all(&copy_dest)?;
+        let copy_cancel = copy_progress.cancelled_arc();
+        copy_directory_filtered_with_progress(
+            &instance.path,
+            &copy_dest,
+            None,
+            Some(&copy_progress),
+            &copy_cancel,
+        )?;
+        let copy_snap = copy_progress.snapshot();
+        let copy_total = copy_snap.total.expect("copy total");
+        assert_eq!(copy_total, total);
+        assert_eq!(copy_snap.current, copy_total);
+        assert_eq!(
+            copy_snap.details,
+            format!("{copy_total} out of {copy_total} complete")
+        );
+        let observed_copy_wakes = copy_wakes.load(Ordering::Relaxed);
+        assert!(
+            observed_copy_wakes < copy_total as usize,
+            "expected throttled copy wakes < {copy_total}, got {observed_copy_wakes}"
+        );
         Ok(())
     }
 }

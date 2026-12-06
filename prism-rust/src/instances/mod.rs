@@ -7,11 +7,16 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::{Builder, TempDir};
 
 use crate::minecraft::{LaunchCommands, LaunchTarget};
+use crate::system::progress::TaskProgress;
 
 mod archive;
 mod atlauncher;
@@ -34,10 +39,12 @@ mod technic;
 mod tests;
 
 pub(crate) use archive::ArchiveKind;
-use archive::{copy_directory, copy_directory_filtered, plain_copy_entry, safe_zip_path};
+use archive::{
+    copy_directory, copy_directory_filtered_with_progress, plain_copy_entry, safe_zip_path,
+};
 pub(crate) use atlauncher::{
     AtlAsset, AtlInstallOptions, atlauncher_loader_choices, atlauncher_selected_mods,
-    fetch_atlauncher_asset, validate_atlauncher_manual_file,
+    download_atlauncher_asset_for_job, validate_atlauncher_manual_file,
 };
 pub(crate) use flame::{
     FlameInstallOptions, FlameOrigin, FlameUpdateOptions, PreparedFlamePack, validate_flame_file,
@@ -809,16 +816,34 @@ impl Store {
     }
 
     pub fn copy(&self, instance: &Instance, name: &str) -> Result<Instance> {
-        self.copy_instance(instance, name, None)
+        self.copy_instance(instance, name, None, None, &AtomicBool::new(false))
     }
 
+    #[cfg(test)]
     pub(crate) fn copy_with_options(
         &self,
         instance: &Instance,
         name: &str,
         options: InstanceCopyOptions<'_>,
     ) -> Result<Instance> {
-        self.copy_instance(instance, name, Some(options))
+        self.copy_with_options_with_progress(
+            instance,
+            name,
+            options,
+            None,
+            &AtomicBool::new(false),
+        )
+    }
+
+    pub(crate) fn copy_with_options_with_progress(
+        &self,
+        instance: &Instance,
+        name: &str,
+        options: InstanceCopyOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+        cancelled: &AtomicBool,
+    ) -> Result<Instance> {
+        self.copy_instance(instance, name, Some(options), progress, cancelled)
     }
 
     fn copy_instance(
@@ -826,16 +851,40 @@ impl Store {
         instance: &Instance,
         name: &str,
         options: Option<InstanceCopyOptions<'_>>,
+        progress: Option<&Arc<TaskProgress>>,
+        cancelled: &AtomicBool,
     ) -> Result<Instance> {
+        let check_cancelled = || -> Result<()> {
+            ensure!(
+                !cancelled.load(Ordering::Relaxed)
+                    && !progress.is_some_and(|p| p.is_cancelled()),
+                "Instance copy cancelled"
+            );
+            Ok(())
+        };
+        check_cancelled()?;
         validate_label("Instance name", name)?;
+        if let Some(p) = progress {
+            p.set_details("");
+            p.set_progress(0, None);
+            p.set_status(format!("Copying instance {}", instance.name));
+        }
         let _lock = self.lock()?;
+        check_cancelled()?;
         let source = self.checked_instance(instance)?;
         let (group, excluded) = match &options {
             Some(options) => (options.group.to_owned(), options.excluded_paths()?),
             None => (self.read_groups()?.group_for(&instance.id), None),
         };
         let staging = self.stage()?;
-        copy_directory_filtered(&source, staging.path(), Path::new(""), excluded.as_ref())?;
+        copy_directory_filtered_with_progress(
+            &source,
+            staging.path(),
+            excluded.as_ref(),
+            progress,
+            cancelled,
+        )?;
+        check_cancelled()?;
         if let Some(options) = options {
             let mut config = read_config(staging.path())?;
             let icon = if options.icon.is_empty() {
@@ -859,6 +908,7 @@ impl Store {
         } else {
             write_config_value(staging.path(), "name", name)?;
         }
+        check_cancelled()?;
         self.commit(staging.path(), name, &group)
     }
 

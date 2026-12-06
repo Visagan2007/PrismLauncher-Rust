@@ -10,9 +10,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use crate::system::http::{self, DigestKind, ExpectedHash, TransferError};
+use crate::system::progress::{TaskProgress, TaskStepHandle, truncate_url_human_friendly};
 
 pub const MINECRAFT_GAME_ID: u32 = 432;
 pub const MODPACK_CLASS_ID: u32 = 4471;
@@ -28,9 +32,6 @@ const MAX_ICON_DIMENSION: u32 = 4096;
 /// Upper bound for any single JSON API response held in memory.
 const MAX_API_BODY_BYTES: u64 = 32 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
-const MIN_DOWNLOAD_TIMEOUT_SECS: u64 = 300;
-/// Slowest transfer rate a download is allowed to have before timing out.
-const MIN_DOWNLOAD_BYTES_PER_SEC: u64 = 32 * 1024;
 const FORGECDN_ORIGINS: &[&str] = &[
     "edge.forgecdn.net",
     "media.forgecdn.net",
@@ -861,12 +862,50 @@ fn check_response(response: &Response) -> Result<()> {
     Err(error.into())
 }
 
+struct FlameVerifyWriter<W, F> {
+    inner: W,
+    secondary_md5: Option<Md5>,
+    written: u64,
+    expected_size: u64,
+    on_progress: F,
+}
+
+impl<W: Write, F: FnMut(u64, u64)> Write for FlameVerifyWriter<W, F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buf)?;
+        if let Some(md5) = self.secondary_md5.as_mut() {
+            md5.update(&buf[..count]);
+        }
+        self.written = self.written.saturating_add(count as u64);
+        (self.on_progress)(self.written, self.expected_size);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
 pub fn download_file(
     metadata: &FlameResolvedFile,
     cancelled: &AtomicBool,
-    mut progress: impl FnMut(u64, u64),
+    progress: impl FnMut(u64, u64),
+) -> Result<File> {
+    download_file_with_progress(metadata, cancelled, None, progress)
+}
+
+pub(crate) fn download_file_with_progress(
+    metadata: &FlameResolvedFile,
+    cancelled: &AtomicBool,
+    task_progress: Option<&Arc<TaskProgress>>,
+    progress: impl FnMut(u64, u64),
 ) -> Result<File> {
     check_cancelled(Some(cancelled))?;
+    ensure!(
+        !task_progress.is_some_and(|p| p.is_cancelled()),
+        "CurseForge file transfer cancelled"
+    );
     verify_hash_metadata(metadata)?;
     let path = metadata
         .download_url
@@ -876,43 +915,215 @@ pub fn download_file(
             file_id: metadata.file_id,
         })?;
     let url = Url::parse(path).context("CurseForge returned an invalid file URL")?;
-    ensure!(
-        is_https_origin(&url, FORGECDN_ORIGINS),
-        "CurseForge file URL is outside the download origin"
-    );
-    let response = cdn_client(Cdn::Files)?
-        .get(url)
-        .timeout(download_timeout(metadata.size))
-        .send()
-        .map_err(reqwest::Error::without_url)
-        .context("Download CurseForge file")?;
-    ensure!(
-        response.status().is_success(),
-        "CurseForge CDN returned HTTP {} while downloading the file",
-        response.status()
-    );
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|size| size == metadata.size),
-        "CurseForge download reported a different file size"
-    );
-    let mut downloaded = tempfile::tempfile().context("Create temporary CurseForge file")?;
-    copy_verified(
-        response,
-        &mut downloaded,
+    let step = task_progress.map(|p| {
+        p.set_status_if_empty("Downloading modpack...");
+        p.begin_step(format!(
+            "Requesting {}",
+            truncate_url_human_friendly(&url, 80, false)
+        ))
+    });
+    let result = match download_file_inner(
         metadata,
-        Some(cancelled),
-        |size| progress(size, metadata.size),
-    )?;
-    downloaded.rewind()?;
-    Ok(downloaded)
+        None,
+        cancelled,
+        task_progress,
+        step.as_ref(),
+        progress,
+    ) {
+        Ok(StagedFlameDownload::File(file)) => Ok(file),
+        Ok(StagedFlameDownload::Path(_)) => unreachable!(),
+        Err(err) => Err(anyhow::Error::from(err)),
+    };
+    match (step, &result) {
+        (Some(step), Ok(_)) => step.finish_ok(),
+        (Some(step), Err(_)) => step.finish_err(),
+        (None, _) => {}
+    }
+    result
 }
 
-/// The timeout covers the whole transfer, so a flat value fails large files on
-/// slower links. Keep the 5 minute floor and grow it for bigger files.
-fn download_timeout(size: u64) -> Duration {
-    Duration::from_secs(MIN_DOWNLOAD_TIMEOUT_SECS.max(size / MIN_DOWNLOAD_BYTES_PER_SEC))
+pub(crate) fn download_file_for_job(
+    metadata: &FlameResolvedFile,
+    stage_dir: &Path,
+    cancelled: &AtomicBool,
+    step: Option<&TaskStepHandle>,
+) -> std::result::Result<tempfile::TempPath, TransferError> {
+    match download_file_inner(metadata, Some(stage_dir), cancelled, None, step, |_, _| {})? {
+        StagedFlameDownload::Path(path) => Ok(path),
+        StagedFlameDownload::File(_) => unreachable!(),
+    }
+}
+
+enum StagedFlameDownload {
+    File(File),
+    Path(tempfile::TempPath),
+}
+
+enum FlameTargetWriter {
+    File(File),
+    Named(tempfile::NamedTempFile),
+}
+
+impl Write for FlameTargetWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::File(file) => file.write(buf),
+            Self::Named(named) => named.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::File(file) => file.flush(),
+            Self::Named(named) => named.flush(),
+        }
+    }
+}
+
+fn download_file_inner(
+    metadata: &FlameResolvedFile,
+    stage_dir: Option<&Path>,
+    cancelled: &AtomicBool,
+    task_progress: Option<&Arc<TaskProgress>>,
+    step: Option<&TaskStepHandle>,
+    mut progress: impl FnMut(u64, u64),
+) -> std::result::Result<StagedFlameDownload, TransferError> {
+    let is_cancelled = || {
+        cancelled.load(Ordering::Relaxed)
+            || task_progress.is_some_and(|p| p.is_cancelled())
+            || step.is_some_and(|s| s.is_cancelled())
+    };
+    if is_cancelled() {
+        return Err(TransferError::cancelled(None));
+    }
+    verify_hash_metadata(metadata).map_err(|err| TransferError::from_anyhow(None, err))?;
+    let path = metadata
+        .download_url
+        .as_deref()
+        .ok_or_else(|| {
+            TransferError::from_anyhow(
+                None,
+                FlameApiError::BlockedDownload {
+                    project_id: metadata.project_id,
+                    file_id: metadata.file_id,
+                }
+                .into(),
+            )
+        })?;
+    let url = Url::parse(path)
+        .context("CurseForge returned an invalid file URL")
+        .map_err(|err| TransferError::from_anyhow(None, err))?;
+    if !is_https_origin(&url, FORGECDN_ORIGINS) {
+        return Err(TransferError::new(
+            Some(&url),
+            "CurseForge file URL is outside the download origin",
+        ));
+    }
+    let client = cdn_client(Cdn::Files).map_err(|err| TransferError::from_anyhow(Some(&url), err))?;
+    let response = client
+        .get(url.clone())
+        .send()
+        .map_err(|err| TransferError::from_reqwest(Some(&url), err))?;
+    let status = response.status();
+    if !status.is_success() {
+        let retry_after = if status == StatusCode::TOO_MANY_REQUESTS {
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(http::parse_retry_after)
+        } else {
+            None
+        };
+        return Err(TransferError::from_http_status(
+            Some(&url),
+            status,
+            retry_after,
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|size| size != metadata.size)
+    {
+        return Err(TransferError::new(
+            Some(&url),
+            "CurseForge download reported a different file size",
+        ));
+    }
+    let mut downloaded = match stage_dir {
+        Some(dir) => FlameTargetWriter::Named(
+            tempfile::NamedTempFile::new_in(dir)
+                .context("Create staged CurseForge file")
+                .map_err(|err| TransferError::from_anyhow(Some(&url), err))?,
+        ),
+        None => FlameTargetWriter::File(
+            tempfile::tempfile()
+                .context("Create temporary CurseForge file")
+                .map_err(|err| TransferError::from_anyhow(Some(&url), err))?,
+        ),
+    };
+    progress(0, metadata.size);
+    let (primary_hash, secondary_md5) = match (metadata.sha1.as_deref(), metadata.md5.as_deref()) {
+        (Some(sha1), secondary) => (
+            Some(ExpectedHash {
+                kind: DigestKind::Sha1,
+                hex: sha1,
+            }),
+            secondary.map(|expected| (Md5::new(), expected)),
+        ),
+        (None, Some(md5)) => (
+            Some(ExpectedHash {
+                kind: DigestKind::Md5,
+                hex: md5,
+            }),
+            None,
+        ),
+        (None, None) => (None, None),
+    };
+    let (md5_hasher, md5_expected) = match secondary_md5 {
+        Some((h, e)) => (Some(h), Some(e)),
+        None => (None, None),
+    };
+    let mut writer = FlameVerifyWriter {
+        inner: http::buffered_download_writer(&mut downloaded, Some(metadata.size)),
+        secondary_md5: md5_hasher,
+        written: 0,
+        expected_size: metadata.size,
+        on_progress: progress,
+    };
+    http::stream_to_writer(
+        response,
+        &mut writer,
+        metadata.size,
+        Some(metadata.size),
+        primary_hash,
+        Some(cancelled),
+        step,
+    )
+    .map_err(|err| TransferError::from_anyhow(Some(&url), err))?;
+    if is_cancelled() {
+        return Err(TransferError::cancelled(Some(&url)));
+    }
+    if let (Some(md5), Some(expected)) = (writer.secondary_md5.take(), md5_expected)
+        && !format!("{:x}", md5.finalize()).eq_ignore_ascii_case(expected)
+    {
+        return Err(TransferError::new(
+            Some(&url),
+            "CurseForge file MD5 does not match provider metadata",
+        ));
+    }
+    writer
+        .flush()
+        .map_err(|err| TransferError::from_anyhow(Some(&url), err.into()))?;
+    drop(writer);
+    match downloaded {
+        FlameTargetWriter::File(mut file) => {
+            file.rewind()
+                .map_err(|err| TransferError::from_anyhow(Some(&url), err.into()))?;
+            Ok(StagedFlameDownload::File(file))
+        }
+        FlameTargetWriter::Named(named) => Ok(StagedFlameDownload::Path(named.into_temp_path())),
+    }
 }
 
 pub fn verify_file(
@@ -1104,11 +1315,16 @@ fn cdn_client(cdn: Cdn) -> Result<Arc<Client>> {
         Cdn::Files => &FILES,
         Cdn::Artwork => &ARTWORK,
     };
-    cell.get_or_init(|| build_cdn_client(cdn.origins()))
+    cell.get_or_init(|| build_cdn_client(cdn))
 }
 
-fn build_cdn_client(origins: &'static [&'static str]) -> Result<Client> {
-    client_builder()?
+fn build_cdn_client(cdn: Cdn) -> Result<Client> {
+    let origins = cdn.origins();
+    let builder = match cdn {
+        Cdn::Files => http::download_client_builder()?,
+        Cdn::Artwork => client_builder()?,
+    };
+    builder
         .https_only(true)
         .redirect(redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 5 || !is_https_origin(attempt.url(), origins) {
@@ -1644,15 +1860,6 @@ mod tests {
         assert_eq!(read_limited(&b"abcde"[..], 4)?, None);
         assert_eq!(read_limited(io::repeat(7), 1024)?, None);
         Ok(())
-    }
-
-    #[test]
-    fn download_timeout_scales_for_large_files() {
-        assert_eq!(download_timeout(1), Duration::from_secs(300));
-        assert_eq!(
-            download_timeout(100 * 1024 * 1024),
-            Duration::from_secs(3200)
-        );
     }
 
     #[test]

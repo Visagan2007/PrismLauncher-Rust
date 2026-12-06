@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+#[cfg(test)]
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use eframe::egui::{self, Align, Context, Id, Layout, Margin, Rect, RichText, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use tempfile::{TempDir, TempPath};
 
 use super::browser_ui::{IconCache, insert_icon_request};
 use super::modpack_browser::{Request, SEARCH_DELAY, spawn_request};
@@ -16,7 +18,7 @@ use super::pressed_enter;
 use super::widgets;
 use super::{
     MessageBoxResult, MessageBoxSpec, MessageBoxState, MessageButton, MessageSegment,
-    show_embedded_message_modal,
+    show_embedded_message_modal_with_enabled,
 };
 use crate::curseforge::{
     self, CurseForgeClient, FlameFilters, FlameResolvedFile, FlameSearchItem, FlameSort, FlameVersion,
@@ -28,6 +30,8 @@ use crate::modrinth::{
     self, ModSideFilter, PackFilters, PackProject, PackSort, PackVersion, modrinth_game_version,
 };
 use crate::services::meta::MetaClient;
+use crate::system::http::{self, DownloadJobOptions, TransferError};
+use crate::system::progress::{TaskProgress, TaskStepHandle, truncate_url_human_friendly};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui) enum UpdateChannel {
@@ -384,7 +388,6 @@ enum ReviewModalState {
     Closed,
     ResolvingDeps {
         req_id: u64,
-        base_items: Vec<SelectedDownload>,
         cancel: Arc<AtomicBool>,
     },
     Confirming {
@@ -435,6 +438,7 @@ pub(in crate::ui) struct ResourceUpdateReport {
 
 pub(in crate::ui) enum ResourceUpdateCheckEvent {
     Completed(u64, ResourceUpdateReport),
+    Cancelled(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -582,6 +586,7 @@ pub(in crate::ui) struct ResourceBrowserModal {
     pub(in crate::ui) confirm_close_state: MessageBoxState,
     pub(in crate::ui) downloading: bool,
     pub(in crate::ui) download_request_id: u64,
+    pending_progress: Option<Arc<TaskProgress>>,
 }
 
 impl ResourceBrowserModal {
@@ -639,6 +644,23 @@ impl ResourceBrowserModal {
             confirm_close_state: MessageBoxState::default(),
             downloading: false,
             download_request_id: 0,
+            pending_progress: None,
+        }
+    }
+
+    pub(in crate::ui) fn take_pending_progress(&mut self) -> Option<Arc<TaskProgress>> {
+        self.pending_progress.take()
+    }
+
+    pub(in crate::ui) fn finishes_active_progress(&self, event: &ResourceBrowserEvent) -> bool {
+        match event {
+            ResourceBrowserEvent::DependenciesResolved(req_id, _, _) => {
+                matches!(&self.review_state, ReviewModalState::ResolvingDeps { req_id: active, .. } if *active == *req_id)
+            }
+            ResourceBrowserEvent::DownloadFinished(id, _) => {
+                self.downloading && self.download_request_id == *id
+            }
+            _ => false,
         }
     }
 
@@ -788,16 +810,24 @@ impl ResourceBrowserModal {
                 None
             }
             ResourceBrowserEvent::DependenciesResolved(req_id, items, warnings) => {
-                if let ReviewModalState::ResolvingDeps { req_id: active, .. } = &self.review_state
+                if let ReviewModalState::ResolvingDeps {
+                    req_id: active,
+                    cancel,
+                } = &self.review_state
                     && *active == req_id
                 {
-                    self.review_state = ReviewModalState::Confirming {
-                        items,
-                        warnings,
-                        roots_expanded: true,
-                        show_deps: true,
-                    };
-                    self.review_step = true;
+                    if cancel.load(Ordering::Relaxed) {
+                        self.review_state = ReviewModalState::Closed;
+                        self.review_step = false;
+                    } else {
+                        self.review_state = ReviewModalState::Confirming {
+                            items,
+                            warnings,
+                            roots_expanded: true,
+                            show_deps: true,
+                        };
+                        self.review_step = true;
+                    }
                 }
                 None
             }
@@ -917,23 +947,17 @@ impl ResourceBrowserModal {
         let Some(vs) = sel.versions.ready() else {
             return;
         };
-        let mut chosen = None;
-        if let Some(qid) = &queued_ver_id {
-            chosen = filtered_indices.iter().copied().find(|&i| vs[i].id == *qid);
-        }
-        if chosen.is_none()
-            && let Some(curr) = sel.version_index
-            && filtered_indices.contains(&curr)
-        {
-            chosen = Some(curr);
-        }
-        if chosen.is_none() {
-            chosen = filtered_indices
-                .iter()
-                .copied()
-                .find(|&i| self.preferred_channel.matches(&vs[i].version_type))
-                .or_else(|| filtered_indices.first().copied());
-        }
+        let chosen = queued_ver_id
+            .as_ref()
+            .and_then(|qid| filtered_indices.iter().copied().find(|&i| vs[i].id == *qid))
+            .or_else(|| sel.version_index.filter(|curr| filtered_indices.contains(curr)))
+            .or_else(|| {
+                filtered_indices
+                    .iter()
+                    .copied()
+                    .find(|&i| self.preferred_channel.matches(&vs[i].version_type))
+                    .or_else(|| filtered_indices.first().copied())
+            });
         if let Some(sel) = &mut self.selection {
             sel.version_index = chosen;
         }
@@ -1007,7 +1031,7 @@ impl ResourceBrowserModal {
 
         let versions = match provider {
             ProviderTab::Modrinth => {
-                let pid = project_id.clone();
+                let pid = project_id;
                 let mr_filters = filters.to_modrinth();
                 spawn_request(ctx, tx, move |id| {
                     super::Event::ResourceBrowser(ResourceBrowserEvent::Versions(
@@ -1094,7 +1118,7 @@ impl ResourceBrowserModal {
             ProviderTab::CurseForge => {
                 let Some(client) = self.flame_client.clone() else {
                     self.search_request = Request::Failed(
-                        "CurseForge API key is not configured. Add a CurseForge API key in Settings -> APIs to browse CurseForge."
+                        "CurseForge is unavailable. Check your key under Settings → Services → API Keys."
                             .into(),
                     );
                     return;
@@ -1126,6 +1150,7 @@ impl ResourceBrowserModal {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::ui) fn show(
         &mut self,
         ctx: &Context,
@@ -1134,17 +1159,41 @@ impl ResourceBrowserModal {
         root: &Path,
         mod_dependencies_disabled: bool,
     ) -> BrowserAction {
+        self.show_with_enabled(ctx, tx, artwork, root, mod_dependencies_disabled, true)
+    }
+
+    pub(in crate::ui) fn show_with_enabled(
+        &mut self,
+        ctx: &Context,
+        tx: &mpsc::Sender<super::Event>,
+        artwork: &mut super::Artwork,
+        root: &Path,
+        mod_dependencies_disabled: bool,
+        enabled: bool,
+    ) -> BrowserAction {
         let mut action = BrowserAction::KeepOpen;
         let screen = ctx.screen_rect().size();
         let dlg_w = (screen.x * 0.88).clamp(760.0, 1080.0);
         let dlg_h = (screen.y * 0.84).clamp(480.0, 740.0);
 
         let title = self.title();
+        let body_enabled = enabled && !self.downloading;
         let modal_id = Id::new("resource_download_modal");
         let modal_area = egui::Modal::default_area(modal_id)
             .constrain(true)
-            .default_size(vec2(dlg_w, dlg_h));
-        let modal = egui::Modal::new(modal_id).area(modal_area).show(ctx, |ui| {
+            .default_size(vec2(dlg_w, dlg_h))
+            .interactable(body_enabled);
+        let modal = widgets::show_modal_with_enabled(
+            ctx,
+            modal_id,
+            modal_area,
+            None,
+            None,
+            body_enabled,
+            |ui| {
+                if !body_enabled {
+                    ui.disable();
+                }
             ui.set_width(dlg_w);
             ui.set_height(dlg_h);
 
@@ -1154,15 +1203,6 @@ impl ResourceBrowserModal {
                 ui.label(RichText::new(&title).size(13.5).strong());
             });
             ui.separator();
-
-            if self.downloading {
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Downloading selected resources…");
-                });
-                return;
-            }
 
             let body_h = (dlg_h - 38.0).max(280.0);
             if self.changing.is_some() {
@@ -1240,16 +1280,9 @@ impl ResourceBrowserModal {
 
         let has_overlay = !matches!(self.review_state, ReviewModalState::Closed);
         match self.review_state.clone() {
-            ReviewModalState::Closed => {}
-            ReviewModalState::ResolvingDeps {
-                base_items,
-                cancel,
-                ..
-            } => {
-                self.show_dep_resolve_modal(ctx, &base_items, &cancel);
-            }
+            ReviewModalState::Closed | ReviewModalState::ResolvingDeps { .. } => {}
             ReviewModalState::Confirming { .. } => {
-                self.show_review_modal(ctx, tx);
+                self.show_review_modal(ctx, tx, enabled);
             }
         }
 
@@ -1264,12 +1297,13 @@ impl ResourceBrowserModal {
             )
             .with_buttons([MessageButton::yes(), MessageButton::no()])
             .with_default("no");
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ctx,
                 artwork,
                 root,
                 &spec,
                 &mut self.confirm_close_state,
+                enabled,
             ) {
                 MessageBoxResult::Pending => {}
                 MessageBoxResult::Triggered("yes") => {
@@ -1280,7 +1314,7 @@ impl ResourceBrowserModal {
                     self.confirm_close = false;
                 }
             }
-        } else if !has_overlay && widgets::dialog_escape(ctx, &modal) && !self.downloading {
+        } else if enabled && !has_overlay && widgets::dialog_escape(ctx, &modal) && !self.downloading {
             if self.selected_downloads.is_empty() {
                 return BrowserAction::Close;
             }
@@ -1411,11 +1445,13 @@ impl ResourceBrowserModal {
                     }
                 }
                 let review_resp = ui
-                    .add_enabled(count > 0, egui::Button::new("Review and confirm"))
+                    .add_enabled(count > 0 && !self.downloading, egui::Button::new("Review and confirm"))
                     .on_hover_text(
                         "Opens a new popup to review your selected resources and confirm your selection. Shortcut: Ctrl+Return",
                     );
-                let ctrl_enter = count > 0
+                let ctrl_enter = ui.is_enabled()
+                    && count > 0
+                    && !self.downloading
                     && !self.confirm_close
                     && matches!(self.review_state, ReviewModalState::Closed)
                     && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
@@ -1460,10 +1496,14 @@ impl ResourceBrowserModal {
 
         let req_id = self.dep_req_id.wrapping_add(1);
         self.dep_req_id = req_id;
-        let cancel = Arc::new(AtomicBool::new(false));
+        let wake_ctx = ctx.clone();
+        let progress = TaskProgress::new("Please wait...", Arc::new(move || wake_ctx.request_repaint()));
+        progress.set_status("Searching for dependencies...");
+        progress.set_abortable(true, true);
+        let cancel = progress.cancelled_arc();
+        self.pending_progress = Some(Arc::clone(&progress));
         self.review_state = ReviewModalState::ResolvingDeps {
             req_id,
-            base_items: base_items.clone(),
             cancel: Arc::clone(&cancel),
         };
         spawn_resolve_review_dependencies(
@@ -1475,6 +1515,7 @@ impl ResourceBrowserModal {
             self.instance_loaders.clone(),
             self.installed_ids.clone(),
             cancel,
+            Some(progress),
         );
     }
 
@@ -1521,7 +1562,7 @@ impl ResourceBrowserModal {
                 &search_hint,
             );
             search_has_focus = resp.has_focus();
-            submit_query = pressed_enter(ui, &resp);
+            submit_query = ui.is_enabled() && pressed_enter(ui, &resp);
         });
 
         let is_loading = matches!(self.search_request, Request::Loading(_));
@@ -1550,7 +1591,7 @@ impl ResourceBrowserModal {
         let mut fetch_next = false;
         let mut visible_icons: Vec<String> = Vec::new();
         let query_changed = self.submitted_query.as_deref() != Some(self.search_query.as_str());
-        let mut visible_projects: Vec<UnifiedProject> = Vec::new();
+        let mut filtered_projects = Vec::new();
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1577,62 +1618,62 @@ impl ResourceBrowserModal {
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if !query_changed {
-                        let projects_snapshot = self.projects.clone();
-                        let mut row_idx = 0_usize;
-                        for proj in projects_snapshot {
-                            if !self.project_passes_local_filters(&proj) {
-                                continue;
+                        filtered_projects.extend(
+                            self.projects.iter().enumerate().filter_map(|(index, project)| {
+                                self.project_passes_local_filters(project).then_some(index)
+                            }),
+                        );
+                        super::browser_ui::show_project_rows(ui, filtered_projects.len(), |ui, rows| {
+                            for row_idx in rows {
+                                let proj = &self.projects[filtered_projects[row_idx]];
+                                let selected = self
+                                    .selection
+                                    .as_ref()
+                                    .is_some_and(|s| s.project.id == proj.id);
+                                let queued = self
+                                    .selected_downloads
+                                    .iter()
+                                    .any(|d| d.project.id == proj.id && d.provider == proj.provider);
+                                let installed = self.is_project_installed(proj);
+                                let icon = proj
+                                    .icon_url
+                                    .as_ref()
+                                    .and_then(|url| self.icons.get(url))
+                                    .and_then(Request::ready);
+                                let item_resp = ui
+                                    .push_id((proj.provider as u8, &proj.id), |ui| {
+                                        super::ProjectItem::new(
+                                            &proj.title,
+                                            &proj.description,
+                                            icon,
+                                            vec2(40.0, 40.0),
+                                            selected,
+                                        )
+                                        .with_placeholder(placeholder_tex)
+                                        .with_checkbox(queued)
+                                        .with_installed(installed)
+                                        .with_multiline_description(true)
+                                        .with_sharp_selection(true)
+                                        .with_alternate_row(row_idx % 2 == 1)
+                                        .show_interactive(ui)
+                                    })
+                                    .inner;
+                                if item_resp.checkbox_clicked
+                                    || item_resp.row.double_clicked()
+                                    || item_resp.row.middle_clicked()
+                                {
+                                    toggled_project = Some(proj.clone());
+                                } else if item_resp.row.clicked() && !selected {
+                                    picked_project = Some(proj.clone());
+                                }
+                                if ui.is_rect_visible(item_resp.row.rect)
+                                    && let Some(url) = &proj.icon_url
+                                    && !self.icons.contains_key(url)
+                                {
+                                    visible_icons.push(url.clone());
+                                }
                             }
-                            let alternate_row = row_idx % 2 == 1;
-                            row_idx += 1;
-                            visible_projects.push(proj.clone());
-                            let selected = self
-                                .selection
-                                .as_ref()
-                                .is_some_and(|s| s.project.id == proj.id);
-                            let queued = self
-                                .selected_downloads
-                                .iter()
-                                .any(|d| d.project.id == proj.id && d.provider == proj.provider);
-                            let installed = self.is_project_installed(&proj);
-                            let icon = proj
-                                .icon_url
-                                .as_ref()
-                                .and_then(|url| self.icons.get(url))
-                                .and_then(Request::ready);
-                            let item_resp = ui
-                                .push_id((proj.provider as u8, &proj.id), |ui| {
-                                    super::ProjectItem::new(
-                                        &proj.title,
-                                        &proj.description,
-                                        icon,
-                                        vec2(40.0, 40.0),
-                                        selected,
-                                    )
-                                    .with_placeholder(placeholder_tex)
-                                    .with_checkbox(queued)
-                                    .with_installed(installed)
-                                    .with_multiline_description(true)
-                                    .with_sharp_selection(true)
-                                    .with_alternate_row(alternate_row)
-                                    .show_interactive(ui)
-                                })
-                                .inner;
-                            if item_resp.checkbox_clicked
-                                || item_resp.row.double_clicked()
-                                || item_resp.row.middle_clicked()
-                            {
-                                toggled_project = Some(proj.clone());
-                            } else if item_resp.row.clicked() && !selected {
-                                picked_project = Some(proj.clone());
-                            }
-                            if ui.is_rect_visible(item_resp.row.rect)
-                                && let Some(url) = &proj.icon_url
-                                && !self.icons.contains_key(url)
-                            {
-                                visible_icons.push(url.clone());
-                            }
-                        }
+                        });
                     }
 
                     match &self.search_request {
@@ -1653,13 +1694,7 @@ impl ResourceBrowserModal {
                             ui.label("No matching resources found.");
                         }
                         Request::Ready(()) if !query_changed && self.next_offset.is_some() => {
-                            let (sentinel_rect, _) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 1.0),
-                                egui::Sense::hover(),
-                            );
-                            if !ui.is_sizing_pass() && ui.is_rect_visible(sentinel_rect) {
-                                fetch_next = true;
-                            }
+                            fetch_next = super::browser_ui::end_of_results_visible(ui);
                         }
                         _ => {}
                     }
@@ -1677,21 +1712,24 @@ impl ResourceBrowserModal {
         });
 
         // Keyboard navigation in pack list when search box does not have focus
-        if !search_has_focus
+        if ui.is_enabled()
+            && !search_has_focus
             && matches!(self.review_state, ReviewModalState::Closed)
             && !self.confirm_close
-            && !visible_projects.is_empty()
+            && !filtered_projects.is_empty()
         {
             let cur_idx = self
                 .selection
                 .as_ref()
-                .and_then(|s| visible_projects.iter().position(|p| p.id == s.project.id));
+                .and_then(|s| filtered_projects.iter().position(|&index| {
+                    self.projects[index].id == s.project.id
+                }));
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
-                let next = cur_idx.map_or(0, |idx| (idx + 1).min(visible_projects.len() - 1));
-                picked_project = Some(visible_projects[next].clone());
+                let next = cur_idx.map_or(0, |idx| (idx + 1).min(filtered_projects.len() - 1));
+                picked_project = Some(self.projects[filtered_projects[next]].clone());
             } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
                 let prev = cur_idx.map_or(0, |idx| idx.saturating_sub(1));
-                picked_project = Some(visible_projects[prev].clone());
+                picked_project = Some(self.projects[filtered_projects[prev]].clone());
             } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
                 && let Some(sel) = &self.selection
             {
@@ -2032,14 +2070,21 @@ impl ResourceBrowserModal {
                         .on_disabled_hover_text(
                             "This resource version disallows third-party downloads.",
                         );
-                    if button.clicked() {
+                    if button.clicked() && !self.downloading {
                         let req_id = self.download_request_id.wrapping_add(1);
                         self.download_request_id = req_id;
                         self.downloading = true;
+                        let wake_ctx = ctx.clone();
+                        let progress = TaskProgress::new(
+                            "Please wait...",
+                            Arc::new(move || wake_ctx.request_repaint()),
+                        );
+                        progress.set_abortable(true, true);
+                        self.pending_progress = Some(Arc::clone(&progress));
                         let target_folder = self.target_folder.clone();
                         let kind = self.kind;
                         let flame_client = self.flame_client.clone();
-                        spawn_replace_single_resource(
+                        spawn_replace_single_resource_with_progress(
                             ctx,
                             tx,
                             req_id,
@@ -2052,6 +2097,7 @@ impl ResourceBrowserModal {
                             ch.slug,
                             ver,
                             flame_client,
+                            Some(progress),
                         );
                     }
                 } else {
@@ -2537,48 +2583,12 @@ impl ResourceBrowserModal {
         Some((&sel.project, ver))
     }
 
-    fn show_dep_resolve_modal(
+    fn show_review_modal(
         &mut self,
         ctx: &Context,
-        base_items: &[SelectedDownload],
-        cancel: &Arc<AtomicBool>,
+        tx: &mpsc::Sender<super::Event>,
+        enabled: bool,
     ) {
-        let mut skip = false;
-        let mut abort = false;
-        let modal = egui::Modal::new(Id::new("resource_dep_resolve_modal")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.label(RichText::new("Download dependencies").strong());
-            ui.separator();
-            ui.label("Searching for dependencies...");
-            ui.add_space(6.0);
-            paint_indeterminate_progress(ui, ctx, 356.0, 6.0);
-            ui.add_space(8.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Cancel").clicked() {
-                    abort = true;
-                }
-                if ui.button("Skip").clicked() {
-                    skip = true;
-                }
-            });
-        });
-        if skip {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            self.review_state = ReviewModalState::Confirming {
-                items: build_review_items(base_items, Vec::new()),
-                warnings: Vec::new(),
-                roots_expanded: true,
-                show_deps: true,
-            };
-            self.review_step = true;
-        } else if abort || widgets::dialog_escape(ctx, &modal) {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            self.review_state = ReviewModalState::Closed;
-            self.review_step = false;
-        }
-    }
-
-    fn show_review_modal(&mut self, ctx: &Context, tx: &mpsc::Sender<super::Event>) {
         let ReviewModalState::Confirming {
             mut items,
             warnings,
@@ -2597,7 +2607,18 @@ impl ResourceBrowserModal {
         let mut close_review = false;
         let mut confirm_ok = false;
 
-        let modal = egui::Modal::new(Id::new("resource_review_modal")).show(ctx, |ui| {
+        let modal_id = Id::new("resource_review_modal");
+        let modal = widgets::show_modal_with_enabled(
+            ctx,
+            modal_id,
+            egui::Modal::default_area(modal_id).interactable(enabled),
+            None,
+            None,
+            enabled,
+            |ui| {
+            if !enabled {
+                ui.disable();
+            }
             ui.set_width(dlg_w);
             ui.set_height(dlg_h);
             ui.horizontal(|ui| {
@@ -2729,16 +2750,21 @@ impl ResourceBrowserModal {
             });
         });
 
-        if close_review || widgets::dialog_escape(ctx, &modal) {
+        if enabled && (close_review || widgets::dialog_escape(ctx, &modal)) {
             self.review_state = ReviewModalState::Closed;
             self.review_step = false;
             return;
         }
 
-        if confirm_ok {
+        if enabled && confirm_ok {
             let req_id = self.download_request_id.wrapping_add(1);
             self.download_request_id = req_id;
             self.downloading = true;
+            let wake_ctx = ctx.clone();
+            let progress =
+                TaskProgress::new("Please wait...", Arc::new(move || wake_ctx.request_repaint()));
+            progress.set_abortable(true, true);
+            self.pending_progress = Some(Arc::clone(&progress));
             self.review_state = ReviewModalState::Closed;
             self.review_step = false;
             let selected: Vec<SelectedDownload> = items
@@ -2746,7 +2772,7 @@ impl ResourceBrowserModal {
                 .filter(|d| d.download.enabled)
                 .map(|d| d.download)
                 .collect();
-            spawn_download_batch(
+            spawn_download_batch_with_progress(
                 ctx,
                 tx,
                 req_id,
@@ -2756,6 +2782,7 @@ impl ResourceBrowserModal {
                 false,
                 self.installed_ids.clone(),
                 self.flame_client.clone(),
+                Some(progress),
             );
             return;
         }
@@ -2901,6 +2928,7 @@ fn spawn_resolve_review_dependencies(
     loaders: Vec<String>,
     installed_ids: HashSet<String>,
     cancel: Arc<AtomicBool>,
+    progress: Option<Arc<TaskProgress>>,
 ) {
     let (ctx, tx) = (ctx.clone(), tx.clone());
     thread::spawn(move || {
@@ -2918,11 +2946,15 @@ fn spawn_resolve_review_dependencies(
             ..Default::default()
         };
         let Some(first_folder) = base_items.first().map(|i| i.target_folder.clone()) else {
+            let _ = tx.send(super::Event::ResourceBrowser(
+                ResourceBrowserEvent::DependenciesResolved(req_id, Vec::new(), Vec::new()),
+            ));
+            ctx.request_repaint();
             return;
         };
         let first_kind = base_items.first().map(|i| i.kind).unwrap_or(ResourceKind::Mods);
 
-        let mut needed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut needed_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for item in &base_items {
             if item.provider != ProviderTab::Modrinth {
                 continue;
@@ -2934,62 +2966,148 @@ fn spawn_resolve_review_dependencies(
                 if let Some(pid) = dep.project_id.as_deref()
                     && !seen.contains(pid)
                 {
-                    needed
+                    needed_map
                         .entry(pid.to_owned())
                         .or_default()
                         .push(item.project.title.clone());
                 }
             }
         }
+        let needed: Vec<(String, Vec<String>)> = needed_map
+            .into_iter()
+            .filter(|(pid, _)| seen.insert(pid.clone()))
+            .collect();
 
-        let mut deps = Vec::new();
-        let mut warnings = Vec::new();
-        for (dep_pid, req_by) in needed {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            if !seen.insert(dep_pid.clone()) {
-                continue;
-            }
-            let proj = match modrinth::pack_details(&dep_pid) {
-                Ok(p) => UnifiedProject::from_modrinth(p, first_kind.modrinth_project_type()),
-                Err(err) => {
-                    warnings.push(format!(
-                        "Dependency {dep_pid} (required by {}): {err:#}",
-                        req_by.join(", ")
-                    ));
-                    continue;
-                }
+        if needed.is_empty() {
+            let items = if cancel.load(Ordering::Relaxed)
+                || progress.as_ref().is_some_and(|p| p.is_cancelled())
+            {
+                Vec::new()
+            } else {
+                build_review_items(&base_items, Vec::new())
             };
-            match modrinth::pack_versions(&dep_pid, &filters) {
-                Ok(vs) if !vs.is_empty() => {
-                    let maybe_installed =
-                        installed_ids.contains(&proj.id) || installed_ids.contains(&proj.slug);
-                    deps.push(ReviewItem {
-                        download: SelectedDownload {
-                            provider: ProviderTab::Modrinth,
-                            project: proj,
-                            version: UnifiedVersion::from_modrinth(vs.into_iter().next().unwrap()),
-                            target_folder: first_folder.clone(),
-                            kind: first_kind,
-                            enabled: !maybe_installed,
-                        },
-                        required_by: req_by,
-                        maybe_installed,
-                        expanded: true,
-                    });
-                }
-                _ => warnings.push(format!(
-                    "Could not find compatible dependency {} for Minecraft {}",
-                    proj.title, mc_version
-                )),
-            }
-        }
-
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = tx.send(super::Event::ResourceBrowser(
+                ResourceBrowserEvent::DependenciesResolved(req_id, items, Vec::new()),
+            ));
+            ctx.request_repaint();
             return;
         }
-        let items = build_review_items(&base_items, deps);
+
+        let is_cancelled = || {
+            cancel.load(Ordering::Relaxed) || progress.as_ref().is_some_and(|p| p.is_cancelled())
+        };
+        type DependencyResult = std::result::Result<ReviewItem, String>;
+        type DependencySlot<'a> = (&'a (String, Vec<String>), &'a Mutex<Option<DependencyResult>>);
+        let slots: Vec<Mutex<Option<DependencyResult>>> =
+            (0..needed.len()).map(|_| Mutex::new(None)).collect();
+        let pairs: Vec<DependencySlot<'_>> = needed.iter().zip(slots.iter()).collect();
+        let total = pairs.len();
+        if let Some(p) = &progress {
+            p.set_abortable(true, true);
+            p.set_status("Checking for dependencies...");
+            p.set_progress(0, Some(total as u64));
+        }
+
+        let _ = super::run_guarded(|| {
+            let api_base = modrinth::api_base();
+            let _ = http::run_download_job(
+                &pairs,
+                DownloadJobOptions {
+                    job_name: "Checking for dependencies...",
+                    workers: http::configured_concurrent_downloads(),
+                    max_tries: 0,
+                    ask_retry: false,
+                },
+                progress.as_ref(),
+                &cancel,
+                |&((dep_pid, _), _)| {
+                    (total > 1)
+                        .then(|| reqwest::Url::parse(&format!("{api_base}/project/{dep_pid}")).ok())
+                        .flatten()
+                },
+                |&((dep_pid, req_by), slot), step, worker_cancel| {
+                    if worker_cancel.load(Ordering::Relaxed) || is_cancelled() {
+                        return Err(TransferError::cancelled(None));
+                    }
+                    if total == 1 {
+                        step.set_status("Checking for dependencies...");
+                    } else {
+                        step.set_status(format!("Checking dependency {dep_pid}..."));
+                    }
+                    let proj = match modrinth::pack_details_cancellable(dep_pid, Some(worker_cancel)) {
+                        Ok(p) => UnifiedProject::from_modrinth(p, first_kind.modrinth_project_type()),
+                        Err(err) => {
+                            if worker_cancel.load(Ordering::Relaxed) || is_cancelled() {
+                                return Err(TransferError::cancelled(None));
+                            }
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!(
+                                "Dependency {dep_pid} (required by {}): {err:#}",
+                                req_by.join(", ")
+                            )));
+                            return Err(TransferError::from_anyhow(None, err));
+                        }
+                    };
+                    if worker_cancel.load(Ordering::Relaxed) || is_cancelled() {
+                        return Err(TransferError::cancelled(None));
+                    }
+                    match modrinth::pack_versions_cancellable(dep_pid, &filters, Some(worker_cancel)) {
+                        Ok(vs) if !vs.is_empty() => {
+                            let maybe_installed = installed_ids.contains(&proj.id)
+                                || installed_ids.contains(&proj.slug);
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(ReviewItem {
+                                download: SelectedDownload {
+                                    provider: ProviderTab::Modrinth,
+                                    project: proj,
+                                    version: UnifiedVersion::from_modrinth(
+                                        vs.into_iter().next().unwrap(),
+                                    ),
+                                    target_folder: first_folder.clone(),
+                                    kind: first_kind,
+                                    enabled: !maybe_installed,
+                                },
+                                required_by: req_by.clone(),
+                                maybe_installed,
+                                expanded: true,
+                            }));
+                            if total == 1
+                                && let Some(p) = &progress
+                            {
+                                p.set_progress(1, Some(1));
+                            }
+                            Ok(())
+                        }
+                        Err(err) if worker_cancel.load(Ordering::Relaxed) || is_cancelled() => {
+                            let _ = err;
+                            Err(TransferError::cancelled(None))
+                        }
+                        _ => {
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!(
+                                "Could not find compatible dependency {} for Minecraft {}",
+                                proj.title, mc_version
+                            )));
+                            Err(TransferError::new(None, "No compatible dependency version found"))
+                        }
+                    }
+                },
+            );
+            Ok(())
+        });
+
+        let (items, warnings) = if is_cancelled() {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut deps = Vec::new();
+            let mut warnings = Vec::new();
+            for slot in slots {
+                if let Some(entry) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    match entry {
+                        Ok(item) => deps.push(item),
+                        Err(warn) => warnings.push(warn),
+                    }
+                }
+            }
+            (build_review_items(&base_items, deps), warnings)
+        };
         let _ = tx.send(super::Event::ResourceBrowser(
             ResourceBrowserEvent::DependenciesResolved(req_id, items, warnings),
         ));
@@ -3011,6 +3129,7 @@ pub(in crate::ui) struct ResourceUpdateDialog {
     pub(in crate::ui) applying: bool,
     pub(in crate::ui) failed_ack: bool,
     pub(in crate::ui) failed_msg_state: MessageBoxState,
+    pending_progress: Option<Arc<TaskProgress>>,
 }
 
 impl ResourceUpdateDialog {
@@ -3023,16 +3142,22 @@ impl ResourceUpdateDialog {
             applying: false,
             failed_ack: false,
             failed_msg_state: MessageBoxState::default(),
+            pending_progress: None,
         }
     }
 
-    pub(in crate::ui) fn show(
+    pub(in crate::ui) fn take_pending_progress(&mut self) -> Option<Arc<TaskProgress>> {
+        self.pending_progress.take()
+    }
+
+    pub(in crate::ui) fn show_with_enabled(
         &mut self,
         ctx: &Context,
         artwork: &mut super::Artwork,
         root: &Path,
         tx: &mpsc::Sender<super::Event>,
         flame_client: Option<CurseForgeClient>,
+        enabled: bool,
     ) -> UpdateDialogAction {
         let Some(report) = &mut self.report else {
             return UpdateDialogAction::Closed;
@@ -3066,12 +3191,13 @@ impl ResourceUpdateDialog {
             .with_checkbox("Disable unavailable mods")
             .with_buttons([MessageButton::ok(), MessageButton::cancel()])
             .with_default("ok");
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ctx,
                 artwork,
                 root,
                 &spec,
                 &mut self.failed_msg_state,
+                enabled,
             ) {
                 MessageBoxResult::Pending => return UpdateDialogAction::KeepOpen,
                 MessageBoxResult::Triggered("ok") => {
@@ -3096,20 +3222,23 @@ impl ResourceUpdateDialog {
         let dlg_w = (screen.x * 0.78).clamp(520.0, 820.0);
         let dlg_h = (screen.y * 0.78).clamp(380.0, 620.0);
 
-        let modal = egui::Modal::new(Id::new("resource_update_confirm_modal")).show(ctx, |ui| {
+        let body_enabled = enabled && !self.applying;
+        let modal_id = Id::new("resource_update_confirm_modal");
+        let modal = widgets::show_modal_with_enabled(
+            ctx,
+            modal_id,
+            egui::Modal::default_area(modal_id).interactable(body_enabled),
+            None,
+            None,
+            body_enabled,
+            |ui| {
+            if !body_enabled {
+                ui.disable();
+            }
             ui.set_width(dlg_w);
             ui.set_height(dlg_h);
             ui.heading("Confirm resources to update");
             ui.separator();
-
-            if self.applying {
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Downloading and applying updates…");
-                });
-                return;
-            }
 
             ui.label("You're about to update the following resources:");
             ui.add_space(4.0);
@@ -3186,17 +3315,25 @@ impl ResourceUpdateDialog {
                     }
                     let count = report.updates.iter().filter(|u| u.checked).count();
                     if ui
-                        .add_enabled(count > 0 || self.disable_unavailable, egui::Button::new("OK"))
+                        .add_enabled((count > 0 || self.disable_unavailable) && !self.applying, egui::Button::new("OK"))
                         .clicked()
                     {
                         self.applying = true;
+                        let wake_ctx = ctx.clone();
+                        let progress = TaskProgress::new(
+                            "Please wait...",
+                            Arc::new(move || wake_ctx.request_repaint()),
+                        );
+                        progress.set_abortable(true, true);
+                        self.pending_progress = Some(Arc::clone(&progress));
                         let selected: Vec<PendingResourceUpdate> =
                             report.updates.iter().filter(|u| u.checked).cloned().collect();
-                        spawn_apply_updates(
+                        spawn_apply_updates_with_progress(
                             ctx,
                             tx,
                             selected,
                             flame_client.map(Arc::new),
+                            Some(progress),
                         );
                         if self.disable_unavailable {
                             action = UpdateDialogAction::DisableUnavailableAndApply;
@@ -3206,7 +3343,7 @@ impl ResourceUpdateDialog {
             });
         });
 
-        if widgets::dialog_escape(ctx, &modal) && !self.applying {
+        if enabled && widgets::dialog_escape(ctx, &modal) && !self.applying {
             return UpdateDialogAction::Closed;
         }
         action
@@ -3220,6 +3357,7 @@ pub(in crate::ui) enum UpdateDialogAction {
     Closed,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn spawn_replace_single_resource(
     ctx: &Context,
@@ -3235,18 +3373,67 @@ fn spawn_replace_single_resource(
     version: UnifiedVersion,
     flame_client: Option<Arc<CurseForgeClient>>,
 ) {
+    spawn_replace_single_resource_with_progress(
+        ctx,
+        tx,
+        req_id,
+        target_folder,
+        kind,
+        old_path,
+        enabled,
+        provider,
+        project_name,
+        old_slug,
+        version,
+        flame_client,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_replace_single_resource_with_progress(
+    ctx: &Context,
+    tx: &mpsc::Sender<super::Event>,
+    req_id: u64,
+    target_folder: PathBuf,
+    _kind: ResourceKind,
+    old_path: PathBuf,
+    enabled: bool,
+    provider: ProviderTab,
+    project_name: String,
+    old_slug: String,
+    version: UnifiedVersion,
+    _flame_client: Option<Arc<CurseForgeClient>>,
+    progress: Option<Arc<TaskProgress>>,
+) {
     let (ctx, tx) = (ctx.clone(), tx.clone());
     thread::spawn(move || {
         let result = super::run_guarded(|| {
-            replace_or_install_version(
+            let specs = [StagedDownloadSpec {
+                label: &project_name,
+                provider,
+                version: &version,
+                target_folder: &target_folder,
+            }];
+            let (_stage_dirs, mut outcomes, job_err) =
+                stage_resource_downloads_concurrently(&specs, "Resource download", progress.as_ref())?;
+            if let Some(err) = job_err {
+                return Err(err);
+            }
+            let staged = match outcomes.pop() {
+                Some(StagedOutcome::Staged(s)) => s,
+                Some(StagedOutcome::Failed(msg)) => bail!("{project_name}: {msg}"),
+                _ => bail!("Missing staged resource for {project_name}"),
+            };
+            commit_staged_version(
                 &target_folder,
-                kind,
+                StagedSource::TempPath(staged.temp_path),
+                &staged.clean_name,
                 provider,
                 &project_name,
                 &old_slug,
                 &version,
                 enabled,
-                flame_client.as_deref(),
                 Some(&old_path),
                 Some(&old_slug),
             )?;
@@ -3264,7 +3451,7 @@ fn spawn_replace_single_resource(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_download_batch(
+fn spawn_download_batch_with_progress(
     ctx: &Context,
     tx: &mpsc::Sender<super::Event>,
     req_id: u64,
@@ -3273,48 +3460,96 @@ fn spawn_download_batch(
     loaders: Vec<String>,
     resolve_deps: bool,
     installed_ids: HashSet<String>,
-    flame_client: Option<Arc<CurseForgeClient>>,
+    _flame_client: Option<Arc<CurseForgeClient>>,
+    progress: Option<Arc<TaskProgress>>,
 ) {
     let (ctx, tx) = (ctx.clone(), tx.clone());
     thread::spawn(move || {
         let result = super::run_guarded(|| {
+            let is_cancelled = || progress.as_ref().is_some_and(|p| p.is_cancelled());
+            ensure!(!is_cancelled(), "Resource download cancelled");
+
             let mut report = DownloadReport {
                 installed: 0,
                 warnings: Vec::new(),
                 blocked: Vec::new(),
             };
             if resolve_deps {
+                let cancel_flag = progress.as_ref().map(|p| p.cancelled_flag());
                 resolve_modrinth_required_dependencies(
                     &mut items,
                     &mc_version,
                     &loaders,
                     &installed_ids,
                     &mut report.warnings,
+                    cancel_flag,
                 );
+                ensure!(!is_cancelled(), "Resource download cancelled");
             }
-            for item in &items {
+
+            let mut remote_items = Vec::new();
+            for item in items {
                 if item.version.download_url.is_none() {
                     report.blocked.push((
-                        item.project.title.clone(),
-                        item.version.filename.clone(),
-                        item.version.browser_download_url.clone(),
+                        item.project.title,
+                        item.version.filename,
+                        item.version.browser_download_url,
                     ));
-                    continue;
+                } else {
+                    remote_items.push(item);
                 }
-                match install_single_version(
-                    &item.target_folder,
-                    item.kind,
-                    item.provider,
-                    &item.project.title,
-                    &item.project.slug,
-                    &item.version,
-                    true,
-                    flame_client.as_deref(),
-                ) {
-                    Ok(()) => report.installed += 1,
-                    Err(err) => report
-                        .warnings
-                        .push(format!("{}: {err:#}", item.project.title)),
+            }
+            if remote_items.is_empty() {
+                return Ok(report);
+            }
+
+            let specs: Vec<StagedDownloadSpec<'_>> = remote_items
+                .iter()
+                .map(|item| StagedDownloadSpec {
+                    label: &item.project.title,
+                    provider: item.provider,
+                    version: &item.version,
+                    target_folder: &item.target_folder,
+                })
+                .collect();
+            let (_stage_dirs, outcomes, job_err) =
+                stage_resource_downloads_concurrently(&specs, "Resource download", progress.as_ref())?;
+
+            for (item, outcome) in remote_items.into_iter().zip(outcomes) {
+                ensure!(!is_cancelled(), "Resource download cancelled");
+                match outcome {
+                    StagedOutcome::Staged(staged) => {
+                        match commit_staged_version(
+                            &item.target_folder,
+                            StagedSource::TempPath(staged.temp_path),
+                            &staged.clean_name,
+                            item.provider,
+                            &item.project.title,
+                            &item.project.slug,
+                            &item.version,
+                            item.enabled,
+                            None,
+                            None,
+                        ) {
+                            Ok(()) => report.installed += 1,
+                            Err(err) => report
+                                .warnings
+                                .push(format!("{}: {err:#}", item.project.title)),
+                        }
+                    }
+                    StagedOutcome::Failed(msg) => {
+                        report
+                            .warnings
+                            .push(format!("{}: {msg}", item.project.title));
+                    }
+                    StagedOutcome::NotAttempted => {
+                        let fallback = job_err
+                            .as_ref()
+                            .map_or_else(|| "Download aborted".to_owned(), ToString::to_string);
+                        report
+                            .warnings
+                            .push(format!("{}: {fallback}", item.project.title));
+                    }
                 }
             }
             Ok(report)
@@ -3332,6 +3567,7 @@ fn resolve_modrinth_required_dependencies(
     loaders: &[String],
     installed_ids: &HashSet<String>,
     warnings: &mut Vec<String>,
+    cancelled: Option<&AtomicBool>,
 ) {
     let mut seen: HashSet<String> = installed_ids.clone();
     for item in items.iter() {
@@ -3348,10 +3584,16 @@ fn resolve_modrinth_required_dependencies(
     };
     let mut extra = Vec::new();
     for item in items.iter() {
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return;
+        }
         if item.provider != ProviderTab::Modrinth {
             continue;
         }
         for dep in &item.version.dependencies {
+            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return;
+            }
             if dep.dep_type != "required" {
                 continue;
             }
@@ -3367,14 +3609,16 @@ fn resolve_modrinth_required_dependencies(
             ) else {
                 continue;
             };
-            let proj = match modrinth::pack_details(dep_pid) {
+            let proj = match modrinth::pack_details_cancellable(dep_pid, cancelled) {
                 Ok(p) => UnifiedProject::from_modrinth(p, first_kind.modrinth_project_type()),
                 Err(err) => {
-                    warnings.push(format!("Dependency {dep_pid}: {err:#}"));
+                    if !cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        warnings.push(format!("Dependency {dep_pid}: {err:#}"));
+                    }
                     continue;
                 }
             };
-            match modrinth::pack_versions(dep_pid, &filters) {
+            match modrinth::pack_versions_cancellable(dep_pid, &filters, cancelled) {
                 Ok(vs) if !vs.is_empty() => {
                     extra.push(SelectedDownload {
                         provider: ProviderTab::Modrinth,
@@ -3385,35 +3629,193 @@ fn resolve_modrinth_required_dependencies(
                         enabled: true,
                     });
                 }
-                _ => warnings.push(format!(
-                    "Could not find compatible dependency {} for Minecraft {}",
-                    proj.title, mc_version
-                )),
+                _ => {
+                    if !cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        warnings.push(format!(
+                            "Could not find compatible dependency {} for Minecraft {}",
+                            proj.title, mc_version
+                        ));
+                    }
+                }
             }
         }
     }
     items.extend(extra);
 }
 
-fn download_version_tempfile(
+struct StagedDownloadSpec<'a> {
+    label: &'a str,
+    provider: ProviderTab,
+    version: &'a UnifiedVersion,
+    target_folder: &'a Path,
+}
+
+struct StagedTempFile {
+    temp_path: TempPath,
+    clean_name: String,
+}
+
+enum StagedOutcome {
+    Staged(StagedTempFile),
+    Failed(String),
+    NotAttempted,
+}
+
+enum StagedSource {
+    TempPath(TempPath),
+    #[cfg(test)]
+    File(fs::File),
+}
+
+fn stage_resource_downloads_concurrently(
+    specs: &[StagedDownloadSpec<'_>],
+    job_name: &str,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<(Vec<TempDir>, Vec<StagedOutcome>, Option<anyhow::Error>)> {
+    let is_cancelled = || progress.is_some_and(|p| p.is_cancelled());
+    ensure!(!is_cancelled(), "{job_name} cancelled");
+
+    let mut dir_map: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut stage_dirs: Vec<TempDir> = Vec::new();
+    let mut spec_stage_indices: Vec<usize> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let dir_idx = if let Some(&idx) = dir_map.get(spec.target_folder) {
+            idx
+        } else {
+            fs::create_dir_all(spec.target_folder)?;
+            let td = tempfile::Builder::new()
+                .prefix(".prism-stage-")
+                .tempdir_in(spec.target_folder)?;
+            let idx = stage_dirs.len();
+            stage_dirs.push(td);
+            dir_map.insert(spec.target_folder.to_path_buf(), idx);
+            idx
+        };
+        spec_stage_indices.push(dir_idx);
+    }
+
+    if let Some(p) = progress {
+        p.set_abortable(true, true);
+        if specs.len() == 1 {
+            if let Some(url) = specs[0]
+                .version
+                .download_url
+                .as_deref()
+                .and_then(|raw| reqwest::Url::parse(raw).ok())
+            {
+                p.set_status(format!(
+                    "Downloading resource:\n{}",
+                    truncate_url_human_friendly(&url, 80, true)
+                ));
+            }
+        } else if specs.len() > 1 {
+            p.set_status(format!(
+                "Executing {} task(s) (0 out of {} are done)",
+                specs.len(),
+                specs.len()
+            ));
+        }
+    }
+
+    let total = specs.len();
+    let slots: Vec<Mutex<StagedOutcome>> = (0..total)
+        .map(|_| Mutex::new(StagedOutcome::NotAttempted))
+        .collect();
+    let work_items: Vec<(&StagedDownloadSpec<'_>, &Path, &Mutex<StagedOutcome>)> = specs
+        .iter()
+        .zip(spec_stage_indices.iter())
+        .zip(slots.iter())
+        .map(|((spec, &dir_idx), slot)| (spec, stage_dirs[dir_idx].path(), slot))
+        .collect();
+
+    let completed = AtomicUsize::new(0);
+    let fallback_cancel = AtomicBool::new(false);
+    let cancel_flag = progress.map_or(&fallback_cancel, |p| p.cancelled_flag());
+    let job_res = http::run_download_job(
+        &work_items,
+        DownloadJobOptions::new(job_name, true),
+        progress,
+        cancel_flag,
+        |&(spec, _, _)| {
+            spec.version
+                .download_url
+                .as_deref()
+                .and_then(|raw| reqwest::Url::parse(raw).ok())
+        },
+        |&(spec, stage_dir, slot), step, worker_cancel| {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = StagedOutcome::NotAttempted;
+            match download_version_to_stage(
+                spec.provider,
+                spec.label,
+                spec.version,
+                stage_dir,
+                worker_cancel,
+                Some(step),
+            ) {
+                Ok(staged) => {
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = StagedOutcome::Staged(staged);
+                    if total > 1
+                        && let Some(p) = progress
+                    {
+                        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        let remaining = total.saturating_sub(done);
+                        p.set_status(format!(
+                            "Executing {remaining} task(s) ({done} out of {total} are done)"
+                        ));
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    if !err.is_cancelled {
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            StagedOutcome::Failed(err.message.clone());
+                    }
+                    Err(err)
+                }
+            }
+        },
+    );
+
+    if is_cancelled() {
+        drop(slots);
+        drop(stage_dirs);
+        bail!("{job_name} cancelled");
+    }
+
+    let outcomes = slots
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+    Ok((stage_dirs, outcomes, job_res.err()))
+}
+
+fn download_version_to_stage(
     provider: ProviderTab,
     project_name: &str,
     version: &UnifiedVersion,
-) -> Result<(fs::File, String)> {
-    ensure!(!version.filename.is_empty(), "Missing filename for {project_name}");
+    stage_dir: &Path,
+    cancelled: &AtomicBool,
+    step: Option<&TaskStepHandle>,
+) -> std::result::Result<StagedTempFile, TransferError> {
+    if version.filename.is_empty() {
+        return Err(TransferError::new(
+            None,
+            format!("Missing filename for {project_name}"),
+        ));
+    }
     let clean_name = version.filename.trim().to_owned();
-    ensure!(
-        !clean_name.contains('/') && !clean_name.contains('\\') && !clean_name.contains(".."),
-        "Unsafe filename {clean_name}"
-    );
+    if clean_name.contains('/') || clean_name.contains('\\') || clean_name.contains("..") {
+        return Err(TransferError::new(
+            None,
+            format!("Unsafe filename {clean_name}"),
+        ));
+    }
 
-    let cancel = AtomicBool::new(false);
-    let mut tmp = match provider {
+    let temp_path = match provider {
         ProviderTab::Modrinth => {
-            let url = version
-                .download_url
-                .as_ref()
-                .context("Missing Modrinth download URL")?;
+            let url = version.download_url.as_ref().ok_or_else(|| {
+                TransferError::new(None, "Missing Modrinth download URL")
+            })?;
             let arch = modrinth::PackArchive {
                 url: url.clone(),
                 filename: clean_name.clone(),
@@ -3421,16 +3823,17 @@ fn download_version_tempfile(
                 sha1: version.sha1.clone(),
                 sha512: version.sha512.clone(),
             };
-            modrinth::download_pack_archive(&arch, &cancel, |_, _| {})?
+            modrinth::download_pack_archive_for_job(&arch, stage_dir, cancelled, step)?
         }
         ProviderTab::CurseForge => {
-            let file_id = version
-                .curseforge_file_id
-                .context("Missing CurseForge file id")?;
+            let file_id = version.curseforge_file_id.ok_or_else(|| {
+                TransferError::new(None, "Missing CurseForge file id")
+            })?;
             let project_id = version
                 .project_id
                 .parse::<u32>()
-                .context("Invalid CurseForge project id")?;
+                .context("Invalid CurseForge project id")
+                .map_err(|err| TransferError::from_anyhow(None, err))?;
             let resolved = FlameResolvedFile {
                 project_id,
                 project_class_id: None,
@@ -3443,17 +3846,47 @@ fn download_version_tempfile(
                 download_url: version.download_url.clone(),
                 browser_download_url: version.browser_download_url.clone(),
             };
-            curseforge::download_file(&resolved, &cancel, |_, _| {})?
+            curseforge::download_file_for_job(&resolved, stage_dir, cancelled, step)?
         }
     };
-    tmp.seek(SeekFrom::Start(0))?;
-    Ok((tmp, clean_name))
+    Ok(StagedTempFile {
+        temp_path,
+        clean_name,
+    })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn commit_downloaded_version(
     target_folder: &Path,
-    mut tmp: fs::File,
+    tmp: fs::File,
+    clean_name: &str,
+    provider: ProviderTab,
+    project_name: &str,
+    slug: &str,
+    version: &UnifiedVersion,
+    enabled: bool,
+    old_path: Option<&Path>,
+    old_slug: Option<&str>,
+) -> Result<()> {
+    commit_staged_version(
+        target_folder,
+        StagedSource::File(tmp),
+        clean_name,
+        provider,
+        project_name,
+        slug,
+        version,
+        enabled,
+        old_path,
+        old_slug,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_staged_version(
+    target_folder: &Path,
+    source: StagedSource,
     clean_name: &str,
     provider: ProviderTab,
     project_name: &str,
@@ -3487,13 +3920,24 @@ fn commit_downloaded_version(
     };
 
     let write_res = (|| -> Result<PathBuf> {
-        let mut staged = tempfile::NamedTempFile::new_in(target_folder)?;
-        std::io::copy(&mut tmp, staged.as_file_mut())?;
-        staged.as_file().sync_all()?;
-        staged
-            .persist(&dest)
-            .map_err(|e| anyhow::Error::from(e.error))
-            .with_context(|| format!("Creating {}", dest.display()))?;
+        match source {
+            StagedSource::TempPath(temp_path) => {
+                temp_path
+                    .persist(&dest)
+                    .map_err(|e| anyhow::Error::from(e.error))
+                    .with_context(|| format!("Creating {}", dest.display()))?;
+            }
+            #[cfg(test)]
+            StagedSource::File(mut tmp) => {
+                let mut staged = tempfile::NamedTempFile::new_in(target_folder)?;
+                std::io::copy(&mut tmp, staged.as_file_mut())?;
+                staged.as_file().sync_all()?;
+                staged
+                    .persist(&dest)
+                    .map_err(|e| anyhow::Error::from(e.error))
+                    .with_context(|| format!("Creating {}", dest.display()))?;
+            }
+        }
 
         let computed_sha512 = if version.sha512.is_some() {
             version.sha512.clone()
@@ -3577,60 +4021,7 @@ fn commit_downloaded_version(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn replace_or_install_version(
-    target_folder: &Path,
-    _kind: ResourceKind,
-    provider: ProviderTab,
-    project_name: &str,
-    slug: &str,
-    version: &UnifiedVersion,
-    enabled: bool,
-    _flame_client: Option<&CurseForgeClient>,
-    old_path: Option<&Path>,
-    old_slug: Option<&str>,
-) -> Result<()> {
-    let (tmp, clean_name) = download_version_tempfile(provider, project_name, version)?;
-    commit_downloaded_version(
-        target_folder,
-        tmp,
-        &clean_name,
-        provider,
-        project_name,
-        slug,
-        version,
-        enabled,
-        old_path,
-        old_slug,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn install_single_version(
-    target_folder: &Path,
-    kind: ResourceKind,
-    provider: ProviderTab,
-    project_name: &str,
-    slug: &str,
-    version: &UnifiedVersion,
-    enabled: bool,
-    flame_client: Option<&CurseForgeClient>,
-) -> Result<()> {
-    replace_or_install_version(
-        target_folder,
-        kind,
-        provider,
-        project_name,
-        slug,
-        version,
-        enabled,
-        flame_client,
-        None,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(in crate::ui) fn spawn_update_check(
+pub(in crate::ui) fn spawn_update_check_with_progress(
     ctx: &Context,
     tx: &mpsc::Sender<super::Event>,
     req_id: u64,
@@ -3644,28 +4035,35 @@ pub(in crate::ui) fn spawn_update_check(
     channel: UpdateChannel,
     include_deps: bool,
     flame_client: Option<CurseForgeClient>,
+    progress: Option<Arc<TaskProgress>>,
 ) {
     let (ctx, tx) = (ctx.clone(), tx.clone());
     thread::spawn(move || {
-        let report = check_updates_blocking(
-            kind,
-            &target_folder,
-            &candidates,
-            &all_entries,
-            used_all,
-            &mc_version,
-            &inst_loaders,
-            channel,
-            include_deps,
-            flame_client.as_ref(),
-        );
-        let _ = tx.send(super::Event::ResourceUpdatesChecked(
-            ResourceUpdateCheckEvent::Completed(req_id, report),
-        ));
+        let outcome = super::run_guarded(|| {
+            Ok(check_updates_blocking_with_progress(
+                kind,
+                &target_folder,
+                &candidates,
+                &all_entries,
+                used_all,
+                &mc_version,
+                &inst_loaders,
+                channel,
+                include_deps,
+                flame_client.as_ref(),
+                progress.as_ref(),
+            ))
+        });
+        let event = match outcome {
+            Ok(Some(report)) => ResourceUpdateCheckEvent::Completed(req_id, report),
+            Ok(None) | Err(_) => ResourceUpdateCheckEvent::Cancelled(req_id),
+        };
+        let _ = tx.send(super::Event::ResourceUpdatesChecked(event));
         ctx.request_repaint();
     });
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn check_updates_blocking(
     kind: ResourceKind,
@@ -3679,6 +4077,41 @@ fn check_updates_blocking(
     include_deps: bool,
     flame_client: Option<&CurseForgeClient>,
 ) -> ResourceUpdateReport {
+    check_updates_blocking_with_progress(
+        kind,
+        target_folder,
+        candidates,
+        all_entries,
+        used_all,
+        mc_version,
+        inst_loaders,
+        channel,
+        include_deps,
+        flame_client,
+        None,
+    )
+    .expect("non-cancelled update check")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_updates_blocking_with_progress(
+    kind: ResourceKind,
+    target_folder: &Path,
+    candidates: &[ResourceEntry],
+    all_entries: &[ResourceEntry],
+    used_all: bool,
+    mc_version: &str,
+    inst_loaders: &[String],
+    channel: UpdateChannel,
+    include_deps: bool,
+    flame_client: Option<&CurseForgeClient>,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Option<ResourceUpdateReport> {
+    let is_cancelled = || progress.is_some_and(|p| p.is_cancelled());
+    if is_cancelled() {
+        return None;
+    }
+
     let mut report = ResourceUpdateReport {
         checked_count: candidates.len(),
         first_checked_name: candidates.first().map(|c| c.name.clone()),
@@ -3695,6 +4128,9 @@ fn check_updates_blocking(
     let mut fallback_loaders: BTreeSet<String> = BTreeSet::new();
 
     for entry in candidates {
+        if is_cancelled() {
+            return None;
+        }
         if entry.is_dir {
             continue;
         }
@@ -3739,14 +4175,180 @@ fn check_updates_blocking(
         Vec::new()
     };
 
+    let has_cf_client = flame_client.is_some();
+    let total_checks = mr_hashes.len() + if has_cf_client { cf_items.len() } else { 0 };
+    if let Some(p) = progress {
+        p.set_abortable(true, true);
+        p.set_status("Checking for updates...");
+        p.set_progress(0, Some(total_checks as u64));
+    }
+
+    if !cf_items.is_empty() && !has_cf_client {
+        report.failed_checks.push((
+            "CurseForge".into(),
+            "CurseForge API key is not configured.".into(),
+            None,
+        ));
+    }
+
+    enum CheckWork<'a> {
+        ModrinthBatch,
+        CurseForge(&'a ResourceEntry),
+    }
+
+    let mut work: Vec<CheckWork<'_>> = Vec::new();
     if !mr_hashes.is_empty() {
-        let hashes: Vec<String> = mr_hashes.keys().cloned().collect();
-        let game_versions = if mc_version.is_empty() {
-            Vec::new()
-        } else {
-            vec![mc_version.to_owned()]
-        };
-        match modrinth::check_updates_by_hash(&hashes, "sha512", &effective_loaders, &game_versions) {
+        work.push(CheckWork::ModrinthBatch);
+    }
+    if has_cf_client {
+        for entry in &cf_items {
+            work.push(CheckWork::CurseForge(entry));
+        }
+    }
+
+    let mr_result: Mutex<Option<Result<HashMap<String, PackVersion>>>> = Mutex::new(None);
+    let cf_results: Vec<Mutex<Option<Result<Vec<FlameVersion>>>>> =
+        (0..cf_items.len()).map(|_| Mutex::new(None)).collect();
+    let mut work_slots: Vec<(CheckWork<'_>, usize)> = Vec::with_capacity(work.len());
+    let mut cf_idx = 0usize;
+    for item in work {
+        match item {
+            CheckWork::ModrinthBatch => work_slots.push((CheckWork::ModrinthBatch, 0)),
+            CheckWork::CurseForge(entry) => {
+                work_slots.push((CheckWork::CurseForge(entry), cf_idx));
+                cf_idx += 1;
+            }
+        }
+    }
+
+    let mr_hashes_keys: Vec<String> = mr_hashes.keys().cloned().collect();
+    let game_versions = if mc_version.is_empty() {
+        Vec::new()
+    } else {
+        vec![mc_version.to_owned()]
+    };
+    let cf_filters = FlameFilters {
+        loaders: effective_loaders.clone(),
+        minecraft_version: (!mc_version.is_empty()).then(|| mc_version.to_owned()),
+        categories: Vec::new(),
+        release_types: match channel {
+            UpdateChannel::ReleasesOnly => vec!["Release".into()],
+            UpdateChannel::ReleasesAndBetas => vec!["Release".into(), "Beta".into()],
+            UpdateChannel::AllReleases => Vec::new(),
+        },
+    };
+    let work_count = work_slots.len();
+    let done_checks = AtomicUsize::new(0);
+    let fallback_cancel = AtomicBool::new(false);
+    let cancel_flag = progress.map_or(&fallback_cancel, |p| p.cancelled_flag());
+    let modrinth_api = modrinth::api_base();
+
+    if !work_slots.is_empty() {
+        let _ = http::run_download_job(
+            &work_slots,
+            DownloadJobOptions {
+                job_name: "Checking for updates...",
+                workers: http::configured_concurrent_downloads(),
+                max_tries: 0,
+                ask_retry: false,
+            },
+            progress,
+            cancel_flag,
+            |(item, _)| {
+                if work_count <= 1 {
+                    return None;
+                }
+                match item {
+                    CheckWork::ModrinthBatch => {
+                        reqwest::Url::parse(&format!("{modrinth_api}/version_files/update")).ok()
+                    }
+                    CheckWork::CurseForge(_) => None,
+                }
+            },
+            |(item, slot_idx), step, worker_cancel| {
+                if worker_cancel.load(Ordering::Relaxed) || is_cancelled() {
+                    return Err(TransferError::cancelled(None));
+                }
+                match item {
+                    CheckWork::ModrinthBatch => {
+                        if work_count == 1 {
+                            step.set_status("Checking for updates...");
+                        } else {
+                            step.set_status("Checking Modrinth updates...");
+                        }
+                        let res = modrinth::check_updates_by_hash_cancellable(
+                            &mr_hashes_keys,
+                            "sha512",
+                            &effective_loaders,
+                            &game_versions,
+                            Some(worker_cancel),
+                        );
+                        let ok = res.is_ok();
+                        let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));
+                        *mr_result.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                        if work_count == 1
+                            && let Some(p) = progress
+                        {
+                            let done = done_checks.fetch_add(mr_hashes_keys.len(), Ordering::Relaxed)
+                                + mr_hashes_keys.len();
+                            p.set_progress(done as u64, Some(total_checks as u64));
+                        }
+                        if ok {
+                            Ok(())
+                        } else {
+                            Err(TransferError::new(
+                                None,
+                                err_msg.unwrap_or_else(|| "Modrinth update check failed".to_owned()),
+                            ))
+                        }
+                    }
+                    CheckWork::CurseForge(entry) => {
+                        let Some(meta) = &entry.meta else {
+                            return Ok(());
+                        };
+                        let Ok(cf_id) = meta.project_id.parse::<u32>() else {
+                            return Ok(());
+                        };
+                        if work_count == 1 {
+                            step.set_status("Checking for updates...");
+                        } else {
+                            step.set_status(format!("Checking {}...", entry.name));
+                        }
+                        let client = flame_client.expect("has_cf_client checked");
+                        let res = client.project_versions(
+                            Some(kind.curseforge_class_id()),
+                            cf_id,
+                            &cf_filters,
+                        );
+                        let ok = res.is_ok();
+                        let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));
+                        *cf_results[*slot_idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                        if work_count == 1
+                            && let Some(p) = progress
+                        {
+                            let done = done_checks.fetch_add(1, Ordering::Relaxed) + 1;
+                            p.set_progress(done as u64, Some(total_checks as u64));
+                        }
+                        if ok {
+                            Ok(())
+                        } else {
+                            Err(TransferError::new(
+                                None,
+                                err_msg.unwrap_or_else(|| "CurseForge update check failed".to_owned()),
+                            ))
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    if is_cancelled() {
+        return None;
+    }
+
+    if let Some(mr_outcome) = mr_result.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        match mr_outcome {
             Ok(map) => {
                 for (old_hash, (entry, old_ver)) in mr_hashes {
                     let Some(latest) = map.get(&old_hash).or_else(|| {
@@ -3806,74 +4408,56 @@ fn check_updates_blocking(
         }
     }
 
-    if !cf_items.is_empty() {
-        if let Some(client) = flame_client {
-            let cf_filters = FlameFilters {
-                loaders: effective_loaders,
-                minecraft_version: (!mc_version.is_empty()).then(|| mc_version.to_owned()),
-                categories: Vec::new(),
-                release_types: match channel {
-                    UpdateChannel::ReleasesOnly => vec!["Release".into()],
-                    UpdateChannel::ReleasesAndBetas => vec!["Release".into(), "Beta".into()],
-                    UpdateChannel::AllReleases => Vec::new(),
-                },
+    if has_cf_client {
+        for (entry, slot) in cf_items.into_iter().zip(cf_results) {
+            let Some(res) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) else {
+                continue;
             };
-            for entry in cf_items {
-                let Some(meta) = &entry.meta else { continue };
-                let Ok(cf_id) = meta.project_id.parse::<u32>() else {
-                    continue;
-                };
-                match client.project_versions(Some(kind.curseforge_class_id()), cf_id, &cf_filters) {
-                    Ok(vs) => {
-                        let Some(latest) = vs.into_iter().next() else {
-                            continue;
-                        };
-                        let u_ver = UnifiedVersion::from_curseforge(latest);
-                        if !channel.matches(&u_ver.version_type) {
-                            continue;
-                        }
-                        let same_hash = (meta.hash_format.eq_ignore_ascii_case("sha1")
+            let Some(meta) = &entry.meta else { continue };
+            match res {
+                Ok(vs) => {
+                    let Some(latest) = vs.into_iter().next() else {
+                        continue;
+                    };
+                    let u_ver = UnifiedVersion::from_curseforge(latest);
+                    if !channel.matches(&u_ver.version_type) {
+                        continue;
+                    }
+                    let same_hash = (meta.hash_format.eq_ignore_ascii_case("sha1")
+                        && u_ver
+                            .sha1
+                            .as_deref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&meta.hash)))
+                        || (meta.hash_format.eq_ignore_ascii_case("md5")
                             && u_ver
-                                .sha1
+                                .md5
                                 .as_deref()
-                                .is_some_and(|h| h.eq_ignore_ascii_case(&meta.hash)))
-                            || (meta.hash_format.eq_ignore_ascii_case("md5")
-                                && u_ver
-                                    .md5
-                                    .as_deref()
-                                    .is_some_and(|h| h.eq_ignore_ascii_case(&meta.hash)));
-                        if u_ver.id == meta.version_id || same_hash {
-                            continue;
-                        }
-                        report.updates.push(PendingResourceUpdate {
-                            name: entry.name.clone(),
-                            old_path: entry.path.clone(),
-                            enabled: entry.enabled,
-                            provider: ProviderTab::CurseForge,
-                            old_version: entry.effective_version().to_owned(),
-                            new_version: u_ver,
-                            slug: meta.slug.clone(),
-                            required_by: Vec::new(),
-                            maybe_installed: false,
-                            checked: true,
-                            target_folder: target_folder.to_path_buf(),
-                        });
+                                .is_some_and(|h| h.eq_ignore_ascii_case(&meta.hash)));
+                    if u_ver.id == meta.version_id || same_hash {
+                        continue;
                     }
-                    Err(err) => {
-                        report.failed_checks.push((
-                            entry.name.clone(),
-                            format!("{err:#}"),
-                            meta.homepage_url(),
-                        ));
-                    }
+                    report.updates.push(PendingResourceUpdate {
+                        name: entry.name.clone(),
+                        old_path: entry.path.clone(),
+                        enabled: entry.enabled,
+                        provider: ProviderTab::CurseForge,
+                        old_version: entry.effective_version().to_owned(),
+                        new_version: u_ver,
+                        slug: meta.slug.clone(),
+                        required_by: Vec::new(),
+                        maybe_installed: false,
+                        checked: true,
+                        target_folder: target_folder.to_path_buf(),
+                    });
+                }
+                Err(err) => {
+                    report.failed_checks.push((
+                        entry.name.clone(),
+                        format!("{err:#}"),
+                        meta.homepage_url(),
+                    ));
                 }
             }
-        } else {
-            report.failed_checks.push((
-                "CurseForge".into(),
-                "CurseForge API key is not configured.".into(),
-                None,
-            ));
         }
     }
 
@@ -3905,13 +4489,24 @@ fn check_updates_blocking(
                 }
             }
         }
+        if !needed.is_empty()
+            && let Some(p) = progress
+        {
+            p.set_status("Checking for dependencies...");
+        }
         for (dep_pid, req_by) in needed {
+            if is_cancelled() {
+                return None;
+            }
             if !installed_pids.insert(dep_pid.clone()) {
                 continue;
             }
-            let details = match modrinth::pack_details(&dep_pid) {
+            let details = match modrinth::pack_details_cancellable(&dep_pid, Some(cancel_flag)) {
                 Ok(details) => details,
                 Err(err) => {
+                    if is_cancelled() {
+                        return None;
+                    }
                     report.warnings.push(format!(
                         "Dependency {dep_pid} (required by {}): {err:#}",
                         req_by.join(", ")
@@ -3919,7 +4514,7 @@ fn check_updates_blocking(
                     continue;
                 }
             };
-            match modrinth::pack_versions(&dep_pid, &filters) {
+            match modrinth::pack_versions_cancellable(&dep_pid, &filters, Some(cancel_flag)) {
                 Ok(vs) if !vs.is_empty() => {
                     let latest = vs.into_iter().next().unwrap();
                     let u_ver = UnifiedVersion::from_modrinth(latest);
@@ -3937,6 +4532,7 @@ fn check_updates_blocking(
                         target_folder: target_folder.to_path_buf(),
                     });
                 }
+                Err(_) if is_cancelled() => return None,
                 _ => report.warnings.push(format!(
                     "Could not find compatible dependency {} for Minecraft {}",
                     details.title, mc_version
@@ -3945,44 +4541,111 @@ fn check_updates_blocking(
         }
     }
 
+    if is_cancelled() {
+        return None;
+    }
     report.updates.sort_by_cached_key(|update| update.name.to_lowercase());
-    report
+    Some(report)
 }
 
+#[cfg(test)]
 fn spawn_apply_updates(
     ctx: &Context,
     tx: &mpsc::Sender<super::Event>,
     updates: Vec<PendingResourceUpdate>,
     flame_client: Option<Arc<CurseForgeClient>>,
 ) {
+    spawn_apply_updates_with_progress(ctx, tx, updates, flame_client, None);
+}
+
+fn spawn_apply_updates_with_progress(
+    ctx: &Context,
+    tx: &mpsc::Sender<super::Event>,
+    updates: Vec<PendingResourceUpdate>,
+    _flame_client: Option<Arc<CurseForgeClient>>,
+    progress: Option<Arc<TaskProgress>>,
+) {
     let (ctx, tx) = (ctx.clone(), tx.clone());
     thread::spawn(move || {
         let result = super::run_guarded(|| {
+            let is_cancelled = || progress.as_ref().is_some_and(|p| p.is_cancelled());
+            ensure!(!is_cancelled(), "Resource update cancelled");
+
             let mut applied = 0usize;
             let mut warnings = Vec::new();
+            let mut remote_updates = Vec::new();
             for upd in updates {
                 if upd.new_version.download_url.is_none() {
                     warnings.push(format!(
                         "{} ({}): download disallowed for third-party launchers",
                         upd.name, upd.new_version.filename
                     ));
-                    continue;
+                } else {
+                    remote_updates.push(upd);
                 }
-                let old_path = (!upd.old_path.as_os_str().is_empty()).then_some(upd.old_path.as_path());
-                replace_or_install_version(
-                    &upd.target_folder,
-                    ResourceKind::Mods,
-                    upd.provider,
-                    &upd.name,
-                    &upd.slug,
-                    &upd.new_version,
-                    upd.enabled,
-                    flame_client.as_deref(),
-                    old_path,
-                    (!upd.slug.is_empty()).then_some(upd.slug.as_str()),
-                )?;
-                applied += 1;
             }
+            if remote_updates.is_empty() {
+                return Ok((format!("Updated {applied} resource(s)."), warnings));
+            }
+
+            let remote_count = remote_updates.len();
+            let specs: Vec<StagedDownloadSpec<'_>> = remote_updates
+                .iter()
+                .map(|upd| StagedDownloadSpec {
+                    label: &upd.name,
+                    provider: upd.provider,
+                    version: &upd.new_version,
+                    target_folder: &upd.target_folder,
+                })
+                .collect();
+            let (_stage_dirs, outcomes, job_err) =
+                stage_resource_downloads_concurrently(&specs, "Resource update", progress.as_ref())?;
+
+            let mut first_commit_err: Option<anyhow::Error> = None;
+            for (upd, outcome) in remote_updates.into_iter().zip(outcomes) {
+                ensure!(!is_cancelled(), "Resource update cancelled");
+                match outcome {
+                    StagedOutcome::Staged(staged) => {
+                        let old_path = (!upd.old_path.as_os_str().is_empty())
+                            .then_some(upd.old_path.as_path());
+                        let old_slug = (!upd.slug.is_empty()).then_some(upd.slug.as_str());
+                        match commit_staged_version(
+                            &upd.target_folder,
+                            StagedSource::TempPath(staged.temp_path),
+                            &staged.clean_name,
+                            upd.provider,
+                            &upd.name,
+                            &upd.slug,
+                            &upd.new_version,
+                            upd.enabled,
+                            old_path,
+                            old_slug,
+                        ) {
+                            Ok(()) => applied += 1,
+                            Err(err) => {
+                                warnings.push(format!("{}: {err:#}", upd.name));
+                                first_commit_err.get_or_insert(err);
+                            }
+                        }
+                    }
+                    StagedOutcome::Failed(msg) => {
+                        warnings.push(format!("{}: {msg}", upd.name));
+                    }
+                    StagedOutcome::NotAttempted => {
+                        let fallback = job_err
+                            .as_ref()
+                            .map_or_else(|| "Download aborted".to_owned(), ToString::to_string);
+                        warnings.push(format!("{}: {fallback}", upd.name));
+                    }
+                }
+            }
+
+            if applied == 0 && remote_count > 0
+                && let Some(err) = job_err.or(first_commit_err)
+            {
+                return Err(err);
+            }
+
             Ok((format!("Updated {applied} resource(s)."), warnings))
         });
         let _ = tx.send(super::Event::ResourceUpdateApplied(result));
@@ -4971,7 +5634,7 @@ mod resource_browser_tests {
         let mut artwork = super::super::Artwork::new(&ctx);
         let mut ch_browser = ResourceBrowserModal::new_download(
             ResourceKind::Mods,
-            mods_dir.clone(),
+            mods_dir,
             "1.21.1".into(),
             vec!["fabric".into()],
             HashSet::new(),
@@ -5401,6 +6064,1050 @@ mod resource_browser_tests {
                 vec![expected_url.to_owned()],
                 "clicking safe link {safe_label:?} at {safe_pos:?} must open {expected_url}"
             );
+        }
+    }
+
+    #[test]
+    fn disabled_resource_browser_ignores_keyboard_shortcuts() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut artwork = super::super::Artwork::new(&ctx);
+        let (tx, _rx) = mpsc::channel();
+
+        let make_proj = |id: &str, title: &str| UnifiedProject {
+            provider: ProviderTab::Modrinth,
+            id: id.into(),
+            slug: id.into(),
+            title: title.into(),
+            description: "Test mod".into(),
+            author: "tester".into(),
+            icon_url: None,
+            website_url: None,
+        };
+        let p1 = make_proj("p1", "Alpha Mod");
+        let p2 = make_proj("p2", "Beta Mod");
+        let v1 = UnifiedVersion {
+            id: "v1".into(),
+            project_id: "p1".into(),
+            name: "1.0.0".into(),
+            version_number: "1.0.0".into(),
+            version_type: "release".into(),
+            game_versions: vec!["1.21.1".into()],
+            loaders: vec!["fabric".into()],
+            changelog: None,
+            filename: "alpha-1.0.0.jar".into(),
+            size: 128,
+            download_url: Some("https://example.invalid/alpha.jar".into()),
+            browser_download_url: None,
+            sha1: None,
+            sha512: None,
+            md5: None,
+            curseforge_file_id: None,
+            dependencies: Vec::new(),
+        };
+
+        let mut browser = ResourceBrowserModal::new_download(
+            ResourceKind::Mods,
+            root.path().join("mods"),
+            "1.21.1".into(),
+            vec!["fabric".into()],
+            HashSet::new(),
+            false,
+            None,
+        );
+        browser.search_request = Request::Ready(());
+        browser.submitted_query = Some(String::new());
+        browser.mr_categories = Request::Ready(Vec::new());
+        browser.projects = vec![p1.clone(), p2];
+        browser.selection = Some(ActiveSelection {
+            project: p1.clone(),
+            details: Request::Ready(UnifiedDetails {
+                title: "Alpha Mod".into(),
+                authors: Vec::new(),
+                body: "Body".into(),
+                website_url: None,
+                issues_url: None,
+                wiki_url: None,
+                source_url: None,
+                discord_url: None,
+                donations: Vec::new(),
+                archived: false,
+            }),
+            versions: Request::Ready(vec![v1.clone()]),
+            version_index: Some(0),
+        });
+        browser.selected_downloads.push(SelectedDownload {
+            provider: ProviderTab::Modrinth,
+            project: p1,
+            version: v1,
+            target_folder: root.path().join("mods"),
+            kind: ResourceKind::Mods,
+            enabled: true,
+        });
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 700.0));
+        let mut run = |browser: &mut ResourceBrowserModal, enabled: bool, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = browser.show_with_enabled(ctx, &tx, &mut artwork, root.path(), true, enabled);
+                },
+            );
+        };
+        let key_ev = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        run(&mut browser, false, vec![]);
+        run(&mut browser, false, vec![]);
+
+        // Disabled browser must ignore ArrowDown, Enter, and Ctrl+Enter.
+        run(&mut browser, false, vec![key_ev(egui::Key::ArrowDown, egui::Modifiers::NONE)]);
+        assert_eq!(
+            browser.selection.as_ref().map(|s| s.project.id.as_str()),
+            Some("p1"),
+            "ArrowDown must not change selection while disabled"
+        );
+        run(&mut browser, false, vec![key_ev(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(
+            browser.selected_downloads.len(),
+            1,
+            "Enter must not toggle selection while disabled"
+        );
+        run(&mut browser, false, vec![key_ev(egui::Key::Enter, egui::Modifiers::COMMAND)]);
+        assert!(
+            matches!(browser.review_state, ReviewModalState::Closed),
+            "Ctrl+Enter must not open review modal while disabled"
+        );
+
+        // Once re-enabled, ArrowDown and Ctrl+Enter work normally.
+        run(&mut browser, true, vec![key_ev(egui::Key::ArrowDown, egui::Modifiers::NONE)]);
+        assert_eq!(
+            browser.selection.as_ref().map(|s| s.project.id.as_str()),
+            Some("p2")
+        );
+        run(&mut browser, true, vec![key_ev(egui::Key::Enter, egui::Modifiers::COMMAND)]);
+        assert!(matches!(browser.review_state, ReviewModalState::Confirming { .. }));
+    }
+
+    fn test_sha512_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha512};
+        format!("{:x}", Sha512::digest(bytes))
+    }
+
+    fn test_modrinth_selected(
+        id: &str,
+        title: &str,
+        filename: &str,
+        url: String,
+        bytes: &[u8],
+        target_folder: PathBuf,
+    ) -> SelectedDownload {
+        SelectedDownload {
+            provider: ProviderTab::Modrinth,
+            project: UnifiedProject {
+                provider: ProviderTab::Modrinth,
+                id: id.into(),
+                slug: id.into(),
+                title: title.into(),
+                description: "Test mod".into(),
+                author: "tester".into(),
+                icon_url: None,
+                website_url: None,
+            },
+            version: UnifiedVersion {
+                id: format!("ver-{id}"),
+                project_id: id.into(),
+                name: "1.0.0".into(),
+                version_number: "1.0.0".into(),
+                version_type: "Release".into(),
+                game_versions: vec!["1.21.1".into()],
+                loaders: vec!["fabric".into()],
+                changelog: None,
+                filename: filename.into(),
+                size: bytes.len() as u64,
+                download_url: Some(url),
+                browser_download_url: None,
+                sha1: None,
+                sha512: Some(test_sha512_hex(bytes)),
+                md5: None,
+                curseforge_file_id: None,
+                dependencies: Vec::new(),
+            },
+            target_folder,
+            kind: ResourceKind::Mods,
+            enabled: true,
+        }
+    }
+
+    fn test_has_no_stage_temp_entries(folder: &Path) -> bool {
+        fs::read_dir(folder)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .all(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                !name.starts_with(".prism-stage-") && !name.starts_with(".tmp")
+            })
+    }
+
+    #[test]
+    fn batch_download_stages_concurrently_commits_verified_and_preserves_failed_on_retry_abort() {
+        use crate::system::progress::{RetryDecision, TaskProgress};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let mod_a_bytes = b"verified-mod-a-payload";
+        let mod_b_bytes = b"missing-mod-b-payload";
+        let existing_b_bytes = b"pre-existing-mod-b-untouched";
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                if req_line.contains("/mod-a.jar") {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        mod_a_bytes.len()
+                    );
+                    let _ = stream.write_all(mod_a_bytes);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let mods_dir = root.path().join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("mod-b.jar"), existing_b_bytes).unwrap();
+
+        let items = vec![
+            test_modrinth_selected(
+                "mod-a",
+                "Mod A",
+                "mod-a.jar",
+                format!("http://{addr}/mod-a.jar"),
+                mod_a_bytes,
+                mods_dir.clone(),
+            ),
+            test_modrinth_selected(
+                "mod-b",
+                "Mod B",
+                "mod-b.jar",
+                format!("http://{addr}/mod-b.jar"),
+                mod_b_bytes,
+                mods_dir.clone(),
+            ),
+        ];
+
+        let progress = TaskProgress::noop();
+        progress.set_abortable(true, true);
+        let prog_watcher = Arc::clone(&progress);
+        let saw_retry = Arc::new(AtomicBool::new(false));
+        let saw_retry_w = Arc::clone(&saw_retry);
+        let watcher = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let snap = prog_watcher.snapshot();
+                if snap.retry_prompt.is_some() {
+                    saw_retry_w.store(true, std::sync::atomic::Ordering::Release);
+                    prog_watcher.resolve_retry(RetryDecision::Abort);
+                    return;
+                }
+                if snap.finished {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let ctx = Context::default();
+        let (tx, rx) = mpsc::channel();
+        spawn_download_batch_with_progress(
+            &ctx,
+            &tx,
+            42,
+            items,
+            "1.21.1".into(),
+            vec!["fabric".into()],
+            false,
+            HashSet::new(),
+            None,
+            Some(Arc::clone(&progress)),
+        );
+
+        let ev = rx.recv_timeout(Duration::from_secs(5)).expect("batch finished");
+        progress.finish();
+        watcher.join().unwrap();
+        server.join().unwrap();
+
+        assert!(saw_retry.load(std::sync::atomic::Ordering::Acquire), "404 in batch download must surface NetworkJobFailedDialog");
+        let report = match ev {
+            super::super::Event::ResourceBrowser(ResourceBrowserEvent::DownloadFinished(42, res)) => res.expect("partial batch returns report"),
+            _ => panic!("unexpected event"),
+        };
+        assert_eq!(report.installed, 1);
+        assert!(report.warnings.iter().any(|w| w.contains("Mod B")), "warnings={:?}", report.warnings);
+        assert_eq!(fs::read(mods_dir.join("mod-a.jar")).unwrap(), mod_a_bytes);
+        assert!(mods_dir.join(".index/mod-a.pw.toml").is_file());
+        assert_eq!(fs::read(mods_dir.join("mod-b.jar")).unwrap(), existing_b_bytes);
+        assert!(test_has_no_stage_temp_entries(&mods_dir));
+    }
+
+    #[test]
+    fn apply_updates_stages_concurrently_commits_verified_and_preserves_failed_on_retry_abort() {
+        use crate::system::progress::{RetryDecision, TaskProgress};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let new_a_bytes = b"new-a-2.0-bytes";
+        let new_b_bytes = b"new-b-2.0-bytes";
+        let old_a_bytes = b"old-a-1.0-bytes";
+        let old_b_bytes = b"old-b-1.0-bytes";
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                if req_line.contains("/new-a.jar") {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        new_a_bytes.len()
+                    );
+                    let _ = stream.write_all(new_a_bytes);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let mods_dir = root.path().join("mods");
+        fs::create_dir_all(mods_dir.join(".index")).unwrap();
+        let old_a_path = mods_dir.join("old-a.jar");
+        let old_b_path = mods_dir.join("old-b.jar");
+        fs::write(&old_a_path, old_a_bytes).unwrap();
+        fs::write(&old_b_path, old_b_bytes).unwrap();
+        fs::write(mods_dir.join(".index/mod-a.pw.toml"), "filename = \"old-a.jar\"\n").unwrap();
+        fs::write(mods_dir.join(".index/mod-b.pw.toml"), "filename = \"old-b.jar\"\n").unwrap();
+
+        let make_upd = |id: &str, name: &str, old_path: PathBuf, new_name: &str, bytes: &[u8]| PendingResourceUpdate {
+            name: name.into(),
+            old_path,
+            enabled: true,
+            provider: ProviderTab::Modrinth,
+            old_version: "1.0.0".into(),
+            new_version: UnifiedVersion {
+                id: format!("v2-{id}"),
+                project_id: id.into(),
+                name: "2.0.0".into(),
+                version_number: "2.0.0".into(),
+                version_type: "Release".into(),
+                game_versions: vec!["1.21.1".into()],
+                loaders: vec!["fabric".into()],
+                changelog: None,
+                filename: new_name.into(),
+                size: bytes.len() as u64,
+                download_url: Some(format!("http://{addr}/{new_name}")),
+                browser_download_url: None,
+                sha1: None,
+                sha512: Some(test_sha512_hex(bytes)),
+                md5: None,
+                curseforge_file_id: None,
+                dependencies: Vec::new(),
+            },
+            slug: id.into(),
+            required_by: Vec::new(),
+            maybe_installed: false,
+            checked: true,
+            target_folder: mods_dir.clone(),
+        };
+
+        let progress = TaskProgress::noop();
+        progress.set_abortable(true, true);
+        let prog_watcher = Arc::clone(&progress);
+        let saw_retry = Arc::new(AtomicBool::new(false));
+        let saw_retry_w = Arc::clone(&saw_retry);
+        let watcher = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let snap = prog_watcher.snapshot();
+                if snap.retry_prompt.is_some() {
+                    saw_retry_w.store(true, std::sync::atomic::Ordering::Release);
+                    prog_watcher.resolve_retry(RetryDecision::Abort);
+                    return;
+                }
+                if snap.finished {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let ctx = Context::default();
+        let (tx, rx) = mpsc::channel();
+        spawn_apply_updates_with_progress(
+            &ctx,
+            &tx,
+            vec![
+                make_upd("mod-a", "Mod A", old_a_path.clone(), "new-a.jar", new_a_bytes),
+                make_upd("mod-b", "Mod B", old_b_path.clone(), "new-b.jar", new_b_bytes),
+            ],
+            None,
+            Some(Arc::clone(&progress)),
+        );
+
+        let ev = rx.recv_timeout(Duration::from_secs(5)).expect("apply finished");
+        progress.finish();
+        watcher.join().unwrap();
+        server.join().unwrap();
+
+        assert!(saw_retry.load(std::sync::atomic::Ordering::Acquire));
+        let (msg, warnings) = match ev {
+            super::super::Event::ResourceUpdateApplied(res) => res.expect("partial apply returns ok with warning"),
+            _ => panic!("unexpected event"),
+        };
+        assert_eq!(msg, "Updated 1 resource(s).");
+        assert!(warnings.iter().any(|w| w.contains("Mod B")), "warnings={warnings:?}");
+        assert!(!old_a_path.exists());
+        assert_eq!(fs::read(mods_dir.join("new-a.jar")).unwrap(), new_a_bytes);
+        assert_eq!(fs::read(&old_b_path).unwrap(), old_b_bytes);
+        assert!(!mods_dir.join("new-b.jar").exists());
+        assert!(mods_dir.join(".index/mod-b.pw.toml").is_file());
+        assert!(test_has_no_stage_temp_entries(&mods_dir));
+    }
+
+    #[test]
+    fn progress_dialog_abort_halts_batch_and_apply_without_committing_staged_files() {
+        use crate::system::progress::{TaskProgress, TaskStepState};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let mod_a_bytes = b"staged-first-payload";
+        let mod_b_bytes = b"held-second-payload";
+
+        let run_held_server = |mod_a_path: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let handle = thread::spawn(move || {
+                let mut workers = Vec::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let release_rx = Arc::clone(&release_rx);
+                    workers.push(thread::spawn(move || {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        let _ = reader.read_line(&mut req_line);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                            if line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            line.clear();
+                        }
+                        if req_line.contains(mod_a_path) {
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                mod_a_bytes.len()
+                            );
+                            let _ = stream.write_all(mod_a_bytes);
+                        } else {
+                            let _ = release_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(5));
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }));
+                }
+                for w in workers {
+                    let _ = w.join();
+                }
+            });
+            (addr, release_tx, handle)
+        };
+
+        // 1. Batch download ProgressDialog Abort
+        let (addr1, release1, srv1) = run_held_server("/mod-a.jar");
+        let root = tempfile::tempdir().unwrap();
+        let mods_dir = root.path().join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        let progress1 = TaskProgress::noop();
+        progress1.set_abortable(true, true);
+        let ctx = Context::default();
+        let (tx, rx) = mpsc::channel();
+        let items = vec![
+            test_modrinth_selected("mod-a", "Mod A", "mod-a.jar", format!("http://{addr1}/mod-a.jar"), mod_a_bytes, mods_dir.clone()),
+            test_modrinth_selected("mod-b", "Mod B", "mod-b.jar", format!("http://{addr1}/mod-b.jar"), mod_b_bytes, mods_dir.clone()),
+        ];
+        spawn_download_batch_with_progress(&ctx, &tx, 1, items, "1.21.1".into(), vec!["fabric".into()], false, HashSet::new(), None, Some(Arc::clone(&progress1)));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if progress1.snapshot().steps.iter().any(|s| s.state == TaskStepState::Succeeded) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(progress1.snapshot().steps.iter().any(|s| s.state == TaskStepState::Succeeded));
+        progress1.abort();
+        let _ = release1.send(());
+        let ev1 = rx.recv_timeout(Duration::from_secs(5)).expect("aborted batch finishes");
+        srv1.join().unwrap();
+        match ev1 {
+            super::super::Event::ResourceBrowser(ResourceBrowserEvent::DownloadFinished(1, res)) => assert!(res.is_err()),
+            _ => panic!("unexpected event"),
+        }
+        assert!(!mods_dir.join("mod-a.jar").exists(), "aborted batch must NOT commit staged mod-a");
+        assert!(!mods_dir.join("mod-b.jar").exists());
+        assert!(test_has_no_stage_temp_entries(&mods_dir));
+
+        // 2. Apply updates ProgressDialog Abort
+        let (addr2, release2, srv2) = run_held_server("/new-a.jar");
+        let old_a_path = mods_dir.join("old-a.jar");
+        let old_b_path = mods_dir.join("old-b.jar");
+        fs::write(&old_a_path, b"old-a").unwrap();
+        fs::write(&old_b_path, b"old-b").unwrap();
+        let make_upd = |id: &str, name: &str, old_path: PathBuf, new_name: &str, bytes: &[u8]| PendingResourceUpdate {
+            name: name.into(),
+            old_path,
+            enabled: true,
+            provider: ProviderTab::Modrinth,
+            old_version: "1.0.0".into(),
+            new_version: UnifiedVersion {
+                id: format!("v2-{id}"),
+                project_id: id.into(),
+                name: "2.0.0".into(),
+                version_number: "2.0.0".into(),
+                version_type: "Release".into(),
+                game_versions: vec!["1.21.1".into()],
+                loaders: vec!["fabric".into()],
+                changelog: None,
+                filename: new_name.into(),
+                size: bytes.len() as u64,
+                download_url: Some(format!("http://{addr2}/{new_name}")),
+                browser_download_url: None,
+                sha1: None,
+                sha512: Some(test_sha512_hex(bytes)),
+                md5: None,
+                curseforge_file_id: None,
+                dependencies: Vec::new(),
+            },
+            slug: id.into(),
+            required_by: Vec::new(),
+            maybe_installed: false,
+            checked: true,
+            target_folder: mods_dir.clone(),
+        };
+        let progress2 = TaskProgress::noop();
+        progress2.set_abortable(true, true);
+        spawn_apply_updates_with_progress(
+            &ctx,
+            &tx,
+            vec![
+                make_upd("mod-a", "Mod A", old_a_path.clone(), "new-a.jar", mod_a_bytes),
+                make_upd("mod-b", "Mod B", old_b_path.clone(), "new-b.jar", mod_b_bytes),
+            ],
+            None,
+            Some(Arc::clone(&progress2)),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if progress2.snapshot().steps.iter().any(|s| s.state == TaskStepState::Succeeded) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(progress2.snapshot().steps.iter().any(|s| s.state == TaskStepState::Succeeded));
+        progress2.abort();
+        let _ = release2.send(());
+        let ev2 = rx.recv_timeout(Duration::from_secs(5)).expect("aborted apply finishes");
+        srv2.join().unwrap();
+        match ev2 {
+            super::super::Event::ResourceUpdateApplied(res) => assert!(res.is_err()),
+            _ => panic!("unexpected event"),
+        }
+        assert_eq!(fs::read(&old_a_path).unwrap(), b"old-a");
+        assert_eq!(fs::read(&old_b_path).unwrap(), b"old-b");
+        assert!(!mods_dir.join("new-a.jar").exists(), "aborted apply must NOT commit staged new-a");
+        assert!(test_has_no_stage_temp_entries(&mods_dir));
+    }
+
+    #[test]
+    fn update_check_with_progress_runs_without_retry_dialog_preserves_failed_checks_and_aborts_cleanly() {
+        use crate::system::progress::TaskProgress;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                if idx == 0 {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let body = serde_json::json!({}).to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                }
+            }
+        });
+
+        let api_url = format!("http://{addr}/v2");
+        let _env = crate::build_config::EnvVarGuard::set("PRISM_MODRINTH_API_URL", &api_url);
+        let temp = tempfile::tempdir().unwrap();
+        let entry = ResourceEntry {
+            hard_linked: false,
+            path: temp.path().join("sodium.jar"),
+            file_name: "sodium.jar".into(),
+            internal_id: "sodium".into(),
+            name: "Sodium".into(),
+            version: "0.6.0".into(),
+            pack_format: String::new(),
+            modified: String::new(),
+            modified_epoch: 0,
+            size_bytes: 100,
+            enabled: true,
+            is_dir: false,
+            authors: Vec::new(),
+            description: String::new(),
+            homepage: String::new(),
+            issue_tracker: String::new(),
+            licenses: Vec::new(),
+            icon_png: None,
+            requires_ids: Vec::new(),
+            required_by_count: 0,
+            meta: Some(PwTomlMetadata {
+                slug: "sodium".into(),
+                name: "Sodium".into(),
+                filename: "sodium.jar".into(),
+                side: "client".into(),
+                loaders: vec!["fabric".into()],
+                mc_versions: vec!["1.21.1".into()],
+                release_type: "release".into(),
+                version_number: "0.6.0".into(),
+                dependencies: Vec::new(),
+                lock_update: false,
+                download_mode: "url".into(),
+                download_url: String::new(),
+                hash_format: "sha512".into(),
+                hash: "a".repeat(128),
+                provider: "modrinth".into(),
+                project_id: "AANobbMI".into(),
+                version_id: "v1".into(),
+            }),
+        };
+
+        let ctx = Context::default();
+        let (tx, rx) = mpsc::channel();
+        let saw_retry_prompt = Arc::new(AtomicBool::new(false));
+        let saw_retry_clone = Arc::clone(&saw_retry_prompt);
+        let prog_cell = Arc::new(std::sync::Mutex::new(None::<Arc<TaskProgress>>));
+        let prog_cell_w = Arc::clone(&prog_cell);
+        let progress = TaskProgress::new(
+            "Please wait...",
+            Arc::new(move || {
+                if let Some(p) = prog_cell_w.lock().unwrap().as_ref()
+                    && p.snapshot().retry_prompt.is_some()
+                {
+                    saw_retry_clone.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }),
+        );
+        *prog_cell.lock().unwrap() = Some(Arc::clone(&progress));
+        progress.set_status("Checking for updates...");
+        progress.set_abortable(true, true);
+
+        spawn_update_check_with_progress(
+            &ctx,
+            &tx,
+            7,
+            ResourceKind::Mods,
+            temp.path().to_path_buf(),
+            vec![entry.clone()],
+            vec![entry.clone()],
+            true,
+            "1.21.1".into(),
+            vec!["fabric".into()],
+            UpdateChannel::AllReleases,
+            false,
+            None,
+            Some(Arc::clone(&progress)),
+        );
+
+        let ev = rx.recv_timeout(Duration::from_secs(5)).expect("update check completed");
+        assert!(!saw_retry_prompt.load(std::sync::atomic::Ordering::Acquire), "update check must use ask_retry = false");
+        let snap = progress.snapshot();
+        assert_eq!(snap.total, Some(1));
+        assert_eq!(snap.current, 1);
+        assert_eq!(snap.status, "Checking for updates...");
+        match ev {
+            super::super::Event::ResourceUpdatesChecked(ResourceUpdateCheckEvent::Completed(7, report)) => {
+                assert!(!report.failed_checks.is_empty(), "500 must be recorded in failed_checks");
+            }
+            _ => panic!("expected Completed event"),
+        }
+
+        // Pre-aborted check returns Cancelled(8) without hitting server or producing false modal.
+        let aborted_progress = TaskProgress::noop();
+        aborted_progress.abort();
+        spawn_update_check_with_progress(
+            &ctx,
+            &tx,
+            8,
+            ResourceKind::Mods,
+            temp.path().to_path_buf(),
+            vec![entry.clone()],
+            vec![entry],
+            true,
+            "1.21.1".into(),
+            vec!["fabric".into()],
+            UpdateChannel::AllReleases,
+            false,
+            None,
+            Some(aborted_progress),
+        );
+        let ev2 = rx.recv_timeout(Duration::from_secs(5)).expect("cancelled update check event");
+        assert!(matches!(
+            ev2,
+            super::super::Event::ResourceUpdatesChecked(ResourceUpdateCheckEvent::Cancelled(8))
+        ));
+
+        // Drain server's 2nd slot by hitting check_updates_by_hash once cleanly.
+        let _ = modrinth::check_updates_by_hash(&["b".repeat(128)], "sha512", &[], &[]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn replace_single_resource_with_progress_retries_and_commits_atomically() {
+        use crate::system::progress::{RetryDecision, TaskProgress};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let new_bytes = b"replaced-jar-v2";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                if attempt == 0 {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        new_bytes.len()
+                    );
+                    let _ = stream.write_all(new_bytes);
+                }
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let mods_dir = root.path().join("mods");
+        fs::create_dir_all(mods_dir.join(".index")).unwrap();
+        let old_path = mods_dir.join("old-mod.jar");
+        fs::write(&old_path, b"old-jar-v1").unwrap();
+        fs::write(mods_dir.join(".index/old-slug.pw.toml"), "filename = \"old-mod.jar\"\n").unwrap();
+
+        let progress = TaskProgress::noop();
+        progress.set_abortable(true, true);
+        let prog_w = Arc::clone(&progress);
+        let saw_retry = Arc::new(AtomicBool::new(false));
+        let saw_retry_w = Arc::clone(&saw_retry);
+        let watcher = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let snap = prog_w.snapshot();
+                if snap.retry_prompt.is_some() {
+                    saw_retry_w.store(true, std::sync::atomic::Ordering::Release);
+                    prog_w.resolve_retry(RetryDecision::Retry);
+                    return;
+                }
+                if snap.finished {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let ver = UnifiedVersion {
+            id: "v2".into(),
+            project_id: "proj".into(),
+            name: "2.0.0".into(),
+            version_number: "2.0.0".into(),
+            version_type: "Release".into(),
+            game_versions: vec!["1.21.1".into()],
+            loaders: vec!["fabric".into()],
+            changelog: None,
+            filename: "new-mod.jar".into(),
+            size: new_bytes.len() as u64,
+            download_url: Some(format!("http://{addr}/new-mod.jar")),
+            browser_download_url: None,
+            sha1: None,
+            sha512: Some(test_sha512_hex(new_bytes)),
+            md5: None,
+            curseforge_file_id: None,
+            dependencies: Vec::new(),
+        };
+        let ctx = Context::default();
+        let (tx, rx) = mpsc::channel();
+        spawn_replace_single_resource_with_progress(
+            &ctx,
+            &tx,
+            99,
+            mods_dir.clone(),
+            ResourceKind::Mods,
+            old_path.clone(),
+            true,
+            ProviderTab::Modrinth,
+            "My Mod".into(),
+            "old-slug".into(),
+            ver,
+            None,
+            Some(Arc::clone(&progress)),
+        );
+
+        let ev = rx.recv_timeout(Duration::from_secs(5)).expect("replace finished");
+        progress.finish();
+        watcher.join().unwrap();
+        server.join().unwrap();
+
+        assert!(saw_retry.load(std::sync::atomic::Ordering::Acquire));
+        match ev {
+            super::super::Event::ResourceBrowser(ResourceBrowserEvent::DownloadFinished(99, res)) => {
+                let rep = res.expect("retry succeeded");
+                assert_eq!(rep.installed, 1);
+            }
+            _ => panic!("unexpected event"),
+        }
+        assert!(!old_path.exists());
+        assert_eq!(fs::read(mods_dir.join("new-mod.jar")).unwrap(), new_bytes);
+        let updated_toml = fs::read_to_string(mods_dir.join(".index/old-slug.pw.toml")).unwrap();
+        assert!(updated_toml.contains("new-mod.jar"));
+        assert!(updated_toml.contains("v2"));
+        assert!(test_has_no_stage_temp_entries(&mods_dir));
+    }
+
+    #[test]
+    fn resolve_review_dependencies_reports_steps_without_retry_prompt_and_preserves_warnings() {
+        use crate::system::progress::TaskProgress;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_s = Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            while !stop_s.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        let _ = reader.read_line(&mut req_line);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                            if line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            line.clear();
+                        }
+                        if req_line.contains("/v2/project/dep-ok/version") {
+                            let body = serde_json::json!([{
+                                "id": "dep-ok-v1",
+                                "project_id": "dep-ok",
+                                "name": "1.0.0",
+                                "version_number": "1.0.0",
+                                "version_type": "release",
+                                "date_published": "2026-01-01T00:00:00Z",
+                                "game_versions": ["1.21.1"],
+                                "loaders": ["fabric"],
+                                "files": [{
+                                    "filename": "dep-ok.jar",
+                                    "primary": true,
+                                    "size": 10,
+                                    "url": "https://cdn.modrinth.com/dep-ok.jar",
+                                    "hashes": {"sha512": "a".repeat(128)}
+                                }]
+                            }])
+                            .to_string();
+                            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        } else if req_line.contains("/v2/project/dep-ok") {
+                            let body = serde_json::json!({
+                                "id": "dep-ok",
+                                "title": "Dep OK",
+                                "description": "Valid dep",
+                                "slug": "dep-ok"
+                            })
+                            .to_string();
+                            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        } else {
+                            let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let api_url = format!("http://{addr}/v2");
+        let _env = crate::build_config::EnvVarGuard::set("PRISM_MODRINTH_API_URL", &api_url);
+
+        let root = tempfile::tempdir().unwrap();
+        let mods_dir = root.path().join("mods");
+        let mut base = test_modrinth_selected(
+            "root",
+            "Root Mod",
+            "root.jar",
+            "https://cdn.modrinth.com/root.jar".into(),
+            b"root",
+            mods_dir,
+        );
+        base.version.dependencies = vec![
+            UnifiedDependency {
+                project_id: Some("dep-ok".into()),
+                version_id: None,
+                dep_type: "required".into(),
+            },
+            UnifiedDependency {
+                project_id: Some("dep-fail".into()),
+                version_id: None,
+                dep_type: "required".into(),
+            },
+        ];
+
+        let saw_retry = Arc::new(AtomicBool::new(false));
+        let saw_retry_w = Arc::clone(&saw_retry);
+        let cell = Arc::new(Mutex::new(None::<Arc<TaskProgress>>));
+        let cell_w = Arc::clone(&cell);
+        let progress = TaskProgress::new(
+            "Please wait...",
+            Arc::new(move || {
+                if let Some(p) = cell_w.lock().unwrap().as_ref()
+                    && p.snapshot().retry_prompt.is_some()
+                {
+                    saw_retry_w.store(true, Ordering::Release);
+                }
+            }),
+        );
+        *cell.lock().unwrap() = Some(Arc::clone(&progress));
+        progress.set_status("Searching for dependencies...");
+        progress.set_abortable(true, true);
+        let cancel = progress.cancelled_arc();
+
+        let ctx = Context::default();
+        let (tx, rx) = mpsc::channel();
+        spawn_resolve_review_dependencies(
+            &ctx,
+            &tx,
+            12,
+            vec![base],
+            "1.21.1".into(),
+            vec!["fabric".into()],
+            HashSet::new(),
+            cancel,
+            Some(Arc::clone(&progress)),
+        );
+
+        let ev = rx.recv_timeout(Duration::from_secs(5)).expect("deps resolved");
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        assert!(!saw_retry.load(Ordering::Acquire), "dep resolution must use ask_retry = false");
+        let snap = progress.snapshot();
+        assert!(snap.is_multi_step);
+        assert_eq!(snap.total, Some(2));
+        match ev {
+            super::super::Event::ResourceBrowser(ResourceBrowserEvent::DependenciesResolved(
+                12,
+                items,
+                warnings,
+            )) => {
+                assert!(items.iter().any(|i| i.download.project.id == "dep-ok"));
+                assert!(
+                    warnings.iter().any(|w| w.contains("dep-fail")),
+                    "warnings={warnings:?}"
+                );
+            }
+            _ => panic!("unexpected event"),
         }
     }
 }

@@ -1,14 +1,23 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use md5::{Digest, Md5};
+use reqwest::{Url, blocking::Client, redirect};
 use serde::Deserialize;
 use serde_json::Value;
 use zip::ZipArchive;
+
+use crate::system::http::{self, DigestKind, DownloadJobOptions, ExpectedHash, TransferError};
+use crate::system::progress::TaskProgress;
+use crate::technic::SolderMod;
 
 use super::jarmods::add_jar_mod;
 use super::{
@@ -67,22 +76,45 @@ impl Store {
         archives: impl ExactSizeIterator<Item = Result<TechnicArchive>>,
         options: TechnicInstallOptions<'_>,
     ) -> Result<Instance> {
-        check_cancelled(options.cancelled)?;
+        self.install_technic_pack_with_progress(archives, options, None)
+    }
+
+    pub(crate) fn install_technic_pack_with_progress(
+        &self,
+        archives: impl ExactSizeIterator<Item = Result<TechnicArchive>>,
+        options: TechnicInstallOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+    ) -> Result<Instance> {
+        check_cancelled_with_progress(options.cancelled, progress)?;
+        let eff_cancel = options
+            .cancelled
+            .or_else(|| progress.map(|p| p.cancelled_flag()));
         validate_label("Technic instance name", options.name)?;
         let stage = self.stage()?;
         let game = stage.path().join("minecraft");
         fs::create_dir(&game)?;
         let total = archives.len();
-        if let Some(progress) = options.on_progress {
-            progress(0, total);
+        if let Some(cb) = options.on_progress {
+            cb(0, total);
+        }
+        if let Some(prog) = progress
+            && total > 0
+        {
+            prog.set_status("Extracting modpack");
+            prog.set_progress(0, Some(total as u64));
+            prog.set_details(format!("Extracting 0 of {total}"));
         }
         for (index, entry) in archives.enumerate() {
-            check_cancelled(options.cancelled)?;
+            check_cancelled_with_progress(options.cancelled, progress)?;
             let mut archive = entry?;
-            verify_archive(&mut archive, options.cancelled)?;
-            extract_archive(archive.file, &game, options.cancelled)?;
-            if let Some(progress) = options.on_progress {
-                progress(index + 1, total);
+            verify_archive(&mut archive, eff_cancel)?;
+            extract_archive(archive.file, &game, eff_cancel)?;
+            if let Some(cb) = options.on_progress {
+                cb(index + 1, total);
+            }
+            if let Some(prog) = progress {
+                prog.set_progress((index + 1) as u64, Some(total as u64));
+                prog.set_details(format!("Extracting {} of {total}", index + 1));
             }
         }
 
@@ -118,9 +150,225 @@ impl Store {
             add_jar_mod(stage.path(), &game.join("bin/modpack.jar"))?;
         }
         let _lock = self.lock()?;
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         self.commit(stage.path(), options.name, options.group)
     }
+
+    pub(crate) fn install_technic_mods_with_progress(
+        &self,
+        mods: &[SolderMod],
+        allow_url: fn(&Url) -> bool,
+        options: TechnicInstallOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
+    ) -> Result<Instance> {
+        check_cancelled_with_progress(options.cancelled, progress)?;
+        validate_label("Technic instance name", options.name)?;
+        let total = mods.len();
+        if let Some(cb) = options.on_progress {
+            cb(0, total);
+        }
+
+        struct StagedTechnicArchive {
+            path: PathBuf,
+            md5: Option<[u8; 16]>,
+            expected_size: Option<u64>,
+        }
+
+        let download_stage = self.stage()?;
+        let staged: Vec<Mutex<Option<StagedTechnicArchive>>> =
+            (0..total).map(|_| Mutex::new(None)).collect();
+        if total > 0 {
+            let client = build_technic_solder_client(allow_url)?;
+            let indices: Vec<usize> = (0..total).collect();
+            let dummy_cancel = AtomicBool::new(false);
+            let cancel_flag = options
+                .cancelled
+                .or_else(|| progress.map(|p| p.cancelled_flag()))
+                .unwrap_or(&dummy_cancel);
+            if let Some(prog) = progress {
+                prog.set_status("Downloading modpack");
+            }
+            let completed = AtomicUsize::new(0);
+            let run_job = |tx: Option<std::sync::mpsc::Sender<usize>>| -> Result<()> {
+                let _tx_guard = tx;
+                http::run_download_job(
+                    &indices,
+                    DownloadJobOptions::new("Download Technic modpack files", progress.is_some()),
+                    progress,
+                    cancel_flag,
+                    |&idx| Some(mods[idx].url.clone()),
+                    |&idx, step, worker_cancel| {
+                        let item = &mods[idx];
+                        if worker_cancel.load(Ordering::Relaxed)
+                            || progress.is_some_and(|p| p.is_cancelled())
+                        {
+                            return Err(TransferError::cancelled(Some(&item.url)));
+                        }
+                        if !allow_url(&item.url) {
+                            return Err(TransferError::new(
+                                Some(&item.url),
+                                "Technic download URL is outside allowed origins",
+                            ));
+                        }
+                        let attempt = || -> std::result::Result<(), TransferError> {
+                            let response = client
+                                .get(item.url.clone())
+                                .send()
+                                .map_err(|err| TransferError::from_reqwest(Some(&item.url), err))?;
+                            let status = response.status();
+                            if !status.is_success() {
+                                let retry_after = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                                    response
+                                        .headers()
+                                        .get(reqwest::header::RETRY_AFTER)
+                                        .and_then(|v| v.to_str().ok())
+                                        .and_then(http::parse_retry_after)
+                                } else {
+                                    None
+                                };
+                                return Err(TransferError::from_http_status(
+                                    Some(&item.url),
+                                    status,
+                                    retry_after,
+                                ));
+                            }
+                            if let (Some(expected), Some(actual)) =
+                                (item.size, response.content_length())
+                                && actual != expected
+                            {
+                                return Err(TransferError::new(
+                                    Some(&item.url),
+                                    format!("Expected {expected} bytes, server returned {actual}"),
+                                ));
+                            }
+                            let mut file = tempfile::NamedTempFile::new_in(download_stage.path())
+                                .map_err(|err| {
+                                    TransferError::from_anyhow(Some(&item.url), err.into())
+                                })?;
+                            let md5_hex = item.md5.map(|digest| {
+                                digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                            });
+                            let expected_hash = md5_hex.as_deref().map(|hex| ExpectedHash {
+                                kind: DigestKind::Md5,
+                                hex,
+                            });
+                            http::stream_to_file(
+                                response,
+                                &mut file,
+                                1024 * 1024 * 1024,
+                                item.size,
+                                expected_hash,
+                                Some(worker_cancel),
+                                Some(step),
+                            )
+                            .map_err(|err| TransferError::from_anyhow(Some(&item.url), err))?;
+                            if worker_cancel.load(Ordering::Relaxed)
+                                || progress.is_some_and(|p| p.is_cancelled())
+                            {
+                                return Err(TransferError::cancelled(Some(&item.url)));
+                            }
+                            file.flush().map_err(|err| {
+                                TransferError::from_anyhow(Some(&item.url), err.into())
+                            })?;
+                            let path = file
+                                .into_temp_path()
+                                .keep()
+                                .map_err(|err| {
+                                    TransferError::from_anyhow(Some(&item.url), err.into())
+                                })?;
+                            *staged[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(StagedTechnicArchive {
+                                    path,
+                                    md5: item.md5,
+                                    expected_size: item.size,
+                                });
+                            Ok(())
+                        };
+                        attempt().map_err(|mut err| {
+                            if !err.is_cancelled {
+                                err.message =
+                                    format!("Download {} {}: {}", item.name, item.version, err.message);
+                            }
+                            err
+                        })?;
+                        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(sender) = _tx_guard.as_ref() {
+                            let _ = sender.send(done);
+                        }
+                        Ok(())
+                    },
+                )
+            };
+            if let Some(cb) = options.on_progress {
+                let (tx, rx) = std::sync::mpsc::channel::<usize>();
+                std::thread::scope(|scope| {
+                    let worker = scope.spawn(move || run_job(Some(tx)));
+                    for done in rx {
+                        cb(done, total);
+                    }
+                    worker
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("Technic download worker panicked"))?
+                })?;
+            } else {
+                run_job(None)?;
+            }
+        }
+
+        let archives = staged.into_iter().map(|slot| {
+            let entry = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .context("Missing downloaded Technic archive")?;
+            let file =
+                File::open(&entry.path).context("Reopen downloaded Technic archive")?;
+            Ok(TechnicArchive {
+                file,
+                md5: entry.md5,
+                expected_size: entry.expected_size,
+            })
+        });
+        self.install_technic_pack_with_progress(
+            archives,
+            TechnicInstallOptions {
+                on_progress: None,
+                ..options
+            },
+            progress,
+        )
+    }
+}
+
+fn build_technic_solder_client(allow_url: fn(&Url) -> bool) -> Result<Client> {
+    Ok(http::client_builder(
+        http::configured_timeout().max(Duration::from_secs(300)),
+    )?
+    .referer(false)
+    .redirect(redirect::Policy::custom(move |attempt| {
+        let url = attempt.url();
+        let downgrade = attempt
+            .previous()
+            .last()
+            .is_some_and(|prior| prior.scheme() == "https" && url.scheme() != "https");
+        if attempt.previous().len() >= 5 || downgrade || !allow_url(url) {
+            attempt.error("Technic download redirect is unsafe or exceeded the redirect limit")
+        } else {
+            attempt.follow()
+        }
+    }))
+    .build()?)
+}
+
+fn check_cancelled_with_progress(
+    cancelled: Option<&AtomicBool>,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<()> {
+    ensure!(
+        !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            && !progress.is_some_and(|p| p.is_cancelled()),
+        "Technic installation cancelled"
+    );
+    Ok(())
 }
 
 fn read_profile(root: &Path, fallback: Option<&str>) -> Result<Profile> {
@@ -479,6 +727,193 @@ mod tests {
         assert_eq!(
             fs::read(icons_dir.join("Technic_Technic Fixture_Icon.png"))?,
             png
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn install_technic_mods_with_progress_downloads_solder_concurrently_and_emits_phases()
+    -> Result<()> {
+        use crate::system::progress::{TaskProgress, TaskStepState};
+        use crate::technic::SolderMod;
+        use reqwest::Url;
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::thread;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().into())?;
+        let zip1 = zip_bytes(&[
+            (
+                "bin/version.json",
+                br#"{"inheritsFrom":"1.20.1","libraries":[{"name":"net.fabricmc:fabric-loader:0.16.10"}]}"#,
+            ),
+            ("config/shared.cfg", b"first"),
+        ])?;
+        let zip2 = zip_bytes(&[("config/shared.cfg", b"second")])?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let arrivals = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let arrivals_srv = Arc::clone(&arrivals);
+        let z1 = zip1.clone();
+        let z2 = zip2.clone();
+        let server = thread::spawn(move || -> Result<()> {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept()?;
+                let arr = Arc::clone(&arrivals_srv);
+                let z1 = z1.clone();
+                let z2 = z2.clone();
+                handlers.push(thread::spawn(move || -> Result<()> {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut req = String::new();
+                    reader.read_line(&mut req)?;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line)? > 0 {
+                        if line == "\r\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let (lock, cv) = &*arr;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    cv.notify_all();
+                    let (guard, _) = cv
+                        .wait_timeout_while(count, Duration::from_secs(3), |c| *c < 2)
+                        .unwrap();
+                    ensure!(*guard >= 2, "Expected 2 concurrent Technic Solder workers");
+                    drop(guard);
+
+                    let body = if req.contains("/mod1.zip") { z1 } else { z2 };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )?;
+                    stream.write_all(&body)?;
+                    Ok(())
+                }));
+            }
+            for h in handlers {
+                h.join().unwrap()?;
+            }
+            Ok(())
+        });
+
+        let mods = [
+            SolderMod {
+                name: "mod1".into(),
+                version: "1.0".into(),
+                url: Url::parse(&format!("http://{addr}/mod1.zip"))?,
+                md5: Some(Md5::digest(&zip1).into()),
+                size: Some(zip1.len() as u64),
+            },
+            SolderMod {
+                name: "mod2".into(),
+                version: "1.0".into(),
+                url: Url::parse(&format!("http://{addr}/mod2.zip"))?,
+                md5: Some(Md5::digest(&zip2).into()),
+                size: Some(zip2.len() as u64),
+            },
+        ];
+
+        let seen_statuses = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_snapshots =
+            Arc::new(std::sync::Mutex::new(Vec::<(String, u64, Option<u64>, String)>::new()));
+        let seen_clone = Arc::clone(&seen_statuses);
+        let snap_clone = Arc::clone(&seen_snapshots);
+        let prog_cell = Arc::new(std::sync::Mutex::new(None::<Arc<TaskProgress>>));
+        let prog_cell_wake = Arc::clone(&prog_cell);
+        let progress = TaskProgress::with_wake(Arc::new(move || {
+            if let Some(p) = prog_cell_wake.lock().unwrap().as_ref() {
+                let snap = p.snapshot();
+                let entry = (
+                    snap.status.clone(),
+                    snap.current,
+                    snap.total,
+                    snap.details.clone(),
+                );
+                let mut snaps = snap_clone.lock().unwrap();
+                if snaps.last() != Some(&entry) {
+                    snaps.push(entry);
+                }
+                drop(snaps);
+                if !snap.status.is_empty() {
+                    let mut list = seen_clone.lock().unwrap();
+                    if list.last() != Some(&snap.status) {
+                        list.push(snap.status);
+                    }
+                }
+            }
+        }));
+        *prog_cell.lock().unwrap() = Some(Arc::clone(&progress));
+
+        let allow_loopback = |url: &Url| -> bool {
+            url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
+        };
+        let installed = store.install_technic_mods_with_progress(
+            &mods,
+            allow_loopback,
+            TechnicInstallOptions {
+                name: "SolderConcurrent",
+                group: "",
+                icon: "",
+                minecraft: None,
+                cancelled: Some(progress.cancelled_flag()),
+                on_progress: None,
+            },
+            Some(&progress),
+        )?;
+        server.join().unwrap()?;
+
+        assert_eq!(
+            fs::read(installed.game_dir().join("config/shared.cfg"))?,
+            b"second"
+        );
+        let snap = progress.snapshot();
+        assert!(snap.is_multi_step);
+        assert!(
+            snap.steps
+                .iter()
+                .all(|s| s.state == TaskStepState::Succeeded)
+        );
+        let statuses = seen_statuses.lock().unwrap();
+        assert!(
+            statuses.iter().any(|s| s == "Downloading modpack"),
+            "expected 'Downloading modpack' status, got {:?}",
+            *statuses
+        );
+        assert!(
+            statuses.iter().any(|s| s == "Extracting modpack"),
+            "expected 'Extracting modpack' status, got {:?}",
+            *statuses
+        );
+        let snaps = seen_snapshots.lock().unwrap();
+        let reset_idx = snaps
+            .iter()
+            .position(|(status, current, total, details)| {
+                status == "Extracting modpack"
+                    && *current == 0
+                    && *total == Some(2)
+                    && details == "Extracting 0 of 2"
+            })
+            .with_context(|| format!("expected extraction reset before archive #1, got {snaps:?}"))?;
+        let first_extracted_idx = snaps
+            .iter()
+            .position(|(status, current, total, details)| {
+                status == "Extracting modpack"
+                    && *current == 1
+                    && *total == Some(2)
+                    && details == "Extracting 1 of 2"
+            })
+            .with_context(|| format!("expected Extracting 1 of 2 snapshot, got {snaps:?}"))?;
+        assert!(
+            reset_idx < first_extracted_idx,
+            "extraction reset must occur before archive #1 completes: {snaps:?}"
         );
         Ok(())
     }

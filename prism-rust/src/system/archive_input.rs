@@ -1,11 +1,14 @@
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{StatusCode, Url, redirect};
 use std::ffi::OsString;
-use std::io::{Read, Seek, Write};
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use tempfile::NamedTempFile;
+
+use crate::system::http;
+use crate::system::progress::{TaskProgress, truncate_url_human_friendly};
 
 #[derive(Clone)]
 pub(crate) enum ArchiveInput {
@@ -239,101 +242,131 @@ fn percent_decode(value: &str) -> Result<String> {
     String::from_utf8(decoded).map_err(|_| anyhow::anyhow!("Invalid UTF-8 in archive URL"))
 }
 
+struct ArchiveProgressWriter<W, F> {
+    inner: W,
+    written: u64,
+    total: u64,
+    on_progress: F,
+}
+
+impl<W: Write, F: FnMut(u64, u64)> Write for ArchiveProgressWriter<W, F> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let count = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(count as u64);
+        (self.on_progress)(self.written, self.total);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn download_remote(
     url: &Url,
     cancelled: &AtomicBool,
     on_progress: impl FnMut(u64, u64),
 ) -> Result<NamedTempFile> {
-    download_remote_with_url_filter(url, cancelled, is_http_url, on_progress)
+    download_remote_with_url_filter_and_progress(url, cancelled, is_http_url, None, on_progress)
 }
 
-pub(crate) fn download_remote_with_url_filter(
+pub(crate) fn download_remote_with_progress(
+    url: &Url,
+    cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<NamedTempFile> {
+    download_remote_with_url_filter_and_progress(url, cancelled, is_http_url, progress, on_progress)
+}
+
+pub(crate) fn download_remote_with_url_filter_and_progress(
     url: &Url,
     cancelled: &AtomicBool,
     allow_url: fn(&Url) -> bool,
+    progress: Option<&Arc<TaskProgress>>,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<NamedTempFile> {
     let check_cancelled = || {
         ensure!(
-            !cancelled.load(Ordering::Relaxed),
+            !cancelled.load(Ordering::Relaxed) && !progress.is_some_and(|p| p.is_cancelled()),
             "Archive download cancelled"
         );
         Ok(())
     };
     check_cancelled()?;
     ensure!(allow_url(url), "Invalid HTTP or HTTPS archive URL");
-    let client = crate::system::http::client_builder(
-        crate::system::http::configured_timeout().max(Duration::from_secs(300)),
-    )?
-    .referer(false)
-    .redirect(redirect::Policy::custom(move |attempt| {
-        if may_follow_redirect(attempt.previous(), attempt.url()) && allow_url(attempt.url()) {
-            attempt.follow()
-        } else {
-            attempt.error("Archive download redirect is unsafe or exceeded the redirect limit")
-        }
-    }))
-    .build()
-    .context("Set up archive download")?;
-    let mut response = client
-        .get(url.clone())
-        .send()
-        .map_err(reqwest::Error::without_url)
-        .context("Download archive")?;
-    let status = response.status();
-    ensure!(
-        status.is_success() && status != StatusCode::PARTIAL_CONTENT,
-        "Archive server returned HTTP {status}"
-    );
-    const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
-    let expected_size = response.content_length();
-    ensure!(
-        expected_size.is_none_or(|expected| expected <= MAX_ARCHIVE_BYTES),
-        "Archive download exceeds the {MAX_ARCHIVE_BYTES}-byte size limit"
-    );
-    let mut archive = tempfile::Builder::new()
-        .prefix("prism-rust-archive-")
-        .suffix(".zip")
-        .tempfile()
-        .context("Create temporary archive")?;
-    let mut size = 0_u64;
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        check_cancelled()?;
-        on_progress(size, expected_size.unwrap_or(0));
-        let read = response
-            .read(&mut buffer)
-            // A response read error can include the request URL or redirect target.
-            .map_err(|_| anyhow::anyhow!("Could not read the archive response"))?;
-        if read == 0 {
-            break;
-        }
-        size = size
-            .checked_add(read as u64)
-            .context("Archive download size overflow")?;
+    let step = progress.map(|p| {
+        p.begin_step(format!(
+            "Requesting {}",
+            truncate_url_human_friendly(url, 80, false)
+        ))
+    });
+    let result = (|| -> Result<NamedTempFile> {
+        let client = http::download_client_builder()?
+            .referer(false)
+            .redirect(redirect::Policy::custom(move |attempt| {
+                if may_follow_redirect(attempt.previous(), attempt.url()) && allow_url(attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("Archive download redirect is unsafe or exceeded the redirect limit")
+                }
+            }))
+            .build()
+            .context("Set up archive download")?;
+        let response = client
+            .get(url.clone())
+            .send()
+            .map_err(reqwest::Error::without_url)
+            .context("Download archive")?;
+        let status = response.status();
         ensure!(
-            size <= MAX_ARCHIVE_BYTES,
+            status.is_success() && status != StatusCode::PARTIAL_CONTENT,
+            "Archive server returned HTTP {status}"
+        );
+        const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+        let expected_size = response.content_length();
+        ensure!(
+            expected_size.is_none_or(|expected| expected <= MAX_ARCHIVE_BYTES),
             "Archive download exceeds the {MAX_ARCHIVE_BYTES}-byte size limit"
         );
-        ensure!(
-            expected_size.is_none_or(|expected| size <= expected),
-            "Archive download exceeds its declared size"
-        );
+        on_progress(0, expected_size.unwrap_or(0));
+        let mut archive = tempfile::Builder::new()
+            .prefix("prism-rust-archive-")
+            .suffix(".zip")
+            .tempfile()
+            .context("Create temporary archive")?;
+        let mut writer = ArchiveProgressWriter {
+            inner: http::buffered_download_writer(&mut archive, expected_size),
+            written: 0,
+            total: expected_size.unwrap_or(0),
+            on_progress,
+        };
+        let size = http::stream_to_writer(
+            response,
+            &mut writer,
+            MAX_ARCHIVE_BYTES,
+            expected_size,
+            None,
+            Some(cancelled),
+            step.as_ref(),
+        )?;
+        check_cancelled()?;
+        ensure!(size > 0, "Archive server returned an empty file");
+        writer.flush().context("Write the temporary archive")?;
+        drop(writer);
         archive
-            .write_all(&buffer[..read])
-            .context("Write the temporary archive")?;
+            .as_file_mut()
+            .rewind()
+            .context("Rewind the temporary archive")?;
+        Ok(archive)
+    })();
+    match (step, &result) {
+        (Some(step), Ok(_)) => step.finish_ok(),
+        (Some(step), Err(_)) => step.finish_err(),
+        (None, _) => {}
     }
-    check_cancelled()?;
-    ensure!(size > 0, "Archive server returned an empty file");
-    ensure!(
-        expected_size.is_none_or(|expected| size == expected),
-        "Archive download size did not match the server response"
-    );
-    archive
-        .as_file_mut()
-        .rewind()
-        .context("Rewind the temporary archive")?;
-    Ok(archive)
+    result
 }
 
 fn may_follow_redirect(previous: &[Url], next: &Url) -> bool {
@@ -345,9 +378,10 @@ fn may_follow_redirect(previous: &[Url], next: &Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
+    use std::time::Duration;
 
     #[test]
     fn parses_local_and_remote_archive_inputs() -> Result<()> {
@@ -576,6 +610,67 @@ mod tests {
             "expected size limit error, got: {err}"
         );
         assert_eq!(requests.join().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn download_remote_with_progress_streams_bytes_speed_eta_to_task_progress() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = Url::parse(&format!("http://{}", listener.local_addr()?))?;
+        let part1 = vec![b'a'; 24 * 1024];
+        let part2 = vec![b'b'; 24 * 1024];
+        let total_len = part1.len() + part2.len();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(hdr.as_bytes()).unwrap();
+            stream.write_all(&part1).unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(65));
+            stream.write_all(&part2).unwrap();
+        });
+
+        let url = base.join("/packs/my-pack.mrpack?token=secret#frag")?;
+        let progress = crate::system::progress::TaskProgress::noop();
+        let mut callbacks = Vec::new();
+        let mut downloaded = download_remote_with_progress(
+            &url,
+            progress.cancelled_flag(),
+            Some(&progress),
+            |done, total| callbacks.push((done, total)),
+        )?;
+        server.join().unwrap();
+
+        let mut body = Vec::new();
+        downloaded.read_to_end(&mut body)?;
+        assert_eq!(body.len(), total_len);
+        assert_eq!(callbacks.first(), Some(&(0, total_len as u64)));
+        assert_eq!(callbacks.last(), Some(&(total_len as u64, total_len as u64)));
+
+        let snap = progress.snapshot();
+        assert!(!snap.is_multi_step);
+        assert!(snap.status.starts_with("Requesting http://"));
+        assert!(!snap.status.contains("frag"));
+        assert_eq!(snap.current, total_len as u64);
+        assert_eq!(snap.total, Some(total_len as u64));
+        assert!(
+            snap.details.contains(" /s ("),
+            "expected speed/ETA telemetry in details, got {:?}",
+            snap.details
+        );
         Ok(())
     }
 }

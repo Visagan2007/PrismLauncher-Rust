@@ -13,13 +13,27 @@ pub struct MrpackUpdateOptions<'a> {
 }
 
 impl Store {
+    #[cfg(test)]
     pub fn update_mrpack(
+        &self,
+        instance: &Instance,
+        pack: PreparedMrpack,
+        options: MrpackUpdateOptions<'_>,
+    ) -> Result<Instance> {
+        self.update_mrpack_with_progress(instance, pack, options, None)
+    }
+
+    pub(crate) fn update_mrpack_with_progress(
         &self,
         instance: &Instance,
         mut pack: PreparedMrpack,
         options: MrpackUpdateOptions<'_>,
+        progress: Option<&Arc<TaskProgress>>,
     ) -> Result<Instance> {
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
+        if let Some(prog) = progress {
+            prog.set_status("Preparing Modrinth pack update...");
+        }
         ensure!(
             options.allow_untrusted || pack.untrusted_files.is_empty(),
             "The Modrinth pack contains files that require approval"
@@ -48,10 +62,10 @@ impl Store {
         let (version, loader) = pack_dependencies(&pack.index.dependencies)?;
         let paths = download_paths(&pack.downloads, options.enabled_optional)?;
 
-        let initial = snapshot_directory(&source, options.cancelled)?;
+        let initial = snapshot_directory(&source, options.cancelled, progress)?;
         let replacement = self.stage()?;
         copy_directory(&source, replacement.path())?;
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         let game_name = original
             .checked_game_dir()?
             .file_name()
@@ -61,7 +75,7 @@ impl Store {
         fs::create_dir_all(&game)?;
         let provenance = replacement.path().join("mrpack");
         let (obsolete, reusable) = match old_index {
-            Some(index) => old_files(index, &provenance, &game, &options)?,
+            Some(index) => old_files(index, &provenance, &game, &options, progress)?,
             None => (BTreeSet::new(), BTreeMap::new()),
         };
 
@@ -70,8 +84,13 @@ impl Store {
         fs::create_dir(&overlay_game)?;
         let mut inventories = Vec::new();
         for layer in ["overrides", "client-overrides"] {
-            let entries =
-                apply_overrides(&mut pack.archive, &overlay_game, layer, options.cancelled)?;
+            let entries = apply_overrides(
+                &mut pack.archive,
+                &overlay_game,
+                layer,
+                options.cancelled,
+                progress,
+            )?;
             if let Some(entries) = entries {
                 let included = entries
                     .lines()
@@ -80,18 +99,21 @@ impl Store {
             }
         }
 
-        let mut client = None;
-        let downloads = pack
+        let downloads: Vec<(&Download, PathBuf)> = pack
             .downloads
             .iter()
             .zip(paths)
-            .filter(|(_, path)| !protected_save(path, &options));
-        let count = downloads.clone().count();
-        if let Some(progress) = options.on_progress {
-            progress(0, count);
+            .filter(|(_, path)| !protected_save(path, &options))
+            .collect();
+        let count = downloads.len();
+        if let Some(cb) = options.on_progress {
+            cb(0, count);
         }
-        for (finished, (item, path)) in downloads.enumerate() {
-            check_cancelled(options.cancelled)?;
+
+        let mut reused_done = 0usize;
+        let mut pending_downloads = Vec::new();
+        for (item, path) in downloads {
+            check_cancelled_with_progress(options.cancelled, progress)?;
             let destination = overlay_game.join(&path);
             let key = item.sha512.to_ascii_lowercase();
             if let Some(old) = reusable.get(&key) {
@@ -109,21 +131,54 @@ impl Store {
                         .context("Download has no parent directory")?,
                 )?;
                 fs::copy(old, &destination)?;
+                let _ = super::write_downloaded_pw_toml(&destination, item);
+                reused_done += 1;
+                if let Some(cb) = options.on_progress {
+                    cb(reused_done, count);
+                }
             } else {
-                let downloader = match &mut client {
-                    Some(client) => client,
-                    None => client.insert(download_client(options.allow_untrusted)?),
-                };
-                download(downloader, &destination, item, options.cancelled)?;
+                pending_downloads.push((item, destination));
             }
-            let _ = super::write_downloaded_pw_toml(&destination, item);
-            if let Some(progress) = options.on_progress {
-                progress(finished + 1, count);
+        }
+
+        if !pending_downloads.is_empty() {
+            if let Some(prog) = progress {
+                let download_stage = self.stage()?;
+                let staged = download_mrpack_items_concurrently(
+                    download_stage.path(),
+                    &pending_downloads,
+                    reused_done,
+                    count,
+                    options.allow_untrusted,
+                    prog,
+                    options.cancelled,
+                    options.on_progress,
+                )?;
+                prog.set_status("Updating Modrinth pack files...");
+                for ((item, destination), temp_file) in pending_downloads.into_iter().zip(staged) {
+                    check_cancelled_with_progress(options.cancelled, progress)?;
+                    fs::create_dir_all(
+                        destination
+                            .parent()
+                            .context("Download has no parent directory")?,
+                    )?;
+                    temp_file.persist(&destination)?;
+                    let _ = super::write_downloaded_pw_toml(&destination, item);
+                }
+            } else {
+                let client = download_client(options.allow_untrusted)?;
+                for (index, (item, destination)) in pending_downloads.into_iter().enumerate() {
+                    download(&client, &destination, item, options.cancelled)?;
+                    let _ = super::write_downloaded_pw_toml(&destination, item);
+                    if let Some(cb) = options.on_progress {
+                        cb(reused_done + index + 1, count);
+                    }
+                }
             }
         }
 
         for path in obsolete {
-            check_cancelled(options.cancelled)?;
+            check_cancelled_with_progress(options.cancelled, progress)?;
             let file = game.join(path);
             if let Ok(metadata) = fs::symlink_metadata(&file) {
                 ensure!(
@@ -133,7 +188,7 @@ impl Store {
                 fs::remove_file(file)?;
             }
         }
-        for path in collect_relative_files(&overlay_game, options.cancelled)? {
+        for path in collect_relative_files(&overlay_game, options.cancelled, progress)? {
             if protected_save(&path, &options) {
                 continue;
             }
@@ -181,10 +236,10 @@ impl Store {
             original.group,
         )?;
         ensure!(
-            initial == snapshot_directory(&source, options.cancelled)?,
+            initial == snapshot_directory(&source, options.cancelled, progress)?,
             "The instance changed during the Modrinth update. Try again."
         );
-        check_cancelled(options.cancelled)?;
+        check_cancelled_with_progress(options.cancelled, progress)?;
         self.replace_mrpack_instance(replacement.path(), &source)?;
         Ok(Instance {
             path: source,
@@ -245,6 +300,7 @@ fn old_files(
     provenance: &Path,
     game: &Path,
     options: &MrpackUpdateOptions<'_>,
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<(BTreeSet<PathBuf>, BTreeMap<String, PathBuf>)> {
     let mut obsolete = BTreeSet::new();
     let mut reusable = BTreeMap::new();
@@ -255,13 +311,13 @@ fn old_files(
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}.disabled", item.path));
         for name in [&item.path, &other_path] {
-            check_cancelled(options.cancelled)?;
+            check_cancelled_with_progress(options.cancelled, progress)?;
             let relative = name.split('/').collect::<PathBuf>();
             let path = game.join(&relative);
             if !path.is_file() || protected_save(&relative, options) {
                 continue;
             }
-            if has_sha512(&path, &item.sha512, item.size, options.cancelled)? {
+            if has_sha512(&path, &item.sha512, item.size, options.cancelled, progress)? {
                 obsolete.insert(relative.clone());
                 if let Some(meta_path) = unchanged_generated_metadata(game, &relative, &item) {
                     obsolete.insert(meta_path);
@@ -308,6 +364,7 @@ fn has_sha512(
     expected: &str,
     size: Option<u64>,
     cancelled: Option<&AtomicBool>,
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<bool> {
     let mut file = File::open(path)?;
     if let Some(size) = size
@@ -315,17 +372,19 @@ fn has_sha512(
     {
         return Ok(false);
     }
-    Ok(format!("{:x}", content_digest(&mut file, cancelled)?).eq_ignore_ascii_case(expected))
+    Ok(format!("{:x}", content_digest(&mut file, cancelled, progress)?)
+        .eq_ignore_ascii_case(expected))
 }
 
 fn content_digest(
     file: &mut File,
     cancelled: Option<&AtomicBool>,
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<sha2::digest::Output<Sha512>> {
     let mut digest = Sha512::new();
     let mut buffer = [0; 32 * 1024];
     loop {
-        check_cancelled(cancelled)?;
+        check_cancelled_with_progress(cancelled, progress)?;
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -338,11 +397,12 @@ fn content_digest(
 fn collect_relative_files(
     root: &Path,
     cancelled: Option<&AtomicBool>,
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut directories = vec![PathBuf::new()];
     while let Some(directory) = directories.pop() {
-        check_cancelled(cancelled)?;
+        check_cancelled_with_progress(cancelled, progress)?;
         let dir_path = root.join(&directory);
         let Ok(entries) = fs::read_dir(&dir_path) else {
             if !dir_path.exists() {
@@ -370,11 +430,12 @@ fn collect_relative_files(
 fn snapshot_directory(
     root: &Path,
     cancelled: Option<&AtomicBool>,
+    progress: Option<&Arc<TaskProgress>>,
 ) -> Result<BTreeMap<PathBuf, Option<[u8; 64]>>> {
     let mut entries = BTreeMap::new();
     let mut directories = vec![PathBuf::new()];
     while let Some(directory) = directories.pop() {
-        check_cancelled(cancelled)?;
+        check_cancelled_with_progress(cancelled, progress)?;
         for entry in fs::read_dir(root.join(&directory))? {
             let entry = entry?;
             let path = directory.join(entry.file_name());
@@ -388,7 +449,7 @@ fn snapshot_directory(
                 directories.push(path.clone());
                 None
             } else {
-                Some(content_digest(&mut File::open(entry.path())?, cancelled)?.into())
+                Some(content_digest(&mut File::open(entry.path())?, cancelled, progress)?.into())
             };
             entries.insert(path, digest);
         }
@@ -621,6 +682,34 @@ mod tests {
         assert_eq!(fs::read_to_string(user_file)?, "user options");
         assert_eq!(store.list()?[0].version, "1.20.1");
         assert!(!instance.path.join("mrpack").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn old_files_aborts_on_task_progress_even_with_independent_cancel_flag() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let game = root.path().join("minecraft");
+        let provenance = root.path().join("mrpack");
+        fs::create_dir_all(game.join("mods"))?;
+        fs::create_dir_all(&provenance)?;
+        let payload = b"mod-bytes";
+        fs::write(game.join("mods/existing.jar"), payload)?;
+        let index: Index = serde_json::from_value(manifest(
+            "old",
+            "1.20.1",
+            json!([download_entry("mods/existing.jar", payload)]),
+        ))?;
+
+        let independent_cancel = AtomicBool::new(false);
+        let progress = TaskProgress::noop();
+        progress.abort();
+        let options = MrpackUpdateOptions {
+            cancelled: Some(&independent_cancel),
+            ..update_options()
+        };
+        let err = old_files(index, &provenance, &game, &options, Some(&progress)).unwrap_err();
+        assert!(!independent_cancel.load(Ordering::Relaxed));
+        assert!(err.to_string().contains("cancelled"));
         Ok(())
     }
 

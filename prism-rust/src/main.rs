@@ -77,6 +77,7 @@ fn main() -> Result<()> {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
+        .with_title(build_config::app_window_title())
         .with_inner_size([800.0, 600.0])
         .with_min_inner_size([620.0, 430.0]);
     // A cosmetic failure (bad icon asset) must not stop the launcher from starting.

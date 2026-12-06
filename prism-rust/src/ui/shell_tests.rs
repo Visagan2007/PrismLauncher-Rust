@@ -1493,7 +1493,7 @@ fn new_instance_all_tabs_render_headers_pinned_footer_and_framed_panes() -> Resu
     assert_eq!(fo_texts.len(), 2, "Expected Fabulously Optimized in list AND description");
     assert_eq!(spartan_texts.len(), 1, "Expected Spartan Pack in list");
     assert_eq!(author_texts.len(), 1, "Expected 'by robotkoer' in description");
-    assert_eq!(load_more_texts.len(), 1, "Expected 'Load more' button below packs");
+    assert!(load_more_texts.is_empty());
 
     let (fo_list, fo_desc) = if fo_texts[0].left() < fo_texts[1].left() {
         (fo_texts[0], fo_texts[1])
@@ -1505,13 +1505,6 @@ fn new_instance_all_tabs_render_headers_pinned_footer_and_framed_panes() -> Resu
             && fo_list.bottom() < spartan_texts[0].top(),
         "Pack rows must stack strictly vertically (fo: {fo_list:?}, spartan: {:?})",
         spartan_texts[0]
-    );
-    assert!(
-        spartan_texts[0].bottom() < load_more_texts[0].top()
-            && load_more_texts[0].right() < fo_desc.left(),
-        "'Load more' must sit below packs in left pane ({:?} vs desc {:?})",
-        load_more_texts[0],
-        fo_desc
     );
     assert!(
         fo_desc.bottom() <= author_texts[0].top()
@@ -1653,7 +1646,7 @@ fn curseforge_uses_configured_key_and_renders_cleanly() -> Result<()> {
 
     assert_eq!(find_all_in(&output.shapes, "All the Mods 10", true).len(), 2);
     assert_eq!(find_all_in(&output.shapes, "Souls of Lunareth", true).len(), 1);
-    assert_eq!(find_all_in(&output.shapes, "Load more", true).len(), 1);
+    assert!(find_all_in(&output.shapes, "Load more", true).is_empty());
     assert_eq!(find_all_in(&output.shapes, "Open Services Settings", true).len(), 0);
     let sort_text = find_all_in(&output.shapes, "Sort by Featured", true)[0];
     let ver_label = find_all_in(&output.shapes, "Version selected:", true)[0];
@@ -1872,7 +1865,7 @@ fn instance_toolbar_matches_windows11_and_compact_layout() -> Result<()> {
     let instance = store.create("26.3 Fabric", "", "1.21.1", "grass")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
-    launcher.select(instance.id.clone());
+    launcher.select(instance.id);
     launcher.preferences.lock_toolbars = true;
     launcher.preferences.hide_status = true;
     launcher.preferences.theme = Theme::Dark;
@@ -1935,10 +1928,14 @@ fn instance_toolbar_matches_windows11_and_compact_layout() -> Result<()> {
     assert_eq!(ctx.style().visuals.extreme_bg_color, Color32::from_gray(34));
 
     // Hovering the sidebar icon slot paints the same rounded highlight as the name box.
-    let icon_center = pos2(toolbar.center().x, toolbar.top() + 46.0);
+    launcher.preferences.lock_toolbars = false;
+    let size = vec2(800.0, 600.0);
+    setup_frame(&ctx, &mut launcher, size, vec![], false);
+    let grip = ctx.read_response(Id::new(("toolbar_grip", DockToolbar::Instance))).unwrap().rect;
+    let icon_center = pos2(grip.center().x, grip.bottom() + INSTANCE_ICON_SLOT_HEIGHT * 0.5);
     let hovered_output = ctx.run(
         egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             events: vec![egui::Event::PointerMoved(icon_center)],
             ..Default::default()
         },
@@ -1952,9 +1949,10 @@ fn instance_toolbar_matches_windows11_and_compact_layout() -> Result<()> {
                 if rect.fill == expected_hover
                     && (rect.rect.height() - INSTANCE_ICON_SLOT_HEIGHT).abs() <= 1.0
                     && (rect.rect.width() - (toolbar.width() - 8.0)).abs() <= 2.0
+                    && (0.0..=3.0).contains(&(rect.rect.top() - grip.bottom()))
         )
     });
-    assert!(has_icon_highlight, "Sidebar icon hover should paint rounded highlight box");
+    assert!(has_icon_highlight, "Sidebar icon hover should paint a rounded highlight just below the grip");
     Ok(())
 }
 
@@ -1965,7 +1963,7 @@ fn inline_instance_rename_edits_in_grid_without_opening_modal() -> Result<()> {
     let instance = store.create("26.3 Fabric", "", "1.21.1", "grass")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
-    launcher.select(instance.id.clone());
+    launcher.select(instance.id);
     launcher.preferences.lock_toolbars = true;
     launcher.preferences.hide_status = true;
     // Default "Ask what to do" opens the "Rename instance folder" confirmation matching InstanceDirUpdate.cpp:80.
@@ -2533,6 +2531,7 @@ fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
         .map(|(t, _)| t)
         .collect();
     assert!(svc_scrolled_texts.iter().any(|t| t == "Microsoft Authentication"));
+    assert!(svc_scrolled_texts.iter().any(|t| t == "Test CurseForge Key"));
 
     let (tools_texts, _) = collect_page(&ctx, &mut launcher, SettingPage::Tools);
     assert!(tools_texts.iter().any(|(t, _)| t == "World Tools"));
@@ -2622,7 +2621,7 @@ fn skin_manager_renders_controls_and_returns_to_settings() -> Result<()> {
     launcher.preferences.detach_dialogs = false;
     launcher.preferences.active_account = account.uuid.clone();
     launcher.accounts = auth::accounts(temp.path())?;
-    launcher.open_skin_manager(Some(account.uuid.clone()), true);
+    launcher.open_skin_manager(&ctx, Some(account.uuid), true);
     assert!(matches!(launcher.dialog, Some(Dialog::Skins(_))));
 
     let raw = egui::RawInput {
@@ -2733,7 +2732,7 @@ fn skin_manager_long_cape_name_truncates_inside_left_column_without_shifting_gri
     launcher.preferences.detach_dialogs = false;
     launcher.preferences.active_account = account.uuid.clone();
     launcher.accounts = auth::accounts(temp.path())?;
-    launcher.open_skin_manager(Some(account.uuid), false);
+    launcher.open_skin_manager(&ctx, Some(account.uuid), false);
 
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 820.0));
     let mut collect = |texts: &mut Vec<(String, egui::Rect)>| {
@@ -3340,7 +3339,7 @@ fn skin_delete_in_use_shows_delete_error_modal() -> Result<()> {
     ctx.all_styles_mut(|s| s.animation_time = 0.0);
     launcher.preferences.detach_dialogs = false;
     launcher.accounts = auth::accounts(temp.path())?;
-    launcher.open_skin_manager(Some(account.uuid), false);
+    launcher.open_skin_manager(&ctx, Some(account.uuid), false);
     if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
         state.active_skin_key = Some("ActiveSkin".into());
         state.selected_key = Some("ActiveSkin".into());
@@ -3800,11 +3799,26 @@ fn resource_browser_page_container_project_item_filter_and_review_parity() -> Re
     let rev_pos2 = find_label_recursive(&back_out, "Review and confirm")?;
     let _ = render(&mut browser, vec![egui::Event::PointerMoved(rev_pos2), click(rev_pos2, true)]);
     let _ = render(&mut browser, vec![click(rev_pos2, false)]);
+    let dep_prog = browser
+        .take_pending_progress()
+        .context("Review and confirm with unresolved deps must stage TaskProgress")?;
+    let dep_snap = dep_prog.snapshot();
+    assert_eq!(dep_snap.title, "Please wait...");
+    assert!(
+        dep_snap.status.contains("Searching for dependencies")
+            || dep_snap.status.contains("Checking for dependencies"),
+        "unexpected dep status: {:?}",
+        dep_snap.status
+    );
+    assert!(dep_snap.show_abort);
+    assert!(dep_snap.can_abort);
     let _ = render(&mut browser, vec![]);
     let dep_wait_out = render(&mut browser, vec![]);
-    find_label_recursive(&dep_wait_out, "Download dependencies")?;
-    find_label_recursive(&dep_wait_out, "Searching for dependencies...")?;
-    find_label_recursive(&dep_wait_out, "Skip")?;
+    assert!(
+        find_label_recursive(&dep_wait_out, "Download dependencies").is_err(),
+        "Legacy dependency modal must be replaced by ProgressDialog"
+    );
+    assert!(find_label_recursive(&dep_wait_out, "Skip").is_err());
 
     // Deliver DependenciesResolved(req_id = 1)
     let base_item = super::resource_browser::ReviewItem {
@@ -3933,6 +3947,126 @@ fn resource_browser_page_container_project_item_filter_and_review_parity() -> Re
 }
 
 #[test]
+fn new_instance_loads_more_modpacks_at_list_end() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let _override = crate::build_config::tests::EnvVarGuard::set_many(&[
+        ("PRISM_MODRINTH_API_URL", Some(&endpoint)),
+    ]);
+    let server = thread::spawn(move || -> Result<()> {
+        for (parameter, body) in [
+            (
+                "offset=20",
+                r#"{"hits":[{"project_id":"next","title":"Next Modrinth Pack","description":""}],"total_hits":21}"#,
+            ),
+            (
+                "index=25",
+                r#"{"data":[{"id":50,"name":"Next CurseForge Pack"}],"pagination":{"totalCount":26}}"#,
+            ),
+        ] {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut request = BufReader::new(&stream);
+            let mut line = String::new();
+            request.read_line(&mut line)?;
+            ensure!(line.contains(parameter), "Unexpected page request: {line}");
+            loop {
+                line.clear();
+                if request.read_line(&mut line)? == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )?;
+        }
+        Ok(())
+    });
+    let client = CurseForgeClient::with_builder(
+        "fixture-key",
+        &endpoint,
+        crate::system::http::direct_test_client_builder(Duration::from_secs(5)),
+    )?;
+    let mut modrinth = ModpackBrowser::default();
+    modrinth.seed_test_state("", serde_json::from_value(serde_json::json!(
+        (0..20).map(|i| serde_json::json!({
+            "project_id": format!("pack-{i}"), "title": format!("Pack {i}"), "description": "",
+        })).collect::<Vec<_>>()
+    ))?, None);
+    modrinth.seed_next_page_for_test(20);
+    let mut flame = FlameBrowser::new(client);
+    flame.seed_test_state("", serde_json::from_value(serde_json::json!(
+        (0..25).map(|i| serde_json::json!({
+            "id": i + 1, "name": format!("Pack {i}"),
+        })).collect::<Vec<_>>()
+    ))?, None);
+    flame.seed_next_page_for_test(25);
+
+    let (tx, rx) = mpsc::channel();
+    for (is_curseforge, appended) in [(false, "Next Modrinth Pack"), (true, "Next CurseForge Pack")] {
+        let ctx = Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut query = String::new();
+        let mut time = 1.0;
+        let mut render = |modrinth: &mut ModpackBrowser, flame: &mut FlameBrowser, events| {
+            time += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(780.0, 540.0))),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if is_curseforge {
+                            flame.show(ui, &tx, &mut query, 540.0);
+                        } else {
+                            modrinth.show(ui, &tx, &mut query, 540.0);
+                        }
+                    });
+                },
+            )
+        };
+        let _ = render(&mut modrinth, &mut flame, vec![]);
+        let top = render(&mut modrinth, &mut flame, vec![]);
+        assert!(modrinth.loading_status().is_none() && flame.loading_status().is_none());
+        let pointer = find_label_recursive(&top, "Pack 0")?;
+        let scroll = || vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -300.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        for _ in 0..10 {
+            let _ = render(&mut modrinth, &mut flame, scroll());
+        }
+        let _ = render(&mut modrinth, &mut flame, vec![]);
+        match rx.recv_timeout(Duration::from_secs(5))? {
+            Event::ModpackBrowser(event) if !is_curseforge => modrinth.receive(event, &ctx, &tx),
+            Event::FlameBrowser(event) if is_curseforge => flame.receive(event, &ctx, &tx),
+            _ => anyhow::bail!("Unexpected event when loading the next page"),
+        }
+        for _ in 0..3 {
+            let _ = render(&mut modrinth, &mut flame, scroll());
+        }
+        let bottom = render(&mut modrinth, &mut flame, vec![]);
+        find_label_recursive(&bottom, appended)?;
+        assert!(modrinth.loading_status().is_none() && flame.loading_status().is_none());
+        assert!(rx.try_recv().is_err());
+    }
+    server.join().unwrap()?;
+    Ok(())
+}
+
+#[test]
 fn resource_browser_auto_fetches_next_page_at_list_end() -> Result<()> {
     use super::resource_browser::{ProviderTab, ResourceBrowserModal, UnifiedProject};
 
@@ -4038,7 +4172,7 @@ fn resource_browser_auto_fetches_next_page_at_list_end() -> Result<()> {
         icon_url: None,
         website_url: Some("https://modrinth.com/mod/optigui".into()),
     };
-    details_browser.projects = vec![proj.clone()];
+    details_browser.projects = vec![proj];
     details_browser.active_provider = ProviderTab::Modrinth;
 
     let d_ctx = Context::default();
@@ -5481,7 +5615,10 @@ fn setup_wizard_close_button_transitions_to_main_window() -> Result<()> {
     let output = setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![], true);
     let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
     assert!(commands.contains(&egui::ViewportCommand::CancelClose));
-    assert!(commands.contains(&egui::ViewportCommand::Title(crate::APP_TITLE.into())));
+    assert!(commands.contains(&egui::ViewportCommand::Title(format!(
+        "Prism Launcher (Rust) {}",
+        crate::build_config::APP_VERSION,
+    ))));
     assert!(commands.contains(&egui::ViewportCommand::InnerSize(vec2(800.0, 600.0))));
     assert!(commands.contains(&egui::ViewportCommand::MinInnerSize(vec2(620.0, 430.0))));
     assert!(launcher.setup_wizard.is_none());
@@ -5629,7 +5766,7 @@ fn drag_toolbar_grip(
 }
 
 #[test]
-fn movable_toolbars_drag_between_allowed_dock_areas_and_switch_instance_orientation() -> Result<()> {
+fn movable_toolbars_drag_between_their_allowed_dock_areas() -> Result<()> {
     let profile = tempfile::tempdir()?;
     let store = Store::new(profile.path().into())?;
     let instance = store.create("Test Pack", "", "1.21.1", "grass")?;
@@ -5690,29 +5827,21 @@ fn movable_toolbars_drag_between_allowed_dock_areas_and_switch_instance_orientat
     assert!(inst_left.left() <= 1.0);
     assert!((inst_left.width() - INSTANCE_TOOLBAR_WIDTH).abs() <= 1.0);
 
-    // Drag Instance Toolbar from Left to Top -> switches to horizontal toolbar with Rename + Change Icon.
-    let horz_top = drag_toolbar_grip(&ctx, &mut launcher, size, DockToolbar::Instance, pos2(500.0, 35.0), true);
-    assert_eq!(launcher.preferences.toolbar_area(DockToolbar::Instance), ToolbarArea::Top);
-    let inst_top = PanelState::load(&ctx, Id::new("instance_toolbar")).unwrap().rect;
-    assert!(inst_top.height() <= 40.0);
-    assert!(inst_top.width() >= 1190.0);
-    assert!(setup_label(&horz_top, "Change Icon").is_some());
-    assert!(setup_label(&horz_top, "Rename").is_some());
-    assert!(setup_label(&horz_top, "Launch").is_some());
-    assert!(setup_label(&horz_top, "Create Shortcut").is_some());
-    assert!(setup_label(&horz_top, "Test Pack").is_some(), "Instance name stays in grid only");
+    for dest in [pos2(500.0, 35.0), pos2(500.0, 620.0)] {
+        let _ = drag_toolbar_grip(&ctx, &mut launcher, size, DockToolbar::Instance, dest, true);
+        assert_eq!(launcher.preferences.toolbar_area(DockToolbar::Instance), ToolbarArea::Left);
+        assert_eq!(PanelState::load(&ctx, Id::new("instance_toolbar")).unwrap().rect, inst_left);
+    }
 
-    // Narrower viewport shows overflow extension button `»` in horizontal Instance Toolbar.
-    let narrow = setup_frame(&ctx, &mut launcher, vec2(620.0, 480.0), vec![], false);
-    assert!(setup_label(&narrow, "»").is_some());
-
-    // Drag Instance Toolbar from Top to Bottom -> stays horizontal at bottom above status bar.
-    let _ = drag_toolbar_grip(&ctx, &mut launcher, size, DockToolbar::Instance, pos2(500.0, 620.0), true);
-    assert_eq!(launcher.preferences.toolbar_area(DockToolbar::Instance), ToolbarArea::Bottom);
+    let _ = drag_toolbar_grip(&ctx, &mut launcher, size, DockToolbar::Instance, pos2(1160.0, 350.0), true);
+    assert_eq!(launcher.preferences.toolbar_area(DockToolbar::Instance), ToolbarArea::Right);
+    let inst_right = PanelState::load(&ctx, Id::new("instance_toolbar")).unwrap().rect;
+    assert!((inst_right.right() - size.x).abs() <= 1.0);
+    assert!((inst_right.width() - INSTANCE_TOOLBAR_WIDTH).abs() <= 1.0);
     let saved = Preferences::read(profile.path())?;
     assert_eq!(saved.toolbar_area(DockToolbar::Main), ToolbarArea::Bottom);
     assert_eq!(saved.toolbar_area(DockToolbar::News), ToolbarArea::Top);
-    assert_eq!(saved.toolbar_area(DockToolbar::Instance), ToolbarArea::Bottom);
+    assert_eq!(saved.toolbar_area(DockToolbar::Instance), ToolbarArea::Right);
     Ok(())
 }
 
@@ -5748,95 +5877,64 @@ fn toolbar_drag_clears_when_the_pointer_leaves_the_window() -> Result<()> {
 }
 
 #[test]
-fn horizontal_instance_toolbar_puts_rename_before_change_icon() -> Result<()> {
+fn saved_horizontal_instance_toolbar_placement_uses_the_right_side() -> Result<()> {
     let profile = tempfile::tempdir()?;
     let store = Store::new(profile.path().into())?;
     let instance = store.create("Test Pack", "", "1.21.1", "grass")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
-    launcher.preferences.theme = Theme::Dark;
-    launcher.preferences.theme_name = "Dark".into();
-    launcher.apply_theme(&ctx);
     launcher.select(instance.id);
     launcher.news_checked = true;
-    launcher.preferences.instance_toolbar_area = ToolbarArea::Top;
-    let output = setup_frame(&ctx, &mut launcher, vec2(1200.0, 700.0), vec![], false);
-    let rename = setup_label(&output, "Rename").expect("Rename action");
-    let icon = setup_label(&output, "Change Icon").expect("Change Icon action");
-    assert!(rename.x < icon.x);
-    Ok(())
-}
-
-#[test]
-fn horizontal_instance_toolbar_overflow_keeps_export_formats() -> Result<()> {
-    let profile = tempfile::tempdir()?;
-    let store = Store::new(profile.path().into())?;
-    let instance = store.create("Test Pack", "", "1.21.1", "grass")?;
-    let ctx = Context::default();
-    let mut launcher = Launcher::new_with_context(&ctx, store);
-    launcher.preferences.theme = Theme::Dark;
-    launcher.preferences.theme_name = "Dark".into();
-    launcher.apply_theme(&ctx);
-    launcher.select(instance.id);
-    launcher.news_checked = true;
-    launcher.preferences.instance_toolbar_area = ToolbarArea::Top;
-    let size = vec2(500.0, 700.0);
-    let output = setup_frame(&ctx, &mut launcher, size, vec![], false);
-    assert!(setup_label(&output, "Export").is_none(), "Export must be in the overflow");
-    let pos = setup_label(&output, "»").expect("toolbar overflow control");
-    for pressed in [true, false] {
-        let _ = setup_frame(&ctx, &mut launcher, size, vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ], false);
+    let size = vec2(1200.0, 700.0);
+    for area in [ToolbarArea::Top, ToolbarArea::Bottom] {
+        launcher.preferences.instance_toolbar_area = area;
+        let output = setup_frame(&ctx, &mut launcher, size, vec![], false);
+        let panel = PanelState::load(&ctx, Id::new("instance_toolbar")).unwrap().rect;
+        assert!((panel.right() - size.x).abs() <= 1.0);
+        assert!((panel.width() - INSTANCE_TOOLBAR_WIDTH).abs() <= 1.0);
+        assert!(panel.contains(setup_label(&output, "Launch").unwrap()));
     }
-    let output = setup_frame(&ctx, &mut launcher, size, vec![], false);
-    let export = setup_label(&output, "Export").expect("Export in toolbar overflow");
-    let _ = setup_frame(&ctx, &mut launcher, size, vec![egui::Event::PointerMoved(export)], false);
-    let output = setup_frame(&ctx, &mut launcher, size, vec![], false);
-    assert!(setup_label(&output, "Prism Launcher (zip)").is_some());
-    assert!(setup_label(&output, "Modrinth (mrpack)").is_some());
-    assert!(setup_label(&output, "CurseForge (zip)").is_some());
     Ok(())
 }
 
 #[test]
 fn toolbar_pop_out_and_settle_animation_curves_and_lifecycle() -> Result<()> {
     let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0));
-    let source = egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 38.0));
+    let grip = pos2(10.0, 19.0);
     let dest = pos2(540.0, 520.0);
     let base = toolbar_floating_card_size(DockToolbar::Main);
 
-    let at_start = floating_toolbar_card_rect(screen, dest, source, DockToolbar::Main, 0.0);
-    let at_peak = floating_toolbar_card_rect(screen, dest, source, DockToolbar::Main, 0.45);
-    let at_end = floating_toolbar_card_rect(screen, dest, source, DockToolbar::Main, 1.0);
+    let at_start = floating_toolbar_card_rect(screen, dest, grip, DockToolbar::Main, 0.0);
+    let at_peak = floating_toolbar_card_rect(screen, dest, grip, DockToolbar::Main, 0.55);
+    let at_end = floating_toolbar_card_rect(screen, dest, grip, DockToolbar::Main, 1.0);
 
-    // Pop-out glides from the docked origin toward the cursor with a slight scale overshoot.
-    assert!(at_start.left() < 20.0 && at_start.top() < 20.0, "{at_start:?}");
+    assert!(at_start.contains(grip), "{at_start:?}");
     assert!(at_start.width() < base.x);
     assert!(at_peak.width() > at_end.width(), "pop-out should peak past steady scale");
-    assert!((at_end.width() - base.x * 1.02).abs() <= 1.0);
-    assert!((at_end.left() - (dest.x - 12.0)).abs() <= 4.0);
-    assert!(ease_out_cubic(0.0) == 0.0 && ease_out_cubic(1.0) == 1.0);
-    assert!(ease_out_back(0.5) > 1.0);
+    assert!((at_end.width() - base.x).abs() <= 1.0);
+    assert_eq!(at_end.left(), dest.x - 12.0);
+    assert_eq!(at_end.center().y, dest.y - 5.0);
 
-    // Verify drag starts with source_rect captured and release arms settle animation.
+    let sidebar = floating_toolbar_card_rect(screen, screen.right_bottom(), grip, DockToolbar::Instance, 0.55);
+    assert!(sidebar.height() > sidebar.width());
+    assert!(screen.contains_rect(sidebar));
+    let narrow = egui::Rect::from_min_size(screen.min, vec2(165.0, 110.0));
+    let edge = floating_toolbar_card_rect(narrow, narrow.right_bottom(), grip, DockToolbar::Main, 0.55);
+    assert!(narrow.contains_rect(edge));
+
     let profile = tempfile::tempdir()?;
-    let mut launcher = Launcher::new_with_context(&Context::default(), Store::new(profile.path().into())?);
-    launcher.news_checked = true;
     let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    launcher.news_checked = true;
     let _ = setup_frame(&ctx, &mut launcher, screen.size(), vec![], false);
-    let _ = drag_toolbar_grip(&ctx, &mut launcher, screen.size(), DockToolbar::Main, dest, false);
+    let grip = ctx.read_response(Id::new(("toolbar_grip", DockToolbar::Main))).unwrap().rect.center();
+    let dragging = drag_toolbar_grip(&ctx, &mut launcher, screen.size(), DockToolbar::Main, dest, false);
     let active_drag = launcher.toolbar_drag.as_ref().expect("active drag");
-    assert!(active_drag.source_rect.width() >= 1190.0);
+    assert_eq!(active_drag.grip_pos, grip);
     assert!(active_drag.animated_preview.is_some());
+    assert!(setup_label(&dragging, "Main Toolbar").is_some());
 
-    let _ = setup_frame(
+    let landing = setup_frame(
         &ctx,
         &mut launcher,
         screen.size(),
@@ -5849,7 +5947,25 @@ fn toolbar_pop_out_and_settle_animation_curves_and_lifecycle() -> Result<()> {
         false,
     );
     assert!(launcher.toolbar_drag.is_none());
-    assert!(launcher.toolbar_settle.is_some());
+    assert!(setup_label(&landing, "Main Toolbar").is_some());
+    let settle = launcher.toolbar_settle.as_mut().expect("landing animation");
+    settle.started_at = Instant::now() - Duration::from_secs(1);
+    let settled = setup_frame(&ctx, &mut launcher, screen.size(), vec![], false);
+    assert!(launcher.toolbar_settle.is_none());
+    assert!(setup_label(&settled, "Main Toolbar").is_none());
+
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let moved = drag_toolbar_grip(
+        &ctx,
+        &mut launcher,
+        screen.size(),
+        DockToolbar::Instance,
+        pos2(35.0, 350.0),
+        true,
+    );
+    assert_eq!(launcher.preferences.toolbar_area(DockToolbar::Instance), ToolbarArea::Left);
+    assert!(launcher.toolbar_settle.is_none());
+    assert!(setup_label(&moved, "Instance Toolbar").is_none());
     Ok(())
 }
 
@@ -6729,7 +6845,7 @@ fn launch_msa_preflight_handles_reauth_offline_fallback_and_demo_gating() -> Res
 
     // 6. Claim in_use across launch and release cleanly on Event::Exited.
     let pending = PendingLaunch {
-        instance: instance.clone(),
+        instance,
         resolved: ResolvedLaunchAccount::Stored {
             uuid: "msa-preflight".into(),
         },
@@ -6846,6 +6962,7 @@ fn msa_skin_dialog_performs_differential_sync_and_preserves_gallery() -> Result<
 
     let profile_url = format!("{base}/minecraft/profile");
     let _guard = crate::build_config::EnvVarGuard::set("PRISM_MC_PROFILE_URL", &profile_url);
+    let _http_guard = crate::system::http::test_config_guard();
 
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
@@ -6888,7 +7005,13 @@ fn msa_skin_dialog_performs_differential_sync_and_preserves_gallery() -> Result<
     launcher.load_accounts();
 
     // 1. Opening Manage Skins loads virtual active skin from .msa_cache without polluting SkinList gallery.
-    launcher.open_skin_manager(Some("msa-skin-1".into()), false);
+    launcher.open_skin_manager(&ctx, Some("msa-skin-1".into()), false);
+    let cape_wait = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < cape_wait && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
     let Some(Dialog::Skins(state)) = &launcher.dialog else {
         anyhow::bail!("Expected SkinManage dialog open");
     };
@@ -6910,7 +7033,7 @@ fn msa_skin_dialog_performs_differential_sync_and_preserves_gallery() -> Result<
     assert_eq!(delete_skin_hits.load(Ordering::Relaxed), 0);
 
     // 3. Re-open, change cape ONLY -> sends PUT /capes/active only (no skin upload).
-    launcher.open_skin_manager(Some("msa-skin-1".into()), false);
+    launcher.open_skin_manager(&ctx, Some("msa-skin-1".into()), false);
     if let Some(Dialog::Skins(state)) = &mut launcher.dialog
         && let Some(virt) = &mut state.virtual_active_skin
     {
@@ -6930,7 +7053,7 @@ fn msa_skin_dialog_performs_differential_sync_and_preserves_gallery() -> Result<
     // 4. Add a gallery skin, select it with Slim model, OK -> uploads skin PNG.
     let custom_skin = launcher.store.root.join("skins").join("Custom.png");
     image::RgbaImage::from_pixel(64, 64, image::Rgba([90, 90, 210, 255])).save(&custom_skin)?;
-    launcher.open_skin_manager(Some("msa-skin-1".into()), false);
+    launcher.open_skin_manager(&ctx, Some("msa-skin-1".into()), false);
     if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
         state.select_skin("Custom".into());
         if let Some(skin) = state.list.get_mut("Custom") {
@@ -6947,7 +7070,7 @@ fn msa_skin_dialog_performs_differential_sync_and_preserves_gallery() -> Result<
     assert_eq!(post_skin_hits.load(Ordering::Relaxed), 1);
 
     // 5. Reset Skin -> DELETE /minecraft/profile/skins/active.
-    launcher.open_skin_manager(Some("msa-skin-1".into()), false);
+    launcher.open_skin_manager(&ctx, Some("msa-skin-1".into()), false);
     let _ = click_dialog_text(&ctx, &mut launcher, vec2(1020.0, 760.0), "Reset Skin");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline && launcher.dialog.is_some() {
@@ -6975,7 +7098,7 @@ fn msa_skin_dialog_performs_differential_sync_and_preserves_gallery() -> Result<
     // 6. Offline account continues saving locally with zero HTTP requests.
     let offline = auth::add_offline(&launcher.store.root, "LocalHero")?;
     launcher.load_accounts();
-    launcher.open_skin_manager(Some(offline.account_key().to_owned()), false);
+    launcher.open_skin_manager(&ctx, Some(offline.account_key().to_owned()), false);
     if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
         state.select_skin("Custom".into());
     }
@@ -7068,6 +7191,7 @@ fn msa_review_regressions_preflight_tokens_keys_and_gating() -> Result<()> {
         ("PRISM_MSA_BUILD_CLIENT_ID", Some("")),
         ("PRISM_MC_PROFILE_URL", Some(profile_url.as_str())),
     ]);
+    let _http_guard = crate::system::http::test_config_guard();
 
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
@@ -7245,7 +7369,13 @@ fn msa_review_regressions_preflight_tokens_keys_and_gating() -> Result<()> {
 
     // 4. Skin dialog on MSA with selected_key == None supports cape-only edits and differential sync.
     launcher.preferences.msa_client_id_override = "11111111-2222-4333-8444-555555555555".into();
-    launcher.open_skin_manager(Some("msa-reg-1".into()), false);
+    launcher.open_skin_manager(&ctx, Some("msa-reg-1".into()), false);
+    let cape_wait = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < cape_wait && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
     if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
         assert!(state.selected_key.is_none());
         assert!(state.virtual_active_skin.is_none());
@@ -7265,7 +7395,7 @@ fn msa_review_regressions_preflight_tokens_keys_and_gating() -> Result<()> {
     assert_eq!(post_skin_hits.load(Ordering::Relaxed), 0);
 
     // 5. Hard failure in Event::MsaSkinSynced clears tokens on disk, marks Expired, and preserves in_use.
-    launcher.open_skin_manager(Some("msa-reg-1".into()), false);
+    launcher.open_skin_manager(&ctx, Some("msa-reg-1".into()), false);
     if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
         state.pending_cape_id.clear();
     }
@@ -7315,3 +7445,3664 @@ fn msa_review_regressions_preflight_tokens_keys_and_gating() -> Result<()> {
     let _ = hold_tx.send(());
     Ok(())
 }
+
+#[test]
+fn active_progress_preserves_and_disables_settings_and_edit_resource_modals() -> Result<()> {
+    use super::resource_browser::{
+        PendingResourceUpdate, ProviderTab, ResourceBrowserModal, ResourceUpdateDialog,
+        ResourceUpdateReport, UnifiedVersion,
+    };
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let _instance = store.create("Modded Fixture", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.hide_status = false;
+
+    let run_shell = |launcher: &mut Launcher, size: Vec2, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        )
+    };
+    let click_at = |launcher: &mut Launcher, size: Vec2, pos: Pos2| {
+        let press = |pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let _ = run_shell(launcher, size, press(true));
+        let _ = run_shell(launcher, size, press(false));
+        run_shell(launcher, size, vec![])
+    };
+
+    // 1. Settings open + active_progress open -> Settings preserved & disabled, ProgressDialog on top.
+    launcher.settings_backup = Some(launcher.preferences.clone());
+    launcher.dialog = Some(Dialog::Settings(SettingPage::General));
+    let _ = run_shell(&mut launcher, vec2(960.0, 760.0), vec![]);
+    let settings_baseline = run_shell(&mut launcher, vec2(960.0, 760.0), vec![]);
+    let settings_cancel_pos = find_label_recursive(&settings_baseline, "Cancel")?;
+
+    let first_progress = launcher.begin_active_progress(&ctx, "Task Title", "Working...");
+    first_progress.set_abortable(true, true);
+    assert!(launcher.shell_busy());
+    assert!(launcher.active_progress.is_some());
+    assert!(matches!(launcher.dialog, Some(Dialog::Settings(_))));
+
+    let _ = run_shell(&mut launcher, vec2(960.0, 760.0), vec![]);
+    let with_progress = run_shell(&mut launcher, vec2(960.0, 760.0), vec![]);
+    find_label_recursive(&with_progress, "Working...")?;
+    find_label_recursive(&with_progress, "Abort")?;
+
+    // Clicking background Settings Cancel button cannot dismiss Settings while ProgressDialog is open.
+    let _ = click_at(&mut launcher, vec2(960.0, 760.0), settings_cancel_pos);
+    assert!(matches!(launcher.dialog, Some(Dialog::Settings(_))));
+    assert!(launcher.active_progress.is_some());
+
+    // Escape aborts active_progress rather than closing Settings underneath.
+    let _ = run_shell(
+        &mut launcher,
+        vec2(960.0, 760.0),
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(first_progress.is_cancelled());
+    assert!(matches!(launcher.dialog, Some(Dialog::Settings(_))));
+
+    // Replacing an existing active_progress finishes the prior TaskProgress cleanly.
+    let second_progress = launcher.begin_active_progress(&ctx, "Replacement", "Step 2");
+    assert!(first_progress.is_finished());
+    assert!(!second_progress.is_finished());
+    launcher.clear_active_progress();
+    assert!(second_progress.is_finished());
+    assert!(launcher.active_progress.is_none());
+    launcher.dialog = None;
+    launcher.settings_backup = None;
+    assert!(!launcher.shell_busy());
+    let standalone_progress = launcher.begin_active_progress(&ctx, "Standalone", "Working...");
+    assert!(launcher.shell_busy());
+    let _ = run_shell(&mut launcher, vec2(960.0, 760.0), vec![]);
+    launcher.clear_active_progress();
+    assert!(standalone_progress.is_finished());
+    assert!(!launcher.shell_busy());
+
+    // 2. Dialog::Edit + ResourceBrowserModal under active_progress (both embedded & detached).
+    for detach in [false, true] {
+        let test_ctx = Context::default();
+        test_ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let test_root = tempfile::tempdir()?;
+        let test_store = Store::new(test_root.path().to_owned())?;
+        let test_inst = test_store.create("Modded Fixture", "", "1.21.1", "default")?;
+        let mut l = Launcher::new_with_context(&test_ctx, test_store);
+        l.news_checked = true;
+        l.preferences.detach_dialogs = detach;
+
+        let mut browser = ResourceBrowserModal::new_download(
+            crate::instances::resources::ResourceKind::Mods,
+            test_inst.game_dir().join("mods"),
+            "1.21.1".into(),
+            vec!["fabric".into()],
+            HashSet::new(),
+            false,
+            None,
+        );
+        browser.search_request = Request::Ready(());
+        browser.mr_categories = Request::Ready(Vec::new());
+        l.resource_browser = Some(browser);
+        l.dialog = Some(Dialog::Edit(
+            test_inst.clone(),
+            EditPage::Mods,
+            NotesDraft::load(&l.store, &test_inst),
+        ));
+
+        let run_edit = |l: &mut Launcher, events: Vec<egui::Event>| {
+            test_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 820.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| l.update_shell(ctx),
+            )
+        };
+
+        let _ = run_edit(&mut l, vec![]);
+        let baseline = run_edit(&mut l, vec![]);
+        let cancel_pos = collect_all_texts(&baseline)
+            .into_iter()
+            .filter(|(text, _)| text == "Cancel")
+            .map(|(_, rect)| rect.center())
+            .next_back()
+            .context("Missing ResourceBrowserModal Cancel button")?;
+
+        let prog = l.begin_active_progress(&test_ctx, "Installing", "Downloading mods...");
+        assert!(l.shell_busy());
+        let _ = run_edit(&mut l, vec![]);
+        let overlay_out = run_edit(&mut l, vec![]);
+        find_label_recursive(&overlay_out, "Downloading mods...")?;
+
+        // Trying to click ResourceBrowserModal Cancel cannot close browser or Edit dialog.
+        let _ = run_edit(
+            &mut l,
+            vec![
+                egui::Event::PointerMoved(cancel_pos),
+                egui::Event::PointerButton {
+                    pos: cancel_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_edit(
+            &mut l,
+            vec![egui::Event::PointerButton {
+                pos: cancel_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(l.resource_browser.is_some());
+        assert!(matches!(l.dialog, Some(Dialog::Edit(..))));
+
+        // Also test ResourceUpdateDialog disabled & preserved under active_progress.
+        l.resource_browser = None;
+        l.resource_update_dialog = Some(ResourceUpdateDialog::from_report(ResourceUpdateReport {
+            checked_count: 1,
+            first_checked_name: Some("Sodium".into()),
+            used_all: true,
+            kind: crate::instances::resources::ResourceKind::Mods,
+            updates: vec![PendingResourceUpdate {
+                name: "Sodium".into(),
+                provider: ProviderTab::Modrinth,
+                old_path: test_inst.game_dir().join("mods/sodium.jar"),
+                old_version: "0.5.0".into(),
+                slug: "sodium".into(),
+                enabled: true,
+                maybe_installed: false,
+                new_version: UnifiedVersion {
+                    id: "v2".into(),
+                    project_id: "sodium".into(),
+                    name: "0.6.0".into(),
+                    version_number: "0.6.0".into(),
+                    version_type: "release".into(),
+                    game_versions: vec!["1.21.1".into()],
+                    loaders: vec!["fabric".into()],
+                    changelog: None,
+                    filename: "sodium-0.6.0.jar".into(),
+                    size: 1024,
+                    download_url: Some("https://example.invalid/sodium.jar".into()),
+                    browser_download_url: None,
+                    sha1: None,
+                    sha512: None,
+                    md5: None,
+                    curseforge_file_id: None,
+                    dependencies: Vec::new(),
+                },
+                required_by: Vec::new(),
+                checked: true,
+                target_folder: test_inst.game_dir().join("mods"),
+            }],
+            failed_checks: Vec::new(),
+            skipped_no_metadata: Vec::new(),
+            warnings: Vec::new(),
+        }));
+        let _ = run_edit(&mut l, vec![]);
+        let upd_out = run_edit(&mut l, vec![]);
+        let upd_cancel = find_label_recursive(&upd_out, "Cancel")?;
+        let _ = run_edit(
+            &mut l,
+            vec![
+                egui::Event::PointerMoved(upd_cancel),
+                egui::Event::PointerButton {
+                    pos: upd_cancel,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_edit(
+            &mut l,
+            vec![egui::Event::PointerButton {
+                pos: upd_cancel,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(l.resource_update_dialog.is_some());
+        assert!(matches!(l.dialog, Some(Dialog::Edit(..))));
+
+        l.clear_active_progress();
+        assert!(prog.is_finished());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn active_progress_in_setup_wizard_renders_overlay_and_disables_wizard_controls() -> Result<()> {
+    for detach in [false, true] {
+        let profile = tempfile::tempdir()?;
+        let ctx = Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+        launcher.news_checked = true;
+        launcher.preferences.detach_dialogs = detach;
+        launcher.init_setup_wizard_for_startup(&ctx);
+
+        let _ = setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![], false);
+        let baseline = setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![], false);
+        let next_pos = setup_label(&baseline, "Next >").context("Missing Next >")?;
+        let refresh_pos = setup_label(&baseline, "Refresh").context("Missing Refresh")?;
+
+        let progress = launcher.begin_active_progress(&ctx, "Installing Java", "Downloading JDK...");
+        let _ = setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![], false);
+        let out = setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![], false);
+        find_label_recursive(&out, "Downloading JDK...")?;
+
+        // Background SetupWizard controls cannot be triggered while active_progress is open.
+        for pos in [refresh_pos, next_pos] {
+            let _ = setup_frame(
+                &ctx,
+                &mut launcher,
+                vec2(620.0, 660.0),
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+            let _ = setup_frame(
+                &ctx,
+                &mut launcher,
+                vec2(620.0, 660.0),
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                false,
+            );
+        }
+        assert_eq!(
+            launcher.setup_wizard.as_ref().map(|w| w.current_page()),
+            Some(super::setup_wizard::WizardPage::Language)
+        );
+        let after_bg_clicks = setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![], false);
+        assert!(setup_label(&after_bg_clicks, "Language list is up to date.").is_none());
+
+        // Close request while active_progress is unfinished does not dismiss SetupWizard.
+        let close_out = setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![], true);
+        assert!(
+            close_out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        assert!(launcher.setup_wizard.is_some());
+        assert!(launcher.active_progress.is_some());
+
+        launcher.clear_active_progress();
+        assert!(progress.is_finished());
+
+        // Once active_progress clears, Next > advances SetupWizard normally.
+        let _ = setup_click(&ctx, &mut launcher, "Next >");
+        assert_eq!(
+            launcher.setup_wizard.as_ref().map(|w| w.current_page()),
+            Some(super::setup_wizard::WizardPage::Java)
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn active_progress_detached_allow_error_host_routes_error_to_topmost_viewport_only() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Detached Fixture", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = true;
+    launcher.dialog = Some(Dialog::Edit(
+        instance.clone(),
+        EditPage::Log,
+        NotesDraft::load(&launcher.store, &instance),
+    ));
+    let _progress = launcher.begin_active_progress(&ctx, "Working", "Fetching...");
+    launcher.show_error(anyhow::anyhow!("Topmost failure"));
+
+    // 1. Lower detached Dialog::Edit with allow_error_host=false must NOT host Launcher.error.
+    let mut dialog_hosted = false;
+    let dialog_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            dialog_hosted = launcher.show_dialog_layered(ctx, false, true);
+        },
+    );
+    assert!(!dialog_hosted);
+    assert!(
+        !collect_all_texts(&dialog_out)
+            .iter()
+            .any(|(t, _)| t == "Topmost failure"),
+        "Lower detached dialog must not render Launcher.error when allow_error_host is false"
+    );
+
+    // 2. Topmost detached active_progress with allow_error_host=true hosts Launcher.error.
+    let mut run_detached_progress = || {
+        let mut hosted = false;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(600.0, 320.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                hosted = launcher.show_active_progress(ctx, true);
+            },
+        );
+        (hosted, out)
+    };
+    let (progress_hosted_f1, _) = run_detached_progress();
+    assert!(progress_hosted_f1);
+    let (progress_hosted_f2, progress_out) = run_detached_progress();
+    assert!(progress_hosted_f2);
+    assert_eq!(
+        collect_all_texts(&progress_out)
+            .iter()
+            .filter(|(t, _)| t == "Topmost failure")
+            .count(),
+        1
+    );
+
+    // 3. Full update_shell with detached Dialog::Edit + active_progress renders the error exactly once.
+    let shell_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+            ..Default::default()
+        },
+        |ctx| launcher.update_shell(ctx),
+    );
+    assert_eq!(
+        collect_all_texts(&shell_out)
+            .iter()
+            .filter(|(t, _)| t == "Topmost failure")
+            .count(),
+        1,
+        "Detached update_shell must host error only in topmost viewport"
+    );
+    assert!(matches!(launcher.dialog, Some(Dialog::Edit(..))));
+
+    // 4. SetupWizard + detached active_progress + error renders the error exactly once too.
+    launcher.dialog = None;
+    launcher.init_setup_wizard_for_startup(&ctx);
+    let wiz_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(620.0, 660.0))),
+            ..Default::default()
+        },
+        |ctx| launcher.update_shell(ctx),
+    );
+    assert_eq!(
+        collect_all_texts(&wiz_out)
+            .iter()
+            .filter(|(t, _)| t == "Topmost failure")
+            .count(),
+        1
+    );
+    assert!(launcher.setup_wizard.is_some());
+
+    Ok(())
+}
+
+#[test]
+fn active_progress_vetoes_main_and_dialog_close_until_finished_or_cleared() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.settings_backup = Some(launcher.preferences.clone());
+    launcher.dialog = Some(Dialog::Settings(SettingPage::General));
+
+    let progress = launcher.begin_active_progress(&ctx, "Busy", "Working...");
+
+    // While !finished: request_close_dialog returns false without dropping dialog or active_progress.
+    assert!(!launcher.request_close_dialog(&ctx));
+    assert!(matches!(launcher.dialog, Some(Dialog::Settings(_))));
+    assert!(launcher.active_progress.is_some());
+
+    // protect_dialog_on_close vetoes main window close while !finished (both with and without Dialog).
+    let run_protect = |launcher: &mut Launcher| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        ctx.run(input, |ctx| launcher.protect_dialog_on_close(ctx))
+    };
+
+    let out_with_dlg = run_protect(&mut launcher);
+    assert!(
+        out_with_dlg.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
+    assert!(launcher.dialog.is_some());
+    assert!(launcher.active_progress.is_some());
+
+    // Detached parent dialog close is also vetoed while !finished.
+    launcher.preferences.detach_dialogs = true;
+    launcher.settings_backup = Some(launcher.preferences.clone());
+    let mut close_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+        ..Default::default()
+    };
+    close_input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let detached_out = ctx.run(close_input, |ctx| {
+        let _ = launcher.show_dialog_layered(ctx, false, true);
+    });
+    assert!(
+        detached_out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
+    assert!(launcher.dialog.is_some());
+    assert!(launcher.active_progress.is_some());
+    let mut temp_dialog = Dialog::Settings(SettingPage::General);
+    assert!(launcher.handle_detached_dialog_close(&ctx, &mut temp_dialog));
+
+    let saved_dialog = launcher.dialog.take();
+    let out_no_dlg = run_protect(&mut launcher);
+    assert!(
+        out_no_dlg.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
+    assert!(launcher.active_progress.is_some());
+    launcher.dialog = saved_dialog;
+
+    // Detached Dialog::Message also respects allow_error_host=false and vetoes close under active_progress.
+    let mut msg_launcher = Launcher::new_with_context(&ctx, Store::new(tempfile::tempdir()?.path().to_owned())?);
+    msg_launcher.preferences.detach_dialogs = true;
+    msg_launcher.open_message_box(
+        MessageBoxSpec::information("msg-under-progress", "Notice", "Still here")
+            .with_buttons([MessageButton::ok()]),
+        MessageContinuation::None,
+    );
+    let _msg_prog = msg_launcher.begin_active_progress(&ctx, "Busy", "Running...");
+    msg_launcher.show_error(anyhow::anyhow!("Progress error"));
+    let mut msg_close_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+        ..Default::default()
+    };
+    msg_close_input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let mut msg_hosted_error = false;
+    let msg_out = ctx.run(msg_close_input, |ctx| {
+        msg_hosted_error = msg_launcher.show_dialog_layered(ctx, false, true);
+    });
+    assert!(!msg_hosted_error);
+    assert!(
+        msg_out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
+    assert!(msg_launcher.dialog.is_some());
+    assert!(msg_launcher.error.is_some());
+    msg_launcher.clear_active_progress();
+
+    // Once finished (or cleared), dialog and main close succeed normally.
+    progress.finish();
+    assert!(launcher.request_close_dialog(&ctx));
+    assert!(launcher.dialog.is_none());
+
+    launcher.clear_active_progress();
+    assert!(launcher.active_progress.is_none());
+    let out_after_clear = run_protect(&mut launcher);
+    assert!(
+        !out_after_clear.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn active_progress_under_embedded_screenshot_inline_rename_lets_escape_abort_progress() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Shot Rename Fixture", "", "1.21.1", "default")?;
+    let shots_dir = instance.game_dir().join("screenshots");
+    fs::create_dir_all(&shots_dir)?;
+    let shot_path = shots_dir.join("alpha.png");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([60, 140, 220, 255])).save(&shot_path)?;
+
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = false;
+    launcher.dialog = Some(Dialog::Edit(
+        instance.clone(),
+        EditPage::Screenshots,
+        NotesDraft::load(&launcher.store, &instance),
+    ));
+
+    let run_shell = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        )
+    };
+
+    let _ = run_shell(&mut launcher, vec![]);
+    let out = run_shell(&mut launcher, vec![]);
+    let alpha_pos = find_label_recursive(&out, "alpha")?;
+    let _ = run_shell(
+        &mut launcher,
+        vec![
+            egui::Event::PointerMoved(alpha_pos),
+            egui::Event::PointerButton {
+                pos: alpha_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = run_shell(
+        &mut launcher,
+        vec![egui::Event::PointerButton {
+            pos: alpha_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let _ = run_shell(
+        &mut launcher,
+        vec![egui::Event::Key {
+            key: egui::Key::F2,
+            physical_key: Some(egui::Key::F2),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let _ = run_shell(&mut launcher, vec![]);
+    assert!(launcher.editor_page_state.screenshots_page.has_inline_rename());
+    assert!(ctx.wants_keyboard_input());
+
+    let progress = launcher.begin_active_progress(&ctx, "Uploading", "Uploading screenshot...");
+    progress.set_abortable(true, true);
+    let _ = run_shell(&mut launcher, vec![]);
+    let _ = run_shell(&mut launcher, vec![]);
+    assert!(
+        launcher.editor_page_state.screenshots_page.has_inline_rename(),
+        "Disabling Dialog::Edit for active_progress must not lose/commit inline rename"
+    );
+    assert!(shot_path.is_file());
+
+    // Pressing Escape must abort active_progress instead of being consumed by disabled rename editor.
+    let _ = run_shell(
+        &mut launcher,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(
+        progress.is_cancelled(),
+        "Escape must abort active_progress rather than being swallowed by disabled screenshot rename"
+    );
+    assert!(
+        launcher.editor_page_state.screenshots_page.has_inline_rename(),
+        "Disabled inline rename must remain intact when Escape aborts active_progress"
+    );
+    assert!(shot_path.is_file());
+
+    launcher.clear_active_progress();
+    Ok(())
+}
+
+#[test]
+fn active_progress_over_legacy_ftb_private_dialogs_blocks_controls_and_escape() -> Result<()> {
+    use std::collections::BTreeSet;
+
+    let click_at = |ctx: &Context, launcher: &mut Launcher, pos: Pos2| {
+        let mut run = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| launcher.update_shell(ctx),
+            )
+        };
+        let _ = run(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let _ = run(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        run(vec![])
+    };
+    let press_escape = |ctx: &Context, launcher: &mut Launcher| {
+        let mut run = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| launcher.update_shell(ctx),
+            )
+        };
+        let _ = run(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        run(vec![])
+    };
+
+    // 1. PrivateDialog::Add under active_progress
+    {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let ctx = Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.news_checked = true;
+        launcher.preferences.detach_dialogs = false;
+
+        let mut form = NewForm {
+            tab: super::new_instance_dialog::NewInstanceTab::FtbLegacy,
+            ..Default::default()
+        };
+        form.ftb_legacy.seed_loading_for_test();
+        launcher.dialog = Some(Dialog::New(Box::new(form)));
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        );
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        );
+        let private_tab = find_label_recursive(&out, "Private")?;
+        let out = click_at(&ctx, &mut launcher, private_tab);
+        let add_pack_btn = find_label_recursive(&out, "Add Pack")?;
+        let out = click_at(&ctx, &mut launcher, add_pack_btn);
+        find_label_recursive(&out, "Add FTB pack")?;
+        let add_cancel_pos = collect_all_texts(&out)
+            .into_iter()
+            .filter(|(t, _)| t == "Cancel")
+            .map(|(_, r)| r.center())
+            .next_back()
+            .context("Missing Add FTB pack Cancel button")?;
+
+        let progress = launcher.begin_active_progress(&ctx, "Busy", "Working...");
+        progress.set_abortable(true, true);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        );
+        let after_click = click_at(&ctx, &mut launcher, add_cancel_pos);
+        find_label_recursive(&after_click, "Add FTB pack")?;
+
+        let after_esc = press_escape(&ctx, &mut launcher);
+        assert!(progress.is_cancelled());
+        find_label_recursive(&after_esc, "Add FTB pack")?;
+
+        launcher.clear_active_progress();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        );
+        let after_clear_esc = press_escape(&ctx, &mut launcher);
+        assert!(
+            !collect_all_texts(&after_clear_esc)
+                .iter()
+                .any(|(t, _)| t == "Add FTB pack")
+        );
+        assert!(matches!(launcher.dialog, Some(Dialog::New(_))));
+    }
+
+    // 2. PrivateDialog::Remove under active_progress
+    {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        crate::ftb_legacy::write_private_codes(
+            store.root.as_path(),
+            &BTreeSet::from(["secret-code".into()]),
+        )?;
+        let ctx = Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.news_checked = true;
+        launcher.preferences.detach_dialogs = false;
+
+        let mut form = NewForm {
+            tab: super::new_instance_dialog::NewInstanceTab::FtbLegacy,
+            ..Default::default()
+        };
+        form.ftb_legacy.seed_private_pack_for_test("secret-code");
+        launcher.dialog = Some(Dialog::New(Box::new(form)));
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        );
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        );
+        let remove_pack_btn = find_label_recursive(&out, "Remove Pack")?;
+        let out = click_at(&ctx, &mut launcher, remove_pack_btn);
+        find_label_recursive(&out, "Are you sure you want to remove pack Fixture pack?")?;
+        let yes_pos = find_label_recursive(&out, "Yes")?;
+        let no_pos = find_label_recursive(&out, "No")?;
+
+        let progress = launcher.begin_active_progress(&ctx, "Busy", "Working...");
+        progress.set_abortable(true, true);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        );
+
+        let after_yes = click_at(&ctx, &mut launcher, yes_pos);
+        find_label_recursive(&after_yes, "Are you sure you want to remove pack Fixture pack?")?;
+        assert_eq!(
+            crate::ftb_legacy::read_private_codes(&launcher.store.root)?,
+            BTreeSet::from(["secret-code".into()])
+        );
+
+        let after_no = click_at(&ctx, &mut launcher, no_pos);
+        find_label_recursive(&after_no, "Are you sure you want to remove pack Fixture pack?")?;
+
+        let after_esc = press_escape(&ctx, &mut launcher);
+        assert!(progress.is_cancelled());
+        find_label_recursive(&after_esc, "Are you sure you want to remove pack Fixture pack?")?;
+
+        launcher.clear_active_progress();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        );
+        let after_clear_esc = press_escape(&ctx, &mut launcher);
+        assert!(
+            !collect_all_texts(&after_clear_esc)
+                .iter()
+                .any(|(t, _)| t == "Are you sure you want to remove pack Fixture pack?")
+        );
+        assert_eq!(
+            crate::ftb_legacy::read_private_codes(&launcher.store.root)?,
+            BTreeSet::from(["secret-code".into()])
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn active_progress_blocks_background_shortcuts_across_edit_tabs_and_skins() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Shortcut Guard Fixture", "", "1.21.1", "default")?;
+    store.add_empty_component(&instance, "test.comp", "Test Comp")?;
+    let mods_dir = instance.game_dir().join("mods");
+    fs::create_dir_all(&mods_dir)?;
+    fs::write(mods_dir.join("sodium.jar"), b"jar")?;
+    let world_dir = instance.game_dir().join("saves").join("WorldOne");
+    fs::create_dir_all(&world_dir)?;
+    fs::write(world_dir.join("level.dat"), b"world-fixture")?;
+    let shots_dir = instance.game_dir().join("screenshots");
+    fs::create_dir_all(&shots_dir)?;
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([60, 140, 220, 255]))
+        .save(shots_dir.join("shot.png"))?;
+
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = false;
+
+    let run_shell = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 820.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        )
+    };
+    let click_at = |launcher: &mut Launcher, pos: Pos2| {
+        let _ = run_shell(
+            launcher,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_shell(
+            launcher,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_shell(launcher, vec![])
+    };
+    let press_key = |launcher: &mut Launcher, key: egui::Key, modifiers: egui::Modifiers| {
+        run_shell(
+            launcher,
+            vec![egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+        )
+    };
+
+    // 1. EditPage::Mods -> Delete must not open confirm_remove under active_progress
+    launcher.dialog = Some(Dialog::Edit(
+        instance.clone(),
+        EditPage::Mods,
+        NotesDraft::load(&launcher.store, &instance),
+    ));
+    let _ = run_shell(&mut launcher, vec![]);
+    let out = run_shell(&mut launcher, vec![]);
+    let mod_pos = find_label_recursive(&out, "sodium")?;
+    let _ = click_at(&mut launcher, mod_pos);
+
+    let _progress = launcher.begin_active_progress(&ctx, "Working", "Busy...");
+    let _ = run_shell(&mut launcher, vec![]);
+    let _ = press_key(&mut launcher, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(
+        !launcher.editor_page_state.resource_page.has_modal(),
+        "Delete on disabled Mods tab must not open confirm_remove"
+    );
+
+    // 2. EditPage::Version -> Delete must not open confirm_remove under active_progress
+    launcher.clear_active_progress();
+    if let Some(Dialog::Edit(_, page, _)) = &mut launcher.dialog {
+        *page = EditPage::Version;
+    }
+    let _ = run_shell(&mut launcher, vec![]);
+    let out = run_shell(&mut launcher, vec![]);
+    let comp_pos = find_label_recursive(&out, "Test Comp")?;
+    let _ = click_at(&mut launcher, comp_pos);
+    let _progress = launcher.begin_active_progress(&ctx, "Working", "Busy...");
+    let _ = run_shell(&mut launcher, vec![]);
+    let _ = press_key(&mut launcher, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(
+        !launcher.editor_page_state.version_page.has_modal(),
+        "Delete on disabled Version tab must not open confirm_remove"
+    );
+
+    // 3. EditPage::Worlds -> Delete must not open worlds modal under active_progress
+    launcher.clear_active_progress();
+    if let Some(Dialog::Edit(_, page, _)) = &mut launcher.dialog {
+        *page = EditPage::Worlds;
+    }
+    let _ = run_shell(&mut launcher, vec![]);
+    let out = run_shell(&mut launcher, vec![]);
+    let world_pos = find_label_recursive(&out, "WorldOne")?;
+    let _ = click_at(&mut launcher, world_pos);
+    let _progress = launcher.begin_active_progress(&ctx, "Working", "Busy...");
+    let _ = run_shell(&mut launcher, vec![]);
+    let _ = press_key(&mut launcher, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(
+        !launcher.editor_page_state.worlds_page.has_modal(),
+        "Delete on disabled Worlds tab must not open confirm_delete"
+    );
+
+    // 4. EditPage::Screenshots -> Delete / F2 must not open modal or inline_rename under active_progress
+    launcher.clear_active_progress();
+    if let Some(Dialog::Edit(_, page, _)) = &mut launcher.dialog {
+        *page = EditPage::Screenshots;
+    }
+    let _ = run_shell(&mut launcher, vec![]);
+    let out = run_shell(&mut launcher, vec![]);
+    let shot_pos = find_label_recursive(&out, "shot")?;
+    let _ = click_at(&mut launcher, shot_pos);
+    let _progress = launcher.begin_active_progress(&ctx, "Working", "Busy...");
+    let _ = run_shell(&mut launcher, vec![]);
+    let _ = press_key(&mut launcher, egui::Key::Delete, egui::Modifiers::NONE);
+    let _ = press_key(&mut launcher, egui::Key::F2, egui::Modifiers::NONE);
+    assert!(
+        !launcher.editor_page_state.screenshots_page.has_modal(),
+        "Delete on disabled Screenshots tab must not open confirm_delete"
+    );
+    assert!(
+        !launcher.editor_page_state.screenshots_page.has_inline_rename(),
+        "F2 on disabled Screenshots tab must not open inline_rename"
+    );
+
+    // 5. EditPage::Settings -> Environment Variables Delete must not remove selected env var
+    launcher.clear_active_progress();
+    if let Some(Dialog::Edit(_, page, _)) = &mut launcher.dialog {
+        *page = EditPage::Settings;
+    }
+    let _ = run_shell(&mut launcher, vec![]);
+    let out = run_shell(&mut launcher, vec![]);
+    let env_tab_pos = find_label_recursive(&out, "Environment Variables")?;
+    let out = click_at(&mut launcher, env_tab_pos);
+    let override_pos = find_label_recursive(&out, "Override Global Settings")?;
+    let out = click_at(&mut launcher, override_pos);
+    let add_env_pos = find_label_recursive(&out, "Add")?;
+    let out = click_at(&mut launcher, add_env_pos);
+    assert!(
+        !collect_all_texts(&out)
+            .iter()
+            .any(|(t, _)| t == "No environment variables configured."),
+        "Expected an env var row after clicking Add"
+    );
+    let _progress = launcher.begin_active_progress(&ctx, "Working", "Busy...");
+    let _ = run_shell(&mut launcher, vec![]);
+    let after_del = press_key(&mut launcher, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(
+        !collect_all_texts(&after_del)
+            .iter()
+            .any(|(t, _)| t == "No environment variables configured."),
+        "Delete on disabled Settings tab must not remove env var"
+    );
+
+    // 6. Dialog::Skins -> F2 / Delete / ArrowRight must not mutate selection or open sub_modal
+    launcher.clear_active_progress();
+    launcher.dialog = None;
+    let skins_dir = launcher.store.root.join("skins");
+    fs::create_dir_all(&skins_dir)?;
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([20, 40, 60, 255]))
+        .save(skins_dir.join("alpha.png"))?;
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([80, 100, 120, 255]))
+        .save(skins_dir.join("beta.png"))?;
+    launcher.open_skin_manager(&ctx, None, false);
+    let _ = run_shell(&mut launcher, vec![]);
+    let out = run_shell(&mut launcher, vec![]);
+    let alpha_skin_pos = find_label_recursive(&out, "alpha")?;
+    let _ = click_at(&mut launcher, alpha_skin_pos);
+    let _progress = launcher.begin_active_progress(&ctx, "Working", "Busy...");
+    let _ = run_shell(&mut launcher, vec![]);
+    let _ = press_key(&mut launcher, egui::Key::F2, egui::Modifiers::NONE);
+    let _ = press_key(&mut launcher, egui::Key::Delete, egui::Modifiers::NONE);
+    let _ = press_key(&mut launcher, egui::Key::ArrowRight, egui::Modifiers::NONE);
+    let Some(Dialog::Skins(skin_state)) = &launcher.dialog else {
+        anyhow::bail!("Expected Dialog::Skins open");
+    };
+    assert!(
+        !skin_state.has_sub_modal(),
+        "F2/Delete on disabled Dialog::Skins must not open sub_modal"
+    );
+    assert_eq!(
+        skin_state.selected_key.as_deref(),
+        Some("alpha"),
+        "ArrowRight on disabled Dialog::Skins must not change selected_key"
+    );
+
+    launcher.clear_active_progress();
+    Ok(())
+}
+
+#[test]
+fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() -> Result<()> {
+    let srv = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = srv.local_addr()?.port();
+    drop(srv);
+    let closed_tok = format!("http://127.0.0.1:{port}/token");
+    let _env = crate::build_config::EnvVarGuard::set("PRISM_MSA_TOKEN_URL", &closed_tok);
+    let _http_guard = crate::system::http::test_config_guard();
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Launch Flow Pack", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.proxy_type = "None".into();
+    launcher.apply_http_config();
+
+    let msa = Account {
+        id: "msa-refresh-flow".into(),
+        account_type: auth::AccountType::Msa,
+        uuid: "0123456789abcdef0123456789abcdef".into(),
+        username: "RefreshHero".into(),
+        msa_client_id: "11111111-2222-4333-8444-555555555555".into(),
+        msa_token: Some(auth::StoredToken {
+            token: "msa-tok".into(),
+            refresh_token: "ref-tok".into(),
+            not_after: 1, // expired -> triggers pre-launch refresh
+            ..Default::default()
+        }),
+        yggdrasil_token: Some(auth::StoredToken {
+            token: "mc-tok".into(),
+            not_after: 1,
+            ..Default::default()
+        }),
+        entitlement: auth::MinecraftEntitlement {
+            owns_minecraft: true,
+            can_play_minecraft: true,
+            validity: auth::Validity::Certain,
+        },
+        validity: auth::Validity::Certain,
+        ..Default::default()
+    };
+    auth::upsert_msa(&launcher.store.root, msa)?;
+    launcher.load_accounts();
+    launcher.set_active_account("msa-refresh-flow".into());
+    launcher.account_states.insert(
+        "msa-refresh-flow".into(),
+        AccountRuntimeState {
+            state: auth::AccountState::Online,
+            error: None,
+            network_error: false,
+            validity: auth::Validity::Certain,
+            in_use: false,
+        },
+    );
+
+    // 1. Pre-launch MSA refresh opens ProgressDialog ("Refreshing Account...", Abort) instead of launch_refresh_wait dialog.
+    launcher.launch_with_target(&ctx, instance.clone(), None, None);
+    assert!(launcher.launch_refresh_wait.is_some());
+    let refresh_state = launcher
+        .active_progress
+        .as_ref()
+        .context("Pre-launch MSA refresh must open active_progress")?;
+    let refresh_snap = refresh_state.progress.snapshot();
+    assert_eq!(refresh_snap.title, "Please wait...");
+    assert_eq!(refresh_snap.status, "Refreshing Account...");
+    assert!(refresh_snap.show_abort);
+    assert!(refresh_snap.can_abort);
+    assert!(launcher.shell_busy());
+
+    let run_shell = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(960.0, 760.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        )
+    };
+    let _ = run_shell(&mut launcher, vec![]);
+    let out = run_shell(&mut launcher, vec![]);
+    find_label_recursive(&out, "Refreshing Account...")?;
+    let abort_pos = find_label_recursive(&out, "Abort")?;
+
+    // Clicking Abort in ProgressDialog cancels the pre-launch refresh and clears active_progress + launch_refresh_wait.
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = run_shell(
+        &mut launcher,
+        vec![egui::Event::PointerMoved(abort_pos), click(abort_pos, true)],
+    );
+    let _ = run_shell(&mut launcher, vec![click(abort_pos, false)]);
+    let _ = run_shell(&mut launcher, vec![]);
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.launch_refresh_wait.is_none());
+    assert_eq!(launcher.flash, "Launch aborted.");
+
+    // Wait briefly for background refresh attempt to finish and drain event cleanly.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && launcher.account_refresh.active.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    launcher.clear_error();
+
+    // 2. spawn_prepared_launch attaches active_progress sharing launcher_cancel, and GameProcessState::Started clears it.
+    drop(_http_guard);
+    drop(_env);
+    let held_manifest = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let held_addr = held_manifest.local_addr()?;
+    let held_url = format!("http://{held_addr}/version_manifest_v2.json");
+    let _manifest_env = crate::build_config::EnvVarGuard::set("PRISM_MOJANG_MANIFEST_URL", &held_url);
+    let _http_guard = crate::system::http::test_config_guard();
+    launcher.apply_http_config();
+    let pending = PendingLaunch {
+        instance: instance.clone(),
+        resolved: ResolvedLaunchAccount::Stored {
+            uuid: "msa-refresh-flow".into(),
+        },
+        settings: LaunchSettings {
+            min_mb: 512,
+            max_mb: 1024,
+            ..Default::default()
+        },
+        close_after_launch: false,
+        quit_after_game_stop: false,
+        show_console_on_launch: false,
+        show_console_on_error: false,
+        auto_close_console: false,
+        record_game_time: false,
+    };
+    launcher.spawn_prepared_launch(&ctx, pending);
+    let launch_prog = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("spawn_prepared_launch must open active_progress")?
+            .progress,
+    );
+    let launch_snap = launch_prog.snapshot();
+    assert_eq!(launch_snap.title, "Please wait...");
+    assert_eq!(launch_snap.status, "Preparing to launch Launch Flow Pack...");
+    assert!(launch_snap.show_abort);
+    assert!(launch_snap.can_abort);
+    assert_eq!(
+        launcher.active_launch_progress_instance.as_deref(),
+        Some(instance.id.as_str())
+    );
+    let cancel_arc = launcher
+        .launcher_cancel
+        .as_ref()
+        .context("launcher_cancel must be set")?
+        .clone();
+    assert!(
+        Arc::ptr_eq(&cancel_arc, &launch_prog.cancelled_arc()),
+        "launcher_cancel and TaskProgress::cancelled_arc() must share the same AtomicBool"
+    );
+
+    // GameProcessState::Started closes ProgressDialog immediately without cancelling the running game.
+    launcher
+        .tx
+        .send(Event::GameProcess(instance.id.clone(), GameProcessState::Started))?;
+    launcher.events(&ctx);
+    assert!(launcher.active_progress.is_none());
+    assert!(launch_prog.is_finished());
+    assert!(!cancel_arc.load(Ordering::Relaxed));
+    assert!(launcher.active_launch.is_some());
+
+    // Finish cleanly via Event::Exited, then unblock and drain the background thread before tempdir cleanup.
+    launcher.tx.send(Event::Exited(instance.id, Ok(())))?;
+    launcher.events(&ctx);
+    assert!(launcher.active_launch.is_none());
+    assert!(launcher.launcher_cancel.is_none());
+    cancel_arc.store(true, Ordering::Relaxed);
+    drop(held_manifest);
+    while let Ok(ev) = launcher.rx.recv_timeout(Duration::from_secs(2)) {
+        if matches!(ev, Event::Exited(..)) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn version_download_all_opens_abortable_active_progress_disables_edit_and_clears_on_finish() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let manifest_url = format!("http://{addr}/version_manifest_v2.json");
+    let _env = crate::build_config::EnvVarGuard::set("PRISM_MOJANG_MANIFEST_URL", &manifest_url);
+    let _http_guard = crate::system::http::test_config_guard();
+
+    // Hold the manifest connection open until released so background DownloadAll stays active deterministically.
+    listener.set_nonblocking(true)?;
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let accepted = Arc::new(AtomicBool::new(false));
+    let accepted_s = Arc::clone(&accepted);
+    let server = thread::spawn(move || {
+        let accept_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    accepted_s.store(true, Ordering::Relaxed);
+                    let _ = accepted_tx.send(());
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= accept_deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Dawn 1.21.1", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.proxy_type = "None".into();
+    launcher.apply_http_config();
+
+    let offline_acct = Account {
+        id: "offline-dl".into(),
+        account_type: auth::AccountType::Offline,
+        uuid: "00112233445566778899aabbccddeeff".into(),
+        username: "Builder".into(),
+        ..Default::default()
+    };
+    auth::upsert_msa(&launcher.store.root, offline_acct)?;
+    launcher.load_accounts();
+
+    let notes = NotesDraft::load(&launcher.store, &instance);
+    launcher.dialog = Some(Dialog::Edit(instance.clone(), EditPage::Version, notes));
+
+    let run_shell = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        )
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    let _ = run_shell(&mut launcher, vec![]);
+    let out = run_shell(&mut launcher, vec![]);
+    let download_all_pos = find_label_recursive(&out, "Download all")?;
+    let _ = run_shell(
+        &mut launcher,
+        vec![
+            egui::Event::PointerMoved(download_all_pos),
+            click(download_all_pos, true),
+        ],
+    );
+    let _ = run_shell(&mut launcher, vec![click(download_all_pos, false)]);
+    let _ = run_shell(&mut launcher, vec![]);
+    let progress_out = run_shell(&mut launcher, vec![]);
+
+    assert!(launcher.instance_downloads.contains(&instance.id));
+    assert_eq!(
+        launcher.active_download_all_instance.as_deref(),
+        Some(instance.id.as_str())
+    );
+    let dl_prog = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("Version -> Download All must open active_progress")?
+            .progress,
+    );
+    let dl_snap = dl_prog.snapshot();
+    assert_eq!(dl_snap.title, "Please wait...");
+    assert_eq!(dl_snap.status, "Downloading files for Dawn 1.21.1...");
+    assert!(dl_snap.show_abort);
+    assert!(dl_snap.can_abort);
+    assert!(matches!(
+        launcher.dialog,
+        Some(Dialog::Edit(_, EditPage::Version, _))
+    ));
+    find_label_recursive(&progress_out, "Downloading files for Dawn 1.21.1...")?;
+    find_label_recursive(&progress_out, "Abort")?;
+
+    // Unrelated instance finishing must NOT clear this instance's active_progress.
+    launcher
+        .tx
+        .send(Event::DownloadAllFinished("other-instance".into(), Ok(())))?;
+    launcher.events(&ctx);
+    assert!(launcher.active_progress.is_some());
+
+    if accepted_rx.recv_timeout(Duration::from_secs(3)).is_err() {
+        launcher.events(&ctx);
+        anyhow::bail!(
+            "Mock manifest server never received request (instance_downloads={:?}, error={:?}, flash={:?})",
+            launcher.instance_downloads,
+            launcher.error,
+            launcher.flash
+        );
+    }
+    let progress_out = run_shell(&mut launcher, vec![]);
+
+    // Clicking Abort marks the shared TaskProgress cancelled, and DownloadAllFinished clears active_progress cleanly without error dialog.
+    let abort_pos = find_label_recursive(&progress_out, "Abort")?;
+    let _ = run_shell(
+        &mut launcher,
+        vec![egui::Event::PointerMoved(abort_pos), click(abort_pos, true)],
+    );
+    let _ = run_shell(&mut launcher, vec![click(abort_pos, false)]);
+    assert!(dl_prog.is_cancelled());
+
+    let _ = release_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.instance_downloads.contains(&instance.id) {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    server.join().unwrap();
+    assert!(accepted.load(Ordering::Relaxed));
+    assert!(!launcher.instance_downloads.contains(&instance.id));
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.active_download_all_instance.is_none());
+    assert!(dl_prog.is_finished());
+    assert!(
+        launcher.error.is_none(),
+        "Aborting Download All via ProgressDialog must not pop an error dialog: {:?}",
+        launcher.error
+    );
+    Ok(())
+}
+
+#[test]
+fn modpack_install_progress_stages_render_progress_dialog_and_veto_close() -> Result<()> {
+    for detach in [false, true] {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let ctx = Context::default();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.news_checked = true;
+        launcher.preferences.detach_dialogs = detach;
+
+        let run_shell = |launcher: &mut Launcher, events: Vec<egui::Event>, close_root: bool| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(960.0, 720.0))),
+                events,
+                ..Default::default()
+            };
+            if close_root {
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .events
+                    .push(egui::ViewportEvent::Close);
+            }
+            ctx.run(input, |ctx| launcher.update_shell(ctx))
+        };
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // 1. InspectingLocal renders ProgressDialog with show_abort = false and vetoes Escape & window close.
+        launcher.seed_modpack_progress_for_test(
+            &ctx,
+            "Local Pack",
+            super::modpack_install::InstallStageKindForTest::InspectingLocal,
+        );
+        assert_eq!(
+            launcher
+                .modpack_install
+                .as_ref()
+                .unwrap()
+                .task_progress()
+                .snapshot()
+                .title,
+            "Please wait..."
+        );
+        let _ = run_shell(&mut launcher, vec![], false);
+        let inspect_out = run_shell(&mut launcher, vec![], false);
+        find_label_recursive(&inspect_out, "Importing instance...")?;
+        assert!(
+            find_label_recursive(&inspect_out, "Local Pack").is_err(),
+            "InspectingLocal must not display instance name"
+        );
+        assert!(
+            !collect_all_texts(&inspect_out)
+                .iter()
+                .any(|(t, _)| t == "Abort"),
+            "InspectingLocal must hide Abort button"
+        );
+        // Escape does NOT abort InspectingLocal.
+        let _ = run_shell(
+            &mut launcher,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert!(
+            !launcher
+                .modpack_install
+                .as_ref()
+                .unwrap()
+                .is_cancelled_for_test()
+        );
+        // Main window close vetoed while InspectingLocal is unfinished.
+        let veto_out = run_shell(&mut launcher, vec![], true);
+        assert!(
+            veto_out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        assert!(launcher.modpack_install.is_some());
+
+        // 2. ResolvingCurseForge renders ProgressDialog with "Resolving CurseForge files..." & Abort.
+        launcher.seed_modpack_progress_for_test(
+            &ctx,
+            "CF Pack",
+            super::modpack_install::InstallStageKindForTest::ResolvingCurseForge,
+        );
+        assert_eq!(
+            launcher
+                .modpack_install
+                .as_ref()
+                .unwrap()
+                .task_progress()
+                .snapshot()
+                .title,
+            "Please wait..."
+        );
+        let _ = run_shell(&mut launcher, vec![], false);
+        let resolve_out = run_shell(&mut launcher, vec![], false);
+        find_label_recursive(&resolve_out, "Resolving CurseForge files...")?;
+        find_label_recursive(&resolve_out, "Abort")?;
+        assert!(
+            find_label_recursive(&resolve_out, "CF Pack").is_err(),
+            "ResolvingCurseForge must not display instance name"
+        );
+
+        // 3. Downloading renders ProgressDialog and Escape triggers abort().
+        launcher.seed_modpack_progress_for_test(
+            &ctx,
+            "Download Pack",
+            super::modpack_install::InstallStageKindForTest::Downloading,
+        );
+        assert_eq!(
+            launcher
+                .modpack_install
+                .as_ref()
+                .unwrap()
+                .task_progress()
+                .snapshot()
+                .title,
+            "Please wait..."
+        );
+        let _ = run_shell(&mut launcher, vec![], false);
+        let dl_out = run_shell(&mut launcher, vec![], false);
+        find_label_recursive(&dl_out, "Downloading modpack...")?;
+        find_label_recursive(&dl_out, "Abort")?;
+        assert!(
+            find_label_recursive(&dl_out, "Download Pack").is_err(),
+            "Downloading must not display instance name"
+        );
+        if detach {
+            let mut close_req = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(960.0, 720.0))),
+                ..Default::default()
+            };
+            close_req
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(egui::ViewportEvent::Close);
+            let detached_close_out = ctx.run(close_req, |ctx| {
+                let _ = launcher.show_modpack_install_layered(ctx, true, false);
+            });
+            assert!(
+                detached_close_out.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&egui::ViewportCommand::CancelClose)
+            );
+        }
+        let _ = run_shell(
+            &mut launcher,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert!(
+            launcher
+                .modpack_install
+                .as_ref()
+                .unwrap()
+                .is_cancelled_for_test()
+        );
+
+        // 4. Installing multi-step renders SubTaskProgressBar + "{done} out of {total} complete" & Abort click cancels.
+        launcher.seed_modpack_progress_for_test(
+            &ctx,
+            "Install Pack",
+            super::modpack_install::InstallStageKindForTest::Installing,
+        );
+        let prog = launcher.modpack_install.as_ref().unwrap().task_progress();
+        assert_eq!(prog.snapshot().title, "Please wait...");
+        prog.set_status("Downloading mods...");
+        prog.set_multi_step(true);
+        prog.set_progress(1, Some(2));
+        prog.set_details("1 out of 2 complete");
+        let _step = prog.begin_step("Requesting https://cdn.modrinth.com/mod.jar");
+
+        let _ = run_shell(&mut launcher, vec![], false);
+        let inst_out = run_shell(&mut launcher, vec![], false);
+        find_label_recursive(&inst_out, "Downloading mods...")?;
+        find_label_recursive(&inst_out, "1 out of 2 complete")?;
+        find_label_recursive(&inst_out, "Requesting https://cdn.modrinth.com/mod.jar")?;
+        assert!(
+            find_label_recursive(&inst_out, "Install Pack").is_err(),
+            "Installing must not display instance name"
+        );
+        let abort_pos = find_label_recursive(&inst_out, "Abort")?;
+        let _ = run_shell(
+            &mut launcher,
+            vec![egui::Event::PointerMoved(abort_pos), click(abort_pos, true)],
+            false,
+        );
+        let _ = run_shell(&mut launcher, vec![click(abort_pos, false)], false);
+        assert!(prog.is_cancelled());
+        launcher.modpack_install = None;
+    }
+    Ok(())
+}
+
+#[test]
+fn modpack_install_interactive_stages_honor_detach_dialogs_and_error_host() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = true;
+
+    // 1. Detached ConfirmRemote opens detached viewport, routes error when allow_error_host=true, vetoes close when false.
+    launcher.confirm_remote_import(
+        "https://example.invalid/pack.mrpack".parse()?,
+        "Remote Detached".into(),
+        String::new(),
+        String::new(),
+    );
+    launcher.show_error(anyhow::anyhow!("Remote import notice"));
+
+    let mut close_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 680.0))),
+        ..Default::default()
+    };
+    close_input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let mut hosted_denied = false;
+    let denied_out = ctx.run(close_input, |ctx| {
+        hosted_denied = launcher.show_modpack_install_layered(ctx, false, true);
+    });
+    assert!(!hosted_denied);
+    assert!(
+        denied_out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
+    assert!(launcher.modpack_install.is_some());
+
+    let mut hosted_ok = false;
+    let mut render_confirm = || {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 680.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                hosted_ok = launcher.show_modpack_install_layered(ctx, true, false);
+            },
+        )
+    };
+    let _ = render_confirm();
+    let confirm_out = render_confirm();
+    assert!(hosted_ok);
+    find_label_recursive(&confirm_out, "Remote import notice")?;
+    launcher.error = None;
+    launcher.modpack_install = None;
+
+    // 2. Detached Selecting renders in "modpack-install-dialog" viewport and hosts error only when allow_error_host=true.
+    let mut mrpack_buf = std::io::Cursor::new(Vec::new());
+    {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(&mut mrpack_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("modrinth.index.json", opts)?;
+        zip.write_all(br#"{"formatVersion":1,"game":"minecraft","versionId":"1.0","name":"Detached Pack","dependencies":{"minecraft":"1.21.1"},"files":[]}"#)?;
+        zip.start_file("overrides/mods/bundled.jar", opts)?;
+        zip.write_all(b"override")?;
+        zip.finish()?;
+    }
+    let mrpack_path = root.path().join("detached.mrpack");
+    fs::write(&mrpack_path, mrpack_buf.into_inner())?;
+    let inst = launcher.store.create("Detached Pack", "", "1.21.1", "default")?;
+    launcher.start_modrinth_update(
+        &ctx,
+        super::modpack_install::ModrinthUpdate {
+            instance: inst,
+            project_id: "proj".into(),
+            source: super::modpack_install::ModrinthUpdateSource::File(mrpack_path),
+            keep_saves: true,
+            allow_missing_index: true,
+        },
+    );
+    let mut select_out = Default::default();
+    for _ in 0..100 {
+        launcher.events(&ctx);
+        select_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 680.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = launcher.show_modpack_install_layered(ctx, true, false);
+            },
+        );
+        if find_label_recursive(&select_out, "Trust and install").is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    find_label_recursive(&select_out, "Trust and install")?;
+
+    let mut sel_denied = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 680.0))),
+        ..Default::default()
+    };
+    sel_denied
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let mut hosted_sel_denied = false;
+    let sel_denied_out = ctx.run(sel_denied, |ctx| {
+        hosted_sel_denied = launcher.show_modpack_install_layered(ctx, false, true);
+    });
+    assert!(!hosted_sel_denied);
+    assert!(
+        sel_denied_out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
+    assert!(launcher.modpack_install.is_some());
+
+    launcher.show_error(anyhow::anyhow!("Detached selecting error"));
+    let mut hosted_sel = false;
+    let err_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 680.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            hosted_sel = launcher.show_modpack_install_layered(ctx, true, false);
+        },
+    );
+    assert!(hosted_sel);
+    find_label_recursive(&err_out, "Detached selecting error")?;
+    Ok(())
+}
+
+#[test]
+fn resource_browser_and_update_flows_attach_and_clear_active_progress() -> Result<()> {
+    use super::resource_browser::{
+        PendingResourceUpdate, ProviderTab, ResourceBrowserModal, ResourceUpdateDialog,
+        ResourceUpdateReport, SelectedDownload, UnifiedDependency, UnifiedProject, UnifiedVersion,
+    };
+    use crate::instances::resources::{PwTomlMetadata, ResourceEntry, ResourceKind};
+    use sha2::{Digest, Sha512};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let inst = store.create("Res Flow Pack", "", "1.21.1", "default")?;
+    let mods_dir = inst.game_dir().join("mods");
+    fs::create_dir_all(&mods_dir)?;
+
+    let dep_jar = b"dep1-jar-bytes";
+    let dep_sha = format!("{:x}", Sha512::digest(dep_jar));
+    let mod_jar = b"root-mod-bytes";
+    let mod_sha = format!("{:x}", Sha512::digest(mod_jar));
+
+    // Held HTTP server for Modrinth API + download endpoints.
+    let api_listener = TcpListener::bind("127.0.0.1:0")?;
+    let api_addr = api_listener.local_addr()?;
+    api_listener.set_nonblocking(true)?;
+    let (api_accept_tx, api_accept_rx) = mpsc::channel::<String>();
+    let api_held = Arc::new(AtomicBool::new(true));
+    let api_held_s = Arc::clone(&api_held);
+    let api_stop = Arc::new(AtomicBool::new(false));
+    let api_stop_s = Arc::clone(&api_stop);
+    let api_server = thread::spawn(move || {
+        while !api_stop_s.load(Ordering::Relaxed) {
+            match api_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let _ = api_accept_tx.send(req_line.clone());
+                    let hold_deadline = Instant::now() + Duration::from_secs(4);
+                    while api_held_s.load(Ordering::Relaxed)
+                        && !api_stop_s.load(Ordering::Relaxed)
+                        && Instant::now() < hold_deadline
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    if req_line.contains("/v2/project/dep1/version") {
+                        let body = serde_json::json!([{
+                            "id": "dep1-v1",
+                            "project_id": "dep1",
+                            "name": "1.0.0",
+                            "version_number": "1.0.0",
+                            "version_type": "release",
+                            "date_published": "2026-01-01T00:00:00Z",
+                            "game_versions": ["1.21.1"],
+                            "loaders": ["fabric"],
+                            "files": [{
+                                "filename": "dep1.jar",
+                                "primary": true,
+                                "size": dep_jar.len(),
+                                "url": format!("http://{api_addr}/files/dep1.jar"),
+                                "hashes": {"sha512": dep_sha}
+                            }]
+                        }])
+                        .to_string();
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    } else if req_line.contains("/v2/project/dep1") {
+                        let body = serde_json::json!({
+                            "id": "dep1",
+                            "title": "Dep One",
+                            "description": "Dep",
+                            "slug": "dep1"
+                        })
+                        .to_string();
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    } else if req_line.contains("/files/root.jar") || req_line.contains("/files/dep1.jar") || req_line.contains("/files/upd.jar") {
+                        let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    } else {
+                        let body = serde_json::json!({}).to_string();
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let modrinth_api = format!("http://{api_addr}/v2");
+    let _env = crate::build_config::EnvVarGuard::set("PRISM_MODRINTH_API_URL", &modrinth_api);
+    let _http_guard = crate::system::http::test_config_guard();
+
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.proxy_type = "None".into();
+    launcher.apply_http_config();
+
+    let run_shell = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 820.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        )
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    let mut browser = ResourceBrowserModal::new_download(
+        ResourceKind::Mods,
+        mods_dir.clone(),
+        "1.21.1".into(),
+        vec!["fabric".into()],
+        HashSet::new(),
+        false,
+        None,
+    );
+    browser.search_request = Request::Ready(());
+    browser.submitted_query = Some(String::new());
+    browser.mr_categories = Request::Ready(Vec::new());
+    browser.selected_downloads.push(SelectedDownload {
+        provider: ProviderTab::Modrinth,
+        project: UnifiedProject {
+            provider: ProviderTab::Modrinth,
+            id: "root-mod".into(),
+            slug: "root-mod".into(),
+            title: "Root Mod".into(),
+            description: "Root".into(),
+            author: "tester".into(),
+            icon_url: None,
+            website_url: None,
+        },
+        version: UnifiedVersion {
+            id: "v1".into(),
+            project_id: "root-mod".into(),
+            name: "1.0.0".into(),
+            version_number: "1.0.0".into(),
+            version_type: "Release".into(),
+            game_versions: vec!["1.21.1".into()],
+            loaders: vec!["fabric".into()],
+            changelog: None,
+            filename: "root.jar".into(),
+            size: mod_jar.len() as u64,
+            download_url: Some(format!("http://{api_addr}/files/root.jar")),
+            browser_download_url: None,
+            sha1: None,
+            sha512: Some(mod_sha.clone()),
+            md5: None,
+            curseforge_file_id: None,
+            dependencies: vec![UnifiedDependency {
+                project_id: Some("dep1".into()),
+                version_id: None,
+                dep_type: "required".into(),
+            }],
+        },
+        target_folder: mods_dir.clone(),
+        kind: ResourceKind::Mods,
+        enabled: true,
+    });
+
+    launcher.resource_browser = Some(browser);
+    launcher.dialog = Some(Dialog::Edit(
+        inst.clone(),
+        EditPage::Mods,
+        NotesDraft::load(&launcher.store, &inst),
+    ));
+
+    // 1. Flow 2a: Review and confirm with unresolved dep opens ProgressDialog and Abort stays in Resource Browser.
+    let _ = run_shell(&mut launcher, vec![]);
+    let base_out = run_shell(&mut launcher, vec![]);
+    let rev_pos = find_label_recursive(&base_out, "Review and confirm")?;
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(rev_pos), click(rev_pos, true)]);
+    let _ = run_shell(&mut launcher, vec![click(rev_pos, false)]);
+    let dep_prog = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("Dep resolve must attach active_progress")?
+            .progress,
+    );
+    let _ = run_shell(&mut launcher, vec![]);
+    let dep_out = run_shell(&mut launcher, vec![]);
+    let abort_pos = find_label_recursive(&dep_out, "Abort")?;
+    let _ = api_accept_rx.recv_timeout(Duration::from_secs(3)).context("dep1 request")?;
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(abort_pos), click(abort_pos, true)]);
+    let _ = run_shell(&mut launcher, vec![click(abort_pos, false)]);
+    assert!(dep_prog.is_cancelled());
+    api_held.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert!(launcher.resource_browser.is_some());
+    let after_abort = run_shell(&mut launcher, vec![]);
+    assert!(find_label_recursive(&after_abort, "Confirm mods to download").is_err());
+
+    // 2. Flow 2a -> Confirming -> Flow 2b (batch download) attaches active_progress and Abort clears cleanly without error.
+    while api_accept_rx.try_recv().is_ok() {}
+    let rev_pos2 = find_label_recursive(&after_abort, "Review and confirm")?;
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(rev_pos2), click(rev_pos2, true)]);
+    let _ = run_shell(&mut launcher, vec![click(rev_pos2, false)]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    let _ = run_shell(&mut launcher, vec![]);
+    let rev_out = run_shell(&mut launcher, vec![]);
+    find_label_recursive(&rev_out, "Confirm mods to download")?;
+    find_label_recursive(&rev_out, "Dep One")?;
+    while api_accept_rx.try_recv().is_ok() {}
+    api_held.store(true, Ordering::Relaxed);
+    let ok_pos = find_label_recursive(&rev_out, "OK")?;
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(ok_pos), click(ok_pos, true)]);
+    let _ = run_shell(&mut launcher, vec![click(ok_pos, false)]);
+    let dl_prog = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("Batch download must attach active_progress")?
+            .progress,
+    );
+    let _ = api_accept_rx.recv_timeout(Duration::from_secs(3)).context("download request")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let dl_out = run_shell(&mut launcher, vec![]);
+    let dl_abort = find_label_recursive(&dl_out, "Abort")?;
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(dl_abort), click(dl_abort, true)]);
+    let _ = run_shell(&mut launcher, vec![click(dl_abort, false)]);
+    assert!(dl_prog.is_cancelled());
+    api_held.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.resource_browser.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Download aborted.");
+
+    // 3. Flow 2c: Update check attaches active_progress and Abort cancels cleanly; Apply Updates attaches and clears.
+    while api_accept_rx.try_recv().is_ok() {}
+    api_held.store(true, Ordering::Relaxed);
+    let old_path = mods_dir.join("upd.jar");
+    fs::write(&old_path, b"old-upd")?;
+    let entry = ResourceEntry {
+        hard_linked: false,
+        path: old_path.clone(),
+        file_name: "upd.jar".into(),
+        internal_id: "upd".into(),
+        name: "Upd Mod".into(),
+        version: "1.0.0".into(),
+        pack_format: String::new(),
+        modified: String::new(),
+        modified_epoch: 0,
+        size_bytes: 7,
+        enabled: true,
+        is_dir: false,
+        authors: Vec::new(),
+        description: String::new(),
+        homepage: String::new(),
+        issue_tracker: String::new(),
+        licenses: Vec::new(),
+        icon_png: None,
+        requires_ids: Vec::new(),
+        required_by_count: 0,
+        meta: Some(PwTomlMetadata {
+            slug: "upd".into(),
+            name: "Upd Mod".into(),
+            filename: "upd.jar".into(),
+            side: "both".into(),
+            loaders: vec!["fabric".into()],
+            mc_versions: vec!["1.21.1".into()],
+            release_type: "release".into(),
+            version_number: "1.0.0".into(),
+            dependencies: Vec::new(),
+            lock_update: false,
+            download_mode: "url".into(),
+            download_url: String::new(),
+            hash_format: "sha512".into(),
+            hash: mod_sha.clone(),
+            provider: "modrinth".into(),
+            project_id: "upd".into(),
+            version_id: "v1".into(),
+        }),
+    };
+    let entries = [entry];
+    launcher.start_resource_update_check(
+        &ctx,
+        &inst,
+        ResourceKind::Mods,
+        &mods_dir,
+        &entries,
+        &entries,
+        vec!["fabric".into()],
+        super::resource_browser::UpdateChannel::AllReleases,
+        false,
+        None,
+    );
+    let chk_prog = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("Update check must attach active_progress")?
+            .progress,
+    );
+    assert_eq!(chk_prog.snapshot().status, "Checking for updates...");
+    let _ = api_accept_rx.recv_timeout(Duration::from_secs(3)).context("update check request")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let chk_out = run_shell(&mut launcher, vec![]);
+    let chk_abort = find_label_recursive(&chk_out, "Abort")?;
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(chk_abort), click(chk_abort, true)]);
+    let _ = run_shell(&mut launcher, vec![click(chk_abort, false)]);
+    assert!(chk_prog.is_cancelled());
+    api_held.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.resource_update_dialog.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Update check aborted.");
+
+    // Apply updates flow attaches active_progress and clears cleanly on finish/abort.
+    while api_accept_rx.try_recv().is_ok() {}
+    api_held.store(true, Ordering::Relaxed);
+    launcher.resource_update_dialog = Some(ResourceUpdateDialog::from_report(ResourceUpdateReport {
+        checked_count: 1,
+        first_checked_name: Some("Upd Mod".into()),
+        used_all: false,
+        kind: ResourceKind::Mods,
+        updates: vec![PendingResourceUpdate {
+            name: "Upd Mod".into(),
+            old_path,
+            enabled: true,
+            provider: ProviderTab::Modrinth,
+            old_version: "1.0.0".into(),
+            new_version: UnifiedVersion {
+                id: "v2".into(),
+                project_id: "upd".into(),
+                name: "2.0.0".into(),
+                version_number: "2.0.0".into(),
+                version_type: "Release".into(),
+                game_versions: vec!["1.21.1".into()],
+                loaders: vec!["fabric".into()],
+                changelog: None,
+                filename: "upd.jar".into(),
+                size: mod_jar.len() as u64,
+                download_url: Some(format!("http://{api_addr}/files/upd.jar")),
+                browser_download_url: None,
+                sha1: None,
+                sha512: Some(mod_sha),
+                md5: None,
+                curseforge_file_id: None,
+                dependencies: Vec::new(),
+            },
+            slug: "upd".into(),
+            required_by: Vec::new(),
+            maybe_installed: false,
+            checked: true,
+            target_folder: mods_dir,
+        }],
+        failed_checks: Vec::new(),
+        skipped_no_metadata: Vec::new(),
+        warnings: Vec::new(),
+    }));
+    let _ = run_shell(&mut launcher, vec![]);
+    let upd_out = run_shell(&mut launcher, vec![]);
+    let upd_ok = find_label_recursive(&upd_out, "OK")?;
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(upd_ok), click(upd_ok, true)]);
+    let _ = run_shell(&mut launcher, vec![click(upd_ok, false)]);
+    let upd_prog = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("Apply updates must attach active_progress")?
+            .progress,
+    );
+    let _ = api_accept_rx.recv_timeout(Duration::from_secs(3)).context("apply update request")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let upd_prog_out = run_shell(&mut launcher, vec![]);
+    let upd_abort = find_label_recursive(&upd_prog_out, "Abort")?;
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(upd_abort), click(upd_abort, true)]);
+    let _ = run_shell(&mut launcher, vec![click(upd_abort, false)]);
+    assert!(upd_prog.is_cancelled());
+    api_held.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.resource_update_dialog.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Update aborted.");
+
+    api_stop.store(true, Ordering::Relaxed);
+    let _ = api_server.join();
+    Ok(())
+}
+
+#[test]
+fn launcher_self_update_check_and_download_render_progress_dialog_and_clear_on_abort() -> Result<()> {
+    use crate::build_config::EnvVarGuard;
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let releases_api = format!("{base}/releases");
+    let _env = EnvVarGuard::set("PRISM_UPDATER_RELEASES_API_URL", &releases_api);
+    let _http_guard = crate::system::http::test_config_guard();
+
+    let (req_tx, req_rx) = mpsc::channel::<String>();
+    let held = Arc::new(AtomicBool::new(true));
+    let held_s = Arc::clone(&held);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_s = Arc::clone(&stop);
+    let binary_payload = b"MZ-self-update-fixture-bytes".to_vec();
+    let binary_sha = format!("{:x}", Sha256::digest(&binary_payload));
+    let binary_s = binary_payload.clone();
+
+    let server = thread::spawn(move || {
+        while !stop_s.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let _ = req_tx.send(req_line.clone());
+                    let hold_deadline = Instant::now() + Duration::from_secs(4);
+                    while held_s.load(Ordering::Relaxed)
+                        && !stop_s.load(Ordering::Relaxed)
+                        && Instant::now() < hold_deadline
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    if req_line.contains("/binary") {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            binary_s.len()
+                        );
+                        let _ = stream.write_all(&binary_s);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.proxy_type = "None".into();
+    launcher.apply_http_config();
+
+    let run_shell = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(960.0, 720.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        )
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    // 1. Manual update check opens ProgressDialog ("Checking for updates..." + Abort) and Abort clears cleanly.
+    launcher.trigger_manual_update_check(&ctx);
+    let chk_prog = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("Manual update check must open active_progress")?
+            .progress,
+    );
+    assert!(launcher.dialog.is_none());
+    assert_eq!(chk_prog.snapshot().status, "Checking for updates...");
+    assert!(chk_prog.snapshot().show_abort);
+    assert!(chk_prog.snapshot().can_abort);
+
+    let _ = req_rx.recv_timeout(Duration::from_secs(3)).context("releases request")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let chk_out = run_shell(&mut launcher, vec![]);
+    find_label_recursive(&chk_out, "Checking for updates...")?;
+    let chk_abort = find_label_recursive(&chk_out, "Abort")?;
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(chk_abort), click(chk_abort, true)]);
+    let _ = run_shell(&mut launcher, vec![click(chk_abort, false)]);
+    assert!(chk_prog.is_cancelled());
+
+    held.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Update check aborted.");
+
+    // 2. Install Update from UpdateAvailable opens ProgressDialog and Abort clears cleanly without error modal.
+    while req_rx.try_recv().is_ok() {}
+    held.store(true, Ordering::Relaxed);
+    let mut update = crate::services::updater::test_update();
+    update.set_test_download(
+        format!("{base}/binary"),
+        binary_payload.len() as u64,
+        binary_sha,
+    );
+    launcher.dialog = Some(Dialog::UpdateAvailable(Box::new(update)));
+    let _ = run_shell(&mut launcher, vec![]);
+    let avail_out = run_shell(&mut launcher, vec![]);
+    let install_pos = find_label_recursive(&avail_out, "Install Update")?;
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(install_pos), click(install_pos, true)]);
+    let _ = run_shell(&mut launcher, vec![click(install_pos, false)]);
+
+    let dl_prog = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("Install Update must open active_progress")?
+            .progress,
+    );
+    assert!(launcher.dialog.is_none());
+    assert!(dl_prog.snapshot().show_abort);
+    assert!(dl_prog.snapshot().can_abort);
+
+    let _ = req_rx.recv_timeout(Duration::from_secs(3)).context("binary request")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let dl_out = run_shell(&mut launcher, vec![]);
+    let dl_abort = find_label_recursive(&dl_out, "Abort")?;
+    let _ = run_shell(&mut launcher, vec![egui::Event::PointerMoved(dl_abort), click(dl_abort, true)]);
+    let _ = run_shell(&mut launcher, vec![click(dl_abort, false)]);
+    assert!(dl_prog.is_cancelled());
+
+    held.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Update download aborted.");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    Ok(())
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn managed_java_install_opens_abortable_active_progress_across_settings_edit_and_setup_wizard()
+-> Result<()> {
+    use crate::build_config::EnvVarGuard;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    let meta_url = format!("http://{addr}/v1/");
+    let _env = EnvVarGuard::set("PRISM_META_URL", &meta_url);
+    let _http_guard = crate::system::http::test_config_guard();
+
+    let (req_tx, req_rx) = mpsc::channel::<String>();
+    let held = Arc::new(AtomicBool::new(true));
+    let held_s = Arc::clone(&held);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_s = Arc::clone(&stop);
+
+    let server = thread::spawn(move || {
+        while !stop_s.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let _ = req_tx.send(req_line);
+                    let hold_deadline = Instant::now() + Duration::from_secs(4);
+                    while held_s.load(Ordering::Relaxed)
+                        && !stop_s.load(Ordering::Relaxed)
+                        && Instant::now() < hold_deadline
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let inst = store.create("Java Flow Pack", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.proxy_type = "None".into();
+    launcher.apply_http_config();
+
+    let run_shell = |launcher: &mut Launcher, size: Vec2, events: Vec<egui::Event>, close: bool| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        if close {
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        ctx.run(input, |ctx| launcher.update_shell(ctx))
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let click_label = |launcher: &mut Launcher, size: Vec2, out: &egui::FullOutput, label: &str| -> Result<()> {
+        let pos = find_label_recursive(out, label)?;
+        let _ = run_shell(launcher, size, vec![egui::Event::PointerMoved(pos), click(pos, true)], false);
+        let _ = run_shell(launcher, size, vec![click(pos, false)], false);
+        Ok(())
+    };
+
+    // 1. Settings -> Java -> Installations -> Download -> Install opens ProgressDialog (no inline progress bar) and Abort clears cleanly.
+    launcher.settings_backup = Some(launcher.preferences.clone());
+    launcher.dialog = Some(Dialog::Settings(SettingPage::Java));
+    launcher.java_subtab = JavaSubTab::Installations;
+    launcher.java_discovery = JavaDiscovery::Finished(Ok(Vec::new()));
+    let size = vec2(960.0, 760.0);
+    let _ = run_shell(&mut launcher, size, vec![], false);
+    let out = run_shell(&mut launcher, size, vec![], false);
+    click_label(&mut launcher, size, &out, "Download")?;
+    let _ = run_shell(&mut launcher, size, vec![], false);
+    let dl_panel_out = run_shell(&mut launcher, size, vec![], false);
+    click_label(&mut launcher, size, &dl_panel_out, "Install")?;
+
+    let prog1 = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("Settings Install Java must open active_progress")?
+            .progress,
+    );
+    assert_eq!(prog1.snapshot().status, "Reading Mojang Java metadata...");
+    assert!(prog1.snapshot().show_abort);
+    let _ = req_rx.recv_timeout(Duration::from_secs(3)).context("settings java meta request")?;
+    let _ = run_shell(&mut launcher, size, vec![], false);
+    let prog_out = run_shell(&mut launcher, size, vec![], false);
+    find_label_recursive(&prog_out, "Reading Mojang Java metadata...")?;
+    assert!(find_label_recursive(&prog_out, "Downloading Java files").is_err());
+    click_label(&mut launcher, size, &prog_out, "Abort")?;
+    assert!(prog1.is_cancelled());
+
+    held.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Java installation aborted.");
+    assert!(matches!(launcher.dialog, Some(Dialog::Settings(SettingPage::Java))));
+    launcher.dialog = None;
+    launcher.settings_backup = None;
+    launcher.managed_java_install.close();
+
+    // 2. Dialog::Edit -> Settings -> Java -> Open Java Downloader -> Install opens ProgressDialog and Abort clears cleanly.
+    while req_rx.try_recv().is_ok() {}
+    held.store(true, Ordering::Relaxed);
+    launcher.dialog = Some(Dialog::Edit(
+        inst.clone(),
+        EditPage::Settings,
+        NotesDraft::load(&launcher.store, &inst),
+    ));
+    let edit_size = vec2(1024.0, 768.0);
+    let _ = run_shell(&mut launcher, edit_size, vec![], false);
+    let edit_tabs_out = run_shell(&mut launcher, edit_size, vec![], false);
+    click_label(&mut launcher, edit_size, &edit_tabs_out, "Java")?;
+    let _ = run_shell(&mut launcher, edit_size, vec![], false);
+    let edit_java_out = run_shell(&mut launcher, edit_size, vec![], false);
+    click_label(&mut launcher, edit_size, &edit_java_out, "Java Installation")?;
+    let _ = run_shell(&mut launcher, edit_size, vec![], false);
+    let edit_out = run_shell(&mut launcher, edit_size, vec![], false);
+    click_label(&mut launcher, edit_size, &edit_out, "Open Java Downloader")?;
+    let _ = run_shell(&mut launcher, edit_size, vec![], false);
+    let modal_out = run_shell(&mut launcher, edit_size, vec![], false);
+    click_label(&mut launcher, edit_size, &modal_out, "Install")?;
+
+    let prog2 = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("Edit Settings Install Java must open active_progress")?
+            .progress,
+    );
+    assert_eq!(prog2.snapshot().status, "Reading Mojang Java metadata...");
+    let _ = req_rx.recv_timeout(Duration::from_secs(3)).context("edit java meta request")?;
+    let _ = run_shell(&mut launcher, edit_size, vec![], false);
+    let prog_out2 = run_shell(&mut launcher, edit_size, vec![], false);
+    click_label(&mut launcher, edit_size, &prog_out2, "Abort")?;
+    assert!(prog2.is_cancelled());
+
+    held.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Java installation aborted.");
+    assert!(matches!(launcher.dialog, Some(Dialog::Edit(_, EditPage::Settings, _))));
+    launcher.dialog = None;
+    launcher.clear_editor_state();
+    launcher.managed_java_install.close();
+
+    // 3. SetupWizard -> Java -> uncheck Auto-download -> Download Java -> Install opens ProgressDialog, vetoes close, and Abort clears cleanly.
+    while req_rx.try_recv().is_ok() {}
+    held.store(true, Ordering::Relaxed);
+    launcher.init_setup_wizard_for_startup(&ctx);
+    let wiz_size = vec2(620.0, 660.0);
+    let _ = setup_frame(&ctx, &mut launcher, wiz_size, vec![], false);
+    let _ = setup_click(&ctx, &mut launcher, "Next >");
+    assert_eq!(
+        launcher.setup_wizard.as_ref().map(|w| w.current_page()),
+        Some(super::setup_wizard::WizardPage::Java)
+    );
+    launcher.java_discovery = JavaDiscovery::Finished(Ok(Vec::new()));
+    let _ = setup_click(&ctx, &mut launcher, "Auto-download Mojang Java");
+    let _ = setup_click(&ctx, &mut launcher, "Download Java");
+    let _ = setup_click(&ctx, &mut launcher, "Install");
+
+    let prog3 = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("SetupWizard Install Java must open active_progress")?
+            .progress,
+    );
+    assert_eq!(prog3.snapshot().status, "Reading Mojang Java metadata...");
+    let _ = req_rx.recv_timeout(Duration::from_secs(3)).context("wizard java meta request")?;
+    let _ = setup_frame(&ctx, &mut launcher, wiz_size, vec![], false);
+    let wiz_prog_out = setup_frame(&ctx, &mut launcher, wiz_size, vec![], false);
+    find_label_recursive(&wiz_prog_out, "Reading Mojang Java metadata...")?;
+    let close_out = setup_frame(&ctx, &mut launcher, wiz_size, vec![], true);
+    assert!(
+        close_out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
+    click_label(&mut launcher, wiz_size, &wiz_prog_out, "Abort")?;
+    assert!(prog3.is_cancelled());
+
+    held.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Java installation aborted.");
+    assert!(launcher.setup_wizard.is_some());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    Ok(())
+}
+
+#[test]
+fn pack_export_and_copy_instance_run_in_background_under_progress_dialog() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let inst = store.create("Export Source", "GroupA", "1.21.1", "grass")?;
+    let game = inst.game_dir();
+    fs::create_dir_all(game.join("config"))?;
+    fs::write(game.join("config/test.cfg"), b"key=value")?;
+
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = false;
+
+    let size = vec2(960.0, 760.0);
+    let run_shell = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        )
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let click_label =
+        |launcher: &mut Launcher, out: &egui::FullOutput, label: &str| -> Result<egui::FullOutput> {
+            let pos = find_label_recursive(out, label)?;
+            let _ = run_shell(launcher, vec![egui::Event::PointerMoved(pos), click(pos, true)]);
+            Ok(run_shell(launcher, vec![click(pos, false)]))
+        };
+
+    // 1. Prism ZIP export runs via active_progress keeping Dialog::Export open/disabled until Event::PackExported.
+    let zip_dest = root.path().join("prism-export.zip");
+    let mut zip_form = PackExportForm::new_with_format(inst.clone(), super::pack_export::Format::PrismZip);
+    zip_form.test_destination = Some(zip_dest.clone());
+    launcher.dialog = Some(Dialog::Export(zip_form));
+    let _ = run_shell(&mut launcher, vec![]);
+    let zip_out = run_shell(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &zip_out, "OK")?;
+
+    assert!(launcher.active_progress.is_some());
+    assert!(matches!(launcher.dialog, Some(Dialog::Export(_))));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Exported Export Source.");
+    assert!(zip_dest.is_file());
+
+    // 2. CurseForge ZIP fallback export runs via active_progress.
+    let cf_dest = root.path().join("cf-export.zip");
+    let mut cf_form = PackExportForm::new_with_format(inst.clone(), super::pack_export::Format::CurseForge);
+    cf_form.test_destination = Some(cf_dest.clone());
+    launcher.dialog = Some(Dialog::Export(cf_form));
+    let _ = run_shell(&mut launcher, vec![]);
+    let cf_out = run_shell(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &cf_out, "OK")?;
+
+    assert!(launcher.active_progress.is_some());
+    assert!(matches!(launcher.dialog, Some(Dialog::Export(_))));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.error.is_none());
+    assert!(cf_dest.is_file());
+
+    // 3. Modrinth .mrpack export runs via active_progress (no inline progress bar) and abort event keeps Dialog::Export open.
+    let mrpack_dest = root.path().join("modrinth-export.mrpack");
+    let mut mr_form = PackExportForm::new_with_format(inst.clone(), super::pack_export::Format::Modrinth);
+    mr_form.test_destination = Some(mrpack_dest.clone());
+    launcher.dialog = Some(Dialog::Export(mr_form));
+    let _ = run_shell(&mut launcher, vec![]);
+    let mr_out = run_shell(&mut launcher, vec![]);
+    let overlay_out = click_label(&mut launcher, &mr_out, "OK")?;
+
+    assert!(launcher.active_progress.is_some());
+    assert!(matches!(launcher.dialog, Some(Dialog::Export(_))));
+    assert!(find_label_recursive(&overlay_out, "Exporting modpack…").is_err());
+    find_label_recursive(&overlay_out, "Abort")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.error.is_none());
+    assert!(mrpack_dest.is_file());
+
+    // Verify Dialog::Export underneath active_progress is disabled (Cancel click ignored) and Abort -> Event::PackExported(Err) clears active_progress cleanly.
+    let mut abort_form = PackExportForm::new_with_format(inst.clone(), super::pack_export::Format::PrismZip);
+    abort_form.working = true;
+    launcher.dialog = Some(Dialog::Export(abort_form));
+    let _ = run_shell(&mut launcher, vec![]);
+    let pre_overlay_export = run_shell(&mut launcher, vec![]);
+    let export_cancel_pos = find_label_recursive(&pre_overlay_export, "Cancel")?;
+    let export_prog = launcher.begin_active_progress(&ctx, "Please wait...", "Searching for files...");
+    export_prog.set_abortable(true, true);
+    let _ = run_shell(&mut launcher, vec![]);
+    let abort_out = run_shell(&mut launcher, vec![]);
+    let _ = run_shell(
+        &mut launcher,
+        vec![egui::Event::PointerMoved(export_cancel_pos), click(export_cancel_pos, true)],
+    );
+    let _ = run_shell(&mut launcher, vec![click(export_cancel_pos, false)]);
+    assert!(matches!(launcher.dialog, Some(Dialog::Export(_))));
+    let _ = click_label(&mut launcher, &abort_out, "Abort")?;
+    assert!(export_prog.is_cancelled());
+    let _ = launcher.tx.send(Event::PackExported(Err(anyhow::anyhow!("Instance export cancelled"))));
+    launcher.events(&ctx);
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Export cancelled.");
+    assert!(matches!(launcher.dialog, Some(Dialog::Export(ref f)) if !f.is_working()));
+    launcher.dialog = None;
+
+    // 4. Copy Instance submits background job under active_progress, renders ProgressDialog over disabled Dialog::Copy, and handles success & abort.
+    let mut copy_form = CopyForm::new(inst.clone());
+    copy_form.name = "Copied Pack".into();
+    launcher.dialog = Some(Dialog::Copy(copy_form));
+    let _ = run_shell(&mut launcher, vec![]);
+    let copy_out = run_shell(&mut launcher, vec![]);
+    let copy_overlay = click_label(&mut launcher, &copy_out, "OK")?;
+
+    let copy_prog = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("Copy Instance must open active_progress")?
+            .progress,
+    );
+    assert!(copy_prog.snapshot().status.starts_with("Copying instance "));
+    assert!(copy_prog.snapshot().show_abort);
+    assert!(copy_prog.snapshot().can_abort);
+    assert!(matches!(launcher.dialog, Some(Dialog::Copy(_))));
+    find_label_recursive(&copy_overlay, "Abort")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Copied to Copied Pack.");
+    assert_eq!(launcher.instances.len(), 2);
+    assert_eq!(
+        launcher.selected_instance().map(|i| i.name.as_str()),
+        Some("Copied Pack")
+    );
+
+    // Verify Dialog::Copy underneath active_progress is disabled (Cancel click ignored) and Abort -> Event::InstanceCopied(Err) clears active_progress cleanly.
+    let mut abort_copy = CopyForm::new(inst);
+    abort_copy.name = "Cancelled Copy".into();
+    abort_copy.working = true;
+    launcher.dialog = Some(Dialog::Copy(abort_copy));
+    let _ = run_shell(&mut launcher, vec![]);
+    let pre_overlay_copy = run_shell(&mut launcher, vec![]);
+    let copy_cancel_pos = find_label_recursive(&pre_overlay_copy, "Cancel")?;
+    let abort_copy_prog =
+        launcher.begin_active_progress(&ctx, "Please wait...", "Copying instance Export Source");
+    abort_copy_prog.set_abortable(true, true);
+    let _ = run_shell(&mut launcher, vec![]);
+    let abort_copy_out = run_shell(&mut launcher, vec![]);
+    let _ = run_shell(
+        &mut launcher,
+        vec![egui::Event::PointerMoved(copy_cancel_pos), click(copy_cancel_pos, true)],
+    );
+    let _ = run_shell(&mut launcher, vec![click(copy_cancel_pos, false)]);
+    assert!(matches!(launcher.dialog, Some(Dialog::Copy(_))));
+    let _ = click_label(&mut launcher, &abort_copy_out, "Abort")?;
+    assert!(abort_copy_prog.is_cancelled());
+    let _ = launcher.tx.send(Event::InstanceCopied(Err(anyhow::anyhow!("Instance copy cancelled"))));
+    launcher.events(&ctx);
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Instance copy cancelled.");
+    assert!(matches!(launcher.dialog, Some(Dialog::Copy(ref f)) if !f.working));
+    Ok(())
+}
+
+#[test]
+fn skin_manager_capes_and_actions_use_active_progress_without_inline_spinner_and_honor_abort() -> Result<()> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let cape_png = {
+        let mut buf = Vec::new();
+        image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 50, 50, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)?;
+        buf
+    };
+    let skin_png = {
+        let mut buf = Vec::new();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 140, 220, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)?;
+        buf
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let (cape_gate_tx, cape_gate_rx) = mpsc::channel::<()>();
+    let (hit_tx, hit_rx) = mpsc::channel::<()>();
+    let hold_gate = Arc::new(AtomicBool::new(true));
+    let hold_gate_srv = Arc::clone(&hold_gate);
+    let cape_png_s = cape_png;
+    let skin_png_s = skin_png;
+
+    let _server = thread::spawn(move || {
+        let cape_gate_rx = Arc::new(std::sync::Mutex::new(cape_gate_rx));
+        while let Ok((stream, _)) = listener.accept() {
+            let cape_gate_rx = Arc::clone(&cape_gate_rx);
+            let hit_tx = hit_tx.clone();
+            let hold_gate_s = Arc::clone(&hold_gate_srv);
+            let cape_png_s = cape_png_s.clone();
+            let skin_png_s = skin_png_s.clone();
+            thread::spawn(move || {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 16384];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, ctype, body): (&str, &str, Vec<u8>) = if first.starts_with("GET /cape.png ") {
+                    if let Ok(rx) = cape_gate_rx.lock() {
+                        let _ = rx.recv_timeout(Duration::from_secs(3));
+                    }
+                    ("200 OK", "image/png", cape_png_s)
+                } else if first.starts_with("GET /url_skin.png ") {
+                    ("200 OK", "image/png", skin_png_s)
+                } else if first.starts_with("GET /held_skin.png ")
+                    || first.starts_with("GET /minecraft/profile/lookup/name/")
+                    || first.starts_with("POST /minecraft/profile/skins")
+                    || first.starts_with("DELETE /minecraft/profile/skins/active")
+                {
+                    let _ = hit_tx.send(());
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while hold_gate_s.load(Ordering::Relaxed) && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    ("500 Internal Server Error", "application/json", b"{}".to_vec())
+                } else {
+                    ("404 Not Found", "application/json", b"{}".to_vec())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+
+    let profile_url = format!("{base}/minecraft/profile");
+    let _env = crate::build_config::EnvVarGuard::set("PRISM_MC_PROFILE_URL", &profile_url);
+    let _http_guard = crate::system::http::test_config_guard();
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.proxy_type = "None".into();
+    launcher.apply_http_config();
+
+    let msa = Account {
+        id: "msa-ui-1".into(),
+        account_type: auth::AccountType::Msa,
+        uuid: "0123456789abcdef0123456789abcdef".into(),
+        username: "UiSkinHero".into(),
+        validity: auth::Validity::Certain,
+        msa_token: Some(auth::StoredToken {
+            token: "msa-tok".into(),
+            refresh_token: "keep-ref".into(),
+            not_after: i64::MAX / 2,
+            ..Default::default()
+        }),
+        yggdrasil_token: Some(auth::StoredToken {
+            token: "mc-tok".into(),
+            not_after: i64::MAX / 2,
+            ..Default::default()
+        }),
+        capes: vec![auth::AccountCape {
+            id: "cape-ui".into(),
+            alias: "UiCape".into(),
+            url: format!("{base}/cape.png"),
+            path: String::new(),
+        }],
+        ..Default::default()
+    };
+    auth::upsert_msa(&launcher.store.root, msa)?;
+    launcher.load_accounts();
+    launcher.account_states.insert(
+        "msa-ui-1".into(),
+        AccountRuntimeState {
+            state: auth::AccountState::Online,
+            error: None,
+            network_error: false,
+            validity: auth::Validity::Certain,
+            in_use: false,
+        },
+    );
+
+    let screen = vec2(1020.0, 760.0);
+    let run_shell = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, screen)),
+                events,
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        )
+    };
+    let click = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let click_label = |launcher: &mut Launcher, out: &egui::FullOutput, label: &str| -> Result<egui::FullOutput> {
+        let pos = find_label_recursive(out, label)?;
+        let _ = run_shell(launcher, vec![egui::Event::PointerMoved(pos), click(pos, true)]);
+        Ok(run_shell(launcher, vec![click(pos, false)]))
+    };
+
+    // 1. open_skin_manager attaches active_progress for missing capes and clears on Event::CapesFetchFinished.
+    launcher.open_skin_manager(&ctx, Some("msa-ui-1".into()), false);
+    assert!(launcher.active_progress.is_some());
+    assert_eq!(
+        launcher.active_progress.as_ref().unwrap().progress.snapshot().status,
+        "Fetching capes..."
+    );
+    let _ = run_shell(&mut launcher, vec![]);
+    let cape_overlay = run_shell(&mut launcher, vec![]);
+    assert!(
+        collect_all_texts(&cape_overlay)
+            .iter()
+            .any(|(t, _)| t == "Fetching capes..." || t.contains("cape.png")),
+        "Expected cape fetch progress dialog text"
+    );
+    find_label_recursive(&cape_overlay, "Abort")?;
+    let _ = cape_gate_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    let Some(Dialog::Skins(state)) = &launcher.dialog else {
+        anyhow::bail!("Expected SkinManage dialog open");
+    };
+    assert!(state.capes.iter().any(|c| c.id == "cape-ui" && c.image.is_some()));
+
+    // Verify manual Event::CapesFetchFinished also clears active_progress cleanly.
+    let _manual_cape_prog = launcher.begin_active_progress(&ctx, "Please wait...", "Fetching capes...");
+    let _ = launcher.tx.send(Event::CapesFetchFinished);
+    launcher.events(&ctx);
+    assert!(launcher.active_progress.is_none());
+
+    // 2. ImportUrl happy path attaches active_progress ("Download skin"), renders NO inline spinner, and clears cleanly.
+    if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
+        state.url_input = format!("{base}/url_skin.png");
+    }
+    let _ = run_shell(&mut launcher, vec![]);
+    let skin_out = run_shell(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &skin_out, "Import URL")?;
+    assert!(launcher.active_progress.is_some());
+    let import_status = launcher
+        .active_progress
+        .as_ref()
+        .unwrap()
+        .progress
+        .snapshot()
+        .status;
+    assert!(
+        import_status == "Download skin" || import_status.starts_with("Requesting http://"),
+        "Unexpected URL skin import status: {import_status}"
+    );
+    assert!(launcher.active_progress.as_ref().unwrap().progress.snapshot().show_abort);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    let Some(Dialog::Skins(state)) = &launcher.dialog else {
+        anyhow::bail!("Expected SkinManage dialog open");
+    };
+    assert!(state.busy_request.is_none());
+    assert_eq!(state.selected_key.as_deref(), Some("url_skin"));
+
+    // Verify SkinManageState::show emits NO inline ui.spinner() while busy_request is active.
+    if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
+        fn count_path_shapes(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Path(_) => 1,
+                egui::Shape::Vec(children) => children.iter().map(count_path_shapes).sum(),
+                _ => 0,
+            }
+        }
+        state.clear_busy_request();
+        let idle_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, screen)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = state.show(ui, &mut launcher.artwork, &launcher.store.root, None, 680.0);
+                });
+            },
+        );
+        let idle_paths: usize = idle_out.shapes.iter().map(|c| count_path_shapes(&c.shape)).sum();
+        state.busy_request = Some((999, "Busy...".into()));
+        let spinner_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, screen)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = state.show(ui, &mut launcher.artwork, &launcher.store.root, None, 680.0);
+                });
+            },
+        );
+        let busy_paths: usize = spinner_out.shapes.iter().map(|c| count_path_shapes(&c.shape)).sum();
+        assert_eq!(
+            busy_paths, idle_paths,
+            "SkinManageState must not render inline ui.spinner() when ProgressDialog owns progress"
+        );
+        state.clear_busy_request();
+    }
+
+    // 3. ImportUrl Abort clears active_progress + busy_request and suppresses error popup.
+    while hit_rx.try_recv().is_ok() {}
+    hold_gate.store(true, Ordering::Relaxed);
+    if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
+        state.url_input = format!("{base}/held_skin.png");
+    }
+    let _ = run_shell(&mut launcher, vec![]);
+    let out_url_abort = run_shell(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &out_url_abort, "Import URL")?;
+    hit_rx.recv_timeout(Duration::from_secs(3)).context("ImportUrl request")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let overlay_url = run_shell(&mut launcher, vec![]);
+    let url_prog = Arc::clone(&launcher.active_progress.as_ref().unwrap().progress);
+    let _ = click_label(&mut launcher, &overlay_url, "Abort")?;
+    assert!(url_prog.is_cancelled());
+    hold_gate.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Skin import cancelled.");
+    if let Some(Dialog::Skins(s)) = &launcher.dialog {
+        assert!(s.busy_request.is_none());
+    }
+
+    // 4. ImportUser Abort clears active_progress + busy_request and suppresses error popup.
+    while hit_rx.try_recv().is_ok() {}
+    hold_gate.store(true, Ordering::Relaxed);
+    if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
+        state.url_input = "Notch".into();
+    }
+    let _ = run_shell(&mut launcher, vec![]);
+    let out_user = run_shell(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &out_user, "Import user")?;
+    hit_rx.recv_timeout(Duration::from_secs(3)).context("ImportUser request")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let overlay_user = run_shell(&mut launcher, vec![]);
+    let user_prog = Arc::clone(&launcher.active_progress.as_ref().unwrap().progress);
+    let user_status = user_prog.snapshot().status;
+    assert!(
+        matches!(user_status.as_str(), "Download user skin" | "Downloading skin for Notch..."),
+        "Unexpected user skin status: {user_status}"
+    );
+    let _ = click_label(&mut launcher, &overlay_user, "Abort")?;
+    assert!(user_prog.is_cancelled());
+    hold_gate.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Skin import cancelled.");
+    if let Some(Dialog::Skins(s)) = &launcher.dialog {
+        assert!(s.busy_request.is_none());
+    }
+
+    // 5. SyncMsa & ResetMsa attach active_progress and on Abort suppress error popup and do NOT mutate account_states/tokens.
+    while hit_rx.try_recv().is_ok() {}
+    hold_gate.store(true, Ordering::Relaxed);
+    if let Some(Dialog::Skins(state)) = &mut launcher.dialog {
+        state.select_skin("url_skin".into());
+    }
+    let _ = run_shell(&mut launcher, vec![]);
+    let out_sync = run_shell(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &out_sync, "OK")?;
+    hit_rx.recv_timeout(Duration::from_secs(3)).context("SyncMsa request")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let overlay_sync = run_shell(&mut launcher, vec![]);
+    let sync_prog = Arc::clone(&launcher.active_progress.as_ref().unwrap().progress);
+    let sync_status = sync_prog.snapshot().status;
+    assert!(
+        matches!(sync_status.as_str(), "Change skin" | "Uploading skin..."),
+        "Unexpected sync status: {sync_status}"
+    );
+    let _ = click_label(&mut launcher, &overlay_sync, "Abort")?;
+    assert!(sync_prog.is_cancelled());
+    hold_gate.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Skin update cancelled.");
+    assert_eq!(
+        launcher.account_states.get("msa-ui-1").map(|s| s.state),
+        Some(auth::AccountState::Online),
+        "Aborted sync must not mark account Expired/Errored"
+    );
+    let persisted = auth::accounts(&launcher.store.root)?
+        .into_iter()
+        .find(|a| a.matches_key("msa-ui-1"))
+        .context("persisted msa-ui-1")?;
+    assert_eq!(
+        persisted.msa_token.as_ref().map(|t| t.refresh_token.as_str()),
+        Some("keep-ref"),
+        "Aborted sync must not clear persisted MSA refresh token"
+    );
+
+    while hit_rx.try_recv().is_ok() {}
+    hold_gate.store(true, Ordering::Relaxed);
+    let _ = run_shell(&mut launcher, vec![]);
+    let out_reset = run_shell(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &out_reset, "Reset Skin")?;
+    hit_rx.recv_timeout(Duration::from_secs(3)).context("ResetMsa request")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let overlay_reset = run_shell(&mut launcher, vec![]);
+    let reset_prog = Arc::clone(&launcher.active_progress.as_ref().unwrap().progress);
+    let reset_status = reset_prog.snapshot().status;
+    assert!(
+        matches!(reset_status.as_str(), "Reset skin" | "Deleting active skin..."),
+        "Unexpected reset status: {reset_status}"
+    );
+    let _ = click_label(&mut launcher, &overlay_reset, "Abort")?;
+    assert!(reset_prog.is_cancelled());
+    hold_gate.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Skin update cancelled.");
+    if let Some(Dialog::Skins(s)) = &launcher.dialog {
+        assert!(s.busy_request.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn screenshots_imgur_upload_uses_active_progress_and_suppresses_error_on_abort() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let api_base = format!("http://{}/", listener.local_addr()?);
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+
+    let _server = thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let mut content_len = 0_usize;
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.eq_ignore_ascii_case("Content-Length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+                line.clear();
+            }
+            let mut body = vec![0_u8; content_len];
+            let _ = reader.read_exact(&mut body);
+            let _ = gate_rx.recv_timeout(Duration::from_secs(3));
+            let resp_json =
+                r#"{"data":{"id":"shot1","link":"https://i.imgur.com/shot1.png","deletehash":"dh1"}}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_json.len(),
+                resp_json
+            );
+        }
+    });
+
+    let _env = crate::build_config::EnvVarGuard::set_many(&[
+        ("PRISM_IMGUR_API_URL", Some(api_base.as_str())),
+        ("PRISM_IMGUR_CLIENT_ID", Some("test-imgur-client")),
+    ]);
+    let _http_guard = crate::system::http::test_config_guard();
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let inst = store.create("Screenshots Pack", "", "1.21.1", "grass")?;
+    let shots_dir = inst.game_dir().join("screenshots");
+    fs::create_dir_all(&shots_dir)?;
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 80, 40, 255]))
+        .save(shots_dir.join("2026-01-01_shot.png"))?;
+
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.proxy_type = "None".into();
+    launcher.apply_http_config();
+    launcher.dialog = Some(Dialog::Edit(
+        inst.clone(),
+        EditPage::Screenshots,
+        NotesDraft::load(&launcher.store, &inst),
+    ));
+
+    let screen = vec2(1160.0, 820.0);
+    let run_shell = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, screen)),
+                events,
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        )
+    };
+    let click = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let click_label = |launcher: &mut Launcher, out: &egui::FullOutput, label: &str| -> Result<egui::FullOutput> {
+        let texts = collect_all_texts(out);
+        let (_, rect) = texts
+            .iter()
+            .rfind(|(t, _)| t == label)
+            .cloned()
+            .with_context(|| {
+                let labels: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+                format!("Missing {label}; texts={labels:?}")
+            })?;
+        let pos = rect.center();
+        let _ = run_shell(launcher, vec![egui::Event::PointerMoved(pos), click(pos, true)]);
+        Ok(run_shell(launcher, vec![click(pos, false)]))
+    };
+
+    let _ = run_shell(&mut launcher, vec![]);
+    let out = run_shell(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &out, "2026-01-01_shot")?;
+    let out = run_shell(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &out, "Upload")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let confirm_out = run_shell(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &confirm_out, "Yes")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let progress_overlay = run_shell(&mut launcher, vec![]);
+
+    assert!(launcher.editor_page_state.screenshots_upload_active);
+    let prog = Arc::clone(
+        &launcher
+            .active_progress
+            .as_ref()
+            .context("Imgur upload must attach active_progress")?
+            .progress,
+    );
+    assert_eq!(prog.snapshot().status, "Uploading screenshot...");
+    assert!(prog.snapshot().show_abort);
+    find_label_recursive(&progress_overlay, "Uploading screenshot...")?;
+    find_label_recursive(&progress_overlay, "Abort")?;
+
+    // Happy path finishes and presents UploadResult modal.
+    let _ = gate_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(!launcher.editor_page_state.screenshots_upload_active);
+    assert!(launcher.editor_page_state.screenshots_page.has_modal());
+    let _ = run_shell(&mut launcher, vec![]);
+    let res_out = run_shell(&mut launcher, vec![]);
+    assert!(
+        collect_all_texts(&res_out)
+            .iter()
+            .any(|(t, _)| t.contains("Upload finished")),
+        "Expected Upload finished modal title"
+    );
+    find_label_recursive(&res_out, "Copy URL")?;
+    let _ = click_label(&mut launcher, &res_out, "OK")?;
+    assert!(!launcher.editor_page_state.screenshots_page.has_modal());
+
+    // Abort path suppresses Failed to upload screenshots! modal and sets flash.
+    let out = run_shell(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &out, "Upload")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let confirm_out2 = run_shell(&mut launcher, vec![]);
+    let _ = click_label(&mut launcher, &confirm_out2, "Yes")?;
+    let _ = run_shell(&mut launcher, vec![]);
+    let abort_overlay = run_shell(&mut launcher, vec![]);
+    let abort_prog = Arc::clone(&launcher.active_progress.as_ref().unwrap().progress);
+    let _ = click_label(&mut launcher, &abort_overlay, "Abort")?;
+    assert!(abort_prog.is_cancelled());
+    let _ = gate_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(!launcher.editor_page_state.screenshots_upload_active);
+    assert!(!launcher.editor_page_state.screenshots_page.has_modal());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Screenshot upload cancelled.");
+    Ok(())
+}
+
+#[test]
+fn worlds_tab_guards_drops_under_modals_and_uses_active_progress_for_import_and_copy() -> Result<()> {
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().join("store"))?;
+    let inst = store.create("Worlds Flow Pack", "", "1.21.1", "grass")?;
+    let saves_dir = inst.game_dir().join("saves");
+    let origin = saves_dir.join("Origin");
+    fs::create_dir_all(&origin)?;
+    fs::write(origin.join("level.dat"), b"placeholder")?;
+
+    let zip_path = root.path().join("packed.zip");
+    {
+        let mut zw = ZipWriter::new(fs::File::create(&zip_path)?);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("wrapper/PackedWorld/level.dat", opts)?;
+        zw.write_all(b"packed")?;
+        zw.finish()?;
+    }
+
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    launcher.preferences.detach_dialogs = false;
+    launcher.world_join_support.insert(inst.version.clone(), Request::Ready(false));
+    launcher.dialog = Some(Dialog::Edit(
+        inst.clone(),
+        EditPage::Worlds,
+        NotesDraft::load(&launcher.store, &inst),
+    ));
+
+    let screen = vec2(1160.0, 820.0);
+    let run_shell = |launcher: &mut Launcher, events: Vec<egui::Event>, dropped_files: Vec<egui::DroppedFile>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, screen)),
+                events,
+                dropped_files,
+                ..Default::default()
+            },
+            |ctx| launcher.update_shell(ctx),
+        )
+    };
+    let click = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let click_label = |launcher: &mut Launcher, out: &egui::FullOutput, label: &str| -> Result<egui::FullOutput> {
+        let texts = collect_all_texts(out);
+        let (_, rect) = texts
+            .iter()
+            .rfind(|(t, _)| t == label)
+            .cloned()
+            .with_context(|| {
+                let labels: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+                format!("Missing {label}; texts={labels:?}")
+            })?;
+        let pos = rect.center();
+        let _ = run_shell(launcher, vec![egui::Event::PointerMoved(pos), click(pos, true)], vec![]);
+        let _ = run_shell(launcher, vec![click(pos, false)], vec![]);
+        Ok(run_shell(launcher, vec![], vec![]))
+    };
+
+    // 1. Open Copy InputName modal -> dropped .zip must be IGNORED while worlds_page.has_modal().
+    let _ = run_shell(&mut launcher, vec![], vec![]);
+    let out = run_shell(&mut launcher, vec![], vec![]);
+    let out = click_label(&mut launcher, &out, "Origin")?;
+    let modal_out = click_label(&mut launcher, &out, "Copy")?;
+    assert!(launcher.editor_page_state.worlds_page.has_modal());
+
+    let _ = run_shell(
+        &mut launcher,
+        vec![],
+        vec![egui::DroppedFile {
+            path: Some(zip_path.clone()),
+            ..Default::default()
+        }],
+    );
+    assert!(launcher.active_progress.is_none());
+    assert!(!saves_dir.join("PackedWorld").exists());
+
+    let _ = click_label(&mut launcher, &modal_out, "Cancel")?;
+    assert!(!launcher.editor_page_state.worlds_page.has_modal());
+
+    // 2. Dropped .zip must be IGNORED when active_progress disables the Worlds tab (!ui.is_enabled()).
+    let _busy_prog = launcher.begin_active_progress(&ctx, "Please wait...", "Other work");
+    let _ = run_shell(
+        &mut launcher,
+        vec![],
+        vec![egui::DroppedFile {
+            path: Some(zip_path.clone()),
+            ..Default::default()
+        }],
+    );
+    assert_eq!(
+        launcher.active_progress.as_ref().unwrap().progress.snapshot().status,
+        "Other work"
+    );
+    assert!(!saves_dir.join("PackedWorld").exists());
+    launcher.clear_active_progress();
+    let _ = run_shell(&mut launcher, vec![], vec![]);
+
+    // 3. Dropped .zip when enabled & modal-free attaches active_progress ("Importing world...") and refreshes worlds.
+    let _ = run_shell(
+        &mut launcher,
+        vec![],
+        vec![egui::DroppedFile {
+            path: Some(zip_path),
+            ..Default::default()
+        }],
+    );
+    assert!(launcher.active_progress.is_some());
+    assert_eq!(
+        launcher.active_progress.as_ref().unwrap().progress.snapshot().status,
+        "Importing world..."
+    );
+    assert!(launcher.active_progress.as_ref().unwrap().progress.snapshot().show_abort);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Imported world 'PackedWorld'.");
+    assert!(saves_dir.join("PackedWorld").is_dir());
+    let after_import_out = run_shell(&mut launcher, vec![], vec![]);
+    find_label_recursive(&after_import_out, "PackedWorld")?;
+
+    let click_label_2 = |launcher: &mut Launcher, out: &egui::FullOutput, label: &str| -> Result<egui::FullOutput> {
+        let texts = collect_all_texts(out);
+        let (_, rect) = texts
+            .iter()
+            .rfind(|(t, _)| t == label)
+            .cloned()
+            .with_context(|| {
+                let labels: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+                format!("Missing {label}; texts={labels:?}")
+            })?;
+        let pos = rect.center();
+        let _ = run_shell(launcher, vec![egui::Event::PointerMoved(pos), click(pos, true)], vec![]);
+        Ok(run_shell(launcher, vec![click(pos, false)], vec![]))
+    };
+
+    // 4. Copy world OK runs in background under active_progress ("Copying world...") and refreshes worlds.
+    let out = click_label(&mut launcher, &after_import_out, "Origin")?;
+    let _ = click_label(&mut launcher, &out, "Copy")?;
+    let _ = run_shell(&mut launcher, vec![], vec![]);
+    let copy_modal_out = run_shell(
+        &mut launcher,
+        vec![
+            egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+            egui::Event::Text("DupeWorld".into()),
+        ],
+        vec![],
+    );
+    let copy_prog_out = click_label_2(&mut launcher, &copy_modal_out, "OK")?;
+    assert!(launcher.active_progress.is_some());
+    assert_eq!(
+        launcher.active_progress.as_ref().unwrap().progress.snapshot().status,
+        "Copying world..."
+    );
+    find_label_recursive(&copy_prog_out, "Abort")?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Copied world 'DupeWorld'.");
+    assert!(saves_dir.join("DupeWorld").is_dir());
+    let after_copy_out = run_shell(&mut launcher, vec![], vec![]);
+    find_label_recursive(&after_copy_out, "DupeWorld")?;
+
+    // 5. Aborted Event::WorldTaskFinished clears active_progress and suppresses error modal.
+    let abort_prog = launcher.begin_active_progress(&ctx, "Please wait...", "Copying world...");
+    abort_prog.abort();
+    let _ = launcher.tx.send(Event::WorldTaskFinished {
+        saves_dir: saves_dir.clone(),
+        kind: WorldTaskKind::Copy,
+        imported: Vec::new(),
+        errors: vec!["World copy cancelled".into()],
+        aborted: true,
+    });
+    launcher.events(&ctx);
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "World operation cancelled.");
+
+    // 6. Partially-committed multi-zip abort invalidates worlds_page + cache and flashes summary.
+    let partial_prog = launcher.begin_active_progress(&ctx, "Please wait...", "Importing worlds...");
+    partial_prog.abort();
+    let _ = launcher.tx.send(Event::WorldTaskFinished {
+        saves_dir: saves_dir.clone(),
+        kind: WorldTaskKind::Import,
+        imported: vec![saves_dir.join("PackedWorld")],
+        errors: Vec::new(),
+        aborted: true,
+    });
+    launcher.events(&ctx);
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.error.is_none());
+    assert_eq!(launcher.flash, "Imported 1 world(s); remaining import cancelled.");
+    assert!(
+        launcher
+            .editor_tab_caches
+            .worlds
+            .get(&saves_dir)
+            .is_some_and(|tab| tab.dirty)
+    );
+    Ok(())
+}
+

@@ -363,14 +363,18 @@ impl AtlReview {
             });
         let busy = matches!(self.manual, Request::Loading(_));
         let initial = matches!(self.manual, Request::Idle);
-        let mut files = ui.input(|input| {
-            input
-                .raw
-                .dropped_files
-                .iter()
-                .filter_map(|file| file.path.clone())
-                .collect::<Vec<_>>()
-        });
+        let mut files = if ui.is_enabled() {
+            ui.input(|input| {
+                input
+                    .raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|file| file.path.clone())
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            Vec::new()
+        };
         if ui
             .add_enabled(!busy, egui::Button::new("Select Files…"))
             .clicked()

@@ -12,7 +12,7 @@ use super::skin_preview::SkinPreviewRenderer;
 use super::widgets::{dialog_escape, prism_checkbox, prism_radio, settings_group_box};
 use super::{
     Artwork, MessageBoxIcon, MessageBoxResult, MessageBoxSpec, MessageBoxState, MessageButton,
-    show_embedded_message_modal,
+    show_embedded_message_modal_with_enabled,
 };
 use crate::skins::list::{CapeOption, SkinList};
 use crate::skins::model::{SkinArmModel, generate_cape_preview};
@@ -98,6 +98,16 @@ pub(super) struct SkinManageState {
 }
 
 impl SkinManageState {
+    #[cfg(test)]
+    pub(in crate::ui) fn has_sub_modal(&self) -> bool {
+        self.sub_modal.is_some()
+    }
+
+    pub(super) fn clear_busy_request(&mut self) {
+        self.busy_request = None;
+        self.pending_sync_gallery_name = None;
+    }
+
     pub(super) fn open(
         skins_dir: PathBuf,
         account: Option<&Account>,
@@ -871,7 +881,11 @@ impl SkinManageState {
                                             ui.scroll_to_rect(rect, None);
                                             self.scroll_to_selection = false;
                                         }
-                                        if resp.has_focus() {
+                                        if ui.is_enabled()
+                                            && !busy
+                                            && self.sub_modal.is_none()
+                                            && resp.has_focus()
+                                        {
                                             ui.memory_mut(|m| {
                                                 m.set_focus_lock_filter(
                                                     id,
@@ -944,20 +958,24 @@ impl SkinManageState {
                     });
 
                 // Drag & drop local PNGs onto list view
-                let dropped = ui.input_mut(|input| {
-                    if input
-                        .pointer
-                        .hover_pos()
-                        .is_some_and(|p| scroll.inner_rect.contains(p))
-                    {
-                        std::mem::take(&mut input.raw.dropped_files)
-                            .into_iter()
-                            .filter_map(|item| item.path)
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    }
-                });
+                let dropped = if ui.is_enabled() && !busy && self.sub_modal.is_none() {
+                    ui.input_mut(|input| {
+                        if input
+                            .pointer
+                            .hover_pos()
+                            .is_some_and(|p| scroll.inner_rect.contains(p))
+                        {
+                            std::mem::take(&mut input.raw.dropped_files)
+                                .into_iter()
+                                .filter_map(|item| item.path)
+                                .collect::<Vec<_>>()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                } else {
+                    Vec::new()
+                };
                 if !dropped.is_empty() && !busy {
                     let mut last_added = None;
                     for path in dropped {
@@ -978,14 +996,15 @@ impl SkinManageState {
                 }
 
                 // Keyboard F2 / Delete shortcuts on skin grid when sub-modal & text inputs are idle
-                if self.sub_modal.is_none()
+                if ui.is_enabled()
+                    && self.sub_modal.is_none()
                     && !busy
                     && !ctx.wants_keyboard_input()
                     && let Some(sel) = self.selected_key.clone()
                     && sel != VIRTUAL_ACTIVE_SKIN_KEY
                 {
                     if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
-                        rename_requested = Some(sel.clone());
+                        rename_requested = Some(sel);
                     } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
                         delete_requested = Some(sel);
                     }
@@ -1125,10 +1144,6 @@ impl SkinManageState {
                     }
                 }
 
-                if let Some((_, status_msg)) = &self.busy_request {
-                    ui.spinner().on_hover_text(status_msg);
-                }
-
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if cfg!(target_os = "macos") {
@@ -1169,6 +1184,7 @@ impl SkinManageState {
         let Some(mut modal_state) = self.sub_modal.take() else {
             return;
         };
+        let parent_enabled = ui.is_enabled();
         let mut keep = true;
         match &mut modal_state {
             SkinSubModal::Rename {
@@ -1176,23 +1192,36 @@ impl SkinManageState {
                 draft,
                 focus,
             } => {
-                let resp = egui::Modal::new(egui::Id::new("skin_rename_modal")).show(ui.ctx(), |ui| {
+                let modal_id = egui::Id::new("skin_rename_modal");
+                let resp = super::widgets::show_modal_with_enabled(
+                    ui.ctx(),
+                    modal_id,
+                    egui::Modal::default_area(modal_id).interactable(parent_enabled),
+                    None,
+                    None,
+                    parent_enabled,
+                    |ui| {
+                    if !parent_enabled {
+                        ui.disable();
+                    }
                     ui.set_width(320.0);
                     ui.heading("Rename Skin");
                     ui.add_space(4.0);
                     let edit = ui.add(
                         egui::TextEdit::singleline(draft).desired_width(ui.available_width()),
                     );
-                    if *focus && !ui.is_sizing_pass() {
+                    if parent_enabled && *focus && !ui.is_sizing_pass() {
                         edit.request_focus();
                         *focus = false;
                     }
-                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let enter = parent_enabled
+                        && edit.lost_focus()
+                        && ui.input(|i| i.key_pressed(Key::Enter));
                     ui.add_space(8.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let cancel = ui.button("Cancel").clicked();
                         let ok = ui.button("OK").clicked() || enter;
-                        if ok {
+                        if parent_enabled && ok {
                             match self.list.rename_skin(original_name, draft) {
                                 Ok(new_name) => {
                                     if self.selected_key.as_deref() == Some(original_name.as_str()) {
@@ -1214,12 +1243,12 @@ impl SkinManageState {
                                     keep = false;
                                 }
                             }
-                        } else if cancel {
+                        } else if parent_enabled && cancel {
                             keep = false;
                         }
                     });
                 });
-                if keep && dialog_escape(ui.ctx(), &resp) {
+                if keep && parent_enabled && dialog_escape(ui.ctx(), &resp) {
                     keep = false;
                 }
             }
@@ -1231,7 +1260,14 @@ impl SkinManageState {
                 )
                 .with_buttons([MessageButton::yes(), MessageButton::no()])
                 .with_default("no");
-                match show_embedded_message_modal(ui.ctx(), artwork, root, &spec, msg_state) {
+                match show_embedded_message_modal_with_enabled(
+                    ui.ctx(),
+                    artwork,
+                    root,
+                    &spec,
+                    msg_state,
+                    parent_enabled,
+                ) {
                     MessageBoxResult::Pending => {}
                     MessageBoxResult::Triggered("yes") => {
                         let idx = self.list.index_of(name);
@@ -1272,8 +1308,14 @@ impl SkinManageState {
                 let spec = MessageBoxSpec::new(id, *title, *icon, body.as_str())
                     .with_buttons([MessageButton::ok()])
                     .with_default("ok");
-                if show_embedded_message_modal(ui.ctx(), artwork, root, &spec, state)
-                    != MessageBoxResult::Pending
+                if show_embedded_message_modal_with_enabled(
+                    ui.ctx(),
+                    artwork,
+                    root,
+                    &spec,
+                    state,
+                    parent_enabled,
+                ) != MessageBoxResult::Pending
                 {
                     keep = false;
                 }
@@ -1344,7 +1386,7 @@ fn draw_skin_cell(
 }
 
 fn grid_arrow_target(ui: &mut Ui, current: usize, columns: usize, total: usize) -> Option<usize> {
-    if total == 0 {
+    if !ui.is_enabled() || total == 0 {
         return None;
     }
     let last = total - 1;

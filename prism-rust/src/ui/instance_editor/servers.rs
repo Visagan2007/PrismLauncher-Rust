@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
@@ -8,10 +9,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Align, Color32, Context, Layout, Sense, Ui, pos2, vec2};
 
+use super::browser_ui::IconCache;
 use super::widgets;
 use super::{
     EDITOR_REPAINT_INTERVAL, Event, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
-    MessageButton, show_embedded_message_modal,
+    MessageButton, show_embedded_message_modal_with_enabled,
 };
 use crate::instances::{
     Instance,
@@ -40,7 +42,7 @@ pub(in crate::ui) struct ServersPageState {
     selection_anchor: Option<usize>,
     current_row: Option<usize>,
     dirty_since: Option<Instant>,
-    icon_cache: HashMap<String, Option<egui::TextureHandle>>,
+    icon_cache: IconCache<String, Option<egui::TextureHandle>>,
     ping_request_id: u64,
     ping_cancel: Option<ServerPingBatch>,
     address_changed: bool,
@@ -269,34 +271,6 @@ impl Launcher {
             },
         ];
 
-        // Decode & cache base64 server favicons
-        for server in &self.editor_page_state.servers_page.file.servers {
-            if let Some(icon_b64) = &server.icon
-                && !self
-                    .editor_page_state
-                    .servers_page
-                    .icon_cache
-                    .contains_key(icon_b64)
-            {
-                let tex = decode_server_icon(icon_b64)
-                    .and_then(|png| image::load_from_memory(&png).ok())
-                    .map(|img| {
-                        let rgba = img.into_rgba8();
-                        let size = [rgba.width() as usize, rgba.height() as usize];
-                        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                        ui.ctx().load_texture(
-                            format!("server_icon:{:x}", quick_hash(icon_b64)),
-                            color,
-                            egui::TextureOptions::LINEAR,
-                        )
-                    });
-                self.editor_page_state
-                    .servers_page
-                    .icon_cache
-                    .insert(icon_b64.clone(), tex);
-            }
-        }
-
         let state = &self.editor_page_state.servers_page;
         let count = state.file.servers.len();
         let selected_row = state.single_selection();
@@ -327,7 +301,7 @@ impl Launcher {
                     ui.colored_label(ui.visuals().error_fg_color, err);
                 }
                 let row_h = 70.0_f32;
-                let state = &self.editor_page_state.servers_page;
+                let state = &mut self.editor_page_state.servers_page;
                 widgets::data_table_frame(
                     ui,
                     widgets::DataTableSpec {
@@ -397,19 +371,21 @@ impl Launcher {
                             pos2(name_rect.left() + 4.0, name_rect.top() + 3.0),
                             vec2(64.0, 64.0),
                         );
-                        let tex = server
-                            .icon
-                            .as_ref()
-                            .and_then(|key| state.icon_cache.get(key))
-                            .and_then(|opt| opt.as_ref())
-                            .or(fallback_icon.as_ref());
-                        if let Some(t) = tex {
-                            ui.painter().image(
-                                t.id(),
-                                icon_rect,
-                                egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
+                        if ui.is_rect_visible(icon_rect) && !ui.is_sizing_pass() {
+                            let tex = server.icon.as_deref().and_then(|key| {
+                                if !state.icon_cache.contains_key(key) {
+                                    state.icon_cache.insert(key.to_owned(), load_server_texture(ui.ctx(), key));
+                                }
+                                state.icon_cache.get(key).and_then(Option::as_ref)
+                            }).or(fallback_icon.as_ref());
+                            if let Some(t) = tex {
+                                ui.painter().image(
+                                    t.id(),
+                                    icon_rect,
+                                    egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
                         }
                         let text_left = icon_rect.right() + 8.0;
                         let name_clip = egui::Rect::from_min_max(
@@ -587,12 +563,13 @@ impl Launcher {
             let spec = MessageBoxSpec::warning("servers_confirm_remove", "Confirm Removal", body)
                 .with_buttons([MessageButton::yes(), MessageButton::no()])
                 .with_default("no");
-            match show_embedded_message_modal(
+            match show_embedded_message_modal_with_enabled(
                 ui.ctx(),
                 &mut self.artwork,
                 &self.store.root,
                 &spec,
                 &mut msg_state,
+                ui.is_enabled(),
             ) {
                 MessageBoxResult::Pending => {
                     state.confirm_remove = Some((rows, target, msg_state));
@@ -671,6 +648,28 @@ fn paint_server_cell(ui: &Ui, min: egui::Pos2, w: f32, h: f32, text: &str, color
     );
 }
 
+fn load_server_texture(ctx: &Context, key: &str) -> Option<egui::TextureHandle> {
+    let bytes = decode_server_icon(key)?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    let image = if image.width() > 64 || image.height() > 64 {
+        image.thumbnail(64, 64)
+    } else {
+        image
+    };
+    let rgba = image.into_rgba8();
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    );
+    Some(ctx.load_texture(format!("server_icon:{:x}", quick_hash(key)), color, egui::TextureOptions::LINEAR))
+}
+
 fn quick_hash(s: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325_u64;
     for b in s.as_bytes() {
@@ -683,6 +682,40 @@ fn quick_hash(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_editor_only_decodes_icons_for_visible_rows() -> anyhow::Result<()> {
+        use base64::Engine;
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_owned())?;
+        let instance = store.create("Servers", "", "1.21.1", "grass")?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let state = &mut launcher.editor_page_state.servers_page;
+        state.loaded_path = Some(instance.checked_game_dir()?.join("servers.dat"));
+        for i in 0..32 {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(64, 64,
+                image::Rgba([i, 0, 0, 255])))
+                .write_to(&mut cursor, image::ImageFormat::Png)?;
+            let mut server = ServerEntry::new(format!("Server {i}"), "example.invalid");
+            server.icon = Some(base64::engine::general_purpose::STANDARD.encode(cursor.into_inner()));
+            state.file.servers.push(server);
+        }
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 720.0))),
+            ..Default::default()
+        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
+            launcher.editor_servers_tab(ui, &instance, 980.0, 680.0, false);
+        }); });
+        let state = &launcher.editor_page_state.servers_page;
+        assert!((1..=12).contains(&state.icon_cache.len()));
+        let first = state.file.servers[0].icon.as_deref().unwrap();
+        let last = state.file.servers.last().unwrap().icon.as_deref().unwrap();
+        assert!(matches!(state.icon_cache.peek(first), Some(Some(_))));
+        assert!(!state.icon_cache.contains_key(last));
+        Ok(())
+    }
 
     #[test]
     fn selection_ranges_and_toggle_preserve_other_rows() {

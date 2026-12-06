@@ -6,7 +6,11 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
+
+use crate::system::progress::{TaskProgress, TaskStepHandle, human_readable_file_size};
 
 mod nbt;
 
@@ -474,8 +478,35 @@ pub fn rename_world(world_path: &Path, new_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Result of importing one or more world archives into `saves_dir`.
+#[derive(Debug, Clone, Default)]
+pub struct WorldImportBatchResult {
+    pub imported: Vec<PathBuf>,
+    pub errors: Vec<String>,
+    pub aborted: bool,
+}
+
+fn check_world_cancelled(progress: Option<&Arc<TaskProgress>>, op_label: &str) -> Result<()> {
+    ensure!(
+        !progress.is_some_and(|p| p.is_cancelled()),
+        "{op_label} cancelled"
+    );
+    Ok(())
+}
+
 /// Copies a world into a new uniquely named sibling folder and updates its `LevelName`.
+#[cfg(test)]
 pub fn copy_world_with_name(world_path: &Path, new_name: &str) -> Result<PathBuf> {
+    copy_world_with_name_with_progress(world_path, new_name, None)
+}
+
+/// Copies a world into a new uniquely named sibling folder with progress reporting and cancellation.
+pub fn copy_world_with_name_with_progress(
+    world_path: &Path,
+    new_name: &str,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<PathBuf> {
+    check_world_cancelled(progress, "World copy")?;
     let trimmed = new_name.trim();
     ensure!(!trimmed.is_empty(), "World name cannot be empty");
     let root_meta = fs::symlink_metadata(world_path)?;
@@ -488,26 +519,202 @@ pub fn copy_world_with_name(world_path: &Path, new_name: &str) -> Result<PathBuf
         .parent()
         .context("World path has no parent directory")?;
     let base_folder = sanitize_world_folder_name(trimmed);
+
+    if let Some(p) = progress {
+        p.set_multi_step(false);
+        p.set_status("Copying world...");
+        p.set_details(trimmed);
+        p.set_progress(0, None);
+    }
+
+    let (total_files, total_bytes) = scan_copy_totals(world_path, progress)?;
+    check_world_cancelled(progress, "World copy")?;
+    if let Some(p) = progress {
+        if total_bytes > 0 {
+            p.set_progress(0, Some(total_bytes));
+        } else {
+            p.set_progress(0, Some(total_files.max(1)));
+        }
+    }
+
+    const COPY_CHUNK_SIZE: usize = 64 * 1024;
     let staging = tempfile::Builder::new()
         .prefix(".copy-world-")
         .tempdir_in(parent)?;
-    copy_dir_contents(world_path, staging.path())?;
+    let mut state = CopyProgressState {
+        progress,
+        label: trimmed,
+        total_bytes,
+        total_files,
+        copied_bytes: 0,
+        files_done: 0,
+        last_details: Instant::now(),
+        buf: vec![0_u8; COPY_CHUNK_SIZE],
+    };
+    copy_dir_contents_with_progress(world_path, staging.path(), &mut state)?;
+    check_world_cancelled(progress, "World copy")?;
     let dest = allocate_world_dir(parent, &base_folder, staging)?;
     if dest.join("level.dat").is_file() {
         let _ = rename_world(&dest, trimmed);
+    }
+    if let Some(p) = progress {
+        if total_bytes > 0 {
+            p.set_progress(
+                state.copied_bytes,
+                Some(state.total_bytes.max(state.copied_bytes)),
+            );
+        } else {
+            let total = total_files.max(1);
+            p.set_progress(total, Some(total));
+        }
+        p.set_details(trimmed);
     }
     Ok(dest)
 }
 
 /// Extracts a zipped Minecraft world into `saves_dir`, finding the shallowest directory containing `level.dat`.
+#[cfg(test)]
 pub fn install_world_zip(saves_dir: &Path, zip_path: &Path) -> Result<PathBuf> {
+    install_world_zip_with_progress(saves_dir, zip_path, None)
+}
+
+/// Extracts a zipped Minecraft world into `saves_dir` with progress reporting and cancellation.
+pub fn install_world_zip_with_progress(
+    saves_dir: &Path,
+    zip_path: &Path,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<PathBuf> {
+    install_world_zip_with_step(saves_dir, zip_path, progress, None)
+}
+
+/// Imports one or more world zip archives into `saves_dir` with single- or multi-step progress.
+pub fn install_world_zips_with_progress(
+    saves_dir: &Path,
+    zip_paths: &[PathBuf],
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<WorldImportBatchResult> {
+    if progress.is_some_and(|p| p.is_cancelled()) {
+        return Ok(WorldImportBatchResult {
+            aborted: true,
+            ..Default::default()
+        });
+    }
+    if zip_paths.is_empty() {
+        return Ok(WorldImportBatchResult::default());
+    }
+    if let [single] = zip_paths {
+        return match install_world_zip_with_step(saves_dir, single, progress, None) {
+            Ok(dest) => Ok(WorldImportBatchResult {
+                imported: vec![dest],
+                errors: Vec::new(),
+                aborted: false,
+            }),
+            Err(err) => {
+                if progress.is_some_and(|p| p.is_cancelled()) {
+                    Ok(WorldImportBatchResult {
+                        aborted: true,
+                        ..Default::default()
+                    })
+                } else {
+                    Ok(WorldImportBatchResult {
+                        imported: Vec::new(),
+                        errors: vec![format!("{err:#}")],
+                        aborted: false,
+                    })
+                }
+            }
+        };
+    }
+
+    let total = zip_paths.len() as u64;
+    if let Some(p) = progress {
+        p.set_multi_step(true);
+        p.set_status("Importing worlds...");
+        p.set_progress(0, Some(total));
+        p.set_details(format!("0 out of {total} complete"));
+    }
+
+    let mut result = WorldImportBatchResult::default();
+    for (idx, zip_path) in zip_paths.iter().enumerate() {
+        if progress.is_some_and(|p| p.is_cancelled()) {
+            result.aborted = true;
+            break;
+        }
+        let zip_name = zip_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("world.zip");
+        let step = progress.map(|p| p.begin_step(format!("Importing {zip_name}")));
+        match install_world_zip_with_step(saves_dir, zip_path, progress, step.as_ref()) {
+            Ok(dest) => {
+                if let Some(s) = step {
+                    s.finish_ok();
+                }
+                result.imported.push(dest);
+            }
+            Err(err) => {
+                if let Some(s) = step {
+                    s.finish_err();
+                }
+                if progress.is_some_and(|p| p.is_cancelled()) {
+                    result.aborted = true;
+                    break;
+                }
+                result.errors.push(format!("{zip_name}: {err:#}"));
+            }
+        }
+        let done = (idx + 1) as u64;
+        if let Some(p) = progress {
+            p.set_progress(done, Some(total));
+            p.set_details(format!("{done} out of {total} complete"));
+        }
+    }
+    Ok(result)
+}
+
+fn normalized_zip_subpath(rel: &Path, prefix: &str) -> Option<String> {
+    let norm = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(p) => Some(p.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    let subpath = norm.strip_prefix(prefix)?;
+    (!subpath.is_empty()).then(|| subpath.to_owned())
+}
+
+fn install_world_zip_with_step(
+    saves_dir: &Path,
+    zip_path: &Path,
+    progress: Option<&Arc<TaskProgress>>,
+    step: Option<&TaskStepHandle>,
+) -> Result<PathBuf> {
     const MAX_WORLD_ZIP_BYTES: u64 = 1024 * 1024 * 1024;
+    const CHUNK_SIZE: usize = 64 * 1024;
+
+    check_world_cancelled(progress, "World import")?;
+    let zip_name = zip_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("world.zip");
+    if step.is_none()
+        && let Some(p) = progress
+    {
+        p.set_multi_step(false);
+        p.set_status("Importing world...");
+        p.set_details(zip_name);
+        p.set_progress(0, None);
+    }
+
     fs::create_dir_all(saves_dir).context("Create saves directory")?;
     let file = File::open(zip_path).with_context(|| format!("Open {}", zip_path.display()))?;
     let mut archive = zip::ZipArchive::new(file).context("Read world zip archive")?;
 
     let mut level_prefix: Option<(usize, String)> = None;
     for i in 0..archive.len() {
+        check_world_cancelled(progress, "World import")?;
         let entry = archive.by_index(i)?;
         if entry.is_dir() {
             continue;
@@ -539,7 +746,8 @@ pub fn install_world_zip(saves_dir: &Path, zip_path: &Path) -> Result<PathBuf> {
         }
     }
 
-    let (_, prefix) = level_prefix.context("Selected archive does not contain a Minecraft world (level.dat)")?;
+    let (_, prefix) =
+        level_prefix.context("Selected archive does not contain a Minecraft world (level.dat)")?;
     let fallback_stem = zip_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -552,30 +760,51 @@ pub fn install_world_zip(saves_dir: &Path, zip_path: &Path) -> Result<PathBuf> {
         .unwrap_or(fallback_stem);
     let folder_base = sanitize_world_folder_name(desired_folder);
 
+    let mut total_bytes = 0_u64;
+    let mut total_files = 0_u64;
+    for i in 0..archive.len() {
+        check_world_cancelled(progress, "World import")?;
+        let entry = archive.by_index(i)?;
+        if entry.is_symlink() || entry.is_dir() {
+            continue;
+        }
+        let rel = safe_zip_entry_path(entry.name())?;
+        if normalized_zip_subpath(&rel, &prefix).is_some() {
+            total_files += 1;
+            total_bytes = total_bytes.saturating_add(entry.size());
+        }
+    }
+
+    let init_total = if total_bytes > 0 {
+        total_bytes
+    } else {
+        total_files.max(1)
+    };
+    if let Some(s) = step {
+        s.set_progress(0, Some(init_total));
+    } else if let Some(p) = progress {
+        p.set_progress(0, Some(init_total));
+    }
+
     let staging = tempfile::Builder::new()
         .prefix(".import-world-")
         .tempdir_in(saves_dir)?;
     let mut total_written: u64 = 0;
+    let mut files_done: u64 = 0;
+    let mut buf = [0_u8; CHUNK_SIZE];
+    let started_at = Instant::now();
+    let mut last_details = Instant::now();
+
     for i in 0..archive.len() {
-        let entry = archive.by_index(i)?;
+        check_world_cancelled(progress, "World import")?;
+        let mut entry = archive.by_index(i)?;
         if entry.is_symlink() {
             continue;
         }
         let rel = safe_zip_entry_path(entry.name())?;
-        let norm = rel
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(p) => Some(p.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("/");
-        let Some(subpath) = norm.strip_prefix(&prefix) else {
+        let Some(subpath) = normalized_zip_subpath(&rel, &prefix) else {
             continue;
         };
-        if subpath.is_empty() {
-            continue;
-        }
         let target = staging.path().join(subpath);
         if entry.is_dir() {
             fs::create_dir_all(&target)?;
@@ -584,14 +813,82 @@ pub fn install_world_zip(saves_dir: &Path, zip_path: &Path) -> Result<PathBuf> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let remaining = MAX_WORLD_ZIP_BYTES.saturating_sub(total_written);
         let mut out = File::create(&target)?;
-        let copied = io::copy(&mut entry.take(remaining + 1), &mut out)?;
-        ensure!(copied <= remaining, "World archive exceeds 1 GiB uncompressed limit");
-        total_written += copied;
+        loop {
+            check_world_cancelled(progress, "World import")?;
+            let read = match entry.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            };
+            let next_total = total_written
+                .checked_add(read as u64)
+                .filter(|&sum| sum <= MAX_WORLD_ZIP_BYTES)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("World archive exceeds 1 GiB uncompressed limit")
+                })?;
+            out.write_all(&buf[..read])?;
+            total_written = next_total;
+
+            if total_bytes > 0 {
+                let effective_total = total_bytes.max(total_written);
+                if let Some(s) = step {
+                    s.record_transfer_progress(
+                        total_written,
+                        Some(effective_total),
+                        started_at.elapsed(),
+                    );
+                } else if let Some(p) = progress {
+                    p.set_progress(total_written, Some(effective_total));
+                    if total_written >= effective_total
+                        || last_details.elapsed() >= Duration::from_millis(50)
+                    {
+                        last_details = Instant::now();
+                        p.set_details(format!(
+                            "{zip_name} ({} / {})",
+                            human_readable_file_size(total_written as f64, 2),
+                            human_readable_file_size(effective_total as f64, 2),
+                        ));
+                    }
+                }
+            }
+        }
+        files_done += 1;
+        if total_bytes == 0 {
+            let effective_files = total_files.max(1);
+            if let Some(s) = step {
+                s.set_progress(files_done, Some(effective_files));
+            } else if let Some(p) = progress {
+                p.set_progress(files_done, Some(effective_files));
+            }
+        }
     }
 
-    allocate_world_dir(saves_dir, &folder_base, staging)
+    check_world_cancelled(progress, "World import")?;
+    let dest = allocate_world_dir(saves_dir, &folder_base, staging)?;
+    if let Some(s) = step {
+        if total_bytes > 0 {
+            s.record_transfer_progress(
+                total_written,
+                Some(total_bytes.max(total_written)),
+                started_at.elapsed(),
+            );
+        } else {
+            let effective_files = total_files.max(1);
+            s.set_progress(effective_files, Some(effective_files));
+        }
+    } else if let Some(p) = progress {
+        if total_bytes > 0 {
+            let effective_total = total_bytes.max(total_written);
+            p.set_progress(total_written, Some(effective_total));
+        } else {
+            let effective_files = total_files.max(1);
+            p.set_progress(effective_files, Some(effective_files));
+        }
+        p.set_details(zip_name);
+    }
+    Ok(dest)
 }
 
 /// Sends a world directory to Trash when supported, falling back to direct removal.
@@ -690,8 +987,49 @@ fn allocate_world_dir(
     );
 }
 
-fn copy_dir_contents(src: &Path, dst: &Path) -> Result<()> {
+struct CopyProgressState<'a> {
+    progress: Option<&'a Arc<TaskProgress>>,
+    label: &'a str,
+    total_bytes: u64,
+    total_files: u64,
+    copied_bytes: u64,
+    files_done: u64,
+    last_details: Instant,
+    buf: Vec<u8>,
+}
+
+fn scan_copy_totals(src: &Path, progress: Option<&Arc<TaskProgress>>) -> Result<(u64, u64)> {
+    let mut total_files = 0_u64;
+    let mut total_bytes = 0_u64;
+    let mut pending = vec![src.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        check_world_cancelled(progress, "World copy")?;
+        for entry in fs::read_dir(&dir)? {
+            check_world_cancelled(progress, "World copy")?;
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if !is_plain_entry(&metadata) {
+                continue;
+            }
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() {
+                total_files += 1;
+                total_bytes = total_bytes.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok((total_files, total_bytes))
+}
+
+fn copy_dir_contents_with_progress(
+    src: &Path,
+    dst: &Path,
+    state: &mut CopyProgressState<'_>,
+) -> Result<()> {
     for entry in fs::read_dir(src)? {
+        check_world_cancelled(state.progress, "World copy")?;
         let entry = entry?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)?;
@@ -701,14 +1039,47 @@ fn copy_dir_contents(src: &Path, dst: &Path) -> Result<()> {
         let target = dst.join(entry.file_name());
         if metadata.is_dir() {
             fs::create_dir(&target)?;
-            copy_dir_contents(&path, &target)?;
+            copy_dir_contents_with_progress(&path, &target, state)?;
         } else if metadata.is_file() {
             let mut input = open_regular_file(&path)?;
             let mut output = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&target)?;
-            std::io::copy(&mut input, &mut output)?;
+            loop {
+                check_world_cancelled(state.progress, "World copy")?;
+                let read = match input.read(&mut state.buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                output.write_all(&state.buf[..read])?;
+                state.copied_bytes = state.copied_bytes.saturating_add(read as u64);
+                if state.total_bytes > 0
+                    && let Some(p) = state.progress
+                {
+                    let total = state.total_bytes.max(state.copied_bytes);
+                    p.set_progress(state.copied_bytes, Some(total));
+                    if state.copied_bytes >= total
+                        || state.last_details.elapsed() >= Duration::from_millis(50)
+                    {
+                        state.last_details = Instant::now();
+                        p.set_details(format!(
+                            "{} ({} / {})",
+                            state.label,
+                            human_readable_file_size(state.copied_bytes as f64, 2),
+                            human_readable_file_size(total as f64, 2),
+                        ));
+                    }
+                }
+            }
+            state.files_done += 1;
+            if state.total_bytes == 0
+                && let Some(p) = state.progress
+            {
+                p.set_progress(state.files_done, Some(state.total_files.max(1)));
+            }
         }
     }
     Ok(())
@@ -1164,6 +1535,219 @@ mod tests {
         let updated = list_worlds_incremental(&saves, None, Some(&valid.records), false)?;
         assert_eq!(updated.worlds[0].seed, 42);
         assert_eq!(updated.parsed_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn install_world_zip_with_progress_updates_progress_and_aborts_cleanly() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir()?;
+        let saves = dir.path().join("saves");
+        let payload = vec![0xAB_u8; 256 * 1024];
+
+        let mut data = Vec::new();
+        string_tag(&mut data, "LevelName", "ZipWorld");
+        let level_bytes = root_with_data(data);
+
+        let zip1 = dir.path().join("world1.zip");
+        {
+            let mut zw = ZipWriter::new(File::create(&zip1)?);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("wrapper/ZipWorld/level.dat", opts)?;
+            zw.write_all(&level_bytes)?;
+            zw.start_file("wrapper/ZipWorld/region/r.0.0.mca", opts)?;
+            zw.write_all(&payload)?;
+            zw.finish()?;
+        }
+
+        let expected_bytes = (level_bytes.len() + payload.len()) as u64;
+        let prog = crate::system::progress::TaskProgress::noop();
+        let installed = install_world_zip_with_progress(&saves, &zip1, Some(&prog))?;
+        assert!(installed.join("level.dat").is_file());
+        assert_eq!(fs::read(installed.join("region/r.0.0.mca"))?.len(), payload.len());
+        let snap = prog.snapshot();
+        assert!(!snap.is_multi_step);
+        assert_eq!(snap.status, "Importing world...");
+        assert_eq!(snap.current, expected_bytes);
+        assert_eq!(snap.total, Some(expected_bytes));
+
+        // Multi-zip batch drives multi-step progress (1 step per archive).
+        let zip2 = dir.path().join("world2.zip");
+        {
+            let mut zw = ZipWriter::new(File::create(&zip2)?);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("SecondWorld/level.dat", opts)?;
+            zw.write_all(&level_bytes)?;
+            zw.finish()?;
+        }
+        let saves_batch = dir.path().join("saves_batch");
+        let batch_prog = crate::system::progress::TaskProgress::noop();
+        let batch_res = install_world_zips_with_progress(
+            &saves_batch,
+            &[zip1.clone(), zip2],
+            Some(&batch_prog),
+        )?;
+        assert_eq!(batch_res.imported.len(), 2);
+        assert!(batch_res.errors.is_empty());
+        let batch_snap = batch_prog.snapshot();
+        assert!(batch_snap.is_multi_step);
+        assert_eq!(batch_snap.current, 2);
+        assert_eq!(batch_snap.total, Some(2));
+        assert_eq!(batch_snap.details, "2 out of 2 complete");
+        assert_eq!(batch_snap.steps.len(), 2);
+
+        // Mid-extraction abort leaves zero files or staging directories in saves_dir.
+        let saves_mid = dir.path().join("saves_mid");
+        let slot: Arc<std::sync::OnceLock<Arc<crate::system::progress::TaskProgress>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let slot_wake = Arc::clone(&slot);
+        let triggered = Arc::new(AtomicBool::new(false));
+        let trig_wake = Arc::clone(&triggered);
+        let abort_prog = crate::system::progress::TaskProgress::with_wake(Arc::new(move || {
+            if let Some(p) = slot_wake.get()
+                && p.snapshot().current > 0
+                && !trig_wake.swap(true, Ordering::Relaxed)
+            {
+                p.abort();
+            }
+        }));
+        let _ = slot.set(Arc::clone(&abort_prog));
+        let err = install_world_zip_with_progress(&saves_mid, &zip1, Some(&abort_prog)).unwrap_err();
+        assert!(err.to_string().to_ascii_lowercase().contains("cancel"), "got {err:#}");
+        assert!(
+            fs::read_dir(&saves_mid)?.next().is_none(),
+            "Aborted zip import must leave zero entries in saves_dir"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn install_world_zips_with_progress_preserves_committed_worlds_when_later_zip_aborts()
+    -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir()?;
+        let saves = dir.path().join("saves");
+        let payload = vec![0xEF_u8; 256 * 1024];
+
+        let mut d1 = Vec::new();
+        string_tag(&mut d1, "LevelName", "FirstWorld");
+        let level1 = root_with_data(d1);
+        let zip1 = dir.path().join("first.zip");
+        {
+            let mut zw = ZipWriter::new(File::create(&zip1)?);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("FirstWorld/level.dat", opts)?;
+            zw.write_all(&level1)?;
+            zw.finish()?;
+        }
+
+        let mut d2 = Vec::new();
+        string_tag(&mut d2, "LevelName", "SecondWorld");
+        let level2 = root_with_data(d2);
+        let zip2 = dir.path().join("second.zip");
+        {
+            let mut zw = ZipWriter::new(File::create(&zip2)?);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("SecondWorld/level.dat", opts)?;
+            zw.write_all(&level2)?;
+            zw.start_file("SecondWorld/region/r.0.0.mca", opts)?;
+            zw.write_all(&payload)?;
+            zw.finish()?;
+        }
+
+        let slot: Arc<std::sync::OnceLock<Arc<crate::system::progress::TaskProgress>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let slot_wake = Arc::clone(&slot);
+        let triggered = Arc::new(AtomicBool::new(false));
+        let trig_wake = Arc::clone(&triggered);
+        let prog = crate::system::progress::TaskProgress::with_wake(Arc::new(move || {
+            if let Some(p) = slot_wake.get() {
+                let snap = p.snapshot();
+                if snap.steps.len() >= 2
+                    && snap.steps[1].current > 0
+                    && !trig_wake.swap(true, Ordering::Relaxed)
+                {
+                    p.abort();
+                }
+            }
+        }));
+        let _ = slot.set(Arc::clone(&prog));
+
+        let batch = install_world_zips_with_progress(&saves, &[zip1, zip2], Some(&prog))?;
+        assert!(batch.aborted);
+        assert!(batch.errors.is_empty(), "errors={:?}", batch.errors);
+        assert_eq!(batch.imported, vec![saves.join("FirstWorld")]);
+        assert!(saves.join("FirstWorld/level.dat").is_file());
+        let entries: Vec<String> = fs::read_dir(&saves)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["FirstWorld".to_owned()]);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_world_with_name_with_progress_updates_progress_and_aborts_cleanly() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir()?;
+        let saves = dir.path().join("saves");
+        let world = saves.join("Origin");
+        fs::create_dir_all(world.join("region"))?;
+        let mut data = Vec::new();
+        string_tag(&mut data, "LevelName", "Origin");
+        let level_nbt = root_with_data(data);
+        write_level_dat(&world, &level_nbt)?;
+        let region_bytes = vec![0xCD_u8; 256 * 1024];
+        fs::write(world.join("region/r.0.0.mca"), &region_bytes)?;
+        let total_bytes = fs::metadata(world.join("level.dat"))?.len() + region_bytes.len() as u64;
+
+        let prog = crate::system::progress::TaskProgress::noop();
+        let copied = copy_world_with_name_with_progress(&world, "Copied World", Some(&prog))?;
+        assert!(copied.is_dir());
+        assert_eq!(parse_world(&copied)?.level_name, "Copied World");
+        let snap = prog.snapshot();
+        assert_eq!(snap.status, "Copying world...");
+        assert_eq!(snap.current, total_bytes);
+        assert_eq!(snap.total, Some(total_bytes));
+
+        // Mid-copy abort cleans up staging TempDir and leaves no target or temp folders in saves_dir.
+        let slot: Arc<std::sync::OnceLock<Arc<crate::system::progress::TaskProgress>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let slot_wake = Arc::clone(&slot);
+        let triggered = Arc::new(AtomicBool::new(false));
+        let trig_wake = Arc::clone(&triggered);
+        let abort_prog = crate::system::progress::TaskProgress::with_wake(Arc::new(move || {
+            if let Some(p) = slot_wake.get()
+                && p.snapshot().current > 0
+                && !trig_wake.swap(true, Ordering::Relaxed)
+            {
+                p.abort();
+            }
+        }));
+        let _ = slot.set(Arc::clone(&abort_prog));
+
+        let err = copy_world_with_name_with_progress(&world, "Aborted Copy", Some(&abort_prog))
+            .unwrap_err();
+        assert!(err.to_string().to_ascii_lowercase().contains("cancel"), "got {err:#}");
+
+        let mut remaining: Vec<String> = fs::read_dir(&saves)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["Copied World".to_owned(), "Origin".to_owned()]);
         Ok(())
     }
 }

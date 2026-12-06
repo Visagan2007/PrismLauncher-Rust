@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use super::browser_ui::{CachedIcon, IconCache, insert_icon_request};
+use super::browser_ui::{CachedIcon, IconCache, end_of_results_visible, insert_icon_request};
 use super::modpack_browser::{Request, SEARCH_DELAY, spawn_request, toggle_filter};
 use super::{Arc, Context, Event, Result, Ui, egui, mpsc, pressed_enter};
 use crate::curseforge::{
@@ -95,7 +95,7 @@ impl FlameBrowser {
         self.query = Some(query.to_owned());
         self.search = Request::Ready(());
         self.packs = packs;
-        self.next_offset = Some(25);
+        self.next_offset = None;
         self.selection = (!self.packs.is_empty()).then_some(Selection {
             index: 0,
             details: Request::Idle,
@@ -110,7 +110,16 @@ impl FlameBrowser {
     }
 
     pub(super) fn loading_status(&self) -> Option<&'static str> {
-        matches!(self.search, Request::Loading(_)).then_some("Searching CurseForge…")
+        match self.search {
+            Request::Loading(_) if self.offset == 0 => Some("Searching CurseForge…"),
+            Request::Loading(_) => Some("Loading more modpacks…"),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_next_page_for_test(&mut self, offset: usize) {
+        self.next_offset = Some(offset);
     }
 
     #[cfg(test)]
@@ -167,12 +176,17 @@ impl FlameBrowser {
             FlameBrowserEvent::Search(id, result) if matches!(self.search, Request::Loading(current) if current == id) =>
             {
                 let result = result.map(|page| {
+                    let previous_count = self.packs.len();
                     for pack in page.packs {
                         if !self.packs.iter().any(|previous| previous.id == pack.id) {
                             self.packs.push(pack);
                         }
                     }
-                    self.next_offset = page.next_offset.filter(|_| self.packs.len() < page.total);
+                    self.next_offset = page.next_offset.filter(|&offset| {
+                        offset > self.offset
+                            && self.packs.len() < page.total
+                            && self.packs.len() > previous_count
+                    });
                     if page.direct_match && self.packs.len() == 1 {
                         self.select(ctx, tx, 0);
                     }
@@ -224,7 +238,6 @@ impl FlameBrowser {
         ui.add_space(4.0);
         let previous_sort = self.sort;
         let previous_filters = self.filters.clone();
-        let query_changed = self.query.as_deref() != Some(query);
         let (toggled, search) = super::browser_ui::filter_search_row(
             ui,
             query,
@@ -240,6 +253,7 @@ impl FlameBrowser {
         let mut picked = None;
         let mut paged = false;
         let mut icons = Vec::new();
+        let query_changed = self.query.as_deref() != Some(query);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if self.filters_open {
@@ -260,7 +274,9 @@ impl FlameBrowser {
                 egui::Margin::same(2),
                 |ui| {
                     if !query_changed {
-                        self.project_rows(ui, &mut picked, &mut icons);
+                        super::browser_ui::show_project_rows(ui, self.packs.len(), |ui, rows| {
+                            self.project_rows(ui, rows, &mut picked, &mut icons);
+                        });
                     }
                     match &self.search {
                         Request::Failed(error) => {
@@ -270,8 +286,8 @@ impl FlameBrowser {
                         Request::Ready(()) if self.packs.is_empty() => {
                             ui.label("No modpacks found.");
                         }
-                        Request::Ready(()) if self.next_offset.is_some() => {
-                            paged = ui.button("Load more").clicked();
+                        Request::Ready(()) if !query_changed && self.next_offset.is_some() => {
+                            paged = end_of_results_visible(ui);
                         }
                         _ => {}
                     }
@@ -358,10 +374,13 @@ impl FlameBrowser {
             self.start_search(&ctx, tx, 0);
         } else if let Some(deadline) = self.deadline {
             ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
-        } else if paged {
-            self.start_search(&ctx, tx, self.next_offset.unwrap_or(self.offset));
-        } else if let Some(index) = picked {
-            self.select(&ctx, tx, index);
+        } else {
+            if paged {
+                self.start_search(&ctx, tx, self.next_offset.unwrap_or(self.offset));
+            }
+            if let Some(index) = picked {
+                self.select(&ctx, tx, index);
+            }
         }
     }
 
@@ -422,10 +441,12 @@ impl FlameBrowser {
     fn project_rows(
         &mut self,
         ui: &mut Ui,
+        rows: std::ops::Range<usize>,
         picked: &mut Option<usize>,
         visible_icons: &mut Vec<String>,
     ) {
-        for (index, pack) in self.packs.iter().enumerate() {
+        for index in rows {
+            let pack = &self.packs[index];
             let selected = self
                 .selection
                 .as_ref()

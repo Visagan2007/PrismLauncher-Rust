@@ -1,15 +1,16 @@
-use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use semver::Version;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use crate::build_config::{self, APP_VERSION, endpoints};
-use crate::system::http;
+use crate::system::http::{self, DigestKind, ExpectedHash};
+use crate::system::progress::{TaskProgress, truncate_url_human_friendly};
 
 const PAGE_SIZE: usize = 30;
 const MAX_PAGES: usize = 10;
@@ -169,15 +170,25 @@ pub(crate) fn check(
     allow_prereleases: bool,
     skipped_tags: &[String],
 ) -> Result<Option<AvailableUpdate>> {
+    check_cancellable(allow_prereleases, skipped_tags, &AtomicBool::new(false))
+}
+
+pub(crate) fn check_cancellable(
+    allow_prereleases: bool,
+    skipped_tags: &[String],
+    cancelled: &AtomicBool,
+) -> Result<Option<AvailableUpdate>> {
+    ensure!(!cancelled.load(Ordering::Relaxed), "Update check cancelled");
     let endpoint = endpoints::updater_releases_api()?;
     let allow_loopback = cfg!(test)
         || (std::env::var("PRISM_UPDATER_RELEASES_API_URL").is_ok()
             && Url::parse(&endpoint).is_ok_and(|url| loopback_http(&url)));
     let endpoint = checked_url(&endpoint, allow_loopback)?;
     let client = if loopback_http(&endpoint) {
-        http::client_builder(http::configured_timeout())?
-            .redirect(loopback_policy())
-            .build()?
+        let builder = http::client_builder(http::configured_timeout())?;
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        builder.redirect(loopback_policy()).build()?
     } else {
         http::api_client()?
     };
@@ -189,9 +200,11 @@ pub(crate) fn check(
         skipped_tags,
         std::env::consts::OS,
         std::env::consts::ARCH,
+        cancelled,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_releases(
     client: &Client,
     endpoint: Url,
@@ -200,10 +213,12 @@ fn check_releases(
     skipped_tags: &[String],
     os: &str,
     arch: &str,
+    cancelled: &AtomicBool,
 ) -> Result<Option<AvailableUpdate>> {
     let current = parse_version(APP_VERSION).expect("Cargo package version is SemVer");
     let mut releases = Vec::new();
     for page in 1..=MAX_PAGES {
+        ensure!(!cancelled.load(Ordering::Relaxed), "Update check cancelled");
         let response = client
             .get(endpoint.clone())
             .query(&[("per_page", PAGE_SIZE), ("page", page)])
@@ -214,11 +229,12 @@ fn check_releases(
             .context("Request GitHub releases")?
             .error_for_status()
             .context("GitHub releases request failed")?;
+        ensure!(!cancelled.load(Ordering::Relaxed), "Update check cancelled");
         ensure!(
             allowed_url(response.url(), allow_loopback),
             "Invalid updater response URL"
         );
-        let body = http::read_limited_bytes(response, MAX_RELEASE_PAGE, None)?;
+        let body = http::read_limited_bytes(response, MAX_RELEASE_PAGE, Some(cancelled))?;
         let entries: Vec<Release> =
             serde_json::from_slice(&body).context("Read GitHub releases")?;
         let last_page = entries.len() < PAGE_SIZE;
@@ -227,6 +243,7 @@ fn check_releases(
             break;
         }
     }
+    ensure!(!cancelled.load(Ordering::Relaxed), "Update check cancelled");
     let Some((release, version)) = select_release(
         releases,
         os,
@@ -279,29 +296,67 @@ fn parse_checksum(contents: &str, filename: &str, sidecar: bool) -> Option<Strin
     })
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct DownloadProgress {
-    pub bytes: AtomicU64,
-    pub total: AtomicU64,
+    pub bytes: std::sync::atomic::AtomicU64,
+    pub total: std::sync::atomic::AtomicU64,
     pub cancel: AtomicBool,
 }
 
+struct ProgressWriter<'a, W: Write, F: FnMut(u64, u64)> {
+    inner: &'a mut W,
+    written: u64,
+    total: u64,
+    on_progress: F,
+}
+
+impl<W: Write, F: FnMut(u64, u64)> Write for ProgressWriter<'_, W, F> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        (self.on_progress)(self.written, self.total);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn is_download_cancelled(cancel: &AtomicBool, progress: Option<&Arc<TaskProgress>>) -> bool {
+    cancel.load(Ordering::Relaxed) || progress.is_some_and(|p| p.is_cancelled())
+}
+
 impl AvailableUpdate {
-    pub(crate) fn download(
+    #[cfg(test)]
+    pub(crate) fn set_test_download(&mut self, url: String, size: u64, sha256_hex: String) {
+        self.asset.browser_download_url = url;
+        self.asset.size = size;
+        self.asset.digest = Some(format!("sha256:{sha256_hex}"));
+    }
+
+    pub(crate) fn download_with_progress(
         &self,
         file: &mut impl Write,
-        progress: &DownloadProgress,
-        wake: impl Fn(),
+        progress: Option<&Arc<TaskProgress>>,
+        cancel: &AtomicBool,
+        on_progress: impl FnMut(u64, u64),
     ) -> Result<()> {
         let mut builder = http::client_builder(DOWNLOAD_TIMEOUT.max(http::configured_timeout()))?;
+        #[cfg(test)]
+        if self.allow_loopback {
+            builder = builder.no_proxy();
+        }
         builder = if self.allow_loopback {
             builder.redirect(loopback_policy())
         } else {
             builder.https_only(true)
         };
-        self.download_with(&builder.build()?, file, progress, wake)
+        self.download_with_client(&builder.build()?, file, progress, cancel, on_progress)
     }
 
+    #[cfg(test)]
     fn download_with(
         &self,
         client: &Client,
@@ -309,68 +364,126 @@ impl AvailableUpdate {
         progress: &DownloadProgress,
         wake: impl Fn(),
     ) -> Result<()> {
+        self.download_with_client(client, file, None, &progress.cancel, |bytes, total| {
+            progress.total.store(total, Ordering::Relaxed);
+            progress.bytes.store(bytes, Ordering::Relaxed);
+            wake();
+        })
+    }
+
+    fn download_with_client(
+        &self,
+        client: &Client,
+        file: &mut impl Write,
+        progress: Option<&Arc<TaskProgress>>,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<()> {
         ensure!(
             self.asset.size <= MAX_BINARY,
             "Update exceeds the 256 MiB size limit"
         );
-        ensure!(!progress.cancel.load(Ordering::Relaxed), "Update cancelled");
-        let expected = self.expected_checksum(client, &progress.cancel)?;
-        ensure!(!progress.cancel.load(Ordering::Relaxed), "Update cancelled");
+        ensure!(!is_download_cancelled(cancel, progress), "Update cancelled");
+        let expected = self.expected_checksum_with_progress(client, cancel, progress)?;
+        ensure!(!is_download_cancelled(cancel, progress), "Update cancelled");
         let url = checked_url(&self.asset.browser_download_url, self.allow_loopback)?;
-        let mut response = client.get(url).send()?.error_for_status()?;
-        let length = response.content_length();
-        ensure!(
-            length.unwrap_or(0) <= MAX_BINARY,
-            "Update exceeds the 256 MiB size limit"
-        );
-        let total = length.unwrap_or(self.asset.size);
-        ensure!(
-            self.asset.size == 0 || length.is_none_or(|size| size == self.asset.size),
-            "Update response length differs from the release asset size"
-        );
-        progress.total.store(total, Ordering::Relaxed);
-        wake();
-        let mut hash = Sha256::new();
-        let mut received = 0;
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            ensure!(!progress.cancel.load(Ordering::Relaxed), "Update cancelled");
-            let read = response.read(&mut buffer).context("Read update binary")?;
-            if read == 0 {
-                break;
+        let step = progress.map(|p| {
+            p.begin_step(format!(
+                "Requesting {}",
+                truncate_url_human_friendly(&url, 80, true)
+            ))
+        });
+        let response = match client
+            .get(url)
+            .send()
+            .and_then(|resp| resp.error_for_status())
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Some(step) = step {
+                    step.finish_err();
+                }
+                if is_download_cancelled(cancel, progress) {
+                    anyhow::bail!("Update cancelled");
+                }
+                return Err(err.into());
             }
-            received += read as u64;
-            ensure!(
-                received <= MAX_BINARY,
-                "Update exceeds the 256 MiB size limit"
-            );
-            ensure!(
-                total == 0 || received <= total,
-                "Update exceeds its declared size"
-            );
-            hash.update(&buffer[..read]);
-            file.write_all(&buffer[..read])
-                .context("Write staged update binary")?;
-            progress.bytes.store(received, Ordering::Relaxed);
-            wake();
+        };
+        let length = response.content_length();
+        if length.unwrap_or(0) > MAX_BINARY {
+            if let Some(step) = step {
+                step.finish_err();
+            }
+            anyhow::bail!("Update exceeds the 256 MiB size limit");
         }
-        ensure!(!progress.cancel.load(Ordering::Relaxed), "Update cancelled");
-        ensure!(
-            total == 0 || received == total,
-            "Update download is incomplete"
+        let total = length.unwrap_or(self.asset.size);
+        if self.asset.size != 0 && length.is_some_and(|size| size != self.asset.size) {
+            if let Some(step) = step {
+                step.finish_err();
+            }
+            anyhow::bail!("Update response length differs from the release asset size");
+        }
+        on_progress(0, total);
+        let expected_size = (self.asset.size > 0).then_some(self.asset.size).or(length);
+        let mut writer = ProgressWriter {
+            inner: file,
+            written: 0,
+            total,
+            on_progress,
+        };
+        let stream_result = http::stream_to_writer(
+            response,
+            &mut writer,
+            MAX_BINARY,
+            expected_size,
+            Some(ExpectedHash {
+                kind: DigestKind::Sha256,
+                hex: &expected,
+            }),
+            Some(cancel),
+            step.as_ref(),
         );
-        ensure!(
-            format!("{:x}", hash.finalize()) == expected,
-            "Update SHA-256 checksum does not match"
-        );
-        Ok(())
+        match stream_result {
+            Ok(_) => {
+                if let Some(step) = step {
+                    step.finish_ok();
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(step) = step {
+                    step.finish_err();
+                }
+                if is_download_cancelled(cancel, progress) {
+                    anyhow::bail!("Update cancelled");
+                }
+                let msg = err.to_string();
+                if msg.starts_with("Checksum mismatch:") {
+                    anyhow::bail!("Update SHA-256 checksum does not match");
+                }
+                if msg.contains("size limit") {
+                    anyhow::bail!("Update exceeds the 256 MiB size limit");
+                }
+                if msg.contains("Downloaded size mismatch") {
+                    anyhow::bail!("Update download is incomplete");
+                }
+                Err(err)
+            }
+        }
     }
 
-    fn expected_checksum(&self, client: &Client, cancel: &AtomicBool) -> Result<String> {
+    fn expected_checksum_with_progress(
+        &self,
+        client: &Client,
+        cancel: &AtomicBool,
+        progress: Option<&Arc<TaskProgress>>,
+    ) -> Result<String> {
         if let Some(checksum) = &self.checksum {
+            ensure!(!is_download_cancelled(cancel, progress), "Update cancelled");
             let url = checked_url(&checksum.browser_download_url, self.allow_loopback)?;
             let response = client.get(url).send()?.error_for_status()?;
             let body = http::read_limited_bytes(response, MAX_CHECKSUM, Some(cancel))?;
+            ensure!(!is_download_cancelled(cancel, progress), "Update cancelled");
             let sidecar = checksum.name != "SHA256SUMS.txt";
             if let Some(hash) =
                 parse_checksum(std::str::from_utf8(&body)?, &self.asset.name, sidecar)
@@ -413,6 +526,7 @@ pub(crate) fn test_update() -> AvailableUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::thread;
@@ -628,6 +742,7 @@ mod tests {
             &["v22.0".into()],
             "linux",
             "x86_64",
+            &AtomicBool::new(false),
         )?
         .context("Missing compatible release")?;
         assert_eq!(update.tag, "v21.0.0");
@@ -741,6 +856,149 @@ mod tests {
         update.download_with(&client, &mut binary, &DownloadProgress::default(), || {})?;
         assert_eq!(binary, b"verified!");
         worker.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn download_with_progress_streams_telemetry_verifies_sha256_and_aborts_on_task_progress()
+    -> Result<()> {
+        use crate::system::progress::{TaskProgress, TaskStepState};
+
+        let chunk1 = vec![b'A'; 20 * 1024];
+        let chunk2 = vec![b'B'; 20 * 1024];
+        let mut full_payload = Vec::with_capacity(chunk1.len() + chunk2.len());
+        full_payload.extend_from_slice(&chunk1);
+        full_payload.extend_from_slice(&chunk2);
+        let expected_sha = format!("{:x}", Sha256::digest(&full_payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let total_len = full_payload.len();
+        let (abort_chunk_sent_tx, abort_chunk_sent_rx) = std::sync::mpsc::channel::<()>();
+        let (abort_release_tx, abort_release_rx) = std::sync::mpsc::channel::<()>();
+
+        let c1 = chunk1.clone();
+        let c2 = chunk2.clone();
+        let server = thread::spawn(move || -> Result<()> {
+            // 1. Paced valid download with Content-Length + two chunks separated by sleep
+            for req_idx in 0..3 {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let mut reader = BufReader::new(stream.try_clone()?);
+                let mut headers = String::new();
+                while reader.read_line(&mut headers)? != 0 && !headers.ends_with("\r\n\r\n") {}
+                if req_idx == 0 {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {total_len}\r\n\r\n"
+                    )?;
+                    stream.write_all(&c1)?;
+                    stream.flush()?;
+                    thread::sleep(Duration::from_millis(30));
+                    stream.write_all(&c2)?;
+                    stream.flush()?;
+                } else if req_idx == 1 {
+                    // Bad SHA-256 payload
+                    let bad = vec![b'X'; total_len];
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {total_len}\r\n\r\n"
+                    )?;
+                    stream.write_all(&bad)?;
+                    stream.flush()?;
+                } else {
+                    // Abort mid-stream: send first chunk, notify, then wait for test abort before second chunk
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {total_len}\r\n\r\n"
+                    )?;
+                    stream.write_all(&c1)?;
+                    stream.flush()?;
+                    let _ = abort_chunk_sent_tx.send(());
+                    let _ = abort_release_rx.recv_timeout(Duration::from_secs(3));
+                    let _ = stream.write_all(&c2);
+                    let _ = stream.flush();
+                }
+            }
+            Ok(())
+        });
+
+        let mut update = test_update();
+        update.asset.browser_download_url = format!("{base}/downloads/v99/PrismLauncher-Rust.exe");
+        update.asset.size = total_len as u64;
+        update.asset.digest = Some(format!("sha256:{expected_sha}"));
+
+        // 1. Streaming success with TaskProgress telemetry & SHA-256 verification
+        let progress = TaskProgress::noop();
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut callback_updates = Vec::new();
+        update.download_with_progress(&mut out, Some(&progress), &cancel, |bytes, total| {
+            callback_updates.push((bytes, total));
+        })?;
+        assert_eq!(out, full_payload);
+        assert!(callback_updates.iter().any(|&(b, t)| b > 0 && t == total_len as u64));
+        let snap = progress.snapshot();
+        assert!(
+            snap.status.starts_with("Requesting http://"),
+            "unexpected status {:?}",
+            snap.status
+        );
+        assert_eq!(snap.current, total_len as u64);
+        assert_eq!(snap.total, Some(total_len as u64));
+        assert!(
+            snap.details.contains(" /s ("),
+            "expected speed/ETA telemetry in details, got {:?}",
+            snap.details
+        );
+        assert_eq!(snap.steps.len(), 1);
+        assert_eq!(snap.steps[0].state, TaskStepState::Succeeded);
+
+        // 2. Digest mismatch marks step Failed and returns checksum mismatch error
+        let bad_progress = TaskProgress::noop();
+        let err = update
+            .download_with_progress(&mut Vec::new(), Some(&bad_progress), &cancel, |_, _| {})
+            .unwrap_err();
+        assert!(err.to_string().contains("checksum does not match"));
+        assert_eq!(bad_progress.snapshot().steps[0].state, TaskStepState::Failed);
+
+        // 3. Mid-stream abort via TaskProgress::abort() even when separate `cancel` AtomicBool stays false
+        let abort_progress = TaskProgress::noop();
+        let abort_prog_clone = std::sync::Arc::clone(&abort_progress);
+        let update_abort = update.clone();
+        let handle = thread::spawn(move || {
+            let separate_cancel = AtomicBool::new(false);
+            update_abort.download_with_progress(
+                &mut Vec::new(),
+                Some(&abort_prog_clone),
+                &separate_cancel,
+                |_, _| {},
+            )
+        });
+        abort_chunk_sent_rx
+            .recv_timeout(Duration::from_secs(3))
+            .context("timed out waiting for first chunk")?;
+        abort_progress.abort();
+        let _ = abort_release_tx.send(());
+        let abort_err = handle.join().unwrap().unwrap_err();
+        assert!(
+            abort_err.to_string().to_ascii_lowercase().contains("cancel"),
+            "expected cancellation error, got {abort_err:#}"
+        );
+        assert_eq!(abort_progress.snapshot().steps[0].state, TaskStepState::Failed);
+
+        server.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn check_cancellable_stops_when_cancelled() -> Result<()> {
+        let cancelled = AtomicBool::new(true);
+        let err = check_cancellable(false, &[], &cancelled).unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("cancel"),
+            "unexpected error: {err:#}"
+        );
         Ok(())
     }
 }

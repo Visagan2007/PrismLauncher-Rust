@@ -221,8 +221,9 @@ impl IconPicker {
                                     self.selected.clone_from(&entry.key);
                                 }
                                 let index = row_index * columns + column;
-                                if let Some(target) =
-                                    arrow_target(ui, index, columns, visible.len())
+                                if ui.is_enabled()
+                                    && let Some(target) =
+                                        arrow_target(ui, index, columns, visible.len())
                                 {
                                     let next = visible[target];
                                     self.select(next.key.clone());
@@ -266,7 +267,7 @@ impl IconPicker {
         let removable = entries
             .iter()
             .any(|entry| entry.key == self.selected && entry.removable);
-        if grid_has_focus {
+        if ui.is_enabled() && grid_has_focus {
             if removable && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete)) {
                 action = Some(IconPickerAction::Remove);
             } else if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Plus)) {
@@ -276,20 +277,24 @@ impl IconPicker {
             }
         }
 
-        let dropped = ui.input_mut(|input| {
-            if input
-                .pointer
-                .hover_pos()
-                .is_some_and(|pointer| scroll.inner_rect.contains(pointer))
-            {
-                std::mem::take(&mut input.raw.dropped_files)
-                    .into_iter()
-                    .filter_map(|item| item.path)
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            }
-        });
+        let dropped = if ui.is_enabled() {
+            ui.input_mut(|input| {
+                if input
+                    .pointer
+                    .hover_pos()
+                    .is_some_and(|pointer| scroll.inner_rect.contains(pointer))
+                {
+                    std::mem::take(&mut input.raw.dropped_files)
+                        .into_iter()
+                        .filter_map(|item| item.path)
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                }
+            })
+        } else {
+            Vec::new()
+        };
         if !dropped.is_empty() {
             action = Some(IconPickerAction::Drop(dropped));
         }
@@ -321,6 +326,9 @@ impl IconPicker {
 }
 
 fn arrow_target(ui: &Ui, index: usize, columns: usize, length: usize) -> Option<usize> {
+    if !ui.is_enabled() {
+        return None;
+    }
     ui.input_mut(|input| {
         for (key, target) in [
             (Key::ArrowLeft, index.checked_sub(1)),
