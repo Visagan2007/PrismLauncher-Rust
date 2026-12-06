@@ -758,6 +758,41 @@ mod tests {
     }
 
     #[test]
+    fn loopback_release_with_asset_digest_needs_no_checksum_file() -> Result<()> {
+        const BINARY: &[u8] = b"\x7fELFabc";
+        let (base, worker) = mock_server(|base| {
+            let mut release = release_json(base, "v20.2.0", false, false);
+            let assets = release["assets"].as_array_mut().unwrap();
+            assets.truncate(1);
+            assets[0]["digest"] = format!("sha256:{:x}", Sha256::digest(BINARY)).into();
+            vec![
+                response(
+                    "/releases?per_page=30&page=1",
+                    serde_json::to_vec(&[release]).unwrap(),
+                ),
+                response("/binary", BINARY),
+            ]
+        })?;
+        let client = http::direct_test_client(Duration::from_secs(5));
+        let update = check_releases(
+            &client,
+            Url::parse(&format!("{base}/releases"))?,
+            true,
+            false,
+            &[],
+            "linux",
+            "x86_64",
+            &AtomicBool::new(false),
+        )?
+        .context("Missing compatible release")?;
+        let mut downloaded = Vec::new();
+        update.download_with(&client, &mut downloaded, &DownloadProgress::default(), || {})?;
+        assert_eq!(downloaded, BINARY);
+        worker.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
     fn release_selection_respects_prereleases_and_can_ignore_skips() -> Result<()> {
         let base = "https://example.com";
         let releases = || {
