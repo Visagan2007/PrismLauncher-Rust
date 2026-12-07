@@ -71,7 +71,7 @@ pub(super) enum MessageContinuation {
     OpenAccounts,
     OpenServicesSettings,
     ProceedLaunch(Box<PendingLaunch>),
-    ReauthMsaAndLaunch(Box<(Instance, Option<LaunchTarget>)>),
+    ReauthMsaAndLaunch(Box<(Instance, Option<LaunchTarget>, String)>),
     OfferDemoLaunch(Instance),
     OpenUpdateRelease(String),
     RenameInstanceFolder { instance: Instance, target_id: String },
@@ -338,6 +338,11 @@ impl Launcher {
                             }
                             self.resume_edit_instance();
                         }
+                        Dialog::Export(form) => {
+                            if let Err(error) = form.save_choices(&self.store) {
+                                self.show_error(error.context("Save export settings"));
+                            }
+                        }
                         Dialog::ChooseOfflineName(..) => self.resume_edit_instance(),
                         Dialog::Skins(state) => {
                             if state.busy_request.is_some() {
@@ -563,7 +568,31 @@ impl Launcher {
                             This project has no affiliation with or endorsement from the upstream Prism Launcher project.",
                         );
                         ui.add_space(6.0);
-                        ui.label(RichText::new(format!("Platform: {} / {}", std::env::consts::OS, std::env::consts::ARCH)).small());
+                        let channel = if env!("CARGO_PKG_VERSION_PRE").is_empty() {
+                            "Stable"
+                        } else {
+                            "Prerelease"
+                        };
+                        ui.label(format!("Build target  {}", env!("PRISM_BUILD_TARGET")));
+                        ui.label(format!("Release channel  {channel}"));
+                        if let Some(commit) = option_env!("PRISM_BUILD_COMMIT") {
+                            ui.horizontal(|ui| {
+                                ui.label("Source revision");
+                                ui.hyperlink_to(
+                                    commit.get(..12).unwrap_or(commit),
+                                    format!("{PROJECT_REPOSITORY}/tree/{commit}"),
+                                );
+                            });
+                        }
+                        if let Some(date) = option_env!("PRISM_BUILD_TIMESTAMP")
+                            .and_then(|value| value.parse::<i64>().ok())
+                            .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0))
+                        {
+                            ui.label(format!("Build date  {} UTC", date.format("%Y-%m-%d")));
+                        }
+                        if let Some(date) = option_env!("PRISM_SOURCE_DATE") {
+                            ui.label(format!("Source date  {date}"));
+                        }
                         ui.add_space(6.0);
                         ui.hyperlink_to("Prism Launcher (Rust) on GitHub", PROJECT_REPOSITORY);
                         ui.hyperlink_to("Upstream Prism Launcher", "https://prismlauncher.org/");
@@ -580,7 +609,9 @@ impl Launcher {
                             ui.label("Petr Mrázek (peterix), flow86, and the MultiMC team.");
                             ui.add_space(6.0);
                             ui.label(RichText::new("Prism Rust").strong());
-                            ui.label("Unofficial Rust reimplementation for high performance and native desktop integration.");
+                            ui.hyperlink_to("Prism Launcher (Rust) contributors", format!("{PROJECT_REPOSITORY}/graphs/contributors"));
+                            ui.label("Includes work by Prism Launcher, PolyMC and MultiMC contributors.");
+                            ui.label("Interface powered by egui, eframe and Glow.");
                         });
                     }
                     AboutTab::License => {
@@ -674,7 +705,7 @@ impl Launcher {
                                 let result = run_guarded(|| {
                                     crate::skins::requests::lookup_player_skin_with_progress(
                                         &username,
-                                        Some(&capes_dir),
+                                        capes_dir.as_deref(),
                                         Some(&worker_progress),
                                     )
                                 });
@@ -1196,6 +1227,11 @@ impl Launcher {
             }
         } else {
             match dialog {
+                Dialog::Export(form) => {
+                    if let Err(error) = form.save_choices(&self.store) {
+                        self.show_error(error.context("Save export settings"));
+                    }
+                }
                 Dialog::Edit(instance, page, _) => {
                     if self.edit_return.is_none()
                         && matches!(

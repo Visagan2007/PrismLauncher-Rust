@@ -379,6 +379,9 @@ fn parse_mojang_error(status: reqwest::StatusCode, body: &[u8]) -> String {
             return err.trim().to_owned();
         }
     }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return "Minecraft authentication expired (HTTP 401). Please refresh or sign in again.".into();
+    }
     format!("Mojang services returned HTTP {status}.")
 }
 
@@ -443,12 +446,26 @@ fn create_profile_with_client(
     if !status.is_success() {
         return Err(parse_mojang_error(status, &bytes));
     }
-    if let Ok(parsed) = crate::skins::requests::parse_minecraft_profile_msa(&bytes) {
-        account.uuid = parsed.id;
-        account.username = parsed.name;
+    let created_profile = crate::skins::requests::parse_minecraft_profile_msa(&bytes).ok();
+    if let Some(parsed) = &created_profile {
+        account.uuid.clone_from(&parsed.id);
+        account.username.clone_from(&parsed.name);
     }
     let cancel = AtomicBool::new(false);
     let _ = fetch_profile_and_skin_with_client(root, client, &mut account, &cancel);
+    if !account.has_profile()
+        && let Some(parsed) = created_profile
+    {
+        account.uuid = parsed.id;
+        account.username = parsed.name;
+        account.skin = Some(crate::system::auth::AccountSkin {
+            name: String::new(),
+            model: parsed.skin_variant.as_api_str().to_owned(),
+            url: parsed.skin_url,
+            cape_id: parsed.current_cape,
+            path: None,
+        });
+    }
     if !account.has_profile() {
         return Err("Profile creation succeeded, but returned profile was incomplete.".into());
     }
@@ -681,5 +698,46 @@ mod tests {
             final_outcome,
             ProfileSetupOutcome::Created { ref account, .. } if account.username == "GoodName"
         ));
+
+        // Transient 404 on follow-up GET /minecraft/profile must still preserve created profile.
+        drop(_guard);
+        let srv404 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr404 = srv404.local_addr().unwrap();
+        let profile_url_404 = format!("http://{addr404}/minecraft/profile");
+        let _guard404 = crate::build_config::EnvVarGuard::set("PRISM_MC_PROFILE_URL", &profile_url_404);
+        let h404 = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = srv404.accept().unwrap();
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("POST /minecraft/profile ") {
+                    ("200 OK", r#"{"id":"newuuid123","name":"FreshPlayer","skins":[],"capes":[]}"#)
+                } else {
+                    ("404 Not Found", r#"{"error":"NOT_FOUND"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let client404 = crate::system::http::direct_test_client(Duration::from_secs(2));
+        let acct404 = Account {
+            id: "msa-404".into(),
+            account_type: crate::auth::AccountType::Msa,
+            yggdrasil_token: Some(crate::auth::StoredToken {
+                token: "mc-bearer".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let created = create_profile_with_client(root.path(), &client404, acct404, "FreshPlayer")
+            .expect("POST profile response should preserve created profile across follow-up 404");
+        h404.join().unwrap();
+        assert_eq!(created.uuid, "newuuid123");
+        assert_eq!(created.username, "FreshPlayer");
     }
 }

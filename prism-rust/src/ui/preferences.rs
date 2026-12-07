@@ -388,6 +388,8 @@ pub(super) struct Preferences {
     pub(super) mod_dependencies_disabled: bool,
     #[serde(default, alias = "OverrideModDownloadLoaders")]
     pub(super) override_mod_download_loaders: bool,
+    #[serde(default, alias = "DisclosureFilter")]
+    pub(super) disclosure_filter: Vec<String>,
     #[serde(default, alias = "ShowModIncompat")]
     pub(super) show_mod_incompat: bool,
     #[serde(default, alias = "SkipModpackUpdatePrompt")]
@@ -562,6 +564,7 @@ impl Default for Preferences {
             mod_metadata_disabled: false,
             mod_dependencies_disabled: false,
             override_mod_download_loaders: false,
+            disclosure_filter: Vec::new(),
             show_mod_incompat: false,
             skip_modpack_update_prompt: false,
             mod_update_channel: default_mod_update_channel(),
@@ -622,7 +625,7 @@ impl Default for Preferences {
             metadata_server_url: "https://meta.prismlauncher.org/v1/".into(),
             assets_server_url: "https://resources.download.minecraft.net/".into(),
             legacy_fml_libs_url: "https://files.prismlauncher.org/fmllibs/".into(),
-            user_agent: "PrismLauncher/11.1.1".into(),
+            user_agent: String::new(),
             modrinth_token: String::new(),
             flame_key_override: String::new(),
             fallback_mr_blocked_mods: true,
@@ -735,6 +738,7 @@ impl Preferences {
             self.request_timeout_secs,
         )
         .with_transfer_limits(self.network_retry_limit, self.concurrent_downloads)
+        .with_user_agent(&self.user_agent)
     }
 }
 

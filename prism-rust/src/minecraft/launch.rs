@@ -459,10 +459,11 @@ pub(crate) fn launch_with_progress(
         game_state,
         discover_java_runtimes,
     );
-    if let Err(ref error) = result {
-        notify(SessionRedactor::new(session).redact(&format!("Launch failed: {error:#}")));
-    }
-    result
+    result.map_err(|error| {
+        let redacted = SessionRedactor::new(session).redact(&format!("{error:#}"));
+        notify(format!("Launch failed: {redacted}"));
+        anyhow::anyhow!(redacted)
+    })
 }
 
 pub(super) struct LaunchRequest<'a> {
@@ -488,6 +489,9 @@ pub(super) fn launch_with_java_discovery(
         progress,
     } = request;
     let progress = progress.as_ref();
+    let redactor = SessionRedactor::new(session);
+    let emit = notify;
+    let notify = |line: String| emit(redactor.redact(&line));
     ensure!(
         !session.username.trim().is_empty() && !session.uuid.trim().is_empty(),
         "Add an offline account before launching"
@@ -530,8 +534,9 @@ pub(super) fn launch_with_java_discovery(
         .persist(instance_dir.join("prism-rust-launch.log"))
         .context("Create launch log")?;
     let preparing = |message: String| {
+        let message = redactor.redact(&message);
         game_state(GameProcessState::Preparing(message.clone()));
-        notify(message);
+        emit(message);
     };
     let run_result = (|| -> Result<()> {
         let hook = CommandContext {
@@ -547,10 +552,11 @@ pub(super) fn launch_with_java_discovery(
             let mut output = &log;
             let mut write_error = None;
             let result = hook.run(phase, input, cancelled, |line| {
+                let line = redactor.redact(&line);
                 if let Err(error) = writeln!(output, "{line}") {
                     write_error.get_or_insert(error);
                 }
-                notify(line);
+                emit(line);
             });
             result?;
             if let Some(error) = write_error {
@@ -997,12 +1003,11 @@ pub(super) fn launch_with_java_discovery(
             set_phase_status(progress, format!("Launching Minecraft {}...", details.id));
             (command, java, skin_server)
         };
-        let redactor = SessionRedactor::new(session);
         run_game_with_redactor(
             command,
             log.try_clone()?,
             cancelled,
-            &notify,
+            &emit,
             &game_state,
             settings.profiler.as_ref(),
             &redactor,
@@ -1019,7 +1024,7 @@ pub(super) fn launch_with_java_discovery(
         )
     })();
     if let Err(ref error) = run_result {
-        let redacted = SessionRedactor::new(session).redact(&format!("{error:#}"));
+        let redacted = redactor.redact(&format!("{error:#}"));
         let _ = writeln!(&log, "\nLaunch failed: {redacted}");
         let _ = (&log).flush();
     }
@@ -1652,6 +1657,10 @@ impl SessionRedactor {
         if !session.uuid.trim().is_empty() {
             replacements.push((session.uuid.clone(), "<PROFILE ID>"));
         }
+        if session.username.trim().len() >= 3 {
+            replacements.push((session.username.clone(), "<PROFILE NAME>"));
+        }
+        replacements.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.len()));
         Self { replacements }
     }
 
@@ -1699,7 +1708,7 @@ pub(super) fn run_game_with_redactor(
     check_cancelled(cancelled)?;
     let mut child = ChildGuard(command.spawn().context("Start Minecraft Java process")?);
     if let Some(profiler) = profiler {
-        notify(profiler.start(child.0.id())?);
+        notify(redactor.redact(&profiler.start(child.0.id())?));
     }
     game_state(GameProcessState::Started);
     let stdout = child.0.stdout.take().context("Open Minecraft stdout")?;

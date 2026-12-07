@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 mod assets_libs;
-mod custom_commands;
+pub(crate) mod custom_commands;
 mod launch;
 mod legacy_applet;
 mod legacy_lwjgl;

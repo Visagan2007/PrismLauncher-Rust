@@ -29,6 +29,9 @@ pub(in crate::ui) struct WorldsPageState {
     dirty: bool,
     force_full: bool,
     worlds: Arc<Vec<WorldInfo>>,
+    sorted_source: Option<Arc<Vec<WorldInfo>>>,
+    sorted_by: Option<(usize, bool)>,
+    sorted_indices: Arc<Vec<usize>>,
     scan_error: Option<String>,
     selected_folders: BTreeSet<String>,
     last_clicked_folder: Option<String>,
@@ -44,6 +47,46 @@ impl WorldsPageState {
 
     pub(in crate::ui) fn invalidate(&mut self) {
         self.dirty = true;
+    }
+
+    fn sorted_indices(&mut self) -> Arc<Vec<usize>> {
+        let sort_spec = self.sort_col.unwrap_or((2, false));
+        if self
+            .sorted_source
+            .as_ref()
+            .is_some_and(|src| Arc::ptr_eq(src, &self.worlds))
+            && self.sorted_by == Some(sort_spec)
+        {
+            return Arc::clone(&self.sorted_indices);
+        }
+        let (sort_col, sort_asc) = sort_spec;
+        let worlds = &self.worlds;
+        let mut indices: Vec<usize> = (0..worlds.len()).collect();
+        indices.sort_by(|&ia, &ib| {
+            let a = &worlds[ia];
+            let b = &worlds[ib];
+            let ord = match sort_col {
+                0 => a
+                    .display_name()
+                    .bytes()
+                    .map(|c| c.to_ascii_lowercase())
+                    .cmp(b.display_name().bytes().map(|c| c.to_ascii_lowercase())),
+                1 => a
+                    .game_mode
+                    .bytes()
+                    .map(|c| c.to_ascii_lowercase())
+                    .cmp(b.game_mode.bytes().map(|c| c.to_ascii_lowercase())),
+                2 => a.last_played.unwrap_or(0).cmp(&b.last_played.unwrap_or(0)),
+                3 => a.size_bytes.cmp(&b.size_bytes),
+                _ => std::cmp::Ordering::Equal,
+            };
+            if sort_asc { ord } else { ord.reverse() }
+        });
+        let arc = Arc::new(indices);
+        self.sorted_source = Some(Arc::clone(&self.worlds));
+        self.sorted_by = Some(sort_spec);
+        self.sorted_indices = Arc::clone(&arc);
+        arc
     }
 
     fn apply_tab(&mut self, saves_dir: PathBuf, tab: &CachedWorldsTab) {
@@ -439,45 +482,24 @@ impl Launcher {
             }
         }
 
-        // Snapshot sorted worlds
-        let mut sorted: Vec<WorldInfo> = (*self.editor_page_state.worlds_page.worlds).clone();
-        let (sort_col, sort_asc) = self
-            .editor_page_state
-            .worlds_page
-            .sort_col
-            .unwrap_or((2, false));
-        sorted.sort_by(|a, b| {
-            let ord = match sort_col {
-                0 => a
-                    .display_name()
-                    .to_ascii_lowercase()
-                    .cmp(&b.display_name().to_ascii_lowercase()),
-                1 => a
-                    .game_mode
-                    .to_ascii_lowercase()
-                    .cmp(&b.game_mode.to_ascii_lowercase()),
-                2 => a.last_played.unwrap_or(0).cmp(&b.last_played.unwrap_or(0)),
-                3 => a.size_bytes.cmp(&b.size_bytes),
-                _ => std::cmp::Ordering::Equal,
-            };
-            if sort_asc { ord } else { ord.reverse() }
-        });
-
-        let selected_worlds: Vec<WorldInfo> = sorted
+        // Reuse cached sorted index order so per-frame painting avoids cloning/sorting all worlds.
+        let worlds_snapshot = Arc::clone(&self.editor_page_state.worlds_page.worlds);
+        let sorted_indices = self.editor_page_state.worlds_page.sorted_indices();
+        let selected_indices: Vec<usize> = sorted_indices
             .iter()
-            .filter(|w| {
+            .copied()
+            .filter(|&idx| {
                 self.editor_page_state
                     .worlds_page
                     .selected_folders
-                    .contains(&w.folder_name)
+                    .contains(&worlds_snapshot[idx].folder_name)
             })
-            .cloned()
             .collect();
-        let single_sel = (selected_worlds.len() == 1).then(|| selected_worlds[0].clone());
-        let any_sel = !selected_worlds.is_empty();
-        let any_has_icon = selected_worlds
+        let single_sel_idx = (selected_indices.len() == 1).then(|| selected_indices[0]);
+        let any_sel = !selected_indices.is_empty();
+        let any_has_icon = selected_indices
             .iter()
-            .any(|w| w.path.join("icon.png").is_file());
+            .any(|&idx| worlds_snapshot[idx].path.join("icon.png").is_file());
 
         // Keyboard shortcuts when no modal has focus
         let mut triggered_action: Option<PendingWorldAction> = None;
@@ -498,7 +520,12 @@ impl Launcher {
                 .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
                 && any_sel
             {
-                triggered_action = Some(PendingWorldAction::Delete(selected_worlds.clone()));
+                triggered_action = Some(PendingWorldAction::Delete(
+                    selected_indices
+                        .iter()
+                        .map(|&idx| worlds_snapshot[idx].clone())
+                        .collect(),
+                ));
             } else if ui
                 .ctx()
                 .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5))
@@ -550,7 +577,11 @@ impl Launcher {
         let fallback_icon = self.artwork.glyphs.get("unknown_server").cloned();
         let linked_badge = self.artwork.glyphs.get("status-linked").cloned();
         let world_tools = self.preferences.world_tools.clone();
-        let selected_set = self.editor_page_state.worlds_page.selected_folders.clone();
+        let selected_set = if selected_indices.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.editor_page_state.worlds_page.selected_folders.clone()
+        };
         let mut clicked_row: Option<(usize, String)> = None;
         let mut double_clicked_world: Option<WorldInfo> = None;
         let mut frame_icons = Vec::new();
@@ -564,9 +595,7 @@ impl Launcher {
                 }
                 let table_h = ui.available_height().max(120.0);
                 let row_h = 70.0_f32;
-                let selected_worlds_ctx = selected_worlds.clone();
-                let single_sel_ctx = single_sel.clone();
-                let world_tools_ctx = world_tools.clone();
+                let world_tools_ctx = &world_tools;
 
                 widgets::data_table_frame(
                     ui,
@@ -575,13 +604,13 @@ impl Launcher {
                         size: vec2(left_w, table_h),
                         columns: &cols,
                         empty_hint: Some("No worlds found."),
-                        row_count: sorted.len(),
+                        row_count: sorted_indices.len(),
                         row_height: Some(row_h),
                     },
                     &mut self.editor_page_state.worlds_page.sort_col,
                     None,
                     |ui, idx, col_widths, row_w| {
-                        let world = &sorted[idx];
+                        let world = &worlds_snapshot[sorted_indices[idx]];
                         let is_sel = selected_set.contains(&world.folder_name);
                         let (row_rect, row_resp) = ui.allocate_exact_size(
                             vec2(row_w.max(left_w - 8.0), row_h),
@@ -727,70 +756,78 @@ impl Launcher {
                             }
                         });
                         resp_tip.context_menu(|menu_ui| {
-                            if menu_ui.button("Add").clicked() {
+                            let theme = crate::ui::theme::ResolvedTheme::from_ctx(menu_ui.ctx());
+                            widgets::apply_qt_menu_style(menu_ui.style_mut(), &theme);
+                            if widgets::menu_item_button(menu_ui, true, "Add").clicked() {
                                 triggered_add = true;
                                 menu_ui.close_menu();
                             }
                             menu_ui.separator();
                             if supports_join
-                                && menu_ui
-                                    .add_enabled(
-                                        single_sel_ctx.is_some() && !is_running,
-                                        egui::Button::new("Join"),
-                                    )
-                                    .clicked()
-                            {
-                                triggered_join = single_sel_ctx.clone();
-                                menu_ui.close_menu();
-                            }
-                            if menu_ui
-                                .add_enabled(single_sel_ctx.is_some(), egui::Button::new("Rename"))
-                                .clicked()
-                                && let Some(w) = single_sel_ctx.clone()
-                            {
-                                triggered_action = Some(PendingWorldAction::Rename(w));
-                                menu_ui.close_menu();
-                            }
-                            if menu_ui
-                                .add_enabled(single_sel_ctx.is_some(), egui::Button::new("Copy"))
-                                .clicked()
-                                && let Some(w) = single_sel_ctx.clone()
-                            {
-                                triggered_action = Some(PendingWorldAction::Copy(w));
-                                menu_ui.close_menu();
-                            }
-                            if menu_ui
-                                .add_enabled(any_sel, egui::Button::new("Delete"))
-                                .clicked()
-                            {
-                                triggered_action =
-                                    Some(PendingWorldAction::Delete(selected_worlds_ctx.clone()));
-                                menu_ui.close_menu();
-                            }
-                            if menu_ui
-                                .add_enabled(
-                                    single_sel_ctx.is_some(),
-                                    egui::Button::new("Data Packs"),
+                                && widgets::menu_item_button(
+                                    menu_ui,
+                                    single_sel_idx.is_some() && !is_running,
+                                    "Join",
                                 )
                                 .clicked()
-                                && let Some(w) = single_sel_ctx.clone()
                             {
-                                triggered_action = Some(PendingWorldAction::DataPacks(w));
+                                triggered_join =
+                                    single_sel_idx.map(|i| worlds_snapshot[i].clone());
+                                menu_ui.close_menu();
+                            }
+                            if widgets::menu_item_button(menu_ui, single_sel_idx.is_some(), "Rename")
+                                .clicked()
+                                && let Some(i) = single_sel_idx
+                            {
+                                triggered_action =
+                                    Some(PendingWorldAction::Rename(worlds_snapshot[i].clone()));
+                                menu_ui.close_menu();
+                            }
+                            if widgets::menu_item_button(menu_ui, single_sel_idx.is_some(), "Copy")
+                                .clicked()
+                                && let Some(i) = single_sel_idx
+                            {
+                                triggered_action =
+                                    Some(PendingWorldAction::Copy(worlds_snapshot[i].clone()));
+                                menu_ui.close_menu();
+                            }
+                            if widgets::menu_item_button(menu_ui, any_sel, "Delete").clicked() {
+                                triggered_action = Some(PendingWorldAction::Delete(
+                                    selected_indices
+                                        .iter()
+                                        .map(|&i| worlds_snapshot[i].clone())
+                                        .collect(),
+                                ));
+                                menu_ui.close_menu();
+                            }
+                            if widgets::menu_item_button(
+                                menu_ui,
+                                single_sel_idx.is_some(),
+                                "Data Packs",
+                            )
+                            .clicked()
+                                && let Some(i) = single_sel_idx
+                            {
+                                triggered_action = Some(PendingWorldAction::DataPacks(
+                                    worlds_snapshot[i].clone(),
+                                ));
                                 menu_ui.close_menu();
                             }
                             menu_ui.menu_button("Tools", |sub| {
+                                let sub_theme = crate::ui::theme::ResolvedTheme::from_ctx(sub.ctx());
+                                widgets::apply_qt_menu_style(sub.style_mut(), &sub_theme);
                                 if world_tools_ctx.is_empty() {
-                                    sub.add_enabled(false, egui::Button::new("No Tools Added"));
+                                    widgets::menu_item_button(sub, false, "No Tools Added");
                                     sub.separator();
-                                    if sub.button("Open Settings").clicked() {
+                                    if widgets::menu_item_button(sub, true, "Open Settings").clicked() {
                                         triggered_open_tools_settings = true;
                                         sub.close_menu();
                                     }
-                                } else if let Some(w) = &single_sel_ctx {
-                                    for (tname, tcmd) in &world_tools_ctx {
-                                        if sub.button(tname).clicked() {
+                                } else if let Some(i) = single_sel_idx {
+                                    for (tname, tcmd) in world_tools_ctx {
+                                        if widgets::menu_item_button(sub, true, tname).clicked() {
                                             triggered_action = Some(PendingWorldAction::Tool {
-                                                world: w.clone(),
+                                                world: worlds_snapshot[i].clone(),
                                                 name: tname.clone(),
                                                 command: tcmd.clone(),
                                             });
@@ -799,30 +836,29 @@ impl Launcher {
                                     }
                                 }
                             });
-                            if menu_ui
-                                .add_enabled(any_has_icon, egui::Button::new("Reset Icon"))
+                            if widgets::menu_item_button(menu_ui, any_has_icon, "Reset Icon")
                                 .clicked()
                             {
                                 triggered_reset_icon = true;
                                 menu_ui.close_menu();
                             }
                             menu_ui.separator();
-                            if menu_ui
-                                .add_enabled(
-                                    single_sel_ctx.is_some(),
-                                    egui::Button::new("Copy Seed"),
-                                )
-                                .clicked()
+                            if widgets::menu_item_button(
+                                menu_ui,
+                                single_sel_idx.is_some(),
+                                "Copy Seed",
+                            )
+                            .clicked()
                             {
                                 triggered_copy_seed = true;
                                 menu_ui.close_menu();
                             }
                             menu_ui.separator();
-                            if menu_ui.button("Refresh").clicked() {
+                            if widgets::menu_item_button(menu_ui, true, "Refresh").clicked() {
                                 triggered_refresh = true;
                                 menu_ui.close_menu();
                             }
-                            if menu_ui.button("View Folder").clicked() {
+                            if widgets::menu_item_button(menu_ui, true, "View Folder").clicked() {
                                 triggered_open_folder = true;
                                 menu_ui.close_menu();
                             }
@@ -850,63 +886,71 @@ impl Launcher {
                             ui,
                             w,
                             "Join",
-                            single_sel.is_some() && !is_running,
+                            single_sel_idx.is_some() && !is_running,
                         )
                         .on_hover_text("Join the selected world.")
                         .clicked()
                     {
-                        triggered_join = single_sel.clone();
+                        triggered_join = single_sel_idx.map(|i| worlds_snapshot[i].clone());
                     }
-                    if widgets::widebar_button(ui, w, "Rename", single_sel.is_some())
+                    if widgets::widebar_button(ui, w, "Rename", single_sel_idx.is_some())
                         .on_hover_text("Rename the selected world.")
                         .clicked()
-                        && let Some(world) = single_sel.clone()
+                        && let Some(i) = single_sel_idx
                     {
-                        triggered_action = Some(PendingWorldAction::Rename(world));
+                        triggered_action =
+                            Some(PendingWorldAction::Rename(worlds_snapshot[i].clone()));
                     }
-                    if widgets::widebar_button(ui, w, "Copy", single_sel.is_some())
+                    if widgets::widebar_button(ui, w, "Copy", single_sel_idx.is_some())
                         .on_hover_text("Copy the selected world.")
                         .clicked()
-                        && let Some(world) = single_sel.clone()
+                        && let Some(i) = single_sel_idx
                     {
-                        triggered_action = Some(PendingWorldAction::Copy(world));
+                        triggered_action =
+                            Some(PendingWorldAction::Copy(worlds_snapshot[i].clone()));
                     }
                     if widgets::widebar_button(ui, w, "Delete", any_sel)
                         .on_hover_text("Delete the selected world(s).")
                         .clicked()
                     {
-                        triggered_action = Some(PendingWorldAction::Delete(selected_worlds.clone()));
+                        triggered_action = Some(PendingWorldAction::Delete(
+                            selected_indices
+                                .iter()
+                                .map(|&i| worlds_snapshot[i].clone())
+                                .collect(),
+                        ));
                     }
-                    if widgets::widebar_button(ui, w, "Data Packs", single_sel.is_some())
+                    if widgets::widebar_button(ui, w, "Data Packs", single_sel_idx.is_some())
                         .on_hover_text("Manage data packs for this world.")
                         .clicked()
-                        && let Some(world) = single_sel.clone()
+                        && let Some(i) = single_sel_idx
                     {
-                        triggered_action = Some(PendingWorldAction::DataPacks(world));
+                        triggered_action =
+                            Some(PendingWorldAction::DataPacks(worlds_snapshot[i].clone()));
                     }
                     let (tools_primary, _) = widgets::widebar_menu_button(
                         ui,
                         "worlds_tools_btn_menu",
                         w,
                         "Tools",
-                        single_sel.is_some(),
+                        single_sel_idx.is_some(),
                         |sub| {
                             if world_tools.is_empty() {
-                                sub.add_enabled(false, egui::Button::new("No Tools Added"));
+                                widgets::menu_item_button(sub, false, "No Tools Added");
                                 sub.separator();
-                                if sub.button("Open Settings").clicked() {
+                                if widgets::menu_item_button(sub, true, "Open Settings").clicked() {
                                     triggered_open_tools_settings = true;
-                                    sub.close_menu();
+                                    widgets::close_menu_or_popup(sub);
                                 }
-                            } else if let Some(world) = &single_sel {
+                            } else if let Some(i) = single_sel_idx {
                                 for (tname, tcmd) in &world_tools {
-                                    if sub.button(tname).clicked() {
+                                    if widgets::menu_item_button(sub, true, tname).clicked() {
                                         triggered_action = Some(PendingWorldAction::Tool {
-                                            world: world.clone(),
+                                            world: worlds_snapshot[i].clone(),
                                             name: tname.clone(),
                                             command: tcmd.clone(),
                                         });
-                                        sub.close_menu();
+                                        widgets::close_menu_or_popup(sub);
                                     }
                                 }
                             }
@@ -924,7 +968,7 @@ impl Launcher {
                         triggered_reset_icon = true;
                     }
                     widgets::widebar_separator(ui);
-                    if widgets::widebar_button(ui, w, "Copy Seed", single_sel.is_some())
+                    if widgets::widebar_button(ui, w, "Copy Seed", single_sel_idx.is_some())
                         .on_hover_text("Copy the selected world's seed to the clipboard.")
                         .clicked()
                     {
@@ -956,15 +1000,19 @@ impl Launcher {
             let state = &mut self.editor_page_state.worlds_page;
             if modifiers.shift
                 && let Some(anchor) = state.last_clicked_folder.clone()
-                && let Some(anchor_pos) = sorted.iter().position(|w| w.folder_name == anchor)
+                && let Some(anchor_pos) = sorted_indices
+                    .iter()
+                    .position(|&idx| worlds_snapshot[idx].folder_name == anchor)
             {
                 let lo = anchor_pos.min(vis_pos);
                 let hi = anchor_pos.max(vis_pos);
                 if !modifiers.command {
                     state.selected_folders.clear();
                 }
-                for w in &sorted[lo..=hi] {
-                    state.selected_folders.insert(w.folder_name.clone());
+                for &idx in &sorted_indices[lo..=hi] {
+                    state
+                        .selected_folders
+                        .insert(worlds_snapshot[idx].folder_name.clone());
                 }
             } else if modifiers.command {
                 if !state.selected_folders.remove(&folder) {
@@ -1005,8 +1053,8 @@ impl Launcher {
 
         if triggered_reset_icon {
             let mut reset_count = 0usize;
-            for w in &selected_worlds {
-                match reset_world_icon(&w.path) {
+            for &idx in &selected_indices {
+                match reset_world_icon(&worlds_snapshot[idx].path) {
                     Ok(true) => reset_count += 1,
                     Ok(false) => {}
                     Err(err) => self.show_error(err),
@@ -1018,8 +1066,8 @@ impl Launcher {
             }
         }
 
-        if triggered_copy_seed && let Some(w) = &single_sel {
-            let seed_str = w.seed.to_string();
+        if triggered_copy_seed && let Some(i) = single_sel_idx {
+            let seed_str = worlds_snapshot[i].seed.to_string();
             ui.ctx().copy_text(seed_str.clone());
             self.flash = format!("Copied seed {seed_str} to clipboard.");
         }
@@ -1382,51 +1430,17 @@ fn paint_world_cell(ui: &Ui, min: egui::Pos2, w: f32, h: f32, text: &str, color:
 }
 
 fn launch_world_tool(world_path: &Path, command_template: &str) -> anyhow::Result<()> {
-    let world_str = world_path.to_string_lossy();
-    let args: Vec<_> = split_command_args(command_template)
-        .into_iter()
-        .map(|argument| argument.replace("${WORLD_PATH}", &world_str).replace("$WORLD_PATH", &world_str))
-        .collect();
-    anyhow::ensure!(!args.is_empty(), "The tool command is empty.");
-    let mut cmd = Command::new(&args[0]);
-    if args.len() > 1 {
-        cmd.args(&args[1..]);
-    }
+    let environment = std::collections::BTreeMap::from([
+        ("WORLD_PATH".into(), world_path.as_os_str().to_owned()),
+    ]);
+    let mut args = minecraft::custom_commands::command_arguments(command_template, &environment);
+    let executable = args.next().ok_or_else(|| anyhow::anyhow!("The tool command is empty."))?;
+    let mut cmd = Command::new(executable);
+    cmd.args(args);
     cmd.env("WORLD_PATH", world_path)
         .current_dir(world_path)
         .spawn()?;
     Ok(())
-}
-
-fn split_command_args(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut in_token = false;
-    for ch in raw.chars() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => current.push(ch),
-            None if ch == '"' || ch == '\'' => {
-                quote = Some(ch);
-                in_token = true;
-            }
-            None if ch.is_whitespace() => {
-                if in_token {
-                    out.push(std::mem::take(&mut current));
-                    in_token = false;
-                }
-            }
-            None => {
-                current.push(ch);
-                in_token = true;
-            }
-        }
-    }
-    if in_token {
-        out.push(current);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1446,7 +1460,7 @@ mod tests {
 
     #[test]
     fn splits_world_tool_command_preserving_quoted_world_paths() {
-        let args = split_command_args(r#""C:\Program Files\Tool\nbtexplorer.exe" "C:\saves\My World""#);
+        let args = minecraft::custom_commands::split_args(r#""C:\Program Files\Tool\nbtexplorer.exe" "C:\saves\My World""#);
         assert_eq!(
             args,
             vec![

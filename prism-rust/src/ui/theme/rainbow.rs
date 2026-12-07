@@ -4,6 +4,98 @@ use crate::minecraft::LogLevel;
 
 use super::LogColors;
 
+#[derive(Default)]
+pub(in crate::ui) struct Konami {
+    progress: usize,
+    pub(in crate::ui) enabled: bool,
+}
+
+impl Konami {
+    pub(in crate::ui) fn key_pressed(&mut self, key: eframe::egui::Key) {
+        use eframe::egui::Key::*;
+        const CODE: [eframe::egui::Key; 10] =
+            [ArrowUp, ArrowUp, ArrowDown, ArrowDown, ArrowLeft, ArrowRight, ArrowLeft, ArrowRight, B, A];
+        if key == CODE[self.progress] {
+            self.progress += 1;
+            if self.progress == CODE.len() {
+                self.enabled = !self.enabled;
+                self.progress = 0;
+            }
+        } else {
+            self.progress = usize::from(key == CODE[0]);
+        }
+    }
+
+    pub(in crate::ui) fn reset_sequence(&mut self) {
+        self.progress = 0;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn konami_sequence_toggles_and_discards_partial_input() {
+    use eframe::egui::Key::*;
+    let sequence = [
+        ArrowUp, ArrowUp, ArrowDown, ArrowDown, ArrowLeft, ArrowRight,
+        ArrowLeft, ArrowRight, B, A,
+    ];
+    let mut konami = Konami::default();
+    for key in &sequence[..5] {
+        konami.key_pressed(*key);
+    }
+    konami.reset_sequence();
+    for key in &sequence[5..] {
+        konami.key_pressed(*key);
+    }
+    assert!(!konami.enabled);
+    for expected in [true, false] {
+        for key in sequence {
+            konami.key_pressed(key);
+        }
+        assert_eq!(konami.enabled, expected);
+    }
+}
+
+pub(in crate::ui) fn paint_secret_gradient(ui: &eframe::egui::Ui, vertical: bool, diagonal: bool) {
+    use eframe::egui::{Mesh, pos2};
+    let rect = ui.max_rect();
+    let colors = [
+        (125, 0, 0), (125, 125, 0), (0, 125, 0), (0, 125, 125),
+        (0, 0, 125), (125, 0, 125), (125, 0, 0),
+    ];
+    let mut mesh = Mesh::default();
+    // The diagonal uses triangular bands, with the same six stops as the toolbars.
+    if diagonal {
+        for (index, (r, g, b)) in colors.into_iter().enumerate() {
+            let t = index as f32 / 3.0;
+            let a = t.min(1.0);
+            let b_offset = (t - 1.0).max(0.0);
+            let color = Color32::from_rgb(r, g, b);
+            mesh.colored_vertex(pos2(rect.left() + a * rect.width(), rect.top() + b_offset * rect.height()), color);
+            mesh.colored_vertex(pos2(rect.left() + b_offset * rect.width(), rect.top() + a * rect.height()), color);
+        }
+    } else {
+        for (index, (r, g, b)) in colors.into_iter().enumerate() {
+            let t = index as f32 / 6.0;
+            let color = Color32::from_rgb(r, g, b);
+            let (a, b) = if vertical {
+                let y = rect.top() + rect.height() * t;
+                (pos2(rect.left(), y), pos2(rect.right(), y))
+            } else {
+                let x = rect.left() + rect.width() * t;
+                (pos2(x, rect.top()), pos2(x, rect.bottom()))
+            };
+            mesh.colored_vertex(a, color);
+            mesh.colored_vertex(b, color);
+        }
+    }
+    for i in (0..12).step_by(2) {
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i + 1, i + 2, i + 3);
+    }
+    ui.painter().add(eframe::egui::Shape::mesh(mesh));
+}
+
 const YC: [f64; 3] = [0.2126, 0.7152, 0.0722];
 
 #[inline]

@@ -1201,27 +1201,134 @@ pub(super) fn menu_separator(ui: &mut Ui) {
     );
 }
 
+pub(super) fn apply_qt_menu_style(style: &mut egui::Style, theme: &super::theme::ResolvedTheme) {
+    style.wrap_mode = Some(egui::TextWrapMode::Extend);
+    style.spacing.menu_margin = Margin::symmetric(3, 4);
+    style.spacing.item_spacing = vec2(0.0, 1.0);
+    style.spacing.button_padding = vec2(10.0, 4.0);
+    style.spacing.interact_size.y = 22.0;
+    style.visuals.menu_corner_radius = CornerRadius::same(3);
+    style.visuals.window_fill = theme.active.window;
+    style.visuals.window_stroke = Stroke::new(1.0_f32, theme.border_color());
+    style.visuals.widgets.noninteractive.weak_bg_fill = theme.active.window;
+    style.visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    style.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+    style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+    style.visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
+    style.visuals.widgets.hovered.expansion = 0.0;
+    style.visuals.widgets.active.bg_stroke = Stroke::NONE;
+    style.visuals.widgets.active.corner_radius = CornerRadius::same(3);
+    style.visuals.widgets.active.expansion = 0.0;
+    style.visuals.widgets.open.bg_stroke = Stroke::NONE;
+    style.visuals.widgets.open.corner_radius = CornerRadius::same(3);
+}
+
+pub(super) fn close_menu_or_popup(ui: &mut Ui) {
+    ui.close_menu();
+    ui.memory_mut(|m| m.close_popup());
+}
+
+pub(super) fn menu_item_button(ui: &mut Ui, enabled: bool, label: &str) -> Response {
+    if enabled {
+        ui.add(egui::Button::new(label).wrap_mode(egui::TextWrapMode::Extend))
+    } else {
+        ui.add_enabled(
+            false,
+            egui::Button::new(label)
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .wrap_mode(egui::TextWrapMode::Extend),
+        )
+    }
+}
+
+pub(super) fn popup_menu_below_widget<R>(
+    parent_ui: &mut Ui,
+    popup_id: Id,
+    widget_response: &Response,
+    close_behavior: egui::PopupCloseBehavior,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    if !parent_ui.memory(|m| m.is_popup_open(popup_id)) {
+        return None;
+    }
+
+    let theme = super::theme::ResolvedTheme::from_ctx(parent_ui.ctx());
+    let mut menu_style = parent_ui.style().as_ref().clone();
+    apply_qt_menu_style(&mut menu_style, &theme);
+
+    let frame = egui::Frame::menu(&menu_style);
+    let min_inner_w = (widget_response.rect.width() - frame.total_margin().sum().x).max(0.0);
+    let default_w = parent_ui.style().spacing.menu_width.max(min_inner_w);
+    let screen_rect = parent_ui.ctx().screen_rect();
+    let prev_w = egui::AreaState::load(parent_ui.ctx(), popup_id)
+        .and_then(|s| s.size)
+        .map_or(default_w, |s| s.x);
+
+    let mut left_bottom = widget_response.rect.left_bottom();
+    let mut right_bottom = widget_response.rect.right_bottom();
+    if let Some(to_global) = parent_ui
+        .ctx()
+        .layer_transform_to_global(parent_ui.layer_id())
+    {
+        left_bottom = to_global * left_bottom;
+        right_bottom = to_global * right_bottom;
+    }
+    let (pos, pivot) = if left_bottom.x + prev_w > screen_rect.right()
+        && right_bottom.x - prev_w >= screen_rect.left()
+    {
+        (right_bottom, Align2::RIGHT_TOP)
+    } else {
+        (left_bottom, Align2::LEFT_TOP)
+    };
+
+    let response = egui::Area::new(popup_id)
+        .kind(egui::UiKind::Popup)
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .pivot(pivot)
+        .default_width(default_w)
+        .constrain_to(screen_rect)
+        .show(parent_ui.ctx(), |ui| {
+            ui.set_style(menu_style);
+            frame
+                .show(ui, |ui| {
+                    ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
+                        ui.set_min_width(min_inner_w);
+                        add_contents(ui)
+                    })
+                    .inner
+                })
+                .inner
+        });
+
+    let should_close = match close_behavior {
+        egui::PopupCloseBehavior::CloseOnClick => widget_response.clicked_elsewhere(),
+        egui::PopupCloseBehavior::CloseOnClickOutside => {
+            widget_response.clicked_elsewhere() && response.response.clicked_elsewhere()
+        }
+        egui::PopupCloseBehavior::IgnoreClicks => false,
+    };
+
+    if parent_ui.input(|i| i.key_pressed(egui::Key::Escape)) || should_close {
+        parent_ui.memory_mut(|mem| mem.close_popup());
+    }
+    Some(response.inner)
+}
+
 pub(super) fn toolbar_menu(ui: &mut Ui, id: &'static str, button: &Response, contents: impl FnOnce(&mut Ui)) {
     let popup_id = ui.make_persistent_id(id);
     if button.clicked() {
         ui.memory_mut(|memory| memory.toggle_popup(popup_id));
     }
-    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
-    ui.scope(|ui| {
-        let style = ui.style_mut();
-        style.spacing.menu_margin = Margin::symmetric(4, 3);
-        style.spacing.item_spacing = vec2(0.0, 0.0);
-        style.visuals.menu_corner_radius = CornerRadius::same(3);
-        style.visuals.window_fill = theme.active.window;
-        style.visuals.window_stroke = Stroke::new(1.0_f32, theme.border_color());
-        egui::popup_below_widget(
-            ui,
-            popup_id,
-            button,
-            egui::PopupCloseBehavior::CloseOnClick,
-            contents,
-        );
-    });
+    popup_menu_below_widget(
+        ui,
+        popup_id,
+        button,
+        egui::PopupCloseBehavior::CloseOnClick,
+        contents,
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1921,16 +2028,13 @@ pub(super) fn widebar_menu_button(
             primary = true;
         }
     }
-    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
-    ui.scope(|ui| {
-        let style = ui.style_mut();
-        style.spacing.menu_margin = Margin::symmetric(4, 3);
-        style.spacing.item_spacing = vec2(0.0, 1.0);
-        style.visuals.menu_corner_radius = CornerRadius::same(3);
-        style.visuals.window_fill = theme.active.window;
-        style.visuals.window_stroke = Stroke::new(1.0_f32, theme.border_color());
-        egui::popup_below_widget(ui, popup_id, &resp, egui::PopupCloseBehavior::CloseOnClick, menu_contents);
-    });
+    popup_menu_below_widget(
+        ui,
+        popup_id,
+        &resp,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        menu_contents,
+    );
     (primary, resp)
 }
 
@@ -2180,16 +2284,25 @@ impl InfoFrameContent {
     }
 }
 
+const INFO_FRAME_MAX_HEIGHT: f32 = 120.0;
+const INFO_FRAME_ICON_SIZE: f32 = 64.0;
+
 /// Renders upstream `InfoFrame` (max height 120px, collapsible to 0 when empty, `...` detail trigger).
 /// Returns `Some(full_text)` when user clicks an elided `...` link to open full selectable dialog.
-pub(super) fn info_frame(ui: &mut Ui, id_salt: &str, width: f32, content: &InfoFrameContent) -> Option<String> {
+pub(super) fn info_frame(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    fixed_height: Option<f32>,
+    content: &InfoFrameContent,
+) -> Option<String> {
     if content.is_empty() {
         return None;
     }
     let mut full_popup = None;
     let (base_bg, _) = Launcher::prism_base_colors(ui.visuals());
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
-    let max_h = 120.0_f32;
+    let height = fixed_height.unwrap_or(INFO_FRAME_MAX_HEIGHT);
 
     egui::Frame::new()
         .fill(ui.visuals().panel_fill)
@@ -2198,34 +2311,34 @@ pub(super) fn info_frame(ui: &mut Ui, id_salt: &str, width: f32, content: &InfoF
         .show(ui, |ui| {
             ui.set_width(width);
             ui.set_max_width(width);
-            ui.set_max_height(max_h);
+            ui.set_max_height(height);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if let Some(tex_id) = content.icon {
-                    let (icon_rect, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
-                    ui.painter().image(
-                        tex_id,
-                        icon_rect,
-                        egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-                let area_w = if content.icon.is_some() {
-                    (width - 70.0).max(80.0)
-                } else {
-                    width
-                };
-                egui::Frame::new()
+                let icon = content.icon.map(|texture| {
+                    let (_, rect) = ui.allocate_space(Vec2::splat(INFO_FRAME_ICON_SIZE));
+                    (texture, rect)
+                });
+                let vertical_padding = if fixed_height.is_some() { 3 } else { 6 };
+                let details_frame = egui::Frame::new()
                     .fill(base_bg)
                     .stroke(border)
                     .corner_radius(0.0)
-                    .inner_margin(Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.set_width((area_w - 14.0).max(60.0));
-                        egui::ScrollArea::vertical()
+                    .inner_margin(Margin::symmetric(6, vertical_padding));
+                let margin_height = details_frame.total_margin().sum().y;
+                let details = ui.vertical(|ui| {
+                    details_frame.show(ui, |ui| {
+                        if icon.is_some() {
+                            ui.set_min_height(INFO_FRAME_ICON_SIZE - margin_height);
+                        }
+                        let scroll_height = height - margin_height;
+                        let mut scroll = egui::ScrollArea::vertical()
                             .id_salt(id_salt)
-                            .auto_shrink([false, true])
-                            .max_height(max_h - 14.0)
+                            .auto_shrink([false, fixed_height.is_none()])
+                            .max_height(scroll_height);
+                        if fixed_height.is_some() {
+                            scroll = scroll.min_scrolled_height(scroll_height);
+                        }
+                        scroll
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 3.0;
                                 if !content.name.is_empty() {
@@ -2306,6 +2419,16 @@ pub(super) fn info_frame(ui: &mut Ui, id_salt: &str, width: f32, content: &InfoF
                                 }
                             });
                     });
+                });
+                if let Some((texture, rect)) = icon {
+                    let offset_y = details.response.rect.center().y - rect.center().y;
+                    ui.painter().image(
+                        texture,
+                        rect.translate(vec2(0.0, offset_y)),
+                        egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
             });
         });
 

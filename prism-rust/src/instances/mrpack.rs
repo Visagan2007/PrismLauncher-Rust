@@ -7,7 +7,7 @@ use sha2::{Digest, Sha512};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -84,7 +84,7 @@ struct Download {
 }
 
 pub struct PreparedMrpack {
-    archive: ZipArchive<File>,
+    archive: ZipArchive<BufReader<File>>,
     raw: Vec<u8>,
     index: Index,
     downloads: Vec<Download>,
@@ -364,20 +364,22 @@ impl Store {
     }
 
     pub fn prepare_mrpack_file(source: File) -> Result<PreparedMrpack> {
-        let archive = ZipArchive::new(source).context("Open Modrinth pack archive")?;
+        let archive =
+            ZipArchive::new(BufReader::new(source)).context("Open Modrinth pack archive")?;
         Self::prepare_mrpack_archive(archive)
     }
 
     #[cfg(test)]
     pub fn prepare_mrpack_if_present(source: &Path) -> Result<Option<PreparedMrpack>> {
-        let archive = ZipArchive::new(File::open(source)?).context("Open instance archive")?;
+        let archive = ZipArchive::new(BufReader::new(File::open(source)?))
+            .context("Open instance archive")?;
         if archive.index_for_name(INDEX_NAME).is_none() {
             return Ok(None);
         }
         Self::prepare_mrpack_archive(archive).map(Some)
     }
 
-    fn prepare_mrpack_archive(mut archive: ZipArchive<File>) -> Result<PreparedMrpack> {
+    fn prepare_mrpack_archive(mut archive: ZipArchive<BufReader<File>>) -> Result<PreparedMrpack> {
         let raw = read_index(&mut archive)?;
         let mut index: Index = serde_json::from_slice(&raw).context("Read Modrinth pack index")?;
         ensure!(
@@ -859,7 +861,7 @@ fn write_pack_settings(
     Ok(())
 }
 
-fn read_index(archive: &mut ZipArchive<File>) -> Result<Vec<u8>> {
+fn read_index(archive: &mut ZipArchive<BufReader<File>>) -> Result<Vec<u8>> {
     let entry = archive
         .by_name(INDEX_NAME)
         .context("Missing modrinth.index.json at the archive root")?;
@@ -1013,7 +1015,7 @@ fn validate_index_path(path: &str) -> Result<()> {
 }
 
 fn apply_overrides(
-    archive: &mut ZipArchive<File>,
+    archive: &mut ZipArchive<BufReader<File>>,
     game_dir: &Path,
     layer: &str,
     cancelled: Option<&AtomicBool>,

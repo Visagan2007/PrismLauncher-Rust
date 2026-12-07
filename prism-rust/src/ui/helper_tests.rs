@@ -42,6 +42,30 @@ fn paused_log_sink_preserves_existing_lines_and_resumes_without_backlog() {
 }
 
 #[test]
+fn live_log_stops_at_the_limit_and_resumes_after_clear() {
+    let sink = LogSink::default();
+    sink.set_limits(3, true);
+    let mut visible = VecDeque::new();
+    sink.push("first".into());
+    sink.drain_into(&mut visible);
+    for line in ["second", "overflow", "dropped"] {
+        sink.push(line.into());
+    }
+    sink.drain_into(&mut visible);
+    assert_eq!(visible.iter().take(2).map(String::as_str).collect::<Vec<_>>(), ["first", "second"]);
+    assert!(visible[2].contains("Log history limit reached"));
+
+    sink.clear();
+    visible.clear();
+    sink.set_limits(2, false);
+    for line in ["first", "second", "third"] {
+        sink.push(line.into());
+        sink.drain_into(&mut visible);
+    }
+    assert_eq!(visible.into_iter().collect::<Vec<_>>(), ["second", "third"]);
+}
+
+#[test]
 fn case_insensitive_search_does_not_need_allocation() {
     assert!(contains_ignore_ascii_case("Fabric-Loader 0.15", "fabric"));
     assert!(contains_ignore_ascii_case("anything", ""));

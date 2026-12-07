@@ -209,6 +209,7 @@ pub struct Launcher {
     artwork: Artwork,
     theme_registry: theme::ThemeRegistry,
     active_theme: theme::ResolvedTheme,
+    konami: theme::rainbow::Konami,
     #[cfg(target_os = "macos")]
     native_menu: Option<NativeMenu>,
     instances: Vec<Instance>,
@@ -289,7 +290,7 @@ pub struct Launcher {
     show_offline_account_input: bool,
     pub(in crate::ui) msa_login: Option<msa_login_dialog::MsaLoginDialog>,
     pub(in crate::ui) launch_refresh_wait: Option<PendingRefreshLaunch>,
-    pub(in crate::ui) pending_reauth_launch: Option<(Instance, Option<LaunchTarget>)>,
+    pub(in crate::ui) pending_reauth_launch: Option<(Instance, Option<LaunchTarget>, String)>,
     java_test_status: Option<String>,
     java_test_ok: bool,
     java_test_request: Option<u64>,
@@ -342,6 +343,7 @@ impl Launcher {
             artwork: Artwork::new(ctx),
             theme_registry,
             active_theme: initial_theme,
+            konami: theme::rainbow::Konami::default(),
             #[cfg(target_os = "macos")]
             native_menu: None,
             instances: Vec::new(),
@@ -883,7 +885,7 @@ impl Launcher {
                     .and_then(|key| accounts.iter().position(|account| account.matches_key(key)));
                 self.accounts = accounts;
                 self.account_states.retain(|key, _| {
-                    self.accounts.iter().any(|account| account.matches_key(key))
+                    self.accounts.iter().any(|account| account.account_key() == key)
                 });
                 for account in &self.accounts {
                     self.account_states
@@ -1504,6 +1506,7 @@ impl Launcher {
         self.flash = format!("Preparing {}…", instance.name);
         self.log.clear();
         self.log_sink.clear();
+        self.log_sink.set_limits(self.preferences.console_max_lines, self.preferences.console_overflow_stop);
         self.log_revision = self.log_sink.revision();
         self.log_instance = Some(instance.id.clone());
         if show_console_on_launch && self.dialog.is_none() && self.selected_editor.is_none() {
@@ -1578,6 +1581,7 @@ impl Launcher {
     }
 
     fn drain_log(&mut self) {
+        self.log_sink.set_limits(self.preferences.console_max_lines, self.preferences.console_overflow_stop);
         if let Some(rev) = self.log_sink.drain_into(&mut self.log) {
             self.log_revision = rev;
         }
@@ -1995,6 +1999,7 @@ impl Launcher {
                                 }
                             }
                             Err(_) if aborted => {
+                                self.load_accounts();
                                 self.flash = "Skin update cancelled.".into();
                             }
                             Err(err) => {
@@ -2039,6 +2044,7 @@ impl Launcher {
                                                 in_use,
                                             },
                                         );
+                                        self.load_accounts();
                                     }
                                 }
                                 self.show_error_box(
@@ -2642,7 +2648,7 @@ impl Launcher {
                 self.action_item(ui, "Create Shortcut", Action::Shortcut);
                 ui.separator();
                 self.action_item(ui, "Settings...", Action::Settings);
-                if ui.button("Close Window").clicked() {
+                if widgets::menu_item_button(ui, true, "Close Window").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
@@ -2650,7 +2656,7 @@ impl Launcher {
                 self.action_item(ui, "Undo Last Instance Deletion", Action::Restore)
             });
             ui.menu_button("View", |ui| {
-                if ui.button("Show Launcher Toolbar").clicked() {
+                if widgets::menu_item_button(ui, true, "Show Launcher Toolbar").clicked() {
                     self.preferences.show_menu_bar = false;
                     self.save_preferences();
                     ui.close_menu();
@@ -3504,7 +3510,7 @@ impl Launcher {
             if arrow_clicked {
                 ui.memory_mut(|memory| memory.toggle_popup(popup_id));
             }
-            egui::popup_below_widget(
+            widgets::popup_menu_below_widget(
                 ui,
                 popup_id,
                 resp,
@@ -4263,7 +4269,7 @@ impl Launcher {
     fn instance_tile(&mut self, ui: &mut Ui, index: usize, tile_width: f32) {
         const ICON_HEIGHT: f32 = 53.0;
         const LABEL_HEIGHT: f32 = 22.0;
-        let Some(instance) = self.instances.get(index).cloned() else {
+        let Some(instance) = self.instances.get(index) else {
             return;
         };
         let renaming = self
@@ -4319,6 +4325,7 @@ impl Launcher {
         };
         let response = ui.interact(hit_rect, id, Sense::click());
         let selected = self.selected.as_ref() == Some(&instance.id);
+        let mut committed_rename: Option<String> = None;
         // Tiles scrolled out of view are still registered above (so keyboard focus keeps
         // working) but are not painted, which also avoids decoding their icons.
         if let Some(name) = name {
@@ -4401,7 +4408,7 @@ impl Launcher {
                         } else if enter || (rename.focus_seen && output.response.lost_focus()) {
                             let trimmed = rename.text.trim();
                             if !trimmed.is_empty() && trimmed != instance.name {
-                                self.apply_text(Action::Rename, &instance, trimmed);
+                                committed_rename = Some(trimmed.to_owned());
                             }
                         } else {
                             self.inline_rename = Some(rename);
@@ -4460,8 +4467,15 @@ impl Launcher {
         let keyboard_launch = can_launch
             && response.has_focus()
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        if response.clicked() || response.secondary_clicked() || keyboard_launch {
-            let id = instance.id.clone();
+        let select_id = (response.clicked() || response.secondary_clicked() || keyboard_launch)
+            .then(|| instance.id.clone());
+
+        if let Some(new_name) = committed_rename
+            && let Some(instance) = self.instances.get(index).cloned()
+        {
+            self.apply_text(Action::Rename, &instance, &new_name);
+        }
+        if let Some(id) = select_id {
             self.select(id);
         }
         if can_launch && (response.double_clicked() || keyboard_launch)
@@ -4792,6 +4806,19 @@ impl Launcher {
             self.show_instance_on_startup(ctx, id);
         }
         self.handle_archive_input(ctx);
+        if self.shell_busy() || self.inline_rename.is_some() || ctx.memory(|memory| memory.any_popup_open()) {
+            self.konami.reset_sequence();
+        } else {
+            ctx.input(|input| {
+                for event in &input.events {
+                    if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = event
+                        && modifiers.is_none()
+                    {
+                        self.konami.key_pressed(*key);
+                    }
+                }
+            });
+        }
         self.protect_dialog_on_close(ctx);
         #[cfg(target_os = "macos")]
         self.native_menu_events(ctx);
@@ -4813,6 +4840,9 @@ impl Launcher {
                 .frame(Frame::side_top_panel(&ctx.style()).inner_margin(Margin::symmetric(2, 1)))
                 .show(ctx, |ui| {
                     self.disable_shell_input(ui);
+                    if self.konami.enabled {
+                        theme::rainbow::paint_secret_gradient(ui, false, false);
+                    }
                     self.footer(ui);
                 });
         }
@@ -4874,6 +4904,9 @@ impl Launcher {
                     .show(ctx, |ui| {
                         self.disable_shell_input(ui);
                         ui.multiply_opacity(self.docked_toolbar_opacity(ctx, DockToolbar::Instance));
+                        if self.konami.enabled {
+                            theme::rainbow::paint_secret_gradient(ui, true, false);
+                        }
                         self.instance_tools(ui, inst_area);
                     });
                 next_toolbar_rects[DockToolbar::Instance.index()] = Some(resp.response.rect);
@@ -4888,6 +4921,9 @@ impl Launcher {
             .frame(Frame::new().fill(ctx.style().visuals.extreme_bg_color))
             .show(ctx, |ui| {
                 self.disable_shell_input(ui);
+                if self.konami.enabled {
+                    theme::rainbow::paint_secret_gradient(ui, false, true);
+                }
                 self.instance_grid(ui);
             });
         self.shortcuts(ctx);
@@ -5167,10 +5203,37 @@ impl Launcher {
         origin: msa_login_dialog::MsaLoginContext,
         account: Account,
     ) {
+        let reauth_launch = if matches!(origin, msa_login_dialog::MsaLoginContext::ReauthAndLaunch) {
+            self.pending_reauth_launch.take()
+        } else {
+            self.pending_reauth_launch = None;
+            None
+        };
         match auth::upsert_msa(&self.store.root, account) {
             Ok(saved) => {
+                let saved_key = saved.account_key().to_owned();
+                let mut replaced_default = false;
+                if let Some((_, _, ref failed_key)) = reauth_launch
+                    && !saved.matches_key(failed_key)
+                {
+                    replaced_default = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.matches_key(failed_key))
+                        .map_or(self.preferences.active_account == *failed_key, |a| {
+                            a.matches_key(&self.preferences.active_account)
+                        });
+                    self.account_refresh.discard(failed_key);
+                    self.account_states.remove(failed_key);
+                    let _ = auth::remove(&self.store.root, failed_key);
+                    for entry in &mut self.preferences.account_order {
+                        if entry == failed_key {
+                            entry.clone_from(&saved_key);
+                        }
+                    }
+                }
                 self.account_states.insert(
-                    saved.account_key().to_owned(),
+                    saved_key.clone(),
                     AccountRuntimeState {
                         state: auth::AccountState::Online,
                         error: None,
@@ -5179,19 +5242,21 @@ impl Launcher {
                         in_use: false,
                     },
                 );
-                if matches!(origin, msa_login_dialog::MsaLoginContext::SetupWizard) {
-                    self.preferences.active_account = saved.account_key().to_owned();
-                } else if self.preferences.active_account.trim().is_empty()
+                self.load_accounts();
+                if matches!(origin, msa_login_dialog::MsaLoginContext::SetupWizard)
+                    || replaced_default
+                    || self.preferences.active_account.trim().is_empty()
                     || self.accounts.len() == 1
                 {
-                    self.set_active_account(saved.account_key().to_owned());
+                    self.set_active_account(saved_key.clone());
+                } else {
+                    self.save_account_preferences();
                 }
-                self.load_accounts();
                 self.artwork.invalidate_account_faces();
                 self.selected_account_idx = self
                     .accounts
                     .iter()
-                    .position(|a| a.matches_key(saved.account_key()));
+                    .position(|a| a.matches_key(&saved_key));
                 let name = if saved.username.trim().is_empty() {
                     saved.display_name(auth::AccountState::Online)
                 } else {
@@ -5207,17 +5272,14 @@ impl Launcher {
                         }
                     }
                     msa_login_dialog::MsaLoginContext::ReauthAndLaunch => {
-                        if let Some((instance, target)) = self.pending_reauth_launch.take() {
-                            self.launch_with_target(ctx, instance, target, Some(saved.account_key()));
+                        if let Some((instance, target, _)) = reauth_launch {
+                            self.launch_with_target(ctx, instance, target, Some(&saved_key));
                         }
                     }
                     msa_login_dialog::MsaLoginContext::SettingsAccounts => {}
                 }
             }
             Err(err) => {
-                if matches!(origin, msa_login_dialog::MsaLoginContext::ReauthAndLaunch) {
-                    self.pending_reauth_launch = None;
-                }
                 self.show_error(err);
             }
         }
@@ -5357,7 +5419,11 @@ impl Launcher {
                 .with_default("yes");
                 self.open_message_box(
                     spec,
-                    MessageContinuation::ReauthMsaAndLaunch(Box::new((instance, target))),
+                    MessageContinuation::ReauthMsaAndLaunch(Box::new((
+                        instance,
+                        target,
+                        account.account_key().to_owned(),
+                    ))),
                 );
                 false
             }
@@ -5371,7 +5437,11 @@ impl Launcher {
                 .with_default("yes");
                 self.open_message_box(
                     spec,
-                    MessageContinuation::ReauthMsaAndLaunch(Box::new((instance, target))),
+                    MessageContinuation::ReauthMsaAndLaunch(Box::new((
+                        instance,
+                        target,
+                        account.account_key().to_owned(),
+                    ))),
                 );
                 false
             }
@@ -5459,6 +5529,9 @@ impl Launcher {
             self.spawn_account_refresh(ctx, account, client_id, cancel);
             break;
         }
+        if let Some(delay) = self.account_refresh.next_wakeup_delay(now) {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     fn spawn_account_refresh(
@@ -5497,7 +5570,38 @@ impl Launcher {
         key: &str,
         outcome: crate::system::msa::AuthFlowOutcome,
     ) {
+        if !self.accounts.iter().any(|a| a.matches_key(key)) {
+            if self
+                .launch_refresh_wait
+                .as_ref()
+                .is_some_and(|wait| wait.account_key == key)
+            {
+                self.launch_refresh_wait = None;
+                self.clear_active_progress();
+            }
+            return;
+        }
+        let cancelled = !outcome.network_error
+            && outcome.state == auth::AccountState::Errored
+            && outcome.error.as_deref() == Some("Authentication canceled.");
         match outcome.state {
+            _ if cancelled => {
+                let existing_validity = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.matches_key(key))
+                    .map_or(auth::Validity::None, |a| a.validity);
+                self.account_states.insert(
+                    key.to_owned(),
+                    AccountRuntimeState {
+                        state: auth::AccountState::Unchecked,
+                        error: None,
+                        network_error: false,
+                        validity: existing_validity,
+                        in_use: self.account_states.get(key).is_some_and(|s| s.in_use),
+                    },
+                );
+            }
             auth::AccountState::Online => {
                 let _ = auth::upsert_msa(&self.store.root, outcome.account.clone());
                 self.account_states.insert(
@@ -5621,6 +5725,9 @@ impl Launcher {
             .show(ctx, |ui| {
                 self.disable_shell_input(ui);
                 ui.multiply_opacity(self.docked_toolbar_opacity(ctx, toolbar));
+                if self.konami.enabled {
+                    theme::rainbow::paint_secret_gradient(ui, toolbar == DockToolbar::Instance, false);
+                }
                 match toolbar {
                     DockToolbar::Main => self.toolbars(ui),
                     DockToolbar::News => self.news_toolbar(ui),

@@ -79,6 +79,7 @@ impl Control {
 pub(crate) struct LocalPeer {
     _lock: File,
     endpoint_path: PathBuf,
+    addr: Option<SocketAddr>,
     control: Arc<Control>,
     inbox: Receiver<PeerRequest>,
     worker: Option<JoinHandle<()>>,
@@ -108,7 +109,9 @@ impl Drop for LocalPeer {
     fn drop(&mut self) {
         self.control.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
+            if let Some(addr) = self.addr {
+                let _ = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT);
+            }
             let _ = worker.join();
         }
         let _ = fs::remove_file(&self.endpoint_path);
@@ -182,12 +185,12 @@ pub(crate) fn start(root: &Path, argv: Vec<OsString>) -> Result<StartPeer> {
 fn become_primary(lock: File, endpoint_path: PathBuf) -> Result<LocalPeer> {
     let listener =
         TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).context("Bind local peer")?;
-    listener.set_nonblocking(true)?;
     let mut secret = [0; 32];
     secret[..16].copy_from_slice(Uuid::new_v4().as_bytes());
     secret[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    let local_addr = listener.local_addr()?;
     let endpoint = Endpoint {
-        port: listener.local_addr()?.port(),
+        port: local_addr.port(),
         secret,
     };
     publish_endpoint(&endpoint_path, &endpoint)?;
@@ -208,6 +211,7 @@ fn become_primary(lock: File, endpoint_path: PathBuf) -> Result<LocalPeer> {
     Ok(LocalPeer {
         _lock: lock,
         endpoint_path,
+        addr: Some(local_addr),
         control,
         inbox,
         worker: Some(worker),
@@ -394,11 +398,14 @@ fn accept(
 ) {
     while !control.stop.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((socket, address)) if address.ip().is_loopback() => {
-                let _ = handle(socket, secret, outbox, control);
+            Ok((socket, address)) => {
+                if control.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if address.ip().is_loopback() {
+                    let _ = handle(socket, secret, outbox, control);
+                }
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::park_timeout(POLL),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
@@ -679,6 +686,7 @@ mod tests {
         let peer = LocalPeer {
             _lock: tempfile::tempfile()?,
             endpoint_path: directory.path().join(ENDPOINT),
+            addr: None,
             control: Arc::new(Control::default()),
             inbox,
             worker: None,

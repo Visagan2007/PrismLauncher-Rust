@@ -33,6 +33,7 @@ use crate::instances::resources::{
 const MAX_SYNC_PARSE_COLD: usize = 8;
 const MAX_ICON_DECODES_PER_FRAME: usize = 16;
 const MAX_FAILED_RESOURCE_ICONS: usize = 2048;
+const RESOURCE_INFO_HEIGHT: f32 = 70.0;
 
 struct MemoizedResourceView {
     scope_key: Option<(PathBuf, ResourceKind)>,
@@ -832,7 +833,7 @@ impl Launcher {
 
         let draw_button = |ui: &mut Ui, width, label, enabled| match width {
             Some(width) => widgets::widebar_button(ui, width, label, enabled).clicked(),
-            None => ui.add_enabled(enabled, egui::Button::new(label)).clicked(),
+            None => widgets::menu_item_button(ui, enabled, label).clicked(),
         };
         let draw_separator = |ui: &mut Ui, width: Option<f32>| {
             if width.is_some() {
@@ -843,26 +844,30 @@ impl Launcher {
         };
         let check_updates = ResourceAction::CheckUpdates(Some(default_channel), false);
         let draw_update_menu = |ui: &mut Ui| {
-            let mut action = ui.button("Check for Updates").clicked().then_some(check_updates);
+            let theme = crate::ui::theme::ResolvedTheme::from_ctx(ui.ctx());
+            widgets::apply_qt_menu_style(ui.style_mut(), &theme);
+            let mut action = widgets::menu_item_button(ui, true, "Check for Updates")
+                .clicked()
+                .then_some(check_updates);
             if kind.is_mod_like() {
                 for (label, channel) in [
                     ("Check for Updates (Release only)", UpdateChannel::ReleasesOnly),
                     ("Check for Updates (Release and Beta)", UpdateChannel::ReleasesAndBetas),
                     ("Check for Updates (Release, Beta and Alpha)", UpdateChannel::AllReleases),
                 ] {
-                    if ui.button(label).clicked() {
+                    if widgets::menu_item_button(ui, true, label).clicked() {
                         action = Some(ResourceAction::CheckUpdates(Some(channel), false));
                     }
                 }
-                if !deps_disabled && ui.button("Verify Dependencies").clicked() {
+                if !deps_disabled && widgets::menu_item_button(ui, true, "Verify Dependencies").clicked() {
                     action = Some(ResourceAction::CheckUpdates(Some(default_channel), true));
                 }
             }
-            if ui.add_enabled(has_sel, egui::Button::new("Reset Update Metadata")).clicked() {
+            if widgets::menu_item_button(ui, has_sel, "Reset Update Metadata").clicked() {
                 action = Some(ResourceAction::ResetMetadata);
             }
             if action.is_some() {
-                ui.close_menu();
+                widgets::close_menu_or_popup(ui);
             }
             action
         };
@@ -986,9 +991,16 @@ impl Launcher {
                 }
 
                 ui.label(&counts);
-                let info_h = if info_content.is_empty() { 0.0 } else { 124.0 };
-                let search_h = 24.0;
-                let table_h = (ui.available_height() - info_h - search_h - 8.0).max(100.0);
+                let search_margin = egui::Margin::symmetric(4, 2);
+                let search_h = ui.text_style_height(&egui::TextStyle::Body) + search_margin.sum().y;
+                let row_spacing = ui.spacing().item_spacing.y;
+                let details_space = if info_content.is_empty() {
+                    0.0
+                } else {
+                    RESOURCE_INFO_HEIGHT + row_spacing
+                };
+                let table_h =
+                    (ui.available_height() - details_space - search_h - row_spacing).max(100.0);
 
                 let row_h = if show_images { 38.0_f32 } else { 22.0_f32 };
                 let selected_set = &self.editor_page_state.resource_page.selected_paths;
@@ -1055,6 +1067,8 @@ impl Launcher {
 
                         let row_id = row_resp.id;
                         row_resp.context_menu(|menu_ui| {
+                            let theme = crate::ui::theme::ResolvedTheme::from_ctx(menu_ui.ctx());
+                            widgets::apply_qt_menu_style(menu_ui.style_mut(), &theme);
                             let action = draw_actions(menu_ui, None);
                             menu_ui.separator();
                             if let Some(action) = draw_folder_actions(menu_ui, None).or(action) {
@@ -1235,12 +1249,12 @@ impl Launcher {
                     },
                 );
 
-                let info_id = format!("res_info_{}", kind.id());
-                if !info_content.is_empty()
+                if let Some(entry) = &current_entry
                     && let Some(full) = widgets::info_frame(
                         ui,
-                        &info_id,
+                        ("resource_info", kind.id(), &entry.path),
                         left_w,
+                        Some(RESOURCE_INFO_HEIGHT),
                         &info_content,
                     )
                 {
@@ -1257,6 +1271,7 @@ impl Launcher {
                         &mut self.editor_page_state.resource_page.search_text,
                     )
                     .hint_text("Search")
+                    .margin(search_margin)
                     .desired_width(left_w - 4.0),
                 );
             });
@@ -1595,6 +1610,7 @@ impl Launcher {
                         self.preferences.override_mod_download_loaders,
                         flame_client,
                     )
+                    .with_disclosure_filter(&self.preferences.disclosure_filter)
                     .with_update_channel(UpdateChannel::from_preference(
                         &self.preferences.mod_update_channel,
                     )),
@@ -2078,6 +2094,7 @@ impl Launcher {
                 self.preferences.override_mod_download_loaders,
                 flame_client,
             )
+            .with_disclosure_filter(&self.preferences.disclosure_filter)
             .with_update_channel(UpdateChannel::from_preference(
                 &self.preferences.mod_update_channel,
             )),
@@ -2195,6 +2212,10 @@ impl Launcher {
                 self.preferences.mod_dependencies_disabled,
                 parent_enabled,
             );
+            if self.preferences.disclosure_filter != browser.filters.exclude_disclosures {
+                self.preferences.disclosure_filter.clone_from(&browser.filters.exclude_disclosures);
+                self.save_preferences();
+            }
             if let Some(progress) = browser.take_pending_progress() {
                 self.attach_active_progress(ctx, progress);
             }
@@ -2854,6 +2875,16 @@ fn format_column_value(
     }
 }
 
+fn cmp_ignore_case(left: &str, right: &str) -> std::cmp::Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        left.bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(right.bytes().map(|b| b.to_ascii_lowercase()))
+    } else {
+        left.to_lowercase().cmp(&right.to_lowercase())
+    }
+}
+
 fn compare_resource_entries(
     a: &ResourceEntry,
     b: &ResourceEntry,
@@ -2871,13 +2902,20 @@ fn compare_resource_entries(
             let cb = required_by.get(&b.internal_id).map_or(0, Vec::len);
             ca.cmp(&cb)
         }
+        ResourceColumn::Name => cmp_ignore_case(&a.name, &b.name),
+        ResourceColumn::FileName => cmp_ignore_case(&a.file_name, &b.file_name),
+        ResourceColumn::Version => cmp_ignore_case(a.effective_version(), b.effective_version()),
+        ResourceColumn::Provider => cmp_ignore_case(
+            a.meta.as_ref().map_or("", |m| m.provider.as_str()),
+            b.meta.as_ref().map_or("", |m| m.provider.as_str()),
+        ),
         _ => {
-            let va = format_column_value(a, kind, col, required_by).to_lowercase();
-            let vb = format_column_value(b, kind, col, required_by).to_lowercase();
-            va.cmp(&vb)
+            let va = format_column_value(a, kind, col, required_by);
+            let vb = format_column_value(b, kind, col, required_by);
+            cmp_ignore_case(&va, &vb)
         }
     }
-    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    .then_with(|| cmp_ignore_case(&a.name, &b.name))
 }
 
 fn paint_cell_text(ui: &Ui, cell_rect: egui::Rect, x: f32, text: &str, color: Color32) {
@@ -2960,6 +2998,140 @@ fn capitalize_first(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::instances::resources::scan_resources;
+
+    #[test]
+    fn mod_details_keep_a_fixed_height_and_the_actions_visible() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(profile.path().into())?;
+        let instance = store.create("Mods layout fixture", "", "1.21.1", "grass")?;
+        let mods = instance.game_dir().join("mods");
+        fs::create_dir_all(&mods)?;
+        let path = mods.join("example.jar");
+        let short_path = mods.join("short.jar");
+        let description = "A rendering engine for Minecraft that improves frame rates and reduces \
+                           stuttering while fixing graphical issues.";
+        let short_description = "A mod with a short description.";
+        for (path, metadata) in [
+            (&path, serde_json::json!({
+                "schemaVersion": 1,
+                "id": "example",
+                "name": "Example Mod",
+                "version": "1.0.0",
+                "authors": ["Example Author"],
+                "description": description,
+                "contact": {"issues": "https://example.com/issues"},
+                "license": "MIT"
+            })),
+            (&short_path, serde_json::json!({
+                "schemaVersion": 1,
+                "id": "short",
+                "name": "Short Mod",
+                "version": "1.0.0",
+                "description": short_description,
+                "license": "MIT"
+            })),
+        ] {
+            let mut jar = zip::ZipWriter::new(fs::File::create(path)?);
+            jar.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+            serde_json::to_writer(&mut jar, &metadata)?;
+            jar.finish()?;
+        }
+
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let mut notes = super::super::NotesDraft::load(&launcher.store, &instance);
+        let mut page = super::super::EditPage::Mods;
+        let mut render = |launcher: &mut Launcher, width, height| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));
+            ctx.run(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                        assert!(launcher.edit(ui, &instance, &mut page, &mut notes, height));
+                    });
+                },
+            )
+        };
+        let find_text = |out: &egui::FullOutput, label: &str| {
+            out.shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text.trim() == label => Some((
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                        shape.clip_rect,
+                        text.galley.rows.len(),
+                    )),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing {label}"))
+        };
+        let find_details = |out: &egui::FullOutput, description| {
+            let text = find_text(out, description).0;
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.contains(text.left_top()) && (rect.rect.left() - text.left()).abs() < 10.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            }).expect("Missing mod details frame")
+        };
+
+        for (width, height) in [(1008.0, 746.0), (729.0, 561.0), (680.0, 561.0)] {
+            launcher.editor_page_state.resource_page.selected_paths.clear();
+            let unselected = render(&mut launcher, width, height);
+            launcher.editor_page_state.resource_page.selected_paths.insert(path.clone());
+            let selected = render(&mut launcher, width, height);
+            launcher.editor_page_state.resource_page.selected_paths.clear();
+            launcher.editor_page_state.resource_page.selected_paths.insert(short_path.clone());
+            let short_selected = render(&mut launcher, width, height);
+
+            let search_before = find_text(&unselected, "Search").0;
+            let search_after = find_text(&selected, "Search").0;
+            assert_eq!(search_before, search_after, "Search moved at {width}px");
+            let help = find_text(&selected, "Help").0;
+            assert!(
+                (0.0..=16.0).contains(&(help.top() - search_after.bottom())),
+                "Search left an unexpected gap above the footer at {width}px"
+            );
+
+            for label in ["Download Mods", "Check for Updates", "View Folder", "View Configs"] {
+                let (before, _, _) = find_text(&unselected, label);
+                let (after, clip, rows) = find_text(&selected, label);
+                assert_eq!(before, after, "{label} moved at {width}px");
+                assert!(clip.contains_rect(after), "{label} was clipped at {width}px");
+                assert_eq!(rows, 1, "{label} wrapped at {width}px");
+            }
+
+            let details = find_details(&selected, description);
+            assert_eq!(details, find_details(&short_selected, short_description));
+            assert_eq!(details.height(), RESOURCE_INFO_HEIGHT);
+            assert_eq!(search_after, find_text(&short_selected, "Search").0);
+            let icon = selected.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => {
+                    let bounds = mesh.calc_bounds();
+                    (bounds.size() == vec2(64.0, 64.0)).then_some(bounds)
+                }
+                _ => None,
+            }).expect("Missing mod details icon");
+            assert!(
+                (icon.center().y - details.center().y).abs() <= 1.0,
+                "Mod details icon was not centered at {width}px"
+            );
+
+            let author = find_text(&selected, "by Example Author").0;
+            let (description_rect, clip, _) = find_text(&selected, description);
+            assert!(description_rect.top() >= author.bottom());
+            assert!(description_rect.right() <= clip.right());
+
+            let short_text = find_text(&short_selected, short_description).0;
+            let (license, clip, rows) = find_text(&short_selected, "License:");
+            assert!(license.top() >= short_text.bottom());
+            assert!(clip.contains_rect(license), "Short metadata was clipped at {width}px");
+            assert_eq!(rows, 1);
+        }
+        Ok(())
+    }
 
     #[test]
     fn data_pack_tab_uses_the_instances_relative_folder() -> Result<()> {
@@ -3427,6 +3599,281 @@ mod tests {
         let disk_hit = launcher.editor_tab_caches.resources.get(&mods_key).unwrap();
         assert_eq!(disk_hit.last_parsed_count, 0);
         assert_eq!(disk_hit.last_cached_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn check_for_updates_widebar_popup_renders_single_line_borderless_qt_menu() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_owned())?;
+        let fixture = store.create("Popup Menu Parity", "", "1.21.1", "grass")?;
+        let mods_dir = fixture.game_dir().join("mods");
+        fs::create_dir_all(&mods_dir)?;
+        let mut jar = zip::ZipWriter::new(fs::File::create(mods_dir.join("alpha.jar"))?);
+        jar.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+        serde_json::to_writer(
+            &mut jar,
+            &serde_json::json!({
+                "schemaVersion": 1,
+                "id": "alpha",
+                "name": "Alpha Mod",
+                "version": "1.0.0"
+            }),
+        )?;
+        jar.finish()?;
+
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1008.0, 746.0));
+        let mut notes = super::super::NotesDraft::load(&launcher.store, &fixture);
+        let mut page = super::super::EditPage::Mods;
+
+        let mut run_frame = |events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                        assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, 746.0));
+                    });
+                },
+            )
+        };
+
+        fn collect_texts<'a>(
+            shape: &'a egui::Shape,
+            clip: egui::Rect,
+            out: &mut Vec<(egui::Rect, egui::Rect, &'a egui::epaint::TextShape)>,
+        ) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push((text.galley.rect.translate(text.pos.to_vec2()), clip, text));
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_texts(child, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn collect_rects<'a>(
+            shape: &'a egui::Shape,
+            out: &mut Vec<&'a egui::epaint::RectShape>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rect) => out.push(rect),
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_rects(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn collect_meshes_and_paths(
+            shape: &egui::Shape,
+            out: &mut Vec<egui::Rect>,
+        ) {
+            match shape {
+                egui::Shape::Mesh(mesh) => out.push(mesh.calc_bounds()),
+                egui::Shape::Path(path) => out.push(path.visual_bounding_rect()),
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_meshes_and_paths(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let first = run_frame(Vec::new());
+        let mut texts = Vec::new();
+        for clipped in &first.shapes {
+            collect_texts(&clipped.shape, clipped.clip_rect, &mut texts);
+        }
+        let check_btn_text = texts
+            .iter()
+            .find(|(rect, _, text)| {
+                rect.left() > 140.0 && text.galley.job.text.trim() == "Check for Updates"
+            })
+            .expect("Missing WideBar Check for Updates button label")
+            .0;
+
+        let mut arrow_bounds = Vec::new();
+        for clipped in &first.shapes {
+            collect_meshes_and_paths(&clipped.shape, &mut arrow_bounds);
+        }
+        let arrow_pos = arrow_bounds
+            .into_iter()
+            .find(|r| {
+                r.left() >= check_btn_text.right() - 2.0
+                    && r.width() <= 24.0
+                    && (r.center().y - check_btn_text.center().y).abs() <= 10.0
+            })
+            .expect("Missing Check for Updates dropdown arrow shape")
+            .center();
+
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        let _ = run_frame(click(arrow_pos));
+        let _ = run_frame(Vec::new());
+        let open_out = run_frame(Vec::new());
+
+        let mut open_texts = Vec::new();
+        let mut open_rects = Vec::new();
+        for clipped in &open_out.shapes {
+            collect_texts(&clipped.shape, clipped.clip_rect, &mut open_texts);
+            collect_rects(&clipped.shape, &mut open_rects);
+        }
+
+        let expected_items = [
+            "Check for Updates",
+            "Check for Updates (Release only)",
+            "Check for Updates (Release and Beta)",
+            "Check for Updates (Release, Beta and Alpha)",
+            "Verify Dependencies",
+            "Reset Update Metadata",
+        ];
+
+        let mut item_rects = Vec::new();
+        for label in expected_items {
+            let (rect, clip, text) = open_texts
+                .iter()
+                .find(|(rect, _, text)| {
+                    rect.top() > check_btn_text.bottom() && text.galley.job.text.trim() == label
+                })
+                .copied()
+                .unwrap_or_else(|| {
+                    let dump: Vec<_> = open_texts
+                        .iter()
+                        .filter(|(rect, _, _)| rect.top() > check_btn_text.bottom() - 40.0)
+                        .map(|(rect, clip, text)| (text.galley.job.text.clone(), *rect, *clip))
+                        .collect();
+                    panic!("Missing popup item `{label}`; nearby texts: {dump:#?}");
+                });
+            assert_eq!(
+                text.galley.rows.len(),
+                1,
+                "Popup item `{label}` must stay on a single line, got {} rows",
+                text.galley.rows.len()
+            );
+            assert!(
+                rect.left() >= screen.left()
+                    && rect.right() <= screen.right()
+                    && rect.bottom() <= screen.bottom(),
+                "Popup item `{label}` {rect:?} must fit inside screen {screen:?}"
+            );
+            assert!(
+                rect.right() <= clip.right() + 0.5 && rect.left() >= clip.left() - 0.5,
+                "Popup item `{label}` {rect:?} clipped by {clip:?}"
+            );
+            item_rects.push((label, rect));
+        }
+
+        let longest_item_rect = item_rects
+            .iter()
+            .find(|(label, _)| *label == "Check for Updates (Release, Beta and Alpha)")
+            .expect("Missing longest update item")
+            .1;
+
+        let popup_frame = open_rects
+            .iter()
+            .filter(|r| {
+                r.rect.top() > check_btn_text.bottom()
+                    && r.rect.contains(longest_item_rect.center())
+                    && r.rect.width() > longest_item_rect.width()
+                    && r.rect.height() >= 120.0
+            })
+            .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+            .expect("Missing popup menu container frame");
+
+        assert!(
+            popup_frame.rect.width() > 220.0
+                && popup_frame.rect.right() <= screen.right(),
+            "Popup frame {:?} must widen beyond WideBar button and stay on screen",
+            popup_frame.rect
+        );
+
+        let bordered_inner_items: Vec<_> = open_rects
+            .iter()
+            .filter(|r| {
+                r.rect.height() < popup_frame.rect.height() - 10.0
+                    && popup_frame.rect.contains(r.rect.center())
+                    && r.rect.width() > 40.0
+                    && r.rect.height() >= 14.0
+                    && r.stroke.width > 0.0
+            })
+            .map(|r| r.rect)
+            .collect();
+        assert!(
+            bordered_inner_items.is_empty(),
+            "Qt popup menu items must remain borderless (especially disabled Reset Update Metadata): {bordered_inner_items:?}"
+        );
+
+        // Clicking disabled "Reset Update Metadata" keeps the popup open.
+        let reset_pos = item_rects
+            .iter()
+            .find(|(label, _)| *label == "Reset Update Metadata")
+            .expect("Missing Reset Update Metadata")
+            .1
+            .center();
+        let _ = run_frame(click(reset_pos));
+        let still_open = run_frame(Vec::new());
+        let mut still_texts = Vec::new();
+        for clipped in &still_open.shapes {
+            collect_texts(&clipped.shape, clipped.clip_rect, &mut still_texts);
+        }
+        assert!(
+            still_texts.iter().any(|(rect, _, text)| {
+                rect.top() > check_btn_text.bottom()
+                    && text.galley.job.text.trim() == "Check for Updates (Release only)"
+            }),
+            "Clicking disabled menu item must keep popup open"
+        );
+
+        // Clicking an enabled menu item closes the popup immediately.
+        let release_only_pos = item_rects
+            .iter()
+            .find(|(label, _)| *label == "Check for Updates (Release only)")
+            .expect("Missing Release only item")
+            .1
+            .center();
+        let _ = run_frame(click(release_only_pos));
+        let after_click = run_frame(Vec::new());
+        let mut after_texts = Vec::new();
+        for clipped in &after_click.shapes {
+            collect_texts(&clipped.shape, clipped.clip_rect, &mut after_texts);
+        }
+        assert!(
+            !after_texts.iter().any(|(rect, _, text)| {
+                rect.top() > check_btn_text.bottom()
+                    && text.galley.job.text.trim() == "Check for Updates (Release only)"
+            }),
+            "Clicking enabled menu item must close popup menu"
+        );
+
         Ok(())
     }
 }

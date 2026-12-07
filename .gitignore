@@ -27,16 +27,36 @@ CMakeLists.txt.user*
 
 # Local instance, runtime, and cache data
 PrismRust/
+UserData/
+portable.txt
 instances/
 # Keep the Rust module and bundled instance artwork visible to Git.
 !/prism-rust/src/instances/
 !/prism-rust/assets/icon-themes/**/instances/
 backups/
 *.tmp
+.prism-rust/
+.prism-rust-trash/
+.prism-rust-stage-*/
+.prism-rust-import-*/
 .prism-rust-local-peer.lock
 .prism-rust-local-peer.json
 .prism-rust-lock
+*.update.lock
+.PrismLauncher-Rust.*.new
+.PrismLauncher-Rust.*.old
 live.check
+/assets/
+/cache/
+/icons/
+/iconthemes/
+/libraries/
+/meta/
+/shortcut-icons/
+/skins/
+/themes/
+/versions/
+/Managed Java/
 
 # Testing, coverage, and profiling
 coverage/
@@ -51,6 +71,11 @@ tarpaulin-report.html
 cobertura.xml
 perf.data
 perf.data.old
+__pycache__/
+*.py[cod]
+.pytest_cache/
+playwright-report/
+test-results/
 
 # IDE, editor, and language server files
 .idea/
@@ -92,6 +117,9 @@ $RECYCLE.BIN/
 logs/
 crash-reports/
 accounts.json
+instgroups.json
+updater-state.json
+private_packs.txt
 prismlauncher.cfg
 prism-rust.json
 prism-rust-invalid-*.json
@@ -107,9 +135,13 @@ prism-rust-invalid-*.json
 superpowers/
 .antigravity/
 .worktrees/
+# Generated Graphify graphs and extraction caches.
 graphify-out/
 .claude/settings.local.json
 .claude/worktrees/
+CLAUDE.local.md
+.playwright-mcp/
 
 # Upstream C++ reference source (not part of the Rust build)
+# Graphify can index this local checkout with --no-gitignore.
 /PrismLauncher/

@@ -93,7 +93,7 @@ pub(super) fn read_other_log_file(path: &Path) -> std::io::Result<(Vec<String>, 
     }
     let mut bytes = Vec::new();
     if is_gz {
-        flate2::read::MultiGzDecoder::new(file)
+        flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file))
             .take(MAX_VIEWED_LOG_BYTES + 1)
             .read_to_end(&mut bytes)?;
     } else {
@@ -109,22 +109,38 @@ pub(super) fn read_other_log_file(path: &Path) -> std::io::Result<(Vec<String>, 
 
 impl Launcher {
     fn refresh_selected_other_log(&mut self, path: &Path, force_reload: bool) {
+        let limits = (
+            console_line_limit(self.preferences.console_max_lines),
+            self.preferences.console_overflow_stop,
+        );
         let should_load = force_reload
             || match &self.editor_cached_other_log {
-                Some(cached) => cached.path.as_path() != path,
+                Some(cached) => cached.path.as_path() != path || cached.limits != limits,
                 None => true,
             };
         if !should_load {
             return;
         }
         let (lines, truncated, error) = match read_other_log_file(path) {
-            Ok((lines, truncated)) => (lines, truncated, None),
+            Ok((mut lines, truncated)) => {
+                let (limit, stop) = limits;
+                if lines.len() > limit {
+                    if stop {
+                        lines.truncate(limit - 1);
+                        lines.push(format!("[FATAL] Cannot display the rest of this log. It exceeds {limit} lines."));
+                    } else {
+                        lines.drain(..lines.len() - limit);
+                    }
+                }
+                (lines, truncated, None)
+            }
             Err(error) => (Vec::new(), false, Some(error.to_string())),
         };
         self.editor_cached_other_log = Some(CachedLog {
             path: path.to_path_buf(),
             lines,
             truncated,
+            limits,
             error,
         });
         self.editor_other_log_scroll_to_bottom = true;

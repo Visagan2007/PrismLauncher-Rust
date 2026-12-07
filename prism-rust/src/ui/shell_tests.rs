@@ -3048,14 +3048,16 @@ fn instance_downloads_survive_editor_changes_and_finish_independently() -> Resul
 }
 
 #[test]
-fn download_all_without_account_shows_error_message_box() -> Result<()> {
+fn download_all_with_only_an_offline_account_shows_an_error_message_box() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
     let instance = store.create("Dawn 1.21.1", "", "1.21.1", "default")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
     ctx.all_styles_mut(|s| s.animation_time = 0.0);
-    assert!(launcher.accounts.is_empty());
+    auth::add_offline(&launcher.store.root, "Builder")?;
+    launcher.load_accounts();
+    assert_eq!(launcher.accounts.len(), 1);
 
     let mut page = EditPage::Version;
     let mut notes = NotesDraft::load(&launcher.store, &instance);
@@ -3099,12 +3101,12 @@ fn download_all_without_account_shows_error_message_box() -> Result<()> {
 
     assert!(
         launcher.instance_downloads.is_empty(),
-        "DownloadAll must not launch background download when accounts is empty"
+        "DownloadAll must not launch background download for an offline-only account"
     );
     group_dialog_label(&warning_out, &message_viewport_title("Error"))?;
     let body_pos = group_dialog_label(
         &warning_out,
-        "Cannot download Minecraft or update instances unless you have at least one account added.\nPlease add a Microsoft account.",
+        "Cannot download Minecraft or update instances without a Microsoft account that owns Minecraft.\nPlease add an eligible account.",
     )?;
     group_dialog_label(&warning_out, "OK")?;
     let warning_fill = Color32::from_rgb(0xFF, 0xC8, 0x00);
@@ -6536,7 +6538,7 @@ fn settings_accounts_shows_add_microsoft_and_unlocked_offline_and_live_msa_statu
 }
 
 #[test]
-fn settings_accounts_add_microsoft_without_client_id_offers_services_jump() -> Result<()> {
+fn settings_accounts_hide_add_microsoft_without_client_id() -> Result<()> {
     let _env = crate::build_config::EnvVarGuard::set_many(&[
         ("PRISM_MSA_CLIENT_ID", None),
         ("PRISM_MSA_BUILD_CLIENT_ID", Some("")),
@@ -6548,45 +6550,11 @@ fn settings_accounts_add_microsoft_without_client_id_offers_services_jump() -> R
     launcher.preferences.msa_client_id_override.clear();
     launcher.dialog = Some(Dialog::Settings(SettingPage::Accounts));
 
-    let out = click_dialog_text(&ctx, &mut launcher, vec2(720.0, 680.0), "Add Microsoft");
-    let texts: Vec<String> = collect_all_texts(&out).into_iter().map(|(t, _)| t).collect();
-    assert!(
-        texts.iter().any(|t| t == "Open Services Settings"),
-        "Expected Missing Client ID guidance modal with Open Services Settings: {texts:?}"
-    );
-    assert!(launcher.msa_login.is_none());
-
-    let _ = click_dialog_text(
-        &ctx,
-        &mut launcher,
-        vec2(720.0, 680.0),
-        "Open Services Settings",
-    );
-    assert!(matches!(
-        launcher.dialog,
-        Some(Dialog::Settings(SettingPage::Services))
-    ));
-    for _ in 0..3 {
-        let _ = run_dialog_frame(
-            &ctx,
-            &mut launcher,
-            vec2(720.0, 680.0),
-            vec![
-                egui::Event::PointerMoved(pos2(420.0, 350.0)),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: vec2(0.0, -400.0),
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
-    }
     let out = run_dialog_frame(&ctx, &mut launcher, vec2(720.0, 680.0), vec![]);
     let texts: Vec<String> = collect_all_texts(&out).into_iter().map(|(t, _)| t).collect();
-    assert!(
-        texts.iter().any(|t| t == "Microsoft Authentication"),
-        "Expected Microsoft Authentication setting field in Services: {texts:?}"
-    );
+    assert!(texts.iter().all(|text| text != "Add Microsoft"));
+    assert!(texts.iter().any(|text| text == "Add Offline"));
+    assert!(launcher.msa_login.is_none());
     Ok(())
 }
 
@@ -8798,14 +8766,18 @@ fn version_download_all_opens_abortable_active_progress_disables_edit_and_clears
     launcher.preferences.proxy_type = "None".into();
     launcher.apply_http_config();
 
-    let offline_acct = Account {
-        id: "offline-dl".into(),
-        account_type: auth::AccountType::Offline,
+    let owner = Account {
+        id: "owner-dl".into(),
+        account_type: auth::AccountType::Msa,
         uuid: "00112233445566778899aabbccddeeff".into(),
         username: "Builder".into(),
+        entitlement: auth::MinecraftEntitlement {
+            owns_minecraft: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
-    auth::upsert_msa(&launcher.store.root, offline_acct)?;
+    auth::upsert_msa(&launcher.store.root, owner)?;
     launcher.load_accounts();
 
     let notes = NotesDraft::load(&launcher.store, &instance);
@@ -11103,6 +11075,118 @@ fn worlds_tab_guards_drops_under_modals_and_uses_active_progress_for_import_and_
             .get(&saves_dir)
             .is_some_and(|tab| tab.dirty)
     );
+    Ok(())
+}
+
+#[test]
+fn msa_login_default_account_reauth_replacement_and_refresh_race_guards() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Reauth Pack", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+
+    let first_msa = Account {
+        id: "msa-first".into(),
+        account_type: auth::AccountType::Msa,
+        uuid: "11111111111111111111111111111111".into(),
+        username: "FirstUser".into(),
+        msa_client_id: "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb".into(),
+        validity: auth::Validity::Certain,
+        ..Default::default()
+    };
+    launcher.finish_msa_login(
+        &ctx,
+        super::msa_login_dialog::MsaLoginContext::SettingsAccounts,
+        first_msa,
+    );
+    assert_eq!(launcher.preferences.active_account, "msa-first");
+
+    // Adding a 2nd account must NOT hijack active_account from the 1st default account.
+    let second_msa = Account {
+        id: "msa-second".into(),
+        account_type: auth::AccountType::Msa,
+        uuid: "22222222222222222222222222222222".into(),
+        username: "SecondUser".into(),
+        msa_client_id: "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb".into(),
+        validity: auth::Validity::Certain,
+        ..Default::default()
+    };
+    launcher.finish_msa_login(
+        &ctx,
+        super::msa_login_dialog::MsaLoginContext::SettingsAccounts,
+        second_msa,
+    );
+    assert_eq!(launcher.accounts.len(), 2);
+    assert_eq!(launcher.preferences.active_account, "msa-first");
+
+    // Cancelled refresh restores Unchecked without stamping Errored, and stale outcomes for removed accounts are ignored.
+    launcher.apply_account_refresh_outcome(
+        &ctx,
+        "msa-first",
+        crate::system::msa::AuthFlowOutcome {
+            account: launcher.accounts[0].clone(),
+            state: auth::AccountState::Errored,
+            error: Some("Authentication canceled.".into()),
+            network_error: false,
+        },
+    );
+    assert_eq!(
+        launcher.account_states.get("msa-first").map(|s| s.state),
+        Some(auth::AccountState::Unchecked)
+    );
+    let ghost = launcher.accounts[1].clone();
+    auth::remove(&launcher.store.root, "msa-second")?;
+    launcher.load_accounts();
+    launcher.apply_account_refresh_outcome(
+        &ctx,
+        "msa-second",
+        crate::system::msa::AuthFlowOutcome {
+            account: ghost,
+            state: auth::AccountState::Online,
+            error: None,
+            network_error: false,
+        },
+    );
+    assert_eq!(launcher.accounts.len(), 1);
+
+    // ReauthAndLaunch signing in as a new account replaces the expired default account and transfers default.
+    launcher.pending_reauth_launch = Some((instance, None, "msa-first".into()));
+    let replacement = Account {
+        id: "msa-third".into(),
+        account_type: auth::AccountType::Msa,
+        uuid: "33333333333333333333333333333333".into(),
+        username: "ThirdUser".into(),
+        msa_client_id: "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb".into(),
+        yggdrasil_token: Some(auth::StoredToken {
+            token: "mc-live".into(),
+            not_after: i64::MAX / 2,
+            ..Default::default()
+        }),
+        entitlement: auth::MinecraftEntitlement {
+            owns_minecraft: true,
+            can_play_minecraft: true,
+            validity: auth::Validity::Certain,
+        },
+        validity: auth::Validity::Certain,
+        ..Default::default()
+    };
+    launcher.finish_msa_login(
+        &ctx,
+        super::msa_login_dialog::MsaLoginContext::ReauthAndLaunch,
+        replacement,
+    );
+    assert_eq!(launcher.accounts.len(), 1);
+    assert_eq!(launcher.accounts[0].account_key(), "msa-third");
+    assert_eq!(launcher.preferences.active_account, "msa-third");
+    if let Some(cancel) = &launcher.launcher_cancel {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && launcher.launcher_cancel.is_some() {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
     Ok(())
 }
 

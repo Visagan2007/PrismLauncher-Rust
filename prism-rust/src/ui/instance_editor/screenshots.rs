@@ -459,54 +459,56 @@ impl Launcher {
                                             }
 
                                             cell_resp.context_menu(|menu_ui| {
-                                                if menu_ui
-                                                    .add_enabled(
-                                                        has_sel && !upload_busy,
-                                                        egui::Button::new("Upload"),
-                                                    )
-                                                    .clicked()
+                                                let theme = crate::ui::theme::ResolvedTheme::from_ctx(menu_ui.ctx());
+                                                widgets::apply_qt_menu_style(menu_ui.style_mut(), &theme);
+                                                if widgets::menu_item_button(
+                                                    menu_ui,
+                                                    has_sel && !upload_busy,
+                                                    "Upload",
+                                                )
+                                                .clicked()
                                                 {
                                                     act_upload = true;
                                                     menu_ui.close_menu();
                                                 }
                                                 if selected_list.len() == 1
-                                                    && menu_ui
-                                                        .add_enabled(
-                                                            single_png.is_some(),
-                                                            egui::Button::new("Copy Image"),
-                                                        )
-                                                        .clicked()
+                                                    && widgets::menu_item_button(
+                                                        menu_ui,
+                                                        single_png.is_some(),
+                                                        "Copy Image",
+                                                    )
+                                                    .clicked()
                                                 {
                                                     act_copy_image = true;
                                                     menu_ui.close_menu();
                                                 }
-                                                if menu_ui
-                                                    .add_enabled(
-                                                        has_sel,
-                                                        egui::Button::new("Copy File(s)"),
-                                                    )
-                                                    .clicked()
+                                                if widgets::menu_item_button(
+                                                    menu_ui,
+                                                    has_sel,
+                                                    "Copy File(s)",
+                                                )
+                                                .clicked()
                                                 {
                                                     act_copy_files = true;
                                                     menu_ui.close_menu();
                                                 }
                                                 menu_ui.separator();
-                                                if menu_ui
-                                                    .add_enabled(has_sel, egui::Button::new("Delete"))
+                                                if widgets::menu_item_button(menu_ui, has_sel, "Delete")
                                                     .clicked()
                                                 {
                                                     act_delete = true;
                                                     menu_ui.close_menu();
                                                 }
-                                                if menu_ui
-                                                    .add_enabled(has_sel, egui::Button::new("Rename"))
+                                                if widgets::menu_item_button(menu_ui, has_sel, "Rename")
                                                     .clicked()
                                                 {
                                                     act_rename = true;
                                                     menu_ui.close_menu();
                                                 }
                                                 menu_ui.separator();
-                                                if menu_ui.button("View Folder").clicked() {
+                                                if widgets::menu_item_button(menu_ui, true, "View Folder")
+                                                    .clicked()
+                                                {
                                                     act_view_folder = true;
                                                     menu_ui.close_menu();
                                                 }
@@ -919,9 +921,12 @@ fn scan_screenshots(folder: &Path) -> anyhow::Result<Vec<CachedScreenshotEntry>>
         });
     }
     items.sort_by(|a, b| {
-        b.modified
-            .cmp(&a.modified)
-            .then_with(|| a.stem.to_ascii_lowercase().cmp(&b.stem.to_ascii_lowercase()))
+        b.modified.cmp(&a.modified).then_with(|| {
+            a.stem
+                .bytes()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(b.stem.bytes().map(|c| c.to_ascii_lowercase()))
+        })
     });
     Ok(items)
 }

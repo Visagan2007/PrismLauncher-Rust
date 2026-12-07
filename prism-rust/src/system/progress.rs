@@ -116,19 +116,22 @@ pub fn truncate_url_human_friendly(url: &Url, max_len: usize, hard_limit: bool) 
 }
 
 fn platform_uses_si_units() -> bool {
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
-    {
-        ["XDG_CURRENT_DESKTOP", "DESKTOP_SESSION"]
-            .into_iter()
-            .any(|key| {
-                std::env::var(key)
-                    .is_ok_and(|value| value.to_ascii_lowercase().contains("gnome"))
-            })
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
-    {
-        cfg!(target_os = "macos")
-    }
+    static USES_SI: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+        {
+            ["XDG_CURRENT_DESKTOP", "DESKTOP_SESSION"]
+                .into_iter()
+                .any(|key| {
+                    std::env::var(key)
+                        .is_ok_and(|value| value.to_ascii_lowercase().contains("gnome"))
+                })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+        {
+            cfg!(target_os = "macos")
+        }
+    });
+    *USES_SI
 }
 
 /// Formats a byte count using either SI (base 1000) or IEC (base 1024) units.

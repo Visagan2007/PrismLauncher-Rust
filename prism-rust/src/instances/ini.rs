@@ -11,7 +11,7 @@ pub(crate) const CONFIG: &str = "instance.cfg";
 pub(super) const MAX_TEXT_FILE: u64 = 32 * 1024 * 1024;
 
 #[derive(Default)]
-pub(super) struct Ini {
+pub(crate) struct Ini {
     pub(super) lines: Vec<String>,
 }
 
@@ -44,7 +44,7 @@ impl Ini {
         found
     }
 
-    pub(super) fn get(&self, key: &str) -> Option<String> {
+    pub(crate) fn get(&self, key: &str) -> Option<String> {
         let index = self.index(key)?;
         let (_, value) = self.lines[index].split_once('=')?;
         Some(unquote_ini(value.trim()))

@@ -588,12 +588,15 @@ fn parse_iframe_video(snippet: &str) -> Option<(String, String)> {
 
 fn extract_html_attribute(tag: &str, attr: &str) -> Option<String> {
     let attr_lower = attr.to_ascii_lowercase();
-    let mut rest = tag;
-    while !rest.is_empty() {
-        let lower_rest = rest.to_ascii_lowercase();
-        let pos = lower_rest.find(&attr_lower)?;
-        let after_attr = &rest[pos + attr.len()..];
-        let is_start = pos == 0 || rest[..pos].ends_with(|c: char| c.is_whitespace() || c == '<');
+    let tag_lower = tag.to_ascii_lowercase();
+    let mut offset = 0;
+    while offset < tag.len() {
+        let pos = tag_lower[offset..].find(&attr_lower)?;
+        let abs_pos = offset + pos;
+        let after_offset = abs_pos + attr_lower.len();
+        let after_attr = &tag[after_offset..];
+        let is_start =
+            abs_pos == 0 || tag[..abs_pos].ends_with(|c: char| c.is_whitespace() || c == '<');
         let trimmed_after = after_attr.trim_start();
         if is_start && trimmed_after.starts_with('=') {
             let after_eq = trimmed_after[1..].trim_start();
@@ -611,7 +614,7 @@ fn extract_html_attribute(tag: &str, attr: &str) -> Option<String> {
                 }
             }
         }
-        rest = &rest[pos + attr.len()..];
+        offset = after_offset;
     }
     None
 }
@@ -1091,8 +1094,8 @@ fn parse_html_a_tag(s: &str) -> Option<(InlineSpan, usize)> {
     let total_len = body_end + close_tag.len();
 
     // Check if body is an <img>
-    let body_lower = body.to_ascii_lowercase();
-    if let Some(img_pos) = find_tag_pos(&body_lower, "img") {
+    let body_lower = &lower[body_start..body_end];
+    if let Some(img_pos) = find_tag_pos(body_lower, "img") {
         let img_snippet = &body[img_pos..];
         if let Some(img_end) = img_snippet.find('>') {
             let img_tag = &img_snippet[..img_end + 1];
@@ -1170,21 +1173,25 @@ fn preprocess_html(input: &str) -> String {
 }
 
 fn strip_html_tag_family(s: &str, tag_name: &str) -> String {
+    if !s.contains('<') {
+        return s.to_owned();
+    }
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
+    let lower = s.to_ascii_lowercase();
+    let mut offset = 0;
     let open_prefix = format!("<{tag_name}");
     let close_tag = format!("</{tag_name}>");
     let close_tag_spaced = format!("</{tag_name} >");
 
-    while !rest.is_empty() {
-        let rest_lower = rest.to_ascii_lowercase();
+    while offset < s.len() {
+        let rest_lower = &lower[offset..];
         let open_pos = rest_lower.find(&open_prefix);
         let close_pos = rest_lower.find(&close_tag);
         let close_sp_pos = rest_lower.find(&close_tag_spaced);
 
         let mut earliest: Option<(usize, usize)> = None;
         if let Some(pos) = open_pos {
-            let after = &rest[pos + open_prefix.len()..];
+            let after = &s[offset + pos + open_prefix.len()..];
             if (after.starts_with('>')
                 || after.starts_with(' ')
                 || after.starts_with('/')
@@ -1208,10 +1215,10 @@ fn strip_html_tag_family(s: &str, tag_name: &str) -> String {
         }
 
         if let Some((pos, len)) = earliest {
-            out.push_str(&rest[..pos]);
-            rest = &rest[pos + len..];
+            out.push_str(&s[offset..offset + pos]);
+            offset += pos + len;
         } else {
-            out.push_str(rest);
+            out.push_str(&s[offset..]);
             break;
         }
     }

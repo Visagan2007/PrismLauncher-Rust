@@ -64,12 +64,14 @@ fn main() -> Result<()> {
 
     let imports = startup_imports(&mut command, &std::env::current_dir()?)?;
     let root = command.data_dir.take().unwrap_or_else(default_root);
-    let peer = match local_peer::start(&root, argv)? {
+    let peer = match local_peer::start(&root, argv)
+        .map_err(|error| show_startup_error(&root, error))?
+    {
         local_peer::StartPeer::Primary(peer) => peer,
         local_peer::StartPeer::Forwarded(0) => return Ok(()),
         local_peer::StartPeer::Forwarded(status) => std::process::exit(status),
     };
-    let store = Store::new(root)?;
+    let store = Store::new(root.clone()).map_err(|error| show_startup_error(&root, error))?;
     if command.alive
         && let Err(error) = write_live_marker(&store.root)
     {
@@ -100,6 +102,19 @@ fn main() -> Result<()> {
         }),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+fn show_startup_error(root: &Path, error: anyhow::Error) -> anyhow::Error {
+    let message = format!(
+        "The launcher could not open its data folder. Check that the folder is accessible and writable, or choose a different folder with --dir.\n\n{}\n\n{error:#}",
+        root.display(),
+    );
+    rfd::MessageDialog::new()
+        .set_title(APP_TITLE)
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(&message)
+        .show();
+    error
 }
 
 /// Release builds on Windows use the GUI subsystem, which starts with no console, so

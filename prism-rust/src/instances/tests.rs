@@ -81,10 +81,9 @@ fn clone_filters_both_game_roots_and_preserves_source_data() -> Result<()> {
     let full = store.copy(&source, "Generic copy")?;
     assert_eq!(full.group, "Original");
     assert_eq!(full.total_time_played, 3720);
-    assert_eq!(
-        read_config(&full.path)?.get("uuid"),
-        read_config(&source.path)?.get("uuid")
-    );
+    let full_uuid = read_config(&full.path)?.get("uuid").context("Missing copy UUID")?;
+    assert!(uuid::Uuid::parse_str(&full_uuid).is_ok());
+    assert_ne!(Some(full_uuid), read_config(&source.path)?.get("uuid"));
     assert_eq!(fs::read(full.game_dir().join("Mods/mod.jar"))?, b"original");
     Ok(())
 }
@@ -107,6 +106,24 @@ fn inspects_the_first_recognized_archive_marker_in_entry_order() -> Result<()> {
         zip.finish()?;
         assert_eq!(Store::inspect_archive(&path)?, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn portable_root_supports_standalone_and_bin_layouts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let windows = root.join("PrismLauncher-Rust.exe");
+    let linux = root.join("bin/prism-rust");
+    assert_eq!(portable_data_root(&windows, "windows"), None);
+    fs::write(root.join("portable.txt"), [])?;
+    assert_eq!(portable_data_root(&windows, "windows"), Some(root.to_path_buf()));
+    assert_eq!(portable_data_root(&linux, "linux"), Some(root.to_path_buf()));
+    assert_eq!(portable_data_root(&windows, "macos"), None);
+    let user_data = root.join("UserData");
+    fs::create_dir(&user_data)?;
+    assert_eq!(portable_data_root(&windows, "windows"), Some(user_data.clone()));
+    assert_eq!(portable_data_root(&linux, "linux"), Some(user_data));
     Ok(())
 }
 
@@ -947,14 +964,20 @@ fn zip_import_installs_bundled_and_custom_icons_into_icons_dir() -> Result<()> {
     let named_zip = write_zip(
         "named.zip",
         &[
-            ("instance.cfg", b"[General]\niconKey=pack_custom\nname=Named Pack\n"),
+            ("instance.cfg", b"[General]\niconKey=pack_custom\nname=Named Pack\nuuid=08ffeb57fd9f479cab95a41a5e5e6f49\ntotalTimePlayed=200\nlastTimePlayed=50\n"),
             ("mmc-pack.json", br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.1"}]}"#),
             ("pack_custom.png", &custom_png),
         ],
     )?;
     let imported = store.import_zip(&named_zip, None, "")?;
-    assert_eq!(imported.icon, "pack_custom");
-    assert_eq!(fs::read(icons_dir.join("pack_custom.png"))?, custom_png);
+    let uuid = read_config(&imported.path)?.get("uuid").context("Missing imported UUID")?;
+    assert_ne!(uuid, "08ffeb57fd9f479cab95a41a5e5e6f49");
+    assert_eq!(imported.total_time_played, 0);
+    assert_eq!(imported.last_time_played, 0);
+    assert_eq!(imported.icon, format!("import-{uuid}"));
+    assert_eq!(fs::read(icons_dir.join(format!("{}.png", imported.icon)))?, custom_png);
+    let again = store.import_zip(&named_zip, None, "")?;
+    assert_ne!(again.icon, imported.icon);
 
     // 2. Archive with default iconKey and overrides/icon.png bundles its icon.
     let overrides_zip = write_zip(
@@ -966,9 +989,9 @@ fn zip_import_installs_bundled_and_custom_icons_into_icons_dir() -> Result<()> {
         ],
     )?;
     let imported_override = store.import_zip(&overrides_zip, None, "")?;
-    assert_eq!(imported_override.icon, "Zip_Override Pack_Icon");
+    assert!(imported_override.icon.starts_with("import-"));
     assert_eq!(
-        fs::read(icons_dir.join("Zip_Override Pack_Icon.png"))?,
+        fs::read(icons_dir.join(format!("{}.png", imported_override.icon)))?,
         override_png
     );
 
@@ -999,9 +1022,9 @@ fn zip_import_installs_bundled_and_custom_icons_into_icons_dir() -> Result<()> {
         ],
     )?;
     let subdir_imported = store.import_zip(&subdir_zip, None, "")?;
-    assert_eq!(subdir_imported.icon, "MyPack");
-    assert_eq!(fs::read(icons_dir.join("MyPack.png"))?, large_png);
-    let saved = image::open(icons_dir.join("MyPack.png"))?;
+    let saved_icon = icons_dir.join(format!("{}.png", subdir_imported.icon));
+    assert_eq!(fs::read(&saved_icon)?, large_png);
+    let saved = image::open(saved_icon)?;
     assert_eq!(saved.width(), 1200);
     assert_eq!(saved.height(), 1200);
 
@@ -1015,9 +1038,9 @@ fn zip_import_installs_bundled_and_custom_icons_into_icons_dir() -> Result<()> {
         ],
     )?;
     let dot_mc_imported = store.import_zip(&dot_mc_zip, None, "")?;
-    assert_eq!(dot_mc_imported.icon, "Zip_Dot MC Pack_Icon");
+    assert!(dot_mc_imported.icon.starts_with("import-"));
     assert_eq!(
-        fs::read(icons_dir.join("Zip_Dot MC Pack_Icon.png"))?,
+        fs::read(icons_dir.join(format!("{}.png", dot_mc_imported.icon)))?,
         override_png
     );
     Ok(())

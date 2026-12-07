@@ -519,3 +519,22 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
             "consecutive badges should sit side-by-side on the same horizontal row, got {badge_rects:?}"
         );
     }
+
+    #[test]
+    fn rasterize_svg_image_preserves_premultiplied_alpha() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" viewBox="0 0 8 8">
+            <rect width="8" height="8" fill="rgb(200, 100, 50)" fill-opacity="0.5"/>
+        </svg>"#;
+        let image = rasterize_svg_image(svg, 64).expect("svg rasterization should succeed");
+        assert_eq!(image.size, [8, 8]);
+        let pixel = image.pixels[0];
+        // tiny-skia outputs premultiplied RGBA (~[100, 50, 25, 128]); Color32 stores premultiplied RGBA.
+        // Using from_rgba_unmultiplied would double-premultiply RGB channels down to ~[50, 25, 13, 128].
+        assert!(
+            (pixel.r() as i16 - 100).abs() <= 4
+                && (pixel.g() as i16 - 50).abs() <= 4
+                && (pixel.b() as i16 - 25).abs() <= 4
+                && (pixel.a() as i16 - 128).abs() <= 4,
+            "expected premultiplied SVG color without double-premultiplication, got {pixel:?}"
+        );
+    }

@@ -341,14 +341,16 @@ impl Launcher {
                             clicked_row = Some((idx, egui::Modifiers::NONE));
                         }
                         row_resp.context_menu(|ui| {
+                            let theme = crate::ui::theme::ResolvedTheme::from_ctx(ui.ctx());
+                            widgets::apply_qt_menu_style(ui.style_mut(), &theme);
                             for &(label, enabled, entry) in &actions {
-                                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                                if widgets::menu_item_button(ui, enabled, label).clicked() {
                                     action = Some(entry);
                                     ui.close_menu();
                                 }
                             }
                             ui.separator();
-                            if ui.button("Refresh").clicked() {
+                            if widgets::menu_item_button(ui, true, "Refresh").clicked() {
                                 action = Some(ServerAction::Refresh);
                                 ui.close_menu();
                             }

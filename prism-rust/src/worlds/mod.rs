@@ -363,7 +363,7 @@ pub fn parse_world(world_dir: &Path) -> Result<WorldInfo> {
 fn read_gzip_nbt(path: &Path) -> Result<Vec<u8>> {
     const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_COMPRESSED_BYTES: u64 = MAX_DECOMPRESSED_BYTES + 1024 * 1024;
-    let file = File::open(path)?;
+    let file = io::BufReader::new(File::open(path)?);
     let mut decoder =
         GzDecoder::new(file.take(MAX_COMPRESSED_BYTES)).take(MAX_DECOMPRESSED_BYTES + 1);
     let mut bytes = Vec::new();
@@ -709,7 +709,9 @@ fn install_world_zip_with_step(
     }
 
     fs::create_dir_all(saves_dir).context("Create saves directory")?;
-    let file = File::open(zip_path).with_context(|| format!("Open {}", zip_path.display()))?;
+    let file = io::BufReader::new(
+        File::open(zip_path).with_context(|| format!("Open {}", zip_path.display()))?,
+    );
     let mut archive = zip::ZipArchive::new(file).context("Read world zip archive")?;
 
     let mut level_prefix: Option<(usize, String)> = None;

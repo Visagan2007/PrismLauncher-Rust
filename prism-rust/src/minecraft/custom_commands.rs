@@ -211,7 +211,7 @@ impl CommandContext<'_> {
 }
 
 /// Apply substitution after splitting, using the same environment as the child.
-pub(super) fn command_arguments<'a>(
+pub(crate) fn command_arguments<'a>(
     input: &str,
     environment: &'a BTreeMap<OsString, OsString>,
 ) -> impl Iterator<Item = OsString> + 'a {
@@ -220,9 +220,22 @@ pub(super) fn command_arguments<'a>(
         .map(|argument| expand_variables(&argument, environment))
 }
 
+pub(crate) fn quote_argument(argument: &str) -> String {
+    format!(r#""{}""#, argument.replace('\\', r"\\").replace('"', r#"\""#))
+}
+
+#[cfg(test)]
+#[test]
+fn quoted_world_tool_paths_round_trip() {
+    for path in [r"C:\Program Files\NBT Tool\tool.exe", r#"/home/Test Files/Tool "special""#, r"C:\Portable\"] {
+        let command = format!("{} ${{WORLD_PATH}}", quote_argument(path));
+        assert_eq!(split_args(&command), [path, "${WORLD_PATH}"]);
+    }
+}
+
 /// Tokenize like Prism's Commandline::splitArgs. In a quoted token, backslashes
 /// only escape other backslashes and that token's matching quote.
-pub(super) fn split_args(input: &str) -> Vec<String> {
+pub(crate) fn split_args(input: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut quote = None;

@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use super::model::{
-    SkinArmModel, SkinIndexEntry, SkinModel, decode_skin_bytes, load_cape_image, sanitize_skin_stem,
+    SkinArmModel, SkinIndexEntry, SkinModel, decode_skin_bytes, load_cape_image, read_skin_png,
+    sanitize_skin_stem,
 };
-use crate::system::auth::Account;
+use super::requests::normalize_minecraft_texture_url;
+use crate::system::auth::{Account, AccountType};
 
 const INDEX_FILE: &str = "index.json";
 const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
@@ -78,23 +80,6 @@ impl SkinList {
             }
         }
 
-        if let Some(account) = account
-            && let Some(acct_skin) = &account.skin
-            && (!acct_skin.url.is_empty() || !acct_skin.name.is_empty())
-            && let Some(existing) = loaded.iter_mut().find(|skin| {
-                (!acct_skin.url.is_empty() && skin.url == acct_skin.url)
-                    || (!acct_skin.name.is_empty()
-                        && skin.name().eq_ignore_ascii_case(&acct_skin.name))
-            })
-        {
-            if !acct_skin.cape_id.is_empty() {
-                existing.cape_id = acct_skin.cape_id.clone();
-            }
-            if !acct_skin.model.is_empty() {
-                existing.set_model(SkinArmModel::from_api_str(&acct_skin.model));
-            }
-        }
-
         for entry in fs::read_dir(&self.dir)
             .with_context(|| format!("Read skins folder {}", self.dir.display()))?
         {
@@ -108,22 +93,31 @@ impl SkinList {
             if !is_visible_png(&path, &meta) {
                 continue;
             }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let key = stem.to_lowercase();
+            if seen_names.contains(&key) {
+                continue;
+            }
             if let Ok(skin) = SkinModel::from_path(path) {
-                let key = skin.name().to_lowercase();
-                if seen_names.insert(key) {
-                    loaded.push(skin);
-                    needs_save = true;
-                }
+                seen_names.insert(key);
+                loaded.push(skin);
+                needs_save = true;
             }
         }
 
-        loaded.sort_by(|a, b| {
-            a.name()
-                .to_lowercase()
-                .cmp(&b.name().to_lowercase())
-                .then_with(|| a.path.cmp(&b.path))
-        });
+        sort_skins(&mut loaded);
         self.skins = loaded;
+        if let Some(acct_skin) = account.and_then(|a| a.skin.as_ref())
+            && let Some(idx) = self.selected_account_skin_index(account)
+        {
+            let existing = &mut self.skins[idx];
+            existing.cape_id.clone_from(&acct_skin.cape_id);
+            if !acct_skin.model.is_empty() {
+                existing.set_model(SkinArmModel::from_api_str(&acct_skin.model));
+            }
+        }
         if needs_save {
             self.save()?;
         }
@@ -161,12 +155,19 @@ impl SkinList {
     pub fn selected_account_skin_index(&self, account: Option<&Account>) -> Option<usize> {
         let skin = account.and_then(|acct| acct.skin.as_ref())?;
         if !skin.name.is_empty()
-            && let Some(idx) = self.skins.iter().position(|s| s.name() == skin.name)
+            && let Some(idx) = self
+                .skins
+                .iter()
+                .position(|s| s.name().eq_ignore_ascii_case(&skin.name))
         {
             return Some(idx);
         }
-        if !skin.url.is_empty()
-            && let Some(idx) = self.skins.iter().position(|s| s.url == skin.url)
+        let url = normalize_minecraft_texture_url(&skin.url);
+        if !url.is_empty()
+            && let Some(idx) = self
+                .skins
+                .iter()
+                .position(|s| normalize_minecraft_texture_url(&s.url) == url)
         {
             return Some(idx);
         }
@@ -174,8 +175,6 @@ impl SkinList {
     }
 
     pub fn install_skin(&mut self, source: &Path, custom_name: Option<&str>) -> Result<String> {
-        let model = SkinModel::from_path(source.to_path_buf())?;
-        ensure!(model.is_valid(), "Skin images must be 64x64 or 64x32 pixel PNG files.");
         let desired_stem = match custom_name {
             Some(name) => sanitize_skin_stem(name)?,
             None => sanitize_skin_stem(
@@ -185,7 +184,7 @@ impl SkinList {
                     .context("Selected PNG file has an invalid filename")?,
             )?,
         };
-        let bytes = fs::read(source)
+        let bytes = read_skin_png(source)
             .with_context(|| format!("Read skin file {}", source.display()))?;
         self.install_skin_bytes(&bytes, &desired_stem, SkinArmModel::Classic, "", "")
     }
@@ -198,7 +197,7 @@ impl SkinList {
         url: &str,
         cape_id: &str,
     ) -> Result<String> {
-        let _ = decode_skin_bytes(bytes)?;
+        let texture = decode_skin_bytes(bytes)?;
         let stem = sanitize_skin_stem(stem_hint)?;
         fs::create_dir_all(&self.dir)?;
         let target = get_unique_png_path(&self.dir, &stem)?;
@@ -209,18 +208,13 @@ impl SkinList {
             .map_err(|err| err.error)
             .with_context(|| format!("Save skin to {}", target.display()))?;
 
-        let mut skin = SkinModel::from_path(target)?;
+        let mut skin = SkinModel::with_texture(target, texture);
         skin.set_model(arm_model);
         skin.url = url.to_owned();
         skin.cape_id = cape_id.to_owned();
         let name = skin.name();
         self.skins.push(skin);
-        self.skins.sort_by(|a, b| {
-            a.name()
-                .to_lowercase()
-                .cmp(&b.name().to_lowercase())
-                .then_with(|| a.path.cmp(&b.path))
-        });
+        sort_skins(&mut self.skins);
         self.save()?;
         Ok(name)
     }
@@ -242,12 +236,7 @@ impl SkinList {
             .with_context(|| format!("Skin \"{old_name}\" was not found"))?;
         self.skins[idx].rename(&clean)?;
         let final_name = self.skins[idx].name();
-        self.skins.sort_by(|a, b| {
-            a.name()
-                .to_lowercase()
-                .cmp(&b.name().to_lowercase())
-                .then_with(|| a.path.cmp(&b.path))
-        });
+        sort_skins(&mut self.skins);
         self.save()?;
         Ok(final_name)
     }
@@ -292,7 +281,8 @@ impl SkinList {
                             && p.starts_with(&self.dir)
                     })
                     .unwrap_or_else(|| capes_dir.join(&cape_file));
-                let image = cached.is_file().then(|| load_cape_image(&cached).ok()).flatten();
+                let cached_exists = cached.is_file();
+                let image = cached_exists.then(|| load_cape_image(&cached).ok()).flatten();
                 capes.push(CapeOption {
                     id: acct_cape.id.clone(),
                     alias: if acct_cape.alias.is_empty() {
@@ -301,13 +291,15 @@ impl SkinList {
                         acct_cape.alias.clone()
                     },
                     url: acct_cape.url.clone(),
-                    path: cached.is_file().then_some(cached),
+                    path: cached_exists.then_some(cached),
                     image,
                 });
             }
         }
 
-        if let Ok(entries) = fs::read_dir(&capes_dir) {
+        if !account.is_some_and(|account| account.account_type == AccountType::Msa)
+            && let Ok(entries) = fs::read_dir(&capes_dir)
+        {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -380,6 +372,22 @@ fn is_visible_png(path: &Path, meta: &Metadata) -> bool {
         return false;
     }
     true
+}
+
+fn cmp_ignore_case(left: &str, right: &str) -> std::cmp::Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        left.bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(right.bytes().map(|b| b.to_ascii_lowercase()))
+    } else {
+        left.to_lowercase().cmp(&right.to_lowercase())
+    }
+}
+
+fn sort_skins(skins: &mut [SkinModel]) {
+    skins.sort_by(|a, b| {
+        cmp_ignore_case(a.name_str(), b.name_str()).then_with(|| a.path.cmp(&b.path))
+    });
 }
 
 #[cfg(test)]

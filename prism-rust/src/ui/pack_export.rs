@@ -139,6 +139,14 @@ fn load_packignore(instance_root: &Path) -> HashSet<String> {
         .collect()
 }
 
+fn normalized_export_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn blocked_path(path: &str, entry: &str) -> bool {
+    path == entry || path.strip_prefix(entry).is_some_and(|suffix| suffix.starts_with('/'))
+}
+
 fn scan_export_tree(
     instance_root: &Path,
     rel_dir: &Path,
@@ -181,9 +189,12 @@ fn scan_export_tree(
             continue;
         }
 
-        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-        let is_blocked = blocked.contains(&rel_path_str)
-            || blocked.iter().any(|b| rel_path_str.starts_with(&format!("{b}/")));
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else { continue };
+        if !crate::instances::icon::plain_entry(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
+            continue;
+        }
+        let is_dir = metadata.is_dir();
+        let is_blocked = blocked.iter().any(|entry| blocked_path(&rel_path_str, entry));
 
         if is_dir {
             let children = scan_export_tree(instance_root, &rel_path_buf, blocked);
@@ -199,7 +210,7 @@ fn scan_export_tree(
                 children,
             });
         } else {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let size = metadata.len();
             nodes.push(ExportTreeNode {
                 name: file_name,
                 rel_path: rel_path_str,
@@ -417,6 +428,7 @@ pub(super) struct PackExportForm {
     recommended_memory_mb: u32,
     optional_files: bool,
     files: Option<Vec<(PathBuf, bool)>>,
+    settings_loaded: bool,
     tree: Option<Vec<ExportTreeNode>>,
     pub(super) working: bool,
     #[cfg(test)]
@@ -426,6 +438,84 @@ pub(super) struct PackExportForm {
 impl PackExportForm {
     pub(super) fn new(instance: Instance) -> Self {
         Self::new_with_format(instance, Format::PrismZip)
+    }
+
+    fn restore_settings(&mut self, store: &Store) -> Result<()> {
+        let settings = store.export_settings(&self.instance)?;
+        if let Some(value) = settings.get("ExportName") {
+            self.name = value;
+        }
+        if let Some(value) = settings.get("ExportVersion") {
+            self.version = value;
+        }
+        if let Some(value) = settings.get("ExportOptionalFiles") {
+            self.optional_files = value.eq_ignore_ascii_case("true") || value == "1";
+        }
+        self.summary = settings.get("ExportSummary").unwrap_or_default();
+        self.author = settings.get("ExportAuthor").unwrap_or_default();
+        let memory = settings.get("ExportRecommendedRAM").and_then(|value| value.parse::<u32>().ok());
+        self.recommended_memory_enabled = memory.is_some_and(|value| value > 0);
+        if let Some(memory) = memory.filter(|value| *value > 0) {
+            self.recommended_memory_mb = memory;
+        } else if let Some(max) = settings.get("MaxMemAlloc").and_then(|value| value.parse::<u32>().ok()) {
+            self.recommended_memory_mb = max.min(12 * 1024);
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_choices(&self, store: &Store) -> Result<()> {
+        if !self.settings_loaded {
+            return Ok(());
+        }
+        let memory = self.recommended_memory_mb.to_string();
+        let mut settings = Vec::new();
+        if self.format != Format::PrismZip {
+            settings.extend([
+                ("ExportName", Some(self.name.as_str())),
+                ("ExportVersion", Some(self.version.as_str())),
+                ("ExportOptionalFiles", Some(if self.optional_files { "true" } else { "false" })),
+            ]);
+            if self.format == Format::Modrinth {
+                settings.push(("ExportSummary", Some(self.summary.as_str())));
+            } else {
+                settings.extend([
+                    ("ExportAuthor", Some(self.author.as_str())),
+                    ("ExportRecommendedRAM", self.recommended_memory_enabled.then_some(memory.as_str())),
+                ]);
+            }
+        }
+        let blocked = match self.format {
+            Format::Modrinth => self.files.as_ref().map(|files| {
+                let mut blocked = load_packignore(&self.instance.path);
+                let game = self.instance.game_dir();
+                let prefix = game.strip_prefix(&self.instance.path).unwrap_or(Path::new(""));
+                for (path, selected) in files {
+                    if *selected {
+                        let path = normalized_export_path(&prefix.join(path));
+                        blocked.retain(|entry| !blocked_path(&path, entry));
+                    }
+                }
+                for (path, selected) in files {
+                    if !selected {
+                        let path = normalized_export_path(&prefix.join(path));
+                        if !blocked.iter().any(|entry| blocked_path(&path, entry)) {
+                            blocked.insert(path);
+                        }
+                    }
+                }
+                let mut blocked: Vec<_> = blocked.into_iter().collect();
+                blocked.sort_unstable();
+                blocked.join("\n")
+            }),
+            _ => self.tree.as_ref().map(|tree| {
+                let mut blocked = Vec::new();
+                for node in tree {
+                    node.collect_blocked_paths(&mut blocked);
+                }
+                blocked.join("\n")
+            }),
+        };
+        store.save_export_settings(&self.instance, &settings, blocked.as_deref())
     }
 
     pub(super) fn new_with_format(instance: Instance, format: Format) -> Self {
@@ -442,6 +532,7 @@ impl PackExportForm {
             instance,
             format,
             files: None,
+            settings_loaded: false,
             tree: Some(tree),
             working: false,
             #[cfg(test)]
@@ -493,6 +584,13 @@ impl Launcher {
         form: &mut PackExportForm,
         _height: f32,
     ) -> bool {
+        if !form.settings_loaded && !ui.is_sizing_pass() {
+            if form.format != Format::PrismZip && let Err(error) = form.restore_settings(&self.store) {
+                self.show_error(error.context("Read export settings"));
+                return false;
+            }
+            form.settings_loaded = true;
+        }
         if form.working {
             ui.disable();
         }
@@ -547,18 +645,15 @@ impl Launcher {
         if !ok {
             return true;
         }
+        if let Err(error) = form.save_choices(&self.store) {
+            self.show_error(error.context("Save export settings"));
+            return true;
+        }
 
         let mut included = Vec::new();
-        // Save unchecked paths to .packignore
         if let Some(tree) = &form.tree {
-            let mut blocked = Vec::new();
             for node in tree {
                 node.collect_included_files(&mut included);
-                node.collect_blocked_paths(&mut blocked);
-            }
-            if let Err(error) = fs::write(form.instance.path.join(".packignore"), blocked.join("\n")) {
-                self.show_error(error.into());
-                return true;
             }
         }
 
@@ -581,7 +676,14 @@ impl Launcher {
         if form.files.is_none() && !ui.is_sizing_pass() {
             match self.store.mrpack_export_files(&form.instance) {
                 Ok(files) => {
-                    form.files = Some(files.into_iter().map(|path| (path, true)).collect());
+                    let blocked = load_packignore(&form.instance.path);
+                    let game = form.instance.game_dir();
+                    let prefix = game.strip_prefix(&form.instance.path).unwrap_or(Path::new(""));
+                    form.files = Some(files.into_iter().map(|path| {
+                        let key = normalized_export_path(&prefix.join(&path));
+                        let selected = !blocked.iter().any(|entry| blocked_path(&key, entry));
+                        (path, selected)
+                    }).collect());
                 }
                 Err(error) => {
                     self.show_error(error);
@@ -660,6 +762,10 @@ impl Launcher {
             return false;
         }
         if !ok {
+            return true;
+        }
+        if let Err(error) = form.save_choices(&self.store) {
+            self.show_error(error.context("Save export settings"));
             return true;
         }
 
@@ -773,17 +879,15 @@ impl Launcher {
         if !ok {
             return true;
         }
+        if let Err(error) = form.save_choices(&self.store) {
+            self.show_error(error.context("Save export settings"));
+            return true;
+        }
 
         let mut included = Vec::new();
         if let Some(tree) = &form.tree {
-            let mut blocked = Vec::new();
             for node in tree {
                 node.collect_included_files(&mut included);
-                node.collect_blocked_paths(&mut blocked);
-            }
-            if let Err(error) = fs::write(form.instance.path.join(".packignore"), blocked.join("\n")) {
-                self.show_error(error.into());
-                return true;
             }
         }
 
@@ -928,6 +1032,41 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_settings_and_modrinth_selection_are_shared_across_formats() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path().to_owned())?;
+        let instance = store.create("Example", "", "1.21.1", "grass")?;
+        let mut modrinth = PackExportForm::new_with_format(instance.clone(), Format::Modrinth);
+        modrinth.settings_loaded = true;
+        modrinth.name = "Pack".into();
+        modrinth.version = "2.0.0".into();
+        modrinth.summary = "First line\nSecond line".into();
+        modrinth.optional_files = false;
+        modrinth.files = Some(vec![(PathBuf::from("options.txt"), false)]);
+        modrinth.save_choices(&store)?;
+        assert!(load_packignore(&instance.path).contains("minecraft/options.txt"));
+
+        let mut curseforge = PackExportForm::new_with_format(instance.clone(), Format::CurseForge);
+        curseforge.restore_settings(&store)?;
+        curseforge.settings_loaded = true;
+        assert_eq!(curseforge.name, "Pack");
+        assert_eq!(curseforge.version, "2.0.0");
+        assert!(!curseforge.optional_files);
+        curseforge.author = "Author".into();
+        curseforge.recommended_memory_enabled = true;
+        curseforge.recommended_memory_mb = 6144;
+        curseforge.tree = None;
+        curseforge.save_choices(&store)?;
+
+        modrinth.restore_settings(&store)?;
+        assert_eq!(modrinth.summary, "First line\nSecond line");
+        assert_eq!(modrinth.author, "Author");
+        assert!(modrinth.recommended_memory_enabled);
+        assert_eq!(modrinth.recommended_memory_mb, 6144);
+        Ok(())
+    }
 
     #[test]
     fn format_file_size_formats_correctly() {

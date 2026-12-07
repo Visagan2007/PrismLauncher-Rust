@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::build_config::endpoints;
-use crate::skins::model::{MAX_SKIN_BYTES, decode_skin_bytes};
+use crate::skins::model::{decode_skin_bytes, load_skin_image};
 use crate::skins::requests::{normalize_minecraft_texture_url, parse_minecraft_profile_msa};
 use crate::system::auth::{
     Account, AccountCape, AccountSkin, AccountState, AccountType, MinecraftEntitlement, StoredToken,
@@ -32,8 +32,11 @@ use crate::system::progress::TaskProgress;
 
 const MSA_SCOPE: &str = "XboxLive.SignIn XboxLive.offline_access";
 const MAX_MSA_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LOOPBACK_REQUEST_BYTES: usize = 32 * 1024;
 const MAX_HTTP_429_RETRIES: u32 = 4;
 const MAX_HTTP_429_DELAY_SECS: u64 = 60;
+const MAX_DEVICE_CODE_ROTATIONS: u32 = 8;
+const TWENTY_FOUR_HOURS_SECS: i64 = 24 * 3600;
 const OAUTH_LOOPBACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -202,7 +205,7 @@ pub(crate) fn request_with_retry(
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| parse_retry_after_secs(s, now_unix_secs()))
-                .unwrap_or_else(|| 10_u64.saturating_mul(1_u64 << attempt));
+                .unwrap_or_else(|| 10_u64.saturating_mul(1_u64 << attempt).min(MAX_HTTP_429_DELAY_SECS));
             if delay_secs > MAX_HTTP_429_DELAY_SECS {
                 return Err(MsaStepError::soft("Authentication server retry delay exceeded limit."));
             }
@@ -254,21 +257,22 @@ fn write_loopback_html(mut stream: TcpStream, status: &str, html: &str) {
 fn read_loopback_target(stream: &mut TcpStream) -> Option<String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_nonblocking(false);
-    let mut buf = [0u8; 8192];
-    let mut total = 0usize;
-    loop {
-        match stream.read(&mut buf[total..]) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    while buf.len() < MAX_LOOPBACK_REQUEST_BYTES {
+        let max_read = (MAX_LOOPBACK_REQUEST_BYTES - buf.len()).min(chunk.len());
+        match stream.read(&mut chunk[..max_read]) {
             Ok(0) => break,
             Ok(n) => {
-                total += n;
-                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") || total == buf.len() {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
                     break;
                 }
             }
             Err(_) => break,
         }
     }
-    let header = std::str::from_utf8(&buf[..total]).ok()?;
+    let header = std::str::from_utf8(&buf).ok()?;
     let request_line = header.lines().next()?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?;
@@ -352,10 +356,20 @@ pub(crate) fn acquire_msa_token_browser(
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let Some(target) = read_loopback_target(&mut stream) else {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(MsaStepError::canceled());
+                    }
                     write_loopback_html(stream, "400 Bad Request", "<p>Invalid OAuth callback request.</p>");
                     continue;
                 };
-                let parsed = reqwest::Url::parse(&format!("http://127.0.0.1{target}"));
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(MsaStepError::canceled());
+                }
+                let parsed = if target.starts_with("http://") || target.starts_with("https://") {
+                    reqwest::Url::parse(&target)
+                } else {
+                    reqwest::Url::parse(&format!("http://127.0.0.1{target}"))
+                };
                 let Ok(callback_url) = parsed else {
                     write_loopback_html(stream, "400 Bad Request", "<p>Invalid OAuth callback URL.</p>");
                     continue;
@@ -365,6 +379,14 @@ pub(crate) fn acquire_msa_token_browser(
                     continue;
                 }
                 let query: BTreeMap<String, String> = callback_url.query_pairs().into_owned().collect();
+                if query.is_empty() {
+                    write_loopback_html(
+                        stream,
+                        "400 Bad Request",
+                        "<p>Waiting for Microsoft authentication callback.</p>",
+                    );
+                    continue;
+                }
                 if query.get("state").map(String::as_str) != Some(state.as_str()) {
                     write_loopback_html(
                         stream,
@@ -453,6 +475,7 @@ pub(crate) fn acquire_msa_token_device_code(
 ) -> Result<StoredToken, MsaStepError> {
     let device_url = endpoints::msa_devicecode_url();
     let token_url = endpoints::msa_token_url();
+    let mut rotations = 0_u32;
     loop {
         if cancelled.load(Ordering::Relaxed) {
             return Err(MsaStepError::canceled());
@@ -472,23 +495,27 @@ pub(crate) fn acquire_msa_token_device_code(
         }
         let dc: DeviceCodeResponse = serde_json::from_slice(&dc_body)
             .map_err(|_| MsaStepError::hard("Device code response was invalid JSON."))?;
+        if !dc.error.trim().is_empty() || !dc.error_description.trim().is_empty() {
+            let msg = if !dc.error_description.trim().is_empty() {
+                dc.error_description
+            } else {
+                dc.error
+            };
+            return Err(MsaStepError::hard(msg));
+        }
         if dc.device_code.trim().is_empty()
             || dc.user_code.trim().is_empty()
             || dc.verification_uri.trim().is_empty()
             || dc.expires_in == 0
         {
-            let msg = if !dc.error_description.trim().is_empty() {
-                dc.error_description
-            } else if !dc.error.trim().is_empty() {
-                dc.error
-            } else {
-                "Device code response missing required fields.".into()
-            };
-            return Err(MsaStepError::hard(msg));
+            return Err(MsaStepError::hard(
+                "Device code response missing required fields.".to_owned(),
+            ));
         }
 
         let started_at = Instant::now();
         let expires_dur = Duration::from_secs(dc.expires_in);
+        let wall_deadline = SystemTime::now().checked_add(expires_dur);
         let mut interval_secs = if dc.interval == 0 { 5 } else { dc.interval };
         notify(MsaProgress::DeviceCodeReady {
             verification_uri: dc.verification_uri.clone(),
@@ -497,7 +524,15 @@ pub(crate) fn acquire_msa_token_device_code(
         });
 
         loop {
-            let remaining = expires_dur.saturating_sub(started_at.elapsed());
+            let mono_remaining = expires_dur.saturating_sub(started_at.elapsed());
+            let wall_remaining = wall_deadline
+                .and_then(|end| end.duration_since(SystemTime::now()).ok())
+                .unwrap_or(Duration::ZERO);
+            let remaining = if wall_deadline.is_some() {
+                mono_remaining.min(wall_remaining)
+            } else {
+                mono_remaining
+            };
             if remaining < Duration::from_secs(interval_secs) {
                 break;
             }
@@ -526,6 +561,11 @@ pub(crate) fn acquire_msa_token_device_code(
                 }
             };
             let poll_status = poll_resp.status();
+            let retry_after_secs = poll_resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| parse_retry_after_secs(s, now_unix_secs()));
             let Ok(poll_bytes) = read_limited_bytes(poll_resp, MAX_MSA_RESPONSE_BYTES, Some(cancelled)) else {
                 if cancelled.load(Ordering::Relaxed) {
                     return Err(MsaStepError::canceled());
@@ -535,7 +575,12 @@ pub(crate) fn acquire_msa_token_device_code(
             let parsed: OAuthTokenResponse = match serde_json::from_slice(&poll_bytes) {
                 Ok(v) => v,
                 Err(_) => {
-                    if poll_status.is_server_error() {
+                    if poll_status == StatusCode::TOO_MANY_REQUESTS {
+                        let bump = retry_after_secs.unwrap_or(interval_secs.saturating_add(5));
+                        interval_secs = bump.clamp(interval_secs, 60);
+                        continue;
+                    }
+                    if poll_status.is_server_error() || poll_status == StatusCode::REQUEST_TIMEOUT {
                         continue;
                     }
                     return Err(MsaStepError::hard("Device token response could not be parsed."));
@@ -547,10 +592,21 @@ pub(crate) fn acquire_msa_token_device_code(
             match parsed.error.as_str() {
                 "authorization_pending" => continue,
                 "slow_down" => {
-                    interval_secs = interval_secs.saturating_add(5).min(60);
+                    interval_secs = retry_after_secs
+                        .unwrap_or_else(|| interval_secs.saturating_add(5))
+                        .clamp(interval_secs.saturating_add(5), 60);
                     continue;
                 }
-                "" if poll_status.is_server_error() => continue,
+                "expired_token" if rotations < MAX_DEVICE_CODE_ROTATIONS => {
+                    rotations += 1;
+                    break;
+                }
+                "" if poll_status == StatusCode::TOO_MANY_REQUESTS => {
+                    let bump = retry_after_secs.unwrap_or(interval_secs.saturating_add(5));
+                    interval_secs = bump.clamp(interval_secs, 60);
+                    continue;
+                }
+                "" if poll_status.is_server_error() || poll_status == StatusCode::REQUEST_TIMEOUT => continue,
                 _ => {
                     let detail = if !parsed.error_description.trim().is_empty() {
                         parsed.error_description
@@ -617,7 +673,11 @@ pub(crate) fn refresh_msa_token(
         }
     };
     if !parsed.access_token.trim().is_empty() {
-        return stored_token_from_oauth(parsed);
+        let mut token = stored_token_from_oauth(parsed)?;
+        if token.refresh_token.trim().is_empty() {
+            token.refresh_token = refresh_token.to_owned();
+        }
+        return Ok(token);
     }
     let detail = if !parsed.error_description.trim().is_empty() {
         parsed.error_description
@@ -628,7 +688,12 @@ pub(crate) fn refresh_msa_token(
     };
     if matches!(
         parsed.error.as_str(),
-        "invalid_grant" | "interaction_required" | "unauthorized_client"
+        "invalid_grant"
+            | "interaction_required"
+            | "unauthorized_client"
+            | "login_required"
+            | "consent_required"
+            | "invalid_token"
     ) || status == StatusCode::UNAUTHORIZED
     {
         Err(MsaStepError::hard(detail))
@@ -795,14 +860,21 @@ pub(crate) fn execute_msa_skin_sync_with_client_and_progress(
                 }
                 return Err(MsaSkinSyncError::from_flow(&refreshed, fallback));
             }
-            Ok(refreshed.account)
+            // Persist newly rotated refresh/MC tokens immediately so downstream upload errors do not lose them.
+            let saved = crate::system::auth::upsert_msa(root, refreshed.account).map_err(|e| {
+                MsaSkinSyncError::from_msg(format!("Failed saving refreshed account session: {e:#}"))
+            })?;
+            Ok(saved)
         };
 
     let now = now_unix_secs();
-    let needs_proactive_refresh = account
-        .yggdrasil_token
-        .as_ref()
-        .is_none_or(|t| t.token.trim().is_empty() || (t.not_after > 0 && t.not_after <= now + 300));
+    let needs_proactive_refresh = account.yggdrasil_token.as_ref().is_none_or(|t| {
+        t.token.trim().is_empty()
+            || (t.not_after > 0 && t.not_after <= now + 300)
+            || (t.not_after <= 0
+                && t.issue_instant > 0
+                && t.issue_instant.saturating_add(TWENTY_FOUR_HOURS_SECS) <= now + 300)
+    });
     if needs_proactive_refresh && client_id.is_some() {
         account = refresh_session(&account, "Failed refreshing Microsoft session.")?;
     }
@@ -945,10 +1017,6 @@ pub(crate) fn execute_msa_skin_sync_with_client_and_progress(
     if is_cancelled() {
         return Err(MsaSkinSyncError::canceled());
     }
-    if matches!(op, MsaSkinSyncOp::Reset) {
-        let cache = msa_skin_cache_path(root, account.account_key());
-        let _ = fs::remove_file(cache);
-    }
     if let Some(p) = progress {
         p.set_status("Refreshing Minecraft profile...");
     }
@@ -1041,13 +1109,17 @@ pub(crate) fn fetch_profile_and_skin_with_client(
     if !skin_url.trim().is_empty()
         && let Ok((s_status, s_bytes)) = request_with_retry(cancelled, || client.get(&skin_url).send())
         && s_status.is_success()
-        && (s_bytes.len() as u64) <= MAX_SKIN_BYTES
         && decode_skin_bytes(&s_bytes).is_ok()
         && write_cached_png(&cache_path, &s_bytes).is_ok()
     {
         cached_path = Some(cache_path.to_string_lossy().into_owned());
-    } else if cache_path.is_file() {
-        cached_path = Some(cache_path.to_string_lossy().into_owned());
+    } else if !skin_url.is_empty()
+        && let Some(previous) = &account.skin
+        && normalize_minecraft_texture_url(&previous.url) == skin_url
+        && let Some(path) = &previous.path
+        && load_skin_image(Path::new(path)).is_ok()
+    {
+        cached_path = Some(path.clone());
     }
     account.skin = Some(AccountSkin {
         name: String::new(),
@@ -1128,6 +1200,9 @@ pub(crate) fn execute_auth_flow_with_client(
 
         notify(MsaProgress::Status("Checking game ownership...".into()));
         fetch_entitlements(client, &mut account, cancelled);
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(MsaStepError::canceled());
+        }
 
         notify(MsaProgress::Status("Fetching Minecraft profile and skin...".into()));
         fetch_profile_and_skin_with_client(root, client, &mut account, cancelled)?;
@@ -1154,7 +1229,15 @@ pub(crate) fn execute_auth_flow_with_client(
                         tok.refresh_token.clear();
                         tok.validity = Validity::None;
                     }
-                    if let Some(tok) = &mut account.yggdrasil_token {
+                    for tok in [
+                        &mut account.user_token,
+                        &mut account.mojangservices_token,
+                        &mut account.yggdrasil_token,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        tok.token.clear();
                         tok.validity = Validity::None;
                     }
                     account.validity = Validity::None;
@@ -1205,18 +1288,27 @@ fn parse_x_token(bytes: &[u8]) -> Result<StoredToken, MsaStepError> {
     if parsed.token.trim().is_empty() {
         return Err(MsaStepError::soft("Xbox Live authentication response omitted Token."));
     }
-    let xui = parsed
+    let claims_list = parsed
         .display_claims
-        .and_then(|c| c.xui.into_iter().next())
-        .ok_or_else(|| MsaStepError::soft("Xbox Live response missing DisplayClaims.xui."))?;
+        .ok_or_else(|| MsaStepError::soft("Xbox Live response missing DisplayClaims.xui."))?
+        .xui;
+    if claims_list.is_empty() {
+        return Err(MsaStepError::soft("Xbox Live response missing DisplayClaims.xui."));
+    }
+    let xui = claims_list
+        .into_iter()
+        .find(|entry| {
+            entry
+                .get("uhs")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        .ok_or_else(|| MsaStepError::soft("Xbox Live response missing uhs claim."))?;
     let mut extra = BTreeMap::new();
     for (k, v) in xui {
         if let Some(s) = v.as_str() {
             extra.insert(k, s.to_owned());
         }
-    }
-    if extra.get("uhs").is_none_or(|s| s.trim().is_empty()) {
-        return Err(MsaStepError::soft("Xbox Live response missing uhs claim."));
     }
     Ok(StoredToken {
         issue_instant: parse_rfc3339_unix(&parsed.issue_instant),
@@ -1306,11 +1398,23 @@ fn xbox_xsts_auth(
                 "Cannot parse Mojang authorization error response as JSON: {e}"
             ))
         })?;
-        let Some(code) = obj.get("XErr").and_then(|v| v.as_i64()) else {
+        let Some(code) = obj.get("XErr").and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+        }) else {
             return Err(MsaStepError::soft(
                 "XErr element is missing from Mojang authorization error response.",
             ));
         };
+        return Err(MsaStepError::soft(format_xsts_xerr(code)));
+    }
+    if status == StatusCode::BAD_REQUEST
+        && let Ok(obj) = serde_json::from_slice::<Value>(&body)
+        && let Some(code) = obj.get("XErr").and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+        })
+    {
         return Err(MsaStepError::soft(format_xsts_xerr(code)));
     }
     if is_offline_status(status) {
@@ -2243,7 +2347,7 @@ mod tests {
         assert_eq!(synced.username, "SyncHero");
 
         // Also test Reset stage status.
-        let _ = execute_msa_skin_sync_with_client_and_progress(
+        let reset = execute_msa_skin_sync_with_client_and_progress(
             dir.path(),
             Some(&client),
             &http_cfg,
@@ -2254,6 +2358,7 @@ mod tests {
             Some(&prog2),
         )
         .unwrap();
+        assert!(reset.skin.as_ref().unwrap().path.is_none());
         srv2_handle.join().unwrap();
 
         let observed = stages.lock().unwrap().clone();
@@ -2262,5 +2367,186 @@ mod tests {
         assert!(observed.contains(&"Deleting active skin...".to_owned()), "stages: {observed:?}");
         assert!(observed.contains(&"Refreshing Minecraft profile...".to_owned()), "stages: {observed:?}");
         assert_eq!(prog2.snapshot().status, "Refreshing Minecraft profile...");
+    }
+
+    #[test]
+    fn refresh_omits_refresh_token_xui_array_400_xerr_stray_loopback_and_sync_saves_tokens() {
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let dc_url = format!("http://{addr}/devicecode");
+        let tok_url = format!("http://{addr}/token");
+        let xbl_url = format!("http://{addr}/xbox");
+        let xsts_url = format!("http://{addr}/xsts");
+        let mc_login_url = format!("http://{addr}/launcher/login");
+        let ent_url = format!("http://{addr}/entitlements/license");
+        let prof_url = format!("http://{addr}/minecraft/profile");
+        let _env = EnvVarGuard::set_many(&[
+            ("PRISM_MSA_DEVICECODE_URL", Some(dc_url.as_str())),
+            ("PRISM_MSA_TOKEN_URL", Some(tok_url.as_str())),
+            ("PRISM_XBOX_USER_AUTH_URL", Some(xbl_url.as_str())),
+            ("PRISM_XBOX_XSTS_AUTH_URL", Some(xsts_url.as_str())),
+            ("PRISM_MC_LAUNCHER_LOGIN_URL", Some(mc_login_url.as_str())),
+            ("PRISM_MC_ENTITLEMENTS_URL", Some(ent_url.as_str())),
+            ("PRISM_MC_PROFILE_URL", Some(prof_url.as_str())),
+            ("PRISM_MSA_AUTHORIZE_URL", Some("http://127.0.0.1:1/oauth2/v2.0/authorize")),
+            ("PRISM_MSA_LOGIN_CALLBACK_URL", Some("https://example.invalid/ok")),
+        ]);
+        let client = direct_test_client(Duration::from_secs(3));
+        let cancel = AtomicBool::new(false);
+
+        // 1) Refresh omitting refresh_token preserves previous refresh_token.
+        let h1 = std::thread::spawn(move || {
+            let (mut s, _) = srv.accept().unwrap();
+            let _ = read_http_request(&mut s);
+            write_http_response(&mut s, "200 OK", r#"{"access_token":"new-acc","expires_in":3600}"#);
+            srv
+        });
+        let acct = Account {
+            msa_client_id: "cid".into(),
+            msa_token: Some(StoredToken {
+                refresh_token: "keep-ref".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let refreshed = refresh_msa_token(&client, "cid", &acct, &cancel).unwrap();
+        assert_eq!(refreshed.token, "new-acc");
+        assert_eq!(refreshed.refresh_token, "keep-ref");
+        let srv = h1.join().unwrap();
+
+        // 2) parse_x_token finds uhs in non-first DisplayClaims.xui entry; xbox_xsts_auth maps 400 XErr.
+        let parsed_x = parse_x_token(
+            br#"{"Token":"xtok","DisplayClaims":{"xui":[{"gtg":"Player"},{"uhs":"uhs-second"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed_x.extra.get("uhs").map(String::as_str), Some("uhs-second"));
+
+        let h2 = std::thread::spawn(move || {
+            let (mut s, _) = srv.accept().unwrap();
+            let _ = read_http_request(&mut s);
+            write_http_response(&mut s, "400 Bad Request", r#"{"XErr":2148916233}"#);
+            srv
+        });
+        let err_x = xbox_xsts_auth(&client, &parsed_x, &cancel).unwrap_err();
+        assert!(err_x.message.contains("Xbox Live profile"), "got {}", err_x.message);
+        let srv = h2.join().unwrap();
+
+        // 3) Stray bare `GET / HTTP/1.1` does NOT abort loopback listener; valid callback succeeds afterward.
+        let (url_tx, url_rx) = mpsc::channel();
+        let cli_b = client.clone();
+        let cancel_b = Arc::new(AtomicBool::new(false));
+        let cancel_b2 = Arc::clone(&cancel_b);
+        let worker_b = std::thread::spawn(move || {
+            acquire_msa_token_browser(&cli_b, "cid", &cancel_b2, &mut |ev| {
+                if let MsaProgress::BrowserUrlReady(u) = ev {
+                    let _ = url_tx.send(u);
+                }
+            })
+        });
+        let auth_u = reqwest::Url::parse(&url_rx.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
+        let auth_q: BTreeMap<String, String> = auth_u.query_pairs().into_owned().collect();
+        let redir = auth_q.get("redirect_uri").unwrap();
+        let state = auth_q.get("state").unwrap();
+
+        let h3 = std::thread::spawn(move || {
+            let (mut s, _) = srv.accept().unwrap();
+            let _ = read_http_request(&mut s);
+            write_http_response(&mut s, "200 OK", r#"{"access_token":"b-acc","refresh_token":"b-ref","expires_in":3600}"#);
+            srv
+        });
+        let stray_resp = client.get(format!("{redir}/")).send().unwrap();
+        assert_eq!(stray_resp.status(), 400);
+        let good_resp = direct_test_client_builder(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .get(format!("{redir}/?code=abc&state={state}"))
+            .send()
+            .unwrap();
+        assert_eq!(good_resp.status(), 200);
+        let b_tok = worker_b.join().unwrap().unwrap();
+        assert_eq!(b_tok.token, "b-acc");
+        let srv = h3.join().unwrap();
+
+        // 4) Skin sync failing AFTER proactive refresh persists rotated refresh_token anyway.
+        let h4 = std::thread::spawn(move || {
+            for expected in ["/token", "/xbox", "/xsts", "/launcher/login", "/entitlements/license", "/minecraft/profile"] {
+                let (mut s, _) = srv.accept().unwrap();
+                let (_l, p, _) = read_http_request(&mut s);
+                if p.starts_with("/token") {
+                    write_http_response(&mut s, "200 OK", r#"{"access_token":"m2","refresh_token":"rotated-ref","expires_in":3600}"#);
+                } else if p.starts_with("/xbox") {
+                    write_http_response(&mut s, "200 OK", r#"{"Token":"xt","DisplayClaims":{"xui":[{"uhs":"uhs-1"}]}}"#);
+                } else if p.starts_with("/xsts") {
+                    write_http_response(&mut s, "200 OK", r#"{"Token":"st","DisplayClaims":{"xui":[{"uhs":"uhs-1"}]}}"#);
+                } else if p.starts_with("/launcher/login") {
+                    write_http_response(&mut s, "200 OK", r#"{"access_token":"mc-new","expires_in":86400}"#);
+                } else if p.starts_with("/entitlements") {
+                    write_http_response(&mut s, "200 OK", r#"{"items":[{"name":"product_minecraft"}]}"#);
+                } else {
+                    assert!(p.starts_with(expected), "unexpected {p}");
+                    write_http_response(&mut s, "404 Not Found", r#"{"error":"NOT_FOUND"}"#);
+                }
+            }
+            let (mut s_del, _) = srv.accept().unwrap();
+            let _ = read_http_request(&mut s_del);
+            write_http_response(&mut s_del, "500 Internal Server Error", "{}");
+            srv
+        });
+        let sync_dir = tempfile::tempdir().unwrap();
+        let sync_acc = Account {
+            id: "sync-rot".into(),
+            account_type: AccountType::Msa,
+            uuid: "0123456789abcdef0123456789abcdef".into(),
+            username: "SyncRot".into(),
+            msa_client_id: "cid".into(),
+            msa_token: Some(StoredToken { refresh_token: "initial-ref".into(), ..Default::default() }),
+            yggdrasil_token: Some(StoredToken { token: "".into(), not_after: 1, ..Default::default() }),
+            ..Default::default()
+        };
+        crate::system::auth::upsert_msa(sync_dir.path(), sync_acc).unwrap();
+        let http_cfg = HttpConfig { proxy_mode: crate::system::http::ProxyMode::None, ..Default::default() };
+        let err = execute_msa_skin_sync_with_client_and_progress(
+            sync_dir.path(),
+            Some(&client),
+            &http_cfg,
+            Some("cid"),
+            "sync-rot",
+            MsaSkinSyncOp::Reset,
+            &cancel,
+            None,
+        )
+        .unwrap_err();
+        assert!(!err.hard_failure);
+        let srv = h4.join().unwrap();
+        let persisted = crate::system::auth::accounts(sync_dir.path()).unwrap();
+        assert_eq!(
+            persisted[0].msa_token.as_ref().map(|t| t.refresh_token.as_str()),
+            Some("rotated-ref")
+        );
+
+        // 5) Device code rotates on `expired_token` and tolerates transient HTTP 429 during polling.
+        let h5 = std::thread::spawn(move || {
+            let (mut s1, _) = srv.accept().unwrap();
+            let _ = read_http_request(&mut s1);
+            write_http_response(&mut s1, "200 OK", r#"{"device_code":"dc1","user_code":"C1","verification_uri":"https://www.microsoft.com/link","expires_in":120,"interval":1}"#);
+            let (mut s2, _) = srv.accept().unwrap();
+            let _ = read_http_request(&mut s2);
+            let hdr429 = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nrate limited";
+            let _ = s2.write_all(hdr429.as_bytes());
+            let _ = s2.flush();
+            let (mut s3, _) = srv.accept().unwrap();
+            let _ = read_http_request(&mut s3);
+            write_http_response(&mut s3, "400 Bad Request", r#"{"error":"expired_token"}"#);
+            let (mut s4, _) = srv.accept().unwrap();
+            let _ = read_http_request(&mut s4);
+            write_http_response(&mut s4, "200 OK", r#"{"device_code":"dc2","user_code":"C2","verification_uri":"https://www.microsoft.com/link","expires_in":120,"interval":1}"#);
+            let (mut s5, _) = srv.accept().unwrap();
+            let _ = read_http_request(&mut s5);
+            write_http_response(&mut s5, "200 OK", r#"{"access_token":"dc-tok","refresh_token":"dc-ref","expires_in":3600}"#);
+        });
+        let dc_tok = acquire_msa_token_device_code(&client, "cid", &cancel, &mut |_| {}).unwrap();
+        h5.join().unwrap();
+        assert_eq!(dc_tok.token, "dc-tok");
     }
 }

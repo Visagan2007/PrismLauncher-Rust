@@ -558,7 +558,8 @@ pub(crate) fn lookup_player_skin_with_clients_and_progress(
     };
     check_cancelled()?;
     let profile = parse_mojang_session_profile(&profile_bytes)?;
-    let total_steps = if profile.cape_url.is_some() { 4 } else { 3 };
+    let cape_download = profile.cape_url.as_deref().zip(capes_dir);
+    let total_steps = if cape_download.is_some() { 4 } else { 3 };
     if let Some(s) = step2 {
         s.finish_ok();
     }
@@ -599,7 +600,7 @@ pub(crate) fn lookup_player_skin_with_clients_and_progress(
     }
 
     let mut cape_id = None;
-    if let Some(cape_url) = &profile.cape_url {
+    if let Some((cape_url, dir)) = cape_download {
         let step4 = progress.map(|p| p.begin_step("Downloading cape...".to_owned()));
         check_cancelled()?;
         match fetch_cape_bytes_with_step(assets, cape_url, step4.as_ref(), cancel_flag) {
@@ -616,13 +617,10 @@ pub(crate) fn lookup_player_skin_with_clients_and_progress(
                     .and_then(|seg| sanitize_skin_stem(seg).ok())
                     .filter(|seg| !seg.is_empty())
                     .unwrap_or_else(|| format!("cape-{}", profile.id));
-                if let Some(dir) = capes_dir {
-                    let target = dir.join(format!("{cid}.png"));
-                    if !target.exists() {
-                        let _ = write_atomic_bytes(&target, &bytes);
-                    }
+                let target = dir.join(format!("{cid}.png"));
+                if target.is_file() || write_atomic_bytes(&target, &bytes).is_ok() {
+                    cape_id = Some(cid);
                 }
-                cape_id = Some(cid);
                 if let Some(s) = step4 {
                     s.finish_ok();
                 }
@@ -701,7 +699,6 @@ pub fn upload_skin_with_cancel(
     cancelled: &AtomicBool,
 ) -> Result<()> {
     ensure!(!cancelled.load(Ordering::Relaxed), "Skin upload cancelled");
-    let _ = decode_skin_bytes(png_bytes)?;
     let client = api_client()?;
     let url = mc_skins_url();
     upload_skin_with_url_and_cancel(&client, &url, access_token, png_bytes, model, cancelled)
@@ -716,6 +713,7 @@ pub(crate) fn upload_skin_with_url_and_cancel(
     cancelled: &AtomicBool,
 ) -> Result<()> {
     ensure!(!cancelled.load(Ordering::Relaxed), "Skin upload cancelled");
+    decode_skin_bytes(png_bytes)?;
     let boundary = format!("----PrismRustBoundary{}", Uuid::new_v4().simple());
     let body = build_skin_upload_multipart(&boundary, png_bytes, model);
     send_checked_status(

@@ -6,6 +6,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PRISM_MSA_BUILD_CLIENT_ID");
 
+    emit_build_details();
+
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -37,6 +39,40 @@ fn main() {
         let res_path = out_dir.join("app-icon.res");
         compile_with_rc(&rc_path, &res_path);
         println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    }
+}
+
+fn emit_build_details() {
+    let target = env::var("TARGET").unwrap_or_default();
+    println!("cargo:rustc-env=PRISM_BUILD_TARGET={target}");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let build_timestamp = env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|age| age.as_secs()));
+    if let Some(timestamp) = build_timestamp {
+        println!("cargo:rustc-env=PRISM_BUILD_TIMESTAMP={timestamp}");
+    }
+
+    let git = |args: &[&str]| {
+        let output = Command::new("git").args(args).output().ok()?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        let value = text.trim();
+        (output.status.success() && !value.is_empty()).then(|| value.to_owned())
+    };
+    if let Some(head) = git(&["rev-parse", "--path-format=absolute", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={head}");
+    }
+    if let Some(reference) = git(&["symbolic-ref", "--quiet", "HEAD"])
+        && let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", &reference])
+    {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    if let Some(commit) = git(&["rev-parse", "HEAD"]) {
+        println!("cargo:rustc-env=PRISM_BUILD_COMMIT={commit}");
+    }
+    if let Some(date) = git(&["show", "-s", "--format=%cs", "HEAD"]) {
+        println!("cargo:rustc-env=PRISM_SOURCE_DATE={date}");
     }
 }
 

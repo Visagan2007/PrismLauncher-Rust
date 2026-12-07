@@ -1,6 +1,6 @@
 use crate::instances::components::strip_windows_verbatim;
 use crate::minecraft::{LaunchSkin, Session};
-use crate::skins::model::{SkinArmModel, improve_skin, load_cape_image, load_skin_image};
+use crate::skins::model::{SkinArmModel, load_cape_image, load_skin_image};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use image::ImageFormat;
@@ -319,8 +319,7 @@ fn resolve_launch_skin(root: &Path, account: &Account) -> Option<LaunchSkin> {
     }
     let skin_path = candidates.into_iter().find(|p| p.is_file())?;
     let loaded = load_skin_image(&skin_path).ok()?;
-    let normalized = improve_skin(&loaded);
-    let skin_png = encode_png_rgba(&normalized).ok()?;
+    let skin_png = encode_png_rgba(&loaded).ok()?;
     let skin_sha256 = sha256_hex(&skin_png);
     let slim = SkinArmModel::from_api_str(&skin.model).is_slim();
 
@@ -407,9 +406,22 @@ pub(crate) fn demo_session(name: &str) -> Session {
 pub fn remove(root: &Path, account_key: &str) -> Result<()> {
     let mut stored = accounts(root)?;
     let count = stored.len();
+    let candidate_caches: Vec<PathBuf> = stored
+        .iter()
+        .filter(|account| account.account_type == AccountType::Msa && account.matches_key(account_key))
+        .map(|account| msa_skin_cache_path(root, account.account_key()))
+        .collect();
     stored.retain(|account| !account.matches_key(account_key));
     if stored.len() != count {
         write_accounts(root, &stored)?;
+        for path in candidate_caches {
+            if !stored
+                .iter()
+                .any(|account| msa_skin_cache_path(root, account.account_key()) == path)
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
     Ok(())
 }
@@ -441,15 +453,46 @@ pub fn upsert_msa(root: &Path, mut account: Account) -> Result<Account> {
         };
     }
     let mut stored = accounts(root)?;
-    if let Some(pos) = stored.iter().position(|entry| {
+    let existing_pos = stored.iter().position(|entry| {
         entry.account_type == AccountType::Msa
             && ((!account.uuid.trim().is_empty() && entry.uuid == account.uuid)
                 || entry.matches_key(account.account_key()))
-    }) {
+    });
+    if let Some(pos) = existing_pos {
         // Keep the stable storage key if updating an existing MSA entry.
         if !stored[pos].id.trim().is_empty() {
             account.id.clone_from(&stored[pos].id);
+        } else if !stored[pos].uuid.trim().is_empty() {
+            account.id.clear();
         }
+    }
+    let target_key = account.account_key().to_owned();
+    let target_skin_cache = msa_skin_cache_path(root, &target_key);
+    if let Some(skin) = &mut account.skin
+        && let Some(prev_path) = skin.path.clone()
+    {
+        let src = strip_windows_verbatim(PathBuf::from(&prev_path));
+        if src != target_skin_cache
+            && src.is_file()
+            && let Some(cache_dir) = target_skin_cache.parent()
+            && src.parent() == Some(cache_dir)
+            && let Ok(bytes) = fs::read(&src)
+            && fs::create_dir_all(cache_dir).is_ok()
+            && let Ok(mut temp) = tempfile::NamedTempFile::new_in(cache_dir)
+            && temp.write_all(&bytes).is_ok()
+            && temp.as_file().flush().is_ok()
+            && temp.persist(&target_skin_cache).is_ok()
+        {
+            skin.path = Some(target_skin_cache.to_string_lossy().into_owned());
+            let still_used = stored.iter().enumerate().any(|(idx, entry)| {
+                Some(idx) != existing_pos && msa_skin_cache_path(root, entry.account_key()) == src
+            });
+            if !still_used {
+                let _ = fs::remove_file(&src);
+            }
+        }
+    }
+    if let Some(pos) = existing_pos {
         stored[pos] = account.clone();
     } else {
         stored.push(account.clone());
@@ -471,7 +514,15 @@ pub fn clear_msa_tokens_on_hard_failure(root: &Path, account_key: &str) -> Resul
         tok.refresh_token.clear();
         tok.validity = Validity::None;
     }
-    if let Some(tok) = &mut account.yggdrasil_token {
+    for tok in [
+        &mut account.user_token,
+        &mut account.mojangservices_token,
+        &mut account.yggdrasil_token,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        tok.token.clear();
         tok.validity = Validity::None;
     }
     account.validity = Validity::None;
@@ -1257,6 +1308,109 @@ mod tests {
         );
         assert_eq!(msa_sess.user_type, "msa");
         assert!(msa_sess.is_online());
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_msa_keeps_stable_uuid_key_promotes_cache_and_hard_failure_wipes_all_tokens() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+
+        // Imported v3-style MSA account with empty `id` and non-empty `uuid`.
+        let imported = Account {
+            id: String::new(),
+            account_type: AccountType::Msa,
+            username: "ImportedPlayer".into(),
+            uuid: "fedcba9876543210fedcba9876543210".into(),
+            msa_client_id: "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb".into(),
+            msa_token: Some(StoredToken {
+                token: "msa-old".into(),
+                refresh_token: "ref-old".into(),
+                ..Default::default()
+            }),
+            user_token: Some(StoredToken {
+                token: "ut-old".into(),
+                ..Default::default()
+            }),
+            mojangservices_token: Some(StoredToken {
+                token: "xsts-old".into(),
+                ..Default::default()
+            }),
+            yggdrasil_token: Some(StoredToken {
+                token: "ygg-old".into(),
+                ..Default::default()
+            }),
+            validity: Validity::Certain,
+            ..Default::default()
+        };
+        upsert_msa(root, imported)?;
+        // Force empty `id` on disk to simulate imported v3 shape.
+        let v3_loaded = Account {
+            id: String::new(),
+            account_type: AccountType::Msa,
+            username: "ImportedPlayer".into(),
+            uuid: "fedcba9876543210fedcba9876543210".into(),
+            msa_client_id: "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb".into(),
+            ..Default::default()
+        };
+        write_accounts(root, &[v3_loaded])?;
+
+        // Login flow constructs a temporary `id` and writes `.msa_cache/<temp_id>.png`.
+        let temp_id = "temp-login-id-9999";
+        let temp_cache = msa_skin_cache_path(root, temp_id);
+        fs::create_dir_all(temp_cache.parent().context("cache parent")?)?;
+        fs::write(&temp_cache, b"png-bytes")?;
+
+        let relogin = Account {
+            id: temp_id.into(),
+            account_type: AccountType::Msa,
+            username: "ImportedRenamed".into(),
+            uuid: "fedcba9876543210fedcba9876543210".into(),
+            msa_client_id: "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb".into(),
+            msa_token: Some(StoredToken {
+                token: "msa-new".into(),
+                refresh_token: "ref-new".into(),
+                ..Default::default()
+            }),
+            user_token: Some(StoredToken {
+                token: "ut-new".into(),
+                ..Default::default()
+            }),
+            mojangservices_token: Some(StoredToken {
+                token: "xsts-new".into(),
+                ..Default::default()
+            }),
+            yggdrasil_token: Some(StoredToken {
+                token: "ygg-new".into(),
+                ..Default::default()
+            }),
+            skin: Some(AccountSkin {
+                path: Some(temp_cache.to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+            validity: Validity::Certain,
+            ..Default::default()
+        };
+        let saved = upsert_msa(root, relogin)?;
+        assert_eq!(saved.account_key(), "fedcba9876543210fedcba9876543210");
+        let stable_cache = msa_skin_cache_path(root, saved.account_key());
+        assert!(stable_cache.is_file());
+        assert!(!temp_cache.exists());
+        assert_eq!(
+            saved.skin.as_ref().and_then(|s| s.path.as_deref()),
+            Some(stable_cache.to_string_lossy().as_ref())
+        );
+
+        let wiped = clear_msa_tokens_on_hard_failure(root, saved.account_key())?
+            .context("wiped account")?;
+        assert!(wiped.msa_token.as_ref().is_none_or(|t| t.token.is_empty() && t.refresh_token.is_empty()));
+        assert!(wiped.user_token.as_ref().is_none_or(|t| t.token.is_empty()));
+        assert!(wiped.mojangservices_token.as_ref().is_none_or(|t| t.token.is_empty()));
+        assert!(wiped.yggdrasil_token.as_ref().is_none_or(|t| t.token.is_empty()));
+        assert_eq!(session(root, saved.account_key())?.access_token, "0");
+
+        remove(root, saved.account_key())?;
+        assert!(!stable_cache.exists());
         Ok(())
     }
 }

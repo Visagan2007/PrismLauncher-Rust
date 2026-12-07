@@ -129,10 +129,10 @@ jar --create --file "$source_dir/legacy-applet.jar" --date=2022-01-01T00:00:00Z 
 <tr>
 <td width="50%" valign="top">
 
-**🛠️ 16-Page Edit Instance Parity**
+**🛠️ 16-Page Edit Instance**
 
-- **Full Dialog Architecture**: Upstream-matched sidebar & `PageContainer` hosting **Log**, **Version**, **Managed Pack**, **Mods**, **Core Mods**, **Nil Mods**, **Resource Packs**, **Data Packs**, **Texture Packs**, **Shader Packs**, **Notes**, **Worlds**, **Servers**, **Screenshots**, **Settings**, and **Other Logs**.
-- **External Resources & In-App Browser**: Unified Modrinth & CurseForge resource search/download modal, `.index/*.pw.toml` Packwiz metadata, dependency resolution, batch hash/version update checker, version switcher, and 6-format mod list exporter.
+- **Full Dialog Architecture**: Sidebar and page container hosting **Log**, **Version**, **Managed Pack**, **Mods**, **Core Mods**, **Nil Mods**, **Resource Packs**, **Data Packs**, **Texture Packs**, **Shader Packs**, **Notes**, **Worlds**, **Servers**, **Screenshots**, **Settings**, and **Other Logs**.
+- **External Resources & In-App Browser**: Unified Modrinth & CurseForge resource search/download modal, `.index/*.pw.toml` Packwiz metadata, Modrinth dependency lookup, batch hash/version update checker, version switcher, and 6-format mod list exporter.
 - **Minecraft Components (`Version`)**: Reorder, toggle, remove, customize, revert, install mod loaders, add/replace `minecraft.jar` mods, add Java agents, and batch download instance files.
 
 </td>
@@ -184,7 +184,7 @@ jar --create --file "$source_dir/legacy-applet.jar" --date=2022-01-01T00:00:00Z 
 **👤 Accounts & Skins**
 
 - **Microsoft accounts** support browser and device-code sign-in, saved sessions, and Minecraft profile setup for eligible accounts.
-- **Offline profiles** use deterministic UUIDs. Instances can select a saved account or use the launcher’s default account.
+- **Offline launch** can use a saved offline account or a temporary name-based identity. Instances can select a saved account or use the launcher’s default account.
 - **Demo launches** are available for Minecraft versions that support demo mode.
 
 </td>
@@ -220,6 +220,8 @@ Download and install modpacks across major providers with built-in verification 
 
 </details>
 
+CurseForge packs can be imported and updated in place. CurseForge-format export remains open. Windows is the primary test platform. The [parity backlog](docs/prism-upstream-parity-backlog.md) tracks remaining native UI, live-service, and platform verification.
+
 ## <a id="ui"></a>🎨 UI Parity
 
 The main window, Settings dialog, New Instance wizard, and 16-page Edit Instance window follow the hierarchy and layout of the upstream Qt Designer forms.
@@ -230,7 +232,7 @@ The main window, Settings dialog, New Instance wizard, and 16-page Edit Instance
   <sub>The main window. Callout numbers match the table below.</sub>
 </p>
 
-### 1:1 Design Details
+### Launcher Layout
 
 | | Element | Details |
 | :-: | :--- | :--- |
@@ -239,7 +241,7 @@ The main window, Settings dialog, New Instance wizard, and 16-page Edit Instance
 | ③ | **Categorized Instance Grid** | Instance tiles organized into custom groups with collapsible accordion headers and status/crash badges. |
 | ④ | **Instance Actions** | **Launch**, **Kill**, **Edit...**, **Rename**, **Change Icon...**, **Change Group...**, **Folder**, **Export...**, **Copy...**, **Delete**, and **Create Shortcut**. |
 | ⑤ | **Status Bar and News Toolbar** | Status text and runtime summary, plus headlines and links from the Rust project's GitHub releases. |
-| | **Edit Instance Dialog** | 16 upstream pages (`Log`, `Version`, `Managed Pack`, `Mods`, `Core Mods`, `Nil Mods`, `Resource Packs`, `Data Packs`, `Texture Packs`, `Shader Packs`, `Notes`, `Worlds`, `Servers`, `Screenshots`, `Settings`, `Other Logs`) with Qt-matched `WideBar`, `InfoFrame`, `DataTableFrame`, and `QGroupBox` widgets. |
+| | **Edit Instance Dialog** | 16 upstream pages (`Log`, `Version`, `Managed Pack`, `Mods`, `Core Mods`, `Nil Mods`, `Resource Packs`, `Data Packs`, `Texture Packs`, `Shader Packs`, `Notes`, `Worlds`, `Servers`, `Screenshots`, `Settings`, `Other Logs`) with egui counterparts for the upstream toolbar, tables, info panels, and group boxes. |
 | | **Modal Dialogs** | *New Instance*, *Settings*, *Edit Instance*, *Resource Downloader / Updater*, *Account Manager*, *Export*, and *Shortcuts*. |
 
 <details>
@@ -314,12 +316,12 @@ Usage: PrismLauncher-Rust [OPTIONS] [PATH_OR_URL]...
 | :--- | :--- | :--- | :--- |
 | **Default data directory** | `%APPDATA%\PrismRust` | `~/Library/Application Support/PrismRust` | `$XDG_DATA_HOME/PrismRust` (or `~/.local/share/PrismRust`) |
 
-Use `--dir <directory>` or set `PRISM_RUST_DIR` to choose where the launcher stores instances, accounts, and settings. If the platform data directory is unavailable, the launcher uses `PrismRust/` under the working directory.
+Use `--dir <directory>` or set `PRISM_RUST_DIR` to choose where the launcher stores instances, accounts, and settings. On Windows and Linux, place a `UserData/` directory next to a standalone executable to keep that data portable, or place an empty `portable.txt` there to use the executable’s directory. Packages with a `bin/` directory can place either at the package root. If the platform data directory is unavailable, the launcher uses `PrismRust/` under the working directory.
 
 ### 🪟 Windows
 
 - **Clean Window Subsystem**: Release builds compile with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` to prevent opening a redundant console window.
-- **Desktop Shortcuts**: Creates native `.cmd` batch shortcuts using `@start` execution.
+- **Desktop Shortcuts**: Creates native Windows `.lnk` shortcuts with the selected instance icon and launch options.
 - **Automated Bundle**: Package a standalone release distribution with executable, legal notices, and assets:
 
   ```powershell

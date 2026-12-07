@@ -28,7 +28,7 @@ mod ftb_app;
 mod ftb_legacy;
 mod groups;
 pub(crate) mod icon;
-mod ini;
+pub(crate) mod ini;
 mod jarmods;
 mod managed;
 mod mrpack;
@@ -407,8 +407,13 @@ pub struct Store {
 }
 
 pub fn default_root() -> PathBuf {
-    if let Some(path) = env::var_os("PRISM_RUST_DIR") {
+    if let Some(path) = env::var_os("PRISM_RUST_DIR").filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
+    }
+    if let Ok(executable) = env::current_exe()
+        && let Some(root) = portable_data_root(&executable, env::consts::OS)
+    {
+        return root;
     }
     let home = env::var_os("HOME").map(PathBuf::from);
     let platform_data = if cfg!(target_os = "macos") {
@@ -424,6 +429,31 @@ pub fn default_root() -> PathBuf {
     platform_data
         .unwrap_or_else(|| PathBuf::from("."))
         .join("PrismRust")
+}
+
+fn portable_data_root(executable: &Path, os: &str) -> Option<PathBuf> {
+    let directory = executable.parent()?;
+    let roots = match os {
+        "windows" => [Some(directory), None],
+        "linux" | "freebsd" | "openbsd" => {
+            // The upstream layout uses bin/. The Rust release can also be a
+            // standalone executable placed directly beside portable.txt.
+            if directory.file_name().is_some_and(|name| name == "bin") {
+                [directory.parent(), Some(directory)]
+            } else {
+                [Some(directory), None]
+            }
+        }
+        _ => return None,
+    };
+    roots.into_iter().flatten().find_map(|root| {
+        let user_data = root.join("UserData");
+        if user_data.is_dir() {
+            Some(user_data)
+        } else {
+            root.join("portable.txt").is_file().then(|| root.to_path_buf())
+        }
+    })
 }
 
 impl Store {
@@ -618,6 +648,35 @@ impl Store {
         &self.icons
     }
 
+    pub(crate) fn export_settings(&self, instance: &Instance) -> Result<crate::instances::ini::Ini> {
+        read_config(&self.checked_instance(instance)?)
+    }
+
+    pub(crate) fn save_export_settings(
+        &self,
+        instance: &Instance,
+        settings: &[(&str, Option<&str>)],
+        blocked: Option<&str>,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let directory = self.checked_instance(instance)?;
+        let mut ini = read_config(&directory)?;
+        for (key, value) in settings {
+            if let Some(value) = value {
+                ini.set(key, value);
+            } else {
+                ini.remove(key);
+            }
+        }
+        if !settings.is_empty() {
+            write_atomic(&directory.join(CONFIG), (ini.lines.join("\n") + "\n").as_bytes())?;
+        }
+        if let Some(blocked) = blocked {
+            write_atomic(&directory.join(".packignore"), blocked.as_bytes())?;
+        }
+        Ok(())
+    }
+
     pub fn instances_dir(&self) -> &Path {
         &self.instances
     }
@@ -653,6 +712,10 @@ impl Store {
                 .to_owned();
             // One unreadable instance must not hide every other instance.
             if let Ok(instance) = load_instance(id, path, group) {
+                if read_config(&instance.path).is_ok_and(|config| !has_instance_uuid(&config)) {
+                    // Listing remains usable on a read-only installation.
+                    let _ = self.lock().and_then(|_lock| ensure_instance_uuid(&instance.path));
+                }
                 instances.push(instance);
             }
         }
@@ -906,7 +969,13 @@ impl Store {
                 (config.lines.join("\n") + "\n").as_bytes(),
             )?;
         } else {
-            write_config_value(staging.path(), "name", name)?;
+            let mut config = read_config(staging.path())?;
+            config.set("name", name);
+            config.set("uuid", &uuid::Uuid::new_v4().simple().to_string());
+            write_atomic(
+                &staging.path().join(CONFIG),
+                (config.lines.join("\n") + "\n").as_bytes(),
+            )?;
         }
         check_cancelled()?;
         self.commit(staging.path(), name, &group)
@@ -1093,6 +1162,7 @@ impl Store {
 
     fn commit_at(&self, staging: &Path, id: String, group: &str) -> Result<Instance> {
         let destination = self.instances.join(&id);
+        ensure_instance_uuid(staging)?;
         let instance = load_instance(id, staging.to_owned(), group.trim().to_owned())?;
         fs::rename(staging, &destination)
             .with_context(|| format!("Save instance to {}", destination.display()))?;
@@ -1147,6 +1217,17 @@ struct Deletion {
     id: String,
     group: String,
     removed_at: u128,
+}
+
+fn has_instance_uuid(config: &Ini) -> bool {
+    config.get("uuid").is_some_and(|value| uuid::Uuid::parse_str(&value).is_ok_and(|id| !id.is_nil()))
+}
+
+fn ensure_instance_uuid(directory: &Path) -> Result<()> {
+    if !has_instance_uuid(&read_config(directory)?) {
+        write_config_value(directory, "uuid", &uuid::Uuid::new_v4().simple().to_string())?;
+    }
+    Ok(())
 }
 
 fn load_instance(id: String, path: PathBuf, group: String) -> Result<Instance> {

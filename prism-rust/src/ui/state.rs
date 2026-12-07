@@ -103,10 +103,67 @@ impl Default for ScreenshotThumbnails {
     }
 }
 
+#[derive(Clone, Default, Eq, PartialEq)]
+pub(in crate::ui) struct PatchesDirStamp {
+    pub(in crate::ui) dir_modified: (u64, u32),
+    pub(in crate::ui) files: Vec<(std::ffi::OsString, u64, u32, u64)>,
+}
+
+fn modified_parts(meta: &fs::Metadata) -> (u64, u32) {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
+}
+
+pub(in crate::ui) fn file_stamp_parts(path: &Path) -> (u64, u32, u64) {
+    fs::metadata(path).map_or((0, 0, 0), |meta| {
+        let (secs, nanos) = modified_parts(&meta);
+        (secs, nanos, meta.len())
+    })
+}
+
+pub(in crate::ui) fn patches_dir_stamp(dir: &Path) -> PatchesDirStamp {
+    let Ok(dir_meta) = fs::metadata(dir) else {
+        return PatchesDirStamp::default();
+    };
+    let dir_modified = modified_parts(&dir_meta);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return PatchesDirStamp {
+            dir_modified,
+            files: Vec::new(),
+        };
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let (secs, nanos) = modified_parts(&meta);
+        files.push((name, secs, nanos, meta.len()));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    PatchesDirStamp {
+        dir_modified,
+        files,
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::ui) struct CachedInstanceTraitsEntry {
     pub(in crate::ui) mmc_pack_stamp: (u64, u32, u64),
     pub(in crate::ui) instance_cfg_stamp: (u64, u32, u64),
+    pub(in crate::ui) patches_stamp: PatchesDirStamp,
     pub(in crate::ui) has_nilmods_dir: bool,
     pub(in crate::ui) has_forge: bool,
     pub(in crate::ui) mc_pre_1_6: bool,
@@ -132,7 +189,7 @@ pub(in crate::ui) struct CachedOtherLogsEntry {
 #[derive(Clone)]
 pub(in crate::ui) struct CachedVersionComponentsEntry {
     pub(in crate::ui) mmc_pack_stamp: (u64, u32, u64),
-    pub(in crate::ui) patches_dir_stamp: (u64, u32),
+    pub(in crate::ui) patches_dir_stamp: PatchesDirStamp,
     pub(in crate::ui) comps: Arc<Vec<crate::instances::components::ProfileComponent>>,
     pub(in crate::ui) error: Option<String>,
     pub(in crate::ui) dirty: bool,
@@ -164,6 +221,16 @@ pub(in crate::ui) struct EditorTabCaches {
     instance_tab_lru: VecDeque<PathBuf>,
 }
 
+fn touch_lru<K: Eq>(lru: &mut VecDeque<K>, key: &K) -> bool {
+    if lru.back() == Some(key) {
+        return false;
+    }
+    if let Some(pos) = lru.iter().position(|k| k == key) {
+        lru.remove(pos);
+    }
+    true
+}
+
 impl EditorTabCaches {
     pub(super) fn instance_tabs(&mut self, path: &Path) -> &mut CachedInstanceTabs {
         if self.instance_tab_lru.back().map(PathBuf::as_path) == Some(path) {
@@ -192,10 +259,9 @@ impl EditorTabCaches {
         tab: CachedResourceTab,
     ) {
         self.resources.insert(key.clone(), tab);
-        if let Some(pos) = self.resource_lru.iter().position(|k| k == &key) {
-            self.resource_lru.remove(pos);
+        if touch_lru(&mut self.resource_lru, &key) {
+            self.resource_lru.push_back(key);
         }
-        self.resource_lru.push_back(key);
         while self.resources.len() > MAX_CACHED_RESOURCE_TABS {
             if let Some(oldest) = self.resource_lru.pop_front() {
                 self.resources.remove(&oldest);
@@ -209,10 +275,7 @@ impl EditorTabCaches {
         &mut self,
         key: &(PathBuf, crate::instances::resources::ResourceKind),
     ) -> Option<&CachedResourceTab> {
-        if self.resources.contains_key(key) {
-            if let Some(pos) = self.resource_lru.iter().position(|k| k == key) {
-                self.resource_lru.remove(pos);
-            }
+        if self.resources.contains_key(key) && touch_lru(&mut self.resource_lru, key) {
             self.resource_lru.push_back(key.clone());
         }
         self.resources.get(key)
@@ -245,10 +308,9 @@ impl EditorTabCaches {
     ) {
         self.failed_resource_icons.remove(&key);
         self.resource_icons.insert(key.clone(), tex);
-        if let Some(pos) = self.resource_icon_lru.iter().position(|k| k == &key) {
-            self.resource_icon_lru.remove(pos);
+        if touch_lru(&mut self.resource_icon_lru, &key) {
+            self.resource_icon_lru.push_back(key);
         }
-        self.resource_icon_lru.push_back(key);
         while self.resource_icons.len() > MAX_CACHED_RESOURCE_ICONS {
             if let Some(oldest) = self.resource_icon_lru.pop_front() {
                 self.resource_icons.remove(&oldest);
@@ -260,10 +322,9 @@ impl EditorTabCaches {
 
     pub(super) fn upsert_worlds_tab(&mut self, saves_dir: PathBuf, tab: CachedWorldsTab) {
         self.worlds.insert(saves_dir.clone(), tab);
-        if let Some(pos) = self.world_lru.iter().position(|k| k == &saves_dir) {
-            self.world_lru.remove(pos);
+        if touch_lru(&mut self.world_lru, &saves_dir) {
+            self.world_lru.push_back(saves_dir);
         }
-        self.world_lru.push_back(saves_dir);
         while self.worlds.len() > MAX_CACHED_WORLD_TABS {
             if let Some(oldest) = self.world_lru.pop_front() {
                 self.worlds.remove(&oldest);
@@ -287,10 +348,9 @@ impl EditorTabCaches {
         tex: Option<egui::TextureHandle>,
     ) {
         self.world_icons.insert(key.clone(), tex);
-        if let Some(pos) = self.world_icon_lru.iter().position(|k| k == &key) {
-            self.world_icon_lru.remove(pos);
+        if touch_lru(&mut self.world_icon_lru, &key) {
+            self.world_icon_lru.push_back(key);
         }
-        self.world_icon_lru.push_back(key);
         while self.world_icons.len() > MAX_CACHED_WORLD_ICONS {
             if let Some(oldest) = self.world_icon_lru.pop_front() {
                 self.world_icons.remove(&oldest);
@@ -302,10 +362,9 @@ impl EditorTabCaches {
 
     pub(super) fn upsert_screenshots_tab(&mut self, folder: PathBuf, tab: CachedScreenshotsTab) {
         self.screenshots.insert(folder.clone(), tab);
-        if let Some(pos) = self.screenshot_lru.iter().position(|k| k == &folder) {
-            self.screenshot_lru.remove(pos);
+        if touch_lru(&mut self.screenshot_lru, &folder) {
+            self.screenshot_lru.push_back(folder);
         }
-        self.screenshot_lru.push_back(folder);
         while self.screenshots.len() > MAX_CACHED_SCREENSHOT_TABS {
             if let Some(oldest) = self.screenshot_lru.pop_front() {
                 self.screenshots.remove(&oldest);
@@ -380,7 +439,7 @@ pub(super) const LANGUAGES: &[(&str, &str)] = &[
 ///
 /// The launch thread pushes console lines here instead of into the unbounded
 /// event channel. A chatty game, or a launcher window that is hidden and not
-/// repainting, can therefore never queue more than `MAX_LOG_LINES` lines.
+/// repainting, can therefore never queue more than the history limits.
 #[derive(Clone, Default)]
 pub(super) struct LogSink(Arc<Mutex<LogSinkState>>);
 
@@ -389,9 +448,22 @@ pub(super) struct LogSinkState {
     pub(super) queue: VecDeque<String>,
     pub(super) paused: bool,
     pub(super) revision: u64,
+    limits: Option<(usize, bool)>,
+    visible_lines: usize,
+    visible_bytes: usize,
+    queued_bytes: usize,
+    overflowed: bool,
 }
 
 impl LogSink {
+    pub(super) fn set_limits(&self, max_lines: u32, stop: bool) {
+        let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let limits = (console_line_limit(max_lines), stop);
+        if state.limits != Some(limits) {
+            state.overflowed = false;
+            state.limits = Some(limits);
+        }
+    }
     /// Returns whether the UI needs to be woken for this batch of game output.
     pub(super) fn push(&self, line: String) -> bool {
         self.push_line(line, false)
@@ -406,6 +478,7 @@ impl LogSink {
         if state.paused && !launcher_line {
             return false;
         }
+        let (max_lines, stop) = state.limits.unwrap_or((MAX_LOG_LINES, false));
         let needs_repaint = state.queue.is_empty();
         if line.len() > MAX_LOG_LINE_BYTES {
             let mut end = MAX_LOG_LINE_BYTES;
@@ -418,9 +491,27 @@ impl LogSink {
         if line.capacity() > MAX_LOG_LINE_BYTES + '…'.len_utf8() {
             line = line.into_boxed_str().into_string();
         }
-        while state.queue.len() >= MAX_LOG_LINES {
-            state.queue.pop_front();
+        if stop {
+            let count = state.visible_lines + state.queue.len();
+            if state.overflowed || count >= max_lines {
+                return false;
+            }
+            let available = (MAX_VIEWED_LOG_BYTES as usize)
+                .saturating_sub(state.visible_bytes + state.queued_bytes);
+            if count == max_lines - 1 || line.len() + 128 > available {
+                line = format!("[FATAL] Log history limit reached ({max_lines} lines or 12 MiB). Clear the log to resume.");
+                state.overflowed = true;
+            }
+        } else {
+            while state.queue.len() >= max_lines
+                || state.queued_bytes + line.len() > MAX_VIEWED_LOG_BYTES as usize
+            {
+                if let Some(removed) = state.queue.pop_front() {
+                    state.queued_bytes -= removed.len();
+                }
+            }
         }
+        state.queued_bytes += line.len();
         state.queue.push_back(line);
         state.revision = state.revision.wrapping_add(1);
         needs_repaint
@@ -430,16 +521,25 @@ impl LogSink {
     /// Returns the sink revision at the moment the queue was drained, if anything was moved.
     pub(super) fn drain_into(&self, target: &mut VecDeque<String>) -> Option<u64> {
         let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.queue.is_empty() {
-            return None;
-        }
-        let rev = state.revision;
+        let (max_lines, _) = state.limits.unwrap_or((MAX_LOG_LINES, false));
+        let mut changed = !state.queue.is_empty();
+        let mut retained_bytes = if target.len() == state.visible_lines {
+            state.visible_bytes
+        } else {
+            target.iter().map(String::len).sum()
+        };
+        retained_bytes += state.queued_bytes;
         target.extend(state.queue.drain(..));
-        drop(state);
-        while target.len() > MAX_LOG_LINES {
-            target.pop_front();
+        state.queued_bytes = 0;
+        while target.len() > max_lines || retained_bytes > MAX_VIEWED_LOG_BYTES as usize {
+            if let Some(removed) = target.pop_front() {
+                retained_bytes -= removed.len();
+                changed = true;
+            }
         }
-        Some(rev)
+        state.visible_lines = target.len();
+        state.visible_bytes = retained_bytes;
+        changed.then_some(state.revision)
     }
 
     pub(super) fn revision(&self) -> u64 {
@@ -460,8 +560,16 @@ impl LogSink {
     pub(super) fn clear(&self) {
         let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.queue.clear();
+        state.visible_lines = 0;
+        state.visible_bytes = 0;
+        state.queued_bytes = 0;
+        state.overflowed = false;
         state.revision = state.revision.wrapping_add(1);
     }
+}
+
+pub(super) fn console_line_limit(value: u32) -> usize {
+    if value == 0 { 1_000_000 } else { value.min(1_000_000) as usize }
 }
 
 /// The currently selected log file.
@@ -469,6 +577,7 @@ pub(super) struct CachedLog {
     pub(super) path: PathBuf,
     pub(super) lines: Vec<String>,
     pub(super) truncated: bool,
+    pub(super) limits: (usize, bool),
     pub(super) error: Option<String>,
 }
 
@@ -913,6 +1022,32 @@ impl AccountRefreshScheduler {
         {
             flag.store(true, Ordering::Relaxed);
         }
+    }
+
+    pub(super) fn discard(&mut self, key: &str) {
+        self.cancel_active(key);
+        if self.active.as_deref() == Some(key) {
+            self.active = None;
+            self.active_cancel = None;
+        }
+        self.queue.retain(|(existing, _)| existing != key);
+    }
+
+    pub(super) fn next_wakeup_delay(&self, now: Instant) -> Option<Duration> {
+        if self.active.is_some() {
+            return None;
+        }
+        if !self.queue.is_empty() {
+            return Some(self.next_allowed_at.map_or(Duration::ZERO, |ready_at| {
+                ready_at.saturating_duration_since(now)
+            }));
+        }
+        self.last_sweep_at.map(|prev| {
+            prev.checked_add(Self::HOURLY_SWEEP_INTERVAL)
+                .map_or(Self::HOURLY_SWEEP_INTERVAL, |due| {
+                    due.saturating_duration_since(now)
+                })
+        })
     }
 
     pub(super) fn tick_hourly(

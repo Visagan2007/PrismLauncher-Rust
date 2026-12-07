@@ -83,26 +83,17 @@ struct InstancePageTraits {
     has_no_texturepacks_trait: bool,
 }
 
-fn file_stamp_parts(path: &Path) -> (u64, u32, u64) {
-    fs::metadata(path).map_or((0, 0, 0), |meta| {
-        let (secs, nanos) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
-        (secs, nanos, meta.len())
-    })
-}
-
 impl InstancePageTraits {
     fn inspect_cached(instance: &Instance, caches: &mut state::EditorTabCaches) -> Self {
-        let mmc_pack_stamp = file_stamp_parts(&instance.path.join("mmc-pack.json"));
-        let instance_cfg_stamp = file_stamp_parts(&instance.path.join("instance.cfg"));
+        let mmc_pack_stamp = state::file_stamp_parts(&instance.path.join("mmc-pack.json"));
+        let instance_cfg_stamp = state::file_stamp_parts(&instance.path.join("instance.cfg"));
+        let patches_stamp = state::patches_dir_stamp(&instance.path.join("patches"));
         let has_nilmods_dir = instance.game_dir().join("nilmods").is_dir();
         let cache = caches.instance_tabs(&instance.path);
         if let Some(cached) = &cache.traits
             && cached.mmc_pack_stamp == mmc_pack_stamp
             && cached.instance_cfg_stamp == instance_cfg_stamp
+            && cached.patches_stamp == patches_stamp
             && cached.has_nilmods_dir == has_nilmods_dir
         {
             return Self {
@@ -118,6 +109,7 @@ impl InstancePageTraits {
         cache.traits = Some(state::CachedInstanceTraitsEntry {
             mmc_pack_stamp,
             instance_cfg_stamp,
+            patches_stamp,
             has_nilmods_dir: inspected.has_nilmods_dir,
             has_forge: inspected.has_forge,
             mc_pre_1_6: inspected.mc_pre_1_6,
@@ -950,6 +942,29 @@ mod edit_instance_shell_tests {
         assert!(!caches.has_instance_tabs(&evicted.path));
         assert!(caches.has_instance_tabs(&retained.path));
         assert!(caches.has_instance_tabs(&newest.path));
+        Ok(())
+    }
+
+    #[test]
+    fn instance_traits_cache_invalidates_when_patch_file_changes_in_place() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_path_buf())?;
+        let instance = store.create("Patched", "", "1.21.1", "grass")?;
+        let patches_dir = instance.path.join("patches");
+        fs::create_dir_all(&patches_dir)?;
+        let patch_path = patches_dir.join("net.minecraft.json");
+        fs::write(&patch_path, r#"{"uid":"net.minecraft","version":"1.21.1"}"#)?;
+
+        let mut caches = state::EditorTabCaches::default();
+        let initial = InstancePageTraits::inspect_cached(&instance, &mut caches);
+        assert!(!initial.has_texturepacks_trait);
+
+        fs::write(
+            &patch_path,
+            r#"{"uid":"net.minecraft","version":"1.21.1","+traits":["texturepacks"]}"#,
+        )?;
+        let updated = InstancePageTraits::inspect_cached(&instance, &mut caches);
+        assert!(updated.has_texturepacks_trait);
         Ok(())
     }
 

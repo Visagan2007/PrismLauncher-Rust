@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{Read, Seek, Write},
+    io::{BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -143,7 +143,7 @@ impl FlamePackManifest {
 
 pub(crate) struct PreparedFlamePack {
     pub manifest: FlamePackManifest,
-    archive: ZipArchive<File>,
+    archive: ZipArchive<BufReader<File>>,
     raw: Vec<u8>,
     overrides: BTreeMap<PathBuf, OverrideEntry>,
     overrides_present: bool,
@@ -838,7 +838,7 @@ fn resource_folder(metadata: &FlameResolvedFile, file: &mut File) -> Option<&'st
     {
         return None;
     }
-    let mut archive = ZipArchive::new(file).ok()?;
+    let mut archive = ZipArchive::new(BufReader::new(file)).ok()?;
     let mod_markers = [
         "META-INF/mods.toml",
         "META-INF/neoforge.mods.toml",
@@ -902,7 +902,7 @@ fn world_prefix(name: &str) -> Option<&str> {
 }
 
 fn expand_world_zip(file: &mut File, saves: &Path, cancelled: Option<&AtomicBool>) -> Result<()> {
-    let mut archive = ZipArchive::new(file).context("Read world ZIP archive")?;
+    let mut archive = ZipArchive::new(BufReader::new(file)).context("Read world ZIP archive")?;
     ensure!(
         archive.len() <= WORLD_ENTRY_LIMIT,
         "World ZIP has too many entries"
@@ -981,7 +981,7 @@ fn portable_world_component(name: &str) -> bool {
     !crate::platform::is_windows_reserved_name(name)
 }
 
-fn valid_pack_metadata(archive: &mut ZipArchive<&mut File>) -> bool {
+fn valid_pack_metadata<R: Read + Seek>(archive: &mut ZipArchive<R>) -> bool {
     let Ok(item) = archive.by_name("pack.mcmeta") else {
         return false;
     };
@@ -1250,7 +1250,8 @@ fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<()> {
 
 impl PreparedFlamePack {
     fn open(source: File) -> Result<Self> {
-        let mut archive = ZipArchive::new(source).context("Open CurseForge pack archive")?;
+        let mut archive =
+            ZipArchive::new(BufReader::new(source)).context("Open CurseForge pack archive")?;
         let mut raw = Vec::new();
         {
             let entry = archive

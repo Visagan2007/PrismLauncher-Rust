@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Seek, Write};
+use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
@@ -375,7 +375,8 @@ fn read_profile(root: &Path, fallback: Option<&str>) -> Result<Profile> {
     let jar = root.join("bin/modpack.jar");
     let version = root.join("bin/version.json");
     let (json, fml) = if is_file(&jar) {
-        let mut jar = ZipArchive::new(File::open(jar)?).context("Open Technic bin/modpack.jar")?;
+        let mut jar =
+            ZipArchive::new(BufReader::new(File::open(jar)?)).context("Open Technic bin/modpack.jar")?;
         if let Some(version) = read_entry(&mut jar, "version.json")? {
             let fml = read_entry(&mut jar, "fmlversion.properties")?;
             (
@@ -496,7 +497,7 @@ fn read_metadata(reader: impl Read) -> Result<Vec<u8>> {
     Ok(contents)
 }
 
-fn read_entry(archive: &mut ZipArchive<File>, name: &str) -> Result<Option<Vec<u8>>> {
+fn read_entry<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Result<Option<Vec<u8>>> {
     if archive.index_for_name(name).is_none() {
         return Ok(None);
     }

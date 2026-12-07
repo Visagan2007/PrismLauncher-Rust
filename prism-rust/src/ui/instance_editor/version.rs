@@ -1,28 +1,11 @@
-use super::state::{CachedVersionComponentsEntry, EditorTabCaches};
+use super::state::{
+    CachedVersionComponentsEntry, EditorTabCaches, file_stamp_parts, patches_dir_stamp,
+};
 use super::*;
 use crate::instances::components::{
     ComponentSeverity, ProfileComponent, load_instance_components,
 };
 use crate::services::meta::{MetaClient, MetaVersionEntry};
-
-fn version_file_stamp(path: &Path) -> (u64, u32, u64) {
-    fs::metadata(path).map_or((0, 0, 0), |meta| {
-        let (s, ns) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
-        (s, ns, meta.len())
-    })
-}
-
-fn patches_dir_stamp(dir: &Path) -> (u64, u32) {
-    fs::metadata(dir)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
-}
 
 #[derive(Default)]
 pub(in crate::ui) struct VersionPageState {
@@ -70,7 +53,7 @@ impl VersionPageState {
     }
 
     pub(super) fn refresh_with_caches(&mut self, instance: &Instance, caches: &mut EditorTabCaches) {
-        let mmc_stamp = version_file_stamp(&instance.path.join("mmc-pack.json"));
+        let mmc_stamp = file_stamp_parts(&instance.path.join("mmc-pack.json"));
         let patches_stamp = patches_dir_stamp(&instance.path.join("patches"));
 
         let cache = caches.instance_tabs(&instance.path);
@@ -524,7 +507,7 @@ impl Launcher {
             let mut item = |ui: &mut Ui, label, tooltip, enabled, action| {
                 let response = match width {
                     Some(width) => widgets::widebar_button(ui, width, label, enabled),
-                    None => ui.add_enabled(enabled, egui::Button::new(label)),
+                    None => widgets::menu_item_button(ui, enabled, label),
                 };
                 if response.on_hover_text(tooltip).clicked() {
                     picked = Some(action);
@@ -714,6 +697,8 @@ impl Launcher {
                                 pending_action = Some(VersionAction::Toggle(comp_idx));
                             }
                             row_resp.context_menu(|ui| {
+                                let theme = crate::ui::theme::ResolvedTheme::from_ctx(ui.ctx());
+                                widgets::apply_qt_menu_style(ui.style_mut(), &theme);
                                 let action = draw_actions(ui, None, Some(comp_idx), false);
                                 ui.separator();
                                 if let Some(action) = draw_actions(ui, None, Some(comp_idx), true).or(action) {
@@ -829,6 +814,7 @@ impl Launcher {
                             ui,
                             "version_info_frame",
                             left_w,
+                            None,
                             &info_content,
                         ) {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(link));
@@ -1015,11 +1001,11 @@ impl Launcher {
                 self.flash = "Reloading instance components…".into();
             }
             Some(VersionAction::DownloadAll) => {
-                if self.accounts.is_empty() {
+                if !self.accounts.iter().any(crate::system::auth::Account::owns_minecraft) {
                     self.editor_page_state.version_page.warning_popup = Some((
                         MessageBoxIcon::Warning,
                         "Error".into(),
-                        "Cannot download Minecraft or update instances unless you have at least one account added.\nPlease add a Microsoft account.".into(),
+                        "Cannot download Minecraft or update instances without a Microsoft account that owns Minecraft.\nPlease add an eligible account.".into(),
                         MessageBoxState::default(),
                     ));
                 } else if can_download && self.instance_downloads.insert(instance.id.clone()) {
@@ -2001,6 +1987,33 @@ mod tests {
         let quilt = after.iter().find(|c| c.uid == "org.quiltmc.quilt-loader").context("Quilt missing")?;
         assert!(quilt.enabled);
         assert_eq!(quilt.version, "0.27.1");
+        Ok(())
+    }
+
+    #[test]
+    fn version_components_cache_invalidates_when_patch_file_changes_in_place() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_owned())?;
+        let instance = store.create("Version Patch Fixture", "", "1.21.1", "default")?;
+        let patches_dir = instance.path.join("patches");
+        std::fs::create_dir_all(&patches_dir)?;
+        let patch_path = patches_dir.join("net.minecraft.json");
+        std::fs::write(
+            &patch_path,
+            r#"{"formatVersion":1,"uid":"net.minecraft","name":"Minecraft","version":"1.21.1"}"#,
+        )?;
+
+        let mut caches = EditorTabCaches::default();
+        let mut page = VersionPageState::default();
+        page.refresh_with_caches(&instance, &mut caches);
+        assert_eq!(page.cached[0].version, "1.21.1");
+
+        std::fs::write(
+            &patch_path,
+            r#"{"formatVersion":1,"uid":"net.minecraft","name":"Minecraft","version":"1.21.4-custom"}"#,
+        )?;
+        page.refresh_with_caches(&instance, &mut caches);
+        assert_eq!(page.cached[0].version, "1.21.4-custom");
         Ok(())
     }
 }

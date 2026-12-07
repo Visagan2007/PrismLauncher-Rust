@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{Read, Write},
+    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -59,7 +59,8 @@ impl Store {
         } else {
             options.icon
         };
-        let mut archive = ZipArchive::new(archive).context("Open FTB Legacy archive")?;
+        let mut archive =
+            ZipArchive::new(BufReader::new(archive)).context("Open FTB Legacy archive")?;
         let contents = inspect_archive(&mut archive, options.cancelled)?;
         if let Some(progress) = options.on_progress {
             progress(2, 4);
@@ -117,8 +118,8 @@ impl Store {
     }
 }
 
-fn inspect_archive(
-    archive: &mut ZipArchive<File>,
+fn inspect_archive<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<PackContents> {
     const MAX_ENTRIES: usize = 25_000;
@@ -194,8 +195,8 @@ fn inspect_archive(
     Ok(contents)
 }
 
-fn extract_file(
-    archive: &mut ZipArchive<File>,
+fn extract_file<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
     index: usize,
     path: &Path,
     cancelled: Option<&AtomicBool>,

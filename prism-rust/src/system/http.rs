@@ -112,6 +112,7 @@ pub struct HttpConfig {
     pub proxy_user: String,
     pub proxy_pass: String,
     pub timeout_secs: u64,
+    pub user_agent: Option<reqwest::header::HeaderValue>,
     pub retry_limit: u32,
     pub concurrent_downloads: u32,
 }
@@ -127,6 +128,7 @@ impl Default for HttpConfig {
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             retry_limit: DEFAULT_RETRY_LIMIT,
             concurrent_downloads: DEFAULT_DOWNLOAD_WORKERS as u32,
+            user_agent: None,
         }
     }
 }
@@ -160,6 +162,7 @@ impl HttpConfig {
             timeout_secs: u64::from(timeout_secs).clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS),
             retry_limit: DEFAULT_RETRY_LIMIT,
             concurrent_downloads: DEFAULT_DOWNLOAD_WORKERS as u32,
+            user_agent: None,
         }
     }
 
@@ -171,6 +174,14 @@ impl HttpConfig {
         self
     }
 
+    pub(crate) fn with_user_agent(mut self, user_agent: &str) -> Self {
+        let value = user_agent.trim().replace("$LAUNCHER_VER", crate::build_config::APP_VERSION);
+        self.user_agent = (!value.is_empty())
+            .then(|| reqwest::header::HeaderValue::from_str(&value).ok())
+            .flatten();
+        self
+    }
+
     fn transport_matches(&self, other: &Self) -> bool {
         self.proxy_mode == other.proxy_mode
             && self.proxy_addr == other.proxy_addr
@@ -178,6 +189,7 @@ impl HttpConfig {
             && self.proxy_user == other.proxy_user
             && self.proxy_pass == other.proxy_pass
             && self.timeout_secs == other.timeout_secs
+            && self.user_agent == other.user_agent
     }
 
     fn limits_match(&self, other: &Self) -> bool {
@@ -1371,7 +1383,10 @@ impl HttpPool {
         let timeout = timeout.max(Duration::from_secs(MIN_TIMEOUT_SECS));
         let connect_timeout = timeout.min(Duration::from_secs(MAX_CONNECT_TIMEOUT_SECS));
         let mut builder = Client::builder()
-            .user_agent(crate::build_config::user_agent())
+            .user_agent(self.config.user_agent.clone().unwrap_or_else(|| {
+                reqwest::header::HeaderValue::from_str(crate::build_config::user_agent())
+                    .expect("valid built-in User-Agent")
+            }))
             .connect_timeout(connect_timeout)
             .timeout(timeout);
 
@@ -1714,6 +1729,20 @@ mod tests {
         assert_eq!(pool.api_builds, 2);
         assert_eq!(pool.asset_builds, 2);
         Ok(())
+    }
+
+    #[test]
+    fn changing_the_user_agent_invalidates_pooled_clients() {
+        let mut pool = HttpPool::new(HttpConfig::default());
+        let original = pool.generation;
+        let config = HttpConfig::default().with_user_agent("Fixture/$LAUNCHER_VER");
+        assert_eq!(config.user_agent.as_ref().unwrap().to_str().unwrap(),
+            format!("Fixture/{}", crate::build_config::APP_VERSION));
+        pool.configure(config);
+        assert_ne!(pool.generation, original);
+        pool.configure(HttpConfig::default().with_user_agent(" "));
+        assert!(pool.config.user_agent.is_none());
+        assert!(HttpConfig::default().with_user_agent("Invalid\r\nHeader").user_agent.is_none());
     }
 
     #[test]

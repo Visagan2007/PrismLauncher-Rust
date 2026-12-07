@@ -34,7 +34,8 @@ pub(crate) enum ArchiveKind {
 
 impl Store {
     pub(crate) fn inspect_archive(source: &Path) -> Result<ArchiveKind> {
-        let archive = ZipArchive::new(File::open(source)?).context("Read modpack archive")?;
+        let archive =
+            ZipArchive::new(BufReader::new(File::open(source)?)).context("Read modpack archive")?;
         // Match the first recognized entry in ZIP order, like InstanceImportTask.
         Ok((0..archive.len())
             .filter_map(|index| archive.name_for_index(index))
@@ -93,43 +94,31 @@ impl Store {
         )?;
         let name = name.unwrap_or(&original.name);
         validate_label("Imported instance name", name)?;
-        write_config_value(staging.path(), "name", name)?;
+        let mut config = super::read_config(staging.path())?;
+        let uuid = uuid::Uuid::new_v4().simple().to_string();
+        config.set("name", name);
+        config.set("uuid", &uuid);
+        config.remove("totalTimePlayed");
+        config.remove("lastTimePlayed");
+        super::write_atomic(
+            &staging.path().join(super::CONFIG),
+            (config.lines.join("\n") + "\n").as_bytes(),
+        )?;
         let _lock = self.lock()?;
         check_cancelled()?;
-        if let Some(icon) = icon {
+        if let Some(icon) = icon.filter(|key| *key != "default") {
             validate_label("Imported instance icon", icon)?;
+            anyhow::ensure!(super::icon::valid_key(icon), "Invalid imported instance icon");
             write_config_value(staging.path(), "iconKey", icon)?;
         } else {
-            let installed_existing = !matches!(original.icon.as_str(), "" | "default")
-                && super::icon::find_best_icon_in(staging.path(), &original.icon)
-                    .or_else(|| {
-                        super::icon::find_best_icon_in(
-                            &staging.path().join("icons"),
-                            &original.icon,
-                        )
-                    })
-                    .is_some_and(|found| {
-                        super::icon::install_icon_file(
-                            self.icons_dir(),
-                            &found,
-                            &original.icon,
-                            true,
-                        )
-                        .is_ok()
-                    });
-            if !installed_existing {
-                let target_key = super::icon::sanitize_icon_key(
-                    &format!("Zip_{name}_Icon"),
-                    "imported_icon",
-                );
-                if let Some(installed_key) = super::icon::install_bundled_icon_from_dir(
-                    self.icons_dir(),
-                    staging.path(),
-                    &[],
-                    &target_key,
-                ) {
-                    write_config_value(staging.path(), "iconKey", &installed_key)?;
-                }
+            let target_key = format!("import-{uuid}");
+            if let Some(key) = super::icon::install_bundled_icon_from_dir(
+                self.icons_dir(),
+                staging.path(),
+                &[&original.icon],
+                &target_key,
+            ) {
+                write_config_value(staging.path(), "iconKey", &key)?;
             }
         }
         check_cancelled()?;
@@ -215,11 +204,11 @@ impl Store {
         }
         let mut temp = NamedTempFile::new_in(parent)?;
         {
-            let mut archive = ZipWriter::new(temp.as_file_mut());
+            let mut archive = ZipWriter::new(io::BufWriter::new(temp.as_file_mut()));
             let mut done_files = 0_u64;
             // Small <=4-file exports emit every entry name without throttling.
             let mut throttle = BatchProgressThrottle::new(total_files, 4);
-            let mut buffer = [0_u8; 32 * 1024];
+            let mut buffer = vec![0_u8; ZIP_BUFFER];
             for entry in entries {
                 check_cancelled()?;
                 match entry {
@@ -263,7 +252,7 @@ impl Store {
                 }
             }
             check_cancelled()?;
-            archive.finish()?;
+            archive.finish()?.flush()?;
         }
         temp.as_file().sync_all()?;
         check_cancelled()?;
@@ -425,7 +414,7 @@ pub(super) fn copy_directory_filtered_with_progress(
     }
     let mut done_files = 0_u64;
     let mut throttle = BatchProgressThrottle::new(total_files, 0);
-    let mut buffer = [0_u8; 32 * 1024];
+    let mut buffer = vec![0_u8; ZIP_BUFFER];
     for entry in entries {
         check_cancelled()?;
         match entry {

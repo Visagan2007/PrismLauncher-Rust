@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use image::{ImageFormat, ImageReader, Rgba, RgbaImage};
+use image::{ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_SKIN_BYTES: u64 = 4 * 1024 * 1024;
@@ -53,7 +53,7 @@ fn default_classic_model_string() -> String {
     "CLASSIC".to_owned()
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct SkinModel {
     pub path: PathBuf,
     pub texture: RgbaImage,
@@ -66,16 +66,20 @@ pub struct SkinModel {
 impl SkinModel {
     pub fn from_path(path: PathBuf) -> Result<Self> {
         let texture = load_skin_image(&path)?;
+        Ok(Self::with_texture(path, texture))
+    }
+
+    pub(super) fn with_texture(path: PathBuf, texture: RgbaImage) -> Self {
         let model = SkinArmModel::Classic;
         let preview = generate_preview(&texture, model);
-        Ok(Self {
+        Self {
             path,
             texture,
             preview,
             cape_id: String::new(),
             model,
             url: String::new(),
-        })
+        }
     }
 
     pub fn from_index_entry(skin_dir: &Path, entry: &SkinIndexEntry) -> Result<Self> {
@@ -95,15 +99,14 @@ impl SkinModel {
     }
 
     pub fn name(&self) -> String {
+        self.name_str().to_owned()
+    }
+
+    pub(crate) fn name_str(&self) -> &str {
         self.path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
-            .to_owned()
-    }
-
-    pub fn is_valid(&self) -> bool {
-        is_valid_skin_dimensions(self.texture.width(), self.texture.height())
     }
 
     pub fn set_model(&mut self, model: SkinArmModel) {
@@ -166,15 +169,16 @@ pub fn is_valid_skin_dimensions(width: u32, height: u32) -> bool {
 }
 
 pub fn load_skin_image(path: &Path) -> Result<RgbaImage> {
-    let bytes = read_bounded_png_file(path, MAX_SKIN_BYTES, "skin")?;
+    let bytes = read_skin_png(path)?;
     decode_skin_bytes(&bytes).with_context(|| format!("Read skin {}", path.display()))
 }
 
+pub fn read_skin_png(path: &Path) -> Result<Vec<u8>> {
+    read_bounded_png_file(path, MAX_SKIN_BYTES, "skin")
+}
+
 pub fn decode_skin_bytes(bytes: &[u8]) -> Result<RgbaImage> {
-    let img = ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Png)
-        .decode()
-        .context("Skin file is not a valid PNG image")?
-        .to_rgba8();
+    let img = decode_png(bytes, MAX_SKIN_BYTES, 64, 64, "Skin")?;
     ensure!(
         is_valid_skin_dimensions(img.width(), img.height()),
         "Skin images must be 64x64 or 64x32 pixel PNG files (got {}x{})",
@@ -199,10 +203,7 @@ pub fn load_cape_image(path: &Path) -> Result<RgbaImage> {
 }
 
 pub fn decode_cape_bytes(bytes: &[u8]) -> Result<RgbaImage> {
-    let img = ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Png)
-        .decode()
-        .context("Cape file is not a valid PNG image")?
-        .to_rgba8();
+    let img = decode_png(bytes, MAX_CAPE_BYTES, 1024, 512, "Cape")?;
     ensure!(
         is_valid_cape_dimensions(img.width(), img.height()),
         "Cape images must use 64x32 proportions (got {}x{})",
@@ -210,6 +211,28 @@ pub fn decode_cape_bytes(bytes: &[u8]) -> Result<RgbaImage> {
         img.height()
     );
     Ok(img)
+}
+
+fn decode_png(
+    bytes: &[u8],
+    size_limit: u64,
+    width: u32,
+    height: u32,
+    kind: &str,
+) -> Result<RgbaImage> {
+    ensure!(
+        bytes.len() as u64 <= size_limit,
+        "{kind} PNG exceeds the size limit"
+    );
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Png);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    reader.limits(limits);
+    Ok(reader
+        .decode()
+        .with_context(|| format!("{kind} file is not a valid PNG of the supported size"))?
+        .to_rgba8())
 }
 
 fn read_bounded_png_file(path: &Path, limit: u64, kind: &str) -> Result<Vec<u8>> {

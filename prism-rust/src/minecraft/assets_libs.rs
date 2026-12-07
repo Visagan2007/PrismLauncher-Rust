@@ -1,10 +1,10 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::LowerHex;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -120,10 +120,14 @@ fn get_response(client: &Client, url: &Url) -> Result<Response> {
 /// Reads a JSON file through a size cap in one buffered pass. Handing a bare
 /// `File` to `serde_json::from_reader` costs a syscall per byte.
 pub(super) fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
-    let mut body = Vec::new();
-    File::open(path)
-        .with_context(|| format!("Open {}", path.display()))?
-        .take(limit + 1)
+    let file = File::open(path).with_context(|| format!("Open {}", path.display()))?;
+    let cap = file
+        .metadata()
+        .ok()
+        .and_then(|meta| usize::try_from(meta.len().min(limit)).ok())
+        .unwrap_or(0);
+    let mut body = Vec::with_capacity(cap);
+    file.take(limit + 1)
         .read_to_end(&mut body)
         .with_context(|| format!("Read {}", path.display()))?;
     ensure!(
@@ -740,6 +744,26 @@ pub(super) fn allowed(rules: Option<&[Rule]>, platform: &Platform) -> Result<boo
     allowed_with_features(rules, platform, &[])
 }
 
+fn os_version_matches(pattern: &str, version: &str) -> Result<bool> {
+    const MAX_CACHED_REGEXES: usize = 64;
+    static CACHE: LazyLock<Mutex<HashMap<String, Regex>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = CACHE.lock()
+        && let Some(re) = guard.get(pattern)
+    {
+        return Ok(re.is_match(version));
+    }
+    let compiled = Regex::new(pattern).context("Invalid Minecraft OS version rule")?;
+    let matched = compiled.is_match(version);
+    if let Ok(mut guard) = CACHE.lock() {
+        if guard.len() >= MAX_CACHED_REGEXES {
+            guard.clear();
+        }
+        guard.insert(pattern.to_owned(), compiled);
+    }
+    Ok(matched)
+}
+
 pub(super) fn allowed_with_features(
     rules: Option<&[Rule]>,
     platform: &Platform,
@@ -762,9 +786,7 @@ pub(super) fn allowed_with_features(
                 continue;
             }
             if let Some(pattern) = &os.version
-                && !Regex::new(pattern)
-                    .context("Invalid Minecraft OS version rule")?
-                    .is_match(&platform.version)
+                && !os_version_matches(pattern, &platform.version)?
             {
                 continue;
             }
@@ -1466,8 +1488,8 @@ fn extract_natives(
     excludes: &[String],
     cancelled: &AtomicBool,
 ) -> Result<()> {
-    let mut archive =
-        ZipArchive::new(File::open(archive)?).context("Open native library archive")?;
+    let mut archive = ZipArchive::new(io::BufReader::new(File::open(archive)?))
+        .context("Open native library archive")?;
     for i in 0..archive.len() {
         check_cancelled(cancelled)?;
         let mut file = archive.by_index(i)?;
@@ -1490,10 +1512,12 @@ fn extract_natives(
         );
         fs::create_dir_all(path.parent().context("Native library path has no parent")?)?;
         // The declared size can lie, so the copy itself is capped too.
+        let mut writer = io::BufWriter::new(File::create(path)?);
         let written = io::copy(
             &mut (&mut file).take(NATIVE_FILE_LIMIT + 1),
-            &mut File::create(path)?,
+            &mut writer,
         )?;
+        writer.flush()?;
         ensure!(
             written <= NATIVE_FILE_LIMIT,
             "Native library archive entry {} is too large",

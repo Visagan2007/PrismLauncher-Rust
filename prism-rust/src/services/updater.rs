@@ -8,7 +8,7 @@ use reqwest::{Url, blocking::Client, redirect::Policy};
 use semver::Version;
 use serde::Deserialize;
 
-use crate::build_config::{self, APP_VERSION, endpoints};
+use crate::build_config::{APP_VERSION, endpoints};
 use crate::system::http::{self, DigestKind, ExpectedHash};
 use crate::system::progress::{TaskProgress, truncate_url_human_friendly};
 
@@ -224,7 +224,6 @@ fn check_releases(
             .query(&[("per_page", PAGE_SIZE), ("page", page)])
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", build_config::user_agent())
             .send()
             .context("Request GitHub releases")?
             .error_for_status()
@@ -673,7 +672,7 @@ mod tests {
                     let lower = headers.to_ascii_lowercase();
                     assert!(lower.contains("accept: application/vnd.github+json"));
                     assert!(lower.contains("x-github-api-version: 2022-11-28"));
-                    assert!(headers.contains(build_config::user_agent()));
+                    assert!(headers.contains(crate::build_config::user_agent()));
                 }
                 write!(
                     stream,

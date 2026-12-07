@@ -1831,6 +1831,10 @@ fn main() {
         eprintln!("java.version = 21.0.1\njava.vendor = Prism fixture\nos.arch = x86_64");
         return;
     }
+    if args.first().is_some_and(|arg| arg == "--hook") {
+        println!("Hook OnlinePlayer secret-msa-jwt 11223344556677889900aabbccddeeff");
+        return;
+    }
     let _ = fs::write("msa.argv", args.join("\0") + "\0");
     println!("Auth line: token:secret-msa-jwt:11223344556677889900aabbccddeeff access=secret-msa-jwt uuid=11223344556677889900aabbccddeeff");
     let _ = std::io::stdout().flush();
@@ -1846,6 +1850,10 @@ fn main() {
         min_mb: 512,
         max_mb: 1024,
         ignore_java_compatibility: true,
+        commands: super::LaunchCommands {
+            pre_launch: format!("{} --hook", super::custom_commands::quote_argument(&java.to_string_lossy())),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let session = Session {
@@ -1888,6 +1896,7 @@ fn main() {
     assert!(log_text.contains("<SESSION ID>"), "{log_text}");
     assert!(log_text.contains("<ACCESS TOKEN>"), "{log_text}");
     assert!(log_text.contains("<PROFILE ID>"), "{log_text}");
+    assert!(log_text.contains("Hook <PROFILE NAME> <ACCESS TOKEN> <PROFILE ID>"), "{log_text}");
 
     let ui_lines = notified.lock().unwrap().join("\n");
     assert!(!ui_lines.contains("secret-msa-jwt"), "{ui_lines}");

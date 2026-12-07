@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use eframe::egui::{self, Align, Context, Id, Layout, Margin, Rect, RichText, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use eframe::egui::{self, Align, Context, Id, Layout, Margin, Rect, RichText, Ui, Vec2, pos2, vec2};
 use tempfile::{TempDir, TempPath};
 
 use super::browser_ui::{IconCache, insert_icon_request};
@@ -664,6 +664,11 @@ impl ResourceBrowserModal {
         }
     }
 
+    pub(in crate::ui) fn with_disclosure_filter(mut self, filter: &[String]) -> Self {
+        self.filters.exclude_disclosures = filter.to_vec();
+        self
+    }
+
     pub(in crate::ui) fn with_update_channel(mut self, channel: UpdateChannel) -> Self {
         self.preferred_channel = channel;
         self
@@ -1148,6 +1153,7 @@ impl ResourceBrowserModal {
                 });
             }
         }
+        ctx.request_repaint();
     }
 
     #[cfg(test)]
@@ -1565,14 +1571,7 @@ impl ResourceBrowserModal {
             submit_query = ui.is_enabled() && pressed_enter(ui, &resp);
         });
 
-        let is_loading = matches!(self.search_request, Request::Loading(_));
-        if is_loading {
-            ui.add_space(3.0);
-            paint_indeterminate_progress(ui, ctx, pane_w, 5.0);
-            ui.add_space(3.0);
-        } else {
-            ui.add_space(4.0);
-        }
+        ui.add_space(4.0);
 
         let filters_visible = supports_filtering && self.filters_open;
         let used_top = (ui.cursor().min.y - pane_top_y).max(0.0);
@@ -1677,13 +1676,6 @@ impl ResourceBrowserModal {
                     }
 
                     match &self.search_request {
-                        Request::Loading(_) if self.projects.is_empty() => {
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(format!("Searching {}…", self.active_provider.label()));
-                            });
-                        }
                         Request::Failed(err) => {
                             ui.colored_label(ui.visuals().error_fg_color, err);
                             if ui.button("Retry").clicked() {
@@ -1739,7 +1731,7 @@ impl ResourceBrowserModal {
 
         // Bottom ResourcePage gridLayout_4:
         // Row 0: [sortByBox]  ...  "Version selected:" [versionSelectionBox]
-        // Row 1:                                       [resourceSelectionButton (matching width)]
+        // Row 1: [search status]                      [resourceSelectionButton (matching width)]
         ui.add_space(4.0);
         let sort_w = 175.0_f32;
         let label_w = 104.0_f32;
@@ -1783,6 +1775,23 @@ impl ResourceBrowserModal {
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
                     ui.set_height(22.0);
+                    if matches!(self.search_request, Request::Loading(_)) {
+                        let status = if self.search_offset == 0 {
+                            format!("Searching {}…", self.active_provider.label())
+                        } else {
+                            "Loading more results…".to_owned()
+                        };
+                        ui.allocate_ui_with_layout(
+                            vec2(sort_w, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(sort_w);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add(egui::Spinner::new().size(15.0));
+                                ui.add(egui::Label::new(status).truncate());
+                            },
+                        );
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         self.render_selection_action_button(ui, combo_w);
                     });
@@ -2867,32 +2876,6 @@ fn toggle_prism_filter(ui: &mut Ui, list: &mut Vec<String>, label: &str, key: &s
     }
 }
 
-fn paint_indeterminate_progress(ui: &mut Ui, ctx: &Context, width: f32, height: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width.max(40.0), height), egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let (hi_bg, _) = super::Launcher::prism_highlight_colors(ui.visuals());
-        painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
-        let t = (ctx.input(|i| i.time) % 1.4) as f32 / 1.4;
-        let pill_w = (rect.width() * 0.28).clamp(32.0, 120.0);
-        let x0 = rect.min.x - pill_w + (rect.width() + pill_w) * t;
-        let pill = Rect::from_min_max(
-            pos2(x0.max(rect.min.x), rect.min.y),
-            pos2((x0 + pill_w).min(rect.max.x), rect.max.y),
-        );
-        if pill.width() > 1.0 {
-            painter.rect_filled(pill, 2.0, hi_bg);
-        }
-        painter.rect_stroke(
-            rect,
-            2.0,
-            Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
-            StrokeKind::Inside,
-        );
-        ctx.request_repaint();
-    }
-}
-
 fn build_review_items(
     base_items: &[SelectedDownload],
     deps: Vec<ReviewItem>,
@@ -2909,11 +2892,15 @@ fn build_review_items(
         .collect();
     out.extend(deps);
     out.sort_by(|a, b| {
-        a.download
-            .project
-            .title
-            .to_lowercase()
-            .cmp(&b.download.project.title.to_lowercase())
+        let left = a.download.project.title.as_str();
+        let right = b.download.project.title.as_str();
+        if left.is_ascii() && right.is_ascii() {
+            left.bytes()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(right.bytes().map(|c| c.to_ascii_lowercase()))
+        } else {
+            left.to_lowercase().cmp(&right.to_lowercase())
+        }
     });
     out
 }
@@ -4859,6 +4846,32 @@ mod resource_browser_tests {
         let (base_out, base_rect) = render(&mut browser, vec![]);
         let base_ver_lbl = test_find_text_rect(&base_out, "Version selected:").unwrap();
         let base_sort_lbl = test_find_text_rect(&base_out, "Sort by Relevance").unwrap();
+        let base_select_lbl = test_find_text_rect(&base_out, "Select mod for download").unwrap();
+
+        let projects = std::mem::take(&mut browser.projects);
+        browser.search_request = Request::Loading(1000);
+        for (offset, status) in [(0, "Searching Modrinth…"), (20, "Loading more results…")] {
+            browser.search_offset = offset;
+            if offset > 0 {
+                browser.projects.clone_from(&projects);
+            }
+            let (loading_out, loading_rect) = render(&mut browser, vec![]);
+            let sort = test_find_text_rect(&loading_out, "Sort by Relevance").unwrap();
+            let select = test_find_text_rect(&loading_out, "Select mod for download").unwrap();
+            let status = test_find_text_rect(&loading_out, status).unwrap();
+            assert_eq!(loading_rect, base_rect);
+            assert_eq!(sort, base_sort_lbl);
+            assert_eq!(select, base_select_lbl);
+            assert!(status.top() > sort.bottom());
+            assert!(status.right() < select.left());
+            assert!((status.center().y - select.center().y).abs() <= 1.5);
+        }
+        browser.projects = projects;
+        browser.search_offset = 0;
+        browser.search_request = Request::Ready(());
+        let (ready_out, _) = render(&mut browser, vec![]);
+        assert!(test_find_text_rect(&ready_out, "Searching Modrinth…").is_none());
+        assert!(test_find_text_rect(&ready_out, "Loading more results…").is_none());
 
         let assert_stable = |out: &egui::FullOutput, rect: egui::Rect, step: &str| {
             assert!(

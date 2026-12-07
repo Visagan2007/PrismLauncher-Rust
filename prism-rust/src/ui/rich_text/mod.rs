@@ -305,7 +305,7 @@ fn rasterize_svg_image(bytes: &[u8], max_side: u32) -> Option<egui::ColorImage> 
         resvg::tiny_skia::Transform::from_scale(sx, sy),
         &mut pixmap.as_mut(),
     );
-    Some(egui::ColorImage::from_rgba_unmultiplied(
+    Some(egui::ColorImage::from_rgba_premultiplied(
         [pixmap.width() as usize, pixmap.height() as usize],
         pixmap.data(),
     ))
