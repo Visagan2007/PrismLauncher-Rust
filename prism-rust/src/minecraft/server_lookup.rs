@@ -1,4 +1,5 @@
 use std::{
+    net::IpAddr,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
@@ -13,6 +14,38 @@ use super::assets_libs::check_cancelled;
 
 const DEADLINE: Duration = Duration::from_secs(3);
 const CANCEL_POLL: Duration = Duration::from_millis(25);
+
+pub(super) fn diagnostic_addresses(hosts: &[&'static str], cancelled: &AtomicBool) -> Result<Vec<Vec<IpAddr>>> {
+    check_cancelled(cancelled)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let deadline = Instant::now() + DEADLINE;
+        let resolver = TokioResolver::builder_tokio()?.build()?;
+        let mut results = vec![Vec::new(); hosts.len()];
+        let mut lookups = tokio::task::JoinSet::new();
+        for (index, &host) in hosts.iter().enumerate() {
+            let resolver = resolver.clone();
+            lookups.spawn(async move {
+                let addresses = resolver.lookup_ip(host).await
+                    .map(|answer| answer.iter().collect()).unwrap_or_default();
+                (index, addresses)
+            });
+        }
+        while !lookups.is_empty() {
+            check_cancelled(cancelled)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if let Ok(Some(Ok((index, addresses)))) =
+                tokio::time::timeout(remaining.min(CANCEL_POLL), lookups.join_next()).await
+            {
+                results[index] = addresses;
+            }
+        }
+        Ok(results)
+    })
+}
 
 pub(super) fn lookup(query: &str, cancelled: &AtomicBool) -> Result<Option<(String, u16)>> {
     check_cancelled(cancelled)?;
@@ -32,7 +65,7 @@ pub(super) fn lookup(query: &str, cancelled: &AtomicBool) -> Result<Option<(Stri
             check_cancelled(cancelled)?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Ok(None);
+                anyhow::bail!("DNS lookup timed out");
             }
             if let Ok(answer) = tokio::time::timeout(remaining.min(CANCEL_POLL), &mut lookup).await
             {

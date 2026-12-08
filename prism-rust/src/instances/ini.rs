@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{Read, Write},
     path::Path,
@@ -48,6 +49,22 @@ impl Ini {
         let index = self.index(key)?;
         let (_, value) = self.lines[index].split_once('=')?;
         Some(unquote_ini(value.trim()))
+    }
+
+    pub(super) fn general_values(&self) -> BTreeMap<&str, String> {
+        let mut general = true;
+        let mut values = BTreeMap::new();
+        for line in &self.lines {
+            let line = line.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                general = line == "[General]";
+            } else if general && !line.starts_with([';', '#'])
+                && let Some((key, value)) = line.split_once('=')
+            {
+                values.insert(key.trim(), unquote_ini(value.trim()));
+            }
+        }
+        values
     }
 
     pub(super) fn boolean(&self, key: &str) -> Option<bool> {

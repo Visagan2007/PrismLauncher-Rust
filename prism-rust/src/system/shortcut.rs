@@ -20,7 +20,7 @@ pub(crate) enum Destination {
 
 pub(crate) fn extension() -> &'static str {
     match std::env::consts::OS {
-        "macos" => "command",
+        "macos" => "app",
         "linux" => "desktop",
         "windows" => "lnk",
         _ => "sh",
@@ -107,8 +107,6 @@ pub(crate) fn create_with_options(
     id: &str,
     options: ShortcutOptions<'_>,
 ) -> Result<()> {
-    use std::io::Write;
-
     ensure!(!id.is_empty(), "Choose an instance to create a shortcut");
     let executable = std::env::current_exe().context("Find the running Prism Rust application")?;
     let root = root
@@ -125,8 +123,20 @@ pub(crate) fn create_with_options(
         bail!("Instance shortcut creation is available on macOS, Linux, and Windows");
     }
 
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     {
+        ensure!(
+            !executable.components().any(|component| component.as_os_str() == "AppTranslocation"),
+            "Move Prism Launcher (Rust) to a permanent folder before creating shortcuts"
+        );
+        let script = shell_script(&executable, &args)?;
+        write_app_bundle(path, parent, id, options.name, options.icon, &script)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        use std::io::Write;
+
         #[cfg(windows)]
         let contents = windows_link::contents(
             &std::path::absolute(parent)?,
@@ -135,10 +145,11 @@ pub(crate) fn create_with_options(
             &args,
             &options,
         )?;
-        #[cfg(target_os = "macos")]
-        let contents = shell_script(&executable, &args)?;
         #[cfg(target_os = "linux")]
-        let contents = desktop_file(&executable, &args, &options)?.into_bytes();
+        let contents = desktop_install_file(
+            &executable, &args, &options, std::env::var_os("APPIMAGE").as_deref(),
+            std::env::var_os("FLATPAK_ID").as_deref(),
+        )?.into_bytes();
 
         let mut file = tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("Open shortcut folder {}", parent.display()))?;
@@ -446,6 +457,89 @@ fn shell_script(executable: &Path, args: &[&OsStr]) -> Result<Vec<u8>> {
     Ok(result)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn write_app_bundle(path: &Path, parent: &Path, id: &str, name: &str, icon: Option<&Path>, script: &[u8]) -> Result<()> {
+    use std::fs;
+    use sha2::{Digest, Sha256};
+
+    ensure!(fs::symlink_metadata(path).is_err(), "The shortcut already exists");
+    let staging = tempfile::tempdir_in(parent)?;
+    let bundle = staging.path().join("Instance.app");
+    let contents = bundle.join("Contents");
+    let runner = contents.join("MacOS/LaunchInstance");
+    fs::create_dir_all(runner.parent().expect("bundle executable has a parent"))?;
+    fs::write(&runner, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755))?;
+    }
+    let name = name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let bundle_id = format!("org.prismlauncher.rust.shortcut.{:x}", Sha256::digest(id.as_bytes()));
+    let icon_key = if let Some(icon) = icon {
+        let resources = contents.join("Resources");
+        fs::create_dir(&resources)?;
+        fs::write(resources.join("Instance.icns"), app_bundle_icon(icon)?)?;
+        "<key>CFBundleIconFile</key><string>Instance.icns</string>\n"
+    } else {
+        ""
+    };
+    fs::write(contents.join("Info.plist"), format!(concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<plist version=\"1.0\"><dict>\n",
+        "<key>CFBundleExecutable</key><string>LaunchInstance</string>\n",
+        "<key>CFBundleIdentifier</key><string>{bundle_id}</string>\n",
+        "<key>CFBundleName</key><string>{name}</string>\n",
+        "<key>CFBundlePackageType</key><string>APPL</string>\n",
+        "<key>CFBundleVersion</key><string>1</string>\n",
+        "{icon_key}</dict></plist>\n",
+    ), bundle_id=bundle_id, name=name, icon_key=icon_key))?;
+    ensure!(fs::symlink_metadata(path).is_err(), "The shortcut already exists");
+    fs::rename(bundle, path).with_context(|| format!("Save shortcut {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn app_bundle_icon(path: &Path) -> Result<Vec<u8>> {
+    use image::{DynamicImage, ImageFormat, RgbaImage, imageops};
+    use std::io::Cursor;
+
+    let icon = image::open(path)?.thumbnail(256, 256).to_rgba8();
+    let mut canvas = RgbaImage::new(256, 256);
+    imageops::overlay(&mut canvas, &icon, ((256 - icon.width()) / 2).into(), ((256 - icon.height()) / 2).into());
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(canvas).write_to(&mut png, ImageFormat::Png)?;
+    let png = png.into_inner();
+    let mut data = b"icns".to_vec();
+    data.extend_from_slice(&(png.len() as u32 + 16).to_be_bytes());
+    data.extend_from_slice(b"ic08");
+    data.extend_from_slice(&(png.len() as u32 + 8).to_be_bytes());
+    data.extend_from_slice(&png);
+    Ok(data)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn desktop_install_file(
+    executable: &Path, args: &[&OsStr], options: &ShortcutOptions<'_>,
+    appimage: Option<&OsStr>, flatpak: Option<&OsStr>,
+) -> Result<String> {
+    if let Some(id) = flatpak.filter(|id| !id.is_empty()) {
+        ensure!(!id.to_string_lossy().starts_with('-'), "Invalid Flatpak application ID");
+        let mut command = vec![OsStr::new("run"), id];
+        command.extend_from_slice(args);
+        return desktop_file(Path::new("flatpak"), &command, options);
+    }
+    let executable = if let Some(image) = appimage.filter(|path| !path.is_empty()) {
+        let image = Path::new(image);
+        ensure!(image.is_absolute(), "The AppImage shortcut target must be an absolute path");
+        image
+    } else {
+        ensure!(!executable.to_string_lossy().starts_with("/tmp/.mount_"), "The running AppImage has no permanent path");
+        executable
+    };
+    desktop_file(executable, args, options)
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn desktop_file(
     executable: &Path,
@@ -513,6 +607,48 @@ fn desktop_value(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finder_bundle_contains_the_launcher_script_plist_and_embedded_icon() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let icon = root.path().join("source.png");
+        image::RgbaImage::from_pixel(32, 16, image::Rgba([50, 120, 200, 255])).save(&icon)?;
+        let bundle = root.path().join("World & realm.app");
+        let script = b"#!/bin/sh\nexec '/Applications/Prism Rust' '--launch' 'fixture'\n";
+        write_app_bundle(&bundle, root.path(), "fixture", "World & <realm>", Some(&icon), script)?;
+        let plist = std::fs::read_to_string(bundle.join("Contents/Info.plist"))?;
+        assert!(plist.contains("<string>World &amp; &lt;realm&gt;</string>"));
+        assert!(plist.contains("<string>LaunchInstance</string>"));
+        assert!(plist.contains("<string>Instance.icns</string>"));
+        assert_eq!(std::fs::read(bundle.join("Contents/MacOS/LaunchInstance"))?, script);
+        let icon = std::fs::read(bundle.join("Contents/Resources/Instance.icns"))?;
+        assert_eq!(&icon[..4], b"icns");
+        assert_eq!(&icon[8..12], b"ic08");
+        assert_eq!(u32::from_be_bytes(icon[4..8].try_into()?) as usize, icon.len());
+        let raster = image::load_from_memory(&icon[16..])?.into_rgba8();
+        assert_eq!(raster.dimensions(), (256, 256));
+        assert_eq!(raster.get_pixel(128, 128), &image::Rgba([50, 120, 200, 255]));
+        assert!(write_app_bundle(&bundle, root.path(), "fixture", "Existing", None, script).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_entry_uses_the_permanent_appimage_or_flatpak_invocation() -> Result<()> {
+        let options = ShortcutOptions { name: "Fixture", target: None, profile: None, icon: None };
+        let executable = Path::new("/tmp/.mount_prism/usr/bin/prism");
+        let args = [OsStr::new("--launch"), OsStr::new("Instance With Spaces")];
+        let flatpak = desktop_install_file(executable, &args, &options, None, Some(OsStr::new("org.example.Prism")))?;
+        assert!(flatpak.contains("Exec=\"flatpak\" \"run\" \"org.example.Prism\" \"--launch\" \"Instance With Spaces\""));
+        if cfg!(unix) {
+            let appimage = desktop_install_file(executable, &args, &options, Some(OsStr::new("/opt/My Prism.AppImage")), None)?;
+            assert!(appimage.contains("Exec=\"/opt/My Prism.AppImage\" \"--launch\""));
+        } else {
+            let appimage = desktop_install_file(executable, &args, &options, Some(OsStr::new("C:\\Apps\\My Prism.AppImage")), None)?;
+            assert!(appimage.contains("My Prism.AppImage\" \"--launch\""));
+        }
+        assert!(desktop_install_file(executable, &args, &options, None, None).is_err());
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]

@@ -1,11 +1,67 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use eframe::egui::{FontFamily, FontId, Frame, RichText, Ui};
+use eframe::egui::{FontData, FontDefinitions, FontFamily, FontId, Frame, RichText, Ui};
+use resvg::usvg::fontdb;
 
 use crate::minecraft::LogLevel;
 use crate::ui::theme::ResolvedTheme;
 
 const LAUNCHER: &str = concat!("Prism Launcher (Rust) version: ", env!("CARGO_PKG_VERSION"));
+static CONSOLE_FONT_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let mut names = std::collections::BTreeSet::from(["Monospace".to_owned()]);
+    for face in super::rich_text::svg_fontdb().faces() {
+        if let Some((name, _)) = face.families.first() {
+            names.insert(name.clone());
+        }
+    }
+    names.into_iter().collect()
+});
+
+pub(super) fn console_font_names() -> &'static [String] {
+    &CONSOLE_FONT_NAMES
+}
+
+pub(super) fn add_console_font(definitions: &mut FontDefinitions, name: &str) {
+    if name.is_empty() || name.eq_ignore_ascii_case("Monospace") {
+        return;
+    }
+    let family = FontFamily::Name(Arc::from(name));
+    if definitions.families.contains_key(&family) {
+        return;
+    }
+    let query = fontdb::Query { families: &[fontdb::Family::Name(name)], ..Default::default() };
+    let fontdb = super::rich_text::svg_fontdb();
+    if let Some(id) = fontdb.query(&query)
+        && let Some(data) = fontdb.with_face_data(id, |bytes, index| {
+            let mut data = FontData::from_owned(bytes.to_vec());
+            data.index = index;
+            data
+        })
+    {
+        let key = format!("console:{name}");
+        definitions.font_data.insert(key.clone(), Arc::new(data));
+        let mut fonts = vec![key];
+        fonts.extend(definitions.families[&FontFamily::Monospace].iter().cloned());
+        definitions.families.insert(family, fonts);
+    }
+}
+
+pub(super) fn console_font_id(ui: &Ui, name: &str, size: f32) -> FontId {
+    let family = ui
+        .fonts(|fonts| {
+            fonts.families().into_iter().find(|fam| {
+                matches!(fam, FontFamily::Name(registered) if registered.as_ref() == name)
+            })
+        })
+        .unwrap_or_else(|| {
+            if name.eq_ignore_ascii_case("proportional") || name.eq_ignore_ascii_case("segoe ui") {
+                FontFamily::Proportional
+            } else {
+                FontFamily::Monospace
+            }
+        });
+    FontId::new(size.clamp(5.0, 24.0), family)
+}
 
 #[cfg(test)]
 pub(super) fn console(ui: &mut Ui, width: f32) {
@@ -23,18 +79,7 @@ pub(super) fn console_with_font(ui: &mut Ui, width: f32, font_family: &str, font
         (LogLevel::Debug, "[DEBUG] A secret debugging message..."),
         (LogLevel::Fatal, "[FATAL] A terrifying fatal error!"),
     ];
-    let size = font_size.clamp(5.0, 24.0);
-    let named = FontFamily::Name(Arc::from(font_family));
-    let family = if ui.fonts(|fonts| fonts.families().contains(&named)) {
-        named
-    } else if font_family.eq_ignore_ascii_case("proportional")
-        || font_family.eq_ignore_ascii_case("segoe ui")
-    {
-        FontFamily::Proportional
-    } else {
-        FontFamily::Monospace
-    };
-    let font_id = FontId::new(size, family);
+    let font_id = console_font_id(ui, font_family, font_size);
 
     Frame::new()
         .fill(visuals.extreme_bg_color)

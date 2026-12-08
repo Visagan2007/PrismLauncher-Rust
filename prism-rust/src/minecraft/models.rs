@@ -24,10 +24,12 @@ pub struct Version {
 
 pub struct LaunchSettings {
     pub java: String,
+    pub(crate) instance_java_override: bool,
     pub min_mb: u32,
     pub max_mb: u32,
     pub jvm_args: String,
     pub(crate) ignore_java_compatibility: bool,
+    pub(crate) low_memory_diagnostic: Option<String>,
     pub(crate) java_search_root: Option<PathBuf>,
     pub(crate) autodownload_java: bool,
     pub(crate) autodiscover_java: bool,
@@ -39,6 +41,7 @@ pub struct LaunchSettings {
     pub(crate) demo: bool,
     pub(crate) window_size: Option<(u32, u32)>,
     pub(crate) window_maximized: bool,
+    pub(crate) window_icon: Option<image::RgbaImage>,
     pub(crate) online_fixes: bool,
     pub(crate) native_glfw: Option<PathBuf>,
     pub(crate) native_openal: Option<PathBuf>,
@@ -54,10 +57,12 @@ impl Default for LaunchSettings {
     fn default() -> Self {
         Self {
             java: String::new(),
+            instance_java_override: false,
             min_mb: 0,
             max_mb: 0,
             jvm_args: String::new(),
             ignore_java_compatibility: false,
+            low_memory_diagnostic: None,
             java_search_root: None,
             autodownload_java: false,
             autodiscover_java: true,
@@ -69,6 +74,7 @@ impl Default for LaunchSettings {
             demo: false,
             window_size: None,
             window_maximized: false,
+            window_icon: None,
             online_fixes: false,
             native_glfw: None,
             native_openal: None,

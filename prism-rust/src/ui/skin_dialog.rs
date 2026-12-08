@@ -9,7 +9,7 @@ use eframe::egui::{
 };
 
 use super::skin_preview::SkinPreviewRenderer;
-use super::widgets::{dialog_escape, prism_checkbox, prism_radio, settings_group_box};
+use super::widgets::{prism_checkbox, prism_radio, settings_group_box};
 use super::{
     Artwork, MessageBoxIcon, MessageBoxResult, MessageBoxSpec, MessageBoxState, MessageButton,
     show_embedded_message_modal_with_enabled,
@@ -50,11 +50,6 @@ pub(super) enum SkinDialogOutcome {
 }
 
 enum SkinSubModal {
-    Rename {
-        original_name: String,
-        draft: String,
-        focus: bool,
-    },
     ConfirmDelete {
         name: String,
         msg_state: MessageBoxState,
@@ -68,11 +63,20 @@ enum SkinSubModal {
     },
 }
 
+struct GalleryRename {
+    original_name: String,
+    draft: String,
+    needs_focus: bool,
+}
+
 #[derive(Default)]
 struct SkinEdits {
     model: Option<SkinArmModel>,
     cape_id: Option<String>,
 }
+
+const MAX_SKIN_THUMB_TEXTURES: usize = 256;
+const MAX_SKIN_CAPE_TEXTURES: usize = 64;
 
 pub(super) struct SkinManageState {
     pub(super) account_key: Option<String>,
@@ -96,13 +100,14 @@ pub(super) struct SkinManageState {
     last_scan: Instant,
     scroll_to_selection: bool,
     sub_modal: Option<SkinSubModal>,
+    gallery_rename: Option<GalleryRename>,
     preview_renderer: SkinPreviewRenderer,
     skin_edits: HashMap<String, SkinEdits>,
     skin_rev: u64,
     cape_rev: u64,
-    thumb_textures: HashMap<String, (u64, TextureHandle)>,
-    cape_preview_textures: HashMap<(String, bool), TextureHandle>,
-    cape_combo_textures: HashMap<(String, bool), TextureHandle>,
+    thumb_textures: crate::ui::browser_ui::IconCache<String, (u64, TextureHandle)>,
+    cape_preview_textures: crate::ui::browser_ui::IconCache<(String, bool), TextureHandle>,
+    cape_combo_textures: crate::ui::browser_ui::IconCache<(String, bool), TextureHandle>,
 }
 
 impl SkinManageState {
@@ -199,13 +204,14 @@ impl SkinManageState {
             last_scan: Instant::now(),
             scroll_to_selection: true,
             sub_modal: None,
+            gallery_rename: None,
             preview_renderer: SkinPreviewRenderer::default(),
             skin_edits: HashMap::new(),
             skin_rev: 1,
             cape_rev: 1,
-            thumb_textures: HashMap::new(),
-            cape_preview_textures: HashMap::new(),
-            cape_combo_textures: HashMap::new(),
+            thumb_textures: crate::ui::browser_ui::IconCache::new(MAX_SKIN_THUMB_TEXTURES),
+            cape_preview_textures: crate::ui::browser_ui::IconCache::new(MAX_SKIN_CAPE_TEXTURES),
+            cape_combo_textures: crate::ui::browser_ui::IconCache::new(MAX_SKIN_CAPE_TEXTURES),
         })
     }
 
@@ -301,6 +307,19 @@ impl SkinManageState {
         self.selected_key = Some(name);
         self.scroll_to_selection = true;
         self.skin_rev = self.skin_rev.wrapping_add(1);
+    }
+
+    fn rename_gallery_skin(&mut self, original_name: &str, draft: &str) -> anyhow::Result<()> {
+        let new_name = self.list.rename_skin(original_name, draft)?;
+        if self.active_skin_key.as_deref() == Some(original_name) {
+            self.active_skin_key = Some(new_name.clone());
+        }
+        if let Some(edit) = self.skin_edits.remove(original_name) {
+            self.skin_edits.insert(new_name.clone(), edit);
+        }
+        self.thumb_textures.remove(original_name);
+        self.select_skin(new_name);
+        Ok(())
     }
 
     fn bump_skin_rev(&mut self, key: &str) {
@@ -597,6 +616,7 @@ impl SkinManageState {
         };
         let clean_path = crate::instances::components::strip_windows_verbatim(skin.path.clone());
         let account_skin = AccountSkin {
+            texture_id: String::new(),
             name: skin.name(),
             model: skin.model.as_api_str().to_owned(),
             url: skin.url.clone(),
@@ -798,13 +818,9 @@ impl SkinManageState {
                         let hover_label = selected_label.clone();
 
                         let prev_cape = active_cape_id.clone();
+                        let preview_elytra = self.preview_elytra;
                         let combo_resp = ui
                             .add_enabled_ui(!busy && (self.selected_key.is_some() || self.account_is_msa), |ui| {
-                                let cape_choices: Vec<(String, String, bool)> = self
-                                    .capes
-                                    .iter()
-                                    .map(|c| (c.id.clone(), c.alias.clone(), c.image.is_some()))
-                                    .collect();
                                 let combo_w = cape_inner_w.min(ui.available_width()).max(100.0);
                                 let popup_w = combo_w.max(200.0);
                                 egui::ComboBox::from_id_salt("skin_cape_combo")
@@ -819,18 +835,21 @@ impl SkinManageState {
                                             String::new(),
                                             "No Cape",
                                         );
-                                        for (cid, alias, has_img) in cape_choices {
+                                        for idx in 0..self.capes.len() {
+                                            let (cid, alias, has_img) = {
+                                                let cape = &self.capes[idx];
+                                                (cape.id.clone(), cape.alias.clone(), cape.image.is_some())
+                                            };
                                             let thumb = if has_img {
                                                 self.cape_preview_texture(
                                                     &ctx,
                                                     &cid,
-                                                    self.preview_elytra,
+                                                    preview_elytra,
                                                     true,
                                                 )
                                             } else {
                                                 None
                                             };
-                                            let hover_alias = alias.clone();
                                             ui.horizontal(|ui| {
                                                 if let Some(tex) = thumb {
                                                     let sz = tex.size_vec2();
@@ -840,9 +859,9 @@ impl SkinManageState {
                                                 ui.selectable_value(
                                                     &mut active_cape_id,
                                                     cid,
-                                                    alias,
+                                                    &alias,
                                                 )
-                                                .on_hover_text(hover_alias);
+                                                .on_hover_text(&alias);
                                             });
                                         }
                                     })
@@ -905,6 +924,7 @@ impl SkinManageState {
                 }
                 skin_keys.extend(self.list.skins.iter().map(|s| s.name()));
                 let mut rename_requested = None;
+                let mut rename_finished = None;
                 let mut delete_requested = None;
                 let mut accepted_double_click = false;
 
@@ -949,6 +969,9 @@ impl SkinManageState {
                                             && !ui.is_sizing_pass()
                                         {
                                             ui.scroll_to_rect(rect, None);
+                                            if ui.memory(|m| m.focused().is_none()) {
+                                                resp.request_focus();
+                                            }
                                             self.scroll_to_selection = false;
                                         }
                                         if ui.is_enabled()
@@ -978,8 +1001,9 @@ impl SkinManageState {
                                             }
                                         }
                                         if resp.clicked() {
+                                            resp.request_focus();
                                             self.select_skin(key.clone());
-                                            if resp.double_clicked() && !busy {
+                                            if resp.double_clicked() && !busy && self.gallery_rename.is_none() {
                                                 accepted_double_click = true;
                                             }
                                         }
@@ -1009,16 +1033,36 @@ impl SkinManageState {
                                         });
 
                                         if ui.is_rect_visible(rect) {
+                                            let renaming = self.gallery_rename.as_ref()
+                                                .is_some_and(|edit| &edit.original_name == key);
                                             let thumb = self.texture_for_skin_thumb(&ctx, key);
                                             draw_skin_cell(
                                                 ui,
                                                 rect,
-                                                display_name,
+                                                if renaming { "" } else { display_name },
                                                 thumb.as_ref(),
                                                 is_selected,
                                                 resp.hovered(),
                                                 resp.has_focus(),
                                             );
+                                            if let Some(edit) = &mut self.gallery_rename
+                                                && renaming && !busy && ui.is_enabled()
+                                            {
+                                                let field = Rect::from_min_max(
+                                                    pos2(rect.left() + 3.0, rect.bottom() - 22.0),
+                                                    pos2(rect.right() - 3.0, rect.bottom() - 2.0),
+                                                );
+                                                let response = ui.put(field, egui::TextEdit::singleline(&mut edit.draft)
+                                                    .id(id.with("rename")).desired_width(field.width()));
+                                                if edit.needs_focus && !ui.is_sizing_pass() {
+                                                    response.request_focus();
+                                                    edit.needs_focus = false;
+                                                } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                                                    rename_finished = Some(false);
+                                                } else if response.lost_focus() || ui.input(|i| response.has_focus() && i.key_pressed(Key::Enter)) {
+                                                    rename_finished = Some(true);
+                                                }
+                                            }
                                         }
                                         resp.on_hover_text(key);
                                     }
@@ -1069,9 +1113,10 @@ impl SkinManageState {
                 if ui.is_enabled()
                     && self.sub_modal.is_none()
                     && !busy
-                    && !ctx.wants_keyboard_input()
                     && let Some(sel) = self.selected_key.clone()
                     && sel != VIRTUAL_ACTIVE_SKIN_KEY
+                    && self.gallery_rename.is_none()
+                    && ui.memory(|m| m.has_focus(grid_id.with(&sel)))
                 {
                     if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
                         rename_requested = Some(sel);
@@ -1080,11 +1125,21 @@ impl SkinManageState {
                     }
                 }
 
+                if let Some(commit) = rename_finished
+                    && let Some(edit) = self.gallery_rename.take()
+                {
+                    if commit && let Err(error) = self.rename_gallery_skin(&edit.original_name, &edit.draft) {
+                        outcome = SkinDialogOutcome::Error { title: "Rename Skin", icon: MessageBoxIcon::Warning, error };
+                    }
+                    if let Some(key) = &self.selected_key {
+                        ui.memory_mut(|m| m.request_focus(grid_id.with(key)));
+                    }
+                }
                 if let Some(name) = rename_requested {
-                    self.sub_modal = Some(SkinSubModal::Rename {
+                    self.gallery_rename = Some(GalleryRename {
                         original_name: name.clone(),
                         draft: name,
-                        focus: true,
+                        needs_focus: true,
                     });
                 } else if let Some(name) = delete_requested {
                     if self.active_skin_key.as_deref() == Some(name.as_str()) {
@@ -1239,7 +1294,7 @@ impl SkinManageState {
             },
         );
 
-        // Render sub-modals (Rename / Confirm Delete / Notice) on top of dialog
+        // Render confirmations and notices over the gallery.
         self.render_sub_modal(ui, artwork, root, &mut outcome);
         outcome
     }
@@ -1257,74 +1312,6 @@ impl SkinManageState {
         let parent_enabled = ui.is_enabled();
         let mut keep = true;
         match &mut modal_state {
-            SkinSubModal::Rename {
-                original_name,
-                draft,
-                focus,
-            } => {
-                let modal_id = egui::Id::new("skin_rename_modal");
-                let resp = super::widgets::show_modal_with_enabled(
-                    ui.ctx(),
-                    modal_id,
-                    egui::Modal::default_area(modal_id).interactable(parent_enabled),
-                    None,
-                    None,
-                    parent_enabled,
-                    |ui| {
-                    if !parent_enabled {
-                        ui.disable();
-                    }
-                    ui.set_width(320.0);
-                    ui.heading("Rename Skin");
-                    ui.add_space(4.0);
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(draft).desired_width(ui.available_width()),
-                    );
-                    if parent_enabled && *focus && !ui.is_sizing_pass() {
-                        edit.request_focus();
-                        *focus = false;
-                    }
-                    let enter = parent_enabled
-                        && edit.lost_focus()
-                        && ui.input(|i| i.key_pressed(Key::Enter));
-                    ui.add_space(8.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let cancel = ui.button("Cancel").clicked();
-                        let ok = ui.button("OK").clicked() || enter;
-                        if parent_enabled && ok {
-                            match self.list.rename_skin(original_name, draft) {
-                                Ok(new_name) => {
-                                    if self.selected_key.as_deref() == Some(original_name.as_str()) {
-                                        self.selected_key = Some(new_name.clone());
-                                    }
-                                    if self.active_skin_key.as_deref() == Some(original_name.as_str()) {
-                                        self.active_skin_key = Some(new_name.clone());
-                                    }
-                                    if let Some(edit) = self.skin_edits.remove(original_name) {
-                                        self.skin_edits.insert(new_name.clone(), edit);
-                                    }
-                                    self.thumb_textures.remove(original_name);
-                                    self.select_skin(new_name);
-                                    keep = false;
-                                }
-                                Err(err) => {
-                                    *outcome = SkinDialogOutcome::Error {
-                                        title: "Rename Skin",
-                                        icon: MessageBoxIcon::Warning,
-                                        error: err,
-                                    };
-                                    keep = false;
-                                }
-                            }
-                        } else if parent_enabled && cancel {
-                            keep = false;
-                        }
-                    });
-                });
-                if keep && parent_enabled && dialog_escape(ui.ctx(), &resp) {
-                    keep = false;
-                }
-            }
             SkinSubModal::ConfirmDelete { name, msg_state } => {
                 let spec = MessageBoxSpec::warning(
                     "skin_delete_modal",
@@ -1568,6 +1555,29 @@ mod tests {
             state.submit_accept(dir.path()),
             SkinDialogOutcome::SyncMsa { png_bytes: Some(_), cape_id: None, .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn texture_caches_enforce_lru_caps() -> anyhow::Result<()> {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir()?;
+        let mut state = SkinManageState::open(dir.path().to_owned(), None, false)?;
+        let img = ColorImage::new([8, 8], egui::Color32::WHITE);
+
+        for i in 0..(MAX_SKIN_THUMB_TEXTURES + 10) {
+            let tex = ctx.load_texture(format!("t{i}"), img.clone(), TextureOptions::NEAREST);
+            state.thumb_textures.insert(format!("k{i}"), (state.skin_rev, tex));
+        }
+        assert_eq!(state.thumb_textures.len(), MAX_SKIN_THUMB_TEXTURES);
+        assert!(!state.thumb_textures.contains_key("k0"));
+
+        for i in 0..(MAX_SKIN_CAPE_TEXTURES + 5) {
+            let tex = ctx.load_texture(format!("c{i}"), img.clone(), TextureOptions::NEAREST);
+            state.cape_preview_textures.insert((format!("c{i}"), false), tex);
+        }
+        assert_eq!(state.cape_preview_textures.len(), MAX_SKIN_CAPE_TEXTURES);
+        assert!(!state.cape_preview_textures.contains_key(&("c0".into(), false)));
         Ok(())
     }
 }

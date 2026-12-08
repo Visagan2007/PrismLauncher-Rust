@@ -179,23 +179,18 @@ impl Launcher {
             }
             let selected_managed = self.preferences.java.trim().to_owned();
             let managed_root = self.preferences.java_managed_directory(&self.store.root);
-            let can_remove = !selected_managed.is_empty()
-                && !installing
-                && managed_runtime_dir(Path::new(&selected_managed), &managed_root).is_some();
+            let runtime_dir = managed_runtime_dir(Path::new(&selected_managed), &managed_root);
             if ui
-                .add_enabled(can_remove, egui::Button::new("Remove"))
+                .add_enabled(!installing && runtime_dir.is_some(), egui::Button::new("Remove"))
                 .on_disabled_hover_text("Select a managed Java installation to remove.")
                 .clicked()
+                && let Some(runtime_dir) = runtime_dir
             {
-                match remove_managed_runtime(Path::new(&selected_managed), &managed_root) {
-                    Ok(()) => {
-                        self.preferences.java.clear();
-                        self.java_test_request = None;
-                        self.java_test_status = None;
-                        self.start_java_discovery(ui.ctx());
-                    }
-                    Err(error) => self.show_error(error),
-                }
+                self.pending_settings_modal = Some(super::SettingsMessageModal::RemoveJava {
+                    path: PathBuf::from(selected_managed),
+                    name: runtime_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    state: super::MessageBoxState::default(),
+                });
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if matches!(self.java_discovery, JavaDiscovery::Searching { .. }) {
@@ -327,6 +322,25 @@ impl Launcher {
                     state: super::MessageBoxState::default(),
                 });
             }
+        }
+    }
+
+    pub(super) fn confirm_managed_java_removal(&mut self, ctx: &Context, path: &Path) {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self.managed_java_install.job.is_some() {
+            return;
+        }
+        let managed_root = self.preferences.java_managed_directory(&self.store.root);
+        match remove_managed_runtime(path, &managed_root) {
+            Ok(()) => {
+                if Path::new(self.preferences.java.trim()) == path {
+                    self.preferences.java.clear();
+                    self.java_test_request = None;
+                    self.java_test_status = None;
+                }
+                self.start_java_discovery(ctx);
+            }
+            Err(error) => self.show_error(error),
         }
     }
 

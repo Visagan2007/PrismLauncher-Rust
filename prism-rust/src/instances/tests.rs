@@ -3,6 +3,25 @@ use std::collections::BTreeMap;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 #[test]
+fn automatic_java_persists_without_overwriting_a_new_manual_override() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().to_owned())?;
+    let instance = store.create("Java selection", "", "1.21.1", "grass")?;
+    let automatic = directory.path().join("managed Java/bin/java");
+    assert!(store.remember_automatic_java(&instance, None, &automatic)?);
+    let config = read_config(&instance.path)?;
+    assert!(config.enabled("AutomaticJava"));
+    assert!(config.enabled("OverrideJavaLocation"));
+    assert_eq!(config.get("JavaPath").as_deref(), automatic.to_str());
+
+    write_config_value(&instance.path, "JavaPath", "manual-java")?;
+    let next = directory.path().join("other-java");
+    assert!(!store.remember_automatic_java(&instance, automatic.to_str(), &next)?);
+    assert_eq!(read_config(&instance.path)?.get("JavaPath").as_deref(), Some("manual-java"));
+    Ok(())
+}
+
+#[test]
 fn clone_filters_both_game_roots_and_preserves_source_data() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let store = Store::new(folder.path().to_owned())?;
@@ -308,12 +327,11 @@ fn custom_creation_copies_only_template_contents_to_the_game_directory() -> Resu
     let plain = store.create("Without template", "", "1.21.1", "grass")?;
     assert_eq!(fs::read_dir(plain.game_dir())?.count(), 0);
     for source in [directory.path(), &template.join("missing")] {
-        assert!(
-            store
-                .create_with_loader("Unsafe", "", "1.21.1", "grass", None, Some(source))
-                .is_err()
-        );
-        assert_eq!(store.list()?.len(), 2);
+        let invalid = InstanceTemplate::new(source.to_owned());
+        let created = store.clone().with_instance_template(Some(invalid.clone()))
+            .create("Unavailable template", "", "1.21.1", "grass")?;
+        assert!(invalid.warning().is_some());
+        assert_eq!(fs::read_dir(created.game_dir())?.count(), 0);
     }
     assert!(!fs::read_dir(store.instances_dir())?.any(|entry| {
         entry.is_ok_and(|entry| {
@@ -328,19 +346,68 @@ fn custom_creation_copies_only_template_contents_to_the_game_directory() -> Resu
 
 #[cfg(unix)]
 #[test]
-fn custom_creation_rejects_template_links_without_publish() -> Result<()> {
+fn custom_creation_copies_template_links_without_traversing_them() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::new(directory.path().join("launcher"))?;
     let template = directory.path().join("template");
     fs::create_dir(&template)?;
     fs::write(template.join("file.txt"), "fixture")?;
     std::os::unix::fs::symlink(directory.path(), template.join("link"))?;
-    assert!(
-        store
-            .create_with_loader("Linked", "", "1.21.1", "grass", None, Some(&template))
-            .is_err()
-    );
-    assert!(store.list()?.is_empty());
+    let template = InstanceTemplate::new(template);
+    let instance = store.with_instance_template(Some(template.clone()))
+        .create("Linked", "", "1.21.1", "grass")?;
+    assert!(template.warning().is_none());
+    assert_eq!(fs::read_link(instance.game_dir().join("link"))?, directory.path());
+    assert_eq!(fs::read_to_string(instance.game_dir().join("file.txt"))?, "fixture");
+    Ok(())
+}
+
+#[test]
+fn archive_import_overlays_the_template_before_publish_and_reports_conflicts() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().join("launcher"))?;
+    let existing = store.create("Archive source", "", "1.21.1", "grass")?;
+    fs::write(existing.game_dir().join("options.txt"), "from archive")?;
+    fs::write(existing.game_dir().join("conflict.txt"), "preserve archive file")?;
+    let archive = directory.path().join("archive.zip");
+    store.export_zip(&existing, &archive)?;
+
+    let template_dir = directory.path().join("template");
+    fs::create_dir_all(template_dir.join("conflict.txt"))?;
+    fs::write(template_dir.join("options.txt"), "from template")?;
+    fs::write(template_dir.join("additional.txt"), "also copied")?;
+    let template = InstanceTemplate::new(template_dir);
+    let imported = store.with_instance_template(Some(template.clone()))
+        .import_zip(&archive, Some("Imported with template"), "Imported")?;
+    assert_eq!(fs::read_to_string(imported.game_dir().join("options.txt"))?, "from template");
+    assert_eq!(fs::read_to_string(imported.game_dir().join("additional.txt"))?, "also copied");
+    assert_eq!(fs::read_to_string(imported.game_dir().join("conflict.txt"))?, "preserve archive file");
+    assert!(template.warning().unwrap().contains("conflict.txt"));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn publish_retries_a_transient_windows_folder_lock() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("stage");
+    fs::create_dir(&source)?;
+    let destination = directory.path().join("published");
+    let locked = fs::OpenOptions::new().read(true).share_mode(3)
+        .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(&source)?;
+    let error = fs::rename(&source, &destination).unwrap_err();
+    assert!(matches!(error.raw_os_error(), Some(5 | 32 | 33)));
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        drop(locked);
+    });
+    let result = rename_for_publish(&source, &destination);
+    release.join().unwrap();
+    result?;
+    assert!(destination.is_dir());
     Ok(())
 }
 
@@ -794,15 +861,19 @@ fn restore_skips_damaged_trash_slots() -> Result<()> {
 }
 
 #[test]
-fn list_skips_a_broken_instance_instead_of_failing() -> Result<()> {
+fn list_keeps_broken_profiles_visible_and_skips_unsupported_types() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::new(directory.path().to_owned())?;
     store.create("Good", "", "1.21.1", "default")?;
     let broken = store.create("Broken", "", "1.21.1", "default")?;
     fs::write(broken.path.join(PACK), "{broken")?;
+    let unsupported = store.create("Unsupported", "", "1.21.1", "default")?;
+    write_config_value(&unsupported.path, "InstanceType", "Legacy")?;
     let listed = store.list()?;
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].name, "Good");
+    assert_eq!(listed.len(), 2);
+    let listed_broken = listed.iter().find(|entry| entry.id == broken.id).unwrap();
+    assert!(listed_broken.version.is_empty());
+    assert!(store.refresh_for_launch(listed_broken).is_err());
     Ok(())
 }
 
@@ -1062,6 +1133,75 @@ fn launch_overrides_uses_calculated_default_only_when_override_window_enabled() 
         enabled.window,
         Some(GameWindow { width: expected_w, height: expected_h, maximized: false })
     );
+    Ok(())
+}
+
+#[test]
+fn separate_window_and_lifecycle_overrides_survive_unrelated_saves() -> Result<()> {
+    use crate::instances::config_overrides::InstanceAllSettings;
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Overrides", "", "1.21.1", "grass")?;
+    for window in [false, true] {
+        let lifecycle = !window;
+        std::fs::write(
+            instance.path.join("instance.cfg"),
+            format!("[General]\nOverrideWindow={window}\nOverrideMiscellaneous={lifecycle}\nMinecraftWinWidth=1210\nCloseAfterLaunch=true\nQuitAfterGameStop=true\n"),
+        )?;
+        let mut settings = InstanceAllSettings::read_from_instance(&instance)?;
+        assert_eq!(settings.window_split, Some((window, lifecycle)));
+        settings.override_console = true;
+        settings.write_to_instance(&store, &instance)?;
+
+        let config = read_config(&instance.path)?;
+        assert_eq!(config.enabled("OverrideWindow"), window);
+        assert_eq!(config.enabled("OverrideMiscellaneous"), lifecycle);
+        assert_eq!(config.get("MinecraftWinWidth").as_deref(), Some("1210"));
+        assert!(config.enabled("CloseAfterLaunch"));
+        assert!(config.enabled("QuitAfterGameStop"));
+        let launch = instance.launch_overrides()?;
+        assert_eq!(launch.window.map(|size| size.width), window.then_some(1210));
+        assert_eq!(launch.close_after_launch, lifecycle.then_some(true));
+        assert_eq!(launch.quit_after_game_stop, lifecycle.then_some(true));
+    }
+    Ok(())
+}
+
+#[test]
+fn instance_settings_save_only_the_fields_edited_after_loading() -> Result<()> {
+    use crate::instances::config_overrides::InstanceAllSettings;
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Concurrent overrides", "", "1.21.1", "grass")?;
+    for (key, value) in [
+        ("OverrideMemory", "true"), ("MaxMemoryAlloc", "4096"),
+        ("OverrideJavaLocation", "true"), ("JavaPath", "auto-original"), ("AutomaticJava", "true"),
+        ("LogPrePostOutput", "true"),
+    ] {
+        write_config_value(&instance.path, key, value)?;
+    }
+    let baseline = InstanceAllSettings::read_from_instance(&instance)?;
+    write_config_value(&instance.path, "MaxMemoryAlloc", "8192")?;
+    write_config_value(&instance.path, "JavaPath", "auto-selected-during-edit")?;
+    let mut draft = baseline.clone();
+    draft.override_console = true;
+    draft.show_console = true;
+    draft.write_changes_to_instance(&baseline, &store, &instance)?;
+    let config = read_config(&instance.path)?;
+    assert!(config.enabled("ShowConsole") && config.enabled("LogPrePostOutput"));
+    assert!(config.enabled("AutomaticJava"));
+    assert_eq!(config.get("JavaPath").as_deref(), Some("auto-selected-during-edit"));
+    assert_eq!(instance.launch_overrides()?.max_mb, Some(8192));
+
+    let baseline = draft.clone();
+    draft.java.java_path = Some("manual-selection".into());
+    draft.write_changes_to_instance(&baseline, &store, &instance)?;
+    let config = read_config(&instance.path)?;
+    assert!(!config.enabled("AutomaticJava"));
+    assert_eq!(config.get("JavaPath").as_deref(), Some("manual-selection"));
+    assert_eq!(instance.launch_overrides()?.max_mb, Some(8192));
     Ok(())
 }
 

@@ -396,16 +396,6 @@ pub fn search_resources(
     search_typed_at(&client()?, &api_base(), project_type, query, sort, filters, offset)
 }
 
-#[cfg(test)]
-pub fn check_updates_by_hash(
-    hashes: &[String],
-    algorithm: &str,
-    loaders: &[String],
-    game_versions: &[String],
-) -> Result<HashMap<String, PackVersion>> {
-    check_updates_by_hash_cancellable(hashes, algorithm, loaders, game_versions, None)
-}
-
 pub(crate) fn check_updates_by_hash_cancellable(
     hashes: &[String],
     algorithm: &str,
@@ -447,6 +437,65 @@ pub(crate) fn check_updates_by_hash_cancellable(
         }
     }
     Ok(parsed)
+}
+
+pub(crate) fn find_downloads_by_hash(
+    hashes: &[String],
+    cancelled: Option<&AtomicBool>,
+) -> Result<HashMap<String, Vec<String>>> {
+    #[derive(Deserialize)]
+    struct VersionFiles {
+        #[serde(default)]
+        files: Vec<VersionFile>,
+    }
+    #[derive(Deserialize)]
+    struct VersionFile {
+        url: String,
+        hashes: PackHashes,
+    }
+
+    let versions: HashMap<String, VersionFiles> =
+        query_versions_by_hash(hashes, cancelled)?;
+    Ok(hashes.iter().filter_map(|hash| {
+        let version = versions.get(hash)?;
+        let matching = version.files.iter().filter_map(|file| {
+            file.hashes.sha512.as_deref().is_some_and(|value| value.eq_ignore_ascii_case(hash))
+                .then(|| file.url.clone())
+        }).collect();
+        Some((hash.clone(), matching))
+    }).collect())
+}
+
+fn query_versions_by_hash<T: DeserializeOwned>(
+    hashes: &[String],
+    cancelled: Option<&AtomicBool>,
+) -> Result<HashMap<String, T>> {
+    ensure!(
+        !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+        "Modrinth hash lookup cancelled"
+    );
+    let response = client()?
+        .post(format!("{}/version_files", api_base()))
+        .json(&json!({ "hashes": hashes, "algorithm": "sha512" }))
+        .send()
+        .map_err(reqwest::Error::without_url)
+        .context("Find Modrinth files by hash")?;
+    decode_pack_search_with_cancel(response, "Modrinth hash lookup", cancelled)
+}
+
+pub(crate) fn find_installed_versions_by_hash(
+    hashes: &[String],
+    cancelled: &AtomicBool,
+) -> Result<HashMap<String, PackVersion>> {
+    let mut response: HashMap<String, serde_json::Value> = query_versions_by_hash(hashes, Some(cancelled))?;
+    Ok(hashes.iter().filter_map(|hash| {
+        let mut record = response.remove(hash)?;
+        let files = record.get_mut("files")?.as_array_mut()?;
+        files.retain(|file| file["hashes"]["sha512"].as_str().is_some_and(|value| value.eq_ignore_ascii_case(hash)));
+        let version = serde_json::from_value::<PackVersion>(record).ok()?;
+        (validate_identifier(&version.id).is_ok() && validate_identifier(&version.project_id).is_ok())
+            .then_some((hash.clone(), version))
+    }).collect())
 }
 
 fn search_typed_at(
@@ -1466,6 +1515,43 @@ mod tests {
         assert!(!pack_categories()?.is_empty());
         let artwork = pack_icon(hit.icon_url.as_deref().unwrap())?;
         assert!(artwork.width() > 0 && artwork.height() > 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses Modrinth's public production API"]
+    fn live_modrinth_resource_catalogs_respect_game_version() -> Result<()> {
+        use crate::instances::resources::ResourceKind;
+
+        let game_version = "1.21.1";
+        for kind in [
+            ResourceKind::Mods,
+            ResourceKind::ResourcePacks,
+            ResourceKind::DataPacks,
+            ResourceKind::ShaderPacks,
+        ] {
+            let project_type = kind.modrinth_project_type();
+            let filters = PackFilters {
+                minecraft_versions: vec![game_version.to_owned()],
+                ..Default::default()
+            };
+            let categories = resource_categories(project_type)?;
+            // Modrinth's category catalog may omit a separate datapack list.
+            if kind != ResourceKind::DataPacks {
+                assert!(!categories.is_empty(), "{project_type}");
+            }
+            let result = search_resources(project_type, "", PackSort::Relevance, &filters, 0)?;
+            let hit = result.packs.first().with_context(|| {
+                format!("No {project_type} results for {game_version}")
+            })?;
+            assert_eq!(pack_details(&hit.id)?.id, hit.id);
+            let versions = pack_versions(&hit.id, &filters)?;
+            assert!(!versions.is_empty(), "{project_type} {}", hit.id);
+            assert!(versions.iter().all(|version| {
+                version.game_versions.iter().any(|game| game == game_version)
+                    && version.archive.size > 0
+            }));
+        }
         Ok(())
     }
 

@@ -549,6 +549,21 @@ pub fn parse_pw_toml(slug: &str, content: &str) -> PwTomlMetadata {
             _ => {}
         }
     }
+    if content.contains("x-prismlauncher-dependencies")
+        && let Ok(table) = content.parse::<toml_edit::DocumentMut>()
+        && let Some(dependencies) = table.get("x-prismlauncher-dependencies")
+    {
+        let parse = |table: &dyn toml_edit::TableLike| Some(PwTomlDependency {
+            addon_id: table.get("addonId")?.as_str()?.to_owned(),
+            dep_type: table.get("type")?.as_str()?.to_ascii_lowercase(),
+            version: table.get("version").and_then(toml_edit::Item::as_str).unwrap_or_default().to_owned(),
+        });
+        if let Some(tables) = dependencies.as_array_of_tables() {
+            meta.dependencies = tables.iter().filter_map(|table| parse(table)).collect();
+        } else if let Some(array) = dependencies.as_array() {
+            meta.dependencies = array.iter().filter_map(|value| parse(value.as_inline_table()?)).collect();
+        }
+    }
     meta
 }
 
@@ -586,6 +601,15 @@ pub fn serialize_pw_toml(meta: &PwTomlMetadata) -> String {
     }
     if meta.lock_update {
         out.push_str("x-prismlauncher-lock-update = true\n");
+    }
+
+    for dependency in &meta.dependencies {
+        out.push_str("\n[[x-prismlauncher-dependencies]]\n");
+        out.push_str(&format!("addonId = {}\n", escape_toml_str(&dependency.addon_id)));
+        out.push_str(&format!("type = {}\n", escape_toml_str(&dependency.dep_type)));
+        if !dependency.version.is_empty() {
+            out.push_str(&format!("version = {}\n", escape_toml_str(&dependency.version)));
+        }
     }
 
     out.push_str("\n[download]\n");
@@ -851,7 +875,7 @@ fn inspect_pack_archive(path: &Path, is_dir: bool) -> (String, String, Option<Ve
     (desc, format, icon, hard_linked)
 }
 
-const RESOURCE_CACHE_SCHEMA_VERSION: u32 = 2;
+const RESOURCE_CACHE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PackFileStamp {
@@ -986,6 +1010,10 @@ fn write_resource_disk_cache(path: &Path, snap: &ResourceCacheSnapshot) {
             let _ = tmp.persist(path);
         }
     }
+}
+
+pub(super) fn installed_resource_index(folder: &Path) -> HashMap<String, PwTomlMetadata> {
+    load_index_map_cached(folder, &[]).0
 }
 
 fn load_index_map_cached(
@@ -1807,15 +1835,24 @@ pub fn export_mod_list(
             out
         }
         ExportListFormat::Custom => {
+            static PLACEHOLDER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"\{(name|mod_id|url|version|authors|filename)\}")
+                    .expect("static mod list placeholder pattern")
+            });
             let mut out = String::new();
             for e in entries {
-                let line = opts
-                    .custom_template
-                    .replace("{name}", &e.name)
-                    .replace("{mod_id}", &e.internal_id)
-                    .replace("{url}", &e.effective_homepage())
-                    .replace("{version}", e.effective_version())
-                    .replace("{authors}", &e.authors.join(", "));
+                let url = e.effective_homepage();
+                let authors = e.authors.join(", ");
+                let line = PLACEHOLDER.replace_all(&opts.custom_template, |captures: &regex::Captures<'_>| {
+                    match &captures[1] {
+                        "name" => e.name.as_str(),
+                        "mod_id" => e.internal_id.as_str(),
+                        "url" => url.as_str(),
+                        "version" => e.effective_version(),
+                        "authors" => authors.as_str(),
+                        _ => e.file_name.as_str(),
+                    }
+                });
                 out.push_str(&line);
                 out.push('\n');
             }
@@ -1968,6 +2005,14 @@ mod resource_tests {
         assert!(export_mod_list(&refs, ExportListFormat::Json, &opts).contains("Faithful"));
         assert!(export_mod_list(&refs, ExportListFormat::Csv, &opts).contains("Name,"));
         assert!(export_mod_list(&refs, ExportListFormat::Custom, &opts).contains("Faithful"));
+        let mut entry = scanned_disabled[0].clone();
+        entry.name = "Mod named {filename}".to_owned();
+        let custom = ExportListOptions {
+            custom_template: "{name} - {filename} - {unknown}".to_owned(),
+            ..opts
+        };
+        assert_eq!(export_mod_list(&[&entry], ExportListFormat::Custom, &custom),
+            format!("Mod named {{filename}} - {} - {{unknown}}\n", entry.file_name));
 
         write_pw_toml(
             &packs_dir,

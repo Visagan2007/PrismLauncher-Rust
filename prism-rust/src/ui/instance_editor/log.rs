@@ -46,7 +46,6 @@ pub(super) fn log_level_colors(level: minecraft::LogLevel, ui: &Ui) -> (Option<C
     crate::ui::theme::ResolvedTheme::from_ctx(ui.ctx()).log_level_colors(level)
 }
 
-const LOG_FONT_SIZE: f32 = 12.0;
 const LOG_ROW_SPACING: f32 = 1.0;
 
 #[derive(Clone, Copy)]
@@ -196,6 +195,7 @@ impl LogSearch {
 }
 
 pub(super) struct LogViewOptions<'a> {
+    pub(super) font: &'a FontId,
     pub(super) height: f32,
     pub(super) wrap: bool,
     pub(super) color: bool,
@@ -207,7 +207,7 @@ pub(super) struct LogViewOptions<'a> {
 
 #[derive(Default)]
 pub(super) struct LogViewLayout {
-    layout_key: Option<(u64, f32, f32)>,
+    layout_key: Option<(u64, f32, f32, FontId)>,
     pub(super) search: LogSearch,
     row_tops: Vec<f32>,
     levels: Vec<minecraft::LogLevel>,
@@ -216,16 +216,16 @@ pub(super) struct LogViewLayout {
 }
 
 impl LogViewLayout {
-    fn measure(&mut self, ui: &Ui, lines: LogLines<'_>, revision: u64, wrap_width: f32) {
-        let key = (revision, wrap_width, ui.ctx().pixels_per_point());
-        if self.layout_key == Some(key) {
+    fn measure(&mut self, ui: &Ui, lines: LogLines<'_>, revision: u64, wrap_width: f32, font: &FontId) {
+        let key = (revision, wrap_width, ui.ctx().pixels_per_point(), font.clone());
+        if self.layout_key.as_ref() == Some(&key) {
             return;
         }
-        let retained = self.layout_key.and_then(|(prior_revision, prior_width, prior_scale)| {
-            if prior_width != wrap_width || prior_scale != key.2 {
+        let retained = self.layout_key.as_ref().and_then(|(prior_revision, prior_width, prior_scale, prior_font)| {
+            if *prior_width != wrap_width || *prior_scale != key.2 || prior_font != font {
                 return None;
             }
-            let added = revision.wrapping_sub(prior_revision) as usize;
+            let added = revision.wrapping_sub(*prior_revision) as usize;
             let retained = lines.len().checked_sub(added)?;
             (retained <= self.levels.len()).then_some(retained)
         }).unwrap_or(0);
@@ -254,7 +254,7 @@ impl LogViewLayout {
             for line in lines.iter().skip(retained) {
                 self.row_tops.push(bottom);
                 let job = egui::text::LayoutJob::simple(
-                    line.to_owned(), FontId::monospace(LOG_FONT_SIZE), Color32::WHITE, wrap_width,
+                    line.to_owned(), font.clone(), Color32::WHITE, wrap_width,
                 );
                 // Measure without retaining an offscreen galley for every line in a disk log.
                 let size = egui::epaint::text::layout(&mut fonts.fonts, Arc::new(job)).size();
@@ -282,7 +282,7 @@ impl LogViewLayout {
         } else {
             f32::INFINITY
         };
-        self.measure(ui, lines, revision, wrap_width);
+        self.measure(ui, lines, revision, wrap_width, options.font);
 
         let height = self.row_tops.last().copied().unwrap_or_default();
         let mut scroll = if options.wrap {
@@ -301,7 +301,7 @@ impl LogViewLayout {
         {
             let line = lines.get(found.row);
             let galley = ui.fonts(|fonts| {
-                fonts.layout(line.to_owned(), FontId::monospace(LOG_FONT_SIZE), Color32::WHITE, wrap_width)
+                fonts.layout(line.to_owned(), options.font.clone(), Color32::WHITE, wrap_width)
             });
             let cursor = egui::text::CCursor::new(line[..found.bytes.start].chars().count());
             let hit = galley.pos_from_cursor(&galley.from_ccursor(cursor));
@@ -338,7 +338,7 @@ impl LogViewLayout {
                 for (offset, &level) in self.levels[start..end].iter().enumerate() {
                     let row = start + offset;
                     render_log_line(
-                        ui, lines.get(row), level, options.color, wrap_width,
+                        ui, lines.get(row), level, options.color, wrap_width, options.font,
                         options.active_match.filter(|found| found.row == row).map(|found| found.bytes.clone()),
                     );
                 }
@@ -353,6 +353,7 @@ fn render_log_line(
     level: minecraft::LogLevel,
     color_lines: bool,
     wrap_width: f32,
+    font: &FontId,
     match_range: Option<std::ops::Range<usize>>,
 ) {
     let (bg, fg) = if color_lines {
@@ -363,7 +364,7 @@ fn render_log_line(
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_width;
     let normal_fmt = egui::TextFormat {
-        font_id: FontId::monospace(LOG_FONT_SIZE),
+        font_id: font.clone(),
         color: fg,
         background: bg.unwrap_or(Color32::TRANSPARENT),
         ..Default::default()
@@ -688,6 +689,7 @@ impl Launcher {
                     lines,
                     self.log_revision,
                     LogViewOptions {
+                        font: &crate::ui::appearance_preview::console_font_id(ui, &self.preferences.console_font, self.preferences.console_font_size as f32),
                         height: inner_h,
                         wrap: self.editor_log_wrap_lines,
                         color: self.editor_log_color_lines,
@@ -799,6 +801,7 @@ mod tests {
         }, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let rendered = view.show(ui, "wrapped_search", lines, 1, LogViewOptions {
+                    font: &FontId::monospace(12.0),
                     height: 110.0, wrap: true, color: true, follow: false, bottom: false,
                     active_match: hit.as_ref(), jump_to_match: true,
                 });
@@ -823,6 +826,22 @@ mod tests {
         assert_eq!(step_find_cursor(&mut cursor, 3, true), Some(2));
         assert_eq!(step_find_cursor(&mut cursor, 0, true), None);
         assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn resizing_the_console_font_invalidates_cached_log_measurements() {
+        let ctx = Context::default();
+        let entries = ["Minecraft log output".to_owned()];
+        let mut view = LogViewLayout::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let lines = LogLines { first: &entries, second: &[] };
+                view.measure(ui, lines, 1, 80.0, &FontId::monospace(8.0));
+                let small_height = view.row_tops[1];
+                view.measure(ui, lines, 1, 80.0, &FontId::monospace(16.0));
+                assert!(view.row_tops[1] > small_height);
+            });
+        });
     }
 
     #[test]

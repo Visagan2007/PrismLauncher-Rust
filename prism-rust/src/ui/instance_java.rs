@@ -9,7 +9,7 @@ impl LaunchSettings {
             .filter(|java| !java.trim().is_empty())
         {
             self.java = java.trim().to_owned();
-            self.java_search_root = None;
+            self.instance_java_override = true;
         }
         if let Some(args) = &overrides.jvm_args {
             self.jvm_args.clone_from(args);
@@ -77,7 +77,8 @@ mod tests {
         settings.java_search_root = Some("managed Java".into());
         settings.apply_java_overrides(&draft.launch_overrides());
         assert_eq!(settings.java, "local Java");
-        assert!(settings.java_search_root.is_none());
+        assert!(settings.instance_java_override);
+        assert!(settings.java_search_root.is_some());
         assert!(settings.ignore_java_compatibility);
         assert_eq!(settings.jvm_args, "");
         assert_eq!((settings.min_mb, settings.max_mb), (256, 1024));

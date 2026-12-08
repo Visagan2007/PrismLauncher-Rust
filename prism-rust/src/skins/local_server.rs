@@ -704,6 +704,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a JDK and the Minecraft Authlib 10 runtime classpath"]
+    fn minecraft_authlib_accepts_signed_local_skin_and_cape() -> Result<()> {
+        let classpath = std::env::var_os("PRISM_TEST_AUTHLIB_CLASSPATH")
+            .context("Set PRISM_TEST_AUTHLIB_CLASSPATH to the Authlib 10 runtime classpath")?;
+        let sandbox = tempfile::tempdir()?;
+        let source = sandbox.path().join("LocalSkinFixture.java");
+        let make_png = |height, color| -> Result<Vec<u8>> {
+            let image = image::RgbaImage::from_pixel(64, height, image::Rgba(color));
+            let mut buffer = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut buffer, image::ImageFormat::Png)?;
+            Ok(buffer.into_inner())
+        };
+        let skin_png = make_png(64, [100, 120, 140, 255])?;
+        let cape_png = make_png(32, [15, 25, 35, 255])?;
+        let skin = LaunchSkin {
+            skin_sha256: format!("{:x}", Sha256::digest(&skin_png)),
+            skin_png,
+            slim: true,
+            cape_sha256: Some(format!("{:x}", Sha256::digest(&cape_png))),
+            cape_png: Some(cape_png),
+        };
+        let server = LocalSkinServer::start_offline_only(
+            "FixturePlayer", "93a49099225d40209bca46ea6c095e18", &skin,
+        )?;
+        std::fs::write(&source, r#"
+import com.mojang.authlib.SignatureState;
+import com.mojang.authlib.services.MinecraftServicesDiscoveryService;
+import java.net.Proxy;
+import java.net.URI;
+import java.util.UUID;
+import javax.imageio.ImageIO;
+
+class LocalSkinFixture {
+    public static void main(String[] args) {
+        try {
+            var service = MinecraftServicesDiscoveryService.create(Proxy.NO_PROXY)
+                .createMinecraftSessionService();
+            var response = service.fetchProfile(UUID.fromString("93a49099-225d-4020-9bca-46ea6c095e18"), true);
+            var textures = service.getTextures(response.profile());
+            if (textures.signatureState() != SignatureState.SIGNED) throw new AssertionError(textures);
+            if (!"slim".equals(textures.skin().getMetadata("model"))) throw new AssertionError(textures);
+            var skin = ImageIO.read(URI.create(textures.skin().getUrl()).toURL());
+            var cape = ImageIO.read(URI.create(textures.cape().getUrl()).toURL());
+            if (skin.getHeight() != 64 || cape.getHeight() != 32) throw new AssertionError("Bad texture sizes");
+        } catch (Throwable failure) {
+            failure.printStackTrace();
+            System.exit(1);
+        }
+        System.exit(0);
+    }
+}
+"#)?;
+        let output = std::process::Command::new("java")
+            .current_dir(sandbox.path())
+            .arg(format!("-Dminecraft.api.discovery.host={}", server.discovery_url()))
+            .arg("--class-path").arg(classpath).arg(source)
+            .output().context("Run the Authlib Java fixture")?;
+        ensure!(output.status.success(), "Authlib fixture failed: {}", String::from_utf8_lossy(&output.stderr));
+        Ok(())
+    }
+
+    #[test]
     fn pure_rust_rsa_signs_profile_and_serves_discovery_keys_and_textures() -> Result<()> {
         let png = vec![137u8, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3];
         let cape = vec![137u8, 80, 78, 71, 13, 10, 26, 10, 9, 8, 7];

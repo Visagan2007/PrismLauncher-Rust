@@ -1699,32 +1699,26 @@ fn install_assets_with_resource_base_and_progress(
         )?;
     }
     check_cancelled(cancelled)?;
-    let virtual_path = index
-        .virtual_assets
-        .then(|| assets.join("virtual").join(id));
-    let resources = index.map_to_resources.then(|| game_dir.join("resources"));
-    if virtual_path.is_some() || resources.is_some() {
+    let target = if index.virtual_assets {
+        Some(assets.join("virtual").join(id))
+    } else if index.map_to_resources {
+        Some(game_dir.join("resources"))
+    } else {
+        None
+    };
+    if let Some(root) = &target {
         for (name, object) in &index.objects {
             check_cancelled(cancelled)?;
             check_hash(&object.hash)?;
-            let relative = relative(name)?;
-            let source = objects.join(&object.hash[..2]).join(&object.hash);
-            if let Some(root) = &virtual_path {
-                let path = root.join(&relative);
-                if !has_size(&path, object.size) {
-                    copy_asset(&source, &path, false)?;
-                }
-            }
-            if let Some(root) = &resources {
-                let path = root.join(&relative);
-                if !path.exists() {
-                    copy_asset(&source, &path, true)?;
-                }
+            let path = root.join(relative(name)?);
+            if !path.exists() {
+                let source = objects.join(&object.hash[..2]).join(&object.hash);
+                copy_asset_if_missing(&source, &path)?;
             }
         }
     }
     check_cancelled(cancelled)?;
-    Ok(virtual_path.or(resources))
+    Ok(target)
 }
 
 /// Whether `path` is a regular file of exactly `size` bytes.
@@ -1763,19 +1757,15 @@ pub(super) fn install_asset_object(
     )
 }
 
-fn copy_asset(source: &Path, path: &Path, preserve: bool) -> Result<()> {
+fn copy_asset_if_missing(source: &Path, path: &Path) -> Result<()> {
     let parent = path.parent().context("Asset path has no parent")?;
     fs::create_dir_all(parent)?;
     let mut file = NamedTempFile::new_in(parent)?;
     io::copy(&mut File::open(source)?, &mut file)?;
-    if preserve {
-        match file.persist_noclobber(path) {
-            Ok(_) => {}
-            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err.into()),
-        }
-    } else {
-        file.persist(path)?;
+    match file.persist_noclobber(path) {
+        Ok(_) => {}
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err.into()),
     }
     Ok(())
 }
@@ -2086,6 +2076,65 @@ mod tests {
     }
 
     #[test]
+    fn reconstructs_legacy_assets_at_the_upstream_destination_without_replacing_existing_files() -> Result<()> {
+        for (virtual_assets, map_to_resources) in [(true, true), (true, false), (false, true)] {
+            let root = tempfile::tempdir()?;
+            let assets = root.path().join("assets");
+            let game_dir = root.path().join("game");
+            let virtual_root = assets.join("virtual/legacy");
+            let resources = game_dir.join("resources");
+            let expected = if virtual_assets { &virtual_root } else { &resources };
+            let other = if virtual_assets { &resources } else { &virtual_root };
+
+            let bytes = b"original object";
+            let hash = format!("{:x}", Sha1::digest(bytes));
+            let object_path = assets.join("objects").join(&hash[..2]).join(&hash);
+            fs::create_dir_all(object_path.parent().unwrap())?;
+            fs::write(&object_path, bytes)?;
+            let index = serde_json::to_vec(&serde_json::json!({
+                "virtual": virtual_assets,
+                "map_to_resources": map_to_resources,
+                "objects": {
+                    "sound/custom.ogg": { "hash": hash, "size": bytes.len() },
+                    "sound/missing.ogg": { "hash": hash, "size": bytes.len() }
+                }
+            }))?;
+            fs::create_dir_all(assets.join("indexes"))?;
+            fs::write(assets.join("indexes/legacy.json"), &index)?;
+            fs::create_dir_all(expected.join("sound"))?;
+            let custom_asset = root.path().join("custom.ogg");
+            fs::write(&custom_asset, "custom")?;
+            fs::hard_link(&custom_asset, expected.join("sound/custom.ogg"))?;
+            fs::write(expected.join("unindexed.txt"), "leave alone")?;
+            let source = AssetIndexDownload {
+                id: "legacy".into(),
+                file: Download {
+                    sha1: format!("{:x}", Sha1::digest(&index)),
+                    size: index.len() as u64,
+                    url: String::new(),
+                },
+            };
+            let client = crate::system::http::direct_test_client(Duration::from_secs(2));
+            let cancelled = AtomicBool::new(true);
+            let install = || install_assets_with_resource_base_and_progress(
+                &client, &source, &assets, &game_dir, &cancelled, 1, |_, _| {},
+                None, DEFAULT_RESOURCE_BASE, 0,
+            );
+            assert!(install().is_err());
+            assert!(!expected.join("sound/missing.ogg").exists());
+            cancelled.store(false, Ordering::Relaxed);
+            assert_eq!(install()?.as_deref(), Some(expected.as_path()));
+            assert_eq!(fs::read(expected.join("sound/custom.ogg"))?, b"custom");
+            assert_eq!(fs::read(custom_asset)?, b"custom");
+            assert_eq!(fs::read(expected.join("sound/missing.ogg"))?, bytes);
+            assert_eq!(fs::read(expected.join("unindexed.txt"))?, b"leave alone");
+            assert!(!other.exists());
+            assert_eq!(fs::read(&object_path)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn install_assets_with_progress_uses_single_retry_layer_and_reports_source() -> Result<()> {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
@@ -2110,6 +2159,7 @@ mod tests {
         let asset2 = b"asset-two-body";
         let hash2 = format!("{:x}", Sha1::digest(asset2));
         let fail_hash = "deadbeef".repeat(5);
+        let failed_object = assets_dir.join("objects").join(&fail_hash[..2]).join(&fail_hash);
 
         let index_ok_json = serde_json::to_vec(&serde_json::json!({
             "objects": {
@@ -2164,8 +2214,12 @@ mod tests {
                 } else if req_line.contains(&hash2_srv) {
                     send_bytes(&mut stream, "200 OK", asset2);
                 } else if req_line.contains(&fail_hash) {
-                    fail_hits_s.fetch_add(1, Ordering::Relaxed);
-                    send_bytes(&mut stream, "502 Bad Gateway", b"");
+                    let hit = fail_hits_s.fetch_add(1, Ordering::Relaxed);
+                    if hit == 0 {
+                        send_bytes(&mut stream, "200 OK", b"invalid hash");
+                    } else {
+                        send_bytes(&mut stream, "502 Bad Gateway", b"");
+                    }
                 } else {
                     send_bytes(&mut stream, "404 Not Found", b"");
                 }
@@ -2184,6 +2238,9 @@ mod tests {
                 url: format!("http://{addr}/index-ok.json"),
             },
         };
+        fs::create_dir_all(assets_dir.join("indexes"))?;
+        let stale_index = assets_dir.join("indexes/test-ok.json");
+        fs::write(&stale_index, vec![b' '; index_ok_json.len()])?;
         let progress_ok = TaskProgress::noop();
         let seen_callbacks = std::sync::Mutex::new(Vec::new());
         install_assets_with_resource_base_and_progress(
@@ -2198,6 +2255,7 @@ mod tests {
             &base_url,
             2,
         )?;
+        assert_eq!(fs::read(&stale_index)?, index_ok_json);
         let snap_ok = progress_ok.snapshot();
         assert!(snap_ok.is_multi_step);
         assert_eq!(snap_ok.status, "Getting the asset files from 127.0.0.1...");
@@ -2261,6 +2319,8 @@ mod tests {
         ui_thread.join().unwrap();
         server.join().unwrap();
         assert!(err.to_string().contains("502") || err.to_string().contains("failed"));
+        assert!(!failed_object.exists());
+        assert_eq!(fs::read(&cached_path)?, cached_asset);
         assert_eq!(
             fail_hits.load(Ordering::Relaxed),
             3,

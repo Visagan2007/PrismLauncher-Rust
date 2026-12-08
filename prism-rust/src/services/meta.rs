@@ -1,8 +1,47 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use std::{fs, io, path::Path};
 
 const META_RESPONSE_LIMIT: u64 = 32 * 1024 * 1024;
 pub const PRISM_META_BASE: &str = "https://meta.prismlauncher.org/v1/";
+
+pub(crate) fn clear_download_cache(root: &Path) -> Result<()> {
+    let root = root.canonicalize().context("Open launcher data folder")?;
+    let mut failures = Vec::new();
+    for relative in ["assets/indexes", "libraries", "mods/minecraftforge/libs", "cache", "translations", "meta"] {
+        let path = root.join(relative);
+        let result = (|| -> Result<()> {
+            let folder = match path.canonicalize() {
+                Ok(folder) => folder,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            let same_path = folder == path
+                || (cfg!(windows)
+                    && folder.components().count() == path.components().count()
+                    && folder.components().zip(path.components()).all(|(a, b)| {
+                        a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+                    }));
+            ensure!(same_path, "Cache folder is linked to {}", folder.display());
+            for entry in fs::read_dir(&folder)? {
+                let entry = entry?;
+                let item = entry.path();
+                if item.is_dir() {
+                    fs::remove_dir_all(&item)
+                } else {
+                    fs::remove_file(&item)
+                }
+                .with_context(|| format!("Remove {}", item.display()))?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            failures.push(format!("{relative}: {error:#}"));
+        }
+    }
+    ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MetaRequirement {
@@ -59,6 +98,8 @@ pub struct MetaLibrary {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MetaComponent {
+    #[serde(rename = "+traits", default)]
+    pub traits: Vec<String>,
     #[serde(rename = "formatVersion", default)]
     pub format_version: u32,
     pub name: String,

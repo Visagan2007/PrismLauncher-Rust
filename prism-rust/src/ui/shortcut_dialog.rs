@@ -98,7 +98,7 @@ fn with_shortcut_extension(path: PathBuf) -> PathBuf {
 pub(super) fn save_icon(root: &Path, icons_folder: &Path, key: &str) -> Result<Option<PathBuf>> {
     let (extension, format) = if cfg!(windows) {
         ("ico", image::ImageFormat::Ico)
-    } else if cfg!(target_os = "linux") {
+    } else if cfg!(any(target_os = "linux", target_os = "macos")) {
         ("png", image::ImageFormat::Png)
     } else {
         return Ok(None);
@@ -120,7 +120,7 @@ pub(super) fn save_icon(root: &Path, icons_folder: &Path, key: &str) -> Result<O
                 custom_icons::find_icon(&legacy, key)
             }
         });
-    let side = 64;
+    let side = if cfg!(target_os = "macos") { 256 } else { 64 };
     let raster = if let Some(image) = imported
         .as_deref()
         .and_then(|path| custom_icons::load_image(path).ok())

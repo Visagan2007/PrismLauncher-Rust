@@ -122,11 +122,7 @@ pub(in crate::ui) fn check_memory_pressure(
     allocated_mib: u32,
     available_mib: Option<u64>,
     total_mib: Option<u64>,
-    warn_low_memory: bool,
 ) -> Option<MemoryPressureKind> {
-    if !warn_low_memory {
-        return None;
-    }
     let free_mib = available_mib.filter(|&avail| avail > 0)?;
     if f64::from(allocated_mib) * 0.7 > free_mib as f64 {
         Some(MemoryPressureKind::LowFreeMemory {
@@ -154,6 +150,8 @@ pub(super) struct PendingLaunch {
 #[derive(Clone, Debug)]
 struct ActiveLaunchSession {
     instance_id: String,
+    worker_instance_id: String,
+    instance_uuid: Option<uuid::Uuid>,
     account_key: Option<String>,
     started_at: Option<Instant>,
     close_after_launch: bool,
@@ -165,8 +163,51 @@ struct ActiveLaunchSession {
     minimized_by_launch: bool,
 }
 
+const BUG_REPORT_LINK: (&str, &str) = (
+    "PRISM_BUG_TRACKER_URL", "https://github.com/PrismLauncher/PrismLauncher/issues",
+);
+const COMMUNITY_LINKS: [(&str, &str, &str, &str); 3] = [
+    ("PRISM_MATRIX_URL", "https://matrix.to/#/#prismlauncher:matrix.org", "matrix", "Matrix Space"),
+    ("PRISM_DISCORD_URL", "https://discord.gg/prismlauncher", "discord", "Discord Guild"),
+    ("PRISM_SUBREDDIT_URL", "https://www.reddit.com/r/PrismLauncher", "reddit-alien", "Reddit"),
+];
+
 const TOOLBAR_POP_DURATION_SECS: f32 = 0.19;
 const TOOLBAR_SETTLE_DURATION_SECS: f32 = 0.22;
+
+struct InstanceDrag(String);
+
+fn grid_move(
+    rows: &[&[usize]],
+    current: Option<usize>,
+    preferred_column: &mut Option<usize>,
+    key: egui::Key,
+) -> Option<usize> {
+    use egui::Key;
+    let Some((row, column)) = current.and_then(|current| rows.iter().enumerate().find_map(|(row, entries)| {
+        entries.iter().position(|index| *index == current).map(|column| (row, column))
+    })) else {
+        *preferred_column = None;
+        return rows.first().and_then(|row| row.first()).copied();
+    };
+    if matches!(key, Key::ArrowUp | Key::ArrowDown) {
+        let next = row.checked_add_signed(if key == Key::ArrowUp { -1 } else { 1 })?;
+        let entries = rows.get(next)?;
+        let preferred = *preferred_column.get_or_insert(column);
+        return entries.get(preferred.min(entries.len() - 1)).copied();
+    }
+    let (row, column) = match key {
+        Key::Home => (row, 0),
+        Key::End => (row, rows[row].len() - 1),
+        Key::ArrowLeft if column > 0 => (row, column - 1),
+        Key::ArrowLeft if row > 0 => (row - 1, rows[row - 1].len() - 1),
+        Key::ArrowRight if column + 1 < rows[row].len() => (row, column + 1),
+        Key::ArrowRight if row + 1 < rows.len() => (row + 1, 0),
+        _ => return None,
+    };
+    *preferred_column = Some(column);
+    rows[row].get(column).copied()
+}
 
 #[derive(Clone, Copy, Debug)]
 struct ToolbarDropTarget {
@@ -207,11 +248,17 @@ pub struct Launcher {
     store: Store,
     local_peer: Option<LocalPeer>,
     artwork: Artwork,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    screenshot_clipboard: Option<arboard::Clipboard>,
     theme_registry: theme::ThemeRegistry,
     active_theme: theme::ResolvedTheme,
     konami: theme::rainbow::Konami,
     #[cfg(target_os = "macos")]
     native_menu: Option<NativeMenu>,
+    #[cfg(not(target_os = "macos"))]
+    menu_alt_held: bool,
+    #[cfg(not(target_os = "macos"))]
+    temporary_menu_bar: bool,
     instances: Vec<Instance>,
     accounts: Vec<Account>,
     pub(in crate::ui) account_states: HashMap<String, AccountRuntimeState>,
@@ -219,6 +266,12 @@ pub struct Launcher {
     collapsed: HashSet<String>,
     group_icons: HashMap<String, String>,
     selected: Option<String>,
+    instance_uuids: HashMap<String, uuid::Uuid>,
+    instance_listing_stamp: Option<u64>,
+    next_instance_listing_check: Option<Instant>,
+    checking_instance_listing: bool,
+    grid_preferred_column: Option<usize>,
+    grid_focus_scroll: Option<String>,
     preferences: Preferences,
     versions: Vec<Version>,
     versions_loading: bool,
@@ -226,6 +279,7 @@ pub struct Launcher {
     modpack_install: Option<PackInstall>,
     queued_imports: VecDeque<ArchiveInput>,
     setup_wizard: Option<SetupWizardState>,
+    standalone_exit: Option<Arc<std::sync::atomic::AtomicI32>>,
     pending_startup_launch: Option<commandline::LaunchIntent>,
     pending_instance_editor: Option<String>,
     version_error: Option<String>,
@@ -287,6 +341,7 @@ pub struct Launcher {
     settings_initial_pastebin: Option<String>,
     selected_account_idx: Option<usize>,
     offline_name_input: String,
+    offline_name_allow_invalid: bool,
     show_offline_account_input: bool,
     pub(in crate::ui) msa_login: Option<msa_login_dialog::MsaLoginDialog>,
     pub(in crate::ui) launch_refresh_wait: Option<PendingRefreshLaunch>,
@@ -301,7 +356,7 @@ pub struct Launcher {
     managed_java_install: ManagedJavaInstall,
     settings_backup: Option<Preferences>,
     new_instance_draft: Option<Box<NewForm>>,
-    latest_news: Option<crate::news::NewsItem>,
+    news_articles: Vec<crate::news::NewsItem>,
     news_failed: bool,
     news_loading: bool,
     news_checked: bool,
@@ -327,7 +382,6 @@ impl Launcher {
 
     pub(crate) fn new_with_context(ctx: &Context, store: Store) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self::configure_fonts(ctx);
         let theme_registry = theme::ThemeRegistry::default();
         let initial_os_dark = ctx
             .system_theme()
@@ -341,11 +395,17 @@ impl Launcher {
             preferences: Preferences::default(),
             local_peer: None,
             artwork: Artwork::new(ctx),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            screenshot_clipboard: None,
             theme_registry,
             active_theme: initial_theme,
             konami: theme::rainbow::Konami::default(),
             #[cfg(target_os = "macos")]
             native_menu: None,
+            #[cfg(not(target_os = "macos"))]
+            menu_alt_held: false,
+            #[cfg(not(target_os = "macos"))]
+            temporary_menu_bar: false,
             instances: Vec::new(),
             accounts: Vec::new(),
             account_states: HashMap::new(),
@@ -353,12 +413,19 @@ impl Launcher {
             collapsed: HashSet::new(),
             group_icons: HashMap::new(),
             selected: None,
+            instance_uuids: HashMap::new(),
+            instance_listing_stamp: None,
+            next_instance_listing_check: None,
+            checking_instance_listing: false,
+            grid_preferred_column: None,
+            grid_focus_scroll: None,
             versions: Vec::new(),
             versions_loading: false,
             world_join_support: HashMap::new(),
             modpack_install: None,
             queued_imports: VecDeque::new(),
             setup_wizard: None,
+            standalone_exit: None,
             pending_startup_launch: None,
             pending_instance_editor: None,
             version_error: None,
@@ -420,6 +487,7 @@ impl Launcher {
             settings_initial_pastebin: None,
             selected_account_idx: None,
             offline_name_input: String::new(),
+            offline_name_allow_invalid: false,
             show_offline_account_input: false,
             msa_login: None,
             launch_refresh_wait: None,
@@ -434,7 +502,7 @@ impl Launcher {
             managed_java_install: ManagedJavaInstall::default(),
             settings_backup: None,
             new_instance_draft: None,
-            latest_news: None,
+            news_articles: Vec::new(),
             news_failed: false,
             news_loading: false,
             news_checked: false,
@@ -448,18 +516,26 @@ impl Launcher {
             rx,
         };
         let has_saved_prefs = Preferences::file_path(&launcher.store.root).exists();
+        let mut migrated_window_size = false;
         match Preferences::read(&launcher.store.root) {
             Ok(mut preferences) => {
                 preferences.normalize_appearance();
-                let migrated = preferences.apply_default_window_size(
+                migrated_window_size = preferences.apply_default_window_size(
                     crate::system::display::primary_display_resolution(),
                 );
-                if has_saved_prefs && migrated {
-                    let _ = preferences.write(&launcher.store.root);
-                }
                 launcher.preferences = preferences;
             }
             Err(error) => launcher.show_error(error),
+        }
+        let displayed_instances = launcher.configured_folder(&launcher.preferences.instances_folder, "instances");
+        if !displayed_instances.canonicalize().is_ok_and(|path| path == launcher.store.instances_dir()) {
+            let path = launcher.store.instances_dir();
+            let display = path.strip_prefix(&launcher.store.root).unwrap_or(path);
+            launcher.preferences.instances_folder = crate::instances::components::strip_windows_verbatim(display.to_path_buf())
+                .to_string_lossy().into_owned();
+        }
+        if has_saved_prefs && migrated_window_size {
+            let _ = launcher.preferences.write(&launcher.store.root);
         }
         launcher.reload_theme_registry();
         launcher.apply_icons_folder();
@@ -483,10 +559,13 @@ impl Launcher {
         launcher
     }
 
-    fn configure_fonts(ctx: &Context) {
+    fn configure_fonts(ctx: &Context, console_font: &str) {
+        let id = egui::Id::new("configured_console_font");
+        if ctx.data(|data| data.get_temp::<String>(id)).as_deref() == Some(console_font) {
+            return;
+        }
         let mut defs = egui::FontDefinitions::default();
         let fallback_fonts = load_system_cjk_fonts();
-        let changed = !fallback_fonts.is_empty();
         for (name, data) in fallback_fonts {
             defs.font_data.insert(
                 name.to_owned(),
@@ -500,10 +579,10 @@ impl Launcher {
             }
         }
         #[cfg(windows)]
-        let changed = add_windows_ui_fonts(&mut defs) || changed;
-        if changed {
-            ctx.set_fonts(defs);
-        }
+        add_windows_ui_fonts(&mut defs);
+        appearance_preview::add_console_font(&mut defs, console_font);
+        ctx.data_mut(|data| data.insert_temp(id, console_font.to_owned()));
+        ctx.set_fonts(defs);
     }
 
     fn apply_layout_style(resolved: &theme::ResolvedTheme, style: &mut egui::Style) {
@@ -574,6 +653,7 @@ impl Launcher {
     }
 
     fn apply_theme(&mut self, ctx: &Context) {
+        Self::configure_fonts(ctx, &self.preferences.console_font);
         let os_dark = self.os_dark_mode(ctx);
         let resolved = self.theme_registry.resolve(&self.preferences.theme_name, os_dark);
         let adaptive = Self::is_os_adaptive_theme(&resolved.id);
@@ -822,9 +902,66 @@ impl Launcher {
         match self.store.list_with_group_visibility() {
             Ok(crate::instances::InstanceListing {
                 mut instances,
+                instance_uuids,
                 collapsed_groups: collapsed,
                 group_icons: icons,
             }) => {
+                let mut current_ids = HashMap::new();
+                for (index, instance) in instances.iter().enumerate() {
+                    if let Some(uuid) = instance_uuids.get(&instance.id) {
+                        current_ids.entry(*uuid).and_modify(|entry| *entry = None).or_insert(Some(index));
+                    }
+                }
+                let mut moves = Vec::new();
+                let visible_ids: HashSet<_> = instances.iter().map(|instance| instance.id.clone()).collect();
+                for (prior_id, uuid) in &self.instance_uuids {
+                    if visible_ids.contains(prior_id) {
+                        continue;
+                    }
+                    if let Some(Some(index)) = current_ids.get(uuid)
+                        && !self.instance_uuids.contains_key(&instances[*index].id)
+                    {
+                        moves.push((prior_id.clone(), *index, *uuid));
+                    }
+                }
+                if let Some(launch) = &self.active_launch
+                    && !visible_ids.contains(&launch.instance_id)
+                    && !moves.iter().any(|(id, ..)| id == &launch.instance_id)
+                    && let Some(uuid) = launch.instance_uuid
+                    && let Some(Some(index)) = current_ids.get(&uuid)
+                {
+                    moves.push((launch.instance_id.clone(), *index, uuid));
+                }
+
+                let mut new_selection = None;
+                let mut persist = false;
+                for (previous, index, uuid) in moves {
+                    let moved = &mut instances[index];
+                    match self.store.move_external_group_membership(&previous, moved, uuid) {
+                        Ok(Some(group)) => moved.group = group,
+                        Ok(None) => {}
+                        Err(error) => log::warn!(target: "launcher::instances", "Could not update the group for {}: {error:#}", moved.name),
+                    }
+                    if self.selected.as_deref() == Some(previous.as_str()) {
+                        new_selection = Some(moved.id.clone());
+                    }
+                    persist |= self.rebind_instance_folder(&previous, moved);
+                }
+
+                let previous_uuids = std::mem::replace(&mut self.instance_uuids, instance_uuids);
+                let identities = &self.instance_uuids;
+                let replaced = |id: &str| previous_uuids.get(id)
+                    .is_some_and(|uuid| identities.get(id) != Some(uuid));
+                let editor_replaced = matches!(&self.dialog, Some(Dialog::Edit(instance, ..)) if replaced(&instance.id));
+                if self.edit_return.as_ref().is_some_and(|(id, _)| replaced(id)) {
+                    self.edit_return = None;
+                }
+                let selected_replaced = self.selected.as_ref().is_some_and(|id| replaced(id));
+                self.instance_badges.retain(|id, _| visible_ids.contains(id) && !replaced(id));
+                if editor_replaced {
+                    self.dialog = None;
+                    self.clear_editor_state();
+                }
                 let preferences = self.settings_backup.as_ref().unwrap_or(&self.preferences);
                 match preferences.instance_sorting.as_str() {
                     "By last launched" => {
@@ -840,42 +977,128 @@ impl Launcher {
                     }
                     _ => {}
                 }
-                if !self.instance_badges.is_empty() {
-                    let current: HashSet<_> =
-                        instances.iter().map(|instance| instance.id.as_str()).collect();
-                    self.instance_badges
-                        .retain(|id, _| current.contains(id.as_str()));
-                }
                 self.instances = instances;
                 self.collapsed = collapsed;
                 self.group_icons = icons;
-                if self.selected_instance().is_none() {
-                    self.selected = self.instances.first().map(|instance| instance.id.clone());
+                if let Some(id) = new_selection {
+                    self.select(id);
+                } else if self.selected.is_some() && (selected_replaced || self.selected_instance().is_none()) {
+                    self.selected = None;
+                    self.inline_rename = None;
+                    self.preferences.last_instance.clear();
+                    if let Some(backup) = &mut self.settings_backup {
+                        backup.last_instance.clear();
+                    }
+                    self.last_instance_dirty = Some(Instant::now());
+                }
+                if persist {
+                    self.save_instance_folder_preferences();
                 }
             }
             Err(error) => self.show_error(error),
         }
     }
 
+    fn rebind_instance_folder(&mut self, old: &str, new: &Instance) -> bool {
+        let update_preferences = |preferences: &mut Preferences| {
+            let renamed_last = preferences.last_instance == old;
+            if renamed_last {
+                preferences.last_instance.clone_from(&new.id);
+            }
+            let commands = preferences.applied_instance_commands.remove(old);
+            let moved_commands = commands.is_some();
+            if let Some(commands) = commands {
+                preferences.applied_instance_commands.insert(new.id.clone(), commands);
+            }
+            renamed_last || moved_commands
+        };
+        let mut persist = update_preferences(&mut self.preferences);
+        if let Some(backup) = &mut self.settings_backup {
+            persist |= update_preferences(backup);
+        }
+        if let Some(badge) = self.instance_badges.remove(old) {
+            self.instance_badges.insert(new.id.clone(), badge);
+        }
+        for id in [
+            &mut self.log_instance,
+            &mut self.selected_editor,
+            &mut self.active_launch_progress_instance,
+            &mut self.pending_instance_editor,
+        ] {
+            if id.as_deref() == Some(old) {
+                *id = Some(new.id.clone());
+            }
+        }
+        if let Some((id, _)) = &mut self.edit_return && id == old {
+            id.clone_from(&new.id);
+        }
+        if let Some(launch) = &mut self.active_launch && launch.instance_id == old {
+            launch.instance_id.clone_from(&new.id);
+            if launch.started_at.is_some() {
+                self.instance_badges.insert(new.id.clone(), TileBadge::Running);
+            }
+        }
+        if let Some(instance) = &mut self.restart_queued && instance.id == old {
+            instance.clone_from(new);
+        }
+        if let Some(wait) = &mut self.launch_refresh_wait && wait.instance.id == old {
+            wait.instance.clone_from(new);
+        }
+        if let Some(Dialog::Edit(instance, ..)) = &mut self.dialog && instance.id == old {
+            instance.clone_from(new);
+            self.editor_page_state.settings_page.instance_moved(old, new);
+            self.editor_page_state.servers_page.instance_moved(old, new);
+            self.resource_browser = None;
+            self.resource_update_dialog = None;
+        }
+        persist
+    }
+
+    fn current_launch_id(&self, worker_id: String) -> String {
+        if let Some(launch) = &self.active_launch && launch.worker_instance_id == worker_id {
+            launch.instance_id.clone()
+        } else {
+            worker_id
+        }
+    }
+
+    fn save_instance_folder_preferences(&mut self) {
+        if let Some(backup) = &self.settings_backup {
+            if let Err(error) = backup.write(&self.store.root) {
+                self.show_error(error.context("Saving the renamed instance folder"));
+            }
+        } else {
+            self.save_preferences();
+        }
+    }
+
+    fn launch_matches_profile(&self, id: &str) -> bool {
+        self.active_launch.as_ref()
+            .filter(|launch| launch.instance_id == id)
+            .and_then(|launch| launch.instance_uuid)
+            .is_none_or(|uuid| self.instance_uuids.get(id) == Some(&uuid))
+    }
+
     fn load_accounts(&mut self) {
-        match auth::load_accounts_with_active(&self.store.root) {
-            Ok((mut accounts, imported_active)) => {
-                let order: HashMap<_, _> = self
-                    .preferences
-                    .account_order
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, key)| (key.as_str(), idx))
-                    .collect();
-                accounts.sort_by_key(|account| {
-                    order
-                        .get(account.account_key())
-                        .or_else(|| {
-                            (!account.uuid.is_empty()).then(|| order.get(account.uuid.as_str())).flatten()
-                        })
-                        .copied()
-                        .unwrap_or(usize::MAX)
-                });
+        match auth::load_account_store(&self.store.root) {
+            Ok(auth::AccountStore { entries: mut accounts, active, legacy }) => {
+                if legacy {
+                    accounts.sort_by_key(|account| {
+                        self.preferences.account_order.iter().position(|key| account.matches_key(key)).unwrap_or(usize::MAX)
+                    });
+                }
+                let legacy_active = legacy.then(|| self.preferences.active_account.clone());
+                let selected_default = legacy_active.as_ref().or(active.as_ref());
+                self.preferences.active_account = selected_default
+                    .and_then(|key| accounts.iter().find(|account| account.matches_key(key)))
+                    .map(|account| account.account_key().to_owned())
+                    .unwrap_or_default();
+                self.preferences.account_order = accounts.iter()
+                    .map(|account| account.account_key().to_owned()).collect();
+                if let Some(backup) = &mut self.settings_backup {
+                    backup.active_account.clone_from(&self.preferences.active_account);
+                    backup.account_order.clone_from(&self.preferences.account_order);
+                }
                 let selected_key = self
                     .selected_account_idx
                     .and_then(|idx| self.accounts.get(idx))
@@ -902,23 +1125,8 @@ impl Launcher {
                             in_use: false,
                         });
                 }
-                if self.preferences.active_account.trim().is_empty()
-                    && let Some(active) = imported_active
-                    && let Some(matched) = self.accounts.iter().find(|account| account.matches_key(&active))
-                {
-                    self.set_active_account(matched.account_key().to_owned());
-                } else if !self.preferences.active_account.is_empty()
-                    && !self
-                        .accounts
-                        .iter()
-                        .any(|account| account.matches_key(&self.preferences.active_account))
-                {
-                    let key = self
-                        .accounts
-                        .first()
-                        .map(|account| account.account_key().to_owned())
-                        .unwrap_or_default();
-                    self.set_active_account(key);
+                if legacy {
+                    self.save_account_preferences();
                 }
             }
             Err(error) => self.show_error(error),
@@ -939,6 +1147,12 @@ impl Launcher {
         self.account_states
             .get(account.account_key())
             .is_some_and(|state| state.in_use)
+    }
+
+    fn has_minecraft_owner(&self) -> bool {
+        self.accounts.iter().any(|account| {
+            account.owns_minecraft() && !self.account_runtime_state(account).is_warning()
+        })
     }
 
     fn set_active_account(&mut self, uuid: String) {
@@ -965,6 +1179,15 @@ impl Launcher {
     }
 
     fn save_account_preferences(&mut self) {
+        let result = auth::save_account_selection(
+            &self.store.root,
+            &self.preferences.active_account,
+            &self.preferences.account_order,
+        );
+        if let Err(error) = result {
+            self.show_error(error.context("Saving the account order and default"));
+            return;
+        }
         if let Some(backup) = &mut self.settings_backup {
             backup.active_account.clone_from(&self.preferences.active_account);
             backup.account_order.clone_from(&self.preferences.account_order);
@@ -1024,6 +1247,7 @@ impl Launcher {
     fn clear_settings_ui_state(&mut self) {
         self.show_offline_account_input = false;
         self.offline_name_input.clear();
+        self.offline_name_allow_invalid = false;
         self.selected_additional_inst_dir = None;
         self.selected_env_var_idx = None;
         self.selected_world_tool_idx = None;
@@ -1115,8 +1339,28 @@ impl Launcher {
     fn launch_demo(&mut self, instance: Instance) {
         if self.launcher_cancel.is_none() && minecraft::supports_demo(&instance.version) {
             self.dialog = Some(Dialog::Demo(instance, DemoNameDraft {
-                name: "Player".into(), allow_invalid: false, focus: true,
+                name: if self.preferences.last_offline_player_name.trim().is_empty() {
+                    "Player".into()
+                } else {
+                    self.preferences.last_offline_player_name.clone()
+                },
+                allow_invalid: false, focus: true,
             }));
+        }
+    }
+
+    fn offer_launch_demo(&mut self, instance: Instance) {
+        if minecraft::supports_demo(&instance.version) {
+            let spec = MessageBoxSpec::information(
+                "launch-without-account",
+                "Play demo?",
+                "No account was selected for launch. Do you want to play the demo?",
+            )
+            .with_buttons([MessageButton::yes(), MessageButton::no()])
+            .with_default("no");
+            self.open_message_box(spec, MessageContinuation::OfferDemoLaunch(instance));
+        } else {
+            self.resume_edit_instance();
         }
     }
 
@@ -1181,45 +1425,8 @@ impl Launcher {
     pub(super) fn perform_instance_folder_rename(&mut self, instance: &Instance, target_id: &str) {
         match self.store.rename_instance_folder(instance, target_id) {
             Ok(renamed) => {
-                let old_id = &instance.id;
-                let new_id = &renamed.id;
-                let renamed_last = self.preferences.last_instance == *old_id;
-                if renamed_last {
-                    self.preferences.last_instance.clone_from(new_id);
-                }
-                let moved_cmds =
-                    if let Some(cmds) = self.preferences.applied_instance_commands.remove(old_id) {
-                        self.preferences
-                            .applied_instance_commands
-                            .insert(new_id.clone(), cmds);
-                        true
-                    } else {
-                        false
-                    };
-                if let Some(backup) = &mut self.settings_backup {
-                    if backup.last_instance == *old_id {
-                        backup.last_instance.clone_from(new_id);
-                    }
-                    if let Some(cmds) = backup.applied_instance_commands.remove(old_id) {
-                        backup.applied_instance_commands.insert(new_id.clone(), cmds);
-                    }
-                }
-                if renamed_last || moved_cmds {
-                    self.save_preferences();
-                }
-                if let Some(badge) = self.instance_badges.remove(old_id) {
-                    self.instance_badges.insert(new_id.clone(), badge);
-                }
-                if self.log_instance.as_deref() == Some(old_id.as_str()) {
-                    self.log_instance = Some(new_id.clone());
-                }
-                if self.selected_editor.as_deref() == Some(old_id.as_str()) {
-                    self.selected_editor = Some(new_id.clone());
-                }
-                if let Some((ref mut edit_id, _)) = self.edit_return
-                    && edit_id == old_id
-                {
-                    edit_id.clone_from(new_id);
+                if self.rebind_instance_folder(&instance.id, &renamed) {
+                    self.save_instance_folder_preferences();
                 }
                 self.reload();
                 self.select(renamed.id);
@@ -1249,6 +1456,16 @@ impl Launcher {
         {
             return;
         }
+        let instance = match self.store.refresh_for_launch(&instance).and_then(|current| {
+            minecraft::validate_launch_profile(&current)?;
+            Ok(current)
+        }) {
+            Ok(current) => current,
+            Err(error) => {
+                self.show_error(error.context(format!("Could not launch {}. Check the instance's Version page", instance.name)));
+                return;
+            }
+        };
         let instance_overrides = match instance.launch_overrides() {
             Ok(overrides) => overrides,
             Err(error) => {
@@ -1256,12 +1473,22 @@ impl Launcher {
                 return;
             }
         };
-        let effective_profile = profile.or(instance_overrides.account_id.as_deref());
+        let effective_profile = profile.or_else(|| {
+            instance_overrides.account_id.as_deref().filter(|key| {
+                self.accounts.iter().any(|account| account.matches_key(key))
+            })
+        });
         let resolved = match self.resolve_launch_account(effective_profile, mode.clone()) {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
+                if self.has_minecraft_owner() && !self.shell_busy() {
+                    self.dialog = Some(Dialog::ChooseLaunchAccount(Box::new(dialogs::LaunchAccountDraft {
+                        instance, target, mode, selected: None, make_default: false,
+                    })));
+                    return;
+                }
                 if mode == LaunchSessionMode::Normal {
-                    let (id, title, prompt_msg, busy_msg) = if self.accounts.is_empty() {
+                    let (id, title, prompt_msg, busy_msg) = if !self.has_minecraft_owner() {
                         (
                             "no-accounts-launch",
                             "No Accounts",
@@ -1306,6 +1533,20 @@ impl Launcher {
                 return;
             }
         };
+        let offline = matches!(mode, LaunchSessionMode::Offline(_))
+            || matches!(&resolved, ResolvedLaunchAccount::Stored { uuid }
+                if self.accounts.iter().any(|account| account.matches_key(uuid) && account.account_type == auth::AccountType::Offline));
+        if offline && !self.has_minecraft_owner() {
+            let spec = MessageBoxSpec::information(
+                "offline-launch-ownership",
+                "No Accounts",
+                "A valid Microsoft account that owns Minecraft is required for offline play. Would you like to open the account manager?",
+            )
+            .with_buttons([MessageButton::yes(), MessageButton::no()])
+            .with_default("no");
+            self.open_message_box(spec, MessageContinuation::OpenAccounts);
+            return;
+        }
         if let ResolvedLaunchAccount::Stored { uuid: ref key } = resolved
             && !self.check_msa_launch_preflight(ctx, &instance, target.clone(), key, &mode)
         {
@@ -1391,11 +1632,17 @@ impl Launcher {
         let window = overrides.window.unwrap_or_else(|| preferences.game_window());
         let bounds = ctx.input(|input| input.viewport().monitor_size);
         settings.window_maximized = window.maximized;
-        settings.window_size = Some(match bounds {
-            Some(bounds) if window.maximized && bounds.x > 0.0 && bounds.y > 0.0 => {
-                (bounds.x.round() as u32, bounds.y.round() as u32)
-            }
-            _ => (window.width.clamp(1, 16_384), window.height.clamp(1, 16_384)),
+        settings.window_icon = self.artwork.instance_window_icon(&root, &instance.icon)
+            .and_then(|icon| image::RgbaImage::from_raw(icon.width, icon.height, icon.rgba));
+        let configured_size = (window.width.clamp(1, 16_384), window.height.clamp(1, 16_384));
+        settings.window_size = Some(if window.maximized {
+            let fallback = bounds.filter(|size| size.x > 0.0 && size.y > 0.0)
+                .map_or(configured_size, |size| (size.x.round() as u32, size.y.round() as u32));
+            #[cfg(windows)]
+            let fallback = crate::system::display::maximized_game_content_size().unwrap_or(fallback);
+            fallback
+        } else {
+            configured_size
         });
         if let Some(commands) = overrides.commands
             && preferences.instance_commands_allow(&instance.id, &commands)
@@ -1410,6 +1657,12 @@ impl Launcher {
         }
         settings.demo = matches!(&resolved, ResolvedLaunchAccount::Temporary { demo: true, .. });
         let allocated_mib = settings.min_mb.max(settings.max_mb);
+        let memory_pressure = check_memory_pressure(allocated_mib, available_memory_mib(), total_memory_mib());
+        if let Some(MemoryPressureKind::LowFreeMemory { free_mib, total_mib, .. }) = memory_pressure {
+            settings.low_memory_diagnostic = Some(format!(
+                "[WARN] Low free memory. Maximum allocated: {allocated_mib} MiB. Free: {free_mib} MiB out of {total_mib} MiB total."
+            ));
+        }
         let pending = PendingLaunch {
             instance,
             resolved,
@@ -1425,12 +1678,7 @@ impl Launcher {
             allocated_mib,
             free_mib,
             total_mib,
-        }) = check_memory_pressure(
-            allocated_mib,
-            available_memory_mib(),
-            total_memory_mib(),
-            warn_enabled,
-        ) {
+        }) = memory_pressure && warn_enabled {
             let body = format!(
                 "There might not be enough free RAM to launch this instance with the current memory settings.\n\n\
                  Maximum allocated: {allocated_mib} MiB\n\
@@ -1473,6 +1721,7 @@ impl Launcher {
             auto_close_console,
             record_game_time,
         } = pending;
+        log::info!(target: "launcher::launch", "Preparing instance launch");
         let progress = self.begin_active_progress(
             ctx,
             "Please wait...",
@@ -1492,6 +1741,8 @@ impl Launcher {
         }
         self.active_launch = Some(ActiveLaunchSession {
             instance_id: instance.id.clone(),
+            worker_instance_id: instance.id.clone(),
+            instance_uuid: instance.persisted_uuid(),
             account_key: claimed_key,
             started_at: None,
             close_after_launch,
@@ -1552,6 +1803,11 @@ impl Launcher {
                     }
                 }
             });
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                log::info!(target: "launcher::launch", "Instance launch was cancelled");
+            } else {
+                crate::system::launcher_log::job_result("Instance launch", &result);
+            }
             let _ = tx.send(Event::Exited(instance.id, result));
             ctx.request_repaint();
         });
@@ -1587,6 +1843,30 @@ impl Launcher {
         }
     }
 
+    fn poll_instance_listing(&mut self, ctx: &Context) {
+        if self.checking_instance_listing {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(next) = self.next_instance_listing_check
+            && next > now
+        {
+            ctx.request_repaint_after(next - now);
+            return;
+        }
+        self.checking_instance_listing = true;
+        self.next_instance_listing_check = Some(now + Duration::from_millis(1250));
+        let tx = self.tx.clone();
+        let store = self.store.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let directory = store.instances_dir().to_path_buf();
+            let result = store.listing_stamp();
+            let _ = tx.send(Event::InstanceListingStamp { directory, result });
+            ctx.request_repaint();
+        });
+    }
+
     fn events(&mut self, ctx: &Context) {
         self.drain_log();
         for _ in 0..300 {
@@ -1599,12 +1879,22 @@ impl Launcher {
                 _ => None,
             };
             match event {
+                Event::InstanceListingStamp { directory, result } => {
+                    self.checking_instance_listing = false;
+                    if directory == self.store.instances_dir()
+                        && let Ok(stamp) = result
+                        && self.instance_listing_stamp.replace(stamp) != Some(stamp)
+                    {
+                        self.reload();
+                    }
+                }
                 Event::WorldJoinSupport(version, id, result) => {
                     if let Some(request) = self.world_join_support.get_mut(&version) {
                         request.receive(id, result);
                     }
                 }
                 Event::Versions(result) => {
+                    crate::system::launcher_log::job_result("Minecraft version listing", &result);
                     self.versions_loading = false;
                     match result {
                         Ok(versions) => {
@@ -1671,6 +1961,9 @@ impl Launcher {
                     } else {
                         false
                     };
+                    if !aborted {
+                        crate::system::launcher_log::job_result("Download All", &result);
+                    }
                     match result {
                         Ok(()) => self.flash = "All instance files downloaded.".into(),
                         Err(_) if aborted => self.flash = "Download aborted.".into(),
@@ -1767,14 +2060,26 @@ impl Launcher {
                     }
                     ctx.request_repaint();
                 }
-                Event::ModpackPrepared(result) => self.finish_archive_preparation(ctx, result),
-                Event::ModpackInstalled(result) => self.finish_modpack_install(result),
-                Event::PackExported(result) => self.finish_pack_export(result),
-                Event::InstanceCopied(result) => self.finish_instance_copy(result),
+                Event::ModpackPrepared(result) => {
+                    crate::system::launcher_log::job_result("Pack archive preparation", &result);
+                    self.finish_archive_preparation(ctx, result);
+                }
+                Event::ModpackInstalled(result) => {
+                    crate::system::launcher_log::job_result("Pack installation", &result);
+                    self.finish_modpack_install(result);
+                }
+                Event::PackExported(result) => {
+                    crate::system::launcher_log::job_result("Pack export", &result);
+                    self.finish_pack_export(result);
+                }
+                Event::InstanceCopied(result) => {
+                    crate::system::launcher_log::job_result("Instance copy", &result);
+                    self.finish_instance_copy(result);
+                }
                 Event::NewsLoaded(res) => {
                     self.news_loading = false;
                     match res {
-                        Ok(item) => self.latest_news = item,
+                        Ok(items) => self.news_articles = items,
                         Err(_) => self.news_failed = true,
                     }
                     ctx.request_repaint();
@@ -2193,7 +2498,19 @@ impl Launcher {
                     }
                     ctx.request_repaint();
                 }
-                Event::GameProcess(instance, state) => match state {
+                Event::GameProcess(worker_id, state) => {
+                    let instance = self.current_launch_id(worker_id);
+                    let same_profile = self.launch_matches_profile(&instance);
+                    match state {
+                    GameProcessState::AutomaticJavaSelected { path, previous_override } => {
+                        if same_profile && let Some(instance) = self.instances.iter().find(|entry| entry.id == instance) {
+                            match self.store.remember_automatic_java(instance, previous_override.as_deref(), &path) {
+                                Ok(true) => self.editor_page_state.settings_page.automatic_java_changed(&instance.id),
+                                Ok(false) => {}
+                                Err(error) => self.show_error(error.context("Save the automatically selected Java runtime")),
+                            }
+                        }
+                    }
                     GameProcessState::Preparing(message) => {
                         if self.active_launch.as_ref().is_some_and(|session| {
                             session.instance_id == instance && session.started_at.is_none()
@@ -2210,8 +2527,9 @@ impl Launcher {
                         {
                             self.clear_active_progress();
                         }
-                        self.instance_badges
-                            .insert(instance.clone(), TileBadge::Running);
+                        if same_profile {
+                            self.instance_badges.insert(instance.clone(), TileBadge::Running);
+                        }
                         let mut should_minimize = false;
                         let mut record_started = false;
                         if let Some(session) = &mut self.active_launch
@@ -2224,7 +2542,7 @@ impl Launcher {
                                 &self.dialog,
                                 Some(Dialog::Edit(inst, EditPage::Log, _)) if inst.id == instance
                             );
-                            if session.close_after_launch
+                            if self.standalone_exit.is_none() && session.close_after_launch
                                 && !session.show_console_on_launch
                                 && !console_open
                             {
@@ -2232,7 +2550,7 @@ impl Launcher {
                                 should_minimize = true;
                             }
                         }
-                        if record_started
+                        if record_started && same_profile
                             && let Some(inst) = self.instances.iter().find(|i| i.id == instance)
                             && let Ok(now_ms) = i64::try_from(
                                 std::time::SystemTime::now()
@@ -2247,14 +2565,27 @@ impl Launcher {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                     }
-                    GameProcessState::Exited { success: true } => {
+                    GameProcessState::Exited { .. } | GameProcessState::Aborted | GameProcessState::FailedToStart => {
                         self.instance_badges.remove(&instance);
                     }
-                    GameProcessState::Exited { success: false } => {
-                        self.instance_badges.insert(instance, TileBadge::Crashed);
+                    GameProcessState::Crashed => {
+                        if same_profile {
+                            self.instance_badges.insert(instance, TileBadge::Crashed);
+                        }
                     }
-                },
-                Event::Exited(instance, result) => {
+                }
+                }
+                Event::Exited(worker_id, result) => {
+                    if let Some(launch) = &self.active_launch
+                        && launch.worker_instance_id == worker_id
+                        && let Some(uuid) = launch.instance_uuid
+                        && self.instances.iter().find(|entry| entry.id == launch.instance_id)
+                            .is_none_or(|entry| entry.persisted_uuid() != Some(uuid))
+                    {
+                        self.reload();
+                    }
+                    let instance = self.current_launch_id(worker_id);
+                    let same_profile = self.launch_matches_profile(&instance);
                     if self.active_launch_progress_instance.as_deref() == Some(instance.as_str()) {
                         self.clear_active_progress();
                     }
@@ -2278,6 +2609,7 @@ impl Launcher {
                         state.in_use = false;
                     }
                     if let Some(ref session) = active
+                        && same_profile
                         && session.record_game_time
                         && let Some(started_at) = session.started_at
                         && let Some(inst) = self.instances.iter().find(|i| i.id == instance)
@@ -2290,6 +2622,7 @@ impl Launcher {
                     self.reload();
                     if let Some(next_instance) = queued_restart
                         && next_instance.id == instance
+                        && same_profile
                     {
                         if active.as_ref().is_some_and(|s| s.minimized_by_launch) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -2306,7 +2639,7 @@ impl Launcher {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
-                    if failed {
+                    if failed && same_profile {
                         if active.as_ref().is_none_or(|s| s.show_console_on_error)
                             && (self.dialog.is_none()
                                 || matches!(&self.dialog, Some(Dialog::Edit(existing, _, _)) if existing.id == instance))
@@ -2332,7 +2665,9 @@ impl Launcher {
                         self.flash = "Launch failed.".into();
                         self.show_error(error);
                     }
-                    if should_quit {
+                    if let Some(status) = &self.standalone_exit {
+                        status.store(i32::from(failed || cancelled), Ordering::Relaxed);
+                    } else if should_quit {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
@@ -2352,9 +2687,7 @@ impl Launcher {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let res = run_guarded(|| {
-                crate::news::NewsService::default()
-                    .fetch_news()
-                    .map(|items| items.into_iter().next())
+                crate::news::NewsService::default().fetch_news()
             });
             let _ = tx.send(Event::NewsLoaded(res));
             ctx.request_repaint();
@@ -2631,7 +2964,7 @@ impl Launcher {
                 self.action_item(ui, "Rename", Action::Rename);
                 self.action_item(ui, "Change Icon...", Action::Icon);
                 self.action_item(ui, "Change Group...", Action::Group);
-                self.action_item(ui, "Folder", Action::Folder);
+                self.instance_folder_submenu(ui);
                 let can_export = self.enabled(Action::Export);
                 ui.add_enabled_ui(can_export, |ui| {
                     if let Some(instance) = self.selected_instance().cloned() {
@@ -2648,7 +2981,7 @@ impl Launcher {
                 self.action_item(ui, "Create Shortcut", Action::Shortcut);
                 ui.separator();
                 self.action_item(ui, "Settings...", Action::Settings);
-                if widgets::menu_item_button(ui, true, "Close Window").clicked() {
+                if self.menu_item_with_shortcut(ui, false, "Close Window", if cfg!(target_os = "macos") { "⌘W" } else { "Ctrl+W" }).clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
@@ -2658,6 +2991,10 @@ impl Launcher {
             ui.menu_button("View", |ui| {
                 if widgets::menu_item_button(ui, true, "Show Launcher Toolbar").clicked() {
                     self.preferences.show_menu_bar = false;
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        self.temporary_menu_bar = false;
+                    }
                     self.save_preferences();
                     ui.close_menu();
                 }
@@ -2710,7 +3047,7 @@ impl Launcher {
             });
             ui.menu_button("Folders", |ui| self.folder_menu(ui));
             ui.menu_button("Accounts", |ui| self.account_menu(ui));
-            ui.menu_button("Help", |ui| self.help_menu(ui));
+            ui.menu_button("Help", |ui| self.help_menu(ui, true));
         });
     }
 
@@ -2726,7 +3063,23 @@ impl Launcher {
         icon_override: Option<egui::TextureId>,
     ) {
         let enabled = self.enabled(action);
-        let width = ui.available_width().max(160.0);
+        let shortcut = match action {
+            Action::Delete => "Del, Backspace",
+            Action::Restore if !cfg!(target_os = "macos") => "Ctrl+Z",
+            Action::Settings => if cfg!(target_os = "macos") { "⌘," } else { "Ctrl+," },
+            _ => "",
+        };
+        let font = FontId::proportional(13.0);
+        let content_width = if shortcut.is_empty() {
+            160.0
+        } else {
+            ui.fonts(|fonts| {
+                [label, shortcut].iter().map(|text| {
+                    fonts.layout_no_wrap((*text).into(), font.clone(), Color32::WHITE).size().x
+                }).sum::<f32>() + 60.0
+            }).max(160.0)
+        };
+        let width = ui.available_width().max(content_width);
         let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
         if enabled && resp.hovered() {
             ui.painter().rect_filled(rect, 3.0, ui.visuals().widgets.hovered.bg_fill);
@@ -2784,9 +3137,18 @@ impl Launcher {
             pos2(text_x, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(13.0),
+            font.clone(),
             text_color,
         );
+        if !shortcut.is_empty() {
+            ui.painter().text(
+                pos2(rect.right() - 10.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                shortcut,
+                font,
+                ui.visuals().weak_text_color(),
+            );
+        }
         if enabled && resp.clicked() {
             self.act(ui.ctx(), action);
             ui.close_menu();
@@ -2872,7 +3234,7 @@ impl Launcher {
                 self.launcher_cancel.is_none()
                     && self
                         .selected_instance()
-                        .is_some_and(|instance| !self.instance_downloads.contains(&instance.id))
+                        .is_some_and(|instance| !instance.version.is_empty() && !self.instance_downloads.contains(&instance.id))
             }
             Action::Delete => {
                 self.selected_instance()
@@ -3252,14 +3614,46 @@ impl Launcher {
         }
     }
 
-    fn help_menu(&mut self, ui: &mut Ui) {
+    fn open_launcher_logs(&mut self) {
+        if !self.shell_busy() {
+            self.dialog = Some(Dialog::LauncherLogs(Box::new(
+                instance_editor::LauncherLogsDraft::new(&self.store.root),
+            )));
+        }
+    }
+
+    fn clear_launcher_cache(&mut self) {
+        if self.launcher_cancel.is_some() || !self.instance_downloads.is_empty() {
+            let spec = MessageBoxSpec::warning(
+                "clear-metadata-running",
+                "Error",
+                "Wait for Minecraft to finish before clearing the metadata cache.",
+            )
+            .with_buttons([MessageButton::ok()])
+            .with_default("ok");
+            self.open_message_box(spec, MessageContinuation::None);
+            return;
+        }
+        self.world_join_support.clear();
+        self.editor_tab_caches = EditorTabCaches::default();
+        match crate::services::meta::clear_download_cache(&self.store.root) {
+            Ok(()) => self.flash = "Metadata cache cleared.".into(),
+            Err(error) => self.show_error_box(
+                "Error",
+                MessageBoxIcon::Warning,
+                format!("Metadata cache clear failed. Close the launcher before removing cache files manually.\n\n{error:#}"),
+            ),
+        }
+    }
+
+    fn help_menu(&mut self, ui: &mut Ui, include_update_action: bool) {
         let width = compact_menu_width(
             ui,
             &[
                 "Check for Updates…",
                 "Clear Metadata Cache",
                 "Report a Bug or Suggest a Feature",
-                "View logs",
+                "View Log",
                 "Matrix Space",
                 "Discord Guild",
                 "Reddit",
@@ -3271,63 +3665,44 @@ impl Launcher {
         ui.set_width(width);
         ui.set_max_width(width);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        if ui.add_enabled_ui(self.updater.can_check(), |ui| {
-            self.menu_action(ui, Some("checkupdate"), "Check for Updates…")
-        }).inner.clicked() {
-            self.trigger_manual_update_check(ui.ctx());
-            ui.close_menu();
-        }
         if self.menu_action(ui, Some("refresh"), "Clear Metadata Cache").clicked() {
-            if self.launcher_cancel.is_some() {
-                let spec = MessageBoxSpec::warning(
-                    "clear-metadata-running",
-                    "Error",
-                    "Wait for Minecraft to finish before clearing the metadata cache.",
-                )
-                .with_buttons([MessageButton::ok()])
-                .with_default("ok");
-                self.open_message_box(spec, MessageContinuation::None);
-                ui.close_menu();
-                return;
-            }
-            let meta_dir = self.store.root.join("meta");
-            match fs::remove_dir_all(&meta_dir) {
-                Ok(()) => self.flash = "Metadata cache cleared.".into(),
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    self.flash = "Metadata cache is already clear.".into();
+            self.clear_launcher_cache();
+            ui.close_menu();
+        }
+        if let Some(url) = endpoints::support_url(BUG_REPORT_LINK.0, BUG_REPORT_LINK.1)
+            && self.menu_action(ui, Some("bug"), "Report a Bug or Suggest a Feature").clicked()
+        {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            ui.close_menu();
+        }
+        if self.menu_action(ui, Some("log"), "View Log").clicked() {
+            self.open_launcher_logs();
+            ui.close_menu();
+        }
+        menu_separator(ui);
+        let mut has_community_actions = false;
+        for (key, default, icon, label) in COMMUNITY_LINKS {
+            if let Some(url) = endpoints::support_url(key, default) {
+                has_community_actions = true;
+                if self.menu_action(ui, Some(icon), label).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    ui.close_menu();
                 }
-                Err(error) => self.show_error_box(
-                    "Error",
-                    MessageBoxIcon::Warning,
-                    format!("Clearing the metadata cache failed: {error:#}"),
-                ),
             }
-            ui.close_menu();
         }
-        if self.menu_action(ui, Some("bug"), "Report a Bug or Suggest a Feature").clicked() {
-            ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/PrismLauncher/PrismLauncher/issues"));
-            ui.close_menu();
+        if has_community_actions {
+            menu_separator(ui);
         }
-        if self.menu_action(ui, Some("log"), "View logs").clicked() {
-            self.open_subfolder("logs");
-            ui.close_menu();
-        }
-        menu_separator(ui);
-        if self.menu_action(ui, Some("matrix"), "Matrix Space").clicked() {
-            ui.ctx().open_url(egui::OpenUrl::new_tab("https://matrix.to/#/#prismlauncher:matrix.org"));
-            ui.close_menu();
-        }
-        if self.menu_action(ui, Some("discord"), "Discord Guild").clicked() {
-            ui.ctx().open_url(egui::OpenUrl::new_tab("https://discord.gg/prismlauncher"));
-            ui.close_menu();
-        }
-        if self.menu_action(ui, Some("reddit-alien"), "Reddit").clicked() {
-            ui.ctx().open_url(egui::OpenUrl::new_tab("https://www.reddit.com/r/PrismLauncher"));
-            ui.close_menu();
-        }
-        menu_separator(ui);
         if self.menu_action(ui, Some("news"), "More News...").clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(endpoints::news_page()));
+            ui.close_menu();
+        }
+        if include_update_action && endpoints::updater_releases_api().is_ok()
+            && ui.add_enabled_ui(self.updater.can_check(), |ui| {
+                self.menu_action(ui, Some("checkupdate"), "Check for Updates…")
+            }).inner.clicked()
+        {
+            self.trigger_manual_update_check(ui.ctx());
             ui.close_menu();
         }
         if self.menu_action(ui, Some("help"), "Prism Launcher Wiki").clicked() {
@@ -3347,7 +3722,6 @@ impl Launcher {
         ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
         ui.spacing_mut().button_padding = vec2(2.0, 1.0);
         let mut changed = false;
-
         let news_resp = self.menu_check_item(ui, "News Toolbar", self.preferences.show_news_toolbar);
         if news_resp.clicked() {
             self.preferences.show_news_toolbar = !self.preferences.show_news_toolbar;
@@ -3444,7 +3818,7 @@ impl Launcher {
                 }
                 let help = top_dropdown_button(ui, &self.artwork, "help", "Help");
                 help.context_menu(|ui| self.toolbar_context_menu(ui));
-                toolbar_menu(ui, "toolbar-help", &help, |ui| self.help_menu(ui));
+                toolbar_menu(ui, "toolbar-help", &help, |ui| self.help_menu(ui, false));
                 let update_btn = ui.add_enabled_ui(self.updater.can_check(), |ui| {
                     top_button(ui, &self.artwork, "checkupdate", "Update")
                 }).inner;
@@ -3623,7 +3997,7 @@ impl Launcher {
                     ("status-bad", "Kill", Action::Kill, false),
                     ("settings", "Edit", Action::Edit, false),
                     ("tag", "Change Group", Action::Group, false),
-                    ("viewfolder", "Folder", Action::Folder, false),
+                    ("viewfolder", "Folder", Action::Folder, true),
                     ("export", "Export", Action::Export, true),
                     ("copy", "Copy", Action::Copy, false),
                     ("delete", "Delete", Action::Delete, false),
@@ -3721,7 +4095,7 @@ impl Launcher {
                 key: "viewfolder",
                 label: "Folder",
                 action: Action::Folder,
-                is_dropdown: false,
+                is_dropdown: true,
                 use_instance_icon: false,
             },
             HorzEntry::Action {
@@ -4019,8 +4393,52 @@ impl Launcher {
         }
     }
 
+    fn instance_folder_submenu(&mut self, ui: &mut Ui) {
+        ui.add_enabled_ui(self.enabled(Action::Folder), |ui| {
+            let menu = ui.menu_button("", |ui| self.instance_action_menu(ui, Action::Folder));
+            self.paint_submenu_label(ui, menu.response.rect, Some("viewfolder"), None, "Folder");
+        });
+    }
+
+    fn instance_folders_menu(&mut self, ui: &mut Ui, instance: &Instance) {
+        for (label, suffix) in [
+            ("Instance Data", None),
+            (".minecraft", Some("")),
+            ("Mods", Some("mods")),
+            ("Mod Configs", Some("config")),
+            ("Screenshots", Some("screenshots")),
+        ] {
+            if self.menu_action(ui, Some("viewfolder"), label).clicked() {
+                let folder = self.open_instance_folder_path(instance, suffix);
+                match folder {
+                    Ok(path) => self.open(&path),
+                    Err(error) => self.show_error(error),
+                }
+                ui.close_menu();
+                break;
+            }
+        }
+    }
+
+    fn open_instance_folder_path(&self, instance: &Instance, game_subfolder: Option<&str>) -> Result<PathBuf> {
+        let root = self.store.checked_instance(instance)?;
+        let Some(suffix) = game_subfolder else {
+            return Ok(root);
+        };
+        let game = instance.checked_game_dir()?;
+        let path = if suffix.is_empty() { game } else { game.join(suffix) };
+        fs::create_dir_all(&path)
+            .with_context(|| format!("Create instance folder {}", path.display()))?;
+        Ok(path)
+    }
+
     fn instance_action_menu(&mut self, ui: &mut Ui, action: Action) {
         match action {
+            Action::Folder => {
+                if let Some(instance) = self.selected_instance().cloned() {
+                    self.instance_folders_menu(ui, &instance);
+                }
+            }
             Action::Launch => {
                 if let Some(instance) = self.selected_instance().cloned() {
                     self.launch_menu(ui, instance);
@@ -4119,12 +4537,12 @@ impl Launcher {
                 }
 
                 let width = ui.available_width();
-                if let Some(news) = &self.latest_news {
+                if let Some(news) = self.news_articles.first() {
                     let more_width = 92.0;
                     let headline_width = (width - more_width - ui.spacing().item_spacing.x).max(0.0);
                     let headline = icon_button(ui, &self.artwork, "news", &news.title, vec2(headline_width, 24.0), 16.0);
                     if headline.clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(&news.link));
+                        self.dialog = Some(Dialog::News { selected: 0, show_articles: false });
                     }
                     headline.context_menu(|ui| self.toolbar_context_menu(ui));
                     let more = icon_button(ui, &self.artwork, "news", "More News", vec2(more_width, 24.0), 16.0);
@@ -4152,6 +4570,7 @@ impl Launcher {
 
     fn instance_grid(&mut self, ui: &mut Ui) {
         let fill = ui.visuals().extreme_bg_color;
+        let mut group_drop = None;
         Frame::new()
             .fill(fill)
             .show(ui, |ui| {
@@ -4188,6 +4607,27 @@ impl Launcher {
                             let tile_width = ui.available_width().min(100.0);
                             let spacing = ui.spacing().item_spacing.x;
                             let columns = (ui.available_width() / (tile_width + spacing)).floor().max(1.0) as usize;
+                            let grid_has_focus = ui.memory(|memory| memory.focused().is_none_or(|focused| {
+                                focused == background.id || self.instances.iter().any(|instance| {
+                                    focused == Id::new(("instance_tile", &instance.id))
+                                })
+                            }));
+                            if ui.is_enabled() && !self.shell_busy() && grid_has_focus && self.inline_rename.is_none()
+                                && let Some(key) = ui.input_mut(|input| {
+                                    [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::ArrowLeft,
+                                        egui::Key::ArrowRight, egui::Key::Home, egui::Key::End]
+                                        .into_iter().find(|key| input.consume_key(egui::Modifiers::NONE, *key))
+                                })
+                            {
+                                let rows: Vec<_> = grouped.iter().filter(|(group, _)| !self.collapsed.contains(*group))
+                                    .flat_map(|(_, indices)| indices.chunks(columns)).collect();
+                                let current = self.instances.iter().position(|instance| Some(&instance.id) == self.selected.as_ref());
+                                if let Some(index) = grid_move(&rows, current, &mut self.grid_preferred_column, key) {
+                                    let id = self.instances[index].id.clone();
+                                    self.select(id.clone());
+                                    self.grid_focus_scroll = Some(id);
+                                }
+                            }
                             for (group, indices) in grouped {
                                 let collapsed = self.collapsed.contains(&group);
                                 let label = if group.is_empty() { "Ungrouped" } else { &group };
@@ -4202,6 +4642,9 @@ impl Launcher {
                                     },
                                 );
                                 response.context_menu(|ui| self.instance_grid_menu(ui, Some(&group)));
+                                if group_drop.is_none() {
+                                    group_drop = self.instance_group_drop(ui, &response, &group);
+                                }
                                 if response.clicked() {
                                     match self.store.set_group_collapsed(&group, !collapsed) {
                                         Ok(()) if collapsed => {
@@ -4216,7 +4659,7 @@ impl Launcher {
                                 if collapsed {
                                     continue;
                                 }
-                                ui.scope_builder(egui::UiBuilder::new().id_salt(("group_body", &group)).sense(Sense::click()), |ui| {
+                                let body = ui.scope_builder(egui::UiBuilder::new().id_salt(("group_body", &group)).sense(Sense::click()), |ui| {
                                     ui.set_min_width(ui.available_width());
                                     for row in indices.chunks(columns) {
                                         ui.horizontal_top(|ui| {
@@ -4225,12 +4668,41 @@ impl Launcher {
                                             }
                                         });
                                     }
-                                }).response.context_menu(|ui| self.instance_grid_menu(ui, Some(&group)));
+                                }).response;
+                                body.context_menu(|ui| self.instance_grid_menu(ui, Some(&group)));
+                                if group_drop.is_none() {
+                                    group_drop = self.instance_group_drop(ui, &body, &group);
+                                }
                                 ui.add_space(6.0);
                             }
                         });
                     });
             });
+        if let Some((id, group)) = group_drop
+            && let Some(instance) = self.instances.iter().find(|instance| instance.id == id)
+        {
+            match self.store.set_group(instance, &group) {
+                Ok(()) => {
+                    self.reload();
+                    self.select(id);
+                }
+                Err(error) => self.show_error(error.context("Move instance to group")),
+            }
+        }
+    }
+
+    fn instance_group_drop(&self, ui: &Ui, target: &Response, group: &str) -> Option<(String, String)> {
+        if !ui.is_enabled() || self.shell_busy() {
+            return None;
+        }
+        let dragged = target.dnd_hover_payload::<InstanceDrag>()?;
+        let source = self.instances.iter().find(|instance| instance.id == dragged.0)?;
+        if source.group == group || self.is_instance_running(source) || self.instance_downloads.contains(&source.id) {
+            return None;
+        }
+        ui.painter().rect_stroke(target.rect, 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        target.dnd_release_payload::<InstanceDrag>().map(|instance| (instance.0.clone(), group.to_owned()))
     }
 
     fn instance_grid_menu(&mut self, ui: &mut Ui, group: Option<&str>) {
@@ -4323,7 +4795,17 @@ impl Launcher {
         } else {
             rect
         };
-        let response = ui.interact(hit_rect, id, Sense::click());
+        let can_drag = self.inline_rename.is_none() && !self.shell_busy()
+            && !self.is_instance_running(instance) && !self.instance_downloads.contains(&instance.id);
+        let response = ui.interact(hit_rect, id, if can_drag { Sense::click_and_drag() } else { Sense::click() });
+        if can_drag && response.drag_started_by(egui::PointerButton::Primary) {
+            response.dnd_set_drag_payload(InstanceDrag(instance.id.clone()));
+        }
+        if self.grid_focus_scroll.as_deref() == Some(&instance.id) {
+            response.request_focus();
+            response.scroll_to_me(None);
+            self.grid_focus_scroll = None;
+        }
         let selected = self.selected.as_ref() == Some(&instance.id);
         let mut committed_rename: Option<String> = None;
         // Tiles scrolled out of view are still registered above (so keyboard focus keeps
@@ -4461,7 +4943,12 @@ impl Launcher {
         });
         // `on_hover_ui` only builds the text while the tile is actually hovered.
         let response = response.on_hover_ui(|ui| {
-            ui.label(format!("{}\nMinecraft {}", instance.name, instance.version));
+            ui.label(&instance.name);
+            if instance.version.is_empty() {
+                ui.label("Minecraft version unavailable");
+            } else {
+                ui.label(format!("Minecraft {}", instance.version));
+            }
         });
         let can_launch = !self.shell_busy() && self.launcher_cancel.is_none();
         let keyboard_launch = can_launch
@@ -4476,12 +4963,15 @@ impl Launcher {
             self.apply_text(Action::Rename, &instance, &new_name);
         }
         if let Some(id) = select_id {
+            if response.clicked() || response.secondary_clicked() {
+                self.grid_preferred_column = None;
+            }
             self.select(id);
         }
         if can_launch && (response.double_clicked() || keyboard_launch)
             && let Some(instance) = self.instances.get(index).cloned()
         {
-            if response.double_clicked() && self.preferences.edit_instance_on_double_click {
+            if self.preferences.edit_instance_on_double_click {
                 self.select(instance.id);
                 self.act(ui.ctx(), Action::Edit);
             } else {
@@ -4515,7 +5005,7 @@ impl Launcher {
             ui.separator();
             self.action_item(ui, "Edit...", Action::Edit);
             self.action_item(ui, "Change Group...", Action::Group);
-            self.action_item(ui, "Folder", Action::Folder);
+            self.instance_folder_submenu(ui);
             let can_export = self.enabled(Action::Export);
             ui.add_enabled_ui(can_export, |ui| {
                 let resp = ui.menu_button("", |ui| {
@@ -4545,37 +5035,100 @@ impl Launcher {
             profile,
             offline_name,
         } = launch;
-        if let Some(instance) = self.instances.iter().find(|item| item.id == id).cloned() {
-            self.select(instance.id.clone());
-            let mode = match offline_name {
-                Some(name) => LaunchSessionMode::Offline(Some(name)),
-                None => LaunchSessionMode::Normal,
-            };
-            self.launch_with_mode(ctx, instance, target, profile.as_deref(), mode);
-        } else {
-            self.show_error(anyhow::anyhow!(
-                "Instance {id} was not found in this launcher data directory."
-            ));
+        let instance = match self.resolve_startup_instance(&id) {
+            Ok(instance) => instance.clone(),
+            Err(error) => return self.show_error(error),
+        };
+        self.select(instance.id.clone());
+        let mode = match offline_name {
+            Some(name) => LaunchSessionMode::Offline(Some(name)),
+            None => LaunchSessionMode::Normal,
+        };
+        self.launch_with_mode(ctx, instance, target, profile.as_deref(), mode);
+    }
+
+    pub(crate) fn begin_standalone_startup(
+        &mut self,
+        ctx: &Context,
+        launching: bool,
+        status: Arc<std::sync::atomic::AtomicI32>,
+    ) {
+        status.store(i32::from(launching), Ordering::Relaxed);
+        self.standalone_exit = Some(status);
+        ctx.request_repaint();
+    }
+
+    fn reveal_main_window(&mut self, ctx: &Context) {
+        if let Some(status) = self.standalone_exit.take() {
+            status.store(0, Ordering::Relaxed);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(crate::build_config::app_window_title()));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(620.0, 430.0)));
+            let builder = restore_main_window(&self.store.root, egui::ViewportBuilder::default().with_inner_size([800.0, 600.0]));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(builder.inner_size.unwrap_or(vec2(800.0, 600.0))));
+            if let Some(position) = builder.position {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+            }
+            if builder.maximized == Some(true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
         }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     pub(crate) fn show_instance_on_startup(&mut self, ctx: &Context, id: String) {
-        if self.instances.iter().any(|instance| instance.id == id) {
-            if self.shell_busy() {
-                self.pending_instance_editor = Some(id);
+        let id = match self.resolve_startup_instance(&id) {
+            Ok(instance) => instance.id.clone(),
+            Err(error) => return self.show_error(error),
+        };
+        if matches!(&self.dialog, Some(Dialog::Edit(open, ..)) if open.id == id) {
+            let viewport = if self.prefer_detached_dialogs() {
+                egui::ViewportId::from_hash_of("edit-instance")
             } else {
-                self.pending_instance_editor = None;
-                self.select(id);
-                self.act(ctx, Action::Edit);
-            }
+                egui::ViewportId::ROOT
+            };
+            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+            return;
+        }
+        if self.shell_busy() {
+            self.pending_instance_editor = Some(id);
         } else {
-            self.show_error(anyhow::anyhow!(
-                "Instance {id} was not found in this launcher data directory."
-            ));
+            self.pending_instance_editor = None;
+            self.select(id);
+            self.act(ctx, Action::Edit);
+            if self.standalone_exit.is_some()
+                && !matches!(&self.dialog, Some(Dialog::Edit(..)))
+                && let Some(status) = &self.standalone_exit
+            {
+                status.store(1, Ordering::Relaxed);
+            }
         }
     }
 
+    fn resolve_startup_instance(&self, key: &str) -> Result<&Instance> {
+        if let Some(instance) = self.instances.iter().find(|instance| instance.id == key) {
+            return Ok(instance);
+        }
+        if let Ok(uuid) = uuid::Uuid::parse_str(key)
+            && let Some(instance) = self.instances.iter().find(|instance| instance.persisted_uuid() == Some(uuid))
+        {
+            return Ok(instance);
+        }
+        let mut names = self.instances.iter().filter(|instance| instance.name == key);
+        let Some(instance) = names.next() else {
+            anyhow::bail!("Instance {key} was not found in this launcher data directory.");
+        };
+        ensure!(names.next().is_none(), "More than one instance is named {key}. Use its folder ID or UUID.");
+        Ok(instance)
+    }
+
     pub(crate) fn queue_imports(&mut self, imports: Vec<ArchiveInput>) {
+        if !imports.is_empty() {
+            log::info!(target: "launcher::jobs", "Queued {} instance archive imports", imports.len());
+        }
         self.queued_imports.extend(imports);
     }
 
@@ -4590,16 +5143,25 @@ impl Launcher {
             let result = (|| {
                 let mut command = commandline::parse(request.argv().iter().cloned())?;
                 ensure!(command.action == StartupAction::Run, "Invalid forwarded startup action");
-                if command.launch.is_some() && self.updater.download.is_some() {
-                    return Ok(1);
+                if let Some(launch) = &mut command.launch {
+                    if self.launcher_cancel.is_some() || self.updater.download.is_some() || self.updater.exiting {
+                        return Ok(1);
+                    }
+                    let id = self.resolve_startup_instance(&launch.instance_id)?.id.clone();
+                    if self.instance_downloads.contains(&id) {
+                        return Ok(1);
+                    }
+                    launch.instance_id = id;
+                }
+                if let Some(id) = &mut command.show_instance {
+                    *id = self.resolve_startup_instance(id)?.id.clone();
                 }
                 let imports = crate::startup_imports(&mut command, request.working_dir())?;
-                let show_window = command.show_window || command.launch.is_none();
-                crate::apply_startup(self, ctx, command, imports);
+                let show_window = crate::startup_shows_main_window(&command, &imports);
                 if show_window {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.reveal_main_window(ctx);
                 }
+                crate::apply_startup(self, ctx, command, imports);
                 Ok::<_, anyhow::Error>(0)
             })();
             match result {
@@ -4643,12 +5205,52 @@ impl Launcher {
             return;
         };
         let blocked = self.shell_busy();
-        menu.set_update_check_enabled(!blocked && self.updater.can_check());
+        let can_launch = self.enabled(Action::Launch);
+        menu.set_update_check_enabled(
+            !blocked && self.updater.can_check() && endpoints::updater_releases_api().is_ok(),
+        );
+        let support_links: [Option<String>; 4] = std::array::from_fn(|index| {
+            let (key, default) = if index == 0 {
+                BUG_REPORT_LINK
+            } else {
+                let (key, default, _, _) = COMMUNITY_LINKS[index - 1];
+                (key, default)
+            };
+            endpoints::support_url(key, default)
+        });
+        menu.sync_support_links(std::array::from_fn(|index| {
+            !blocked && support_links[index].is_some()
+        }));
         menu.set_instance_actions(
             !blocked && self.selected_instance().is_some(),
-            self.enabled(Action::Launch),
+            can_launch,
             self.enabled(Action::Kill),
+            self.enabled(Action::Delete),
         );
+        let themes: Vec<_> = self.theme_registry.descriptors().iter()
+            .map(|theme| (theme.id.as_str(), theme.name.clone()))
+            .collect();
+        menu.sync_themes(&themes, &self.active_theme.id, !blocked);
+        let mut accounts: Vec<_> = self.accounts.iter().map(|account| {
+            let mut label = account.display_name(self.account_runtime_state(account));
+            if self.account_in_use(account) {
+                label.push_str(" (in use)");
+            }
+            (account.account_key(), label)
+        }).collect();
+        let active_key = self.accounts.iter()
+            .find(|account| account.matches_key(&self.preferences.active_account))
+            .map_or("", Account::account_key);
+        menu.sync_launch_modes(&accounts, active_key, can_launch,
+            self.selected_instance().is_some_and(|instance| minecraft::supports_demo(&instance.version)));
+        accounts.push(("", "No Default Account".into()));
+        menu.sync_accounts(&accounts, active_key, !blocked);
+        menu.sync_view([
+            self.preferences.show_news_toolbar,
+            !self.preferences.hide_instance_toolbar,
+            !self.preferences.hide_status,
+            self.preferences.lock_toolbars,
+        ], !blocked && self.instance_template_directory().is_some(), !blocked);
         for id in menu.events() {
             if id == "close" {
                 if !self.has_unfinished_progress() && !self.request_close_dialog(ctx) {
@@ -4660,24 +5262,95 @@ impl Launcher {
                 continue;
             }
             let action = match id.as_str() {
+                "add-to-path" => {
+                    match crate::system::macos_menu::add_to_path() {
+                        Ok(path) => {
+                            let command = path.file_name().unwrap_or_default().to_string_lossy();
+                            let spec = MessageBoxSpec::information(
+                                "add-to-path-success",
+                                "Added Prism Launcher to PATH",
+                                format!("The launcher is available at {}. You can start it with {command}.", path.display()),
+                            )
+                            .with_buttons([MessageButton::ok()])
+                            .with_default("ok");
+                            self.open_message_box(spec, MessageContinuation::None);
+                        }
+                        Err(error) => self.show_error_box(
+                            "Failed to add Prism Launcher to PATH",
+                            MessageBoxIcon::Critical,
+                            format!("Could not install the launcher command in /usr/local/bin.\n\n{error:#}"),
+                        ),
+                    }
+                    None
+                }
                 "check-launcher-update" => {
                     self.trigger_manual_update_check(ctx);
                     None
                 }
                 "new" => Some(Action::New),
                 "launch" => Some(Action::Launch),
+                "launch-offline" | "launch-demo" if self.enabled(Action::Launch) => {
+                    if let Some(instance) = self.selected_instance().cloned() {
+                        if id == "launch-offline" {
+                            self.launch_offline(ctx, instance);
+                        } else if minecraft::supports_demo(&instance.version) {
+                            self.launch_demo(instance);
+                        }
+                    }
+                    None
+                }
+                _ if id.starts_with("launch-as:") && self.enabled(Action::Launch) => {
+                    let key = &id["launch-as:".len()..];
+                    if self.accounts.iter().any(|account| account.account_key() == key)
+                        && let Some(instance) = self.selected_instance().cloned()
+                    {
+                        self.launch_with_target(ctx, instance, None, Some(key));
+                    }
+                    None
+                }
                 "kill" => Some(Action::Kill),
                 "edit" => Some(Action::Edit),
                 "rename" => Some(Action::Rename),
                 "group" => Some(Action::Group),
-                "folder" => Some(Action::Folder),
-                "export" => Some(Action::Export),
+                _ if id.starts_with("instance-folder:") => {
+                    if let Some(instance) = self.selected_instance().cloned() {
+                        let relative = &id["instance-folder:".len()..];
+                        let suffix = match relative {
+                            "data" => None,
+                            "game" => Some(""),
+                            other => Some(other),
+                        };
+                        match self.open_instance_folder_path(&instance, suffix) {
+                            Ok(path) => self.open(&path),
+                            Err(error) => self.show_error(error),
+                        }
+                    }
+                    None
+                }
+                "export-prism" | "export-modrinth" | "export-curseforge" => {
+                    if let Some(instance) = self.selected_instance().cloned() {
+                        let format = match id.as_str() {
+                            "export-modrinth" => pack_export::Format::Modrinth,
+                            "export-curseforge" => pack_export::Format::CurseForge,
+                            _ => pack_export::Format::PrismZip,
+                        };
+                        self.dialog = Some(Dialog::Export(PackExportForm::new_with_format(instance, format)));
+                    }
+                    None
+                }
                 "copy" => Some(Action::Copy),
                 "delete" => Some(Action::Delete),
                 "shortcut" => Some(Action::Shortcut),
                 "settings" => Some(Action::Settings),
                 "restore" => Some(Action::Restore),
                 "accounts" => Some(Action::Accounts),
+                _ if id.starts_with("account:") => {
+                    let key = &id["account:".len()..];
+                    if key.is_empty() || self.accounts.iter().any(|account| account.account_key() == key) {
+                        self.set_active_account(key.to_owned());
+                    }
+                    None
+                }
                 "system-theme" | "light-theme" | "dark-theme" => {
                     let target_id = match id.as_str() {
                         "light-theme" => "bright",
@@ -4711,6 +5384,25 @@ impl Launcher {
                     self.save_preferences();
                     None
                 }
+                "news-toolbar" => {
+                    self.preferences.show_news_toolbar = !self.preferences.show_news_toolbar;
+                    self.save_preferences();
+                    None
+                }
+                "instance-toolbar" => {
+                    self.preferences.hide_instance_toolbar = !self.preferences.hide_instance_toolbar;
+                    self.save_preferences();
+                    None
+                }
+                "lock-toolbars" => {
+                    self.preferences.lock_toolbars = !self.preferences.lock_toolbars;
+                    if self.preferences.lock_toolbars {
+                        self.toolbar_drag = None;
+                        self.toolbar_settle = None;
+                    }
+                    self.save_preferences();
+                    None
+                }
                 "root" => {
                     self.open(&self.store.root.clone());
                     None
@@ -4721,6 +5413,16 @@ impl Launcher {
                     }
                     None
                 }
+                "templates" => {
+                    if let Some(directory) = self.instance_template_directory() {
+                        if let Err(error) = fs::create_dir_all(&directory) {
+                            self.show_error(error.into());
+                        } else {
+                            self.open(&directory);
+                        }
+                    }
+                    None
+                }
                 "icons" => {
                     let folder = self.preferences.icons_folder.clone();
                     self.open_configured_folder(&folder, "icons");
@@ -4728,6 +5430,39 @@ impl Launcher {
                 }
                 "logs" => {
                     self.open_subfolder("logs");
+                    None
+                }
+                "central-mods" | "skins-folder" | "java-folder" => {
+                    let (folder, fallback) = match id.as_str() {
+                        "central-mods" => (&self.preferences.mods_folder, "mods"),
+                        "skins-folder" => (&self.preferences.skins_folder, "skins"),
+                        _ => (&self.preferences.auto_java_folder, "java"),
+                    };
+                    self.open_configured_folder(&folder.clone(), fallback);
+                    None
+                }
+                "widget-themes" | "icon-themes" => {
+                    self.open_subfolder(if id == "widget-themes" { "themes" } else { "iconthemes" });
+                    None
+                }
+                "clear-metadata" => {
+                    self.clear_launcher_cache();
+                    None
+                }
+                "report-bug" | "community-matrix" | "community-discord" | "community-reddit" => {
+                    let index = match id.as_str() {
+                        "community-matrix" => 1,
+                        "community-discord" => 2,
+                        "community-reddit" => 3,
+                        _ => 0,
+                    };
+                    if let Some(url) = &support_links[index] {
+                        ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
+                    }
+                    None
+                }
+                "view-launcher-log" => {
+                    self.open_launcher_logs();
                     None
                 }
                 "wiki" | "news" => {
@@ -4756,7 +5491,19 @@ impl Launcher {
 }
 
 impl eframe::App for Launcher {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.standalone_exit.is_some() {
+            [0.0; 4]
+        } else {
+            // Match eframe's default for regular launcher windows.
+            Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
+        }
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if self.setup_wizard.is_none() {
+            self.capture_native_window("main", ctx);
+        }
         #[cfg(all(windows, not(test)))]
         {
             // Preparing a game can start Java and helper processes. Keep the
@@ -4766,9 +5513,33 @@ impl eframe::App for Launcher {
         }
         self.update_shell(ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let saved = self.settings_backup.as_ref().unwrap_or(&self.preferences);
+        if !saved.native_windows.is_empty() && Preferences::read(&self.store.root).is_ok()
+            && let Err(error) = saved.write(&self.store.root)
+        {
+            log::warn!(target: "launcher::startup", "Could not persist native window state: {error:#}");
+        }
+    }
+}
+
+pub(crate) fn restore_main_window(root: &Path, builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    match Preferences::read(root).ok().and_then(|preferences| preferences.native_windows.get("main").copied()) {
+        Some(state) => state.apply(builder),
+        None => builder,
+    }
 }
 
 impl Launcher {
+    fn capture_native_window(&mut self, key: &str, ctx: &Context) {
+        let state = self.preferences.native_windows.entry(key.to_owned()).or_default();
+        ctx.input(|input| state.capture(input.viewport()));
+        if let Some(backup) = &mut self.settings_backup {
+            backup.native_windows.insert(key.to_owned(), *state);
+        }
+    }
+
     fn update_shell(&mut self, ctx: &Context) {
         if self.updater.exiting {
             return;
@@ -4779,6 +5550,9 @@ impl Launcher {
         self.events(ctx);
         if self.updater.exiting {
             return;
+        }
+        if !cfg!(test) {
+            self.poll_instance_listing(ctx);
         }
         self.pump_account_refresh(ctx);
         if self.setup_wizard.is_some() {
@@ -4806,6 +5580,10 @@ impl Launcher {
             self.show_instance_on_startup(ctx, id);
         }
         self.handle_archive_input(ctx);
+        if self.standalone_exit.is_some() {
+            self.update_standalone_startup(ctx);
+            return;
+        }
         if self.shell_busy() || self.inline_rename.is_some() || ctx.memory(|memory| memory.any_popup_open()) {
             self.konami.reset_sequence();
         } else {
@@ -4825,7 +5603,20 @@ impl Launcher {
         #[cfg(target_os = "macos")]
         let show_local_menu = self.native_menu.is_none() && self.preferences.show_menu_bar;
         #[cfg(not(target_os = "macos"))]
-        let show_local_menu = self.preferences.show_menu_bar;
+        let show_local_menu = {
+            let (modifiers, focused) = ctx.input(|input| (input.modifiers, input.focused));
+            if self.preferences.show_menu_bar {
+                self.temporary_menu_bar = false;
+                self.menu_alt_held = false;
+            } else if !focused || modifiers.ctrl || self.shell_busy() {
+                self.menu_alt_held = false;
+            } else if modifiers.alt {
+                self.menu_alt_held = true;
+            } else if std::mem::take(&mut self.menu_alt_held) {
+                self.temporary_menu_bar = !self.temporary_menu_bar;
+            }
+            self.preferences.show_menu_bar || self.temporary_menu_bar
+        };
         let screen = ctx.available_rect();
         if show_local_menu {
             egui::TopBottomPanel::top("menus").show(ctx, |ui| {
@@ -4860,31 +5651,35 @@ impl Launcher {
         };
 
         let mut next_toolbar_rects = [None; 3];
-        let mut top_bars = Vec::new();
+        let mut top_bars = [(DockToolbar::Instance, egui::Rect::NOTHING); 3];
+        let mut top_len = 0_usize;
         for tb in order {
             if toolbar_visible(tb, &self.preferences)
                 && self.preferences.toolbar_area(tb) == ToolbarArea::Top
             {
                 let rect = self.show_horizontal_toolbar(ctx, tb, ToolbarArea::Top);
                 next_toolbar_rects[tb.index()] = Some(rect);
-                top_bars.push((tb, rect));
+                top_bars[top_len] = (tb, rect);
+                top_len += 1;
             }
         }
 
-        let bottom_ordered: Vec<DockToolbar> = order
-            .into_iter()
-            .filter(|&tb| {
-                toolbar_visible(tb, &self.preferences)
-                    && self.preferences.toolbar_area(tb) == ToolbarArea::Bottom
-            })
-            .collect();
-        let mut bottom_bars = Vec::with_capacity(bottom_ordered.len());
-        for &tb in bottom_ordered.iter().rev() {
+        let mut bottom_ordered = [DockToolbar::Instance; 3];
+        let mut bottom_len = 0_usize;
+        for tb in order {
+            if toolbar_visible(tb, &self.preferences)
+                && self.preferences.toolbar_area(tb) == ToolbarArea::Bottom
+            {
+                bottom_ordered[bottom_len] = tb;
+                bottom_len += 1;
+            }
+        }
+        let mut bottom_bars = [(DockToolbar::Instance, egui::Rect::NOTHING); 3];
+        for (slot, &tb) in bottom_ordered[..bottom_len].iter().rev().enumerate() {
             let rect = self.show_horizontal_toolbar(ctx, tb, ToolbarArea::Bottom);
             next_toolbar_rects[tb.index()] = Some(rect);
-            bottom_bars.push((tb, rect));
+            bottom_bars[bottom_len - 1 - slot] = (tb, rect);
         }
-        bottom_bars.reverse();
 
         if toolbar_visible(DockToolbar::Instance, &self.preferences) {
             let inst_area = self.preferences.toolbar_area(DockToolbar::Instance);
@@ -4914,7 +5709,13 @@ impl Launcher {
         }
         self.last_toolbar_rects = next_toolbar_rects;
 
-        self.handle_toolbar_drag(ctx, screen, dock_bounds, &top_bars, &bottom_bars);
+        self.handle_toolbar_drag(
+            ctx,
+            screen,
+            dock_bounds,
+            &top_bars[..top_len],
+            &bottom_bars[..bottom_len],
+        );
         self.handle_toolbar_settle(ctx, screen);
 
         egui::CentralPanel::default()
@@ -4927,6 +5728,18 @@ impl Launcher {
                 self.instance_grid(ui);
             });
         self.shortcuts(ctx);
+        self.show_shell_dialogs(ctx);
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            self.tick_updater(ctx);
+        }
+        if !self.shell_busy()
+            && (!self.queued_imports.is_empty() || self.pending_instance_editor.is_some())
+        {
+            ctx.request_repaint();
+        }
+    }
+
+    fn show_shell_dialogs(&mut self, ctx: &Context) {
         let dialog_child_active = self.active_progress.is_some()
             || self.modpack_install.is_some()
             || self.msa_login.is_some();
@@ -4944,16 +5757,31 @@ impl Launcher {
         error_shown |= self.show_active_progress(ctx, true);
         self.poll_launch_refresh_abort();
         if !error_shown {
-            self.show_error_dialog(ctx);
+            if let Some(status) = &self.standalone_exit {
+                if let Some(error) = &self.error {
+                    eprintln!("{error}");
+                    log::error!(target: "launcher::startup", "{error}");
+                    status.store(1, Ordering::Relaxed);
+                    self.clear_error();
+                }
+            } else {
+                self.show_error_dialog(ctx);
+            }
         }
-        if !ctx.input(|input| input.viewport().close_requested()) {
-            self.tick_updater(ctx);
-        }
-        if !self.shell_busy()
-            && (!self.queued_imports.is_empty() || self.pending_instance_editor.is_some())
+    }
+
+    fn update_standalone_startup(&mut self, ctx: &Context) {
+        self.show_shell_dialogs(ctx);
+        if !self.shell_busy() && self.active_launch.is_none()
+            && self.pending_startup_launch.is_none() && self.pending_instance_editor.is_none()
+            && self.queued_imports.is_empty()
         {
-            ctx.request_repaint();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    fn prefer_detached_dialogs(&self) -> bool {
+        self.standalone_exit.is_some() || self.preferences.detach_dialogs
     }
 
     pub(in crate::ui) fn begin_active_progress(
@@ -4999,7 +5827,7 @@ impl Launcher {
         let Some(mut state) = self.active_progress.take() else {
             return false;
         };
-        let detach = self.preferences.detach_dialogs;
+        let detach = self.prefer_detached_dialogs();
         let app_icon = self.artwork.app_window_icon();
         let mut hosted_error = false;
         show_progress_dialog(
@@ -5060,7 +5888,7 @@ impl Launcher {
         };
         let mut result = msa_login_dialog::MsaLoginResult::Active;
         let mut error_shown = false;
-        if self.preferences.detach_dialogs {
+        if self.prefer_detached_dialogs() {
             let vp_id = egui::ViewportId::from_hash_of("msa-login-dialog");
             let builder = egui::ViewportBuilder::default()
                 .with_title("Add Microsoft Account")

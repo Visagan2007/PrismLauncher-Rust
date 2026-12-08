@@ -17,7 +17,7 @@ use crate::ftb::{self, FtbManifest, FtbPack, FtbRelease};
 use crate::ftb_legacy::{self, LegacyFtbPack};
 use crate::instances::{
     ArchiveKind, AtlAsset, AtlInstallOptions, FlameInstallOptions, FlameOrigin, FlameUpdateOptions,
-    FtbAppPack, MrpackInstallOptions, MrpackOrigin, MrpackUpdateOptions, PreparedFlamePack,
+    FtbAppPack, InstanceTemplate, MrpackInstallOptions, MrpackOrigin, MrpackUpdateOptions, PreparedFlamePack,
     PreparedMrpack, atlauncher_loader_choices, atlauncher_selected_mods,
     download_atlauncher_asset_for_job, install_icon_from_raw_bytes, install_icon_image,
     sanitize_icon_key,
@@ -38,6 +38,7 @@ pub(super) struct AtLauncherInstallRequest {
     pub release: AtlRelease,
     pub source: AtlContentSource,
     pub suggested_icon: Option<Arc<image::RgbaImage>>,
+    pub template: Option<InstanceTemplate>,
 }
 
 pub(super) struct PackInstallSelection {
@@ -45,6 +46,7 @@ pub(super) struct PackInstallSelection {
     pub(super) group: String,
     pub(super) icon: String,
     pub(super) cached_icon: Option<Arc<image::RgbaImage>>,
+    pub(super) template: Option<InstanceTemplate>,
 }
 
 #[derive(Clone)]
@@ -53,6 +55,7 @@ struct InstallTarget {
     group: String,
     icon: String,
     icons_dir: Option<PathBuf>,
+    template: Option<InstanceTemplate>,
     origin: Option<ManagedOrigin>,
     trusted_source: bool,
     update: Option<UpdateTarget>,
@@ -306,9 +309,9 @@ fn legacy_ftb_icon_key(logo: &str) -> String {
     sanitize_icon_key(&raw, "ftb_logo")
 }
 
-fn open_install_store(root: PathBuf, icons_dir: Option<PathBuf>) -> Result<Store> {
-    let store = Store::new(root)?;
-    Ok(match icons_dir {
+fn open_install_store(root: PathBuf, target: &InstallTarget) -> Result<Store> {
+    let store = Store::new(root)?.with_instance_template(target.template.clone());
+    Ok(match target.icons_dir.clone() {
         Some(dir) => store.with_icons_dir(dir),
         None => store,
     })
@@ -326,7 +329,7 @@ impl Launcher {
         pack: LegacyFtbPack,
         version: String,
     ) {
-        let PackInstallSelection { name, group, icon, cached_icon } = selection;
+        let PackInstallSelection { name, group, icon, cached_icon, template } = selection;
         let name = if name.is_empty() {
             pack.name.clone()
         } else {
@@ -337,6 +340,7 @@ impl Launcher {
             group,
             icon,
             icons_dir: Some(self.icons_dir()),
+            template,
             origin: None,
             trusted_source: true,
             update: None,
@@ -367,7 +371,7 @@ impl Launcher {
                 progress.set_status("Installing modpack...");
                 progress.set_details("");
                 progress.set_progress(0, None);
-                let store = open_install_store(root, target.icons_dir)?;
+                let store = open_install_store(root, &target)?;
                 let mut icon = target.icon;
                 if icon.is_empty() && (!pack.logo.trim().is_empty() || cached_icon.is_some()) {
                     let key = legacy_ftb_icon_key(&pack.logo);
@@ -413,12 +417,13 @@ impl Launcher {
         pack: TechnicPackDetails,
         version: String,
     ) {
-        let PackInstallSelection { name, group, icon, cached_icon } = selection;
+        let PackInstallSelection { name, group, icon, cached_icon, template } = selection;
         let target = InstallTarget {
             name,
             group,
             icon,
             icons_dir: Some(self.icons_dir()),
+            template,
             origin: None,
             trusted_source: false,
             update: None,
@@ -481,7 +486,7 @@ impl Launcher {
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                let store = open_install_store(root, target.icons_dir)?;
+                let store = open_install_store(root, &target)?;
                 let mut icon = target.icon;
                 if icon.is_empty() {
                     let key = sanitize_icon_key(&format!("technic_{}", install.slug), "technic");
@@ -524,12 +529,13 @@ impl Launcher {
         pack: FtbPack,
         release: FtbRelease,
     ) {
-        let PackInstallSelection { name, group, icon, cached_icon } = selection;
+        let PackInstallSelection { name, group, icon, cached_icon, template } = selection;
         let target = InstallTarget {
             name,
             group,
             icon,
             icons_dir: Some(self.icons_dir()),
+            template,
             origin: None,
             trusted_source: true,
             update: None,
@@ -597,7 +603,7 @@ impl Launcher {
                     })
                     .map(|file| file.file_id)
                     .collect::<Vec<_>>();
-                let store = open_install_store(root, target.icons_dir)?;
+                let store = open_install_store(root, &target)?;
                 let mut icon = target.icon;
                 if icon.is_empty() {
                     let key = sanitize_icon_key(
@@ -658,6 +664,7 @@ impl Launcher {
             group: request.group,
             icon: request.icon,
             icons_dir: Some(icons_dir.clone()),
+            template: request.template,
             origin: None,
             trusted_source: true,
             update: None,
@@ -734,7 +741,7 @@ impl Launcher {
                         })
                         .map(|item| item.name.clone())
                         .collect::<Vec<_>>();
-                let store = open_install_store(root, target.icons_dir)?;
+                let store = open_install_store(root, &target)?;
                 let mut icon = target.icon;
                 if icon.is_empty()
                     && let Ok(rgba) = crate::atlauncher::pack_icon(&install.pack)
@@ -817,6 +824,7 @@ impl Launcher {
         name: String,
         group: String,
         icon: Option<String>,
+        template: Option<InstanceTemplate>,
     ) {
         let icons_dir = self.icons_dir();
         let (_progress, progress_state, cancelled) = new_progress_state(
@@ -832,6 +840,7 @@ impl Launcher {
                 group: group.clone(),
                 icon: String::new(),
                 icons_dir: Some(icons_dir.clone()),
+                template: template.clone(),
                 origin: None,
                 trusted_source: true,
                 update: None,
@@ -843,7 +852,8 @@ impl Launcher {
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                open_install_store(root, Some(icons_dir))
+                Store::new(root)
+                    .map(|store| store.with_icons_dir(icons_dir).with_instance_template(template))
                     .and_then(|store| store.import_ftb_app(&pack, &name, &group, icon.as_deref()))
                     .map(PreparedArchive::Imported)
             });
@@ -859,12 +869,15 @@ impl Launcher {
         name: String,
         group: String,
         icon: String,
+        template: Option<InstanceTemplate>,
     ) {
+        log::info!(target: "launcher::jobs", "Preparing a local instance archive");
         let target = InstallTarget {
             name,
             group,
             icon,
             icons_dir: Some(self.icons_dir()),
+            template,
             origin: None,
             trusted_source: false,
             update: None,
@@ -897,7 +910,7 @@ impl Launcher {
         project: &PackProject,
         version: &PackVersion,
     ) {
-        let PackInstallSelection { name, group, icon, cached_icon } = selection;
+        let PackInstallSelection { name, group, icon, cached_icon, template } = selection;
         let (progress, progress_state, cancelled) = new_progress_state(
             ctx,
             progress_title(&name),
@@ -924,6 +937,7 @@ impl Launcher {
             group,
             icon,
             icons_dir: Some(icons_dir.clone()),
+            template,
             origin: Some(ManagedOrigin::Modrinth {
                 project_id: project.id.clone(),
                 version_id: version.id.clone(),
@@ -972,7 +986,7 @@ impl Launcher {
         project: &FlameSearchItem,
         version: &FlameVersion,
     ) {
-        let PackInstallSelection { name, group, icon, cached_icon } = selection;
+        let PackInstallSelection { name, group, icon, cached_icon, template } = selection;
         let icons_dir = self.icons_dir();
         let resolve_icon = icon.is_empty();
         let slug_or_id = if project.slug.is_empty() {
@@ -991,6 +1005,7 @@ impl Launcher {
             group,
             icon,
             icons_dir: Some(icons_dir.clone()),
+            template,
             origin: Some(ManagedOrigin::CurseForge(FlameOrigin {
                 project_id: project.id,
                 version_id: version.id,
@@ -1081,6 +1096,7 @@ impl Launcher {
                 self.reload();
                 self.select(instance.id);
                 self.flash = format!("Imported {}.", instance.name);
+                self.show_instance_template_warning(job.target.template.as_ref());
             }
             Ok(PreparedArchive::Modrinth(pack, suggested_icon)) => {
                 let needs_approval =
@@ -1144,7 +1160,7 @@ impl Launcher {
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                open_install_store(root, target.icons_dir.clone()).and_then(|store| {
+                open_install_store(root, &target).and_then(|store| {
                     let managed = match &target.origin {
                         Some(ManagedOrigin::Modrinth {
                             project_id,
@@ -1312,7 +1328,7 @@ impl Launcher {
         thread::spawn(move || {
             let result = super::run_guarded(|| {
                 let enabled_optional = review.enabled_optional.into_iter().collect::<Vec<_>>();
-                open_install_store(root, target.icons_dir.clone()).and_then(|store| {
+                open_install_store(root, &target).and_then(|store| {
                     let managed = match target.origin {
                         Some(ManagedOrigin::CurseForge(origin)) => Some(origin),
                         _ => None,
@@ -1397,6 +1413,10 @@ impl Launcher {
                     } else {
                         format!("The instance updated to pack version {version_name} successfully.")
                     };
+                    if matches!(&self.dialog, Some(super::Dialog::Edit(edited, ..)) if edited.id == instance.id) {
+                        self.dialog = None;
+                        self.clear_editor_state();
+                    }
                     self.show_error_box(
                         "Update Successful",
                         super::MessageBoxIcon::Information,
@@ -1404,6 +1424,7 @@ impl Launcher {
                     );
                 } else {
                     self.flash = format!("Added {}.", instance.name);
+                    self.show_instance_template_warning(job.target.template.as_ref());
                 }
             }
             Err(_) if job.is_cancelled() => {
@@ -1411,7 +1432,15 @@ impl Launcher {
             }
             Err(error) => {
                 self.flash = "Modpack installation failed.".into();
-                self.show_error(error);
+                if let Some(update) = &job.target.update {
+                    self.show_error_box(
+                        "Update Failed",
+                        super::MessageBoxIcon::Critical,
+                        format!("The instance {} could not be updated.\n\n{error:#}", update.instance.name),
+                    );
+                } else {
+                    self.show_error(error);
+                }
             }
         }
     }
@@ -1448,6 +1477,7 @@ impl Launcher {
                 group: String::new(),
                 icon: String::new(),
                 icons_dir: None,
+                template: None,
                 origin: None,
                 trusted_source: true,
                 update: None,
@@ -1476,7 +1506,7 @@ impl Launcher {
         let Some(mut job) = self.modpack_install.take() else {
             return false;
         };
-        let detach = self.preferences.detach_dialogs;
+        let detach = self.prefer_detached_dialogs();
         let app_icon = self.artwork.app_window_icon();
 
         if job.is_progress_stage() {
@@ -1753,6 +1783,7 @@ impl Launcher {
         name: String,
         group: String,
         icon: String,
+        template: Option<InstanceTemplate>,
     ) {
         let progress = TaskProgress::noop();
         progress.finish();
@@ -1764,6 +1795,7 @@ impl Launcher {
                 group,
                 icon,
                 icons_dir: Some(self.icons_dir()),
+                template,
                 origin: None,
                 trusted_source: false,
                 update: None,
@@ -1775,6 +1807,7 @@ impl Launcher {
     }
 
     fn download_remote_import(&mut self, ctx: &Context, mut job: PackInstall, url: reqwest::Url) {
+        log::info!(target: "launcher::jobs", "Downloading an instance archive");
         let progress = job.reset_progress(ctx, "Downloading modpack...", true, true);
         let cancelled = job.cancelled.clone();
         let target = job.target.clone();
@@ -1813,6 +1846,7 @@ impl Launcher {
         name: String,
         group: String,
         icon: String,
+        template: Option<InstanceTemplate>,
     ) {
         let client = self.curseforge_client();
         let (progress, progress_state, cancelled) = new_progress_state(
@@ -1830,6 +1864,7 @@ impl Launcher {
                 group,
                 icon,
                 icons_dir: Some(icons_dir.clone()),
+                template,
                 origin: Some(ManagedOrigin::CurseForge(FlameOrigin {
                     project_id,
                     version_id: file_id,
@@ -1898,6 +1933,7 @@ impl Launcher {
             group: instance.group.clone(),
             icon: instance.icon.clone(),
             icons_dir: None,
+            template: None,
             origin: (!project_id.is_empty()).then_some(ManagedOrigin::Modrinth {
                 project_id,
                 version_id,
@@ -1975,6 +2011,7 @@ impl Launcher {
             group: instance.group.clone(),
             icon: instance.icon.clone(),
             icons_dir: None,
+            template: None,
             origin,
             trusted_source,
             update: Some(UpdateTarget {
@@ -2130,7 +2167,7 @@ fn prepare_archive(
                 md5: None,
                 expected_size: None,
             };
-            let instance = open_install_store(root, target.icons_dir.clone())?
+            let instance = open_install_store(root, target)?
                 .install_technic_pack(
                     std::iter::once(Ok(archive)),
                     TechnicInstallOptions {
@@ -2146,7 +2183,7 @@ fn prepare_archive(
         }
         ArchiveKind::Prism | ArchiveKind::Unknown => {
             let name = (!target.name.is_empty()).then_some(target.name.as_str());
-            let store = open_install_store(root, target.icons_dir.clone())?;
+            let store = open_install_store(root, target)?;
             let instance = if cancelled.is_some() || !target.icon.is_empty() {
                 let icon = (!target.icon.is_empty()).then_some(target.icon.as_str());
                 store.import_zip_with_options(source, name, &target.group, icon, cancelled)?
@@ -2181,6 +2218,7 @@ mod tests {
             group: "Fixtures".into(),
             icon: "grass".into(),
             icons_dir: None,
+            template: None,
             origin: None,
             trusted_source: false,
             update: None,
@@ -2243,6 +2281,7 @@ mod tests {
             group: String::new(),
             icon: String::new(),
             icons_dir: Some(icons_dir.clone()),
+            template: None,
             origin: None,
             trusted_source: false,
             update: None,
@@ -2254,7 +2293,7 @@ mod tests {
         };
         assert!(suggested.is_none());
 
-        let store = open_install_store(root, target.icons_dir.clone())?;
+        let store = open_install_store(root, &target)?;
         let installed = store.install_mrpack(
             prepared,
             MrpackInstallOptions {

@@ -114,6 +114,7 @@ impl VersionPageState {
             }
             Err(error) => {
                 modal.versions.clear();
+                modal.selected = None;
                 modal.error = Some(format!("{error:#}"));
             }
         }
@@ -166,6 +167,23 @@ pub(in crate::ui) struct ChangeVersionModal {
     versions: Vec<ComponentVersionEntry>,
     selected: Option<usize>,
     error: Option<String>,
+}
+
+impl ChangeVersionModal {
+    fn visible_versions(&mut self, search_changed: bool) -> Vec<usize> {
+        let query = self.filter.trim();
+        let visible: Vec<_> = self.versions.iter().enumerate().filter_map(|(index, entry)| {
+            (query.is_empty()
+                || contains_ignore_ascii_case(&entry.version, query)
+                || contains_ignore_ascii_case(&entry.kind, query)).then_some(index)
+        }).collect();
+        if (search_changed && !query.is_empty())
+            || self.selected.is_none_or(|index| !visible.contains(&index))
+        {
+            self.selected = visible.first().copied();
+        }
+        visible
+    }
 }
 
 pub(in crate::ui) struct LoaderConflictItem {
@@ -394,7 +412,7 @@ impl Launcher {
             || (has_quilt && !has_hashed)
     }
 
-    fn spawn_deps_sync(&mut self, ctx: &Context, instance: &Instance, explicit_reload: bool) {
+    pub(super) fn spawn_deps_sync(&mut self, ctx: &Context, instance: &Instance, explicit_reload: bool) {
         if self.editor_page_state.version_page.deps_sync_in_flight.is_some() {
             return;
         }
@@ -1001,7 +1019,7 @@ impl Launcher {
                 self.flash = "Reloading instance components…".into();
             }
             Some(VersionAction::DownloadAll) => {
-                if !self.accounts.iter().any(crate::system::auth::Account::owns_minecraft) {
+                if !self.has_minecraft_owner() {
                     self.editor_page_state.version_page.warning_popup = Some((
                         MessageBoxIcon::Warning,
                         "Error".into(),
@@ -1305,7 +1323,7 @@ impl Launcher {
                 ui.set_width(480.0);
                 ui.heading(format!("Change {} version", modal_state.component_name));
                 ui.separator();
-                ui.add(
+                let search = ui.add(
                     egui::TextEdit::singleline(&mut modal_state.filter)
                         .hint_text("Search versions")
                         .desired_width(460.0),
@@ -1329,23 +1347,29 @@ impl Launcher {
                     };
                     ui.label(message);
                 } else {
-                    let q = modal_state.filter.to_ascii_lowercase();
-                    let filtered: Vec<(usize, &ComponentVersionEntry)> = modal_state
-                        .versions
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, v)| {
-                            q.is_empty()
-                                || contains_ignore_ascii_case(&v.version, &q)
-                                || contains_ignore_ascii_case(&v.kind, &q)
-                        })
-                        .collect();
+                    let filtered = modal_state.visible_versions(search.changed());
+                    let mut scroll_to_selection = search.changed();
+                    if search.has_focus() {
+                        let movement = ui.input_mut(|input| {
+                            isize::from(input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+                                - isize::from(input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                        });
+                        if movement != 0
+                            && let Some(position) = filtered.iter().position(|index| Some(*index) == modal_state.selected)
+                            && let Some(next) = position.checked_add_signed(movement)
+                            && let Some(&index) = filtered.get(next)
+                        {
+                            modal_state.selected = Some(index);
+                            scroll_to_selection = true;
+                        }
+                    }
                     let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
                     egui::ScrollArea::vertical()
                         .max_height(260.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            for (idx, entry) in filtered {
+                            for idx in filtered {
+                                let entry = &modal_state.versions[idx];
                                 let is_sel = modal_state.selected == Some(idx);
                                 let (r, resp) = ui.allocate_exact_size(
                                     vec2(ui.available_width(), 22.0),
@@ -1353,6 +1377,9 @@ impl Launcher {
                                 );
                                 if is_sel {
                                     ui.painter().rect_filled(r, 0.0, highlight_bg);
+                                    if scroll_to_selection {
+                                        resp.scroll_to_me(Some(Align::Center));
+                                    }
                                 } else if resp.hovered() {
                                     ui.painter().rect_filled(
                                         r,
@@ -1746,6 +1773,31 @@ fn component_version_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtering_component_versions_selects_only_a_visible_version() {
+        let mut modal = ChangeVersionModal {
+            uid: "org.lwjgl3".into(),
+            component_name: "LWJGL 3".into(),
+            current_version: "3.2.2".into(),
+            request_id: 1,
+            loading: false,
+            filter: "3.3".into(),
+            versions: ["3.2.2", "3.3.1", "3.3.3"].into_iter().map(|version| ComponentVersionEntry {
+                version: version.into(), kind: "release".into(), released: String::new(),
+            }).collect(),
+            selected: Some(0),
+            error: None,
+        };
+        assert_eq!(modal.visible_versions(true), [1, 2]);
+        assert_eq!(modal.selected, Some(1));
+        modal.filter = "missing".into();
+        assert!(modal.visible_versions(true).is_empty());
+        assert_eq!(modal.selected, None);
+        modal.filter.clear();
+        assert_eq!(modal.visible_versions(true), [0, 1, 2]);
+        assert_eq!(modal.selected, Some(0));
+    }
 
     #[test]
     fn version_picker_filters_parent_and_marks_external_recommendation() {

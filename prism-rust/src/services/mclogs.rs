@@ -216,6 +216,61 @@ mod tests {
     }
 
     #[test]
+    fn custom_paste_services_send_redacted_content_in_their_wire_formats() -> Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        for (service, path, mime, reply, link) in [
+            ("0x0.st", "/custom", "multipart/form-data", "https://0x0.st/a\n", "https://0x0.st/a"),
+            ("hastebin", "/custom/documents", "text/plain", r#"{"key":"a"}"#, "/custom/a"),
+            ("paste.gg", "/custom/api/v1/pastes", "application/json",
+                r#"{"status":"success","result":{"id":"a"}}"#, "/custom/p/anonymous/a"),
+            ("mclo.gs", "/custom/1/log", "application/x-www-form-urlencoded",
+                r#"{"success":true,"url":"https://mclo.gs/a"}"#, "https://mclo.gs/a"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let origin = format!("http://{}", listener.local_addr()?);
+            let worker = std::thread::spawn(move || -> Result<(String, String)> {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+                let mut reader = BufReader::new(&mut stream);
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                        break;
+                    }
+                    headers.push_str(&line);
+                }
+                let lower = headers.to_ascii_lowercase();
+                let length = lower.lines().find_map(|line| line.strip_prefix("content-length:"))
+                    .context("Missing content length")?.trim().parse()?;
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body)?;
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())?;
+                Ok((headers, String::from_utf8(body)?))
+            });
+            let result = upload_paste(service, &format!("{origin}/custom"), "token=secret123")?;
+            let (headers, body) = worker.join().expect("paste fixture thread")?;
+            assert!(headers.starts_with(&format!("POST {path} HTTP/1.1")));
+            assert!(headers.to_ascii_lowercase().contains(&format!("content-type: {mime}")));
+            assert!(!body.contains("secret123"));
+            if service == "paste.gg" {
+                let data: serde_json::Value = serde_json::from_str(&body)?;
+                assert_eq!(data["files"][0]["name"], "log.txt");
+                assert_eq!(data["files"][0]["content"]["value"], "token=<redacted>");
+            } else if service == "mclo.gs" {
+                assert_eq!(body, "content=token%3D%3Credacted%3E");
+            } else {
+                assert!(body.contains("token=<redacted>"));
+            }
+            let expected = if link.starts_with('/') { format!("{origin}{link}") } else { link.to_owned() };
+            assert_eq!(result, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn upload_log_enforces_https_and_bounded_response() -> Result<()> {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;

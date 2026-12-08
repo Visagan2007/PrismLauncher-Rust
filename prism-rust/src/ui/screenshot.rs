@@ -17,12 +17,35 @@ pub(super) fn is_png(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
 }
 
+pub(super) fn readable(path: &Path) -> bool {
+    path.is_file() && File::open(path).is_ok()
+}
+
+pub(super) fn writable(path: &Path) -> bool {
+    path.is_file() && fs::OpenOptions::new().write(true).open(path).is_ok()
+}
+
 pub(super) fn copy_image(ctx: &egui::Context, path: &Path) -> Result<()> {
     ctx.copy_image(decode_image(path)?);
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn copy_files(
+    clipboard: &mut Option<arboard::Clipboard>,
+    paths: &[PathBuf],
+) -> Result<()> {
+    let clipboard = match clipboard {
+        Some(clipboard) => clipboard,
+        None => clipboard.insert(arboard::Clipboard::new().context("Open the native clipboard")?),
+    };
+    clipboard
+        .set()
+        .file_list(paths)
+        .context("Write files to the native clipboard")
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(super) fn copy_files(ctx: &egui::Context, paths: &[PathBuf]) -> Result<()> {
     let uris = paths.iter().map(|path| {
         reqwest::Url::from_file_path(path).map(|url| url.to_string())
@@ -172,6 +195,30 @@ fn decode_image(path: &Path) -> Result<egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_actions_require_accessible_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("screenshot.png");
+        assert!(!readable(&file));
+        assert!(!writable(&file));
+        assert!(!readable(directory.path()));
+        assert!(!writable(directory.path()));
+        fs::write(&file, [])?;
+        assert!(readable(&file));
+        assert!(writable(&file));
+        #[cfg(windows)]
+        {
+            let permissions = fs::metadata(&file)?.permissions();
+            let mut readonly = permissions.clone();
+            readonly.set_readonly(true);
+            fs::set_permissions(&file, readonly)?;
+            assert!(readable(&file));
+            assert!(!writable(&file));
+            fs::set_permissions(&file, permissions)?;
+        }
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]

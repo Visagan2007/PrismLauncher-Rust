@@ -26,7 +26,6 @@ use crate::system::progress::{
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
 const MIN_TIMEOUT_SECS: u64 = 1;
 const MAX_TIMEOUT_SECS: u64 = 600;
-const MIN_ASSET_TIMEOUT_SECS: u64 = 30;
 const MAX_CONNECT_TIMEOUT_SECS: u64 = 15;
 const MAX_PREALLOC_BYTES: u64 = 1024 * 1024;
 const READ_CHUNK_SIZE: usize = 16 * 1024;
@@ -37,6 +36,7 @@ const MIN_CONCURRENT_DOWNLOADS: u32 = 1;
 const MAX_CONCURRENT_DOWNLOADS: u32 = 50;
 const MAX_RATE_LIMIT_RETRIES: u32 = 4;
 const MAX_RATE_LIMIT_DELAY_SECS: u64 = 60;
+const FIRST_RATE_LIMIT_DELAY_SECS: u64 = 10;
 
 /// Runs independent transfers with bounded concurrency. Progress is delivered
 /// in completion order on the calling thread.
@@ -120,7 +120,7 @@ pub struct HttpConfig {
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
-            proxy_mode: ProxyMode::System,
+            proxy_mode: ProxyMode::None,
             proxy_addr: String::new(),
             proxy_port: 0,
             proxy_user: String::new(),
@@ -144,7 +144,7 @@ impl HttpConfig {
         timeout_secs: u32,
     ) -> Self {
         let trimmed_type = proxy_type.trim();
-        let proxy_mode = if trimmed_type.eq_ignore_ascii_case("none") {
+        let proxy_mode = if trimmed_type.is_empty() || trimmed_type.eq_ignore_ascii_case("none") {
             ProxyMode::None
         } else if trimmed_type.eq_ignore_ascii_case("http") {
             ProxyMode::Http
@@ -1231,21 +1231,22 @@ fn execute_item_with_rate_limit<T>(
                     err.is_cancelled = true;
                     return Err(err);
                 }
-                if err.http_status == Some(429)
-                    && let Some(delay) = err.retry_after_secs
-                    && delay <= MAX_RATE_LIMIT_DELAY_SECS
-                    && rate_limit_retries < MAX_RATE_LIMIT_RETRIES
-                {
-                    rate_limit_retries += 1;
-                    if !wait_rate_limit_delay(step, delay, cancelled, progress) {
-                        return Err(TransferError::cancelled(url));
-                    }
-                    if !initial_status.is_empty() {
-                        step.set_status(initial_status.to_owned());
-                    }
-                    continue;
+                if err.http_status != Some(429) || rate_limit_retries >= MAX_RATE_LIMIT_RETRIES {
+                    return Err(err);
                 }
-                return Err(err);
+                let delay = err.retry_after_secs.unwrap_or_else(|| {
+                    (FIRST_RATE_LIMIT_DELAY_SECS << rate_limit_retries).min(MAX_RATE_LIMIT_DELAY_SECS)
+                });
+                if delay > MAX_RATE_LIMIT_DELAY_SECS {
+                    return Err(err);
+                }
+                rate_limit_retries += 1;
+                if !wait_rate_limit_delay(step, delay, cancelled, progress) {
+                    return Err(TransferError::cancelled(url));
+                }
+                if !initial_status.is_empty() {
+                    step.set_status(initial_status.to_owned());
+                }
             }
         }
     }
@@ -1366,7 +1367,7 @@ impl HttpPool {
         if let Some(client) = &self.asset {
             return Ok(client.clone());
         }
-        let timeout = Duration::from_secs(self.config.timeout_secs.max(MIN_ASSET_TIMEOUT_SECS));
+        let timeout = Duration::from_secs(self.config.timeout_secs);
         let client = self
             .client_builder(timeout)?
             .build()
@@ -1395,13 +1396,8 @@ impl HttpPool {
             ProxyMode::None => {
                 builder = builder.no_proxy();
             }
-            ProxyMode::Socks5 => {
-                bail!(
-                    "SOCKS5 proxies are not supported; select HTTP, None, or Use system settings."
-                );
-            }
-            ProxyMode::Http => {
-                let proxy = build_http_proxy(&self.config)?;
+            ProxyMode::Http | ProxyMode::Socks5 => {
+                let proxy = build_configured_proxy(&self.config)?;
                 builder = builder.proxy(proxy);
             }
         }
@@ -1423,14 +1419,19 @@ fn no_https_downgrade() -> reqwest::redirect::Policy {
     })
 }
 
-fn build_http_proxy(config: &HttpConfig) -> Result<reqwest::Proxy> {
+fn build_configured_proxy(config: &HttpConfig) -> Result<reqwest::Proxy> {
+    let (scheme, label) = if config.proxy_mode == ProxyMode::Socks5 {
+        ("socks5h", "SOCKS5")
+    } else {
+        ("http", "HTTP")
+    };
     let host = config.proxy_addr.trim();
-    ensure!(!host.is_empty(), "HTTP proxy address cannot be empty");
+    ensure!(!host.is_empty(), "{label} proxy address cannot be empty");
     ensure!(
         !host.chars().any(char::is_whitespace)
             && !host.chars().any(char::is_control)
             && !host.contains(['@', '/', '\\', '?', '#']),
-        "HTTP proxy address contains invalid characters"
+        "{label} proxy address contains invalid characters"
     );
 
     let formatted_host = if host.parse::<Ipv6Addr>().is_ok() {
@@ -1439,37 +1440,37 @@ fn build_http_proxy(config: &HttpConfig) -> Result<reqwest::Proxy> {
         let inner = &host[1..host.len() - 1];
         ensure!(
             inner.parse::<Ipv6Addr>().is_ok(),
-            "HTTP proxy IPv6 address is invalid"
+            "{label} proxy IPv6 address is invalid"
         );
         host.to_owned()
     } else {
         ensure!(
             !host.contains(':'),
-            "HTTP proxy address must be a host or IP without a scheme or port"
+            "{label} proxy address must be a host or IP without a scheme or port"
         );
         host.to_owned()
     };
 
     let url_str = if config.proxy_port == 0 {
-        format!("http://{formatted_host}")
+        format!("{scheme}://{formatted_host}")
     } else {
-        format!("http://{formatted_host}:{}", config.proxy_port)
+        format!("{scheme}://{formatted_host}:{}", config.proxy_port)
     };
     let parsed = reqwest::Url::parse(&url_str)
-        .with_context(|| format!("Invalid HTTP proxy URL '{url_str}'"))?;
+        .with_context(|| format!("Invalid {label} proxy URL '{url_str}'"))?;
     ensure!(
-        parsed.scheme() == "http"
+        parsed.scheme() == scheme
             && parsed.has_host()
             && parsed.username().is_empty()
             && parsed.password().is_none()
-            && parsed.path() == "/"
+            && matches!(parsed.path(), "" | "/")
             && parsed.query().is_none()
             && parsed.fragment().is_none()
             && (config.proxy_port != 0 || parsed.port().is_none()),
-        "Invalid HTTP proxy address '{host}'"
+        "Invalid {label} proxy address '{host}'"
     );
 
-    let mut proxy = reqwest::Proxy::all(parsed).context("Configure HTTP proxy")?;
+    let mut proxy = reqwest::Proxy::all(parsed).with_context(|| format!("Configure {label} proxy"))?;
     if !config.proxy_user.trim().is_empty() {
         proxy = proxy.basic_auth(&config.proxy_user, &config.proxy_pass);
     }
@@ -1551,19 +1552,68 @@ mod tests {
     }
 
     #[test]
-    fn socks5_proxy_returns_explicit_unsupported_error() {
-        let pool = HttpPool::new(HttpConfig {
-            proxy_mode: ProxyMode::Socks5,
-            proxy_addr: "127.0.0.1".into(),
-            proxy_port: 1080,
-            ..Default::default()
-        });
-        let err = pool
-            .client_builder(Duration::from_secs(15))
-            .expect_err("SOCKS5 proxy must return an error");
-        let msg = err.to_string().to_ascii_lowercase();
-        assert!(msg.contains("socks5"), "unexpected error: {err}");
-        assert!(msg.contains("not supported") || msg.contains("unsupported"));
+    fn socks5_proxy_resolves_the_destination_through_the_proxy_with_optional_auth() -> Result<()> {
+        for (user, password) in [("", ""), ("fixture-user", "p@ss:word")] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let client = HttpPool::new(HttpConfig {
+                proxy_mode: ProxyMode::Socks5,
+                proxy_addr: "127.0.0.1".into(),
+                proxy_port: listener.local_addr()?.port(),
+                proxy_user: user.into(),
+                proxy_pass: password.into(),
+                timeout_secs: 2,
+                ..Default::default()
+            }).api_client()?;
+            let worker = thread::spawn(move || -> Result<()> {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut header = [0; 2];
+                stream.read_exact(&mut header)?;
+                assert_eq!(header[0], 5);
+                let mut methods = vec![0; usize::from(header[1])];
+                stream.read_exact(&mut methods)?;
+                let method = if user.is_empty() { 0 } else { 2 };
+                assert!(methods.contains(&method));
+                stream.write_all(&[5, method])?;
+                if method == 2 {
+                    stream.read_exact(&mut header)?;
+                    assert_eq!(header[0], 1);
+                    let mut username = vec![0; usize::from(header[1])];
+                    stream.read_exact(&mut username)?;
+                    let mut length = [0];
+                    stream.read_exact(&mut length)?;
+                    let mut received_password = vec![0; usize::from(length[0])];
+                    stream.read_exact(&mut received_password)?;
+                    assert_eq!(username, user.as_bytes());
+                    assert_eq!(received_password, password.as_bytes());
+                    stream.write_all(&[1, 0])?;
+                }
+                let mut request = [0; 5];
+                stream.read_exact(&mut request)?;
+                assert_eq!(&request[..4], &[5, 1, 0, 3]);
+                let mut host = vec![0; usize::from(request[4])];
+                stream.read_exact(&mut host)?;
+                stream.read_exact(&mut header)?;
+                assert_eq!(host, b"fixture.invalid");
+                assert_eq!(u16::from_be_bytes(header), 80);
+                stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])?;
+
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                assert_eq!(line.trim_end(), "GET /through-proxy HTTP/1.1");
+                line.clear();
+                while reader.read_line(&mut line)? > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied")?;
+                Ok(())
+            });
+            let response = client.get("http://fixture.invalid/through-proxy").send()?.text()?;
+            worker.join().expect("SOCKS5 fixture")?;
+            assert_eq!(response, "proxied");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1714,9 +1764,10 @@ mod tests {
         assert_eq!(pool.asset_builds, 1);
 
         // Changing transport settings (proxy/timeout) must bump generation and clear cached clients.
+        assert_eq!(pool.config.proxy_mode, ProxyMode::None);
         pool.configure(
             HttpConfig {
-                proxy_mode: ProxyMode::None,
+                proxy_mode: ProxyMode::System,
                 ..HttpConfig::default()
             }
             .with_transfer_limits(5, 16),
@@ -2052,7 +2103,12 @@ mod tests {
             Ok(())
         });
         let timeout = Duration::from_secs(1);
-        let client = direct_test_client(timeout);
+        let client = HttpPool::new(HttpConfig {
+            timeout_secs: timeout.as_secs(),
+            proxy_mode: ProxyMode::None,
+            ..HttpConfig::default()
+        })
+        .asset_client()?;
         let started = Instant::now();
         let response = client.get(url).send()?;
         let mut output = tempfile::NamedTempFile::new()?;
@@ -2064,6 +2120,79 @@ mod tests {
         worker.join().unwrap()?;
         assert!(started.elapsed() > timeout);
         assert_eq!(std::fs::read(output.path())?, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_asset_timeout_applies_when_response_data_stops_arriving() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (release, wait) = mpsc::channel();
+        let (received, wait_for_first_byte) = mpsc::channel();
+        let worker = thread::spawn(move || -> io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line)? > 0 && line != "\r\n" {
+                line.clear();
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\na")?;
+            wait_for_first_byte.recv_timeout(Duration::from_secs(3)).unwrap();
+            if wait.recv_timeout(Duration::from_millis(1800)).is_err() {
+                stream.write_all(b"b")?;
+            }
+            Ok(())
+        });
+        let client = HttpPool::new(HttpConfig {
+            timeout_secs: 1,
+            proxy_mode: ProxyMode::None,
+            ..HttpConfig::default()
+        })
+        .asset_client()?;
+        let mut response = client.get(url).send()?;
+        let mut byte = [0];
+        response.read_exact(&mut byte)?;
+        assert_eq!(&byte, b"a");
+        received.send(())?;
+        let result = response.read_exact(&mut byte);
+        let _ = release.send(());
+        worker.join().unwrap()?;
+        assert!(result.is_err(), "An idle transfer should time out");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_retry_after_uses_a_cancellable_fallback_wait() -> Result<()> {
+        let url = Url::parse("https://example.invalid/limited")?;
+        let progress = TaskProgress::noop();
+        let worker_progress = Arc::clone(&progress);
+        let watcher = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let snapshot = worker_progress.snapshot();
+                let waiting = "Rate Limited: Waiting 10 seconds";
+                if snapshot.status == waiting || snapshot.steps.iter().any(|step| step.status == waiting) {
+                    worker_progress.abort();
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            worker_progress.abort();
+            false
+        });
+        let result = run_download_job(
+            &[url],
+            DownloadJobOptions { job_name: "Fallback", workers: 1, max_tries: 0, ask_retry: false },
+            Some(&progress),
+            progress.cancelled_flag(),
+            |url| Some(url.clone()),
+            |url, _, _| Err(TransferError::from_http_status(
+                Some(url), reqwest::StatusCode::TOO_MANY_REQUESTS, None,
+            )),
+        );
+        assert!(result.is_err());
+        assert!(watcher.join().unwrap(), "The request should wait before retrying without Retry-After");
         Ok(())
     }
 
@@ -2849,8 +2978,9 @@ mod tests {
         assert_eq!(hits.load(Ordering::Relaxed), 2);
         assert!(saw_wait_status.load(Ordering::Relaxed));
 
-        // Retry-After > 60 or missing Retry-After fails immediately without sleeping
-        for retry_after in [Some(61), None] {
+        // An explicit Retry-After above the wait cap is handed back to the job.
+        {
+            let retry_after = Some(61);
             let started = std::time::Instant::now();
             let over_items = [reqwest::Url::parse("https://example.invalid/over60")?];
             let over_prog = crate::system::progress::TaskProgress::noop();

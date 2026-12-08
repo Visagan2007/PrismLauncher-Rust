@@ -1122,6 +1122,7 @@ pub(crate) fn fetch_profile_and_skin_with_client(
         cached_path = Some(path.clone());
     }
     account.skin = Some(AccountSkin {
+        texture_id: profile.skin_id,
         name: String::new(),
         model: profile.skin_variant.as_api_str().to_owned(),
         url: skin_url,

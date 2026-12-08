@@ -4,6 +4,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=PRISM_CURSEFORGE_BUILD_API_KEY");
     println!("cargo:rerun-if-env-changed=PRISM_MSA_BUILD_CLIENT_ID");
 
     emit_build_details();

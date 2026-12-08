@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Align, Color32, Context, Layout, Margin, Sense, Ui, pos2, vec2};
 
@@ -17,6 +17,7 @@ use crate::instances::Instance;
 use crate::services::imgur;
 
 const MAX_THUMBNAIL_WORKERS: usize = 2;
+const SCREENSHOT_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 fn screenshot_thumb_key(item: &CachedScreenshotEntry) -> ScreenshotThumbKey {
     ScreenshotThumbKey {
@@ -92,9 +93,13 @@ impl ScreenshotsPageState {
     fn ensure_loaded(&mut self, folder: &Path, caches: &mut EditorTabCaches) {
         let changed_folder = self.folder.as_deref() != Some(folder);
         let dir_stamp = dir_modified_stamp(folder);
+        // In-place edits change the file metadata without touching the directory listing.
+        let recheck = !changed_folder && self.last_scan.is_some_and(|last| {
+            last.elapsed() >= SCREENSHOT_RECHECK_INTERVAL
+        });
 
         let cached = caches.screenshots.get(folder)
-            .filter(|cached| !cached.dirty && cached.dir_stamp == dir_stamp);
+            .filter(|cached| !recheck && !cached.dirty && cached.dir_stamp == dir_stamp);
         if cached.is_some() && self.last_scan.is_some() && !changed_folder {
             return;
         }
@@ -182,6 +187,7 @@ impl Launcher {
             }
         };
         let shots_path = game_dir.join("screenshots");
+        ui.ctx().request_repaint_after(SCREENSHOT_RECHECK_INTERVAL);
 
         self.editor_page_state
             .screenshots_page
@@ -202,8 +208,12 @@ impl Launcher {
             })
             .map(|item| item.path.clone())
             .collect();
-        let has_sel = !selected_list.is_empty();
-        let single_png = (selected_list.len() == 1 && screenshot::is_png(&selected_list[0]))
+        let all_readable = !selected_list.is_empty()
+            && selected_list.iter().all(|path| screenshot::readable(path));
+        let all_writable = !selected_list.is_empty()
+            && selected_list.iter().all(|path| screenshot::writable(path));
+        let single_png = (all_readable && selected_list.len() == 1
+            && screenshot::is_png(&selected_list[0]))
             .then(|| selected_list[0].clone());
         let upload_busy = self.editor_page_state.screenshots_upload_active;
 
@@ -229,19 +239,19 @@ impl Launcher {
             if ui
                 .ctx()
                 .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
-                && has_sel
+                && all_writable
             {
                 act_delete = true;
             } else if ui
                 .ctx()
                 .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
-                && has_sel
+                && all_writable
             {
                 act_rename = true;
             } else if ui
                 .ctx()
                 .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
-                && has_sel
+                && all_readable
             {
                 act_copy_files = true;
             }
@@ -463,7 +473,7 @@ impl Launcher {
                                                 widgets::apply_qt_menu_style(menu_ui.style_mut(), &theme);
                                                 if widgets::menu_item_button(
                                                     menu_ui,
-                                                    has_sel && !upload_busy,
+                                                    all_readable && !upload_busy,
                                                     "Upload",
                                                 )
                                                 .clicked()
@@ -484,7 +494,7 @@ impl Launcher {
                                                 }
                                                 if widgets::menu_item_button(
                                                     menu_ui,
-                                                    has_sel,
+                                                    all_readable,
                                                     "Copy File(s)",
                                                 )
                                                 .clicked()
@@ -493,13 +503,13 @@ impl Launcher {
                                                     menu_ui.close_menu();
                                                 }
                                                 menu_ui.separator();
-                                                if widgets::menu_item_button(menu_ui, has_sel, "Delete")
+                                                if widgets::menu_item_button(menu_ui, all_writable, "Delete")
                                                     .clicked()
                                                 {
                                                     act_delete = true;
                                                     menu_ui.close_menu();
                                                 }
-                                                if widgets::menu_item_button(menu_ui, has_sel, "Rename")
+                                                if widgets::menu_item_button(menu_ui, all_writable, "Rename")
                                                     .clicked()
                                                 {
                                                     act_rename = true;
@@ -544,7 +554,7 @@ impl Launcher {
                 height,
                 1,
                 |ui, w| {
-                    if widgets::widebar_button(ui, w, "Upload", has_sel && !upload_busy)
+                    if widgets::widebar_button(ui, w, "Upload", all_readable && !upload_busy)
                         .on_hover_text("Upload the selected screenshot(s) to Imgur.")
                         .clicked()
                     {
@@ -556,19 +566,19 @@ impl Launcher {
                     {
                         act_copy_image = true;
                     }
-                    if widgets::widebar_button(ui, w, "Copy File(s)", has_sel)
-                        .on_hover_text("Copy the selected file path(s) to the clipboard.")
+                    if widgets::widebar_button(ui, w, "Copy File(s)", all_readable)
+                        .on_hover_text("Copy the selected screenshot files to the clipboard.")
                         .clicked()
                     {
                         act_copy_files = true;
                     }
-                    if widgets::widebar_button(ui, w, "Delete", has_sel)
+                    if widgets::widebar_button(ui, w, "Delete", all_writable)
                         .on_hover_text("Delete the selected screenshot(s).")
                         .clicked()
                     {
                         act_delete = true;
                     }
-                    if widgets::widebar_button(ui, w, "Rename", has_sel)
+                    if widgets::widebar_button(ui, w, "Rename", all_writable)
                         .on_hover_text("Rename the selected screenshot.")
                         .clicked()
                     {
@@ -657,8 +667,12 @@ impl Launcher {
                 Err(err) => self.show_error(err.context("Copy screenshot image")),
             }
         }
-        if act_copy_files && !selected_list.is_empty() {
-            match screenshot::copy_files(ui.ctx(), &selected_list) {
+        if act_copy_files && all_readable {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let result = screenshot::copy_files(&mut self.screenshot_clipboard, &selected_list);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let result = screenshot::copy_files(ui.ctx(), &selected_list);
+            match result {
                 Ok(()) => self.flash = "File(s) copied to clipboard.".into(),
                 Err(error) => self.show_error(error),
             }
@@ -671,19 +685,20 @@ impl Launcher {
             }
         }
         if act_rename
+            && all_writable
             && let Some(first_path) = selected_list.first()
             && let Some(item) = entries.iter().find(|e| &e.path == first_path)
         {
             self.editor_page_state.screenshots_page.inline_rename =
                 Some((item.path.clone(), item.stem.clone(), true));
         }
-        if act_delete && !selected_list.is_empty() {
+        if act_delete && all_writable {
             self.editor_page_state.screenshots_page.modal = Some(ScreenshotsModal::ConfirmDelete(
                 selected_list.clone(),
                 MessageBoxState::default(),
             ));
         }
-        if act_upload && !selected_list.is_empty() && !upload_busy {
+        if act_upload && all_readable && !upload_busy {
             self.editor_page_state.screenshots_page.modal = Some(ScreenshotsModal::ConfirmUpload(
                 selected_list,
                 MessageBoxState::default(),
@@ -729,6 +744,10 @@ impl Launcher {
                     MessageBoxResult::Pending => {}
                     MessageBoxResult::Triggered("yes") => {
                         for p in paths.iter() {
+                            if !screenshot::writable(p) {
+                                self.show_error(anyhow::anyhow!("Screenshot is no longer writable: {}", p.display()));
+                                continue;
+                            }
                             let res = trash::delete(p).or_else(|_| fs::remove_file(p));
                             match res {
                                 Ok(()) => {
@@ -782,6 +801,10 @@ impl Launcher {
                 ) {
                     MessageBoxResult::Pending => {}
                     MessageBoxResult::Triggered("yes") => {
+                        if !paths.iter().all(|path| screenshot::readable(path)) {
+                            self.show_error(anyhow::anyhow!("A selected screenshot is no longer readable."));
+                            return;
+                        }
                         self.editor_page_state.screenshots_upload_active = true;
                         let status = if paths.len() > 1 {
                             "Uploading screenshots..."
@@ -883,6 +906,7 @@ fn rename_screenshot(source: &Path, destination: &Path, stem: &str) -> anyhow::R
         "Invalid screenshot name: {stem}"
     );
     anyhow::ensure!(!destination.try_exists()?, "A screenshot named {stem} already exists.");
+    anyhow::ensure!(screenshot::writable(source), "The screenshot is no longer writable.");
     fs::rename(source, destination)?;
     Ok(())
 }
@@ -953,6 +977,37 @@ fn elide_center(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_in_place_edit_reorders_gallery_and_refreshes_thumbnail_key() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let older = folder.path().join("older.png");
+        let newer = folder.path().join("newer.png");
+        fs::write(&older, b"old")?;
+        fs::write(&newer, b"new")?;
+        let set_time = |file: &Path, offset| -> std::io::Result<()> {
+            fs::OpenOptions::new().write(true).open(file)?
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(offset))
+        };
+        set_time(&older, 100)?;
+        set_time(&newer, 200)?;
+        let mut state = ScreenshotsPageState::default();
+        let mut cache = EditorTabCaches::default();
+        state.ensure_loaded(folder.path(), &mut cache);
+        assert_eq!(state.entries[0].path, newer);
+        let previous_key = screenshot_thumb_key(&state.entries[1]);
+        state.selected_paths.insert(older.clone());
+
+        fs::write(&older, b"edited screenshot")?;
+        set_time(&older, 300)?;
+        assert_eq!(dir_modified_stamp(folder.path()), cache.screenshots[folder.path()].dir_stamp);
+        state.last_scan = Some(Instant::now() - SCREENSHOT_RECHECK_INTERVAL);
+        state.ensure_loaded(folder.path(), &mut cache);
+        assert_eq!(state.entries[0].path, older);
+        assert!(screenshot_thumb_key(&state.entries[0]) != previous_key);
+        assert_eq!(state.selected_paths, BTreeSet::from([older]));
+        Ok(())
+    }
 
     #[test]
     fn screenshot_gallery_loads_visible_thumbnails_and_bounds_retained_textures() -> anyhow::Result<()> {

@@ -72,7 +72,7 @@ pub(in crate::ui) fn normalize_release_type(raw: &str) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::ui) enum ProviderTab {
     Modrinth,
     CurseForge,
@@ -195,7 +195,11 @@ impl UnifiedVersion {
             sha512: None,
             md5: v.archive.md5,
             curseforge_file_id: Some(v.archive.file_id),
-            dependencies: Vec::new(),
+            dependencies: v.dependencies.into_iter().map(|dependency| UnifiedDependency {
+                project_id: Some(dependency.mod_id.to_string()),
+                version_id: None,
+                dep_type: dependency.kind().to_owned(),
+            }).collect(),
         }
     }
 
@@ -734,6 +738,10 @@ impl ResourceBrowserModal {
         format!("Download {}", self.plural_name())
     }
 
+    pub(in crate::ui) fn geometry_key(&self) -> String {
+        format!("resource-browser-{}", self.kind.id())
+    }
+
     pub(in crate::ui) fn receive(
         &mut self,
         event: ResourceBrowserEvent,
@@ -1177,40 +1185,45 @@ impl ResourceBrowserModal {
         mod_dependencies_disabled: bool,
         enabled: bool,
     ) -> BrowserAction {
+        self.show_window(ctx, tx, artwork, root, mod_dependencies_disabled, enabled, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::ui) fn show_window(
+        &mut self,
+        ctx: &Context,
+        tx: &mpsc::Sender<super::Event>,
+        artwork: &mut super::Artwork,
+        root: &Path,
+        mod_dependencies_disabled: bool,
+        enabled: bool,
+        native: bool,
+    ) -> BrowserAction {
         let mut action = BrowserAction::KeepOpen;
         let screen = ctx.screen_rect().size();
-        let dlg_w = (screen.x * 0.88).clamp(760.0, 1080.0);
-        let dlg_h = (screen.y * 0.84).clamp(480.0, 740.0);
+        let (dlg_w, dlg_h) = if native {
+            ((screen.x - 16.0).max(700.0), (screen.y - 12.0).max(430.0))
+        } else {
+            ((screen.x * 0.88).clamp(760.0, 1080.0), (screen.y * 0.84).clamp(480.0, 740.0))
+        };
 
         let title = self.title();
         let body_enabled = enabled && !self.downloading;
-        let modal_id = Id::new("resource_download_modal");
-        let modal_area = egui::Modal::default_area(modal_id)
-            .constrain(true)
-            .default_size(vec2(dlg_w, dlg_h))
-            .interactable(body_enabled);
-        let modal = widgets::show_modal_with_enabled(
-            ctx,
-            modal_id,
-            modal_area,
-            None,
-            None,
-            body_enabled,
-            |ui| {
-                if !body_enabled {
-                    ui.disable();
-                }
+        let content = |ui: &mut Ui| {
+            if !body_enabled {
+                ui.disable();
+            }
             ui.set_width(dlg_w);
             ui.set_height(dlg_h);
+            if !native {
+                ui.horizontal(|ui| {
+                    ui.set_height(22.0);
+                    ui.label(RichText::new(&title).size(13.5).strong());
+                });
+                ui.separator();
+            }
 
-            // Compact window title strip
-            ui.horizontal(|ui| {
-                ui.set_height(22.0);
-                ui.label(RichText::new(&title).size(13.5).strong());
-            });
-            ui.separator();
-
-            let body_h = (dlg_h - 38.0).max(280.0);
+            let body_h = if native { dlg_h } else { (dlg_h - 38.0).max(280.0) };
             if self.changing.is_some() {
                 ui.allocate_ui_with_layout(
                     vec2(dlg_w, body_h),
@@ -1282,7 +1295,22 @@ impl ResourceBrowserModal {
                     },
                 );
             }
-        });
+        };
+        let modal = if native {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(Margin::symmetric(8, 6)))
+                .show(ctx, content);
+            None
+        } else {
+            let modal_id = Id::new("resource_download_modal");
+            let modal_area = egui::Modal::default_area(modal_id)
+                .constrain(true)
+                .default_size(vec2(dlg_w, dlg_h))
+                .interactable(body_enabled);
+            Some(widgets::show_modal_with_enabled(
+                ctx, modal_id, modal_area, None, None, body_enabled, content,
+            ))
+        };
 
         let has_overlay = !matches!(self.review_state, ReviewModalState::Closed);
         match self.review_state.clone() {
@@ -1320,12 +1348,21 @@ impl ResourceBrowserModal {
                     self.confirm_close = false;
                 }
             }
-        } else if enabled && !has_overlay && widgets::dialog_escape(ctx, &modal) && !self.downloading {
-            if self.selected_downloads.is_empty() {
-                return BrowserAction::Close;
+        } else if enabled && !has_overlay && !self.downloading {
+            let close_requested = if let Some(ref modal) = modal {
+                widgets::dialog_escape(ctx, modal)
+            } else {
+                ctx.input(|input| input.viewport().close_requested())
+                    || (!ctx.memory(|memory| memory.any_popup_open() || memory.top_modal_layer().is_some())
+                        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+            };
+            if close_requested {
+                if self.selected_downloads.is_empty() {
+                    return BrowserAction::Close;
+                }
+                self.confirm_close = true;
+                self.confirm_close_state = MessageBoxState::default();
             }
-            self.confirm_close = true;
-            self.confirm_close_state = MessageBoxState::default();
         }
 
         action
@@ -1478,12 +1515,11 @@ impl ResourceBrowserModal {
         let has_unresolved_deps = !mod_dependencies_disabled
             && self.kind.is_mod_like()
             && base_items.iter().any(|item| {
-                item.provider == ProviderTab::Modrinth
-                    && item.version.dependencies.iter().any(|d| {
+                item.version.dependencies.iter().any(|d| {
                         d.dep_type == "required"
                             && d.project_id.as_deref().is_some_and(|pid| {
                                 !self.installed_ids.contains(pid)
-                                    && !base_items.iter().any(|b| b.project.id == pid)
+                                    && !base_items.iter().any(|b| b.provider == item.provider && b.project.id == pid)
                             })
                     })
             });
@@ -1520,6 +1556,7 @@ impl ResourceBrowserModal {
             self.instance_mc_version.clone(),
             self.instance_loaders.clone(),
             self.installed_ids.clone(),
+            self.flame_client.clone(),
             cancel,
             Some(progress),
         );
@@ -2053,7 +2090,12 @@ impl ResourceBrowserModal {
             Some(c) => c.clone(),
             None => return BrowserAction::Close,
         };
-        let pane_h = (body_h - 40.0).max(160.0);
+        let has_manual_download = self.current_selected_version().is_some_and(|(_, version)| {
+            version.download_url.is_none()
+                && super::browser_ui::safe_http_url(version.browser_download_url.as_deref()).is_some()
+        });
+        let footer_height = if has_manual_download { 62.0 } else { 40.0 };
+        let pane_h = (body_h - footer_height).max(160.0);
         super::browser_ui::single_pane_frame(
             ui,
             "res_change_version_details",
@@ -2075,11 +2117,20 @@ impl ResourceBrowserModal {
                     let ver = ver.clone();
                     let can_download = ver.download_url.is_some();
                     let button = ui
-                        .add_enabled(can_download, egui::Button::new("Change Version"))
+                        .add_enabled(can_download, egui::Button::new("Reinstall"))
+                        .on_hover_text("Shortcut: Ctrl+Return")
                         .on_disabled_hover_text(
                             "This resource version disallows third-party downloads.",
                         );
-                    if button.clicked() && !self.downloading {
+                    let shortcut = button.enabled()
+                        && !self.downloading
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                        });
+                    if matches!(action, BrowserAction::KeepOpen)
+                        && !self.downloading
+                        && (button.clicked() || shortcut)
+                    {
                         let req_id = self.download_request_id.wrapping_add(1);
                         self.download_request_id = req_id;
                         self.downloading = true;
@@ -2110,10 +2161,16 @@ impl ResourceBrowserModal {
                         );
                     }
                 } else {
-                    ui.add_enabled(false, egui::Button::new("Change Version"));
+                    ui.add_enabled(false, egui::Button::new("Reinstall"));
                 }
             });
         });
+        if let Some((_, version)) = self.current_selected_version()
+            && version.download_url.is_none()
+            && let Some(url) = super::browser_ui::safe_http_url(version.browser_download_url.as_deref())
+        {
+            ui.hyperlink_to("Open manual download page", url);
+        }
         action
     }
 
@@ -2905,6 +2962,42 @@ fn build_review_items(
     out
 }
 
+fn load_resource_dependency(
+    provider: ProviderTab,
+    project_id: &str,
+    kind: ResourceKind,
+    filters: &PackFilters,
+    flame_client: Option<&CurseForgeClient>,
+    cancelled: &AtomicBool,
+) -> Result<(UnifiedProject, UnifiedVersion)> {
+    ensure!(!cancelled.load(Ordering::Relaxed), "Dependency lookup cancelled");
+    let (project, version) = match provider {
+        ProviderTab::Modrinth => {
+            let project = modrinth::pack_details_cancellable(project_id, Some(cancelled))?;
+            let project = UnifiedProject::from_modrinth(project, kind.modrinth_project_type());
+            let version = modrinth::pack_versions_cancellable(&project.id, filters, Some(cancelled))?
+                .into_iter().next().map(UnifiedVersion::from_modrinth);
+            (project, version)
+        }
+        ProviderTab::CurseForge => {
+            let client = flame_client.context("CurseForge API key is not configured")?;
+            let id = project_id.parse()?;
+            let project = UnifiedProject::from_curseforge(client.project(id)?);
+            ensure!(!cancelled.load(Ordering::Relaxed), "Dependency lookup cancelled");
+            let filters = FlameFilters {
+                loaders: filters.loaders.clone(),
+                minecraft_version: filters.minecraft_versions.first().cloned(),
+                ..Default::default()
+            };
+            let version = client.project_versions(Some(kind.curseforge_class_id()), id, &filters)?
+                .into_iter().next().map(UnifiedVersion::from_curseforge);
+            (project, version)
+        }
+    };
+    let version = version.with_context(|| format!("No compatible version of {} was found", project.title))?;
+    Ok((project, version))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_resolve_review_dependencies(
     ctx: &Context,
@@ -2914,15 +3007,15 @@ fn spawn_resolve_review_dependencies(
     mc_version: String,
     loaders: Vec<String>,
     installed_ids: HashSet<String>,
+    flame_client: Option<Arc<CurseForgeClient>>,
     cancel: Arc<AtomicBool>,
     progress: Option<Arc<TaskProgress>>,
 ) {
     let (ctx, tx) = (ctx.clone(), tx.clone());
     thread::spawn(move || {
-        let mut seen: HashSet<String> = installed_ids.clone();
-        for item in &base_items {
-            seen.insert(item.project.id.clone());
-        }
+        let selected: HashSet<_> = base_items.iter()
+            .map(|item| (item.provider, item.project.id.as_str()))
+            .collect();
         let filters = PackFilters {
             loaders,
             minecraft_versions: if mc_version.is_empty() {
@@ -2941,29 +3034,24 @@ fn spawn_resolve_review_dependencies(
         };
         let first_kind = base_items.first().map(|i| i.kind).unwrap_or(ResourceKind::Mods);
 
-        let mut needed_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut needed_map: BTreeMap<(ProviderTab, String), Vec<String>> = BTreeMap::new();
         for item in &base_items {
-            if item.provider != ProviderTab::Modrinth {
-                continue;
-            }
             for dep in &item.version.dependencies {
                 if dep.dep_type != "required" {
                     continue;
                 }
                 if let Some(pid) = dep.project_id.as_deref()
-                    && !seen.contains(pid)
+                    && !installed_ids.contains(pid)
+                    && !selected.contains(&(item.provider, pid))
                 {
                     needed_map
-                        .entry(pid.to_owned())
+                        .entry((item.provider, pid.to_owned()))
                         .or_default()
                         .push(item.project.title.clone());
                 }
             }
         }
-        let needed: Vec<(String, Vec<String>)> = needed_map
-            .into_iter()
-            .filter(|(pid, _)| seen.insert(pid.clone()))
-            .collect();
+        let needed: Vec<_> = needed_map.into_iter().collect();
 
         if needed.is_empty() {
             let items = if cancel.load(Ordering::Relaxed)
@@ -2984,10 +3072,9 @@ fn spawn_resolve_review_dependencies(
             cancel.load(Ordering::Relaxed) || progress.as_ref().is_some_and(|p| p.is_cancelled())
         };
         type DependencyResult = std::result::Result<ReviewItem, String>;
-        type DependencySlot<'a> = (&'a (String, Vec<String>), &'a Mutex<Option<DependencyResult>>);
         let slots: Vec<Mutex<Option<DependencyResult>>> =
             (0..needed.len()).map(|_| Mutex::new(None)).collect();
-        let pairs: Vec<DependencySlot<'_>> = needed.iter().zip(slots.iter()).collect();
+        let pairs: Vec<_> = needed.iter().zip(slots.iter()).collect();
         let total = pairs.len();
         if let Some(p) = &progress {
             p.set_abortable(true, true);
@@ -3007,12 +3094,12 @@ fn spawn_resolve_review_dependencies(
                 },
                 progress.as_ref(),
                 &cancel,
-                |&((dep_pid, _), _)| {
-                    (total > 1)
+                |&(((provider, dep_pid), _), _)| {
+                    (total > 1 && *provider == ProviderTab::Modrinth)
                         .then(|| reqwest::Url::parse(&format!("{api_base}/project/{dep_pid}")).ok())
                         .flatten()
                 },
-                |&((dep_pid, req_by), slot), step, worker_cancel| {
+                |&(((provider, dep_pid), req_by), slot), step, worker_cancel| {
                     if worker_cancel.load(Ordering::Relaxed) || is_cancelled() {
                         return Err(TransferError::cancelled(None));
                     }
@@ -3021,33 +3108,23 @@ fn spawn_resolve_review_dependencies(
                     } else {
                         step.set_status(format!("Checking dependency {dep_pid}..."));
                     }
-                    let proj = match modrinth::pack_details_cancellable(dep_pid, Some(worker_cancel)) {
-                        Ok(p) => UnifiedProject::from_modrinth(p, first_kind.modrinth_project_type()),
-                        Err(err) => {
-                            if worker_cancel.load(Ordering::Relaxed) || is_cancelled() {
-                                return Err(TransferError::cancelled(None));
-                            }
-                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!(
-                                "Dependency {dep_pid} (required by {}): {err:#}",
-                                req_by.join(", ")
-                            )));
-                            return Err(TransferError::from_anyhow(None, err));
-                        }
-                    };
-                    if worker_cancel.load(Ordering::Relaxed) || is_cancelled() {
-                        return Err(TransferError::cancelled(None));
-                    }
-                    match modrinth::pack_versions_cancellable(dep_pid, &filters, Some(worker_cancel)) {
-                        Ok(vs) if !vs.is_empty() => {
-                            let maybe_installed = installed_ids.contains(&proj.id)
-                                || installed_ids.contains(&proj.slug);
+                    let result = load_resource_dependency(
+                        *provider,
+                        dep_pid,
+                        first_kind,
+                        &filters,
+                        flame_client.as_deref(),
+                        worker_cancel,
+                    );
+                    match result {
+                        Ok((project, version)) => {
+                            let maybe_installed = installed_ids.contains(&project.id)
+                                || installed_ids.contains(&project.slug);
                             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(ReviewItem {
                                 download: SelectedDownload {
-                                    provider: ProviderTab::Modrinth,
-                                    project: proj,
-                                    version: UnifiedVersion::from_modrinth(
-                                        vs.into_iter().next().unwrap(),
-                                    ),
+                                    provider: *provider,
+                                    project,
+                                    version,
                                     target_folder: first_folder.clone(),
                                     kind: first_kind,
                                     enabled: !maybe_installed,
@@ -3056,23 +3133,20 @@ fn spawn_resolve_review_dependencies(
                                 maybe_installed,
                                 expanded: true,
                             }));
-                            if total == 1
-                                && let Some(p) = &progress
-                            {
+                            if total == 1 && let Some(p) = &progress {
                                 p.set_progress(1, Some(1));
                             }
                             Ok(())
                         }
-                        Err(err) if worker_cancel.load(Ordering::Relaxed) || is_cancelled() => {
-                            let _ = err;
+                        Err(_) if worker_cancel.load(Ordering::Relaxed) || is_cancelled() => {
                             Err(TransferError::cancelled(None))
                         }
-                        _ => {
+                        Err(error) => {
                             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!(
-                                "Could not find compatible dependency {} for Minecraft {}",
-                                proj.title, mc_version
+                                "{} dependency {dep_pid} (required by {}): {error:#}",
+                                provider.label(), req_by.join(", ")
                             )));
-                            Err(TransferError::new(None, "No compatible dependency version found"))
+                            Err(TransferError::from_anyhow(None, error))
                         }
                     }
                 },
@@ -3447,7 +3521,7 @@ fn spawn_download_batch_with_progress(
     loaders: Vec<String>,
     resolve_deps: bool,
     installed_ids: HashSet<String>,
-    _flame_client: Option<Arc<CurseForgeClient>>,
+    flame_client: Option<Arc<CurseForgeClient>>,
     progress: Option<Arc<TaskProgress>>,
 ) {
     let (ctx, tx) = (ctx.clone(), tx.clone());
@@ -3462,12 +3536,14 @@ fn spawn_download_batch_with_progress(
                 blocked: Vec::new(),
             };
             if resolve_deps {
-                let cancel_flag = progress.as_ref().map(|p| p.cancelled_flag());
-                resolve_modrinth_required_dependencies(
+                let fallback_cancel = AtomicBool::new(false);
+                let cancel_flag = progress.as_ref().map_or(&fallback_cancel, |p| p.cancelled_flag());
+                resolve_required_dependencies(
                     &mut items,
                     &mc_version,
                     &loaders,
                     &installed_ids,
+                    flame_client.as_deref(),
                     &mut report.warnings,
                     cancel_flag,
                 );
@@ -3548,17 +3624,18 @@ fn spawn_download_batch_with_progress(
     });
 }
 
-fn resolve_modrinth_required_dependencies(
+fn resolve_required_dependencies(
     items: &mut Vec<SelectedDownload>,
     mc_version: &str,
     loaders: &[String],
     installed_ids: &HashSet<String>,
+    flame_client: Option<&CurseForgeClient>,
     warnings: &mut Vec<String>,
-    cancelled: Option<&AtomicBool>,
+    cancelled: &AtomicBool,
 ) {
-    let mut seen: HashSet<String> = installed_ids.clone();
+    let mut seen = HashSet::new();
     for item in items.iter() {
-        seen.insert(item.project.id.clone());
+        seen.insert((item.provider, item.project.id.clone()));
     }
     let filters = PackFilters {
         loaders: loaders.to_vec(),
@@ -3571,14 +3648,11 @@ fn resolve_modrinth_required_dependencies(
     };
     let mut extra = Vec::new();
     for item in items.iter() {
-        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if cancelled.load(Ordering::Relaxed) {
             return;
         }
-        if item.provider != ProviderTab::Modrinth {
-            continue;
-        }
         for dep in &item.version.dependencies {
-            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if cancelled.load(Ordering::Relaxed) {
                 return;
             }
             if dep.dep_type != "required" {
@@ -3587,43 +3661,24 @@ fn resolve_modrinth_required_dependencies(
             let Some(dep_pid) = dep.project_id.as_deref() else {
                 continue;
             };
-            if !seen.insert(dep_pid.to_owned()) {
+            if installed_ids.contains(dep_pid) || !seen.insert((item.provider, dep_pid.to_owned())) {
                 continue;
             }
-            let (Some(first_folder), first_kind) = (
-                items.first().map(|i| i.target_folder.clone()),
-                items.first().map(|i| i.kind).unwrap_or(ResourceKind::Mods),
-            ) else {
-                continue;
-            };
-            let proj = match modrinth::pack_details_cancellable(dep_pid, cancelled) {
-                Ok(p) => UnifiedProject::from_modrinth(p, first_kind.modrinth_project_type()),
-                Err(err) => {
-                    if !cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        warnings.push(format!("Dependency {dep_pid}: {err:#}"));
-                    }
-                    continue;
+            match load_resource_dependency(
+                item.provider, dep_pid, item.kind, &filters, flame_client, cancelled,
+            ) {
+                Ok((project, version)) => extra.push(SelectedDownload {
+                    provider: item.provider,
+                    project,
+                    version,
+                    target_folder: item.target_folder.clone(),
+                    kind: item.kind,
+                    enabled: true,
+                }),
+                Err(error) if !cancelled.load(Ordering::Relaxed) => {
+                    warnings.push(format!("{} dependency {dep_pid}: {error:#}", item.provider.label()));
                 }
-            };
-            match modrinth::pack_versions_cancellable(dep_pid, &filters, cancelled) {
-                Ok(vs) if !vs.is_empty() => {
-                    extra.push(SelectedDownload {
-                        provider: ProviderTab::Modrinth,
-                        project: proj,
-                        version: UnifiedVersion::from_modrinth(vs.into_iter().next().unwrap()),
-                        target_folder: first_folder,
-                        kind: first_kind,
-                        enabled: true,
-                    });
-                }
-                _ => {
-                    if !cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        warnings.push(format!(
-                            "Could not find compatible dependency {} for Minecraft {}",
-                            proj.title, mc_version
-                        ));
-                    }
-                }
+                Err(_) => return,
             }
         }
     }
@@ -4080,6 +4135,138 @@ fn check_updates_blocking(
     .expect("non-cancelled update check")
 }
 
+fn discover_resource_metadata(
+    kind: ResourceKind,
+    folder: &Path,
+    entries: &[ResourceEntry],
+    flame_client: Option<&CurseForgeClient>,
+    progress: Option<&TaskProgress>,
+    cancelled: &AtomicBool,
+) -> Option<Vec<ResourceEntry>> {
+    let mut hashes = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        if entry.meta.is_some() || entry.is_dir || entry.path.parent() != Some(folder) {
+            continue;
+        }
+        if let Ok(snapshot) = fs::metadata(&entry.path)
+            && snapshot.is_file()
+            && let Ok(hash) = hash_file_sha512(&entry.path)
+        {
+            hashes.insert(index, (hash, snapshot));
+        }
+    }
+    if hashes.is_empty() {
+        return None;
+    }
+    if let Some(progress) = progress {
+        progress.set_status("Identifying installed files...");
+        progress.set_progress(0, None);
+    }
+
+    let unique: Vec<_> = hashes.values().map(|(hash, _)| hash.clone())
+        .collect::<BTreeSet<_>>().into_iter().collect();
+    let mut versions = HashMap::new();
+    for batch in unique.chunks(100) {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        match modrinth::find_installed_versions_by_hash(batch, cancelled) {
+            Ok(matches) => versions.extend(matches),
+            Err(error) => log::warn!(target: "launcher::jobs", "Identify installed Modrinth files: {error:#}"),
+        }
+    }
+    let mut fingerprints = HashMap::new();
+    let mut curseforge_matches = HashMap::new();
+    let mut curseforge_files = HashMap::new();
+    if let Some(client) = flame_client {
+        for (&index, (hash, _)) in &hashes {
+            if cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+            if !versions.contains_key(hash)
+                && let Ok(mut file) = fs::File::open(&entries[index].path)
+                && let Ok(fingerprint) = curseforge::file_fingerprint(&mut file, cancelled)
+            {
+                fingerprints.insert(index, fingerprint);
+            }
+        }
+        let unique: Vec<_> = fingerprints.values().copied().collect::<BTreeSet<_>>().into_iter().collect();
+        for batch in unique.chunks(50) {
+            if cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+            match client.match_fingerprints(batch) {
+                Ok(matches) => curseforge_matches.extend(matches),
+                Err(error) => log::warn!(target: "launcher::jobs", "Identify installed CurseForge files: {error:#}"),
+            }
+        }
+        let references: Vec<_> = curseforge_matches.values().cloned().collect();
+        match client.resolve_installed_versions(&references) {
+            Ok(files) => curseforge_files.extend(files.into_iter().map(|file| (file.id, file))),
+            Err(error) => log::warn!(target: "launcher::jobs", "Read matched CurseForge files: {error:#}"),
+        }
+    }
+
+    let mut discovered = entries.to_vec();
+    for (index, (hash, snapshot)) in hashes {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let entry = &mut discovered[index];
+        let Ok(current) = fs::metadata(&entry.path) else { continue };
+        if current.len() != snapshot.len() || current.modified().ok() != snapshot.modified().ok() {
+            continue;
+        }
+        let version = if let Some(version) = versions.get(&hash) {
+            UnifiedVersion::from_modrinth(version.clone())
+        } else {
+            let Some(file) = fingerprints.get(&index)
+                .and_then(|fingerprint| curseforge_matches.get(fingerprint))
+                .and_then(|reference| curseforge_files.get(&reference.file_id))
+                .filter(|file| file.archive.project_class_id == Some(kind.curseforge_class_id()) && file.archive.size == current.len())
+            else { continue };
+            UnifiedVersion::from_curseforge(file.clone())
+        };
+        let provider = if version.curseforge_file_id.is_some() { ProviderTab::CurseForge } else { ProviderTab::Modrinth };
+        let filename = entry.file_name.strip_suffix(".disabled").unwrap_or(&entry.file_name);
+        let (hash_format, file_hash) = if provider == ProviderTab::CurseForge && let Some(sha1) = &version.sha1 {
+            ("sha1", sha1.clone())
+        } else {
+            ("sha512", hash.clone())
+        };
+        let metadata = PwTomlMetadata {
+            slug: format!("{}-{}-{}", provider.as_toml_str(), version.project_id, &hash[..12]),
+            name: entry.name.clone(),
+            filename: filename.to_owned(),
+            side: "both".to_owned(),
+            loaders: version.loaders,
+            mc_versions: version.game_versions,
+            release_type: version.version_type,
+            version_number: version.version_number,
+            dependencies: version.dependencies.into_iter().filter_map(|dependency| {
+                Some(PwTomlDependency { addon_id: dependency.project_id?, dep_type: dependency.dep_type,
+                    version: dependency.version_id.unwrap_or_default() })
+            }).collect(),
+            download_mode: "url".to_owned(),
+            download_url: version.download_url.unwrap_or_default(),
+            hash_format: hash_format.to_owned(),
+            hash: file_hash,
+            provider: provider.as_toml_str().to_owned(),
+            project_id: version.project_id,
+            version_id: version.id,
+            ..PwTomlMetadata::default()
+        };
+        match write_pw_toml(folder, &metadata) {
+            Ok(_) => entry.meta = Some(metadata),
+            Err(error) => log::warn!(target: "launcher::jobs", "Save metadata for {}: {error:#}", entry.name),
+        }
+    }
+    Some(discovered)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_updates_blocking_with_progress(
     kind: ResourceKind,
@@ -4098,6 +4285,10 @@ fn check_updates_blocking_with_progress(
     if is_cancelled() {
         return None;
     }
+    let fallback_cancel = AtomicBool::new(false);
+    let cancel_flag = progress.map_or(&fallback_cancel, |p| p.cancelled_flag());
+    let discovered = discover_resource_metadata(kind, target_folder, candidates, flame_client, progress.map(Arc::as_ref), cancel_flag);
+    let candidates = discovered.as_deref().unwrap_or(candidates);
 
     let mut report = ResourceUpdateReport {
         checked_count: candidates.len(),
@@ -4226,8 +4417,6 @@ fn check_updates_blocking_with_progress(
     };
     let work_count = work_slots.len();
     let done_checks = AtomicUsize::new(0);
-    let fallback_cancel = AtomicBool::new(false);
-    let cancel_flag = progress.map_or(&fallback_cancel, |p| p.cancelled_flag());
     let modrinth_api = modrinth::api_base();
 
     if !work_slots.is_empty() {
@@ -4406,7 +4595,9 @@ fn check_updates_blocking_with_progress(
                     let Some(latest) = vs.into_iter().next() else {
                         continue;
                     };
-                    let u_ver = UnifiedVersion::from_curseforge(latest);
+                    let project_id = latest.archive.project_id;
+                    let file_id = latest.id;
+                    let mut u_ver = UnifiedVersion::from_curseforge(latest);
                     if !channel.matches(&u_ver.version_type) {
                         continue;
                     }
@@ -4422,6 +4613,16 @@ fn check_updates_blocking_with_progress(
                                 .is_some_and(|h| h.eq_ignore_ascii_case(&meta.hash)));
                     if u_ver.id == meta.version_id || same_hash {
                         continue;
+                    }
+                    if is_cancelled() {
+                        return None;
+                    }
+                    if let Some(client) = flame_client {
+                        match client.pack_changelog(project_id, file_id) {
+                            Ok(text) if !text.trim().is_empty() => u_ver.changelog = Some(text),
+                            Ok(_) => {}
+                            Err(error) => log::warn!(target: "launcher::jobs", "Read CurseForge changelog for {project_id}/{file_id}: {error:#}"),
+                        }
                     }
                     report.updates.push(PendingResourceUpdate {
                         name: entry.name.clone(),
@@ -4449,10 +4650,11 @@ fn check_updates_blocking_with_progress(
     }
 
     if include_deps && kind.is_mod_like() {
-        let mut installed_pids: HashSet<String> = all_entries
-            .iter()
-            .filter_map(|e| e.meta.as_ref().map(|m| m.project_id.clone()))
-            .filter(|id| !id.is_empty())
+        let mut installed_pids: HashSet<_> = all_entries
+            .iter().chain(candidates)
+            .filter_map(|e| e.meta.as_ref())
+            .filter(|meta| !meta.project_id.is_empty())
+            .map(|meta| (ProviderTab::from_str(&meta.provider), meta.project_id.clone()))
             .collect();
         let filters = PackFilters {
             loaders: inst_loaders.to_vec(),
@@ -4463,13 +4665,14 @@ fn check_updates_blocking_with_progress(
             },
             ..Default::default()
         };
-        let mut needed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut needed: BTreeMap<(ProviderTab, String), Vec<String>> = BTreeMap::new();
         for entry in candidates {
             if let Some(meta) = &entry.meta {
                 for dep in &meta.dependencies {
-                    if dep.dep_type == "required" && !installed_pids.contains(&dep.addon_id) {
+                    let key = (ProviderTab::from_str(&meta.provider), dep.addon_id.clone());
+                    if dep.dep_type == "required" && !installed_pids.contains(&key) {
                         needed
-                            .entry(dep.addon_id.clone())
+                            .entry(key)
                             .or_default()
                             .push(entry.name.clone());
                     }
@@ -4481,38 +4684,23 @@ fn check_updates_blocking_with_progress(
         {
             p.set_status("Checking for dependencies...");
         }
-        for (dep_pid, req_by) in needed {
+        for ((provider, dep_pid), req_by) in needed {
             if is_cancelled() {
                 return None;
             }
-            if !installed_pids.insert(dep_pid.clone()) {
+            if !installed_pids.insert((provider, dep_pid.clone())) {
                 continue;
             }
-            let details = match modrinth::pack_details_cancellable(&dep_pid, Some(cancel_flag)) {
-                Ok(details) => details,
-                Err(err) => {
-                    if is_cancelled() {
-                        return None;
-                    }
-                    report.warnings.push(format!(
-                        "Dependency {dep_pid} (required by {}): {err:#}",
-                        req_by.join(", ")
-                    ));
-                    continue;
-                }
-            };
-            match modrinth::pack_versions_cancellable(&dep_pid, &filters, Some(cancel_flag)) {
-                Ok(vs) if !vs.is_empty() => {
-                    let latest = vs.into_iter().next().unwrap();
-                    let u_ver = UnifiedVersion::from_modrinth(latest);
+            match load_resource_dependency(provider, &dep_pid, kind, &filters, flame_client, cancel_flag) {
+                Ok((project, version)) => {
                     report.updates.push(PendingResourceUpdate {
-                        name: details.title.clone(),
+                        name: project.title,
                         old_path: PathBuf::new(),
                         enabled: true,
-                        provider: ProviderTab::Modrinth,
+                        provider,
                         old_version: "Not installed".into(),
-                        new_version: u_ver,
-                        slug: details.slug.unwrap_or(dep_pid),
+                        new_version: version,
+                        slug: project.slug,
                         required_by: req_by,
                         maybe_installed: false,
                         checked: true,
@@ -4520,9 +4708,9 @@ fn check_updates_blocking_with_progress(
                     });
                 }
                 Err(_) if is_cancelled() => return None,
-                _ => report.warnings.push(format!(
-                    "Could not find compatible dependency {} for Minecraft {}",
-                    details.title, mc_version
+                Err(error) => report.warnings.push(format!(
+                    "{} dependency {dep_pid} (required by {}): {error:#}",
+                    provider.label(), req_by.join(", "),
                 )),
             }
         }
@@ -4675,6 +4863,95 @@ mod resource_browser_tests {
 
         let f_rp = ResourceBrowserFilters::for_instance(ResourceKind::ResourcePacks, "1.21.1", &loaders, false);
         assert!(f_rp.loaders.is_empty());
+    }
+
+    #[test]
+    fn unindexed_resources_match_modrinth_and_fall_back_to_curseforge() -> Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path();
+        let modrinth_path = folder.join("manually-added-a.jar");
+        let curseforge_path = folder.join("manually-added-b.jar.disabled");
+        fs::write(&modrinth_path, b"Modrinth fixture")?;
+        fs::write(&curseforge_path, b"CurseForge fixture")?;
+        fs::write(folder.join("unrecognized.jar"), b"Unknown content")?;
+        let kind = ResourceKind::Mods;
+        let entries = crate::instances::resources::scan_resources_cached(folder, kind, None, None, None)?.entries;
+        let cancel = AtomicBool::new(false);
+        let modrinth_hash = hash_file_sha512(&modrinth_path)?;
+        let modrinth_size = fs::metadata(&modrinth_path)?.len();
+        let curseforge_hash = curseforge::file_fingerprint(&mut fs::File::open(&curseforge_path)?, &cancel)?;
+        let curseforge_size = fs::metadata(&curseforge_path)?.len();
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let api = format!("http://{address}/v2");
+        let _endpoint = crate::build_config::EnvVarGuard::set("PRISM_MODRINTH_API_URL", &api);
+        let client = CurseForgeClient::with_builder(
+            "fixture-key", &format!("http://{address}/v1"), reqwest::blocking::Client::builder(),
+        )?;
+        let server = thread::spawn(move || {
+            for path in ["/v2/version_files", "/v1/fingerprints", "/v1/mods/files", "/v1/mods"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("POST {path} ")), "{line}");
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let response = match path {
+                    "/v2/version_files" => {
+                        assert_eq!(body["hashes"].as_array().unwrap().len(), 3);
+                        serde_json::json!({(&modrinth_hash): {
+                            "id": "mr-version", "project_id": "mr-project", "name": "Release",
+                            "version_number": "2.0", "version_type": "release",
+                            "date_published": "2026-01-01T00:00:00Z", "loaders": ["fabric"],
+                            "game_versions": ["1.21.1"],
+                            "files": [{"filename": "a.jar", "primary": true, "size": modrinth_size,
+                                "url": "https://cdn.modrinth.com/data/a.jar", "hashes": {"sha512": &modrinth_hash}}]
+                        }})
+                    }
+                    "/v1/fingerprints" => {
+                        let hashes = body["fingerprints"].as_array().unwrap();
+                        assert_eq!(hashes.len(), 2);
+                        assert!(hashes.contains(&serde_json::json!(curseforge_hash)));
+                        serde_json::json!({"data":{"exactMatches":[{"file":{
+                            "id": 801, "modId": 800, "fileFingerprint": curseforge_hash, "isAvailable": true
+                        }}]}})
+                    }
+                    "/v1/mods/files" => serde_json::json!({"data":[{
+                        "id": 801, "modId": 800, "displayName": "Forge file", "fileName": "b.jar", "fileLength": curseforge_size,
+                        "gameVersions":["1.21.1","Forge"], "releaseType": 1,
+                        "dependencies": [{"modId": 900, "relationType": 3}]
+                    }]}),
+                    _ => serde_json::json!({"data":[{"id":800,"name":"Forge Project","classId":6}]}),
+                }.to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        discover_resource_metadata(kind, folder, &entries, Some(&client), None, &cancel).context("Metadata lookup")?;
+        server.join().unwrap();
+        let indexed = crate::instances::resources::scan_resources_cached(folder, kind, None, None, None)?.entries;
+        let modrinth = indexed.iter().find(|entry| entry.path == modrinth_path).and_then(|entry| entry.meta.as_ref()).context("Modrinth metadata")?;
+        assert_eq!(modrinth.project_id, "mr-project");
+        let curseforge = indexed.iter().find(|entry| entry.path == curseforge_path).and_then(|entry| entry.meta.as_ref()).context("CurseForge metadata")?;
+        assert_eq!(curseforge.project_id, "800");
+        assert_eq!(curseforge.filename, "manually-added-b.jar");
+        assert_eq!(curseforge.dependencies[0].addon_id, "900");
+        assert!(indexed.iter().find(|entry| entry.file_name == "unrecognized.jar").unwrap().meta.is_none());
+        Ok(())
     }
 
     #[test]
@@ -5642,7 +5919,7 @@ mod resource_browser_tests {
         );
         assert!(!mods_dir.join("broken.jar").exists());
 
-        // UI Change Version button must stay disabled when third-party download URL is missing.
+        // Reinstall stays disabled when there is no third-party download URL.
         ctx.all_styles_mut(|s| s.animation_time = 0.0);
         let mut artwork = super::super::Artwork::new(&ctx);
         let mut ch_browser = ResourceBrowserModal::new_download(
@@ -5721,9 +5998,10 @@ mod resource_browser_tests {
                 },
             );
         }
-        let btn_center = test_find_text_rect(&out, "Change Version")
-            .expect("Change Version button")
+        let btn_center = test_find_text_rect(&out, "Reinstall")
+            .expect("Reinstall button")
             .center();
+        assert!(test_find_text_rect(&out, "Open manual download page").is_some());
         for pressed in [true, false] {
             let _ = ctx.run(
                 egui::RawInput {
@@ -5746,20 +6024,43 @@ mod resource_browser_tests {
         }
         assert!(
             !ch_browser.downloading,
-            "Change Version must remain disabled when download_url is unavailable"
+            "Reinstall must remain disabled when download_url is unavailable"
         );
+        let mut reinstall_shortcut = |browser: &mut ResourceBrowserModal| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| { let _ = browser.show(ctx, &tx, &mut artwork, root.path(), false); },
+            );
+        };
+        reinstall_shortcut(&mut ch_browser);
+        assert!(!ch_browser.downloading, "Ctrl+Return must also respect the manual-download gate");
+        let mut versions = ch_browser.selection.as_ref().unwrap().versions.ready().unwrap().clone();
+        versions[0].download_url = Some("invalid fixture URL".into());
+        ch_browser.selection.as_mut().unwrap().versions = Request::Ready(versions);
+        reinstall_shortcut(&mut ch_browser);
+        assert!(ch_browser.downloading, "Ctrl+Return must start an available reinstall");
         assert!(update_path.exists());
     }
 
     #[test]
-    fn check_updates_uses_instance_loaders_instead_of_other_mods_loaders() {
+    fn curseforge_update_checks_loader_hash_dependencies_and_changelog() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..8 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut request_line = String::new();
@@ -5771,7 +6072,19 @@ mod resource_browser_tests {
                     }
                     line.clear();
                 }
-                let body = if request_line.contains("/files") {
+                let is_dependency = request_line.contains("/mods/9002");
+                let body = if request_line.contains("/files/10/changelog") {
+                    serde_json::json!({"data": "<p>Fixed a client crash.</p>"})
+                } else if is_dependency && request_line.contains("/files") {
+                    serde_json::json!({
+                        "data": [{
+                            "id": 20, "modId": 9002, "displayName": "Required library",
+                            "fileName": "library.jar", "releaseType": 1,
+                            "fileLength": 100, "gameVersions": ["1.21.1", "Fabric"]
+                        }],
+                        "pagination": {"totalCount": 1}
+                    })
+                } else if request_line.contains("/files") {
                     serde_json::json!({
                         "data": [
                             {
@@ -5796,7 +6109,16 @@ mod resource_browser_tests {
                                 "fileLength": 150,
                                 "downloadUrl": "https://edge.forgecdn.net/files/0/10/cf-mod-1.0.0-fabric.jar",
                                 "hashes": [{"value": "aabbccddeeff", "algo": 1}],
-                                "gameVersions": ["1.21.1", "Fabric"]
+                                "gameVersions": ["1.21.1", "Fabric"],
+                                "dependencies": [
+                                    {"modId": 9101, "relationType": 1},
+                                    {"modId": 9102, "relationType": 2},
+                                    {"modId": 9002, "relationType": 3},
+                                    {"modId": 9104, "relationType": 4},
+                                    {"modId": 9105, "relationType": 5},
+                                    {"modId": 9106, "relationType": 6},
+                                    {"modId": 9107, "relationType": 7}
+                                ]
                             }
                         ],
                         "pagination": {"totalCount": 2}
@@ -5804,9 +6126,9 @@ mod resource_browser_tests {
                 } else {
                     serde_json::json!({
                         "data": {
-                            "id": 9001,
-                            "name": "CF Mod",
-                            "slug": "cf-mod",
+                            "id": if is_dependency { 9002 } else { 9001 },
+                            "name": if is_dependency { "Required library" } else { "CF Mod" },
+                            "slug": if is_dependency { "library" } else { "cf-mod" },
                             "summary": "CF mod",
                             "classId": 6,
                             "authors": [],
@@ -5894,7 +6216,7 @@ mod resource_browser_tests {
         let report = check_updates_blocking(
             ResourceKind::Mods,
             temp.path(),
-            &[dual_loader_mod, cf_mod],
+            &[dual_loader_mod, cf_mod.clone()],
             &[],
             true,
             "1.21.1",
@@ -5903,12 +6225,36 @@ mod resource_browser_tests {
             false,
             Some(&client),
         );
-        let _ = server.join();
         assert!(
             report.updates.is_empty(),
             "Fabric instance must not get Forge updates or fail uppercase SHA-1 match, got: {:?}",
             report.updates
         );
+
+        let mut cf_mod = cf_mod;
+        let metadata = cf_mod.meta.as_mut().unwrap();
+        metadata.hash = "001122334455".into();
+        metadata.dependencies = vec![
+            PwTomlDependency { addon_id: "9002".into(), dep_type: "required".into(), version: String::new() },
+            PwTomlDependency { addon_id: "9102".into(), dep_type: "optional".into(), version: String::new() },
+        ];
+        let report = check_updates_blocking(
+            ResourceKind::Mods, temp.path(), std::slice::from_ref(&cf_mod),
+            std::slice::from_ref(&cf_mod), true, "1.21.1", &["fabric".into()],
+            UpdateChannel::AllReleases, true, Some(&client),
+        );
+        assert!(report.failed_checks.is_empty());
+        assert!(report.warnings.is_empty());
+        assert_eq!(report.updates.len(), 2);
+        let update = &report.updates[0];
+        assert_eq!(update.new_version.changelog.as_deref(), Some("<p>Fixed a client crash.</p>"));
+        let kinds: Vec<_> = update.new_version.dependencies.iter().map(|dep| dep.dep_type.as_str()).collect();
+        assert_eq!(kinds, ["embedded", "optional", "required", "tool", "incompatible", "include", "unknown"]);
+        let dependency = &report.updates[1];
+        assert_eq!(dependency.provider, ProviderTab::CurseForge);
+        assert_eq!(dependency.required_by, ["cf-mod"]);
+        assert_eq!(dependency.new_version.project_id, "9002");
+        server.join().unwrap();
     }
 
     #[test]
@@ -6698,37 +7044,60 @@ mod resource_browser_tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let expected_hash = "a9".repeat(64);
+        let expected_hash_on_server = expected_hash.clone();
+        let api_url = format!("http://{addr}/v2");
+        let _env = crate::build_config::EnvVarGuard::set("PRISM_MODRINTH_API_URL", &api_url);
         let server = thread::spawn(move || {
-            for idx in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut req_line = String::new();
-                let _ = reader.read_line(&mut req_line);
+            use std::io::{ErrorKind, Read};
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("Could not accept mock Modrinth request: {error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request = String::new();
+                if !reader.read_line(&mut request).is_ok_and(|read| read != 0) {
+                    continue;
+                }
                 let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                    if line == "\r\n" || line == "\n" {
-                        break;
+                let mut content_length = 0;
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("Content-Length")
+                    {
+                        content_length = value.trim().parse().unwrap_or(0);
                     }
                     line.clear();
                 }
-                if idx == 0 {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
+                let mut body = vec![0; content_length];
+                let is_target = request.starts_with("POST /v2/version_files/update ")
+                    && reader.read_exact(&mut body).is_ok()
+                    && serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|value| {
+                        value["hashes"] == serde_json::json!([expected_hash_on_server])
+                    });
+                let response = if is_target {
+                    "HTTP/1.1 500 Internal Server Error"
                 } else {
-                    let body = serde_json::json!({}).to_string();
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
+                    "HTTP/1.1 404 Not Found"
+                };
+                let sent = write!(stream, "{response}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                if is_target {
+                    sent.unwrap();
+                    return;
                 }
             }
+            panic!("The update check never reached the mock Modrinth server");
         });
 
-        let api_url = format!("http://{addr}/v2");
-        let _env = crate::build_config::EnvVarGuard::set("PRISM_MODRINTH_API_URL", &api_url);
         let temp = tempfile::tempdir().unwrap();
         let entry = ResourceEntry {
             hard_linked: false,
@@ -6765,7 +7134,7 @@ mod resource_browser_tests {
                 download_mode: "url".into(),
                 download_url: String::new(),
                 hash_format: "sha512".into(),
-                hash: "a".repeat(128),
+                hash: expected_hash,
                 provider: "modrinth".into(),
                 project_id: "AANobbMI".into(),
                 version_id: "v1".into(),
@@ -6847,8 +7216,6 @@ mod resource_browser_tests {
             super::super::Event::ResourceUpdatesChecked(ResourceUpdateCheckEvent::Cancelled(8))
         ));
 
-        // Drain server's 2nd slot by hitting check_updates_by_hash once cleanly.
-        let _ = modrinth::check_updates_by_hash(&["b".repeat(128)], "sha512", &[], &[]);
         server.join().unwrap();
     }
 
@@ -7096,6 +7463,7 @@ mod resource_browser_tests {
             "1.21.1".into(),
             vec!["fabric".into()],
             HashSet::new(),
+            None,
             cancel,
             Some(Arc::clone(&progress)),
         );

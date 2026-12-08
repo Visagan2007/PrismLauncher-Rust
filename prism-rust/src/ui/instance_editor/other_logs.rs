@@ -157,6 +157,7 @@ impl Launcher {
         let page_top = ui.cursor().top();
         let (base_bg, _) = Self::prism_base_colors(ui.visuals());
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         let files = collect_instance_log_files_cached(instance, &mut self.editor_tab_caches);
         let has_logs = !files.is_empty();
 
@@ -358,7 +359,7 @@ impl Launcher {
                     let msg = cached.error.as_deref().unwrap_or_default();
                     ui.colored_label(
                         ui.visuals().error_fg_color,
-                        format!("Could not read the selected log file: {msg}"),
+                        format!("Unable to open {} for reading: {msg}", cached.path.display()),
                     );
                 }
                 Some(cached) => {
@@ -375,6 +376,7 @@ impl Launcher {
                         lines,
                         0,
                         LogViewOptions {
+                            font: &crate::ui::appearance_preview::console_font_id(ui, &self.preferences.console_font, self.preferences.console_font_size as f32),
                             height: inner_h,
                             wrap: wrap_lines,
                             color: color_lines,
@@ -412,12 +414,10 @@ impl Launcher {
         }
 
         if let Some((target, mut msg_state)) = self.editor_other_log_confirm_delete_one.take() {
-            let name = target
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = files.iter().find(|file| file.path == target)
+                .map_or_else(|| target.display().to_string(), |file| file.display.clone());
             let body = format!(
-                "You are about to delete \"{name}\".\nThis log will be sent to your {} and might be gone forever.\n\nAre you sure?",
+                "You are about to delete \"{name}\".\nThis log will be sent to your {} if possible - if not it will be permanently gone!\n\nAre you sure?",
                 trash_display_name()
             );
             let spec = MessageBoxSpec::question("confirm_delete_one_log", "Confirm Deletion", body)

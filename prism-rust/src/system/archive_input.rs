@@ -620,6 +620,7 @@ mod tests {
         let part1 = vec![b'a'; 24 * 1024];
         let part2 = vec![b'b'; 24 * 1024];
         let total_len = part1.len() + part2.len();
+        let (first_chunk_tx, first_chunk_rx) = std::sync::mpsc::channel();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -639,6 +640,7 @@ mod tests {
             stream.write_all(hdr.as_bytes()).unwrap();
             stream.write_all(&part1).unwrap();
             stream.flush().unwrap();
+            first_chunk_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             thread::sleep(Duration::from_millis(65));
             stream.write_all(&part2).unwrap();
         });
@@ -646,11 +648,18 @@ mod tests {
         let url = base.join("/packs/my-pack.mrpack?token=secret#frag")?;
         let progress = crate::system::progress::TaskProgress::noop();
         let mut callbacks = Vec::new();
+        let mut first_chunk_tx = Some(first_chunk_tx);
         let mut downloaded = download_remote_with_progress(
             &url,
             progress.cancelled_flag(),
             Some(&progress),
-            |done, total| callbacks.push((done, total)),
+            |done, total| {
+                callbacks.push((done, total));
+                // Measure the pause from the first received bytes, even under concurrent tests.
+                if done > 0 && let Some(sender) = first_chunk_tx.take() {
+                    sender.send(()).unwrap();
+                }
+            },
         )?;
         server.join().unwrap();
 

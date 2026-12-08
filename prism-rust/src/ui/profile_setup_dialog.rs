@@ -459,6 +459,7 @@ fn create_profile_with_client(
         account.uuid = parsed.id;
         account.username = parsed.name;
         account.skin = Some(crate::system::auth::AccountSkin {
+            texture_id: parsed.skin_id,
             name: String::new(),
             model: parsed.skin_variant.as_api_str().to_owned(),
             url: parsed.skin_url,
@@ -503,6 +504,82 @@ mod tests {
             walk(&c.shape, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn profile_setup_errors_and_late_responses_preserve_the_current_input() {
+        let mut state = ProfileSetupState::new(Account::default(), None);
+        state.name_input = "CurrentName".into();
+        state.availability = NameAvailability::Checking;
+        state.availability_req_id = 5;
+        state.on_name_checked(4, "OlderName", Ok(NameAvailability::Available));
+        assert_eq!(state.availability, NameAvailability::Checking);
+        state.on_name_checked(5, "CurrentName", Err("Name check failed".into()));
+        assert_eq!(state.availability, NameAvailability::Error("Name check failed".into()));
+        state.on_name_checked(5, "CurrentName", Ok(NameAvailability::NotAllowed));
+        assert_eq!(state.availability, NameAvailability::NotAllowed);
+
+        state.submitting = true;
+        state.create_req_id = 6;
+        assert!(state.on_profile_created(5, Ok(Account::default())).is_none());
+        assert!(state.submitting);
+        assert!(state.on_profile_created(6, Err("Profile service unavailable".into())).is_none());
+        assert!(!state.submitting);
+        assert_eq!(state.name_input, "CurrentName");
+        assert_eq!(state.submit_error.as_deref(), Some("Profile service unavailable"));
+    }
+
+    #[test]
+    fn profile_creation_keeps_the_account_key_and_resumes_the_waiting_instance() -> anyhow::Result<()> {
+        use crate::auth::{self, AccountType, MinecraftEntitlement, StoredToken, Validity};
+        use crate::instances::Store;
+        use crate::ui::{Dialog, Launcher};
+        use std::{fs, io::Write};
+
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let instance = store.create("Profile resume fixture", "", "1.21.1", "grass")?;
+        let mut config = fs::OpenOptions::new().append(true).open(instance.path.join("instance.cfg"))?;
+        writeln!(config, "\nUseAccountForInstance=true\nInstanceAccountId=stable-fixture-key")?;
+        fs::write(root.path().join("prism-rust.json"), r#"{"pre_load_cmd":"missing-test-hook"}"#)?;
+        let account = auth::upsert_msa(root.path(), Account {
+            id: "stable-fixture-key".into(),
+            account_type: AccountType::Msa,
+            entitlement: MinecraftEntitlement { owns_minecraft: true, can_play_minecraft: true, validity: Validity::Certain },
+            yggdrasil_token: Some(StoredToken {
+                token: "profile-fixture-token".into(),
+                not_after: i64::MAX,
+                ..Default::default()
+            }),
+            validity: Validity::Certain,
+            ..Default::default()
+        })?;
+        let mut created = account.clone();
+        created.uuid = "d8b446bb751145b6b9b6d21a1cdee701".into();
+        created.username = "PlayerFixture".into();
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.set_active_account(account.account_key().to_owned());
+        launcher.tx.send(Event::ProfileSetupFinished { request_id: 10, result: Ok(created.clone()) })?;
+        launcher.events(&ctx);
+        assert!(!auth::accounts(root.path())?[0].has_profile(), "A closed setup dialog must ignore a late response");
+        assert!(launcher.active_launch.is_none());
+
+        let pending = Some((instance.clone(), Some(LaunchTarget::World("Resume World".into()))));
+        let mut state = ProfileSetupState::new(account, pending);
+        state.submitting = true;
+        state.create_req_id = 11;
+        launcher.dialog = Some(Dialog::ProfileSetup(Box::new(state)));
+        launcher.tx.send(Event::ProfileSetupFinished { request_id: 11, result: Ok(created) })?;
+        launcher.events(&ctx);
+        let resumed = launcher.active_launch.as_ref().map(|launch| (launch.instance_id.clone(), launch.account_key.clone()));
+        launcher.test_cancel_and_wait_launch();
+        assert_eq!(resumed, Some((instance.id.clone(), Some("stable-fixture-key".into()))));
+        assert_eq!(launcher.preferences.active_account, "stable-fixture-key");
+        assert_eq!(auth::accounts(root.path())?.len(), 1);
+        assert_eq!(auth::accounts(root.path())?[0].username, "PlayerFixture");
+        assert_eq!(instance.launch_overrides()?.account_id.as_deref(), Some("stable-fixture-key"));
+        Ok(())
     }
 
     #[test]

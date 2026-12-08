@@ -156,7 +156,7 @@ fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
     fs::write(
         &source,
         r#"
-use std::io::Write;
+use std::io::{Read, Write};
 fn phase(name: &str) -> std::io::Result<()> {
     writeln!(std::fs::OpenOptions::new().create(true).append(true).open("fixture.phases")?, "{name}")
 }
@@ -191,8 +191,29 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     }
     phase("java")?;
+    if let Some(address) = args.iter().find_map(|arg| {
+        arg.strip_prefix("-Dminecraft.api.discovery.host=http://")
+            .and_then(|url| url.strip_suffix("/discovery"))
+    }) {
+        let mut socket = std::net::TcpStream::connect(address)?;
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+        write!(socket, "GET /discovery HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")?;
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply)?;
+        if !reply.starts_with("HTTP/1.1 200 ") || !reply.contains(&format!("http://{address}/publickeys")) {
+            return Err(std::io::Error::other("skin discovery response did not map to the local service"));
+        }
+        std::fs::write("fixture.skin-address", address)?;
+    }
     if std::env::var_os("PRISM_FIXTURE_GAME_FAILURE").is_some() {
         std::process::exit(17);
+    }
+    if std::env::var_os("PRISM_FIXTURE_RECORD_PATCHED_JAR").is_some() {
+        let classpath = args.windows(2).find(|pair| pair[0] == "-cp")
+            .ok_or_else(|| std::io::Error::other("Missing classpath"))?;
+        let patched = std::env::split_paths(&classpath[1]).last()
+            .ok_or_else(|| std::io::Error::other("Missing Minecraft jar"))?;
+        std::fs::copy(patched, "fixture.patched.jar")?;
     }
     let mut output = std::fs::File::create("fixture.argv")?;
     for arg in args {
@@ -224,7 +245,7 @@ fn main() -> std::io::Result<()> {
         java: java.to_string_lossy().into_owned(),
         min_mb: 512,
         max_mb: 2048,
-        jvm_args: "-Dfixture=yes".into(),
+        jvm_args: "-Dfixture=yes -Dfixture.password=secret-fixture-value".into(),
         ignore_java_compatibility: false,
         java_search_root: None,
         autodownload_java: false,
@@ -275,14 +296,20 @@ fn main() -> std::io::Result<()> {
         .collect::<io::Result<Vec<_>>>()?;
     let classpath = std::env::join_paths(expected)?;
     let phases = instance.game_dir().join("fixture.phases");
+    let mods = instance.game_dir().join("mods");
+    fs::create_dir_all(&mods)?;
+    fs::write(mods.join("enabled.jar"), b"fixture")?;
+    fs::write(mods.join("disabled.jar.disabled"), b"fixture")?;
+    let live_output = std::cell::RefCell::new(Vec::new());
     let run = |settings: &LaunchSettings| {
+        live_output.borrow_mut().clear();
         launch(
             &store.root,
             &instance,
             settings,
             &session,
             &AtomicBool::new(false),
-            |_| {},
+            |line| live_output.borrow_mut().push(line),
         )
     };
     for (target, flag, value) in [
@@ -311,6 +338,7 @@ fn main() -> std::io::Result<()> {
             .collect();
         let mut expected = vec![
             "-Dfixture=yes",
+            "-Dfixture.password=secret-fixture-value",
             "-Xms512m",
             "-Xmx2048m",
             "-cp",
@@ -328,6 +356,33 @@ fn main() -> std::io::Result<()> {
         expected.extend(["--width", "864", "--height", "486", flag, value]);
         assert_eq!(actual, expected);
         let log = fs::read_to_string(instance.path.join("prism-rust-launch.log"))?;
+        assert!(log.starts_with("Prism Launcher (Rust) version: "));
+        let mode = if settings.demo { "demo" } else { "offline" };
+        for diagnostic in [
+            format!("Launched instance in {mode} mode"),
+            "Minecraft folder is:".into(),
+            "Java path is:".into(),
+            "Java is version 21.0.1, using x86_64 architecture, from Prism fixture".into(),
+            "Main class: fixture.Minecraft".into(),
+            "Libraries:".into(),
+            "Native libraries:".into(),
+            "Natives path:".into(),
+            "Java Arguments:".into(),
+            "Minecraft arguments:".into(),
+            "Mods:".into(),
+            "  [✔] enabled".into(),
+            "  [✘] disabled (disabled)".into(),
+            "Window size: 864 x 486".into(),
+        ] {
+            assert!(log.lines().any(|line| line == diagnostic), "Missing from disk: {diagnostic}");
+            assert!(live_output.borrow().contains(&diagnostic), "Missing from console: {diagnostic}");
+        }
+        assert!(log.lines().any(|line| line.strip_prefix("Minecraft process ID: ")
+            .is_some_and(|pid| pid.parse::<u32>().is_ok_and(|pid| pid > 0))));
+        assert!(!log.contains("--username Fixture"));
+        assert!(!log.contains("secret-fixture-value"));
+        assert!(log.contains("-Dfixture.password=<redacted>"));
+        assert!(!live_output.borrow().iter().any(|line| line.contains("secret-fixture-value")));
         assert!(log.lines().any(|line| line == "plain stderr"));
         assert!(
             log.lines()
@@ -369,13 +424,29 @@ fn main() -> std::io::Result<()> {
         .position(|arg| *arg == "fixture.Minecraft")
         .expect("Missing main class");
     assert!(disc_pos < main_pos);
+    let skin_address_file = instance.game_dir().join("fixture.skin-address");
+    let check_skin_server_closed = || -> Result<()> {
+        let address: std::net::SocketAddr = fs::read_to_string(&skin_address_file)?.parse()?;
+        assert!(address.ip().is_loopback());
+        assert!(std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err());
+        Ok(())
+    };
+    check_skin_server_closed()?;
 
     fs::write(&phases, [])?;
+    fs::remove_file(&skin_address_file)?;
     settings
         .environment
         .insert("PRISM_FIXTURE_GAME_FAILURE".into(), "1".into());
     assert!(
-        run(&settings)
+        launch(
+            &store.root,
+            &instance,
+            &settings,
+            &skinned_session,
+            &AtomicBool::new(false),
+            |_| {},
+        )
             .unwrap_err()
             .to_string()
             .contains("Minecraft exited")
@@ -384,6 +455,39 @@ fn main() -> std::io::Result<()> {
         fs::read_to_string(&phases)?,
         "pre-load\npre-launch\nwrapper\njava\nwrapper-exit\n"
     );
+    check_skin_server_closed()?;
+
+    let fixture_jar = |name: &str, entries: &[(&str, &str)]| -> Result<PathBuf> {
+        use std::io::Write as _;
+        let path = root.path().join(name);
+        let mut archive = zip::ZipWriter::new(File::create(&path)?);
+        for (name, body) in entries {
+            archive.start_file(*name, zip::write::SimpleFileOptions::default())?;
+            archive.write_all(body.as_bytes())?;
+        }
+        archive.finish()?;
+        Ok(path)
+    };
+    let replacement = fixture_jar("custom-main.jar", &[("base.txt", "replacement"), ("shared.txt", "base")])?;
+    let overlay = fixture_jar("overlay.jar", &[("shared.txt", "overlay")])?;
+    let agent = fixture_jar("agent.jar", &[("agent.txt", "fixture")])?;
+    crate::instances::replace_minecraft_jar(&instance.path, &replacement)?;
+    crate::instances::add_jar_mod(&instance.path, &overlay)?;
+    assert_eq!(store.add_java_agents(&instance, &[agent])?, 1);
+    fs::write(&phases, [])?;
+    settings.environment.remove("PRISM_FIXTURE_GAME_FAILURE");
+    settings.environment.insert("PRISM_FIXTURE_RECORD_PATCHED_JAR".into(), "1".into());
+    run(&settings)?;
+    let args = fs::read_to_string(instance.game_dir().join("fixture.argv"))?;
+    assert!(args.split_terminator('\0').any(|arg| arg.starts_with("-javaagent:")));
+    for flag in ["-Dfml.ignoreInvalidMinecraftCertificates=true", "-Dfml.ignorePatchDiscrepancies=true"] {
+        assert!(args.split_terminator('\0').any(|arg| arg == flag));
+    }
+    let mut merged = ZipArchive::new(File::open(instance.game_dir().join("fixture.patched.jar"))?)?;
+    for (entry, expected) in [("base.txt", "replacement"), ("shared.txt", "overlay")] {
+        let text = io::read_to_string(merged.by_name(entry)?)?;
+        assert_eq!(text, expected);
+    }
 
     fs::write(&phases, [])?;
     settings.commands.pre_launch = format!(
@@ -397,6 +501,10 @@ fn main() -> std::io::Result<()> {
             .contains("Pre-Launch command failed")
     );
     assert_eq!(fs::read_to_string(&phases)?, "pre-load\npre-fail\n");
+    fs::write(instance.path.join("mmc-pack.json"), b"{invalid")?;
+    fs::write(&phases, [])?;
+    assert!(format!("{:#}", run(&settings).unwrap_err()).contains("Read instance components"));
+    assert_eq!(fs::read_to_string(&phases)?, "pre-load\n");
     Ok(())
 }
 
@@ -495,7 +603,11 @@ fn resolves_default_port_server_targets_and_preserves_fallback() -> Result<()> {
         "play.fixture.invalid:bad",
     ] {
         let target = LaunchTarget::Server(input.into());
-        let resolved = resolve_launch_target(&target, &cancelled, &|_| {}, |query, _| {
+        let log = std::cell::RefCell::new(Vec::new());
+        let resolved = resolve_launch_target(&target, &cancelled, &|line| {
+            log.borrow_mut().push(line.to_owned());
+            Ok(())
+        }, |query, _| {
             assert_eq!(query, "_minecraft._tcp.play.fixture.invalid");
             Ok(Some(("edge.fixture.invalid".into(), 24444)))
         })?;
@@ -506,10 +618,18 @@ fn resolves_default_port_server_targets_and_preserves_fallback() -> Result<()> {
                 port: 24444,
             }
         );
+        assert_eq!(*log.borrow(), ["Resolved server address _minecraft._tcp.play.fixture.invalid to edge.fixture.invalid with port 24444"]);
     }
     let target = LaunchTarget::Server("play.fixture.invalid".into());
-    for outcome in [Ok(None), Err(anyhow::anyhow!("fixture resolver failure"))] {
-        let resolved = resolve_launch_target(&target, &cancelled, &|_| {}, |_, _| outcome)?;
+    for (outcome, reason) in [
+        (Ok(None), "returned no usable records"),
+        (Err(anyhow::anyhow!("fixture resolver failure")), "fixture resolver failure"),
+    ] {
+        let log = std::cell::RefCell::new(Vec::new());
+        let resolved = resolve_launch_target(&target, &cancelled, &|line| {
+            log.borrow_mut().push(line.to_owned());
+            Ok(())
+        }, |_, _| outcome)?;
         assert_eq!(
             resolved,
             ResolvedLaunchTarget::Server {
@@ -517,12 +637,13 @@ fn resolves_default_port_server_targets_and_preserves_fallback() -> Result<()> {
                 port: DEFAULT_MINECRAFT_PORT,
             }
         );
+        assert!(log.borrow().iter().any(|line| line.contains(reason) && line.contains("play.fixture.invalid:25565")));
     }
     assert!(
         resolve_launch_target(
             &target,
             &cancelled,
-            &|_| {},
+            &|_| Ok(()),
             |_, cancel| {
                 cancel.store(true, Ordering::Relaxed);
                 Ok(Some(("edge.fixture.invalid".into(), 24444)))
@@ -541,7 +662,7 @@ fn world_ip_and_nondefault_port_targets_skip_dns() -> Result<()> {
         LaunchTarget::Server("play.fixture.invalid:25566".into()),
         LaunchTarget::Server("[::1]:25565".into()),
     ] {
-        resolve_launch_target(&target, &cancelled, &|_| {}, |_, _| {
+        resolve_launch_target(&target, &cancelled, &|_| Ok(()), |_, _| {
             panic!("unexpected DNS lookup")
         })?;
     }
@@ -596,6 +717,7 @@ fn java_autodiscovery_tries_the_next_compatible_runtime_after_reinspection() -> 
                 bail!("runtime is unavailable");
             };
             Ok(super::launch::LaunchJava {
+                automatic: false,
                 executable: path.to_path_buf(),
                 platform: Platform {
                     name: "windows",
@@ -604,6 +726,8 @@ fn java_autodiscovery_tries_the_next_compatible_runtime_after_reinspection() -> 
                 },
                 major_version,
                 bits: Some(64),
+                version: format!("{major_version}.0.1"),
+                vendor: "Fixture".into(),
             })
         },
     )?;
@@ -757,10 +881,13 @@ fn relays_both_child_streams_without_redacting_offline_tokens() {
         states.into_inner(),
         [
             GameProcessState::Started,
-            GameProcessState::Exited { success: true },
+            GameProcessState::Exited { code: 0 },
         ],
     );
     let mut lines = received.into_inner();
+    let pid = lines.remove(0);
+    assert!(pid.strip_prefix("Minecraft process ID: ")
+        .is_some_and(|value| value.parse::<u32>().is_ok_and(|pid| pid > 0)));
     lines.sort_unstable();
     assert_eq!(lines, ["Minecraft 1.20.1 uses 2048 MB", "stderr"]);
     let persisted = fs::read_to_string(temporary.path()).unwrap();
@@ -1014,14 +1141,35 @@ fn failing_game_reports_its_exit_status_and_flushes_the_log() {
         states.into_inner(),
         [
             GameProcessState::Started,
-            GameProcessState::Exited { success: false },
+            GameProcessState::Exited { code: 3 },
         ],
     );
     assert!(error.to_string().contains("exited with"), "{error}");
-    assert_eq!(
-        fs::read_to_string(temporary.path()).unwrap(),
-        "crash-report\n"
-    );
+    let saved = fs::read_to_string(temporary.path()).unwrap();
+    let (pid, output) = saved.split_once("\n\n").expect("process ID and output");
+    assert!(pid.strip_prefix("Minecraft process ID: ")
+        .is_some_and(|value| value.parse::<u32>().is_ok_and(|pid| pid > 0)));
+    assert_eq!(output, "crash-report\n");
+}
+
+#[test]
+#[cfg(windows)]
+fn legacy_java_output_decodes_windows_code_pages() {
+    assert_eq!(super::launch::decode_windows_java_output(b"caf\xe9 \x80", 1252).as_deref(), Some("café €"));
+    assert_eq!(super::launch::decode_windows_java_output(&[0x82, 0xA0], 932).as_deref(), Some("あ"));
+}
+
+#[test]
+fn missing_game_process_reports_failed_to_start() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("missing-java-process");
+    let command = Command::new(path);
+    let states = std::cell::RefCell::new(Vec::new());
+    let error = run_game(command, File::create(directory.path().join("test.log"))?,
+        &AtomicBool::new(false), &|_| {}, &|state| states.borrow_mut().push(state), None).unwrap_err();
+    assert!(error.to_string().contains("Start Minecraft Java process"));
+    assert_eq!(states.into_inner(), [GameProcessState::FailedToStart]);
+    Ok(())
 }
 
 #[test]
@@ -1397,6 +1545,7 @@ fn select_launch_java_upgrades_discovered_java_to_sibling_javaw() -> Result<()> 
                 bail!("missing")
             }
             Ok(super::launch::LaunchJava {
+                automatic: false,
                 executable: executable.to_path_buf(),
                 platform: Platform {
                     name: "windows",
@@ -1405,6 +1554,8 @@ fn select_launch_java_upgrades_discovered_java_to_sibling_javaw() -> Result<()> 
                 },
                 major_version: required,
                 bits: Some(64),
+                version: format!("{required}.0.1"),
+                vendor: "Fixture".into(),
             })
         },
     )?;
@@ -1527,8 +1678,10 @@ fn java_compatibility_supports_multiple_majors_pinned_paths_and_autodownload_wit
     let root = tempfile::tempdir()?;
     let pinned_bin = root.path().join("pinned-java");
     fs::write(&pinned_bin, b"stub")?;
+    let configured_bin = root.path().join("configured-java");
+    fs::write(&configured_bin, b"stub")?;
     let mut settings = LaunchSettings {
-        java: root.path().join("missing-java").to_string_lossy().into_owned(),
+        java: configured_bin.to_string_lossy().into_owned(),
         java_search_root: Some(root.path().to_path_buf()),
         autodiscover_java: false,
         autodownload_java: true,
@@ -1548,8 +1701,9 @@ fn java_compatibility_supports_multiple_majors_pinned_paths_and_autodownload_wit
         |_, _| panic!("discovery must not run when autodiscover_java is false"),
         |_, _| Ok(None),
         |path, _, _| {
-            if path.ends_with("pinned-java") {
+            if path.ends_with("pinned-java") || path == configured_bin {
                 Ok(super::launch::LaunchJava {
+                    automatic: false,
                     executable: path.to_path_buf(),
                     platform: super::models::Platform {
                         name: "windows",
@@ -1558,14 +1712,45 @@ fn java_compatibility_supports_multiple_majors_pinned_paths_and_autodownload_wit
                     },
                     major_version: 21,
                     bits: Some(64),
+                    version: "21.0.1".into(),
+                    vendor: "Fixture".into(),
                 })
             } else {
                 anyhow::bail!("missing")
             }
         },
     )?;
-    assert_eq!(selected_pinned.major_version, 21);
+    assert!(selected_pinned.automatic);
+    assert_eq!(selected_pinned.executable, pinned_bin.canonicalize()?);
 
+    settings.instance_java_override = true;
+    let manual = select_launch_java_with(
+        JavaSelection {
+            configured: &configured_bin,
+            required: 21,
+            compatible_majors: &[21],
+            settings: &settings,
+        },
+        &AtomicBool::new(false),
+        &|_| {},
+        |_, _| panic!("manual Java must bypass discovery"),
+        |_, _| panic!("manual Java must bypass installation"),
+        |path, _, _| {
+            assert_eq!(path, configured_bin);
+            Ok(super::launch::LaunchJava {
+                automatic: false,
+                executable: path.to_path_buf(),
+                platform: Platform { name: "windows", arch: "x86_64".into(), version: "10".into() },
+                major_version: 21,
+                bits: Some(64),
+                version: "21.0.1".into(),
+                vendor: "Fixture".into(),
+            })
+        },
+    )?;
+    assert!(!manual.automatic);
+
+    settings.instance_java_override = false;
     settings.pinned_java_paths.clear();
     let downloaded_bin = root.path().join("managed-java-21");
     fs::write(&downloaded_bin, b"stub")?;
@@ -1593,6 +1778,7 @@ fn java_compatibility_supports_multiple_majors_pinned_paths_and_autodownload_wit
         |path, _, _| {
             if path == downloaded_bin {
                 Ok(super::launch::LaunchJava {
+                    automatic: false,
                     executable: path.to_path_buf(),
                     platform: super::models::Platform {
                         name: "windows",
@@ -1601,6 +1787,8 @@ fn java_compatibility_supports_multiple_majors_pinned_paths_and_autodownload_wit
                     },
                     major_version: 21,
                     bits: Some(64),
+                    version: "21.0.1".into(),
+                    vendor: "Fixture".into(),
                 })
             } else {
                 anyhow::bail!("missing")
@@ -1891,6 +2079,15 @@ fn main() {
     );
 
     let log_text = fs::read_to_string(instance.path.join("prism-rust-launch.log"))?;
+    for line in [
+        "Launched instance in online mode",
+        "login.microsoftonline.com resolves to:",
+        "session.minecraft.net resolves to:",
+        "textures.minecraft.net resolves to:",
+        "api.mojang.com resolves to:",
+    ] {
+        assert!(log_text.lines().any(|entry| entry == line), "Missing online diagnostic: {line}");
+    }
     assert!(!log_text.contains("secret-msa-jwt"), "{log_text}");
     assert!(!log_text.contains("11223344556677889900aabbccddeeff"), "{log_text}");
     assert!(log_text.contains("<SESSION ID>"), "{log_text}");

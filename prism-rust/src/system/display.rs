@@ -1,5 +1,61 @@
 use std::sync::OnceLock;
 
+#[cfg(windows)]
+pub(crate) fn elevation_shield_pixels() -> Option<Vec<u8>> {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Graphics::Gdi::{BI_RGB, BITMAPINFO, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+            DeleteDC, DeleteObject, HBRUSH, HDC, SelectObject},
+        UI::{
+            Shell::{SHGSI_ICON, SHGSI_SMALLICON, SHGetStockIconInfo, SHSTOCKICONINFO, SIID_SHIELD},
+            WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx},
+        },
+    };
+
+    const SIDE: i32 = 16;
+    let mut icon = SHSTOCKICONINFO { cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+    // The stock icon and its temporary drawing surfaces are owned by this call.
+    unsafe {
+        SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICON | SHGSI_SMALLICON, &mut icon).ok()?;
+        let dc = CreateCompatibleDC(HDC::default());
+        let pixels = if dc.is_invalid() {
+            None
+        } else {
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
+            info.bmiHeader.biWidth = SIDE;
+            info.bmiHeader.biHeight = -SIDE;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB.0;
+            let mut bytes = std::ptr::null_mut();
+            let result = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bytes, HANDLE::default(), 0)
+                .ok().and_then(|bitmap| {
+                    let previous = SelectObject(dc, bitmap);
+                    let pixels = if previous.is_invalid() || bytes.is_null() {
+                        None
+                    } else {
+                        const LEN: usize = SIDE as usize * SIDE as usize * 4;
+                        std::ptr::write_bytes(bytes.cast::<u8>(), 0, LEN);
+                        DrawIconEx(dc, 0, 0, icon.hIcon, SIDE, SIDE, 0, HBRUSH::default(), DI_NORMAL)
+                            .ok().map(|_| {
+                                let mut rgba = std::slice::from_raw_parts(bytes.cast::<u8>(), LEN).to_vec();
+                                for pixel in rgba.chunks_exact_mut(4) { pixel.swap(0, 2); }
+                                rgba
+                            })
+                    };
+                    if !previous.is_invalid() { let _ = SelectObject(dc, previous); }
+                    let _ = DeleteObject(bitmap);
+                    pixels
+                });
+            let _ = DeleteDC(dc);
+            result
+        };
+        let _ = DestroyIcon(icon.hIcon);
+        pixels
+    }
+}
+
 pub(crate) const FALLBACK_WINDOW_WIDTH: u32 = 854;
 pub(crate) const FALLBACK_WINDOW_HEIGHT: u32 = 480;
 pub(crate) const MIN_VALID_MONITOR_WIDTH: u32 = 320;
@@ -58,9 +114,64 @@ pub(crate) fn default_window_size() -> (u32, u32) {
     default_window_size_for_display(primary_display_resolution()).0
 }
 
+#[cfg(windows)]
+pub(crate) fn window_position_visible([x, y]: [f32; 2]) -> bool {
+    use windows::Win32::{Foundation::RECT, Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect}, UI::HiDpi::GetDpiForSystem};
+    // SAFETY: Both Win32 calls are read-only. The monitor query receives a valid RECT.
+    let scale = unsafe { GetDpiForSystem() }.max(96) as f32 / 96.0;
+    let position = RECT {
+        left: (x * scale) as i32,
+        top: (y * scale) as i32,
+        right: ((x + 64.0) * scale) as i32,
+        bottom: ((y + 24.0) * scale) as i32,
+    };
+    !unsafe { MonitorFromRect(&position, MONITOR_DEFAULTTONULL) }.is_invalid()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn window_position_visible(_position: [f32; 2]) -> bool {
+    true
+}
+
+#[cfg(windows)]
+pub(crate) fn maximized_game_content_size() -> Option<(u32, u32)> {
+    use windows::Win32::{
+        Foundation::RECT,
+        UI::{
+            HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem},
+            WindowsAndMessaging::{SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+                SystemParametersInfoW, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW},
+        },
+    };
+    let mut area = RECT::default();
+    let mut frame = RECT::default();
+    // SAFETY: Each API fills a writable RECT. Both are owned by this invocation.
+    let dpi = unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut area as *mut RECT).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).ok()?;
+        let dpi = GetDpiForSystem();
+        AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi).ok()?;
+        dpi
+    };
+    let width = (area.right - area.left).checked_sub(frame.right - frame.left)?;
+    let height = (area.bottom - area.top).checked_sub(frame.bottom - frame.top)?;
+    let dimension = |value| (f64::from(value) * 96.0 / f64::from(dpi)).round() as u32;
+    if dpi == 0 || width <= 0 || height <= 0 {
+        return None;
+    }
+    Some((dimension(width).clamp(1, MAX_WINDOW_DIMENSION), dimension(height).clamp(1, MAX_WINDOW_DIMENSION)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_returns_the_native_elevation_shield() {
+        let pixels = elevation_shield_pixels().expect("Windows stock elevation shield");
+        assert_eq!(pixels.len(), 16 * 16 * 4);
+        assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] > 0 && pixel[0] != pixel[2]));
+    }
 
     #[test]
     fn calculates_exact_window_size_for_2560x1600() {

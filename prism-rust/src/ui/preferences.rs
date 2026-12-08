@@ -135,7 +135,7 @@ pub(super) fn parse_update_interval_hours(value: &str) -> u32 {
 }
 
 pub(super) const DEFAULT_LANGUAGE: &str = "American English";
-const DEFAULT_ICON_THEME: &str = "Simple (Colored)";
+pub(super) const DEFAULT_ICON_THEME: &str = "Simple (Colored)";
 #[cfg(test)]
 pub(super) const VALID_THEME_NAMES: &[&str] = &[
     "System",
@@ -232,19 +232,36 @@ pub(super) fn normalized_icon_theme(name: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn is_valid_theme_name(name: &str) -> bool {
+#[cfg(test)]
+fn is_valid_theme_name(name: &str) -> bool {
     application_theme(name).is_some()
 }
 
-pub(super) fn is_valid_icon_theme_name(name: &str) -> bool {
+#[cfg(test)]
+fn is_valid_icon_theme_name(name: &str) -> bool {
     normalized_icon_theme(name).is_some()
 }
 
 pub(super) fn default_appearance_for_color_scheme(dark_mode: bool) -> (Theme, &'static str, &'static str) {
-    if dark_mode {
-        (Theme::Dark, "Dark", DEFAULT_ICON_THEME)
+    let style = std::env::var("QT_STYLE_OVERRIDE").ok().filter(|style| !style.trim().is_empty());
+    let breeze = style.map_or_else(
+        || cfg!(target_os = "linux") && std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
+            desktop.split(':').any(|name| name.eq_ignore_ascii_case("KDE") || name.eq_ignore_ascii_case("Plasma"))
+        }),
+        |style| style.trim().eq_ignore_ascii_case("breeze"),
+    );
+    let icon = match (breeze, dark_mode) {
+        (true, true) => "Breeze (White)",
+        (true, false) => "Breeze (Black)",
+        (false, true) => "Material (White)",
+        (false, false) => "Material (Black)",
+    };
+    if cfg!(target_os = "linux") {
+        (Theme::System, "System", icon)
+    } else if dark_mode {
+        (Theme::Dark, "Dark", icon)
     } else {
-        (Theme::Light, "Bright", DEFAULT_ICON_THEME)
+        (Theme::Light, "Bright", icon)
     }
 }
 
@@ -274,13 +291,15 @@ pub(super) fn current_hostname() -> String {
 pub(super) struct SetupWizardTrigger {
     pub(super) language: bool,
     pub(super) java: bool,
+    pub(super) auto_java: bool,
+    pub(super) paste: bool,
     pub(super) appearance: bool,
     pub(super) account: bool,
 }
 
 impl SetupWizardTrigger {
     pub(super) fn any(self) -> bool {
-        self.language || self.java || self.appearance || self.account
+        self.language || self.java || self.auto_java || self.paste || self.appearance || self.account
     }
 }
 
@@ -289,30 +308,71 @@ pub(super) fn evaluate_setup_wizard(
     host: &str,
     java_downloader_enabled: bool,
     has_accounts: bool,
+    offer_microsoft_login: bool,
+    appearance_is_valid: bool,
     java_resolvable: impl FnOnce(&str) -> bool,
 ) -> SetupWizardTrigger {
     let first_run = !prefs.setup_completed;
     let manual_java = !(java_downloader_enabled && prefs.autodownload_java);
     let java_path = prefs.java.trim();
-    SetupWizardTrigger {
-        language: first_run || prefs.language.trim().is_empty(),
-        java: !prefs.skip_java_wizard
+    let java = !prefs.skip_java_wizard
             && (first_run
                 || (manual_java
                     && (prefs.last_hostname != host
                         || (prefs.setup_accepted_missing_java.as_deref() != Some(java_path)
-                            && !java_resolvable(java_path))))),
-        appearance: first_run
-            || !is_valid_theme_name(&prefs.theme_name)
-            || !is_valid_icon_theme_name(&prefs.icon_theme),
-        account: first_run && !has_accounts,
+                            && !java_resolvable(java_path)))));
+    SetupWizardTrigger {
+        language: first_run || prefs.language.trim().is_empty(),
+        java,
+        auto_java: !first_run && !java && java_downloader_enabled
+            && !prefs.autodownload_java && !prefs.autodetect_java && !prefs.asked_about_automatic_java,
+        paste: !prefs.legacy_pastebin_url.trim().is_empty(),
+        appearance: first_run || !appearance_is_valid,
+        account: !has_accounts && (first_run || offer_microsoft_login),
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub(super) struct ConsoleWindowGeometry {
     pub(super) size: [f32; 2],
     pub(super) position: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub(super) struct NativeWindowState {
+    pub(super) restored: Option<ConsoleWindowGeometry>,
+    pub(super) maximized: bool,
+}
+
+impl NativeWindowState {
+    pub(super) fn apply(self, mut builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
+        if let Some(geometry) = self.restored {
+            if geometry.size.iter().all(|n| n.is_finite() && *n > 0.0) {
+                builder = builder.with_inner_size(geometry.size);
+            }
+            if geometry.position.iter().all(|n| n.is_finite())
+                && crate::system::display::window_position_visible(geometry.position)
+            {
+                builder = builder.with_position(geometry.position);
+            }
+        }
+        builder.with_maximized(self.maximized).with_clamp_size_to_monitor_size(true)
+    }
+
+    pub(super) fn capture(&mut self, viewport: &egui::ViewportInfo) {
+        if viewport.minimized == Some(true) {
+            return;
+        }
+        if let Some(maximized) = viewport.maximized {
+            self.maximized = maximized;
+        }
+        if !self.maximized && let Some((inner, outer)) = viewport.inner_rect.zip(viewport.outer_rect) {
+            self.restored = Some(ConsoleWindowGeometry {
+                size: [inner.width(), inner.height()],
+                position: [outer.min.x, outer.min.y],
+            });
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -350,6 +410,9 @@ pub(super) struct Preferences {
     pub detach_dialogs: bool,
     #[serde(rename = "ConsoleWindowGeometry", skip_serializing_if = "Option::is_none")]
     pub(super) console_window_geometry: Option<ConsoleWindowGeometry>,
+    pub(super) news_window_geometry: Option<ConsoleWindowGeometry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) native_windows: BTreeMap<String, NativeWindowState>,
     #[serde(rename = "ConsoleWindowState", skip_serializing_if = "Option::is_none")]
     pub(super) console_window_maximized: Option<bool>,
     pub(super) last_instance: String,
@@ -475,6 +538,10 @@ pub(super) struct Preferences {
     // Services
     pub(super) pastebin_service: String,
     pub(super) pastebin_base_url: String,
+    #[serde(alias = "PastebinURL", skip_serializing_if = "String::is_empty")]
+    pub(super) legacy_pastebin_url: String,
+    #[serde(alias = "UserAskedAboutAutomaticJavaDownload")]
+    pub(super) asked_about_automatic_java: bool,
     pub(super) metadata_server_url: String,
     pub(super) assets_server_url: String,
     pub(super) legacy_fml_libs_url: String,
@@ -537,6 +604,8 @@ impl Default for Preferences {
             toolbar_order: default_toolbar_order(),
             detach_dialogs: default_detach_dialogs(),
             console_window_geometry: None,
+            news_window_geometry: None,
+            native_windows: BTreeMap::new(),
             console_window_maximized: None,
             last_instance: String::new(),
             last_new_instance_group: String::new(),
@@ -580,8 +649,8 @@ impl Default for Preferences {
             use_system_locale: true,
             theme_name: "System".into(),
             icon_theme: DEFAULT_ICON_THEME.into(),
-            console_font: "Courier New".into(),
-            console_font_size: 10,
+            console_font: if cfg!(windows) { "Courier New" } else if cfg!(target_os = "macos") { "Menlo" } else { "Monospace" }.into(),
+            console_font_size: if cfg!(windows) { 10 } else { 11 },
             start_maximized: false,
             window_width,
             window_height,
@@ -622,6 +691,8 @@ impl Default for Preferences {
             warn_low_memory: true,
             pastebin_service: "mclo.gs".into(),
             pastebin_base_url: "https://api.mclo.gs".into(),
+            legacy_pastebin_url: String::new(),
+            asked_about_automatic_java: false,
             metadata_server_url: "https://meta.prismlauncher.org/v1/".into(),
             assets_server_url: "https://resources.download.minecraft.net/".into(),
             legacy_fml_libs_url: "https://files.prismlauncher.org/fmllibs/".into(),
@@ -638,7 +709,7 @@ impl Default for Preferences {
             jprofiler_path: String::new(),
             jprofiler_port: 42042,
             visualvm_path: String::new(),
-            proxy_type: "Use system settings".into(),
+            proxy_type: "None".into(),
             proxy_addr: "127.0.0.1".into(),
             proxy_port: 8080,
             proxy_user: String::new(),
@@ -848,10 +919,12 @@ impl Preferences {
             } else {
                 self.java.trim().into()
             },
+            instance_java_override: false,
             min_mb,
             max_mb,
             jvm_args: self.jvm_args.clone(),
             ignore_java_compatibility: self.skip_java_checks,
+            low_memory_diagnostic: None,
             java_search_root: None,
             autodownload_java: self.autodownload_java,
             autodiscover_java: self.autodetect_java,
@@ -867,6 +940,7 @@ impl Preferences {
             demo: false,
             window_size: None,
             window_maximized: false,
+            window_icon: None,
             online_fixes: self.online_fixes,
             native_glfw: self
                 .use_native_glfw
@@ -958,10 +1032,11 @@ mod tests {
     fn evaluate_setup_wizard_covers_fresh_returning_broken_theme_broken_java_and_accounts() {
         let host = "WORKSTATION";
         let evaluate = |prefs: &Preferences, downloader, has_accounts| {
-            evaluate_setup_wizard(prefs, host, downloader, has_accounts, |_| false)
+            let appearance_is_valid = is_valid_theme_name(&prefs.theme_name) && is_valid_icon_theme_name(&prefs.icon_theme);
+            evaluate_setup_wizard(prefs, host, downloader, has_accounts, false, appearance_is_valid, |_| false)
         };
         let fresh = Preferences::default();
-        let mut pages = SetupWizardTrigger { language: true, java: true, appearance: true, account: true };
+        let mut pages = SetupWizardTrigger { language: true, java: true, appearance: true, account: true, ..Default::default() };
         assert_eq!(evaluate(&fresh, true, false), pages);
         pages.account = false;
         assert_eq!(evaluate(&fresh, true, true), pages);
@@ -977,9 +1052,9 @@ mod tests {
         assert_eq!(evaluate(&prefs, true, false), SetupWizardTrigger { java: true, ..Default::default() });
         prefs.setup_accepted_missing_java = Some(prefs.java.clone());
         assert!(!evaluate(&prefs, true, false).any());
-        assert!(evaluate_setup_wizard(&prefs, "OTHER-PC", true, false, |_| true).java);
+        assert!(evaluate_setup_wizard(&prefs, "OTHER-PC", true, false, false, true, |_| true).java);
         prefs.skip_java_wizard = true;
-        assert!(!evaluate_setup_wizard(&prefs, "OTHER-PC", false, false, |_| false).any());
+        assert!(!evaluate_setup_wizard(&prefs, "OTHER-PC", false, false, false, true, |_| false).any());
 
         prefs.theme_name = String::new();
         prefs.icon_theme = "unknown_pack".into();

@@ -29,6 +29,7 @@ use super::{
     CONFIG, Instance, PACK, Store, initialize_instance, is_loader_version, read_config,
     safe_zip_path, sorted_entries, validate_label,
 };
+use super::resources::installed_resource_index;
 
 const INDEX_NAME: &str = "modrinth.index.json";
 const INDEX_LIMIT: u64 = 16 * 1024 * 1024;
@@ -129,6 +130,7 @@ pub struct MrpackExportOptions<'a> {
     pub summary: &'a str,
     pub optional_files: bool,
     pub included_files: &'a [PathBuf],
+    pub lookup_unindexed: bool,
     pub cancelled: Option<&'a AtomicBool>,
     pub on_progress: Option<&'a dyn Fn(usize, usize)>,
 }
@@ -136,6 +138,13 @@ pub struct MrpackExportOptions<'a> {
 struct ExportReference {
     urls: Vec<String>,
     client_only: bool,
+}
+
+struct ExportFingerprint {
+    snapshot: fs::Metadata,
+    sha1: String,
+    sha512: String,
+    size: u64,
 }
 
 impl Store {
@@ -228,22 +237,87 @@ impl Store {
             cb(0, total);
         }
         let mut hash_throttle = BatchProgressThrottle::new(total as u64, 0);
+        let mut scanned_files = Vec::with_capacity(total);
+        let mut unindexed = BTreeSet::new();
+        let mut installed_indexes = BTreeMap::new();
+        let mut installed_references = BTreeMap::new();
         for (idx, (name, relative)) in files.into_iter().enumerate() {
             check_cancelled_with_progress(options.cancelled, progress)?;
             let mut file = open_export_file(&game, &relative)?;
-            let candidate = if !references.is_empty() && is_export_resource(&name) {
-                export_reference(
-                    &mut file,
-                    &references,
-                    &name,
-                    options.optional_files,
-                    options.cancelled,
-                    progress,
-                )?
+            let fingerprint = if is_export_resource(&name)
+                && (options.lookup_unindexed || !references.is_empty())
+            {
+                let fingerprint = fingerprint_export_file(
+                    &mut file, &name, options.cancelled, progress,
+                )?;
+                if options.lookup_unindexed {
+                    if let Some(parent) = relative.parent() {
+                        let metadata = installed_indexes.entry(parent.to_owned())
+                            .or_insert_with(|| installed_resource_index(&game.join(parent)));
+                        if let Some(filename) = relative.file_name().and_then(|name| name.to_str()) {
+                            let enabled = filename.strip_suffix(".disabled").unwrap_or(filename);
+                            if let Some(reference) = metadata.get(&enabled.to_ascii_lowercase())
+                                .and_then(|metadata| installed_export_reference(metadata, &fingerprint))
+                            {
+                                installed_references.insert(relative.clone(), reference);
+                            }
+                        }
+                    }
+                    if !installed_references.contains_key(&relative) && !references.contains_key(&fingerprint.sha512) {
+                        unindexed.insert(fingerprint.sha512.clone());
+                    }
+                }
+                Some(fingerprint)
             } else {
                 None
             };
-            if let Some((path, entry)) = candidate {
+            scanned_files.push((name, relative, fingerprint));
+            let scanned = idx + 1;
+            if let Some(p) = progress
+                && hash_throttle.should_emit_done(scanned as u64, total as u64, false)
+            {
+                p.set_progress(scanned as u64, Some(total as u64));
+                p.set_details(format!("{scanned} out of {total} complete"));
+            }
+        }
+
+        let mut provider_references = BTreeMap::new();
+        if !unindexed.is_empty() {
+            if let Some(p) = progress {
+                p.set_status("Finding versions for hashes...");
+                p.set_progress(0, None);
+            }
+            let hashes: Vec<_> = unindexed.into_iter().collect();
+            let cancel = progress.map(|p| p.cancelled_flag()).or(options.cancelled);
+            for batch in hashes.chunks(100) {
+                check_cancelled_with_progress(options.cancelled, progress)?;
+                let found = crate::modrinth::find_downloads_by_hash(batch, cancel)
+                    .context("Look up unindexed Modrinth export files")?;
+                for (hash, downloads) in found {
+                    let mut urls: Vec<_> = downloads.iter().filter_map(|url| export_download_url(url)).collect();
+                    urls.sort_unstable();
+                    urls.dedup();
+                    if !urls.is_empty() {
+                        provider_references.insert(hash, ExportReference { urls, client_only: false });
+                    }
+                }
+            }
+        }
+        for (name, relative, fingerprint) in scanned_files {
+            check_cancelled_with_progress(options.cancelled, progress)?;
+            let reference = fingerprint.as_ref().and_then(|hashes| {
+                installed_references.get(&relative)
+                    .or_else(|| references.get(&hashes.sha512))
+                    .or_else(|| provider_references.get(&hashes.sha512))
+            });
+            if let (Some(fingerprint), Some(reference)) = (fingerprint, reference) {
+                let file = open_export_file(&game, &relative)?;
+                verify_export_snapshot(&file, &fingerprint.snapshot, fingerprint.size, &name)?;
+                let (path, entry) = export_reference(fingerprint, reference, &name, options.optional_files);
+                ensure!(
+                    path == name || !unique.contains(&path_key(Path::new(&path))),
+                    "Modrinth export cannot share the path {path} with a disabled file"
+                );
                 ensure!(
                     referenced_paths.insert(path_key(Path::new(&path))),
                     "Modrinth export would give two downloads the path {path}"
@@ -254,13 +328,6 @@ impl Store {
                 }
             } else {
                 overrides.push((name, relative));
-            }
-            let scanned = idx + 1;
-            if let Some(p) = progress
-                && hash_throttle.should_emit_done(scanned as u64, total as u64, false)
-            {
-                p.set_progress(scanned as u64, Some(total as u64));
-                p.set_details(format!("{scanned} out of {total} complete"));
             }
         }
 
@@ -646,21 +713,7 @@ fn export_references(source: &Path) -> Result<BTreeMap<String, ExportReference>>
         let mut urls = entry
             .downloads
             .into_iter()
-            .filter_map(|url| Url::parse(&url).ok())
-            .filter(|url| {
-                url.scheme() == "https"
-                    && is_download_url(url)
-                    && matches!(
-                        url.host_str(),
-                        Some(
-                            "cdn.modrinth.com"
-                                | "github.com"
-                                | "raw.githubusercontent.com"
-                                | "gitlab.com"
-                        )
-                    )
-            })
-            .map(|url| url.to_string())
+            .filter_map(|url| export_download_url(&url))
             .collect::<Vec<_>>();
         if urls.is_empty() {
             continue;
@@ -679,14 +732,38 @@ fn export_references(source: &Path) -> Result<BTreeMap<String, ExportReference>>
     Ok(references)
 }
 
-fn export_reference(
+fn installed_export_reference(
+    metadata: &super::resources::PwTomlMetadata,
+    fingerprint: &ExportFingerprint,
+) -> Option<ExportReference> {
+    let expected = match metadata.hash_format.to_ascii_lowercase().as_str() {
+        "sha1" => &fingerprint.sha1,
+        "sha512" => &fingerprint.sha512,
+        _ => return None,
+    };
+    if !expected.eq_ignore_ascii_case(&metadata.hash) {
+        return None;
+    }
+    Some(ExportReference {
+        urls: vec![export_download_url(&metadata.download_url)?],
+        client_only: metadata.side.eq_ignore_ascii_case("client"),
+    })
+}
+
+fn export_download_url(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    (url.scheme() == "https"
+        && is_download_url(&url)
+        && matches!(url.host_str(), Some(CDN_HOST | "github.com" | "raw.githubusercontent.com" | "gitlab.com")))
+        .then(|| url.to_string())
+}
+
+fn fingerprint_export_file(
     file: &mut File,
-    references: &BTreeMap<String, ExportReference>,
     name: &str,
-    optional_files: bool,
     cancelled: Option<&AtomicBool>,
     progress: Option<&Arc<TaskProgress>>,
-) -> Result<Option<(String, Value)>> {
+) -> Result<ExportFingerprint> {
     let snapshot = file.metadata()?;
     let mut sha1 = Sha1::new();
     let mut sha512 = Sha512::new();
@@ -704,10 +781,20 @@ fn export_reference(
     }
     check_cancelled_with_progress(cancelled, progress)?;
     verify_export_snapshot(file, &snapshot, size, name)?;
-    let sha512 = format!("{:x}", sha512.finalize());
-    let Some(reference) = references.get(&sha512) else {
-        return Ok(None);
-    };
+    Ok(ExportFingerprint {
+        snapshot,
+        sha1: format!("{:x}", sha1.finalize()),
+        sha512: format!("{:x}", sha512.finalize()),
+        size,
+    })
+}
+
+fn export_reference(
+    fingerprint: ExportFingerprint,
+    reference: &ExportReference,
+    name: &str,
+    optional_files: bool,
+) -> (String, Value) {
     let optional_path = if optional_files {
         name.strip_suffix(".disabled")
     } else {
@@ -720,11 +807,11 @@ fn export_reference(
     let entry = json!({
         "path": path,
         "env": {"client": side, "server": if reference.client_only { "unsupported" } else { side }},
-        "hashes": {"sha1": format!("{:x}", sha1.finalize()), "sha512": sha512},
+        "hashes": {"sha1": fingerprint.sha1, "sha512": fingerprint.sha512},
         "downloads": reference.urls,
-        "fileSize": size,
+        "fileSize": fingerprint.size,
     });
-    Ok(Some((path.to_owned(), entry)))
+    (path.to_owned(), entry)
 }
 
 fn is_export_resource(name: &str) -> bool {
@@ -791,7 +878,7 @@ fn export_excluded(path: &Path) -> bool {
             }))
 }
 
-fn export_path_name(relative: &Path) -> Result<String> {
+pub(super) fn export_path_name(relative: &Path) -> Result<String> {
     let relative = relative
         .to_str()
         .context("Modrinth export filename is not UTF-8")?
@@ -800,7 +887,7 @@ fn export_path_name(relative: &Path) -> Result<String> {
     Ok(relative)
 }
 
-fn open_export_file(game: &Path, relative: &Path) -> Result<File> {
+pub(super) fn open_export_file(game: &Path, relative: &Path) -> Result<File> {
     let path = game.join(relative);
     ensure!(
         fs::symlink_metadata(&path)?.is_file() && path.canonicalize()? == path,
@@ -811,7 +898,7 @@ fn open_export_file(game: &Path, relative: &Path) -> Result<File> {
         .with_context(|| format!("Open selected Modrinth export file {}", relative.display()))
 }
 
-fn verify_export_snapshot(
+pub(super) fn verify_export_snapshot(
     file: &File,
     snapshot: &fs::Metadata,
     size: u64,
@@ -1611,6 +1698,7 @@ mod tests {
             summary: "Example export",
             optional_files: true,
             included_files: &selected,
+            lookup_unindexed: false,
             cancelled: Some(&cancelled),
             on_progress: Some(&report),
         };
@@ -2621,6 +2709,131 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the public Modrinth API and downloads a public mod into a temporary fixture"]
+    fn live_modrinth_export_and_install_resolve_a_known_public_mod() -> Result<()> {
+        use crate::modrinth::{self, PackFilters};
+
+        let temp = tempfile::tempdir()?;
+        let store = Store::new(temp.path().join("launcher"))?;
+        let source = store.create_with_loader(
+            "Public Modrinth export fixture", "", "1.21.1", "default",
+            Some(("net.fabricmc.fabric-loader", "0.16.14")), None,
+        )?;
+        let project = modrinth::pack_details("sodium")?;
+        let version = modrinth::pack_versions(&project.id, &PackFilters {
+            loaders: vec!["fabric".into()],
+            minecraft_versions: vec!["1.21.1".into()],
+            ..Default::default()
+        })?.into_iter().next().context("Sodium fixture version")?;
+        let cancel = AtomicBool::new(false);
+        let mut payload = modrinth::download_pack_archive(&version.archive, &cancel, |_, _| {})?;
+        let game = source.game_dir();
+        fs::create_dir_all(game.join("mods"))?;
+        let file = "mods/verified-mod.jar.disabled";
+        let _bytes = io::copy(&mut payload, &mut File::create(game.join(file))?)?;
+
+        let output = temp.path().join("provider-lookup.mrpack");
+        store.export_mrpack(&source, &output, MrpackExportOptions {
+            name: "Provider lookup", version: "fixture", summary: "", optional_files: true,
+            included_files: &[PathBuf::from(file)], lookup_unindexed: true,
+            cancelled: Some(&cancel), on_progress: None,
+        })?;
+        let prepared = Store::prepare_mrpack(&output)?;
+        assert_eq!(prepared.optional_files(), ["mods/verified-mod.jar"]);
+        assert!(prepared.untrusted_files().is_empty());
+        let installed = store.install_mrpack(prepared, MrpackInstallOptions {
+            name: Some("Installed public fixture"), group: "", icon: "default",
+            managed: None, enabled_optional: &["mods/verified-mod.jar".into()], allow_untrusted: false,
+            cancelled: Some(&cancel), on_progress: None,
+        })?;
+        let written = fs::read(installed.game_dir().join("mods/verified-mod.jar"))?;
+        assert_eq!(format!("{:x}", Sha512::digest(written)), version.archive.sha512.context("Public mod SHA-512")?);
+        Ok(())
+    }
+
+    #[test]
+    fn export_looks_up_unindexed_hashes_preserving_local_sides_and_unknown_files() -> Result<()> {
+        use std::io::{BufRead, Write};
+        use std::net::TcpListener;
+
+        let temp = tempfile::tempdir()?;
+        let store = Store::new(temp.path().join("launcher"))?;
+        let instance = store.create("Lookup pack", "", "1.5.2", "default")?;
+        let game = instance.game_dir();
+        fs::create_dir_all(game.join("mods"))?;
+        let resources = [
+            ("mods/resolved.jar.disabled", b"available".as_slice()),
+            ("mods/local.jar", b"local".as_slice()),
+            ("mods/unknown.litemod", b"unknown".as_slice()),
+        ];
+        for (path, content) in resources {
+            fs::write(game.join(path), content)?;
+        }
+        let resolved = format!("{:x}", Sha512::digest(resources[0].1));
+        let local = format!("{:x}", Sha512::digest(resources[1].1));
+        let unknown = format!("{:x}", Sha512::digest(resources[2].1));
+        super::super::resources::write_pw_toml(&game.join("mods"), &super::super::resources::PwTomlMetadata {
+            slug: "local".into(), filename: "local.jar".into(), side: "client".into(),
+            hash_format: "sha512".into(), hash: local.clone(),
+            download_url: "https://cdn.modrinth.com/data/local/local.jar".into(),
+            ..Default::default()
+        })?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let _api = crate::build_config::EnvVarGuard::set("PRISM_MODRINTH_API_URL", &endpoint);
+        let response = json!({
+            (&resolved): {"files": [
+                {"url": "https://cdn.modrinth.com/data/other.jar", "hashes": {"sha512": "different"}},
+                {"url": "https://cdn.modrinth.com/data/resolved.jar", "hashes": {"sha512": &resolved}}
+            ]},
+            (&unknown): {"files": [
+                {"url": "https://example.test/not-approved.jar", "hashes": {"sha512": &unknown}}
+            ]}
+        }).to_string();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /version_files "));
+            let mut body_len = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() { break; }
+                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    body_len = length.trim().parse().unwrap();
+                }
+            }
+            let mut request = vec![0; body_len];
+            reader.read_exact(&mut request).unwrap();
+            let request: Value = serde_json::from_slice(&request).unwrap();
+            let keys = request["hashes"].as_array().unwrap();
+            assert!(keys.contains(&json!(resolved)) && keys.contains(&json!(unknown)));
+            assert!(!keys.contains(&json!(local)));
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        });
+        let selected = resources.map(|(path, _)| PathBuf::from(path));
+        let exported = temp.path().join("lookup.mrpack");
+        store.export_mrpack(&instance, &exported, MrpackExportOptions {
+            name: "", version: "1", summary: "", optional_files: true, included_files: &selected,
+            lookup_unindexed: true, cancelled: None, on_progress: None,
+        })?;
+        server.join().unwrap();
+        let mut archive = ZipArchive::new(File::open(exported)?)?;
+        let index: Value = serde_json::from_reader(archive.by_name(INDEX_NAME)?)?;
+        assert_eq!(index["dependencies"]["minecraft"], "1.5.2");
+        assert_eq!(index["files"][0]["env"]["server"], "unsupported");
+        assert_eq!(index["files"][1]["path"], "mods/resolved.jar");
+        assert_eq!(index["files"][1]["env"]["client"], "optional");
+        assert_eq!(index["files"][1]["downloads"], json!(["https://cdn.modrinth.com/data/resolved.jar"]));
+        assert!(archive.by_name("overrides/mods/unknown.litemod").is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn export_mrpack_with_progress_reports_phases_and_aborts_without_publishing() -> Result<()> {
         use crate::system::progress::TaskProgress;
         use std::sync::{Arc, Mutex};
@@ -2688,6 +2901,7 @@ mod tests {
                 summary: "",
                 optional_files: true,
                 included_files: &selected,
+                lookup_unindexed: false,
                 cancelled: Some(&cancel),
                 on_progress: None,
             },
@@ -2734,6 +2948,7 @@ mod tests {
                     summary: "",
                     optional_files: true,
                     included_files: &selected,
+                    lookup_unindexed: false,
                     cancelled: Some(&abort_cancel),
                     on_progress: None,
                 },
@@ -2784,6 +2999,7 @@ mod tests {
                 summary: "",
                 optional_files: true,
                 included_files: &selected,
+                lookup_unindexed: false,
                 cancelled: Some(&cancel),
                 on_progress: None,
             },

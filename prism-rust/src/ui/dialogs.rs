@@ -89,6 +89,7 @@ pub(super) enum Dialog {
     Edit(Instance, EditPage, NotesDraft),
     Demo(Instance, DemoNameDraft),
     ChooseOfflineName(Box<OfflineLaunchDraft>),
+    ChooseLaunchAccount(Box<LaunchAccountDraft>),
     ProfileSetup(Box<super::profile_setup_dialog::ProfileSetupState>),
     GroupIcon(String, IconPickerDraft),
     InstanceIcon(Instance, IconPickerDraft),
@@ -100,6 +101,8 @@ pub(super) enum Dialog {
     RenameGroupWarning { message: String, focus: bool },
     DeleteGroup { group: String, focus: bool },
     About(AboutTab),
+    News { selected: usize, show_articles: bool },
+    LauncherLogs(Box<super::instance_editor::LauncherLogsDraft>),
     Export(PackExportForm),
     Skins(Box<SkinManageState>),
     UpdateAvailable(Box<crate::services::updater::AvailableUpdate>),
@@ -181,6 +184,14 @@ pub(super) struct DemoNameDraft {
     pub(super) focus: bool,
 }
 
+pub(super) struct LaunchAccountDraft {
+    pub(super) instance: Instance,
+    pub(super) target: Option<LaunchTarget>,
+    pub(super) mode: LaunchSessionMode,
+    pub(super) selected: Option<String>,
+    pub(super) make_default: bool,
+}
+
 
 impl Launcher {
     pub(super) fn has_unfinished_progress(&self) -> bool {
@@ -239,6 +250,24 @@ impl Launcher {
             self.preferences.show_menu_bar = !self.preferences.show_menu_bar;
             self.save_preferences();
         }
+        #[cfg(not(target_os = "macos"))]
+        if !ctx.wants_keyboard_input() {
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+                self.act(ctx, Action::Restore);
+                return;
+            }
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+                self.act(ctx, Action::Settings);
+                return;
+            }
+            if ctx.input_mut(|input| {
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
+                    || cfg!(target_os = "linux") && input.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)
+            }) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
             self.set_active_account(String::new());
         }
@@ -268,9 +297,9 @@ impl Launcher {
             (egui::Modifiers::COMMAND, egui::Key::G, Action::Group),
             (egui::Modifiers::COMMAND, egui::Key::D, Action::Copy),
             (egui::Modifiers::COMMAND, egui::Key::K, Action::Kill),
-            (egui::Modifiers::NONE, egui::Key::Enter, Action::Launch),
             (egui::Modifiers::NONE, egui::Key::F2, Action::Rename),
             (egui::Modifiers::NONE, egui::Key::Delete, Action::Delete),
+            (egui::Modifiers::NONE, egui::Key::Backspace, Action::Delete),
         ];
         for (modifiers, key, action) in keys {
             if self.enabled(action)
@@ -344,6 +373,7 @@ impl Launcher {
                             }
                         }
                         Dialog::ChooseOfflineName(..) => self.resume_edit_instance(),
+                        Dialog::ChooseLaunchAccount(draft) => self.offer_launch_demo(draft.instance),
                         Dialog::Skins(state) => {
                             if state.busy_request.is_some() {
                                 return true;
@@ -372,6 +402,80 @@ impl Launcher {
         match dialog {
             Dialog::UpdateAvailable(update) => self.render_update_available(ui, update, body_height),
             Dialog::New(form) => self.new_instance(ui, form, body_height),
+            Dialog::LauncherLogs(draft) => self.render_launcher_logs(ui, draft, body_height),
+            Dialog::News { selected, show_articles } => {
+                let mut close = false;
+                ui.horizontal(|ui| {
+                    if ui.button(if *show_articles { "Hide article list" } else { "Show article list" }).clicked() {
+                        *show_articles = !*show_articles;
+                    }
+                    ui.hyperlink_to("More News", endpoints::news_page());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = ui.button("Close").clicked();
+                    });
+                });
+                ui.separator();
+                ui.horizontal_top(|ui| {
+                    if *show_articles {
+                        ui.allocate_ui_with_layout(vec2(190.0, body_height), Layout::top_down(Align::Min), |ui| {
+                            egui::ScrollArea::vertical().id_salt("news_articles").show(ui, |ui| {
+                                for (index, article) in self.news_articles.iter().enumerate() {
+                                    if ui.selectable_label(*selected == index, &article.title).clicked() {
+                                        *selected = index;
+                                    }
+                                }
+                            });
+                        });
+                        ui.separator();
+                    }
+                    if let Some(article) = self.news_articles.get(*selected) {
+                        egui::ScrollArea::vertical().id_salt(("news_article_body", *selected)).show(ui, |ui| {
+                            if let Some(link) = super::browser_ui::safe_http_url(Some(&article.link)) {
+                                ui.hyperlink_to(RichText::new(&article.title).heading(), link);
+                            } else {
+                                ui.heading(&article.title);
+                            }
+                            if !article.content.is_empty() {
+                                super::rich_text::render(ui, &article.content);
+                            }
+                        });
+                    }
+                });
+                !close
+            }
+            Dialog::ChooseLaunchAccount(draft) => {
+                ui.label("Which account would you like to use?");
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                    for account in self.accounts.iter().filter(|account| {
+                        !self.account_runtime_state(account).is_warning()
+                            && (account.owns_minecraft() || account.account_type == auth::AccountType::Offline)
+                    }) {
+                        let key = account.account_key();
+                        let selected = draft.selected.as_deref() == Some(key);
+                        if ui.selectable_label(selected, account.display_name(self.account_runtime_state(account))).clicked() {
+                            draft.selected = Some(key.to_owned());
+                        }
+                    }
+                });
+                ui.checkbox(&mut draft.make_default, "Use as global default");
+                let (ok, cancel) = dialog_buttons(ui, |ui| (
+                    ui.add_enabled(draft.selected.is_some(), egui::Button::new("OK")).clicked(),
+                    ui.button("Cancel").clicked(),
+                ));
+                if cancel {
+                    self.offer_launch_demo(draft.instance.clone());
+                    false
+                } else if ok && let Some(key) = draft.selected.as_deref() {
+                    if draft.make_default {
+                        self.set_active_account(key.to_owned());
+                    }
+                    self.launch_with_mode(ui.ctx(), draft.instance.clone(), draft.target.clone(), Some(key), draft.mode.clone());
+                    false
+                } else {
+                    true
+                }
+            }
             Dialog::Export(form) => self.pack_export_dialog(ui, form, body_height),
             Dialog::Demo(instance, draft) => {
                 ui.label("Player name");
@@ -388,12 +492,14 @@ impl Launcher {
                     ui.button("Cancel").clicked(),
                 ));
                 if valid && (play || pressed_enter(ui, &input)) && !ui.is_sizing_pass() {
+                    self.preferences.last_offline_player_name = draft.name.trim().to_owned();
+                    self.save_preferences();
                     self.launch_with_mode(
                         ui.ctx(),
                         instance.clone(),
                         None,
                         None,
-                        LaunchSessionMode::Demo(draft.name.clone()),
+                        LaunchSessionMode::Demo(draft.name.trim().to_owned()),
                     );
                     false
                 } else {
@@ -878,18 +984,15 @@ impl Launcher {
             Dialog::ChooseOfflineName(..) => {
                 ("Choose Offline Player Name".into(), "offline-name", false)
             }
+            Dialog::ChooseLaunchAccount(..) => ("Select Account".into(), "launch-account", false),
             Dialog::ProfileSetup(..) => ("Profile Setup".into(), "profile-setup", false),
             Dialog::RenameGroup { .. } => ("Rename group".into(), "rename-group", false),
             Dialog::About(_) => (format!("About {APP_DISPLAY_NAME}"), "about", false),
+            Dialog::News { .. } => ("News".into(), "launcher-news", true),
+            Dialog::LauncherLogs(_) => ("View Launcher Logs".into(), "launcher-logs", true),
             Dialog::Skins(_) => ("Skin Upload".into(), "skin-manage", true),
             Dialog::Export(form) => (
-                match form.format() {
-                    pack_export::Format::PrismZip => {
-                        format!("Export Instance - Prism Launcher {}", env!("CARGO_PKG_VERSION"))
-                    }
-                    pack_export::Format::Modrinth => "Export Modrinth Pack".to_string(),
-                    pack_export::Format::CurseForge => "Export CurseForge Pack".to_string(),
-                },
+                Self::export_dialog_title(form.format()),
                 "export-instance",
                 true,
             ),
@@ -908,11 +1011,10 @@ impl Launcher {
             Dialog::Settings(_) => 640.0,
             Dialog::Edit(_, _, _) => 1008.0,
             Dialog::About(_) => 460.0,
+            Dialog::News { .. } => 760.0,
+            Dialog::LauncherLogs(_) => 760.0,
             Dialog::Skins(_) => 940.0,
-            Dialog::Export(form) => match form.format() {
-                pack_export::Format::PrismZip => 720.0,
-                pack_export::Format::Modrinth | pack_export::Format::CurseForge => 650.0,
-            },
+            Dialog::Export(form) => Self::export_dialog_size(form.format())[0],
             _ if wide => 560.0,
             _ => 360.0,
         };
@@ -925,10 +1027,9 @@ impl Launcher {
             Dialog::Settings(_) => 610.0,
             Dialog::Edit(_, _, _) => 746.0,
             Dialog::Skins(_) => 680.0,
-            Dialog::Export(form) => match form.format() {
-                pack_export::Format::PrismZip => 625.0,
-                pack_export::Format::Modrinth | pack_export::Format::CurseForge => 532.0,
-            },
+            Dialog::News { .. } => 520.0,
+            Dialog::LauncherLogs(_) => 520.0,
+            Dialog::Export(form) => Self::export_dialog_size(form.format())[1],
             _ => 280.0,
         };
 
@@ -943,11 +1044,16 @@ impl Launcher {
             || self.modpack_install.is_some();
 
         let detach_dialog = match (&dialog, &self.settings_backup) {
-            (Dialog::Settings(_), Some(backup)) => backup.detach_dialogs,
-            _ => self.preferences.detach_dialogs,
+            (Dialog::Settings(_), Some(backup)) => self.standalone_exit.is_some() || backup.detach_dialogs,
+            _ => self.prefer_detached_dialogs(),
         };
         if detach_dialog {
             let vp_id = egui::ViewportId::from_hash_of(id);
+            let persistent_window = match &dialog {
+                Dialog::New(_) => Some("add-instance"),
+                Dialog::Settings(_) => Some("settings"),
+                _ => None,
+            };
             let inner_size = match &dialog {
                 Dialog::UpdateAvailable(_) => [636.0, 352.0],
                 Dialog::New(_) => {
@@ -977,6 +1083,7 @@ impl Launcher {
                         .map_or(720.0, |m| (m.y - 98.0).clamp(520.0, 757.0));
                     [968.0, max_h]
                 }
+                Dialog::Export(_) => [target_max_width, target_body_height],
                 _ => [target_max_width + 40.0, target_body_height + 80.0],
             };
             let min_size = if matches!(dialog, Dialog::Edit(..)) {
@@ -984,11 +1091,14 @@ impl Launcher {
             } else {
                 [380.0, 260.0]
             };
-            let mut builder = egui::ViewportBuilder::default()
-                .with_title(&label)
-                .with_inner_size(inner_size)
-                .with_min_inner_size(min_size)
-                .with_resizable(true);
+            let mut builder = match &dialog {
+                Dialog::Export(form) => Self::export_viewport_builder(form),
+                _ => egui::ViewportBuilder::default()
+                    .with_title(&label)
+                    .with_inner_size(inner_size)
+                    .with_min_inner_size(min_size)
+                    .with_resizable(true),
+            };
             if let Dialog::Edit(instance, _, _) = &dialog {
                 if let Some(geometry) = self.preferences.console_window_geometry {
                     if geometry.size.iter().all(|dimension| dimension.is_finite() && *dimension > 0.0) {
@@ -1010,8 +1120,25 @@ impl Launcher {
                     builder = builder.with_icon(icon.clone());
                 }
             }
+            if matches!(dialog, Dialog::News { .. })
+                && let Some(geometry) = self.preferences.news_window_geometry
+            {
+                if geometry.size.iter().all(|n| n.is_finite() && *n > 0.0) {
+                    builder = builder.with_inner_size(geometry.size);
+                }
+                if geometry.position.iter().all(|n| n.is_finite()) {
+                    builder = builder.with_position(geometry.position);
+                }
+            }
+            if let Some(state) = persistent_window.and_then(|key| self.preferences.native_windows.get(key)) {
+                builder = state.apply(builder);
+            }
 
-            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+                let persistent_window = persistent_window.filter(|_| class != egui::ViewportClass::Embedded);
+                if let Some(key) = persistent_window {
+                    self.capture_native_window(key, vp_ctx);
+                }
                 let gone = matches!(&dialog, Dialog::Edit(instance, _, _) if !instance.path.is_dir());
                 let close_requested = vp_ctx.input(|i| i.viewport().close_requested());
                 if gone {
@@ -1073,13 +1200,19 @@ impl Launcher {
                 if !keep_open {
                     if matches!(dialog, Dialog::Edit(..)) {
                         self.save_console_window(vp_ctx);
+                    } else if matches!(dialog, Dialog::News { .. }) {
+                        self.save_news_window(vp_ctx);
+                    } else if persistent_window.is_some() && self.settings_backup.is_none() {
+                        self.save_preferences();
                     }
                     vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
 
                 let style = vp_ctx.style();
-                let fill = if matches!(dialog, Dialog::New(_) | Dialog::Settings(_) | Dialog::Edit(..)) {
+                let fill = if matches!(dialog, Dialog::Export(_)) {
+                    pack_export::export_dialog_window_fill(vp_ctx)
+                } else if matches!(dialog, Dialog::New(_) | Dialog::Settings(_) | Dialog::Edit(..)) {
                     style.visuals.panel_fill
                 } else {
                     style.visuals.window_fill
@@ -1089,6 +1222,7 @@ impl Launcher {
                 let panel_margin = match &dialog {
                     Dialog::Settings(_) | Dialog::Edit(..) => Margin::ZERO,
                     Dialog::New(_) => Margin::same(11),
+                    Dialog::Export(_) => Margin { left: 11, right: 11, top: 11, bottom: 10 },
                     _ => Margin { left: 16, right: 16, top: 12, bottom: 14 },
                 };
 
@@ -1132,6 +1266,10 @@ impl Launcher {
                     });
                 if !keep_open && matches!(dialog, Dialog::Edit(..)) {
                     self.save_console_window(vp_ctx);
+                } else if !keep_open && matches!(dialog, Dialog::News { .. }) {
+                    self.save_news_window(vp_ctx);
+                } else if !keep_open && persistent_window.is_some() && self.settings_backup.is_none() {
+                    self.save_preferences();
                 }
                 if keep_open && allow_error_host && self.error.is_some() {
                     error_shown = true;
@@ -1143,12 +1281,16 @@ impl Launcher {
             let width = (available.x - 56.0).clamp(100.0, target_max_width);
             let body_height = if matches!(dialog, Dialog::Edit(..)) {
                 target_body_height.min((available.y - 60.0).max(364.0))
+            } else if matches!(dialog, Dialog::Export(_)) {
+                target_body_height.min((available.y - 40.0).max(180.0))
             } else {
                 target_body_height.min((available.y - 140.0).max(100.0))
             };
 
             let style = ctx.style();
-            let modal_fill = if matches!(dialog, Dialog::New(_) | Dialog::Settings(_) | Dialog::Edit(..)) {
+            let modal_fill = if matches!(dialog, Dialog::Export(_)) {
+                pack_export::export_dialog_window_fill(ctx)
+            } else if matches!(dialog, Dialog::New(_) | Dialog::Settings(_) | Dialog::Edit(..)) {
                 style.visuals.panel_fill
             } else {
                 style.visuals.window_fill
@@ -1163,6 +1305,7 @@ impl Launcher {
             let modal_margin = match &dialog {
                 Dialog::Settings(_) | Dialog::Edit(..) => Margin::ZERO,
                 Dialog::New(_) => Margin::same(11),
+                Dialog::Export(_) => Margin { left: 11, right: 11, top: 11, bottom: 10 },
                 _ => Margin { left: 16, right: 16, top: 10, bottom: 14 },
             };
             let modal_frame = egui::Frame::new()
@@ -1236,14 +1379,14 @@ impl Launcher {
                     if self.edit_return.is_none()
                         && matches!(
                             self.dialog,
-                            Some(Dialog::Settings(_) | Dialog::Demo(..) | Dialog::Message(_))
+                            Some(Dialog::Settings(_) | Dialog::Demo(..) | Dialog::Message(_) | Dialog::ChooseLaunchAccount(..))
                         )
                     {
                         self.edit_return = Some((instance.id, page));
                     }
                     self.clear_editor_state();
                 }
-                Dialog::Demo(..) | Dialog::ChooseOfflineName(..) | Dialog::ProfileSetup(..) => {
+                Dialog::Demo(..) | Dialog::ChooseOfflineName(..) | Dialog::ProfileSetup(..) | Dialog::ChooseLaunchAccount(..) => {
                     if self.dialog.is_none() {
                         self.resume_edit_instance();
                     }
@@ -1271,6 +1414,24 @@ impl Launcher {
             }
         }
         error_shown
+    }
+
+    fn save_news_window(&mut self, ctx: &Context) {
+        let geometry = ctx.input(|input| {
+            let viewport = input.viewport();
+            let inner = viewport.inner_rect?;
+            let outer = viewport.outer_rect?;
+            Some(ConsoleWindowGeometry {
+                size: [inner.width(), inner.height()],
+                position: [outer.min.x, outer.min.y],
+            })
+        });
+        if let Some(geometry) = geometry
+            && self.preferences.news_window_geometry != Some(geometry)
+        {
+            self.preferences.news_window_geometry = Some(geometry);
+            self.save_preferences();
+        }
     }
 
     fn save_console_window(&mut self, ctx: &Context) {
@@ -1305,7 +1466,33 @@ impl Launcher {
     }
 
     /// Resolves a detached viewport close request while keeping the dialog open for active overlays or dirty state.
-    pub(super) fn handle_detached_dialog_close(&mut self, vp_ctx: &Context, dialog: &mut Dialog) -> bool {
+    pub(super) fn export_dialog_title(format: pack_export::Format) -> String {
+        super::message_box::message_viewport_title(match format {
+            pack_export::Format::PrismZip => "Export Instance",
+            pack_export::Format::Modrinth => "Export Modrinth Pack",
+            pack_export::Format::CurseForge => "Export CurseForge Pack",
+        })
+    }
+
+    pub(super) fn export_dialog_size(format: pack_export::Format) -> [f32; 2] {
+        match format {
+            pack_export::Format::PrismZip => [720.0, 625.0],
+            pack_export::Format::Modrinth | pack_export::Format::CurseForge => [650.0, 532.0],
+        }
+    }
+
+    pub(super) fn export_viewport_builder(form: &pack_export::PackExportForm) -> egui::ViewportBuilder {
+        let format = form.format();
+        egui::ViewportBuilder::default()
+            .with_title(Self::export_dialog_title(format))
+            .with_inner_size(Self::export_dialog_size(format))
+            .with_min_inner_size([380.0, 260.0])
+            .with_minimize_button(false)
+            .with_maximize_button(false)
+            .with_resizable(true)
+    }
+
+    pub(super) fn handle_detached_dialog_close(&mut self, _vp_ctx: &Context, dialog: &mut Dialog) -> bool {
         if self
             .active_progress
             .as_ref()
@@ -1326,8 +1513,7 @@ impl Launcher {
                 if self.pending_settings_modal.take().is_some() {
                     return true;
                 }
-                self.restore_settings_backup(vp_ctx);
-                false
+                !self.apply_settings_changes()
             }
             _ => false,
         }
@@ -1373,7 +1559,7 @@ impl Launcher {
         let mut result = MessageBoxResult::Pending;
         let mut error_shown = false;
 
-        if self.preferences.detach_dialogs {
+        if self.prefer_detached_dialogs() {
             let vp_id = egui::ViewportId::from_hash_of(spec.id);
             let title = message_viewport_title(&spec.title);
             let size = detached_message_box_size(ctx, &spec, &state);
@@ -1534,6 +1720,7 @@ impl Launcher {
                 if result == MessageBoxResult::Triggered("yes") {
                     self.spawn_prepared_launch(ctx, *pending);
                 } else {
+                    log::warn!(target: "launcher::launch", "Launch aborted because of low free memory");
                     self.flash = "Launch aborted (low free memory).".into();
                 }
             }
@@ -1980,10 +2167,11 @@ impl Launcher {
     ) -> Result<()> {
         let icons = self.configured_folder(&self.preferences.icons_folder, "icons");
         let icon = shortcut_dialog::save_icon(&self.store.root, &icons, &request.icon)?;
+        let id = instance.persisted_uuid().map_or_else(|| instance.id.clone(), |uuid| uuid.simple().to_string());
         shortcut::create_with_options(
             path,
             &self.store.root,
-            &instance.id,
+            &id,
             shortcut::ShortcutOptions {
                 name: &request.name,
                 target: request.target.as_ref(),

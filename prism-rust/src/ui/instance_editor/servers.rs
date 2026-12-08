@@ -17,11 +17,12 @@ use super::{
 };
 use crate::instances::{
     Instance,
-    servers_dat::{AcceptTextures, ServerEntry, ServersFile, decode_server_icon, load_servers_dat, save_servers_dat},
+    servers_dat::{AcceptTextures, ServerEntry, ServersFile, decode_server_icon, load_servers_dat, write_servers_dat},
 };
 use crate::minecraft::{self, LaunchTarget};
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const DISK_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum PingState {
@@ -35,7 +36,9 @@ enum PingState {
 pub(in crate::ui) struct ServersPageState {
     loaded_instance_id: Option<String>,
     loaded_path: Option<PathBuf>,
-    last_mtime: Option<SystemTime>,
+    disk_stamp: Option<(SystemTime, u64)>,
+    disk_read_at: Option<Instant>,
+    baseline: ServersFile,
     file: ServersFile,
     load_error: Option<String>,
     selected_rows: BTreeSet<usize>,
@@ -49,6 +52,7 @@ pub(in crate::ui) struct ServersPageState {
     pings: HashMap<usize, PingState>,
     confirm_remove: Option<(Vec<usize>, String, MessageBoxState)>,
     save_error: Option<String>,
+    write_conflict: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +73,18 @@ impl Drop for ServerPingBatch {
 }
 
 impl ServersPageState {
+    pub(in crate::ui) fn instance_moved(&mut self, old_id: &str, instance: &Instance) {
+        if self.loaded_instance_id.as_deref() == Some(old_id) {
+            self.loaded_instance_id = Some(instance.id.clone());
+            self.loaded_path = Some(instance.game_dir().join("servers.dat"));
+        }
+    }
+
+    fn disk_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
+    }
+
     pub(in crate::ui) fn flush_pending(&mut self) -> bool {
         if self.dirty_since.is_none() {
             return true;
@@ -76,15 +92,25 @@ impl ServersPageState {
         let Some(path) = &self.loaded_path else {
             return true;
         };
-        match save_servers_dat(path, &self.file) {
-            Ok(()) => {
+        if self.write_conflict {
+            return false;
+        }
+        match write_servers_dat(path, &self.file, Some(&self.baseline)) {
+            Ok(true) => {
                 self.dirty_since = None;
                 self.save_error = None;
-                self.last_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                self.disk_stamp = Self::disk_stamp(path);
+                self.baseline = self.file.clone();
                 true
+            }
+            Ok(false) => {
+                self.write_conflict = true;
+                self.save_error = Some("servers.dat changed on disk. Reload to discard your unsaved edits.".into());
+                false
             }
             Err(error) => {
                 self.dirty_since = Some(Instant::now());
+                self.write_conflict = Self::disk_stamp(path) != self.disk_stamp;
                 self.save_error = Some(format!("{error:#}"));
                 false
             }
@@ -171,36 +197,65 @@ impl ServersPageState {
             self.reload_from_disk(servers_path);
             return true;
         }
-        // Only auto-reload external changes when not holding unsaved edits
-        if self.dirty_since.is_none() {
-            let disk_mtime = std::fs::metadata(servers_path).and_then(|m| m.modified()).ok();
-            if disk_mtime != self.last_mtime {
-                self.reload_from_disk(servers_path);
-                return true;
-            }
+        if self.dirty_since.is_some() {
+            return false;
         }
-        false
+        let stamp = Self::disk_stamp(servers_path);
+        let recheck = self.disk_read_at.is_some_and(|last| last.elapsed() >= DISK_RECHECK_INTERVAL);
+        // An external editor can preserve both the timestamp and length of servers.dat.
+        if stamp == self.disk_stamp && !recheck {
+            return false;
+        }
+        let snapshot = self.read_snapshot(servers_path, stamp);
+        let changed = match &snapshot {
+            Ok(file) => self.load_error.is_some() || self.file != *file,
+            Err(error) => self.load_error.as_deref() != Some(error),
+        };
+        if changed {
+            self.apply_snapshot(snapshot);
+        }
+        changed
     }
 
     fn reload_from_disk(&mut self, servers_path: &Path) {
-        self.last_mtime = std::fs::metadata(servers_path).and_then(|m| m.modified()).ok();
+        let snapshot = self.read_snapshot(servers_path, Self::disk_stamp(servers_path));
+        self.apply_snapshot(snapshot);
+    }
+
+    fn read_snapshot(
+        &mut self,
+        path: &Path,
+        stamp: Option<(SystemTime, u64)>,
+    ) -> Result<ServersFile, String> {
+        self.disk_stamp = stamp;
+        self.disk_read_at = Some(Instant::now());
+        load_servers_dat(path).map_err(|error| format!("{error:#}"))
+    }
+
+    fn apply_snapshot(&mut self, snapshot: Result<ServersFile, String>) {
+        self.dirty_since = None;
+        self.save_error = None;
+        self.write_conflict = false;
+        self.address_changed = false;
         self.confirm_remove = None;
-        match load_servers_dat(servers_path) {
+        match snapshot {
             Ok(file) => {
                 if self.file != file {
                     self.selected_rows.clear();
                     self.current_row = None;
                     self.selection_anchor = None;
                 }
+                self.baseline = file.clone();
                 self.file = file;
                 self.load_error = None;
             }
             Err(err) => {
                 self.file = ServersFile::default();
+                self.baseline = ServersFile::default();
                 self.selected_rows.clear();
                 self.current_row = None;
                 self.selection_anchor = None;
-                self.load_error = Some(format!("{err:#}"));
+                self.load_error = Some(err);
             }
         }
     }
@@ -227,7 +282,8 @@ impl Launcher {
         ui.ctx().request_repaint_after(EDITOR_REPAINT_INTERVAL);
         let state = &mut self.editor_page_state.servers_page;
         let initial_load = state.ensure_loaded(&instance.id, &servers_path);
-        let save_due = state.dirty_since.is_some_and(|since| running || since.elapsed() >= SAVE_DEBOUNCE);
+        let save_due = !state.write_conflict
+            && state.dirty_since.is_some_and(|since| running || since.elapsed() >= SAVE_DEBOUNCE);
         let saved_address = save_due && state.flush_pending() && std::mem::take(&mut state.address_changed);
         if state.loaded_path.as_deref() != Some(servers_path.as_path()) {
             if let Some(error) = state.save_error() {
@@ -285,6 +341,7 @@ impl Launcher {
         let mut clicked_row = None;
         let mut action = None;
         let mut refresh = opened || initial_load || saved_address;
+        let mut reload_conflicting_file = false;
         let mut dummy_sort = None;
 
         let (hi_bg, hi_fg) = Self::prism_highlight_colors(ui.visuals());
@@ -299,6 +356,11 @@ impl Launcher {
                 }
                 if let Some(err) = self.editor_page_state.servers_page.save_error() {
                     ui.colored_label(ui.visuals().error_fg_color, err);
+                }
+                if self.editor_page_state.servers_page.write_conflict {
+                    reload_conflicting_file = ui.button("Reload from Disk")
+                        .on_hover_text("Discard unsaved changes and load the server list from disk")
+                        .clicked();
                 }
                 let row_h = 70.0_f32;
                 let state = &mut self.editor_page_state.servers_page;
@@ -584,7 +646,11 @@ impl Launcher {
             }
         }
 
-        if state.dirty_since.is_some() {
+        if reload_conflicting_file {
+            state.reload_from_disk(&servers_path);
+            refresh = state.load_error.is_none();
+        }
+        if state.dirty_since.is_some() && !state.write_conflict {
             ui.ctx().request_repaint_after(SAVE_DEBOUNCE);
         }
         if refresh {
@@ -684,6 +750,7 @@ fn quick_hash(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instances::servers_dat::save_servers_dat;
 
     #[test]
     fn server_editor_only_decodes_icons_for_visible_rows() -> anyhow::Result<()> {
@@ -755,6 +822,71 @@ mod tests {
         assert!(state.pings.is_empty());
         state.apply_ping_result("fixture", 2, 0, Some(10));
         assert_eq!(state.pings.get(&0), Some(&PingState::Online(10)));
+        Ok(())
+    }
+
+    #[test]
+    fn pending_server_edits_do_not_overwrite_an_external_replacement() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("servers.dat");
+        let mut initial = ServersFile::default();
+        initial.servers.push(ServerEntry::new("Original", "localhost"));
+        save_servers_dat(&path, &initial)?;
+        let mut state = ServersPageState::default();
+        assert!(state.ensure_loaded("fixture", &path));
+        state.file.servers[0].name = "Launcher draft".into();
+        state.dirty_since = Some(Instant::now());
+
+        let mut replacement = initial.clone();
+        replacement.servers[0].name = "External replacement".into();
+        save_servers_dat(&path, &replacement)?;
+
+        assert!(!state.flush_pending());
+        assert_eq!(load_servers_dat(&path)?, replacement);
+        assert_eq!(state.file.servers[0].name, "Launcher draft");
+        assert!(state.dirty_since.is_some());
+        assert!(state.save_error().unwrap().contains("changed on disk"));
+        state.reload_from_disk(&path);
+        assert_eq!(state.file, replacement);
+        assert!(state.flush_pending());
+        Ok(())
+    }
+
+    #[test]
+    fn clean_server_editor_reloads_replacement_deletion_and_recreation() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("servers.dat");
+        let mut file = ServersFile::default();
+        file.servers.push(ServerEntry::new("Old", "localhost"));
+        save_servers_dat(&path, &file)?;
+        let mut state = ServersPageState::default();
+        assert!(state.ensure_loaded("fixture", &path));
+        let original_modified = std::fs::metadata(&path)?.modified()?;
+
+        file.servers[0].name = "Longer replacement".into();
+        save_servers_dat(&path, &file)?;
+        std::fs::OpenOptions::new().write(true).open(&path)?.set_modified(original_modified)?;
+        assert!(state.ensure_loaded("fixture", &path));
+        assert_eq!(state.file, file);
+
+        file.servers[0].name = "Same size replaced".into();
+        save_servers_dat(&path, &file)?;
+        std::fs::OpenOptions::new().write(true).open(&path)?.set_modified(original_modified)?;
+        assert_eq!(ServersPageState::disk_stamp(&path), state.disk_stamp);
+        state.disk_read_at = Some(Instant::now() - DISK_RECHECK_INTERVAL);
+        assert!(state.ensure_loaded("fixture", &path));
+        assert_eq!(state.file, file);
+
+        state.select(0, egui::Modifiers::NONE);
+        state.disk_read_at = Some(Instant::now() - DISK_RECHECK_INTERVAL);
+        assert!(!state.ensure_loaded("fixture", &path));
+        assert_eq!(state.single_selection(), Some(0));
+        std::fs::remove_file(&path)?;
+        assert!(state.ensure_loaded("fixture", &path));
+        assert!(state.file.servers.is_empty());
+        save_servers_dat(&path, &file)?;
+        assert!(state.ensure_loaded("fixture", &path));
+        assert_eq!(state.file, file);
         Ok(())
     }
 

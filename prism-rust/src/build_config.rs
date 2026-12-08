@@ -33,9 +33,19 @@ pub fn user_agent() -> &'static str {
     })
 }
 
-/// Returns an explicitly configured build-time CurseForge key.
+/// Default CurseForge Core API key used by upstream Prism Launcher
+/// (`PrismLauncher/CMakeLists.txt`). Overridable via Settings -> Services,
+/// `PRISM_CURSEFORGE_API_KEY`, or compile-time `PRISM_CURSEFORGE_BUILD_API_KEY`.
+pub const DEFAULT_CURSEFORGE_API_KEY: &str =
+    "$2a$10$wuAJuNZuted3NORVmpgUC.m8sI.pv1tOPKZyBgLFGjxFp/br0lZCC";
+
+/// Returns the configured build-time CurseForge key, defaulting to
+/// [`DEFAULT_CURSEFORGE_API_KEY`] when `PRISM_CURSEFORGE_BUILD_API_KEY` is unset.
 pub fn curseforge_api_key() -> Option<&'static str> {
-    non_empty(option_env!("PRISM_CURSEFORGE_BUILD_API_KEY"))
+    match option_env!("PRISM_CURSEFORGE_BUILD_API_KEY") {
+        Some(value) => non_empty(Some(value)),
+        None => Some(DEFAULT_CURSEFORGE_API_KEY),
+    }
 }
 
 /// Returns the configured Imgur application ID for screenshot uploads.
@@ -173,6 +183,13 @@ pub mod endpoints {
 
     pub fn news_page() -> String {
         env_or("PRISM_NEWS_PAGE_URL", super::PROJECT_RELEASES)
+    }
+
+    pub(crate) fn support_url(key: &str, default: &str) -> Option<String> {
+        let configured = std::env::var(key).unwrap_or_else(|_| default.to_owned());
+        let parsed = reqwest::Url::parse(configured.trim()).ok()?;
+        (matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some())
+            .then(|| parsed.to_string())
     }
 
     pub fn mclogs_api() -> String {
@@ -546,16 +563,27 @@ pub(crate) mod tests {
         assert_eq!(non_empty(Some("  configured-id  ")), Some("configured-id"));
         assert_eq!(non_empty(Some(" \n ")), None);
         assert_eq!(non_empty(None), None);
-        assert_eq!(
-            curseforge_api_key(),
-            non_empty(option_env!("PRISM_CURSEFORGE_BUILD_API_KEY"))
-        );
 
         let _env = EnvVarGuard::remove("PRISM_IMGUR_CLIENT_ID");
         assert_eq!(
             imgur_client_id().as_deref(),
             non_empty(option_env!("PRISM_IMGUR_BUILD_CLIENT_ID"))
         );
+    }
+
+    #[test]
+    fn curseforge_api_key_defaults_to_upstream_prism_key() {
+        let expected = match option_env!("PRISM_CURSEFORGE_BUILD_API_KEY") {
+            Some(value) => non_empty(Some(value)),
+            None => Some(DEFAULT_CURSEFORGE_API_KEY),
+        };
+        assert_eq!(curseforge_api_key(), expected);
+        if option_env!("PRISM_CURSEFORGE_BUILD_API_KEY").is_none() {
+            assert_eq!(
+                curseforge_api_key(),
+                Some("$2a$10$wuAJuNZuted3NORVmpgUC.m8sI.pv1tOPKZyBgLFGjxFp/br0lZCC")
+            );
+        }
     }
 
     #[test]

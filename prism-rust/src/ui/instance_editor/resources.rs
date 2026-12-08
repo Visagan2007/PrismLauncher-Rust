@@ -296,7 +296,13 @@ impl ResourcesPageState {
         }
 
         if let Some(mut tab) = caches.touch_resource_tab(&key).cloned() {
-            let bg_due = key_changed && tab.last_checked.elapsed() >= RESOURCE_BG_REVALIDATE_AGE;
+            let refresh_in = RESOURCE_BG_REVALIDATE_AGE.saturating_sub(tab.last_checked.elapsed());
+            let bg_due = async_sender.is_some() && refresh_in.is_zero();
+            if !refresh_in.is_zero() && tab.in_flight_request.is_none()
+                && let Some((ctx, _, _)) = async_sender
+            {
+                ctx.request_repaint_after(refresh_in);
+            }
 
             if !tab.dirty && !tab.has_unresolved && !bg_due {
                 if key_changed || self.active_revision != tab.revision {
@@ -423,6 +429,9 @@ impl ResourcesPageState {
 
         self.apply_tab_snapshot(key.clone(), &new_tab);
         caches.upsert_resource_tab(key, new_tab);
+        if let Some((ctx, _, _)) = async_sender {
+            ctx.request_repaint_after(RESOURCE_BG_REVALIDATE_AGE);
+        }
     }
 }
 
@@ -2204,15 +2213,46 @@ impl Launcher {
 
         // 1. Download / Change Version browser modal
         if let Some(mut browser) = self.resource_browser.take() {
-            let action = browser.show_with_enabled(
-                ctx,
-                &self.tx,
-                &mut self.artwork,
-                &self.store.root,
-                self.preferences.mod_dependencies_disabled,
-                parent_enabled,
-            );
-            if self.preferences.disclosure_filter != browser.filters.exclude_disclosures {
+            let mut action = BrowserAction::KeepOpen;
+            let mut closed_native_window = false;
+            if self.prefer_detached_dialogs() && !ctx.embed_viewports() {
+                let key = browser.geometry_key();
+                let id = egui::ViewportId::from_hash_of(&key);
+                let mut builder = egui::ViewportBuilder::default()
+                    .with_title(browser.title())
+                    .with_inner_size([940.0, 620.0])
+                    .with_min_inner_size([760.0, 480.0]);
+                if let Some(state) = self.preferences.native_windows.get(&key) {
+                    builder = state.apply(builder);
+                }
+                if let Some(icon) = self.artwork.app_window_icon() {
+                    builder = builder.with_icon(icon);
+                }
+                ctx.show_viewport_immediate(id, builder, |vp_ctx, class| {
+                    let native = class != egui::ViewportClass::Embedded;
+                    if native {
+                        self.capture_native_window(&key, vp_ctx);
+                    }
+                    action = browser.show_window(
+                        vp_ctx, &self.tx, &mut self.artwork, &self.store.root,
+                        self.preferences.mod_dependencies_disabled, parent_enabled, native,
+                    );
+                    if native {
+                        closed_native_window = matches!(action, BrowserAction::Close);
+                        if closed_native_window {
+                            vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else if vp_ctx.input(|input| input.viewport().close_requested()) {
+                            vp_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        }
+                    }
+                });
+            } else {
+                action = browser.show_with_enabled(
+                    ctx, &self.tx, &mut self.artwork, &self.store.root,
+                    self.preferences.mod_dependencies_disabled, parent_enabled,
+                );
+            }
+            if closed_native_window || self.preferences.disclosure_filter != browser.filters.exclude_disclosures {
                 self.preferences.disclosure_filter.clone_from(&browser.filters.exclude_disclosures);
                 self.save_preferences();
             }
@@ -2585,12 +2625,19 @@ impl Launcher {
                 ui.add_space(4.0);
                 ui.label("Result");
                 egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    let mut source = exp.output.as_str();
                     ui.add(
-                        egui::TextEdit::multiline(&mut exp.output.clone())
+                        egui::TextEdit::multiline(&mut source)
                             .desired_rows(8)
                             .desired_width(ui.available_width()),
                     );
                 });
+                if matches!(exp.format, ExportListFormat::Html | ExportListFormat::Markdown) {
+                    ui.label("Preview");
+                    egui::ScrollArea::vertical().id_salt("mod_list_rendered_preview")
+                        .max_height(110.0)
+                        .show(ui, |ui| super::rich_text::render(ui, &exp.output));
+                }
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -3426,6 +3473,87 @@ mod tests {
         let entries = &launcher.editor_tab_caches.resources[&key].entries;
         assert_eq!(entries[0].file_name, "fixture.jar.disabled");
         assert!(!entries[0].enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn file_drops_apply_to_each_resource_folder_and_respect_a_disabled_editor() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().join("profile"))?;
+        let instance = store.create("Resource drop fixture", "", "1.21.1", "grass")?;
+        let world_datapacks = instance.game_dir().join("saves/Test/datapacks");
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        for (kind, override_folder) in [
+            (ResourceKind::Mods, None),
+            (ResourceKind::CoreMods, None),
+            (ResourceKind::NilMods, None),
+            (ResourceKind::ResourcePacks, None),
+            (ResourceKind::TexturePacks, None),
+            (ResourceKind::ShaderPacks, None),
+            (ResourceKind::DataPacks, None),
+            (ResourceKind::DataPacks, Some(world_datapacks.as_path())),
+        ] {
+            let name = format!("fixture.{}", kind.extensions()[0]);
+            let source = root.path().join(&name);
+            fs::write(&source, b"fixture")?;
+            let destination = override_folder
+                .map(Path::to_path_buf)
+                .unwrap_or(kind.folder_for(&instance)?)
+                .join(&name);
+            for enabled in [false, true] {
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 720.0))),
+                    dropped_files: vec![egui::DroppedFile { path: Some(source.clone()), ..Default::default() }],
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            launcher.editor_resources_tab(ui, &instance, kind, override_folder, 850.0, 500.0);
+                        });
+                    });
+                });
+                assert_eq!(destination.is_file(), enabled, "{}", destination.display());
+            }
+            assert_eq!(fs::read(destination)?, b"fixture");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn open_resource_tab_picks_up_an_externally_added_pack() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_owned())?;
+        let instance = store.create("External pack fixture", "", "1.21.1", "grass")?;
+        let kind = ResourceKind::ResourcePacks;
+        let folder = kind.folder_for(&instance)?;
+        let key = (folder.clone(), kind);
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let render = |launcher: &mut Launcher| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    launcher.editor_resources_tab(ui, &instance, kind, None, 800.0, 400.0);
+                });
+            });
+        };
+        render(&mut launcher);
+        assert!(launcher.editor_page_state.resource_page.entries.is_empty());
+
+        let pack = folder.join("New Pack");
+        fs::create_dir_all(&pack)?;
+        fs::write(pack.join("pack.mcmeta"), r#"{"pack":{"description":"New","pack_format":34}}"#)?;
+        launcher.editor_tab_caches.resources.get_mut(&key).unwrap().last_checked =
+            Instant::now() - RESOURCE_BG_REVALIDATE_AGE;
+        render(&mut launcher);
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        while launcher.editor_page_state.resource_page.entries.is_empty() && Instant::now() < deadline {
+            launcher.events(&ctx);
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let entries = &launcher.editor_page_state.resource_page.entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name, "New Pack");
         Ok(())
     }
 

@@ -215,7 +215,29 @@ pub struct FlameVersion {
     pub game_versions: Vec<String>,
     pub loaders: Vec<String>,
     pub release_type: u8,
+    pub dependencies: Vec<FlameDependency>,
     pub archive: FlameResolvedFile,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlameDependency {
+    pub mod_id: u32,
+    relation_type: u32,
+}
+
+impl FlameDependency {
+    pub fn kind(&self) -> &'static str {
+        match self.relation_type {
+            1 => "embedded",
+            2 => "optional",
+            3 => "required",
+            4 => "tool",
+            5 => "incompatible",
+            6 => "include",
+            _ => "unknown",
+        }
+    }
 }
 
 impl FlameVersion {
@@ -236,6 +258,49 @@ impl FlameVersion {
         format!("{}{game}{release}", self.name)
     }
 }
+
+pub(crate) fn file_fingerprint(input: &mut File, cancelled: &AtomicBool) -> Result<u32> {
+    const MIX: u32 = 0x5bd1_e995;
+    let is_data = |byte: &u8| !matches!(byte, 9 | 10 | 13 | 32);
+    let mut buffer = [0; 32 * 1024];
+    let mut length = 0_u32;
+    loop {
+        ensure!(!cancelled.load(Ordering::Relaxed), "CurseForge fingerprint cancelled");
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        length =
+            length.wrapping_add(buffer[..read].iter().filter(|byte| is_data(byte)).count() as u32);
+    }
+    input.rewind()?;
+    let mut hash = 1 ^ length;
+    let mut word = [0; 4];
+    let mut index = 0;
+    loop {
+        ensure!(!cancelled.load(Ordering::Relaxed), "CurseForge fingerprint cancelled");
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        for byte in buffer[..read].iter().copied().filter(is_data) {
+            word[index] = byte;
+            index += 1;
+            if index == word.len() {
+                let mixed = u32::from_le_bytes(word).wrapping_mul(MIX);
+                hash = hash.wrapping_mul(MIX) ^ (mixed ^ (mixed >> 24)).wrapping_mul(MIX);
+                word = [0; 4];
+                index = 0;
+            }
+        }
+    }
+    if index != 0 {
+        hash = (hash ^ u32::from_le_bytes(word)).wrapping_mul(MIX);
+    }
+    hash = (hash ^ (hash >> 13)).wrapping_mul(MIX);
+    Ok(hash ^ (hash >> 15))
+}
+
 
 fn release_label(release_type: u8) -> Option<&'static str> {
     match release_type {
@@ -273,6 +338,8 @@ struct FlameFileMetadata {
     hashes: Vec<FlameHash>,
     #[serde(default, deserialize_with = "null_as_default")]
     game_versions: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    dependencies: Vec<FlameDependency>,
     #[serde(default, deserialize_with = "null_as_default")]
     release_type: u8,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -370,6 +437,7 @@ impl FlameFileMetadata {
             game_versions,
             loaders,
             release_type: self.release_type,
+            dependencies: self.dependencies.clone(),
             archive: self.resolve(project)?,
         })
     }
@@ -641,7 +709,7 @@ impl CurseForgeClient {
         Ok(description.data)
     }
 
-    fn project(&self, project_id: u32) -> Result<FlameSearchItem> {
+    pub(crate) fn project(&self, project_id: u32) -> Result<FlameSearchItem> {
         let project: DataResponse<FlameSearchItem> = self.request(
             self.client
                 .get(format!("{}/mods/{project_id}", self.api_base)),
@@ -724,13 +792,48 @@ impl CurseForgeClient {
                 "{}/mods/{project_id}/files/{file_id}/changelog",
                 self.api_base
             )),
-            "Load CurseForge pack changelog",
+            "Load CurseForge file changelog",
         )?;
         Ok(response.data)
     }
 
     pub fn pack_archive(&self, project_id: u32, file_id: u32) -> Result<FlameResolvedFile> {
         self.file_archive(Some(MODPACK_CLASS_ID), project_id, file_id)
+    }
+
+    pub(crate) fn match_fingerprints(&self, fingerprints: &[u32]) -> Result<HashMap<u32, FlameFileRef>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Matches { exact_matches: Vec<FingerprintMatch> }
+        #[derive(Deserialize)]
+        struct FingerprintMatch { file: MatchedFile }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MatchedFile { id: u32, mod_id: u32, file_fingerprint: u32, is_available: bool }
+
+        let result: DataResponse<Matches> = self.request(
+            self.client.post(format!("{}/fingerprints", self.api_base))
+                .json(&json!({ "fingerprints": fingerprints })),
+            "Match CurseForge fingerprints",
+        )?;
+        Ok(result.data.exact_matches.into_iter().filter_map(|entry| {
+            let file = entry.file;
+            (file.is_available && file.id > 0 && file.mod_id > 0 && fingerprints.contains(&file.file_fingerprint))
+                .then_some((file.file_fingerprint, FlameFileRef { project_id: file.mod_id, file_id: file.id, required: true }))
+        }).collect())
+    }
+
+    pub(crate) fn projects(&self, project_ids: &[u32]) -> Result<HashMap<u32, FlameSearchItem>> {
+        let mut projects = HashMap::new();
+        for ids in project_ids.chunks(FILE_PAGE_SIZE) {
+            let result: DataResponse<Vec<FlameSearchItem>> = self.request(
+                self.client.post(format!("{}/mods", self.api_base))
+                    .json(&json!({"modIds": ids})),
+                "Resolve CurseForge pack projects",
+            )?;
+            projects.extend(result.data.into_iter().map(|project| (project.id, project)));
+        }
+        Ok(projects)
     }
 
     pub fn file_archive(
@@ -761,6 +864,18 @@ impl CurseForgeClient {
     }
 
     pub fn resolve_pack_files(&self, files: &[FlameFileRef]) -> Result<Vec<FlameResolvedFile>> {
+        self.resolve_files(files, FlameFileMetadata::resolve)
+    }
+
+    pub(crate) fn resolve_installed_versions(&self, files: &[FlameFileRef]) -> Result<Vec<FlameVersion>> {
+        self.resolve_files(files, FlameFileMetadata::version)
+    }
+
+    fn resolve_files<T>(
+        &self,
+        files: &[FlameFileRef],
+        resolve: fn(&FlameFileMetadata, &FlameSearchItem) -> Result<T>,
+    ) -> Result<Vec<T>> {
         if files.is_empty() {
             return Ok(Vec::new());
         }
@@ -797,16 +912,7 @@ impl CurseForgeClient {
                 }
             );
         }
-        let mut resolved_projects = HashMap::new();
-        for ids in project_ids.chunks(FILE_PAGE_SIZE) {
-            let result: DataResponse<Vec<FlameSearchItem>> = self.request(
-                self.client
-                    .post(format!("{}/mods", self.api_base))
-                    .json(&json!({"modIds": ids})),
-                "Resolve CurseForge pack projects",
-            )?;
-            resolved_projects.extend(result.data.into_iter().map(|project| (project.id, project)));
-        }
+        let resolved_projects = self.projects(&project_ids)?;
         files
             .iter()
             .map(|reference| {
@@ -815,7 +921,7 @@ impl CurseForgeClient {
                         project_id: reference.project_id,
                     },
                 )?;
-                resolved_files[&reference.file_id].resolve(project)
+                resolve(&resolved_files[&reference.file_id], project)
             })
             .collect()
     }
@@ -1821,6 +1927,7 @@ mod tests {
             game_versions: vec!["1.21.1".into()],
             loaders: vec![],
             release_type: 9,
+            dependencies: Vec::new(),
             archive: FlameResolvedFile {
                 project_id: 1,
                 project_class_id: Some(MODPACK_CLASS_ID),
@@ -1879,7 +1986,16 @@ mod tests {
     fn from_config_requires_a_key_and_respects_runtime_override() -> Result<()> {
         let _guard = crate::build_config::tests::EnvVarGuard::remove("PRISM_CURSEFORGE_API_KEY");
         match crate::build_config::curseforge_api_key() {
-            Some(key) => assert_eq!(CurseForgeClient::from_config()?.api_key.to_str()?, key),
+            Some(key) => {
+                let default_client = CurseForgeClient::from_config()?;
+                assert_eq!(default_client.api_key.to_str()?, key);
+                if option_env!("PRISM_CURSEFORGE_BUILD_API_KEY").is_none() {
+                    assert_eq!(
+                        default_client.api_key.to_str()?,
+                        crate::build_config::DEFAULT_CURSEFORGE_API_KEY
+                    );
+                }
+            }
             None => {
                 let error = CurseForgeClient::from_config().err().unwrap();
                 assert_eq!(

@@ -1,6 +1,6 @@
 //! Complete `instance.cfg` override reader and writer matching upstream `MinecraftSettingsWidget`.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 use anyhow::{Result, ensure};
 
@@ -26,6 +26,7 @@ pub const MOD_LOADER_OPTIONS: &[(&str, &str)] = &[
 pub struct InstanceAllSettings {
     // Game Window
     pub override_window: bool,
+    pub(crate) window_split: Option<(bool, bool)>,
     pub launch_maximized: bool,
     pub win_width: u32,
     pub win_height: u32,
@@ -100,6 +101,7 @@ impl Default for InstanceAllSettings {
         let (win_width, win_height) = crate::system::display::default_window_size();
         Self {
             override_window: false,
+            window_split: None,
             launch_maximized: false,
             win_width,
             win_height,
@@ -165,8 +167,9 @@ impl InstanceAllSettings {
         instance: Option<&Instance>,
         (default_width, default_height): (u32, u32),
     ) -> Self {
-        let override_window =
-            ini.enabled("OverrideWindow") || ini.enabled("OverrideMiscellaneous");
+        let window_size_override = ini.enabled("OverrideWindow");
+        let miscellaneous_override = ini.enabled("OverrideMiscellaneous");
+        let override_window = window_size_override || miscellaneous_override;
         let win_width = ini
             .get("MinecraftWinWidth")
             .or_else(|| ini.get("MCWindowWidth"))
@@ -205,6 +208,8 @@ impl InstanceAllSettings {
 
         Self {
             override_window,
+            window_split: (window_size_override != miscellaneous_override)
+                .then_some((window_size_override, miscellaneous_override)),
             launch_maximized,
             win_width,
             win_height,
@@ -303,6 +308,45 @@ impl InstanceAllSettings {
         )
     }
 
+    /// Apply only the settings changed in the editor since it read this instance.
+    pub(crate) fn write_changes_to_instance(
+        &self,
+        previous: &Self,
+        store: &Store,
+        instance: &Instance,
+    ) -> Result<()> {
+        let _lock = store.lock()?;
+        let directory = store.checked_instance(instance)?;
+        let mut current = read_config(&directory)?;
+        let original = current.lines.clone();
+        let mut before = Ini { lines: original.clone() };
+        let mut after = Ini { lines: original.clone() };
+        previous.apply_to_ini(&mut before)?;
+        self.apply_to_ini(&mut after)?;
+        let before = before.general_values();
+        let after = after.general_values();
+        let keys: BTreeSet<_> = before.keys().chain(after.keys()).copied().collect();
+        for key in keys {
+            if key == "AutomaticJava" || before.get(key) == after.get(key) {
+                continue;
+            }
+            if let Some(value) = after.get(key) {
+                current.set(key, value);
+            } else {
+                current.remove(key);
+            }
+        }
+        let manual_java_change = self.java.override_location != previous.java.override_location
+            || (self.java.override_location && self.java.java_path != previous.java.java_path);
+        if manual_java_change {
+            current.set("AutomaticJava", "false");
+        }
+        if current.lines == original {
+            return Ok(());
+        }
+        write_atomic(&directory.join("instance.cfg"), (current.lines.join("\n") + "\n").as_bytes())
+    }
+
     fn apply_to_ini(&self, ini: &mut Ini) -> Result<()> {
         let bool_str = |v: bool| if v { "true" } else { "false" };
 
@@ -319,9 +363,11 @@ impl InstanceAllSettings {
         }
 
         // Game Window
-        ini.set("OverrideWindow", bool_str(self.override_window));
-        ini.set("OverrideMiscellaneous", bool_str(self.override_window));
-        if self.override_window {
+        let (window_override, miscellaneous_override) = self.window_split
+            .unwrap_or((self.override_window, self.override_window));
+        ini.set("OverrideWindow", bool_str(window_override));
+        ini.set("OverrideMiscellaneous", bool_str(miscellaneous_override));
+        if window_override {
             ensure!(
                 (1..=65_536).contains(&self.win_width)
                     && (1..=65_536).contains(&self.win_height),
@@ -330,12 +376,15 @@ impl InstanceAllSettings {
             ini.set("LaunchMaximized", bool_str(self.launch_maximized));
             ini.set("MinecraftWinWidth", &self.win_width.to_string());
             ini.set("MinecraftWinHeight", &self.win_height.to_string());
-            ini.set("CloseAfterLaunch", bool_str(self.close_after_launch));
-            ini.set("QuitAfterGameStop", bool_str(self.quit_after_game_stop));
-        } else {
+        } else if self.window_split.is_none() {
             ini.remove("LaunchMaximized");
             ini.remove("MinecraftWinWidth");
             ini.remove("MinecraftWinHeight");
+        }
+        if miscellaneous_override {
+            ini.set("CloseAfterLaunch", bool_str(self.close_after_launch));
+            ini.set("QuitAfterGameStop", bool_str(self.quit_after_game_stop));
+        } else if self.window_split.is_none() {
             ini.remove("CloseAfterLaunch");
             ini.remove("QuitAfterGameStop");
         }
@@ -437,6 +486,9 @@ impl InstanceAllSettings {
             "OverrideJavaLocation",
             bool_str(self.java.override_location),
         );
+        if !self.java.override_location && ini.enabled("AutomaticJava") {
+            ini.set("AutomaticJava", "false");
+        }
         if self.java.override_location {
             let path = self.java.java_path.as_deref().unwrap_or("");
             ensure!(!path.contains('\0'), "Invalid NUL in JavaPath");

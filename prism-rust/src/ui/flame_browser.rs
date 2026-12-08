@@ -77,6 +77,7 @@ impl FlameBrowser {
                     game_versions: vec!["1.21.1".into()],
                     loaders: vec!["neoforge".into()],
                     release_type: 1,
+                    dependencies: Vec::new(),
                     archive: crate::curseforge::FlameResolvedFile {
                         project_id: first_id,
                         project_class_id: Some(crate::curseforge::MODPACK_CLASS_ID),

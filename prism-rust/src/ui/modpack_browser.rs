@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::browser_ui::{CachedIcon, IconCache, end_of_results_visible, insert_icon_request};
@@ -6,7 +8,90 @@ use super::{Context, Event, RichText, Ui, egui, mpsc, pressed_enter, thread};
 use crate::modrinth::{self, PackFilters, PackProject, PackSearchPage, PackSort, PackVersion};
 
 pub(super) const SEARCH_DELAY: Duration = Duration::from_millis(350);
+const MAX_REQUEST_WORKERS: usize = 16;
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+type RequestJob = Box<dyn FnOnce() + Send>;
+
+struct RequestPoolState {
+    queue: VecDeque<RequestJob>,
+    workers: usize,
+    idle_workers: usize,
+}
+
+struct RequestPool {
+    state: Mutex<RequestPoolState>,
+    cv: Condvar,
+    idle_timeout: Duration,
+}
+
+impl RequestPool {
+    fn new(idle_timeout: Duration) -> Self {
+        Self {
+            state: Mutex::new(RequestPoolState {
+                queue: VecDeque::new(),
+                workers: 0,
+                idle_workers: 0,
+            }),
+            cv: Condvar::new(),
+            idle_timeout,
+        }
+    }
+
+    fn spawn(self: &Arc<Self>, job: RequestJob) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.queue.push_back(job);
+        let need_worker =
+            state.idle_workers < state.queue.len() && state.workers < MAX_REQUEST_WORKERS;
+        if state.idle_workers > 0 {
+            self.cv.notify_one();
+        }
+        if need_worker {
+            state.workers += 1;
+            drop(state);
+            let pool = Arc::clone(self);
+            if thread::Builder::new()
+                .name("ui-request-worker".into())
+                .spawn(move || request_worker_loop(&pool))
+                .is_err()
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.workers = state.workers.saturating_sub(1);
+            }
+        }
+    }
+}
+
+fn request_pool() -> &'static Arc<RequestPool> {
+    static POOL: OnceLock<Arc<RequestPool>> = OnceLock::new();
+    POOL.get_or_init(|| Arc::new(RequestPool::new(WORKER_IDLE_TIMEOUT)))
+}
+
+fn request_worker_loop(pool: &RequestPool) {
+    loop {
+        let job = {
+            let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = state.queue.pop_front() {
+                    break job;
+                }
+                state.idle_workers += 1;
+                let (next, timeout) = pool
+                    .cv
+                    .wait_timeout(state, pool.idle_timeout)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+                state.idle_workers = state.idle_workers.saturating_sub(1);
+                if timeout.timed_out() && state.queue.is_empty() {
+                    state.workers = state.workers.saturating_sub(1);
+                    return;
+                }
+            }
+        };
+        job();
+    }
+}
 
 pub(super) enum BrowserEvent {
     Search(u64, anyhow::Result<PackSearchPage>),
@@ -660,16 +745,19 @@ pub(super) fn spawn_request<T>(
 ) -> Request<T> {
     let id = next_request_id();
     let (ctx, tx) = (ctx.clone(), tx.clone());
-    thread::spawn(move || {
+    request_pool().spawn(Box::new(move || {
         let _ = tx.send(work(id));
         ctx.request_repaint();
-    });
+    }));
     Request::Loading(id)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Request;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{MAX_REQUEST_WORKERS, Request, RequestPool};
 
     #[test]
     fn superseded_requests_cannot_replace_active_results() {
@@ -679,5 +767,37 @@ mod tests {
         slot.receive(2, Ok("current"));
         slot.receive(1, Err(anyhow::anyhow!("late error")));
         assert_eq!(slot.ready(), Some(&"current"));
+    }
+
+    #[test]
+    fn request_pool_caps_concurrent_workers_and_drains_all_jobs() {
+        let pool = Arc::new(RequestPool::new(std::time::Duration::from_millis(50)));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let total_jobs = MAX_REQUEST_WORKERS * 2;
+        for _ in 0..total_jobs {
+            let active = Arc::clone(&active);
+            let max_seen = Arc::clone(&max_seen);
+            let completed = Arc::clone(&completed);
+            let done_tx = done_tx.clone();
+            pool.spawn(Box::new(move || {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_seen.fetch_max(current, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                active.fetch_sub(1, Ordering::SeqCst);
+                if completed.fetch_add(1, Ordering::SeqCst) + 1 == total_jobs {
+                    let _ = done_tx.send(());
+                }
+            }));
+        }
+
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("bounded request pool completes queued burst");
+        assert!(max_seen.load(Ordering::SeqCst) <= MAX_REQUEST_WORKERS);
+        assert_eq!(completed.load(Ordering::SeqCst), total_jobs);
     }
 }

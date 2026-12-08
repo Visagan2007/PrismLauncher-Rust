@@ -269,6 +269,7 @@ where
                     minecraft_arguments: None,
                     order: None,
                     libraries: Vec::new(),
+                    traits: Vec::new(),
                     requires: req_list,
                 })
             } else if !is_local && !ver.is_empty() {
@@ -295,6 +296,9 @@ where
             };
 
             if let Some(meta) = meta_opt {
+                if patch.is_none() {
+                    entry["cachedTraits"] = json!({ "version": ver, "values": meta.traits });
+                }
                 if !meta.name.is_empty() && entry.get("cachedName").and_then(Value::as_str).is_none_or(str::is_empty) {
                     entry["cachedName"] = json!(meta.name);
                 }
@@ -423,6 +427,10 @@ where
     }
 
     if pack == original {
+        return Ok(false);
+    }
+    // Metadata lookups may finish after someone has edited the profile.
+    if read_pack_json(instance_dir)? != original {
         return Ok(false);
     }
     write_pack_json(instance_dir, &pack)?;
@@ -1335,11 +1343,16 @@ mod component_tests {
                 minecraft_arguments: None,
                 order: None,
                 libraries: Vec::new(),
+                traits: if uid == "net.minecraft" { vec!["no-texturepacks".into()] } else { Vec::new() },
                 requires,
             })
         };
         let comps = resolve_instance_dependencies_with_fetch(&instance.path, mock_fetch)?;
         assert!(comps);
+        let pack = read_pack_json(&instance.path)?;
+        let minecraft = pack["components"].as_array().unwrap().iter()
+            .find(|entry| entry["uid"] == "net.minecraft").unwrap();
+        assert_eq!(minecraft["cachedTraits"], json!({ "version": "1.21.4", "values": ["no-texturepacks"] }));
 
         let loaded = load_instance_components(&instance)?;
         let summary: Vec<(&str, String, bool)> = loaded

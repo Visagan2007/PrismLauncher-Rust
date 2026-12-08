@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{Store, is_instance_id, read_optional, write_atomic};
+use super::{Instance, Store, is_instance_id, read_optional, write_atomic};
 
 pub(super) const GROUPS: &str = "instgroups.json";
 
@@ -79,6 +79,36 @@ pub(super) struct Group {
 }
 
 impl Store {
+    pub(crate) fn move_external_group_membership(
+        &self,
+        previous_id: &str,
+        instance: &Instance,
+        uuid: uuid::Uuid,
+    ) -> Result<Option<String>> {
+        let _lock = self.lock()?;
+        self.checked_instance(instance)?;
+        if self.instances_dir().join(previous_id).try_exists()? || instance.persisted_uuid() != Some(uuid) {
+            return Ok(None);
+        }
+        let mut groups = self.read_groups()?;
+        let previous = groups.group_for(previous_id);
+        if previous.is_empty() {
+            return Ok(None);
+        }
+        let current = groups.group_for(&instance.id);
+        for group in groups.groups.values_mut() {
+            group.instances.retain(|id| id != previous_id);
+        }
+        let group = if current.is_empty() {
+            groups.groups.entry(previous.clone()).or_default().instances.push(instance.id.clone());
+            previous
+        } else {
+            current
+        };
+        self.write_groups(&groups)?;
+        Ok(Some(group))
+    }
+
     pub(super) fn read_groups(&self) -> Result<Groups> {
         let data = match read_optional(&self.root.join(GROUPS))? {
             Some(current) => Some(current),

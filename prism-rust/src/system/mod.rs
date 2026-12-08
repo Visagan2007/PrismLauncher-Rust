@@ -6,6 +6,7 @@ pub mod display;
 pub(crate) mod efficiency;
 pub(crate) mod filesystem;
 pub mod http;
+pub(crate) mod launcher_log;
 pub mod local_peer;
 #[cfg(target_os = "macos")]
 pub mod macos_menu;

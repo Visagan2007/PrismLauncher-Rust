@@ -133,7 +133,7 @@ fn lwjgl_is_not_guessed_from_a_string_prefix() {
 #[test]
 fn test_font_definitions_with_system_cjk() {
     let ctx = egui::Context::default();
-    Launcher::configure_fonts(&ctx);
+    Launcher::configure_fonts(&ctx, "Monospace");
     // Run a dummy frame to trigger font atlas building
     let _ = ctx.run(Default::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -146,7 +146,7 @@ fn test_font_definitions_with_system_cjk() {
 #[test]
 fn windows_ui_fonts_preserve_the_default_fallback_order() {
     let ctx = Context::default();
-    Launcher::configure_fonts(&ctx);
+    Launcher::configure_fonts(&ctx, "Monospace");
     let defaults = egui::FontDefinitions::default();
     let directory = windows_fonts_dir();
     let has_regular = fs::File::open(directory.join("segoeui.ttf")).is_ok();
@@ -175,7 +175,7 @@ fn windows_ui_fonts_preserve_the_default_fallback_order() {
 #[test]
 fn preferences_http_config_maps_proxy_and_timeout() {
     let default_cfg = Preferences::default().http_config();
-    assert_eq!(default_cfg.proxy_mode, crate::system::http::ProxyMode::System);
+    assert_eq!(default_cfg.proxy_mode, crate::system::http::ProxyMode::None);
     assert_eq!(default_cfg.timeout_secs, 15);
 
     let http_prefs = Preferences {
@@ -230,6 +230,25 @@ fn log_sink_revision_advances_after_ring_saturation() {
 
 #[cfg(test)]
 impl Launcher {
+    pub(crate) fn test_seed_minecraft_owner(&mut self) {
+        let account = Account {
+            id: "ownership-test-account".into(),
+            account_type: auth::AccountType::Msa,
+            entitlement: auth::MinecraftEntitlement {
+                owns_minecraft: true,
+                can_play_minecraft: true,
+                validity: auth::Validity::Certain,
+            },
+            ..Default::default()
+        };
+        self.account_states.insert(account.id.clone(), AccountRuntimeState {
+            state: auth::AccountState::Online,
+            validity: auth::Validity::Certain,
+            ..Default::default()
+        });
+        self.accounts.push(account);
+    }
+
     pub(crate) fn test_launch_started(&self) -> bool {
         self.launcher_cancel.is_some()
     }
@@ -250,6 +269,122 @@ impl Launcher {
         }
         self.clear_active_progress();
     }
+}
+
+#[test]
+fn native_geometry_keeps_the_last_restored_rectangle_through_maximize() {
+    let mut state = NativeWindowState::default();
+    let restored = egui::Rect::from_min_size(pos2(100.0, 80.0), vec2(750.0, 540.0));
+    state.capture(&egui::ViewportInfo {
+        inner_rect: Some(restored), outer_rect: Some(restored.expand(8.0)), maximized: Some(false),
+        ..Default::default()
+    });
+    let geometry = state.restored.unwrap();
+    assert_eq!(geometry.size, [750.0, 540.0]);
+    let expanded = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1900.0, 1000.0));
+    state.capture(&egui::ViewportInfo {
+        inner_rect: Some(expanded), outer_rect: Some(expanded), maximized: Some(true),
+        ..Default::default()
+    });
+    assert!(state.maximized);
+    assert_eq!(state.restored, Some(geometry));
+    assert_eq!(state.apply(egui::ViewportBuilder::default()).inner_size, Some(vec2(750.0, 540.0)));
+}
+
+#[test]
+fn saving_an_instances_folder_switches_the_store_and_survives_restart() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::new(temp.path().to_owned())?;
+    let former = store.create("Old instance", "", "1.21.1", "grass")?;
+    let context = Context::default();
+    let mut launcher = Launcher::new_with_context(&context, store);
+    launcher.settings_backup = Some(launcher.preferences.clone());
+    launcher.preferences.instances_folder = "other instances".into();
+    assert!(launcher.apply_settings_changes());
+    assert!(launcher.instances.is_empty());
+    assert!(former.path.is_dir());
+    let added = launcher.store.create("New instance", "", "1.21.1", "grass")?;
+    let restarted = Store::new(temp.path().to_owned())?;
+    assert_eq!(restarted.instances_dir(), added.path.parent().unwrap());
+    assert_eq!(restarted.list()?[0].id, added.id);
+    Ok(())
+}
+
+#[test]
+fn instance_grid_movement_preserves_the_column_across_short_rows() {
+    use egui::Key;
+    let rows: &[&[usize]] = &[&[0, 1, 2], &[3], &[4, 5, 6]];
+    let mut column = None;
+    assert_eq!(grid_move(rows, Some(2), &mut column, Key::ArrowDown), Some(3));
+    assert_eq!(grid_move(rows, Some(3), &mut column, Key::ArrowDown), Some(6));
+    assert_eq!(grid_move(rows, Some(6), &mut column, Key::Home), Some(4));
+    assert_eq!(grid_move(rows, Some(4), &mut column, Key::ArrowLeft), Some(3));
+    assert_eq!(grid_move(rows, Some(3), &mut column, Key::ArrowLeft), Some(2));
+}
+
+#[test]
+fn closing_detached_settings_applies_preference_changes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let context = Context::default();
+    let mut launcher = Launcher::new_with_context(&context, store);
+    launcher.settings_backup = Some(launcher.preferences.clone());
+    launcher.preferences.show_menu_bar = !launcher.preferences.show_menu_bar;
+    let mut dialog = Dialog::Settings(SettingPage::General);
+    assert!(!launcher.handle_detached_dialog_close(&context, &mut dialog));
+    assert!(launcher.settings_backup.is_none());
+    assert_eq!(Preferences::read(root.path())?.show_menu_bar, launcher.preferences.show_menu_bar);
+    Ok(())
+}
+
+#[test]
+fn launch_reloads_the_profile_and_rejects_a_disabled_minecraft_component() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::new(temp.path().to_owned())?;
+    let instance = store.create("Broken Launch", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let pack = instance.path.join("mmc-pack.json");
+    fs::write(&pack, r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.20.1"}]}"#)?;
+    assert_eq!(launcher.store.refresh_for_launch(&instance)?.version, "1.20.1");
+    fs::write(&pack, r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.20.1","disabled":true}]}"#)?;
+    launcher.launch(&ctx, instance.clone());
+    assert!(launcher.error.as_deref().is_some_and(|error| error.contains("Enable a Minecraft component")));
+    assert!(!launcher.test_launch_started());
+
+    launcher.error = None;
+    launcher.dispatch_startup_launch(&ctx, commandline::LaunchIntent {
+        instance_id: instance.id,
+        target: None,
+        profile: None,
+        offline_name: Some("LocalPlayer".into()),
+    }, false);
+    assert!(launcher.error.as_deref().is_some_and(|error| error.contains("Enable a Minecraft component")));
+    assert!(!launcher.test_launch_started());
+    Ok(())
+}
+
+#[test]
+fn offline_ownership_ignores_offline_and_failed_microsoft_states() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().to_owned())?;
+    auth::add_offline(dir.path(), "LocalPlayer")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    assert!(!launcher.has_minecraft_owner());
+    launcher.test_seed_minecraft_owner();
+    for (state, expected) in [
+        (auth::AccountState::Online, true),
+        (auth::AccountState::Offline, true),
+        (auth::AccountState::Expired, false),
+        (auth::AccountState::Gone, false),
+        (auth::AccountState::Errored, false),
+        (auth::AccountState::Disabled, false),
+    ] {
+        launcher.account_states.get_mut("ownership-test-account").unwrap().state = state;
+        assert_eq!(launcher.has_minecraft_owner(), expected, "{state:?}");
+    }
+    Ok(())
 }
 
 #[test]

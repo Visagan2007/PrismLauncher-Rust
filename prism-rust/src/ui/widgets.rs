@@ -640,6 +640,19 @@ pub(super) fn prism_checkbox_with_accent(
     label: &str,
     accent: Color32,
 ) -> Response {
+    paint_prism_checkbox(ui, checked, label, accent, None)
+}
+
+pub(super) fn prism_checkbox_with_icon(
+    ui: &mut Ui, checked: &mut bool, label: &str, icon: Option<egui::TextureId>,
+) -> Response {
+    let (accent, _) = Launcher::prism_highlight_colors(ui.visuals());
+    paint_prism_checkbox(ui, checked, label, accent, icon)
+}
+
+fn paint_prism_checkbox(
+    ui: &mut Ui, checked: &mut bool, label: &str, accent: Color32, icon: Option<egui::TextureId>,
+) -> Response {
     let enabled = ui.is_enabled();
     let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     let base_bg = theme.active.base;
@@ -651,7 +664,8 @@ pub(super) fn prism_checkbox_with_accent(
         theme.disabled.text
     };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
-    let desired_w = (14.0 + 6.0 + galley.size().x + 2.0).max(20.0);
+    let icon_space = if icon.is_some() { 20.0 } else { 0.0 };
+    let desired_w = (14.0 + 6.0 + icon_space + galley.size().x + 2.0).max(20.0);
     let (rect, mut resp) = ui.allocate_exact_size(vec2(desired_w, row_h), Sense::click());
     if resp.clicked() && enabled {
         *checked = !*checked;
@@ -681,8 +695,12 @@ pub(super) fn prism_checkbox_with_accent(
         p.rect_filled(indicator, 3.0, base_bg);
         p.rect_stroke(indicator, 3.0, Stroke::new(1.0_f32, outline), egui::StrokeKind::Inside);
     }
+    if let Some(icon) = icon {
+        let image = egui::Rect::from_min_size(pos2(indicator.right() + 6.0, rect.center().y - 8.0), vec2(16.0, 16.0));
+        p.image(icon, image, egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    }
     p.galley(
-        pos2(indicator.right() + 6.0, rect.center().y - galley.size().y * 0.5),
+        pos2(indicator.right() + 6.0 + icon_space, rect.center().y - galley.size().y * 0.5),
         galley,
         text_color,
     );

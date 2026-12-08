@@ -8,7 +8,7 @@ use std::{
     io::{self, Write},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -23,6 +23,7 @@ mod atlauncher;
 pub mod components;
 pub mod config_overrides;
 mod flame;
+mod flame_export;
 mod ftb;
 mod ftb_app;
 mod ftb_legacy;
@@ -39,9 +40,8 @@ mod technic;
 mod tests;
 
 pub(crate) use archive::ArchiveKind;
-use archive::{
-    copy_directory, copy_directory_filtered_with_progress, plain_copy_entry, safe_zip_path,
-};
+pub(crate) use flame_export::FlameExportOptions;
+use archive::{copy_directory, copy_directory_filtered_with_progress, plain_copy_entry, safe_zip_path};
 pub(crate) use atlauncher::{
     AtlAsset, AtlInstallOptions, atlauncher_loader_choices, atlauncher_selected_mods,
     download_atlauncher_asset_for_job, validate_atlauncher_manual_file,
@@ -95,6 +95,7 @@ pub struct Instance {
 
 pub(crate) struct InstanceListing {
     pub instances: Vec<Instance>,
+    pub instance_uuids: HashMap<String, uuid::Uuid>,
     pub collapsed_groups: HashSet<String>,
     pub group_icons: HashMap<String, String>,
 }
@@ -144,6 +145,11 @@ impl InstanceCopyOptions<'_> {
 }
 
 impl Instance {
+    pub(crate) fn persisted_uuid(&self) -> Option<uuid::Uuid> {
+        let value = read_config(&self.path).ok()?.get("uuid")?;
+        uuid::Uuid::parse_str(&value).ok().filter(|uuid| !uuid.is_nil())
+    }
+
     pub fn statusbar_description(&self, show_playtime: bool, hours_only: bool) -> String {
         let mut desc = format!("Minecraft {}", self.version);
         if !show_playtime {
@@ -215,8 +221,8 @@ impl Instance {
                 });
         }
         overrides.commands = read_instance_commands(&ini);
-        let override_window =
-            ini.enabled("OverrideWindow") || ini.enabled("OverrideMiscellaneous");
+        let override_window = ini.enabled("OverrideWindow");
+        let override_lifecycle = ini.enabled("OverrideMiscellaneous");
         overrides.window = override_window.then(|| {
             let dimension = |name, alias, fallback| {
                 ini.get(name)
@@ -237,8 +243,8 @@ impl Instance {
                 maximized,
             }
         });
-        overrides.close_after_launch = override_window.then(|| ini.enabled("CloseAfterLaunch"));
-        overrides.quit_after_game_stop = override_window.then(|| ini.enabled("QuitAfterGameStop"));
+        overrides.close_after_launch = override_lifecycle.then(|| ini.enabled("CloseAfterLaunch"));
+        overrides.quit_after_game_stop = override_lifecycle.then(|| ini.enabled("QuitAfterGameStop"));
         overrides.console = ini.enabled("OverrideConsole").then(|| ConsoleOverrides {
             show_console: ini.enabled("ShowConsole"),
             show_console_on_error: ini.boolean("ShowConsoleOnError").unwrap_or(true),
@@ -399,11 +405,122 @@ fn read_instance_commands(ini: &Ini) -> Option<LaunchCommands> {
     })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
+pub(crate) struct InstanceTemplate {
+    directory: PathBuf,
+    warnings: Arc<Mutex<Vec<String>>>,
+}
+
+impl InstanceTemplate {
+    pub(crate) fn new(directory: PathBuf) -> Self {
+        Self { directory, warnings: Default::default() }
+    }
+
+    pub(crate) fn warning(&self) -> Option<String> {
+        let warnings = self.warnings.lock().ok()?;
+        (!warnings.is_empty()).then(|| format!(
+            "The instance was created with only part of the template.\n\n{}",
+            warnings.join("\n"),
+        ))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn contains_symbolic_link(directory: &Path) -> bool {
+        let mut pending = vec![directory.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            if let Ok(entries) = fs::read_dir(directory) {
+                for entry in entries.flatten() {
+                    let Ok(metadata) = fs::symlink_metadata(entry.path()) else { continue };
+                    if metadata.is_symlink() {
+                        return true;
+                    }
+                    if metadata.is_dir() && plain_copy_entry(&metadata) {
+                        pending.push(entry.path());
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn warn(&self, error: impl std::fmt::Display) {
+        let message = error.to_string();
+        log::warn!(target: "launcher::jobs", "Copy instance template: {message}");
+        if let Ok(mut warnings) = self.warnings.lock() {
+            warnings.push(message);
+        }
+    }
+
+    fn apply(&self, store: &Store, instance: &Instance) -> Result<()> {
+        let metadata = fs::symlink_metadata(&self.directory)?;
+        ensure!(metadata.is_dir() && plain_copy_entry(&metadata), "Invalid template directory {}", self.directory.display());
+        let source = self.directory.canonicalize()?;
+        ensure!(
+            !store.instances.starts_with(&source) && !source.starts_with(&instance.path),
+            "The template directory overlaps the staging directory or contains the instance store"
+        );
+        self.copy_directory(&source, &instance.checked_game_dir()?)
+    }
+
+    fn copy_directory(&self, source: &Path, target: &Path) -> Result<()> {
+        if !target.exists() {
+            fs::create_dir(target)?;
+        }
+        let metadata = fs::symlink_metadata(target)?;
+        ensure!(metadata.is_dir() && plain_copy_entry(&metadata), "Invalid template destination {}", target.display());
+        for entry in sorted_entries(source)? {
+            let from = entry.path();
+            let to = target.join(entry.file_name());
+            let result = (|| -> Result<()> {
+                let metadata = fs::symlink_metadata(&from)?;
+                if metadata.is_symlink() {
+                    return copy_template_link(&from, &to, &metadata);
+                }
+                ensure!(plain_copy_entry(&metadata), "Unsupported reparse point");
+                if metadata.is_dir() {
+                    self.copy_directory(&from, &to)?;
+                } else if metadata.is_file() {
+                    if let Ok(existing) = fs::symlink_metadata(&to) {
+                        ensure!(existing.is_file() && plain_copy_entry(&existing), "Destination is not a regular file");
+                    }
+                    fs::copy(&from, &to)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.warn(format_args!("{}: {error:#}", from.display()));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn copy_template_link(source: &Path, destination: &Path, _metadata: &fs::Metadata) -> Result<()> {
+    let link = fs::read_link(source)?;
+    let parent = destination.parent().context("Invalid template link destination")?;
+    let stage = tempfile::tempdir_in(parent)?;
+    let staged_link = stage.path().join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(link, &staged_link)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+        if _metadata.file_type().is_symlink_dir() {
+            symlink_dir(link, &staged_link)?;
+        } else {
+            symlink_file(link, &staged_link)?;
+        }
+    }
+    fs::rename(&staged_link, destination)?;
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
 pub struct Store {
     pub root: PathBuf,
     instances: PathBuf,
     icons: PathBuf,
+    template: Option<InstanceTemplate>,
 }
 
 pub fn default_root() -> PathBuf {
@@ -457,6 +574,27 @@ fn portable_data_root(executable: &Path, os: &str) -> Option<PathBuf> {
 }
 
 impl Store {
+    pub(crate) fn remember_automatic_java(
+        &self,
+        instance: &Instance,
+        previous_override: Option<&str>,
+        path: &Path,
+    ) -> Result<bool> {
+        let _lock = self.lock()?;
+        let directory = self.checked_instance(instance)?;
+        let mut config = read_config(&directory)?;
+        let existing = InstanceJavaSettings::from_ini(&config).launch_overrides().java;
+        if existing.as_deref().map(str::trim) != previous_override {
+            return Ok(false);
+        }
+        let path = path.to_str().context("Java runtime path is not valid Unicode")?;
+        config.set("OverrideJavaLocation", "true");
+        config.set("JavaPath", path);
+        config.set("AutomaticJava", "true");
+        write_atomic(&directory.join(CONFIG), (config.lines.join("\n") + "\n").as_bytes())?;
+        Ok(true)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_instance_java_settings(
         &self,
@@ -601,11 +739,14 @@ impl Store {
             .with_context(|| format!("Create data folder {}", root.display()))?;
         let root = root.canonicalize()?;
         let settings = root.join("prismlauncher.cfg");
-        let configured = read_optional(&settings)?
+        let rust_instances = read_optional(&root.join("prism-rust.json"))?
+            .and_then(|source| serde_json::from_str::<Value>(&source).ok())
+            .and_then(|source| source.get("instances_folder").and_then(Value::as_str).map(str::to_owned));
+        let legacy_instances = read_optional(&settings)?
             .map(|source| Ini::new(&source))
             .and_then(|settings| settings.get("InstanceDir"));
-        let instances_relative = configured
-            .as_deref()
+        let instances_relative = rust_instances.as_deref().or(legacy_instances.as_deref())
+            .map(str::trim)
             .filter(|path| !path.is_empty())
             .unwrap_or("instances");
         let instances = root.join(instances_relative);
@@ -634,6 +775,7 @@ impl Store {
             root,
             instances,
             icons,
+            template: None,
         };
         store.recover_interrupted_pack_updates()?;
         Ok(store)
@@ -641,6 +783,11 @@ impl Store {
 
     pub(crate) fn with_icons_dir(mut self, icons: PathBuf) -> Self {
         self.icons = icons;
+        self
+    }
+
+    pub(crate) fn with_instance_template(mut self, template: Option<InstanceTemplate>) -> Self {
+        self.template = template;
         self
     }
 
@@ -681,6 +828,32 @@ impl Store {
         &self.instances
     }
 
+    pub(crate) fn listing_stamp(&self) -> Result<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        self.check_instances_dir()?;
+        let mut hash = DefaultHasher::new();
+        let stamp = |path: &Path| {
+            fs::symlink_metadata(path).ok().filter(|metadata| metadata.is_file()).map(|metadata| {
+                (metadata.len(), metadata.modified().ok())
+            })
+        };
+        stamp(&self.root.join(groups::GROUPS)).hash(&mut hash);
+        let mut profiles = Vec::new();
+        for entry in fs::read_dir(&self.instances)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if let Some(config) = stamp(&path.join(CONFIG)) {
+                profiles.push((entry.file_name(), config, stamp(&path.join(PACK))));
+            }
+        }
+        profiles.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        profiles.hash(&mut hash);
+        Ok(hash.finish())
+    }
+
     #[cfg(test)]
     pub fn list(&self) -> Result<Vec<Instance>> {
         self.list_with_group_visibility()
@@ -692,6 +865,7 @@ impl Store {
         let groups = self.read_groups()?;
         let membership = groups.membership();
         let mut instances = Vec::new();
+        let mut instance_uuids = HashMap::new();
         // Unsorted on purpose: the final sort key ends with the unique id.
         for entry in fs::read_dir(&self.instances)? {
             let entry = entry?;
@@ -710,11 +884,17 @@ impl Store {
                 .copied()
                 .unwrap_or_default()
                 .to_owned();
-            // One unreadable instance must not hide every other instance.
-            if let Ok(instance) = load_instance(id, path, group) {
-                if read_config(&instance.path).is_ok_and(|config| !has_instance_uuid(&config)) {
+            // Keep a broken component file visible so the user can repair, export or remove the instance.
+            if let Ok(instance) = load_instance_profile(id, path, group, true) {
+                let mut uuid = instance.persisted_uuid();
+                if uuid.is_none() {
                     // Listing remains usable on a read-only installation.
-                    let _ = self.lock().and_then(|_lock| ensure_instance_uuid(&instance.path));
+                    if self.lock().and_then(|_lock| ensure_instance_uuid(&instance.path)).is_ok() {
+                        uuid = instance.persisted_uuid();
+                    }
+                }
+                if let Some(uuid) = uuid {
+                    instance_uuids.insert(instance.id.clone(), uuid);
                 }
                 instances.push(instance);
             }
@@ -734,6 +914,7 @@ impl Store {
             .collect();
         Ok(InstanceListing {
             instances,
+            instance_uuids,
             collapsed_groups: groups.into_collapsed_names(),
             group_icons,
         })
@@ -765,24 +946,8 @@ impl Store {
         let _lock = self.lock()?;
         let staging = self.stage()?;
         initialize_instance(staging.path(), name, version, icon, loader)?;
-        if let Some(template) = template {
-            let result = (|| {
-                let metadata = fs::symlink_metadata(template)?;
-                ensure!(
-                    metadata.is_dir() && plain_copy_entry(&metadata),
-                    "Expected a regular template directory"
-                );
-                let source = template.canonicalize()?;
-                ensure!(
-                    !self.instances.starts_with(&source),
-                    "The template directory cannot contain the instance store"
-                );
-                copy_directory(&source, &staging.path().join("minecraft"))
-            })();
-            result
-                .with_context(|| format!("Copy instance template from {}", template.display()))?;
-        }
-        self.commit(staging.path(), name, group)
+        let template = template.map(|path| InstanceTemplate::new(path.to_owned()));
+        self.commit_with_template(staging.path(), name, group, template.as_ref().or(self.template.as_ref()))
     }
 
     pub fn rename(&self, instance: &Instance, name: &str) -> Result<()> {
@@ -822,6 +987,11 @@ impl Store {
             return false;
         };
         read_config(&directory).is_ok() && components::load_instance_components(instance).is_ok()
+    }
+
+    pub(crate) fn refresh_for_launch(&self, instance: &Instance) -> Result<Instance> {
+        let directory = self.checked_instance(instance)?;
+        load_instance(instance.id.clone(), directory, instance.group.clone())
     }
 
     pub(crate) fn set_instance_profiler(&self, instance: &Instance, profiler: &str) -> Result<()> {
@@ -1156,7 +1326,23 @@ impl Store {
     }
 
     fn commit(&self, staging: &Path, preferred_id: &str, group: &str) -> Result<Instance> {
+        self.commit_with_template(staging, preferred_id, group, self.template.as_ref())
+    }
+
+    fn commit_with_template(
+        &self,
+        staging: &Path,
+        preferred_id: &str,
+        group: &str,
+        template: Option<&InstanceTemplate>,
+    ) -> Result<Instance> {
         let id = next_id(&self.instances, preferred_id)?;
+        if let Some(template) = template {
+            let staged = load_instance(id.clone(), staging.to_owned(), group.trim().to_owned())?;
+            if let Err(error) = template.apply(self, &staged) {
+                template.warn(error);
+            }
+        }
         self.commit_at(staging, id, group)
     }
 
@@ -1164,7 +1350,7 @@ impl Store {
         let destination = self.instances.join(&id);
         ensure_instance_uuid(staging)?;
         let instance = load_instance(id, staging.to_owned(), group.trim().to_owned())?;
-        fs::rename(staging, &destination)
+        rename_for_publish(staging, &destination)
             .with_context(|| format!("Save instance to {}", destination.display()))?;
         if let Err(error) = self.update_group(&instance.id, group) {
             if let Err(rollback) = fs::rename(&destination, staging) {
@@ -1212,6 +1398,19 @@ impl Store {
     }
 }
 
+fn rename_for_publish(source: &Path, destination: &Path) -> io::Result<()> {
+    let mut delays = [40, 80, 160, 320, 640].into_iter();
+    loop {
+        match fs::rename(source, destination) {
+            Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                let Some(delay) = delays.next() else { return Err(error) };
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Deletion {
     id: String,
@@ -1231,7 +1430,13 @@ fn ensure_instance_uuid(directory: &Path) -> Result<()> {
 }
 
 fn load_instance(id: String, path: PathBuf, group: String) -> Result<Instance> {
+    load_instance_profile(id, path, group, false)
+}
+
+fn load_instance_profile(id: String, path: PathBuf, group: String, keep_broken: bool) -> Result<Instance> {
     let config = read_config(&path)?;
+    ensure!(config.get("InstanceType").is_none_or(|kind| kind.is_empty() || kind == "OneSix"),
+        "Unsupported instance type for {id}");
     let name = config
         .get("name")
         .filter(|value| !value.is_empty())
@@ -1252,16 +1457,18 @@ fn load_instance(id: String, path: PathBuf, group: String) -> Result<Instance> {
         .get("lastLaunchTime")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
-    let version = read_optional(&path.join(PACK))?
-        .map(|data| {
+    let version = read_optional(&path.join(PACK)).and_then(|data| {
+        data.map(|data| {
             let profile: Value = serde_json::from_str(&data)?;
-            Ok::<_, serde_json::Error>(
-                profile["components"]
+            Ok(profile["components"]
                     .as_array()
                     .and_then(|components| {
                         components
                             .iter()
-                            .find(|component| component["uid"].as_str() == Some("net.minecraft"))
+                            .find(|component| {
+                                component["uid"].as_str() == Some("net.minecraft")
+                                    && !component["disabled"].as_bool().unwrap_or(false)
+                            })
                     })
                     .and_then(|component| {
                         component["version"]
@@ -1269,12 +1476,16 @@ fn load_instance(id: String, path: PathBuf, group: String) -> Result<Instance> {
                             .or_else(|| component["cachedVersion"].as_str())
                     })
                     .unwrap_or_default()
-                    .to_owned(),
-            )
+                    .to_owned())
         })
         .transpose()
-        .with_context(|| format!("Read {PACK} for {name}"))?
-        .unwrap_or_default();
+        })
+        .with_context(|| format!("Read {PACK} for {name}"));
+    let version = match version {
+        Ok(version) => version.unwrap_or_default(),
+        Err(_) if keep_broken => String::new(),
+        Err(error) => return Err(error),
+    };
     let instance = Instance {
         id,
         name,

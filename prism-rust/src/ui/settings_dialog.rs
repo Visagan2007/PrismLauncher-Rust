@@ -2,6 +2,11 @@ use super::*;
 use crate::curseforge::{FlameFilters, FlameSort};
 
 pub(in crate::ui) enum SettingsMessageModal {
+    RemoveJava {
+        path: PathBuf,
+        name: String,
+        state: MessageBoxState,
+    },
     RemoveAccount {
         uuid: String,
         state: MessageBoxState,
@@ -250,56 +255,90 @@ impl Launcher {
             self.restore_settings_backup(ui.ctx());
             return false;
         }
-        if ok {
-            match self.preferences.write(&self.store.root) {
-                Ok(()) => {
-                    self.java_discovery = JavaDiscovery::default();
-                    let sorting_changed = self.settings_backup.take().is_some_and(|backup| {
-                        backup.instance_sorting != self.preferences.instance_sorting
-                    });
-                    self.clear_settings_ui_state();
-                    self.apply_icons_folder();
-                    self.artwork.invalidate_account_faces();
-                    self.apply_http_config();
-                    if sorting_changed {
-                        self.reload();
-                    }
-                    let bad_pinned =
-                        unresolvable_pinned_java_paths(&self.preferences.pinned_java_paths);
-                    if !bad_pinned.is_empty() {
-                        let list = bad_pinned
-                            .into_iter()
-                            .map(|(major, path)| format!("Java {major}: {path}"))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let body = format!(
-                            "The following pinned Java paths could not be found on your system. They were saved anyway, \
-                             but instances needing those versions will fall back to the usual detection.\n\n{list}"
-                        );
-                        let continuation =
-                            if self.edit_return.is_some() || self.new_instance_draft.is_some() {
-                                MessageContinuation::ResumeAfterSettings
-                            } else {
-                                MessageContinuation::None
-                            };
-                        self.open_message_box(
-                            MessageBoxSpec::warning(
-                                "pinned-java-warning",
-                                "Pinned Java Installations",
-                                body,
-                            )
-                            .with_buttons([MessageButton::ok()])
-                            .with_default("ok"),
-                            continuation,
-                        );
-                    }
-                    return false;
-                }
-                Err(error) => self.show_error(error.context("Saving launcher settings")),
-            }
+        if ok && self.apply_settings_changes() {
+            return false;
         }
         self.render_settings_modal(ui.ctx(), page, ui.is_enabled());
         true
+    }
+
+    pub(super) fn apply_settings_changes(&mut self) -> bool {
+        let requested = self.configured_folder(&self.preferences.instances_folder, "instances");
+        let replacement_store = if paths_match(&requested, self.store.instances_dir()) {
+            None
+        } else {
+            if self.launcher_cancel.is_some() || !self.instance_downloads.is_empty() || self.modpack_install.is_some() {
+                self.show_error(anyhow::anyhow!("Wait for the running instance or download before switching the instances folder"));
+                return false;
+            }
+            match Store::with_instances_dir(self.store.root.clone(), requested) {
+                Ok(store) => Some(store),
+                Err(error) => {
+                    self.show_error(error.context("Open the configured instances folder"));
+                    return false;
+                }
+            }
+        };
+        match self.preferences.write(&self.store.root) {
+            Ok(()) => {
+                self.java_discovery = JavaDiscovery::default();
+                let sorting_changed = self.settings_backup.take().is_some_and(|backup| {
+                    backup.instance_sorting != self.preferences.instance_sorting
+                });
+                self.clear_settings_ui_state();
+                self.apply_icons_folder();
+                self.artwork.invalidate_account_faces();
+                self.apply_http_config();
+                let switched = replacement_store.is_some();
+                if let Some(store) = replacement_store {
+                    self.store = store;
+                    self.instance_uuids.clear();
+                    self.instance_listing_stamp = None;
+                    self.next_instance_listing_check = None;
+                    self.edit_return = None;
+                    self.clear_editor_state();
+                    self.editor_tab_caches = EditorTabCaches::default();
+                    self.instance_badges.clear();
+                }
+                if sorting_changed || switched {
+                    self.reload();
+                }
+                let bad_pinned =
+                    unresolvable_pinned_java_paths(&self.preferences.pinned_java_paths);
+                if !bad_pinned.is_empty() {
+                    let list = bad_pinned
+                        .into_iter()
+                        .map(|(major, path)| format!("Java {major}: {path}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let body = format!(
+                        "The following pinned Java paths could not be found on your system. They were saved anyway, \
+                         but instances needing those versions will fall back to the usual detection.\n\n{list}"
+                    );
+                    let continuation =
+                        if self.edit_return.is_some() || self.new_instance_draft.is_some() {
+                            MessageContinuation::ResumeAfterSettings
+                        } else {
+                            MessageContinuation::None
+                        };
+                    self.open_message_box(
+                        MessageBoxSpec::warning(
+                            "pinned-java-warning",
+                            "Pinned Java Installations",
+                            body,
+                        )
+                        .with_buttons([MessageButton::ok()])
+                        .with_default("ok"),
+                        continuation,
+                    );
+                }
+                true
+            }
+            Err(error) => {
+                self.show_error(error.context("Saving launcher settings"));
+                false
+            }
+        }
     }
 
     pub(super) fn general_settings(&mut self, ui: &mut Ui) {
@@ -796,6 +835,7 @@ impl Launcher {
 
     pub(super) fn appearance_settings(&mut self, ui: &mut Ui) {
         self.render_theme_and_icon_selectors(ui);
+        let previous_font = self.preferences.console_font.clone();
         ui.add_space(8.0);
         settings_group_box(ui, "", |ui| {
             ui.horizontal(|ui| {
@@ -804,8 +844,8 @@ impl Launcher {
                     .selected_text(&self.preferences.console_font)
                     .width(190.0)
                     .show_ui(ui, |ui| {
-                        for font in &["Courier New", "Consolas", "Cascadia Code", "Lucida Console"] {
-                            ui.selectable_value(&mut self.preferences.console_font, (*font).into(), *font);
+                        for font in appearance_preview::console_font_names() {
+                            ui.selectable_value(&mut self.preferences.console_font, font.clone(), font);
                         }
                     });
                 settings_spinbox(
@@ -819,6 +859,9 @@ impl Launcher {
                 );
             });
         });
+        if self.preferences.console_font != previous_font {
+            Self::configure_fonts(ui.ctx(), &self.preferences.console_font);
+        }
         ui.add_space(8.0);
         settings_group_box(ui, "Preview", |ui| {
             ui.horizontal(|ui| {
@@ -1661,8 +1704,12 @@ impl Launcher {
                                 egui::TextEdit::singleline(&mut self.offline_name_input).desired_width(field_w),
                             );
                             let enter = pressed_enter(ui, &edit);
-                            if (ui.add(egui::Button::new("Add").min_size(vec2(56.0, 22.0))).clicked() || enter)
-                                && !self.offline_name_input.trim().is_empty()
+                            let valid = auth::valid_demo_name(
+                                self.offline_name_input.trim(),
+                                self.offline_name_allow_invalid,
+                            );
+                            if (ui.add_enabled(valid, egui::Button::new("Add").min_size(vec2(56.0, 22.0))).clicked() || enter)
+                                && valid
                             {
                                 match auth::add_offline(&self.store.root, &self.offline_name_input) {
                                     Ok(acc) => {
@@ -1674,6 +1721,7 @@ impl Launcher {
                                             self.set_active_account(acc.uuid);
                                         }
                                         self.offline_name_input.clear();
+                                        self.offline_name_allow_invalid = false;
                                         self.show_offline_account_input = false;
                                         self.flash = "Offline account added.".into();
                                     }
@@ -1682,8 +1730,10 @@ impl Launcher {
                             }
                             if ui.add(egui::Button::new("Cancel").min_size(vec2(58.0, 22.0))).clicked() {
                                 self.show_offline_account_input = false;
+                                self.offline_name_allow_invalid = false;
                             }
                         });
+                        ui.checkbox(&mut self.offline_name_allow_invalid, "Allow invalid usernames");
                     });
                 }
             });
@@ -1839,6 +1889,7 @@ impl Launcher {
             ui.add_space(6.0);
 
             ui.label("CurseForge");
+            let has_default_cf_key = crate::build_config::curseforge_api_key().is_some();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let test = ui.add_enabled(
                     !matches!(self.curseforge_key_check, Request::Loading(_)),
@@ -1848,7 +1899,11 @@ impl Launcher {
                     .add(
                         egui::TextEdit::singleline(&mut self.preferences.flame_key_override)
                             .password(true)
-                            .hint_text("Enter your CurseForge API key")
+                            .hint_text(if has_default_cf_key {
+                                "Use Default"
+                            } else {
+                                "Enter your CurseForge API key"
+                            })
                             .desired_width(ui.available_width()),
                     )
                     .changed()
@@ -1859,14 +1914,21 @@ impl Launcher {
                     self.test_curseforge_key(ui.ctx());
                 }
             });
-            ui.label(
-                RichText::new("CurseForge browsing and downloads require an approved API key.")
-                    .color(ui.visuals().weak_text_color()),
-            );
-            ui.hyperlink_to(
-                "How to apply for a CurseForge API key",
-                "https://support.curseforge.com/support/solutions/articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key",
-            );
+            if has_default_cf_key {
+                ui.label(
+                    RichText::new("Note: you probably don't need to set this if CurseForge already works.")
+                        .color(ui.visuals().weak_text_color()),
+                );
+            } else {
+                ui.label(
+                    RichText::new("CurseForge browsing and downloads require an approved API key.")
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.hyperlink_to(
+                    "How to apply for a CurseForge API key",
+                    "https://support.curseforge.com/support/solutions/articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key",
+                );
+            }
             match &self.curseforge_key_check {
                 Request::Idle => {}
                 Request::Loading(_) => {
@@ -2253,6 +2315,22 @@ impl Launcher {
                         }
                     }
                     MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {}
+                }
+            }
+            SettingsMessageModal::RemoveJava { path, name, state } => {
+                let spec = MessageBoxSpec::warning(
+                    "settings-remove-managed-java",
+                    "Confirm Deletion",
+                    format!("You are about to remove the Java installation named \"{name}\".\nAre you sure?"),
+                )
+                .with_buttons([MessageButton::yes(), MessageButton::no()])
+                .with_default("no");
+                match show_embedded_message_modal_with_enabled(
+                    ctx, &mut self.artwork, &self.store.root, &spec, state, parent_enabled,
+                ) {
+                    MessageBoxResult::Pending => self.pending_settings_modal = Some(modal),
+                    MessageBoxResult::Triggered("yes") => self.confirm_managed_java_removal(ctx, path),
+                    _ => {}
                 }
             }
             SettingsMessageModal::MissingMsaClientId { state } => {

@@ -23,11 +23,15 @@ static RSS_TITLE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<title\b[^>]*>(.*?)</title>").unwrap());
 static RSS_LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<link\b[^>]*>(.*?)</link>").unwrap());
+static ARTICLE_CONTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<(content:encoded|content|summary|description)(?:\s[^>]*)?>(.*?)</(?:content:encoded|content|summary|description)>").unwrap()
+});
 
 #[derive(Debug, Clone)]
 pub struct NewsItem {
     pub title: String,
     pub link: String,
+    pub content: String,
 }
 
 pub struct NewsService {
@@ -79,7 +83,7 @@ pub fn parse_feed(xml: &str) -> Vec<NewsItem> {
             .unwrap_or_else(crate::build_config::endpoints::news_page);
         if !title.is_empty() {
             let title = release_headline(title, &link);
-            items.push(NewsItem { title, link });
+            items.push(NewsItem { title, link, content: article_content(block) });
         }
     }
 
@@ -97,12 +101,25 @@ pub fn parse_feed(xml: &str) -> Vec<NewsItem> {
                 .filter(|url| is_http_or_https(url))
                 .unwrap_or_else(crate::build_config::endpoints::news_page);
             if !title.is_empty() {
-                items.push(NewsItem { title, link });
+                items.push(NewsItem { title, link, content: article_content(block) });
             }
         }
     }
 
     items
+}
+
+fn article_content(entry: &str) -> String {
+    let mut bodies = ARTICLE_CONTENT_RE.captures_iter(entry).filter_map(|capture| {
+        let content = clean_xml(&capture[2]);
+        (!content.is_empty()).then_some((capture[1].starts_with("content"), content))
+    });
+    let Some(first) = bodies.next() else { return String::new() };
+    if first.0 { return first.1; }
+    bodies
+        .find(|(full, _)| *full)
+        .map(|(_, body)| body)
+        .unwrap_or(first.1)
 }
 
 fn release_headline(title: String, link: &str) -> String {
@@ -221,6 +238,18 @@ fn decode_entity(input: &str) -> Option<(char, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feed_retains_full_article_bodies_for_each_entry() {
+        let items = parse_feed(r#"<feed>
+            <entry><title>First</title><summary>Short</summary>
+            <content type="html">&lt;p&gt;Full article &amp;amp; details&lt;/p&gt;</content></entry>
+            <entry><title>Second</title><summary><![CDATA[Another article]]></summary></entry>
+        </feed>"#);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].content, "<p>Full article &amp; details</p>");
+        assert_eq!(items[1].content, "Another article");
+    }
 
     #[test]
     fn parses_github_release_feed() {

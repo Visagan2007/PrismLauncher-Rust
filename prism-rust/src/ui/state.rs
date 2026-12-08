@@ -170,6 +170,7 @@ pub(in crate::ui) struct CachedInstanceTraitsEntry {
     pub(in crate::ui) global_data_packs: bool,
     pub(in crate::ui) has_texturepacks_trait: bool,
     pub(in crate::ui) has_no_texturepacks_trait: bool,
+    pub(in crate::ui) unresolved_pack_traits: bool,
 }
 
 #[derive(Clone)]
@@ -667,6 +668,7 @@ pub(super) struct ComponentVersionEntry {
 }
 
 pub(super) enum Event {
+    InstanceListingStamp { directory: PathBuf, result: Result<u64> },
     Versions(Result<Vec<Version>>),
     WorldJoinSupport(String, u64, Result<bool>),
     LoaderVersions(u64, Result<Vec<minecraft::LoaderVersionInfo>>),
@@ -707,7 +709,7 @@ pub(super) enum Event {
     ModpackInstalled(Result<Instance>),
     PackExported(Result<()>),
     InstanceCopied(Result<Instance>),
-    NewsLoaded(Result<Option<crate::news::NewsItem>>),
+    NewsLoaded(Result<Vec<crate::news::NewsItem>>),
     UpdateChecked(Result<Option<crate::services::updater::AvailableUpdate>>),
     UpdateDownloaded(Result<crate::system::self_update::UpdateInstall>),
     JavaTestFinished(u64, bool, String),

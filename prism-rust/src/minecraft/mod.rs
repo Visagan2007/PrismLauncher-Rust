@@ -28,7 +28,7 @@ pub(crate) use custom_commands::LaunchCommands;
 pub(crate) use launch::java_executable_with_path;
 pub(crate) use launch::{
     DEFAULT_JAVA_EXECUTABLE, GameProcessState, download_instance_files_with_progress,
-    launch_with_progress, supports_world_join,
+    launch_with_progress, supports_world_join, validate_launch_profile,
 };
 pub use loaders::{loader_version_details, versions};
 pub(crate) use log_format::LogLevel;

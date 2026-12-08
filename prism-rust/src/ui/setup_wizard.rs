@@ -24,6 +24,8 @@ You can change the Java version in the settings later.\n";
 pub(super) enum WizardPage {
     Language,
     Java,
+    AutoJava,
+    Paste,
     Appearance,
     Account,
 }
@@ -33,6 +35,8 @@ impl WizardPage {
         match self {
             Self::Language => "Language",
             Self::Java => "Java",
+            Self::AutoJava => "Automatic Java downloads",
+            Self::Paste => "Paste Service",
             Self::Appearance => "Appearance",
             Self::Account => "Account",
         }
@@ -44,6 +48,8 @@ impl WizardPage {
             Self::Java => {
                 "Please select how much memory to allocate to instances and if Prism Launcher should manage Java automatically or manually."
             }
+            Self::AutoJava => "Prism Launcher can download the Java version each Minecraft instance needs.",
+            Self::Paste => "The default paste service is now mclo.gs. Choose which service to use for uploads.",
             Self::Appearance => "Select theme and icons to use",
             Self::Account => "You can add a Microsoft or offline account here, or later in Settings.",
         }
@@ -214,6 +220,7 @@ struct OfflineAccountDraft {
     open: bool,
     focus_username: bool,
     username: String,
+    allow_invalid: bool,
 }
 
 #[derive(Default)]
@@ -232,6 +239,9 @@ pub(super) struct SetupWizardState {
     downloader_enabled: bool,
     viewport_configured: bool,
     language_refreshed: bool,
+    enable_automatic_java: bool,
+    keep_legacy_paste: bool,
+    original_legacy_paste: String,
     java: JavaDraft,
     modal: Option<WizardModal>,
     account: OfflineAccountDraft,
@@ -246,6 +256,8 @@ impl SetupWizardState {
         let pages = [
             (trigger.language, WizardPage::Language),
             (trigger.java, WizardPage::Java),
+            (trigger.auto_java, WizardPage::AutoJava),
+            (trigger.paste, WizardPage::Paste),
             (trigger.appearance, WizardPage::Appearance),
             (trigger.account, WizardPage::Account),
         ]
@@ -261,6 +273,9 @@ impl SetupWizardState {
             downloader_enabled,
             viewport_configured: false,
             language_refreshed: false,
+            enable_automatic_java: true,
+            keep_legacy_paste: false,
+            original_legacy_paste: prefs.legacy_pastebin_url.trim().to_owned(),
             java: JavaDraft::new(prefs, downloader_enabled),
             modal: None,
             account: OfflineAccountDraft::default(),
@@ -284,6 +299,42 @@ impl SetupWizardState {
             WizardOutcome::Active
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn setup_migrations_persist_when_later_pages_are_dismissed() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::new(temp.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences = Preferences {
+        setup_completed: true,
+        last_hostname: "fixture".to_owned(),
+        autodetect_java: false,
+        autodownload_java: false,
+        legacy_pastebin_url: "https://paste.example".to_owned(),
+        ..Preferences::default()
+    };
+    let trigger = evaluate_setup_wizard(&launcher.preferences, "fixture", true, true, false, false, |_| true);
+    assert!(!trigger.java && trigger.auto_java && trigger.paste);
+    let mut wizard = SetupWizardState::from_trigger(trigger, &launcher.preferences).unwrap();
+    assert_eq!(wizard.current_page(), WizardPage::AutoJava);
+    launcher.save_setup_migration(&mut wizard, WizardPage::AutoJava)?;
+    assert_eq!(wizard.advance(), WizardOutcome::Active);
+    assert_eq!(wizard.current_page(), WizardPage::Paste);
+    wizard.keep_legacy_paste = true;
+    launcher.save_setup_migration(&mut wizard, WizardPage::Paste)?;
+    assert_eq!(wizard.advance(), WizardOutcome::Active);
+    launcher.setup_wizard = Some(wizard);
+    launcher.finish_setup_wizard(&ctx, false);
+
+    let saved = Preferences::read(temp.path())?;
+    assert!(saved.asked_about_automatic_java && saved.autodetect_java && saved.autodownload_java);
+    assert!(saved.legacy_pastebin_url.is_empty());
+    assert_eq!(saved.pastebin_service, "0x0.st");
+    assert_eq!(saved.pastebin_base_url, "https://paste.example");
+    Ok(())
 }
 
 fn supports_managed_java_downloader() -> bool {
@@ -340,13 +391,46 @@ enum WizardAction {
 }
 
 impl Launcher {
+    fn save_setup_migration(&mut self, wizard: &mut SetupWizardState, page: WizardPage) -> Result<()> {
+        let apply = |prefs: &mut Preferences| match page {
+            WizardPage::AutoJava => {
+                prefs.autodetect_java = wizard.enable_automatic_java;
+                prefs.autodownload_java = wizard.enable_automatic_java;
+                prefs.asked_about_automatic_java = true;
+            }
+            WizardPage::Paste => {
+                prefs.legacy_pastebin_url.clear();
+                let (service, base) = if wizard.keep_legacy_paste {
+                    ("0x0.st", wizard.original_legacy_paste.as_str())
+                } else {
+                    ("mclo.gs", "https://api.mclo.gs")
+                };
+                prefs.pastebin_service = service.to_owned();
+                prefs.pastebin_base_url = base.to_owned();
+            }
+            _ => return,
+        };
+        let mut persisted = wizard.initial_preferences.clone();
+        apply(&mut persisted);
+        persisted.write(&self.store.root)?;
+        apply(&mut self.preferences);
+        wizard.initial_preferences = persisted;
+        Ok(())
+    }
+
     pub(crate) fn init_setup_wizard_for_startup(&mut self, ctx: &Context) {
         let hostname = current_hostname();
+        let appearance_is_valid = self.theme_registry.canonical_id(&self.preferences.theme_name).is_some()
+            && self.artwork.icon_registry.canonical_id(&self.preferences.icon_theme).is_some();
         let trigger = evaluate_setup_wizard(
             &self.preferences,
             &hostname,
             supports_managed_java_downloader(),
-            !self.accounts.is_empty(),
+            self.has_minecraft_owner() || self.accounts.iter().any(|account| {
+                account.account_type == auth::AccountType::Offline && !account.username.trim().is_empty()
+            }),
+            crate::build_config::msa_client_id(Some(&self.preferences.msa_client_id_override)).is_some(),
+            appearance_is_valid,
             is_resolvable_java_path,
         );
         let Some(mut wizard) = SetupWizardState::from_trigger(trigger, &self.preferences) else {
@@ -371,18 +455,20 @@ impl Launcher {
             .icon_registry
             .canonical_id(&self.preferences.icon_theme)
             .is_none();
-        if fresh || theme_invalid || icons_invalid {
+        let choose_theme = theme_invalid || (fresh && self.preferences.theme_name == "System");
+        let choose_icons = icons_invalid || (fresh && self.preferences.icon_theme == super::preferences::DEFAULT_ICON_THEME);
+        if choose_theme || choose_icons {
             let dark = ctx
                 .system_theme()
                 .map_or(ctx.style().visuals.dark_mode, |theme| {
                     theme == egui::Theme::Dark
                 });
             let (theme, theme_name, icons) = default_appearance_for_color_scheme(dark);
-            if fresh || theme_invalid {
+            if choose_theme {
                 self.preferences.theme = theme;
                 self.preferences.theme_name = theme_name.into();
             }
-            if icons_invalid {
+            if choose_icons {
                 self.preferences.icon_theme = icons.into();
             }
             self.apply_theme(ctx);
@@ -415,7 +501,19 @@ impl Launcher {
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(crate::build_config::app_window_title()));
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(620.0, 430.0)));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(800.0, 600.0)));
+        let mut main_window = egui::ViewportBuilder::default().with_inner_size([800.0, 600.0]);
+        if let Some(saved) = self.preferences.native_windows.get("main") {
+            main_window = saved.apply(main_window);
+        }
+        if let Some(size) = main_window.inner_size {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+        if let Some(position) = main_window.position {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+        }
+        if let Some(maximized) = main_window.maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(maximized));
+        }
         ctx.request_repaint();
         if let Some(launch) = self.pending_startup_launch.take() {
             self.dispatch_startup_launch(ctx, launch, false);
@@ -440,6 +538,7 @@ impl Launcher {
         if !wizard.viewport_configured {
             self.apply_wizard_appearance_defaults(ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(WIZARD_TITLE.into()));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
                 WIZARD_MIN_SIZE,
             )));
@@ -535,6 +634,14 @@ impl Launcher {
                                 WizardPage::Java => {
                                     self.render_wizard_java_page(ui, &mut wizard, height)
                                 }
+                                WizardPage::AutoJava => {
+                                    ui.radio_value(&mut wizard.enable_automatic_java, true, "Enable Auto-Download");
+                                    ui.radio_value(&mut wizard.enable_automatic_java, false, "Disable Auto-Download");
+                                }
+                                WizardPage::Paste => {
+                                    ui.radio_value(&mut wizard.keep_legacy_paste, false, "Use new default service");
+                                    ui.radio_value(&mut wizard.keep_legacy_paste, true, "Keep previous settings");
+                                }
                                 WizardPage::Appearance => {
                                     self.render_theme_and_icon_selectors(ui);
                                     self.render_wizard_appearance_preview(ui);
@@ -552,6 +659,15 @@ impl Launcher {
 
         let outcome = match action {
             _ if account_added => wizard.advance(),
+            WizardAction::Next if matches!(page, WizardPage::AutoJava | WizardPage::Paste) => {
+                match self.save_setup_migration(&mut wizard, page) {
+                    Ok(()) => wizard.advance(),
+                    Err(error) => {
+                        self.show_error(error.context("Save Quick Setup migration"));
+                        WizardOutcome::Active
+                    }
+                }
+            }
             WizardAction::Next
                 if page != WizardPage::Java
                     || Self::validate_wizard_java_page(&mut wizard, &mut self.preferences) =>
@@ -753,6 +869,7 @@ impl Launcher {
         }
 
         let (add, cancel) = settings_group_box(ui, "Add Offline Account", |ui| {
+            ui.checkbox(&mut draft.allow_invalid, "Allow invalid usernames");
             let by_enter = ui
                 .horizontal(|ui| {
                     ui.label("Username:");
@@ -769,7 +886,7 @@ impl Launcher {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let cancel = ui.button("Cancel").clicked();
                 let add = ui
-                    .add_enabled(!draft.username.trim().is_empty(), egui::Button::new("Add"))
+                    .add_enabled(auth::valid_demo_name(draft.username.trim(), draft.allow_invalid), egui::Button::new("Add"))
                     .clicked();
                 (add || by_enter, cancel)
             })
@@ -777,11 +894,11 @@ impl Launcher {
         });
         if cancel {
             *draft = OfflineAccountDraft::default();
-        } else if add && !draft.username.trim().is_empty() {
+        } else if add && auth::valid_demo_name(draft.username.trim(), draft.allow_invalid) {
             match auth::add_offline(&self.store.root, &draft.username) {
                 Ok(account) => {
-                    self.preferences.active_account = account.uuid;
                     self.load_accounts();
+                    self.set_active_account(account.uuid);
                     *draft = OfflineAccountDraft::default();
                     return true;
                 }
@@ -1218,6 +1335,7 @@ mod tests {
                 java: true,
                 appearance: true,
                 account: true,
+                ..Default::default()
             },
             &prefs,
         )

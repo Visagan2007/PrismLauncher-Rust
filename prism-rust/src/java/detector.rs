@@ -13,8 +13,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 
 use crate::java_version::JavaVersion;
+
+#[cfg(windows)]
+mod windows_registry;
 
 pub(crate) const AMBIENT_JAVA_ENVIRONMENT_VARIABLES: &[&str] = &[
     "JAVA_ARGS",
@@ -48,11 +53,29 @@ pub(crate) fn discover_java_runtimes(
     for root in system_installation_roots() {
         collect_installation_root(&root, &mut candidates, cancelled);
     }
+    #[cfg(windows)]
+    windows_registry::collect_installations(&mut candidates, cancelled);
+    #[cfg(windows)]
+    for (variable, suffix) in [
+        ("APPDATA", ".minecraft/runtime"),
+        ("LOCALAPPDATA", "Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime"),
+    ] {
+        if let Some(directory) = env::var_os(variable).filter(|path| !path.is_empty()) {
+            collect_bundled_runtimes(&PathBuf::from(directory).join(suffix), 4, &mut candidates, cancelled);
+        }
+    }
+    #[cfg(unix)]
+    collect_unix_installations(&mut candidates, cancelled);
     collect_installation_root(managed_root, &mut candidates, cancelled);
     if !cancelled.load(Ordering::Relaxed)
         && let Some(home) = env::var_os("JAVA_HOME").filter(|home| !home.is_empty())
     {
         collect_installation(&PathBuf::from(home), &mut candidates);
+    }
+    for variable in ["PRISM_JAVA_PATHS", "PRISMLAUNCHER_JAVA_PATHS"] {
+        if let Some(paths) = env::var_os(variable) {
+            collect_explicit_java_paths(&paths, &mut candidates, cancelled);
+        }
     }
     if let Some(path) = env::var_os("PATH") {
         for directory in
@@ -65,6 +88,103 @@ pub(crate) fn discover_java_runtimes(
         }
     }
     verify_candidates(candidates, cancelled, query_runtime)
+}
+
+fn collect_explicit_java_paths(paths: &std::ffi::OsStr, candidates: &mut Vec<PathBuf>, cancelled: &AtomicBool) {
+    for path in env::split_paths(paths).filter(|path| !path.as_os_str().is_empty()) {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        if path.is_file() {
+            candidates.push(path);
+        } else if path.is_dir() {
+            collect_installation(&path, candidates);
+        }
+    }
+}
+
+#[cfg(any(windows, unix))]
+fn collect_bundled_runtimes(
+    root: &Path,
+    depth: usize,
+    candidates: &mut Vec<PathBuf>,
+    cancelled: &AtomicBool,
+) {
+    if cancelled.load(Ordering::Relaxed) {
+        return;
+    }
+    let initial = candidates.len();
+    collect_executables(&root.join("bin"), candidates);
+    if candidates.len() != initial || depth == 0 {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())) {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            collect_bundled_runtimes(&entry.path(), depth - 1, candidates, cancelled);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn collect_unix_installations(candidates: &mut Vec<PathBuf>, cancelled: &AtomicBool) {
+    let home = env::var_os("HOME").filter(|path| !path.is_empty()).map(PathBuf::from);
+    for (var, default, subdirectory) in [
+        ("SDKMAN_DIR", ".sdkman", "candidates/java"),
+        ("ASDF_DATA_DIR", ".asdf", "installs/java"),
+        ("GRADLE_USER_HOME", ".gradle", "jdks"),
+    ] {
+        let root = env::var_os(var).filter(|path| !path.is_empty()).map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|home| home.join(default)));
+        if let Some(root) = root {
+            collect_installation_root(&root.join(subdirectory), candidates, cancelled);
+        }
+    }
+    if let Some(home) = home {
+        collect_installation_root(&home.join(".jdks"), candidates, cancelled);
+        let bundle = if cfg!(target_os = "macos") {
+            "Library/Application Support/minecraft/runtime"
+        } else {
+            ".minecraft/runtime"
+        };
+        collect_bundled_runtimes(&home.join(bundle), 5, candidates, cancelled);
+    }
+    #[cfg(target_os = "macos")]
+    for location in [
+        "/Applications/Xcode.app/Contents/Applications/Application Loader.app/Contents/MacOS/itms/java",
+        "/Library/Internet Plug-Ins/JavaAppletPlugin.plugin",
+        "/System/Library/Frameworks/JavaVM.framework/Versions/Current/Commands",
+    ] {
+        if !cancelled.load(Ordering::Relaxed) {
+            collect_installation(Path::new(location), candidates);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(snap) = env::var_os("SNAP").filter(|path| !path.is_empty()) {
+            for root in system_installation_roots() {
+                if let Ok(relative) = root.strip_prefix("/") {
+                    collect_installation_root(&PathBuf::from(&snap).join(relative), candidates, cancelled);
+                }
+            }
+        }
+        for root in ["/usr/lib64", "/usr/lib", "/opt"] {
+            if let Ok(entries) = fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    if cancelled.load(Ordering::Relaxed) { return; }
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with("openjdk-") || name.starts_with("openj9-")
+                        || (root == "/usr/lib" && (name == "java" || name.starts_with("java-")))
+                    {
+                        collect_installation(&entry.path(), candidates);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn system_installation_roots() -> Vec<PathBuf> {
@@ -107,7 +227,7 @@ fn system_installation_roots() -> Vec<PathBuf> {
         }
         roots
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
         [
             "/usr/lib/jvm",
@@ -116,9 +236,15 @@ fn system_installation_roots() -> Vec<PathBuf> {
             "/usr/java",
             "/opt/jdk",
             "/opt/jdks",
+            "/opt/ibm",
+            "/app/jdk",
         ]
         .map(PathBuf::from)
         .into()
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        vec![PathBuf::from("/usr/local")]
     }
     #[cfg(not(any(windows, unix)))]
     Vec::new()
@@ -248,6 +374,15 @@ pub(crate) fn launch_java_properties(
     executable: &Path,
     cancelled: &AtomicBool,
 ) -> Result<JavaProperties> {
+    launch_java_properties_cached(executable, cancelled, None)
+}
+
+pub(crate) fn launch_java_properties_cached(
+    executable: &Path,
+    cancelled: &AtomicBool,
+    cache_dir: Option<&Path>,
+) -> Result<JavaProperties> {
+    check_probe_cancelled(Some(cancelled))?;
     #[cfg(windows)]
     let console = if executable.components().count() == 1
         && !executable.is_file()
@@ -265,7 +400,55 @@ pub(crate) fn launch_java_properties(
     };
     #[cfg(windows)]
     let executable = console.as_path();
-    probe(executable, &[], Some(cancelled))
+    let run_probe = || probe(executable, &[], Some(cancelled));
+    if let Some(cache_dir) = cache_dir {
+        cached_java_probe(cache_dir, executable, run_probe)
+    } else {
+        run_probe()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct JavaProbeCacheEntry {
+    modified: std::time::SystemTime,
+    size: u64,
+    properties: JavaProperties,
+}
+
+fn cached_java_probe(
+    cache_dir: &Path,
+    executable: &Path,
+    run_probe: impl FnOnce() -> Result<JavaProperties>,
+) -> Result<JavaProperties> {
+    let stamp = |path: &Path| {
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    };
+    let Some((path, modified, size)) = executable.canonicalize().ok().and_then(|path| {
+        let (modified, size) = stamp(&path)?;
+        Some((path, modified, size))
+    }) else {
+        return run_probe();
+    };
+    let digest = Sha1::digest(path.as_os_str().as_encoded_bytes());
+    let cache_path = cache_dir.join(format!("probe-{digest:x}.json"));
+    if let Ok(file) = fs::File::open(&cache_path)
+        && let Ok(entry) = serde_json::from_reader::<_, JavaProbeCacheEntry>(file.take(64 * 1024))
+        && (entry.modified, entry.size) == (modified, size)
+    {
+        return Ok(entry.properties);
+    }
+    let properties = run_probe()?;
+    if stamp(&path) == Some((modified, size))
+        && fs::create_dir_all(cache_dir).is_ok()
+        && let Ok(mut staged) = tempfile::NamedTempFile::new_in(cache_dir)
+        && serde_json::to_writer(&mut staged, &JavaProbeCacheEntry {
+            modified, size, properties: properties.clone(),
+        }).is_ok()
+    {
+        let _ = staged.persist(cache_path);
+    }
+    Ok(properties)
 }
 
 fn check_settings(
@@ -490,6 +673,7 @@ fn console_executable(executable: PathBuf) -> PathBuf {
         .unwrap_or(executable)
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct JavaProperties {
     pub(crate) version: String,
     pub(crate) vendor: String,
@@ -681,6 +865,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_probe_cache_reuses_unmodified_runtime_and_refreshes_replaced_binary() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let executable = root.path().join("fixture-java");
+        let cache = root.path().join("cache");
+        fs::write(&executable, b"old runtime")?;
+        let properties = |version: &str| JavaProperties {
+            version: version.into(),
+            vendor: "Fixture".into(),
+            arch: "x86_64".into(),
+            bits: Some(64),
+            os_version: String::new(),
+            major_version: 21,
+        };
+        cached_java_probe(&cache, &executable, || Ok(properties("21.0.1")))?;
+        let existing = cached_java_probe(&cache, &executable, || panic!("reuse persisted cache"))?;
+        assert_eq!(existing.version, "21.0.1");
+        fs::write(&executable, b"replacement runtime")?;
+        let replacement = cached_java_probe(&cache, &executable, || Ok(properties("21.0.2")))?;
+        assert_eq!(replacement.version, "21.0.2");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working Java installation on PATH"]
+    fn installed_java_is_detected_and_tested_with_launcher_arguments() -> Result<()> {
+        let executable = test_executable("java")?;
+        let runtime = query_java_runtime(&executable)?;
+        assert!(runtime.major_version > 0);
+        let result = test_java_settings(
+            executable.to_str().context("Java path is not Unicode")?,
+            Some(128), Some(256), "-Dprism.java.test=true",
+        )?;
+        assert!(result.contains(&runtime.version));
+        assert!(result.contains(&runtime.vendor));
+        Ok(())
+    }
+
+    #[test]
     fn probe_java_runtime_classifies_missing_and_invalid_executables() -> Result<()> {
         let root = tempfile::tempdir()?;
         let missing = root.path().join("missing-java");
@@ -791,6 +1013,25 @@ mod tests {
         assert_eq!(runtimes[0].major_version, 21);
         assert_eq!(runtimes[1].path, legacy.canonicalize()?);
         assert_eq!(runtimes[1].major_version, 8);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discovers_bundled_and_explicit_windows_java_paths() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bundle = fixture_executable(&root.path().join("runtime/component/windows-x64/component/bin"), "21.0.5")?;
+        let explicit = fixture_executable(&root.path().join("User Java/bin"), "17.0.8")?;
+        let cancelled = AtomicBool::new(false);
+        let mut candidates = Vec::new();
+        collect_bundled_runtimes(&root.path().join("runtime"), 4, &mut candidates, &cancelled);
+        assert_eq!(candidates, [bundle.clone()]);
+        let paths = env::join_paths([root.path().join("User Java"), explicit.clone()])?;
+        collect_explicit_java_paths(&paths, &mut candidates, &cancelled);
+        let runtimes = verify_candidates(candidates, &cancelled, fixture_runtime);
+        assert_eq!(runtimes.len(), 2);
+        assert_eq!(runtimes[0].path, bundle.canonicalize()?);
+        assert_eq!(runtimes[1].path, explicit.canonicalize()?);
         Ok(())
     }
 

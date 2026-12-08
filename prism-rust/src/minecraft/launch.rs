@@ -14,11 +14,12 @@ use anyhow::{Context, Result, bail, ensure};
 use tempfile::{NamedTempFile, TempDir};
 
 use crate::forge::{prepare_forge_with_progress, prepare_legacy_fml_with_progress};
+use crate::instances::resources::ResourceKind;
 use crate::instances::{
     Instance, components::patch_jvm_agent_args, is_local_jar_mod, merge_local_jar_mods,
     resolve_jar_mods,
 };
-use crate::java_detector::{JavaRuntime, discover_java_runtimes, launch_java_properties};
+use crate::java_detector::{JavaRuntime, discover_java_runtimes, launch_java_properties_cached};
 use crate::system::progress::TaskProgress;
 
 use super::assets_libs::{
@@ -409,8 +410,12 @@ pub(super) fn launch(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum GameProcessState {
     Preparing(String),
+    AutomaticJavaSelected { path: PathBuf, previous_override: Option<String> },
     Started,
-    Exited { success: bool },
+    Exited { code: i32 },
+    Crashed,
+    Aborted,
+    FailedToStart,
 }
 
 #[cfg(test)]
@@ -518,12 +523,6 @@ pub(super) fn launch_with_java_discovery(
     fs::create_dir_all(&game_dir).context("Create Minecraft folder")?;
     let game_dir = strip_windows_verbatim(game_dir.canonicalize().context("Open Minecraft folder")?);
     let _ = fs::create_dir_all(game_dir.join("server-resource-packs"));
-    let target = settings
-        .target
-        .as_ref()
-        .filter(|_| !settings.demo || instance.version != "1.5.2")
-        .map(|target| resolve_launch_target(target, cancelled, &notify, server_lookup::lookup))
-        .transpose()?;
     let configured_path = Path::new(settings.java.trim());
     let preload_java = strip_windows_verbatim(
         java_executable(&settings.java).unwrap_or_else(|_| configured_path.to_owned()),
@@ -533,6 +532,40 @@ pub(super) fn launch_with_java_discovery(
     let log = NamedTempFile::new_in(&instance_dir)?
         .persist(instance_dir.join("prism-rust-launch.log"))
         .context("Create launch log")?;
+    let diagnostic = |text: &str| -> Result<()> {
+        let text = redactor.redact(text);
+        writeln!(&log, "{text}").context("Write launch diagnostics")?;
+        for line in text.lines() {
+            emit(line.to_owned());
+        }
+        Ok(())
+    };
+    let mode = if settings.demo { "demo" } else if session.is_online() { "online" } else { "offline" };
+    diagnostic(&format!(
+        "{} version: {} ({})\n\nLaunched instance in {mode} mode\n",
+        crate::build_config::APP_DISPLAY_NAME, crate::build_config::APP_VERSION, env!("PRISM_BUILD_TARGET"),
+    ))?;
+    if let Some(warning) = &settings.low_memory_diagnostic {
+        diagnostic(warning)?;
+    }
+    if mode == "online" {
+        const HOSTS: &[&str] = &["login.microsoftonline.com", "session.minecraft.net", "textures.minecraft.net", "api.mojang.com"];
+        let addresses = server_lookup::diagnostic_addresses(HOSTS, cancelled).unwrap_or_default();
+        check_cancelled(cancelled)?;
+        for (index, host) in HOSTS.iter().enumerate() {
+            let addresses = addresses.get(index).filter(|addresses| !addresses.is_empty())
+                .map(|addresses| addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
+                .unwrap_or_else(|| "N/A".into());
+            diagnostic(&format!("{host} resolves to:\n  {addresses}\n"))?;
+        }
+    }
+    diagnostic(&format!("Minecraft folder is:\n  {}\n", game_dir.display()))?;
+    let target = settings
+        .target
+        .as_ref()
+        .filter(|_| !settings.demo || instance.version != "1.5.2")
+        .map(|target| resolve_launch_target(target, cancelled, &diagnostic, server_lookup::lookup))
+        .transpose()?;
     let preparing = |message: String| {
         let message = redactor.redact(&message);
         game_state(GameProcessState::Preparing(message.clone()));
@@ -571,7 +604,7 @@ pub(super) fn launch_with_java_discovery(
         let natives = TempDir::new_in(&instance_dir).context("Create native library directory")?;
         let natives_dir = strip_windows_verbatim(natives.path().to_path_buf());
         // The parsed metadata and argument tables are dropped before the game starts.
-        let (command, java, _skin_server) = {
+        let (command, java, _skin_server, java_major) = {
             let client = download_client()?;
 
             preparing(format!("Reading Minecraft {} metadata…", instance.version));
@@ -586,10 +619,8 @@ pub(super) fn launch_with_java_discovery(
                 required_java,
                 &components.patch_overrides.compatible_java_majors,
             );
-            let java_component = details
-                .java_version
-                .as_ref()
-                .and_then(|v| v.component.as_deref());
+            let java_component = components.patch_overrides.compatible_java_name.as_deref()
+                .or_else(|| details.java_version.as_ref().and_then(|v| v.component.as_deref()));
             let configured_java = match java_executable(&settings.java) {
                 Ok(java) => java,
                 Err(_) if settings.java_search_root.is_some()
@@ -604,6 +635,9 @@ pub(super) fn launch_with_java_discovery(
                 platform,
                 major_version,
                 bits,
+                version,
+                vendor,
+                automatic,
             } = select_launch_java_with(
                 JavaSelection {
                     configured: &configured_java,
@@ -629,9 +663,21 @@ pub(super) fn launch_with_java_discovery(
                         progress,
                     )
                 },
-                inspect_java,
+                |java, required, cancelled| {
+                    inspect_java(java, required, cancelled, Some(&root.join("cache/java")))
+                },
             )?;
             let java = strip_windows_verbatim(java);
+            if automatic {
+                game_state(GameProcessState::AutomaticJavaSelected {
+                    path: java.clone(),
+                    previous_override: settings.instance_java_override.then(|| settings.java.clone()),
+                });
+            }
+            diagnostic(&format!(
+                "Java path is:\n  {}\n\nJava is version {version}, using {} architecture, from {vendor}\n",
+                java.display(), platform.arch,
+            ))?;
             let configured_java_clean = strip_windows_verbatim(configured_java);
             if java != configured_java_clean {
                 let message = format!("Using detected Java {major_version} at {}", java.display());
@@ -704,6 +750,12 @@ pub(super) fn launch_with_java_discovery(
                 jar_mods.insert(0, prepared.jar_mod);
             }
             let has_jar_mods = !jar_mods.is_empty();
+            if has_jar_mods {
+                diagnostic(&format!(
+                    "Jar Mods:\n{}\n",
+                    jar_mods.iter().map(|path| format!("  {}", path.display())).collect::<Vec<_>>().join("\n"),
+                ))?;
+            }
             let client_jar = if jar_mods.is_empty() {
                 base_jar
             } else {
@@ -812,9 +864,9 @@ pub(super) fn launch_with_java_discovery(
                 asset_progress(&preparing),
                 progress,
             )?;
-            let classpath =
-                std::env::join_paths(classpath).context("Build Minecraft classpath")?;
-            let classpath = classpath.to_string_lossy();
+            let classpath_arg =
+                std::env::join_paths(&classpath).context("Build Minecraft classpath")?;
+            let classpath_arg = classpath_arg.to_string_lossy();
             let game_assets = virtual_assets
                 .as_deref()
                 .unwrap_or(&assets)
@@ -841,7 +893,7 @@ pub(super) fn launch_with_java_discovery(
                 ("assets_index_name", details.asset_index.id.as_str()),
                 ("library_directory", libraries_text.as_ref()),
                 ("natives_directory", natives_text.as_ref()),
-                ("classpath", classpath.as_ref()),
+                ("classpath", classpath_arg.as_ref()),
                 ("classpath_separator", separator),
                 ("launcher_name", "prism-rust"),
                 ("launcher_version", env!("CARGO_PKG_VERSION")),
@@ -912,7 +964,7 @@ pub(super) fn launch_with_java_discovery(
             }
             if legacy_applet {
                 game_args = legacy_applet::arguments(
-                    &instance.name,
+                    &format!("{}: {}", crate::build_config::APP_DISPLAY_NAME, instance.name),
                     settings,
                     session,
                     target.as_ref(),
@@ -949,6 +1001,22 @@ pub(super) fn launch_with_java_discovery(
                 &mut jvm_args,
                 &notify,
             );
+            if (legacy_applet || cfg!(target_os = "macos")) && let Some(icon) = &settings.window_icon {
+                let path = natives_dir.join("launcher-instance.png");
+                match icon.save(&path) {
+                    Ok(()) => {
+                        let path = strip_windows_verbatim(path);
+                        if legacy_applet {
+                            jvm_args.push(format!("-Dprismrust.legacy.windowIcon={}", path.display()));
+                        }
+                        #[cfg(target_os = "macos")]
+                        jvm_args.push(format!("-Xdock:icon={}", path.display()));
+                    }
+                    Err(error) => diagnostic(&format!("[WARN] Could not save instance icon: {error}"))?,
+                }
+            }
+            #[cfg(target_os = "macos")]
+            jvm_args.push(format!("-Xdock:name={}: {}", crate::build_config::APP_DISPLAY_NAME, instance.name));
             let skin_server = if !session.is_online()
                 && let Some(launch_skin) = &session.skin
             {
@@ -983,7 +1051,7 @@ pub(super) fn launch_with_java_discovery(
                 &main_class,
                 &game_args,
             );
-            let arguments = configured_jvm_args
+            let jvm_arguments = configured_jvm_args
                 .iter()
                 .cloned()
                 .chain(extra_jvm_args)
@@ -992,6 +1060,55 @@ pub(super) fn launch_with_java_discovery(
                 .map(std::ffi::OsString::from)
                 .chain(loader_jvm)
                 .chain(log_arg.into_iter().map(std::ffi::OsString::from))
+                .collect::<Vec<_>>();
+            diagnostic(&format!("Main class: {main_class}\n"))?;
+            for (kind, label) in [
+                (ResourceKind::Mods, "Mods"),
+                (ResourceKind::CoreMods, "Core Mods"),
+                (ResourceKind::NilMods, "Nilmods"),
+            ] {
+                let mut entries = fs::read_dir(game_dir.join(kind.folder_name()))
+                    .into_iter().flatten().flatten()
+                    .filter_map(|entry| {
+                        let file_name = entry.file_name().into_string().ok()?;
+                        let name = file_name.strip_suffix(".disabled").unwrap_or(&file_name);
+                        let (stem, extension) = name.rsplit_once('.')?;
+                        if !kind.extensions().iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
+                            return None;
+                        }
+                        Some(if name == file_name {
+                            format!("  [✔] {stem}")
+                        } else {
+                            format!("  [✘] {stem} (disabled)")
+                        })
+                    }).collect::<Vec<_>>();
+                entries.sort_unstable();
+                if !entries.is_empty() {
+                    diagnostic(&format!("{label}:\n{}\n", entries.join("\n")))?;
+                }
+            }
+            let native_files = fs::read_dir(&natives_dir)
+                .into_iter().flatten().flatten()
+                .map(|entry| format!("  {}", entry.path().display()))
+                .collect::<std::collections::BTreeSet<_>>();
+            diagnostic(&format!(
+                "Libraries:\n{}\n\nNative libraries:\n{}\n\nNatives path:\n  {}\n",
+                classpath.iter().map(|path| format!("  {}", path.display())).collect::<Vec<_>>().join("\n"),
+                native_files.into_iter().collect::<Vec<_>>().join("\n"),
+                natives_dir.display(),
+            ))?;
+            diagnostic(&format!(
+                "Java Arguments:\n  {}\n\nMinecraft arguments:\n  {}\n",
+                diagnostic_args(jvm_arguments.iter().map(|arg| arg.to_string_lossy())),
+                diagnostic_args(game_args.iter().map(|arg| Cow::Borrowed(arg.as_str()))),
+            ))?;
+            let window_size = if settings.window_maximized {
+                "max (if available)".into()
+            } else {
+                settings.window_size.map_or_else(|| "game default".into(), |(width, height)| format!("{width} x {height}"))
+            };
+            diagnostic(&format!("Window size: {window_size}\n"))?;
+            let arguments = jvm_arguments.into_iter()
                 .chain([std::ffi::OsString::from(main_class)])
                 .chain(game_args.into_iter().map(std::ffi::OsString::from));
             let mut command = game_hook.prepare_game(&effective_wrapper, arguments)?;
@@ -1001,7 +1118,7 @@ pub(super) fn launch_with_java_discovery(
                 .stderr(Stdio::piped());
             preparing(format!("Launching Minecraft {}…", details.id));
             set_phase_status(progress, format!("Launching Minecraft {}...", details.id));
-            (command, java, skin_server)
+            (command, java, skin_server, major_version)
         };
         run_game_with_redactor(
             command,
@@ -1011,6 +1128,7 @@ pub(super) fn launch_with_java_discovery(
             &game_state,
             settings.profiler.as_ref(),
             &redactor,
+            java_major,
         )?;
         drop(_skin_server);
         let game_hook = CommandContext {
@@ -1031,6 +1149,10 @@ pub(super) fn launch_with_java_discovery(
     run_result
 }
 
+pub(crate) fn validate_launch_profile(instance: &Instance) -> Result<()> {
+    launch_components(instance).map(|_| ())
+}
+
 pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents> {
     let pack: Components = read_json_file(&instance.path.join("mmc-pack.json"), METADATA_LIMIT)
         .context("Read instance components")?;
@@ -1038,12 +1160,18 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
     let mut lwjgl2_version = None;
     let mut mappings_present = false;
     let mut jar_mods = Vec::new();
+    let mut minecraft_present = false;
     for component in pack.components {
         if component.disabled {
             continue;
         }
         match component.uid.as_str() {
-            "net.minecraft" | "org.lwjgl3" | "net.minecraft.java" => {}
+            "net.minecraft" => {
+                ensure!(!minecraft_present, "The instance has multiple enabled Minecraft components");
+                ensure!(!instance.version.trim().is_empty(), "Select a Minecraft version in Edit → Version");
+                minecraft_present = true;
+            }
+            "org.lwjgl3" | "net.minecraft.java" => {}
             "org.lwjgl" => lwjgl2_version = component.version,
             "net.fabricmc.intermediary" | "org.quiltmc.hashed" => mappings_present = true,
             uid if is_local_jar_mod(uid) => jar_mods.push(component.uid),
@@ -1064,6 +1192,7 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
             }
         }
     }
+    ensure!(minecraft_present, "Enable a Minecraft component in Edit → Version");
     ensure!(
         !mappings_present || selected.is_some(),
         "The instance needs a mod loader for its mappings"
@@ -1193,10 +1322,13 @@ pub(super) fn graphical_java_executable(executable: PathBuf) -> PathBuf {
 }
 
 pub(super) struct LaunchJava {
+    pub(super) automatic: bool,
     pub(super) executable: PathBuf,
     pub(super) platform: Platform,
     pub(super) major_version: u32,
     pub(super) bits: Option<u8>,
+    pub(super) version: String,
+    pub(super) vendor: String,
 }
 
 #[cfg(test)]
@@ -1220,7 +1352,7 @@ pub(super) fn select_launch_java(
         notify,
         discover,
         install,
-        inspect_java,
+        |java, required, cancelled| inspect_java(java, required, cancelled, None),
     )
 }
 
@@ -1249,24 +1381,25 @@ pub(super) fn select_launch_java_with(
         is_compatible_java(java.major_version, compatible_majors, required)
             || settings.ignore_java_compatibility
     };
-    let checked = inspect(configured, required, cancelled);
-    check_cancelled(cancelled)?;
-    if checked.as_ref().is_ok_and(can_use) {
-        return checked;
+    let automatic_enabled = (settings.autodiscover_java || settings.autodownload_java)
+        && (settings.java_search_root.is_some() || !settings.pinned_java_paths.is_empty());
+    if !automatic_enabled || (settings.instance_java_override && configured.is_file()) {
+        return inspect(configured, required, cancelled);
     }
     for &major in compatible_majors {
-        if let Some(pinned) = settings.pinned_java_paths.get(&major)
-            && let Ok(pinned_exec) = java_executable(pinned)
-        {
-            let inspected = inspect(&pinned_exec, required, cancelled);
-            check_cancelled(cancelled)?;
-            if inspected.as_ref().is_ok_and(can_use) {
-                return inspected;
-            }
+        let Some(pinned) = settings.pinned_java_paths.get(&major) else {
+            continue;
+        };
+        let candidate = java_executable(pinned).and_then(|path| inspect(&path, required, cancelled));
+        check_cancelled(cancelled)?;
+        if let Ok(mut java) = candidate && java.major_version == major && can_use(&java) {
+            java.automatic = true;
+            return Ok(java);
         }
+        notify(format!("The pinned Java {major} runtime is unavailable or incompatible: {pinned}"));
     }
     if let Some(root) = &settings.java_search_root {
-        if settings.autodiscover_java {
+        if settings.autodiscover_java && !settings.autodownload_java {
             notify(format!("Looking for a local Java {required} installation…"));
             let installations = discover(root, cancelled);
             check_cancelled(cancelled)?;
@@ -1276,8 +1409,9 @@ pub(super) fn select_launch_java_with(
                 let executable = graphical_java_executable(runtime.path);
                 let inspected = inspect(&executable, required, cancelled);
                 check_cancelled(cancelled)?;
-                if inspected.as_ref().is_ok_and(can_use) {
-                    return inspected;
+                if let Ok(mut java) = inspected && can_use(&java) {
+                    java.automatic = true;
+                    return Ok(java);
                 }
             }
         }
@@ -1286,16 +1420,17 @@ pub(super) fn select_launch_java_with(
         {
             check_cancelled(cancelled)?;
             let executable = graphical_java_executable(runtime.path);
-            let installed = inspect(&executable, required, cancelled)?;
+            let mut installed = inspect(&executable, required, cancelled)?;
             ensure!(
                 can_use(&installed),
                 "Automatically installed Java {} is incompatible with this instance",
                 installed.major_version
             );
+            installed.automatic = true;
             return Ok(installed);
         }
     }
-    checked
+    inspect(configured, required, cancelled)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1370,14 +1505,15 @@ fn install_launch_java(
     Ok(None)
 }
 
-fn inspect_java(java: &Path, required: u32, cancelled: &AtomicBool) -> Result<LaunchJava> {
-    let properties = launch_java_properties(java, cancelled).with_context(|| {
+fn inspect_java(java: &Path, required: u32, cancelled: &AtomicBool, cache_dir: Option<&Path>) -> Result<LaunchJava> {
+    let properties = launch_java_properties_cached(java, cancelled, cache_dir).with_context(|| {
         format!(
             "Check Java {}. Configure a Java {required} runtime in Settings",
             java.display()
         )
     })?;
     Ok(LaunchJava {
+        automatic: false,
         executable: java.to_path_buf(),
         platform: Platform {
             name: platform_name()?,
@@ -1386,6 +1522,8 @@ fn inspect_java(java: &Path, required: u32, cancelled: &AtomicBool) -> Result<La
         },
         major_version: properties.major_version,
         bits: properties.bits,
+        version: properties.version,
+        vendor: properties.vendor,
     })
 }
 
@@ -1511,7 +1649,7 @@ pub(super) fn server_address(target: &str) -> (&str, u16) {
 pub(super) fn resolve_launch_target<'a>(
     target: &'a LaunchTarget,
     cancelled: &AtomicBool,
-    notify: &impl Fn(String),
+    notify: &impl Fn(&str) -> Result<()>,
     lookup: impl FnOnce(&str, &AtomicBool) -> Result<Option<(String, u16)>>,
 ) -> Result<ResolvedLaunchTarget<'a>> {
     check_cancelled(cancelled)?;
@@ -1524,17 +1662,23 @@ pub(super) fn resolve_launch_target<'a>(
         && !address.is_empty()
         && address.parse::<std::net::IpAddr>().is_err()
     {
-        let result = lookup(&format!("_minecraft._tcp.{address}"), cancelled);
+        let query = format!("_minecraft._tcp.{address}");
+        let result = lookup(&query, cancelled);
         check_cancelled(cancelled)?;
         match result {
             Ok(Some((address, port))) => {
+                notify(&format!("Resolved server address {query} to {address} with port {port}"))?;
                 return Ok(ResolvedLaunchTarget::Server {
                     address: Cow::Owned(address),
                     port,
                 });
             }
-            Ok(None) => {}
-            Err(_) => notify("Server SRV lookup failed. Using the configured address.".into()),
+            Ok(None) => {
+                notify(&format!("Server SRV lookup for {query} returned no usable records. Using {address}:{port}."))?;
+            }
+            Err(error) => {
+                notify(&format!("Server SRV lookup for {query} failed: {error:#}. Using {address}:{port}."))?;
+            }
         }
     }
     Ok(ResolvedLaunchTarget::Server {
@@ -1692,21 +1836,68 @@ pub(super) fn run_game(
         game_state,
         profiler,
         &SessionRedactor::default(),
+        18,
     )
 }
 
+#[cfg(windows)]
+pub(super) fn decode_windows_java_output(bytes: &[u8], code_page: u32) -> Option<String> {
+    use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+    // SAFETY: Windows receives slice lengths and only writes within the output buffer.
+    let len = unsafe { MultiByteToWideChar(code_page, flags, bytes, None) };
+    if len == 0 {
+        return None;
+    }
+    let mut wide = vec![0; len as usize];
+    let written = unsafe { MultiByteToWideChar(code_page, flags, bytes, Some(&mut wide)) };
+    (written > 0).then(|| String::from_utf16_lossy(&wide[..written as usize]))
+}
+
+fn decode_game_output(bytes: &[u8], java_major: u32) -> Cow<'_, str> {
+    #[cfg(windows)]
+    if java_major < 18
+        && let Some(line) = decode_windows_java_output(bytes, windows::Win32::Globalization::CP_ACP)
+    {
+        return Cow::Owned(line);
+    }
+    #[cfg(not(windows))]
+    let _ = java_major;
+    String::from_utf8_lossy(bytes)
+}
+
+fn game_exit_state(status: std::process::ExitStatus) -> GameProcessState {
+    match status.code() {
+        #[cfg(windows)]
+        Some(code) if (0xC000_0000..=0xCFFF_FFFF).contains(&(code as u32)) => GameProcessState::Crashed,
+        Some(code) => GameProcessState::Exited { code },
+        None => GameProcessState::Crashed,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_game_with_redactor(
     mut command: Command,
-    log: File,
+    mut log: File,
     cancelled: &AtomicBool,
     notify: &impl Fn(String),
     game_state: &impl Fn(GameProcessState),
     profiler: Option<&super::profiler::Profiler>,
     redactor: &SessionRedactor,
+    java_major: u32,
 ) -> Result<()> {
     const POLL: Duration = Duration::from_millis(100);
     check_cancelled(cancelled)?;
-    let mut child = ChildGuard(command.spawn().context("Start Minecraft Java process")?);
+    let mut child = ChildGuard(command.spawn().map_err(|error| {
+        game_state(GameProcessState::FailedToStart);
+        error
+    }).context("Start Minecraft Java process")?);
+    let pid = format!("Minecraft process ID: {}", child.0.id());
+    writeln!(log, "{pid}\n").context("Write Minecraft process ID")?;
+    notify(pid);
     if let Some(profiler) = profiler {
         notify(redactor.redact(&profiler.start(child.0.id())?));
     }
@@ -1738,7 +1929,7 @@ pub(super) fn run_game_with_redactor(
         if streams_open {
             match rx.recv_timeout(POLL) {
                 Ok((stream, bytes)) => {
-                    let line = String::from_utf8_lossy(&bytes);
+                    let line = decode_game_output(&bytes, java_major);
                     for item in parsers[stream].push_line(&line) {
                         publish_game_output(item, &mut log, &mut log_error, notify, redactor);
                     }
@@ -1759,9 +1950,7 @@ pub(super) fn run_game_with_redactor(
                 // The game is gone. Its output normally ends with it; if a stray
                 // descendant still holds the pipes, stop waiting after a grace period.
                 let exited = *exited_at.get_or_insert_with(|| {
-                    game_state(GameProcessState::Exited {
-                        success: status.success(),
-                    });
+                    game_state(game_exit_state(status));
                     Instant::now()
                 });
                 if !streams_open || exited.elapsed() >= OUTPUT_DRAIN_GRACE {
@@ -1776,7 +1965,14 @@ pub(super) fn run_game_with_redactor(
     if let Err(err) = log.flush() {
         log_error.get_or_insert(err);
     }
-    let status = status?;
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => {
+            drop(child);
+            game_state(GameProcessState::Aborted);
+            return Err(error);
+        }
+    };
     ensure!(
         status.success(),
         "Minecraft exited with {status}. See the instance launch log"
@@ -1785,6 +1981,29 @@ pub(super) fn run_game_with_redactor(
         return Err(err).context("Write Minecraft launch log");
     }
     Ok(())
+}
+
+fn diagnostic_args<'a>(arguments: impl IntoIterator<Item = Cow<'a, str>>) -> String {
+    let mut redacted = Vec::new();
+    let mut hide_next = false;
+    for argument in arguments {
+        if std::mem::take(&mut hide_next) {
+            redacted.push("<redacted>".to_owned());
+            continue;
+        }
+        let (key, value) = argument.split_once('=').map_or((argument.as_ref(), None), |(key, value)| (key, Some(value)));
+        let sensitive = key.starts_with('-') && {
+            let key = key.to_ascii_lowercase();
+            ["token", "password", "secret", "credential"].iter().any(|field| key.contains(field))
+        };
+        if sensitive && value.is_some() {
+            redacted.push(format!("{key}=<redacted>"));
+        } else {
+            hide_next = sensitive && key.starts_with("--");
+            redacted.push(argument.into_owned());
+        }
+    }
+    redacted.join(" ")
 }
 
 fn publish_game_output(

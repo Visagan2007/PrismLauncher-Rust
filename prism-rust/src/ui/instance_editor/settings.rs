@@ -36,6 +36,7 @@ pub(in crate::ui) struct SettingsPageState {
     loaded_instance_id: Option<String>,
     loaded_instance: Option<Instance>,
     draft: InstanceAllSettings,
+    saved: InstanceAllSettings,
     load_error: Option<String>,
     worlds: Vec<String>,
     is_legacy_mc: bool,
@@ -52,6 +53,13 @@ pub(in crate::ui) struct SettingsPageState {
 }
 
 impl SettingsPageState {
+    pub(in crate::ui) fn instance_moved(&mut self, old_id: &str, instance: &Instance) {
+        if self.loaded_instance_id.as_deref() == Some(old_id) {
+            self.loaded_instance_id = Some(instance.id.clone());
+            self.loaded_instance = Some(instance.clone());
+        }
+    }
+
     fn has_modal(&self) -> bool {
         #[cfg(all(windows, target_arch = "x86_64"))]
         let downloader = self.java_downloader_open;
@@ -78,6 +86,12 @@ impl SettingsPageState {
         self.loaded_instance_id = None;
     }
 
+    pub(in crate::ui) fn automatic_java_changed(&mut self, instance_id: &str) {
+        if self.dirty_since.is_none() && self.loaded_instance_id.as_deref() == Some(instance_id) {
+            self.invalidate();
+        }
+    }
+
     pub(in crate::ui) fn receive_java_test(&mut self, id: u64, ok: bool, message: String) {
         if self.java_test_request == Some(id) {
             self.java_test_request = None;
@@ -88,9 +102,10 @@ impl SettingsPageState {
     pub(in crate::ui) fn flush_pending(&mut self, store: &crate::instances::Store) -> Option<anyhow::Error> {
         self.dirty_since?;
         let inst = self.loaded_instance.as_ref()?;
-        match self.draft.write_to_instance(store, inst) {
+        match self.draft.write_changes_to_instance(&self.saved, store, inst) {
             Ok(()) => {
                 self.dirty_since = None;
+                self.saved.clone_from(&self.draft);
                 None
             }
             Err(error) => {
@@ -120,10 +135,14 @@ impl SettingsPageState {
             Ok(mut loaded) => {
                 // Fill display defaults from global settings when override groups are unchecked,
                 // matching Qt `MinecraftSettingsWidget` & `JavaSettingsWidget`.
-                if !loaded.override_window {
+                let (window_size, lifecycle) = loaded.window_split
+                    .unwrap_or((loaded.override_window, loaded.override_window));
+                if !window_size {
                     loaded.launch_maximized = prefs.start_maximized;
                     loaded.win_width = prefs.window_width;
                     loaded.win_height = prefs.window_height;
+                }
+                if !lifecycle {
                     loaded.close_after_launch = prefs.hide_launcher_on_launch;
                     loaded.quit_after_game_stop = prefs.quit_launcher_on_close;
                 }
@@ -172,11 +191,13 @@ impl SettingsPageState {
                 }
                 self.commands_unapproved = loaded.override_commands
                     && !prefs.instance_commands_allow(&instance.id, &loaded.commands);
+                self.saved.clone_from(&loaded);
                 self.draft = loaded;
                 self.load_error = None;
             }
             Err(err) => {
                 self.draft = InstanceAllSettings::default();
+                self.saved.clone_from(&self.draft);
                 self.load_error = Some(format!("{err:#}"));
             }
         }
@@ -372,6 +393,16 @@ impl Launcher {
                                 c
                             },
                         );
+                        if w_toggled || w_inner {
+                            state.draft.window_split = None;
+                            if !state.draft.override_window {
+                                state.draft.launch_maximized = prefs_snapshot.start_maximized;
+                                state.draft.win_width = prefs_snapshot.window_width;
+                                state.draft.win_height = prefs_snapshot.window_height;
+                                state.draft.close_after_launch = prefs_snapshot.hide_launcher_on_launch;
+                                state.draft.quit_after_game_stop = prefs_snapshot.quit_launcher_on_close;
+                            }
+                        }
                         immediate_save |= w_toggled || w_inner;
 
                         ui.add_space(8.0);
@@ -1249,15 +1280,10 @@ impl Launcher {
                     Err(err) => self.show_error(err),
                 }
             } else if immediate_save {
-                if let Err(err) = self
-                    .editor_page_state
-                    .settings_page
-                    .draft
-                    .write_to_instance(&self.store, instance)
-                {
+                let settings = &mut self.editor_page_state.settings_page;
+                settings.dirty_since = Some(Instant::now());
+                if let Some(err) = settings.flush_pending(&self.store) {
                     self.show_error(err);
-                } else {
-                    self.editor_page_state.settings_page.dirty_since = None;
                 }
             } else if debounced_save {
                 self.editor_page_state.settings_page.dirty_since = Some(Instant::now());

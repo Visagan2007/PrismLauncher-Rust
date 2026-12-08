@@ -481,8 +481,7 @@ impl SkinPreviewRenderer {
         width: usize,
         height: usize,
     ) -> &TextureHandle {
-        let width = width.clamp(32, 512);
-        let height = height.clamp(32, 512);
+        let [width, height] = preview_texture_size(width, height);
         let key = RenderKey {
             skin_rev,
             slim,
@@ -516,6 +515,18 @@ impl SkinPreviewRenderer {
             self.cached_key = Some(key);
         }
         self.texture.as_ref().expect("preview texture loaded")
+    }
+}
+
+fn preview_texture_size(width: usize, height: usize) -> [usize; 2] {
+    const MAX_DIMENSION: usize = 512;
+    let largest = width.max(height);
+    if largest <= MAX_DIMENSION {
+        [width.max(1), height.max(1)]
+    } else {
+        let scale = MAX_DIMENSION as f64 / largest as f64;
+        [(width as f64 * scale).round() as usize, (height as f64 * scale).round() as usize]
+            .map(|dimension| dimension.max(1))
     }
 }
 
@@ -663,6 +674,33 @@ pub(super) fn render_skin_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_texture_preserves_the_native_viewport_aspect_at_high_dpi() {
+        assert_eq!(preview_texture_size(320, 200), [320, 200]);
+        assert_eq!(preview_texture_size(800, 400), [512, 256]);
+        assert_eq!(preview_texture_size(540, 720), [384, 512]);
+        assert_eq!(preview_texture_size(1, 2048), [1, 512]);
+        assert_eq!(preview_texture_size(0, 0), [1, 1]);
+    }
+
+    #[test]
+    fn classic_and_slim_preview_have_distinct_arm_widths() {
+        let mut skin = RgbaImage::new(64, 64);
+        for y in 0..32 {
+            for x in 0..64 {
+                skin.put_pixel(x, y, Rgba([220, 30, 70, 255]));
+            }
+        }
+        let legacy = crate::skins::model::improve_skin(
+            &image::imageops::crop_imm(&skin, 0, 0, 64, 32).to_image(),
+        );
+        assert_eq!(legacy.dimensions(), (64, 64));
+        let classic = render_skin_frame(Some(&legacy), false, None, false, 90.0, 0.0, 48.0, true, 160, 200);
+        let slim = render_skin_frame(Some(&legacy), true, None, false, 90.0, 0.0, 48.0, true, 160, 200);
+        let skin_pixels = |image: &ColorImage| image.pixels.iter().filter(|color| color.r() > 150 && color.g() < 70).count();
+        assert!(skin_pixels(&slim) < skin_pixels(&classic));
+    }
 
     #[test]
     fn renders_distinct_front_cape_and_elytra_pixels() {

@@ -1,5 +1,6 @@
 use super::*;
 
+mod launcher_logs;
 mod log;
 mod notes;
 mod other_logs;
@@ -10,6 +11,7 @@ mod settings;
 mod version;
 mod worlds;
 
+pub(super) use launcher_logs::LauncherLogsDraft;
 pub(super) use settings::{available_memory_mib, total_memory_mib};
 
 #[derive(Default)]
@@ -81,6 +83,7 @@ struct InstancePageTraits {
     global_data_packs: bool,
     has_texturepacks_trait: bool,
     has_no_texturepacks_trait: bool,
+    unresolved_pack_traits: bool,
 }
 
 impl InstancePageTraits {
@@ -103,6 +106,7 @@ impl InstancePageTraits {
                 global_data_packs: cached.global_data_packs,
                 has_texturepacks_trait: cached.has_texturepacks_trait,
                 has_no_texturepacks_trait: cached.has_no_texturepacks_trait,
+                unresolved_pack_traits: cached.unresolved_pack_traits,
             };
         }
         let inspected = Self::inspect(instance);
@@ -116,6 +120,7 @@ impl InstancePageTraits {
             global_data_packs: inspected.global_data_packs,
             has_texturepacks_trait: inspected.has_texturepacks_trait,
             has_no_texturepacks_trait: inspected.has_no_texturepacks_trait,
+            unresolved_pack_traits: inspected.unresolved_pack_traits,
         });
         inspected
     }
@@ -125,6 +130,8 @@ impl InstancePageTraits {
         let mut mc_pre_1_6 = false;
         let mut has_texturepacks_trait = false;
         let mut has_no_texturepacks_trait = false;
+        let mut unresolved_pack_traits = false;
+        let mut minecraft_traits_resolved = false;
         let patches_dir = instance.path.join("patches");
         if let Ok(raw) = fs::read_to_string(instance.path.join("mmc-pack.json"))
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
@@ -134,16 +141,18 @@ impl InstancePageTraits {
                 let Some(uid) = comp["uid"].as_str() else {
                     continue;
                 };
-                has_forge |= uid == "net.minecraftforge";
                 if comp["disabled"].as_bool() == Some(true) {
                     continue;
                 }
+                has_forge |= uid == "net.minecraftforge";
+                let version = comp["version"].as_str().or_else(|| comp["cachedVersion"].as_str()).unwrap_or_default();
                 let patch = crate::instances::components::read_component_patch(&patches_dir, uid);
+                let cached_traits = (patch.is_none() && comp["cachedTraits"]["version"].as_str() == Some(version))
+                    .then(|| comp["cachedTraits"]["values"].as_array()).flatten();
+                unresolved_pack_traits |= cached_traits.is_none() && !version.is_empty() && patch.is_none();
                 if uid == "net.minecraft" {
-                    let version = comp["version"]
-                        .as_str()
-                        .or_else(|| comp["cachedVersion"].as_str())
-                        .unwrap_or_default();
+                    minecraft_traits_resolved = cached_traits.is_some()
+                        || patch.as_ref().is_some_and(|value| value["+traits"].as_array().is_some());
                     let release = patch
                         .as_ref()
                         .and_then(|patch| patch["releaseTime"].as_str())
@@ -153,6 +162,10 @@ impl InstancePageTraits {
                         || is_legacy_pre_1_6_mc(version),
                         |release| release.timestamp() < 1_372_165_736,
                     );
+                }
+                for name in cached_traits.into_iter().flatten().filter_map(serde_json::Value::as_str) {
+                    has_texturepacks_trait |= name == "texturepacks";
+                    has_no_texturepacks_trait |= name == "no-texturepacks";
                 }
                 for source in std::iter::once(comp).chain(patch.as_ref()) {
                     if let Some(traits) = source["+traits"].as_array() {
@@ -164,7 +177,7 @@ impl InstancePageTraits {
                 }
             }
         }
-        has_texturepacks_trait |= mc_pre_1_6;
+        has_texturepacks_trait |= mc_pre_1_6 && !minecraft_traits_resolved;
         let global_data_packs =
             crate::instances::config_overrides::InstanceAllSettings::read_from_instance(instance)
                 .is_ok_and(|settings| settings.global_datapacks_enabled);
@@ -177,6 +190,7 @@ impl InstancePageTraits {
             global_data_packs,
             has_texturepacks_trait,
             has_no_texturepacks_trait,
+            unresolved_pack_traits,
         }
     }
 }
@@ -246,13 +260,14 @@ impl EditPage {
             },
             EditPage::Mods => "loadermods",
             EditPage::CoreMods | EditPage::NilMods => "coremods",
-            EditPage::ResourcePacks | EditPage::DataPacks | EditPage::TexturePacks => "resourcepacks",
+            EditPage::ResourcePacks | EditPage::TexturePacks => "resourcepacks",
+            EditPage::DataPacks => "datapacks",
             EditPage::ShaderPacks => "shaderpacks",
             EditPage::Notes => "notes",
             EditPage::Worlds => "worlds",
             EditPage::Servers => "server",
             EditPage::Screenshots => "screenshots",
-            EditPage::Settings => "settings",
+            EditPage::Settings => "instance-settings",
         }
     }
 
@@ -357,6 +372,12 @@ impl Launcher {
         }
         self.editor_page_state.was_running = running;
         let traits = InstancePageTraits::inspect_cached(instance, &mut self.editor_tab_caches);
+        if !cfg!(test) && traits.unresolved_pack_traits
+            && self.editor_page_state.version_page.deps_sync_attempted.as_deref() != Some(&instance.path)
+            && !ui.is_sizing_pass()
+        {
+            self.spawn_deps_sync(ui.ctx(), instance, false);
+        }
         let has_managed = self.managed_pack.is_some();
         if !page.should_display(&traits, has_managed) {
             *page = EditPage::Log;
@@ -409,15 +430,44 @@ impl Launcher {
                             .max_height((container_height - 8.0).max(356.0))
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                for section in EditPage::ALL {
-                                    if !section.should_display(&traits, has_managed) {
-                                        continue;
-                                    }
+                                let visible: Vec<_> = EditPage::ALL.into_iter()
+                                    .filter(|section| section.should_display(&traits, has_managed))
+                                    .collect();
+                                let mut requested = None;
+                                for (index, &section) in visible.iter().enumerate() {
                                     let is_selected = *page == section;
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        vec2(PAGE_LIST_WIDTH - 2.0, PAGE_ROW_HEIGHT),
-                                        Sense::click(),
-                                    );
+                                    let (_, rect) = ui.allocate_space(vec2(PAGE_LIST_WIDTH - 2.0, PAGE_ROW_HEIGHT));
+                                    let id = ui.make_persistent_id(("editor-page", section as usize));
+                                    let resp = ui.interact(rect, id, Sense::click());
+                                    let label = section.display_name(self.managed_pack.as_ref());
+                                    resp.widget_info(|| egui::WidgetInfo::selected(
+                                        egui::WidgetType::SelectableLabel, true, is_selected, label,
+                                    ));
+                                    if resp.clicked() {
+                                        resp.request_focus();
+                                        requested = Some(section);
+                                    }
+                                    if resp.has_focus() && !ui.ctx().memory(|memory| memory.any_popup_open()) {
+                                        let next = ui.input_mut(|input| {
+                                            let key = |input: &mut egui::InputState, key| {
+                                                input.consume_key(egui::Modifiers::NONE, key)
+                                            };
+                                            if key(input, egui::Key::ArrowUp) {
+                                                Some(index.saturating_sub(1))
+                                            } else if key(input, egui::Key::ArrowDown) {
+                                                Some((index + 1).min(visible.len() - 1))
+                                            } else if key(input, egui::Key::Home) {
+                                                Some(0)
+                                            } else if key(input, egui::Key::End) {
+                                                Some(visible.len() - 1)
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                        if let Some(next) = next {
+                                            requested = Some(visible[next]);
+                                        }
+                                    }
                                     let pill = rect.shrink2(vec2(5.0, 2.0));
                                     let painter = ui.painter().with_clip_rect(rect);
                                     if win11_sidebar {
@@ -497,12 +547,21 @@ impl Launcher {
                                         FontId::proportional(12.5),
                                         text_color,
                                     );
-                                    if resp.clicked() && *page != section
-                                        && (!notes.dirty() || self.save_notes(instance, notes))
-                                        && self.save_edit_page_settings()
-                                    {
-                                        *page = section;
+                                    if resp.has_focus() {
+                                        painter.rect_stroke(pill, 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+                                        if resp.gained_focus() {
+                                            resp.scroll_to_me(None);
+                                        }
                                     }
+                                }
+                                if let Some(section) = requested
+                                    && *page != section
+                                    && (!notes.dirty() || self.save_notes(instance, notes))
+                                    && self.save_edit_page_settings()
+                                {
+                                    *page = section;
+                                    let id = ui.make_persistent_id(("editor-page", section as usize));
+                                    ui.memory_mut(|memory| memory.request_focus(id));
                                 }
                             });
                     },
@@ -684,13 +743,11 @@ impl Launcher {
                             ui.set_max_width(content_w);
                             ui.spacing_mut().button_padding = vec2(10.0, 3.0);
                             ui.spacing_mut().interact_size.y = 24.0;
-                            if ui.add(egui::Button::new("Help").min_size(vec2(75.0, 24.0))).clicked() {
-                                let slug = page.help_page(self.managed_pack.as_ref());
-                                if !slug.is_empty() {
-                                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
-                                        "https://prismlauncher.org/wiki/help-pages/{slug}"
-                                    )));
-                                }
+                            let slug = page.help_page(self.managed_pack.as_ref());
+                            if ui.add_enabled(!slug.is_empty(), egui::Button::new("Help").min_size(vec2(75.0, 24.0))).clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                                    "https://prismlauncher.org/wiki/help-pages/{slug}"
+                                )));
                             }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -730,7 +787,8 @@ impl Launcher {
                                     "instance_window_launch",
                                     "Launch",
                                     vec2(80.0, 24.0),
-                                    self.launcher_cancel.is_none(),
+                                    self.launcher_cancel.is_none() && !instance.version.is_empty()
+                                        && !self.instance_downloads.contains(&instance.id),
                                     true,
                                     |ui| {
                                         if !notes.dirty() || self.save_notes(instance, notes) {
@@ -1062,6 +1120,32 @@ mod edit_instance_shell_tests {
     }
 
     #[test]
+    fn refreshed_remote_pack_traits_only_apply_to_the_matching_enabled_component() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let instance = store.create("Remote traits", "", "1.21.1", "grass")?;
+        let path = instance.path.join("mmc-pack.json");
+        let mut caches = state::EditorTabCaches::default();
+        for (index, (version, disabled, expected)) in [
+            ("1.21.1", false, true), ("1.21.2", false, false), ("1.21.1", true, false),
+        ].into_iter().enumerate() {
+            fs::write(&path, serde_json::to_vec(&serde_json::json!({
+                "components": [{
+                    "uid": "net.minecraft", "version": version, "disabled": disabled,
+                    "cachedTraits": {"version": "1.21.1", "values": ["texturepacks"]}
+                }]
+            }))?)?;
+            fs::OpenOptions::new().write(true).open(&path)?.set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + index as u64),
+            )?;
+            let traits = InstancePageTraits::inspect_cached(&instance, &mut caches);
+            assert_eq!(EditPage::TexturePacks.should_display(&traits, false), expected);
+            assert_eq!(EditPage::ResourcePacks.should_display(&traits, false), !expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn texture_pack_visibility_includes_traits_from_enabled_custom_components() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Store::new(directory.path().to_owned())?;
@@ -1184,6 +1268,8 @@ mod edit_instance_shell_tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("Hello compressed log"));
         assert!(lines[1].contains("Watch out"));
+        fs::write(&gz_path, b"invalid gzip data").unwrap();
+        assert!(other_logs::read_other_log_file(&gz_path).is_err());
 
         let plain_path = dir.path().join("debug.log");
         fs::write(&plain_path, b"one\n\ntwo\n").unwrap();

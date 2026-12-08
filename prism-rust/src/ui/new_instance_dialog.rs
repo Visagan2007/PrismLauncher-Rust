@@ -1,4 +1,5 @@
 use super::*;
+use crate::instances::InstanceTemplate;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NewInstanceTab {
@@ -79,6 +80,10 @@ pub(super) struct NewForm {
 
     // Custom tab:
     pub(super) use_instance_template: bool,
+    #[cfg(windows)]
+    pub(super) template_links: Option<(PathBuf, Arc<std::sync::OnceLock<bool>>)>,
+    #[cfg(windows)]
+    pub(super) template_shield: Option<egui::TextureHandle>,
     pub(super) version: String,
     pub(super) search: String,
     pub(super) filter_releases: bool,
@@ -126,6 +131,10 @@ impl Default for NewForm {
             last_suggested_name: String::new(),
             icon_picker: None,
             use_instance_template: true,
+            #[cfg(windows)]
+            template_links: None,
+            #[cfg(windows)]
+            template_shield: None,
             version: String::new(),
             search: String::new(),
             filter_releases: true,
@@ -157,6 +166,32 @@ impl Default for NewForm {
 }
 
 impl NewForm {
+    #[cfg(windows)]
+    fn template_needs_symlink_permission(&mut self, ctx: &Context, directory: &Path) -> bool {
+        if self.template_links.as_ref().is_some_and(|(path, _)| path == directory) {
+            return self.template_links.as_ref().and_then(|(_, result)| result.get()).copied() == Some(true);
+        }
+        let result = Arc::new(std::sync::OnceLock::new());
+        self.template_links = Some((directory.to_owned(), Arc::clone(&result)));
+        let directory = directory.to_owned();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = result.set(InstanceTemplate::contains_symbolic_link(&directory));
+            ctx.request_repaint();
+        });
+        false
+    }
+
+    #[cfg(windows)]
+    fn template_shield(&mut self, ctx: &Context) -> Option<egui::TextureId> {
+        if self.template_shield.is_none() {
+            static ICON: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+            let pixels = ICON.get_or_init(crate::system::display::elevation_shield_pixels).as_ref()?;
+            let image = egui::ColorImage::from_rgba_premultiplied([16, 16], pixels);
+            self.template_shield = Some(ctx.load_texture("instance-template-shield", image, egui::TextureOptions::LINEAR));
+        }
+        self.template_shield.as_ref().map(egui::TextureHandle::id)
+    }
     pub(super) fn name_input(&mut self, ui: &mut Ui, width: f32) -> Response {
         if !self.name_customized && self.last_suggested_name != self.name {
             self.last_suggested_name.clone_from(&self.name);
@@ -310,6 +345,12 @@ impl NewForm {
 }
 
 impl Launcher {
+    pub(super) fn show_instance_template_warning(&mut self, template: Option<&InstanceTemplate>) {
+        if let Some(warning) = template.and_then(InstanceTemplate::warning) {
+            self.show_error_box("Instance template", MessageBoxIcon::Warning, warning);
+        }
+    }
+
     pub(super) fn open_new_instance(&mut self, ctx: &Context, group: String) {
         let version = self.versions.iter()
             .find(|version| version.kind == "release")
@@ -726,21 +767,32 @@ impl Launcher {
                         vec2(right_width, 24.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            if form.tab == NewInstanceTab::Custom {
-                                let directory = self.instance_template_directory().filter(|path| path.is_dir());
-                                let mut selected = directory.is_some() && form.use_instance_template;
-                                let resp = ui.add_enabled_ui(directory.is_some(), |ui| {
-                                    let r = prism_checkbox(ui, &mut selected, "Use instance template");
-                                    if r.changed() {
-                                        form.use_instance_template = selected;
-                                    }
-                                    r
-                                }).inner;
-                                resp.on_disabled_hover_text("Template directory does not exist.");
-                                selected_template = directory;
-                            } else if let Some(status) = footer_loading.as_deref() {
+                            let directory = self.instance_template_directory().filter(|path| path.is_dir());
+                            #[cfg(windows)]
+                            let symlink_warning = directory.as_deref()
+                                .is_some_and(|directory| form.template_needs_symlink_permission(ui.ctx(), directory));
+                            #[cfg(not(windows))]
+                            let symlink_warning = false;
+                            #[cfg(windows)]
+                            let icon = symlink_warning.then(|| form.template_shield(ui.ctx())).flatten();
+                            #[cfg(not(windows))]
+                            let icon = None;
+                            let mut selected = directory.is_some() && form.use_instance_template;
+                            let response = ui.add_enabled_ui(directory.is_some(), |ui| {
+                                super::widgets::prism_checkbox_with_icon(ui, &mut selected, "Use instance template", icon)
+                            }).inner;
+                            if response.changed() {
+                                form.use_instance_template = selected;
+                            }
+                            if directory.is_none() {
+                                response.on_disabled_hover_text("Template directory does not exist.");
+                            } else if symlink_warning {
+                                response.on_hover_text("On Windows, symbolic links may require permission to create.");
+                            }
+                            selected_template = directory;
+                            if let Some(status) = footer_loading.as_deref() {
                                 let buttons_w = 78.0 * 3.0 + 6.0 * 2.0 + 8.0;
-                                let status_w = (right_width - buttons_w).max(40.0);
+                                let status_w = (ui.available_width() - buttons_w).max(0.0);
                                 ui.allocate_ui_with_layout(
                                     vec2(status_w, 24.0),
                                     Layout::left_to_right(Align::Center),
@@ -795,7 +847,7 @@ impl Launcher {
             NewInstanceTab::FtbLegacy => form.ftb_legacy.install_selection().is_some(),
             NewInstanceTab::Technic => form.technic.install_selection().is_some(),
         };
-        let template = selected_template;
+        let template = selected_template.filter(|_| form.use_instance_template).map(InstanceTemplate::new);
         let (help, cancel, ok) = footer_action;
 
         if help {
@@ -841,11 +893,11 @@ impl Launcher {
                     let group = form.group.clone();
                     let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
                     match input {
-                        ArchiveInput::Local(path) => self.start_local_import(ui.ctx(), path, name, group, icon),
-                        ArchiveInput::Remote(url) => self.confirm_remote_import(url, name, group, icon),
+                        ArchiveInput::Local(path) => self.start_local_import(ui.ctx(), path, name, group, icon, template),
+                        ArchiveInput::Remote(url) => self.confirm_remote_import(url, name, group, icon, template),
                         ArchiveInput::CurseForge { project_id, file_id } => {
                             let name = if form.name_customized { name } else { String::new() };
-                            self.import_curseforge_link(ui.ctx(), project_id, file_id, name, group, icon);
+                            self.import_curseforge_link(ui.ctx(), project_id, file_id, name, group, icon, template);
                         }
                         ArchiveInput::Modrinth(_) => {
                             form.set_archive_input(input);
@@ -866,7 +918,7 @@ impl Launcher {
                     let cached_icon = form.suggested_icon_image();
                     self.start_modrinth_install(
                         ui.ctx(),
-                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon },
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template },
                         project,
                         version,
                     );
@@ -885,7 +937,7 @@ impl Launcher {
                     let cached_icon = form.suggested_icon_image();
                     self.start_curseforge_install(
                         ui.ctx(),
-                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon },
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template },
                         project,
                         version,
                     );
@@ -906,6 +958,7 @@ impl Launcher {
                             release: release.clone(),
                             source: source.clone(),
                             suggested_icon,
+                            template,
                         },
                     );
                     return false;
@@ -914,7 +967,7 @@ impl Launcher {
                     let Some(pack) = form.ftb_app.selection() else { return true };
                     let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
                     let icon = form.icon_customized.then(|| form.icon.clone());
-                    self.start_ftb_app_import(ui.ctx(), pack.clone(), name, form.group.clone(), icon);
+                    self.start_ftb_app_import(ui.ctx(), pack.clone(), name, form.group.clone(), icon, template);
                     return false;
                 }
                 if form.tab == NewInstanceTab::Ftb {
@@ -924,7 +977,7 @@ impl Launcher {
                     let cached_icon = form.suggested_icon_image();
                     self.start_ftb_install(
                         ui.ctx(),
-                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon },
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template },
                         pack.clone(),
                         release.clone(),
                     );
@@ -941,7 +994,7 @@ impl Launcher {
                     let cached_icon = form.suggested_icon_image();
                     self.start_legacy_ftb_install(
                         ui.ctx(),
-                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon },
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template },
                         pack.clone(),
                         version.to_owned(),
                     );
@@ -954,7 +1007,7 @@ impl Launcher {
                     let cached_icon = form.suggested_icon_image();
                     self.start_technic_install(
                         ui.ctx(),
-                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon },
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template },
                         pack.clone(),
                         version.to_owned(),
                     );
@@ -966,23 +1019,22 @@ impl Launcher {
                     .uid()
                     .filter(|_| !form.loader_version.trim().is_empty())
                     .map(|uid| (uid, form.loader_version.trim()));
-                let template = template.as_deref().filter(|_| form.use_instance_template);
-                let result = if custom_dir.is_empty() {
-                    self.store.create_with_loader(
-                        form.name.trim(), &form.group, form.version.trim(), &form.icon, loader, template,
-                    )
+                let target_store = if custom_dir.is_empty() {
+                    Ok(self.store.clone())
                 } else {
-                    Store::with_instances_dir(self.store.root.clone(), PathBuf::from(custom_dir)).and_then(|target_store| {
-                        target_store.create_with_loader(
-                            form.name.trim(), &form.group, form.version.trim(), &form.icon, loader, template,
-                        )
-                    })
+                    Store::with_instances_dir(self.store.root.clone(), PathBuf::from(custom_dir))
                 };
+                let result = target_store.and_then(|store| {
+                    store.with_instance_template(template.clone()).create_with_loader(
+                        form.name.trim(), &form.group, form.version.trim(), &form.icon, loader, None,
+                    )
+                });
                 match result {
                     Ok(instance) => {
                         self.reload();
                         self.select(instance.id);
                         self.flash = format!("Added {}.", instance.name);
+                        self.show_instance_template_warning(template.as_ref());
                         keep_open = false;
                     }
                     Err(error) => {

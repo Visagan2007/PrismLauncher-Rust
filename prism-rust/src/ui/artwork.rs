@@ -1,4 +1,44 @@
+use super::browser_ui::IconCache;
 use super::*;
+
+const MAX_ACCOUNT_FACES: usize = 128;
+const MAX_RASTER_ICONS: usize = 256;
+const MAX_CUSTOM_ICON_EDGE: u32 = 256;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct AccountFaceStamp {
+    skin_name: String,
+    path_hint: String,
+    url: String,
+}
+
+impl AccountFaceStamp {
+    fn new(skin_name: &str, path_hint: &str, url: &str) -> Self {
+        Self {
+            skin_name: skin_name.to_owned(),
+            path_hint: path_hint.to_owned(),
+            url: url.to_owned(),
+        }
+    }
+
+    fn matches(&self, skin_name: &str, path_hint: &str, url: &str) -> bool {
+        self.skin_name == skin_name && self.path_hint == path_hint && self.url == url
+    }
+}
+
+fn bound_custom_icon_rgba(rgba: image::RgbaImage) -> image::RgbaImage {
+    if rgba.width() > MAX_CUSTOM_ICON_EDGE || rgba.height() > MAX_CUSTOM_ICON_EDGE {
+        image::DynamicImage::ImageRgba8(rgba)
+            .resize(
+                MAX_CUSTOM_ICON_EDGE,
+                MAX_CUSTOM_ICON_EDGE,
+                image::imageops::FilterType::Triangle,
+            )
+            .into_rgba8()
+    } else {
+        rgba
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum SvgTone {
@@ -12,14 +52,14 @@ pub(super) struct Artwork {
     pub(super) base_glyphs: HashMap<&'static str, TextureHandle>,
     pub(super) disabled_glyphs: HashMap<&'static str, TextureHandle>,
     pub(super) base_disabled_glyphs: HashMap<&'static str, TextureHandle>,
-    pub(super) raster_icons: HashMap<(&'static str, u32), TextureHandle>,
+    pub(super) raster_icons: IconCache<(&'static str, u32), TextureHandle>,
     pub(super) icon_theme: IconTheme,
     pub(super) icon_registry: icon_theme::IconThemeRegistry,
     force_icon_reload: bool,
-    pub(super) custom: HashMap<String, TextureHandle>,
-    pub(super) failed_custom: HashSet<String>,
-    pub(super) account_faces: HashMap<String, (String, TextureHandle)>,
-    pub(super) failed_account_faces: HashMap<String, String>,
+    pub(super) custom: IconCache<String, TextureHandle>,
+    pub(super) failed_custom: IconCache<String, ()>,
+    pub(super) account_faces: IconCache<String, (AccountFaceStamp, TextureHandle)>,
+    pub(super) failed_account_faces: IconCache<String, AccountFaceStamp>,
     pub(super) icons_folder: Option<PathBuf>,
     pub(super) icon_library: Option<IconLibrary>,
     pub(super) app_window_icon_cache: Option<Arc<egui::IconData>>,
@@ -238,15 +278,15 @@ impl Artwork {
             base_glyphs: glyphs.clone(),
             base_disabled_glyphs: disabled_glyphs.clone(),
             disabled_glyphs,
-            raster_icons: HashMap::new(),
+            raster_icons: IconCache::new(MAX_RASTER_ICONS),
             glyphs,
             icon_theme: IconTheme::default(),
             icon_registry: icon_theme::IconThemeRegistry::default(),
             force_icon_reload: false,
-            custom: HashMap::new(),
-            failed_custom: HashSet::new(),
-            account_faces: HashMap::new(),
-            failed_account_faces: HashMap::new(),
+            custom: IconCache::new(MAX_CUSTOM_ICONS),
+            failed_custom: IconCache::new(MAX_CUSTOM_ICONS * 4),
+            account_faces: IconCache::new(MAX_ACCOUNT_FACES),
+            failed_account_faces: IconCache::new(MAX_ACCOUNT_FACES),
             icons_folder: None,
             icon_library: None,
             app_window_icon_cache: None,
@@ -481,15 +521,19 @@ impl Artwork {
         if path_hint.is_empty() && skin.name.is_empty() {
             return None;
         }
-        let cache_key = format!("{}|{}|{}", skin.name, path_hint, skin.url);
-        if let Some((stored_key, tex)) = self.account_faces.get(acct_key)
-            && stored_key == &cache_key
+        if let Some((stamp, tex)) = self.account_faces.get(acct_key)
+            && stamp.matches(&skin.name, path_hint, &skin.url)
         {
             return Some(tex.id());
         }
-        if self.failed_account_faces.get(acct_key) == Some(&cache_key) {
+        if self
+            .failed_account_faces
+            .get(acct_key)
+            .is_some_and(|stamp| stamp.matches(&skin.name, path_hint, &skin.url))
+        {
             return None;
         }
+        let stamp = AccountFaceStamp::new(&skin.name, path_hint, &skin.url);
 
         let resolved = (!path_hint.is_empty())
             .then(|| PathBuf::from(path_hint))
@@ -503,13 +547,13 @@ impl Artwork {
             });
         let Some(path) = resolved else {
             self.failed_account_faces
-                .insert(acct_key.to_owned(), cache_key);
+                .insert(acct_key.to_owned(), stamp);
             return None;
         };
 
         let Ok(skin_img) = crate::skins::model::load_skin_image(&path) else {
             self.failed_account_faces
-                .insert(acct_key.to_owned(), cache_key);
+                .insert(acct_key.to_owned(), stamp);
             return None;
         };
         let face = crate::skins::model::generate_face(&skin_img);
@@ -523,8 +567,7 @@ impl Artwork {
             egui::TextureOptions::NEAREST,
         );
         let id = tex.id();
-        self.account_faces
-            .insert(acct_key.to_owned(), (cache_key, tex));
+        self.account_faces.insert(acct_key.to_owned(), (stamp, tex));
         Some(id)
     }
 
@@ -601,17 +644,9 @@ impl Artwork {
         } else {
             key
         };
-        if !self.custom.contains_key(key) && !self.failed_custom.contains(key) {
-            if self.custom.len() >= MAX_CUSTOM_ICONS
-                && let Some(evicted) = self.custom.keys().next().cloned()
-            {
-                self.custom.remove(&evicted);
-            }
-            if self.failed_custom.len() >= MAX_CUSTOM_ICONS * 4 {
-                self.failed_custom.clear();
-            }
-
+        if !self.custom.contains_key(key) && !self.failed_custom.contains_key(key) {
             if let Some(rgba) = self.load_custom_instance_icon(root, key) {
+                let rgba = bound_custom_icon_rgba(rgba);
                 let color = egui::ColorImage::from_rgba_unmultiplied(
                     [rgba.width() as usize, rgba.height() as usize],
                     rgba.as_raw(),
@@ -621,7 +656,7 @@ impl Artwork {
                     ctx.load_texture(key, color, egui::TextureOptions::LINEAR),
                 );
             } else {
-                self.failed_custom.insert(key.to_owned());
+                self.failed_custom.insert(key.to_owned(), ());
             }
         }
         if let Some(icon) = self.custom.get(key) {
@@ -632,9 +667,9 @@ impl Artwork {
         }
         self.base_glyphs
             .get(key)
-            .or_else(|| self.custom.get("grass"))
-            .or_else(|| self.base_glyphs.get("grass"))
             .map(TextureHandle::id)
+            .or_else(|| self.custom.get("grass").map(TextureHandle::id))
+            .or_else(|| self.base_glyphs.get("grass").map(TextureHandle::id))
     }
 
     pub(super) fn instance_icon(&mut self, ui: &mut Ui, root: &Path, key: &str, size: f32) {
@@ -666,20 +701,19 @@ impl Artwork {
         let dimension = (size * ctx.pixels_per_point()).ceil() as u32;
         let (key, variant, bytes) = instance_icons::bitmap(key, dimension)?;
         let cache_key = (key, variant);
-        let texture = match self.raster_icons.entry(cache_key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let image = image::load_from_memory(bytes).ok()?;
-                let rgba = image.to_rgba8();
-                let color = egui::ColorImage::from_rgba_unmultiplied(
-                    [rgba.width() as usize, rgba.height() as usize],
-                    rgba.as_raw(),
-                );
-                let texture = ctx.load_texture(key, color, egui::TextureOptions::LINEAR);
-                entry.insert(texture)
-            }
-        };
-        Some(texture.id())
+        if let Some(texture) = self.raster_icons.get(&cache_key) {
+            return Some(texture.id());
+        }
+        let image = image::load_from_memory(bytes).ok()?;
+        let rgba = image.to_rgba8();
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            rgba.as_raw(),
+        );
+        let texture = ctx.load_texture(key, color, egui::TextureOptions::LINEAR);
+        let id = texture.id();
+        self.raster_icons.insert(cache_key, texture);
+        Some(id)
     }
 }
 
@@ -704,6 +738,32 @@ pub(super) fn draw_prism(ui: &Ui, rect: egui::Rect) {
             color,
             Stroke::NONE,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_face_stamp_matches_without_allocating() {
+        let stamp = AccountFaceStamp::new("Alex", "/skins/Alex.png", "https://example.invalid/a");
+        assert!(stamp.matches("Alex", "/skins/Alex.png", "https://example.invalid/a"));
+        assert!(!stamp.matches("Steve", "/skins/Alex.png", "https://example.invalid/a"));
+        assert!(!stamp.matches("Alex", "/skins/Other.png", "https://example.invalid/a"));
+        assert!(!stamp.matches("Alex", "/skins/Alex.png", "https://example.invalid/b"));
+    }
+
+    #[test]
+    fn custom_icon_rgba_downscales_oversized_images_preserving_aspect() {
+        let huge = image::RgbaImage::from_pixel(1024, 512, image::Rgba([255, 0, 0, 255]));
+        let bounded = bound_custom_icon_rgba(huge);
+        assert_eq!(bounded.width(), MAX_CUSTOM_ICON_EDGE);
+        assert_eq!(bounded.height(), MAX_CUSTOM_ICON_EDGE / 2);
+
+        let small = image::RgbaImage::from_pixel(64, 48, image::Rgba([0, 255, 0, 255]));
+        let unchanged = bound_custom_icon_rgba(small);
+        assert_eq!((unchanged.width(), unchanged.height()), (64, 48));
     }
 }
 

@@ -25,6 +25,7 @@ pub use system::macos_menu;
 use std::{
     io::{self, Write},
     path::Path,
+    sync::{Arc, atomic::{AtomicI32, Ordering}},
 };
 
 use anyhow::{Context as _, Result};
@@ -57,7 +58,13 @@ fn main() -> Result<()> {
             });
         }
         StartupAction::Version => {
-            return print_stdout(|out| writeln!(out, "{APP_TITLE} {APP_VERSION}"));
+            return print_stdout(|out| {
+                writeln!(out, "{APP_TITLE} {APP_VERSION}")?;
+                if let Some(commit) = option_env!("PRISM_BUILD_COMMIT") {
+                    writeln!(out, "{commit}")?;
+                }
+                Ok(())
+            });
         }
         StartupAction::Run => {}
     }
@@ -71,40 +78,78 @@ fn main() -> Result<()> {
         local_peer::StartPeer::Forwarded(0) => return Ok(()),
         local_peer::StartPeer::Forwarded(status) => std::process::exit(status),
     };
-    let store = Store::new(root.clone()).map_err(|error| show_startup_error(&root, error))?;
-    if command.alive
-        && let Err(error) = write_live_marker(&store.root)
-    {
-        eprintln!("Could not write live.check: {error:#}");
+    if let Err(error) = system::launcher_log::init(&root) {
+        eprintln!("Could not initialize launcher logs: {error:#}");
     }
-
+    log::info!(target: "launcher::startup", "{APP_TITLE} {APP_VERSION}");
+    log::info!(target: "launcher::startup", "Build commit: {}", option_env!("PRISM_BUILD_COMMIT").unwrap_or("unknown"));
+    log::info!(target: "launcher::startup", "Platform: {} {}", std::env::consts::OS, std::env::consts::ARCH);
+    log::info!(target: "launcher::startup", "Data directory: {}", root.display());
+    if let Ok(exe) = std::env::current_exe() {
+        log::info!(target: "launcher::startup", "Executable: {}", exe.display());
+    }
+    let store = Store::new(root.clone()).map_err(|error| show_startup_error(&root, error))?;
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(build_config::app_window_title())
         .with_inner_size([800.0, 600.0])
         .with_min_inner_size([620.0, 430.0]);
+    viewport = ui::restore_main_window(&root, viewport);
+    if !startup_shows_main_window(&command, &imports) {
+        // eframe routes events for immediate viewports through the root. On Windows an
+        // invisible root does not receive the redraw needed to process their close events.
+        viewport = egui::ViewportBuilder::default()
+            .with_title("")
+            .with_inner_size([1.0, 1.0])
+            .with_min_inner_size([1.0, 1.0])
+            .with_transparent(true)
+            .with_decorations(false)
+            .with_active(false)
+            .with_taskbar(false)
+            .with_mouse_passthrough(true);
+    }
     // A cosmetic failure (bad icon asset) must not stop the launcher from starting.
     match app_icon() {
         Ok(icon) => viewport = viewport.with_icon(icon),
-        Err(error) => eprintln!("Could not render the app icon: {error:#}"),
+        Err(error) => {
+            log::warn!(target: "launcher::startup", "Could not render the application icon");
+            eprintln!("Could not render the app icon: {error:#}");
+        }
     }
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
-    eframe::run_native(
+    let exit_status = Arc::new(AtomicI32::new(0));
+    let standalone_status = Arc::clone(&exit_status);
+    let result = eframe::run_native(
         APP_TITLE,
         options,
         Box::new(move |cc| {
+            let announce_startup = command.alive;
             let mut launcher = ui::Launcher::new(cc, store);
             launcher.attach_local_peer(peer, &cc.egui_ctx);
-            apply_initial_startup(&mut launcher, &cc.egui_ctx, command, imports);
+            apply_initial_startup(&mut launcher, &cc.egui_ctx, command, imports, standalone_status);
+            if announce_startup && let Err(error) = write_live_marker(&root) {
+                log::warn!(target: "launcher::startup", "Could not publish live.check");
+                eprintln!("Could not write live.check: {error:#}");
+            }
             Ok(Box::new(launcher))
         }),
     )
-    .map_err(|error| anyhow::anyhow!("{error}"))
+    .map_err(|error| anyhow::anyhow!("{error}"));
+    match &result {
+        Ok(()) => log::info!(target: "launcher::startup", "Launcher exited"),
+        Err(_) => log::error!(target: "launcher::startup", "Launcher window failed"),
+    }
+    let status = exit_status.load(Ordering::Relaxed);
+    if result.is_ok() && status != 0 {
+        std::process::exit(status);
+    }
+    result
 }
 
 fn show_startup_error(root: &Path, error: anyhow::Error) -> anyhow::Error {
+    log::error!(target: "launcher::startup", "Could not open the launcher data folder");
     let message = format!(
         "The launcher could not open its data folder. Check that the folder is accessible and writable, or choose a different folder with --dir.\n\n{}\n\n{error:#}",
         root.display(),
@@ -183,16 +228,24 @@ fn startup_imports(command: &mut CommandLine, working_dir: &Path) -> Result<Vec<
         .collect()
 }
 
+fn startup_shows_main_window(command: &CommandLine, imports: &[ArchiveInput]) -> bool {
+    command.show_window
+        || (command.launch.is_none() && (command.show_instance.is_none() || !imports.is_empty()))
+}
+
 fn apply_initial_startup(
     launcher: &mut ui::Launcher,
     ctx: &egui::Context,
     command: CommandLine,
     imports: Vec<ArchiveInput>,
+    standalone_status: Arc<AtomicI32>,
 ) {
-    let show_main_window = command.launch.is_none() || command.show_window;
+    let show_main_window = startup_shows_main_window(&command, &imports);
     launcher.init_updater(show_main_window);
     if show_main_window {
         launcher.init_setup_wizard_for_startup(ctx);
+    } else {
+        launcher.begin_standalone_startup(ctx, command.launch.is_some(), standalone_status);
     }
     apply_startup(launcher, ctx, command, imports);
 }
@@ -265,7 +318,7 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
-    fn startup_offline_flag_propagates_without_saved_accounts() -> Result<()> {
+    fn startup_offline_flag_requires_an_owner_and_preserves_the_explicit_player() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::new(dir.path().to_owned())?;
         let inst = store.create("Test Instance", "", "1.21.1", "grass")?;
@@ -274,12 +327,17 @@ mod tests {
             r#"{"pre_load_cmd":"missing-test-hook"}"#,
         )?;
 
-        let command = commandline::parse(
+        let command = || commandline::parse(
             ["--launch", &inst.id, "--offline", "Player"].map(OsString::from),
-        )?;
+        );
         let ctx = egui::Context::default();
         let mut launcher = ui::Launcher::new_with_context(&ctx, store);
-        apply_startup(&mut launcher, &ctx, command, Vec::new());
+        apply_startup(&mut launcher, &ctx, command()?, Vec::new());
+        assert!(!launcher.test_launch_started());
+        assert!(launcher.test_has_dialog_or_error());
+        let mut launcher = ui::Launcher::new_with_context(&ctx, Store::new(dir.path().to_owned())?);
+        launcher.test_seed_minecraft_owner();
+        apply_startup(&mut launcher, &ctx, command()?, Vec::new());
 
         let started = launcher.test_launch_started();
         let blocked = launcher.test_has_dialog_or_error();

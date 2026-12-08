@@ -311,7 +311,7 @@ fn rasterize_svg_image(bytes: &[u8], max_side: u32) -> Option<egui::ColorImage> 
     ))
 }
 
-fn svg_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
+pub(in crate::ui) fn svg_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
     static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
     Arc::clone(FONTDB.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();

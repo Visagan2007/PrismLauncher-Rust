@@ -174,7 +174,7 @@ impl ManagedPackEditor {
             ui.set_width(width);
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label("Update to version:");
+            ui.label(if is_local { "URL:" } else { "Update to version:" });
 
             let file_btn_w = 112.0;
             let url_btn_w = if is_local { 0.0 } else { 112.0 };
@@ -219,11 +219,8 @@ impl ManagedPackEditor {
                 }
             } else {
                 let label_for = |version: &ManagedRelease| {
-                    let current = if is_modrinth {
-                        version.name == self.pack.version_name
-                    } else {
-                        version.id == self.pack.version_id
-                    };
+                    let current = version.id == self.pack.version_id
+                        || (self.pack.version_id.is_empty() && is_modrinth && version.name == self.pack.version_name);
                     if current {
                         format!("{} (Current)", version.display_name)
                     } else {
@@ -371,7 +368,7 @@ impl ManagedPackEditor {
                 );
                 let parsed = update_url(draft);
                 if ui
-                    .add_enabled(!draft.trim().is_empty(), egui::Button::new("Continue"))
+                    .add_enabled(ready_to_update && !draft.trim().is_empty(), egui::Button::new("Continue"))
                     .clicked()
                 {
                     if let Some(u) = parsed {
@@ -424,7 +421,7 @@ impl ManagedPackEditor {
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(
-                                    !missing_index || review.allow_missing_index,
+                                    ready_to_update && (!missing_index || review.allow_missing_index),
                                     egui::Button::new("Apply Update"),
                                 )
                                 .clicked()
@@ -665,8 +662,8 @@ impl Launcher {
         let Some(mut editor) = self.managed_pack.take() else {
             return;
         };
-        let playing =
-            self.launcher_cancel.is_some() && self.log_instance.as_deref() == Some(&instance.id);
+        let playing = self.is_instance_running(instance)
+            || (self.launcher_cancel.is_some() && self.log_instance.as_deref() == Some(&instance.id));
         let ready = self.modpack_install.is_none() && !playing;
         let result = editor.show_page_1_to_1(
             ui,

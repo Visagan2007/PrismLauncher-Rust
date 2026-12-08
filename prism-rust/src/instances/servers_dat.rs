@@ -88,7 +88,17 @@ pub fn load_servers_dat(path: &Path) -> Result<ServersFile> {
 }
 
 /// Atomically writes `ServersFile` back to `path` using uncompressed BE NBT.
+#[cfg(test)]
 pub fn save_servers_dat(path: &Path, file: &ServersFile) -> Result<()> {
+    write_servers_dat(path, file, None).map(|_| ())
+}
+
+/// Writes the edited list if the current file still matches the loaded list.
+pub fn write_servers_dat(
+    path: &Path,
+    file: &ServersFile,
+    baseline: Option<&ServersFile>,
+) -> Result<bool> {
     let parent = path
         .parent()
         .context("servers.dat path has no parent directory")?;
@@ -97,10 +107,15 @@ pub fn save_servers_dat(path: &Path, file: &ServersFile) -> Result<()> {
     let mut temp = NamedTempFile::new_in(parent).context("Create temporary servers.dat")?;
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
+    if let Some(baseline) = baseline
+        && load_servers_dat(path)? != *baseline
+    {
+        return Ok(false);
+    }
     temp.persist(path)
         .map_err(|err| err.error)
         .with_context(|| format!("Save {}", path.display()))?;
-    Ok(())
+    Ok(true)
 }
 
 /// Decodes a server entry's base64 PNG favicon payload (with or without newlines).

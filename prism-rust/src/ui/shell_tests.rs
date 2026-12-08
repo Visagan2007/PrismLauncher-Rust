@@ -3,6 +3,71 @@ use crate::modrinth;
 use eframe::App;
 use egui::containers::panel::PanelState;
 
+#[test]
+fn instance_listing_events_refresh_external_additions_renames_edits_and_removals() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let other = store.clone();
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let refresh = |launcher: &mut Launcher| -> Result<()> {
+        launcher.tx.send(Event::InstanceListingStamp {
+            directory: other.instances_dir().to_path_buf(),
+            result: other.listing_stamp(),
+        })?;
+        launcher.events(&ctx);
+        Ok(())
+    };
+    refresh(&mut launcher)?;
+    let instance = other.create("Added externally", "Fixture group", "1.21.1", "default")?;
+    refresh(&mut launcher)?;
+    assert_eq!(launcher.instances.len(), 1);
+    launcher.select(instance.id.clone());
+    launcher.open_edit_log(instance.clone());
+    launcher.log_instance = Some(instance.id.clone());
+    launcher.active_launch = Some(ActiveLaunchSession {
+        instance_id: instance.id.clone(),
+        worker_instance_id: instance.id.clone(),
+        instance_uuid: instance.persisted_uuid(),
+        account_key: None,
+        started_at: Some(Instant::now() - Duration::from_secs(3)),
+        close_after_launch: false,
+        quit_after_game_stop: false,
+        show_console_on_launch: false,
+        show_console_on_error: false,
+        auto_close_console: false,
+        record_game_time: true,
+        minimized_by_launch: false,
+    });
+    launcher.instance_badges.insert(instance.id.clone(), TileBadge::Running);
+
+    let moved = instance.path.with_file_name("Moved externally");
+    fs::rename(&instance.path, &moved)?;
+    refresh(&mut launcher)?;
+    assert_eq!(launcher.selected_instance().unwrap().path, moved);
+    assert_eq!(launcher.selected_instance().unwrap().group, "Fixture group");
+    assert!(matches!(&launcher.dialog, Some(Dialog::Edit(open, EditPage::Log, _)) if open.path == moved));
+    let moved_id = launcher.selected_instance().unwrap().id.clone();
+    assert_eq!(launcher.log_instance.as_deref(), Some(moved_id.as_str()));
+    assert_eq!(launcher.instance_badges.get(&moved_id), Some(&TileBadge::Running));
+    launcher.tx.send(Event::Exited(instance.id, Ok(())))?;
+    launcher.events(&ctx);
+    assert!(launcher.active_launch.is_none());
+    assert!(!launcher.instance_badges.contains_key(&moved_id));
+    assert!(launcher.selected_instance().unwrap().total_time_played >= 3);
+
+    fs::write(moved.join("mmc-pack.json"), b"{invalid")?;
+    refresh(&mut launcher)?;
+    assert!(launcher.selected_instance().unwrap().version.is_empty());
+
+    fs::remove_dir_all(moved)?;
+    refresh(&mut launcher)?;
+    assert!(launcher.selected.is_none());
+    assert!(launcher.instances.is_empty());
+    assert!(launcher.dialog.is_none());
+    Ok(())
+}
+
 
 #[test]
 fn custom_icon_drop_updates_the_picker_and_applies_to_the_instance() -> Result<()> {
@@ -383,6 +448,89 @@ fn new_instance_name_selects_once_until_the_suggestion_changes() {
     render(&mut form, None, vec![egui::Event::Text("Personal".into())]);
     assert_eq!(form.name, "Personal");
     assert!(form.name_customized);
+}
+
+#[test]
+fn selection_survives_restart_but_a_missing_selection_stays_empty() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let first = store.create("First", "", "1.21.1", "default")?;
+    let second = store.create("Second", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().to_owned())?);
+    assert!(launcher.selected_instance().is_none());
+    launcher.select(second.id.clone());
+    launcher.flush_pending_saves(&ctx, true);
+
+    let mut reopened = Launcher::new_with_context(&ctx, Store::new(root.path().to_owned())?);
+    assert_eq!(reopened.selected_instance().map(|item| &item.id), Some(&second.id));
+    store.delete(&second)?;
+    reopened.reload();
+    assert!(reopened.selected_instance().is_none());
+    assert!(reopened.preferences.last_instance.is_empty());
+    assert_eq!(reopened.instances[0].id, first.id);
+    Ok(())
+}
+
+#[test]
+fn editor_sidebar_keyboard_navigation_saves_notes_before_switching_pages() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Editor keyboard", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let mut page = EditPage::Log;
+    let mut notes = NotesDraft::load(&launcher.store, &instance);
+    let frame = |events, launcher: &mut Launcher, page: &mut EditPage, notes: &mut NotesDraft| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(launcher.edit(ui, &instance, page, notes, 690.0));
+                });
+            },
+        )
+    };
+    let output = frame(Vec::new(), &mut launcher, &mut page, &mut notes);
+    let pos = group_dialog_label(&output, "Notes")?;
+    for pressed in [true, false] {
+        let events = vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let _ = frame(events, &mut launcher, &mut page, &mut notes);
+    }
+    assert_eq!(page, EditPage::Notes);
+    notes.text = "Notes saved from keyboard navigation".into();
+    let _ = frame(vec![group_dialog_key(egui::Key::ArrowDown, true)], &mut launcher, &mut page, &mut notes);
+    assert_eq!(page, EditPage::Worlds);
+    assert_eq!(NotesDraft::load(&launcher.store, &instance).text, notes.text);
+    Ok(())
+}
+
+#[test]
+fn folder_menu_paths_use_the_existing_legacy_game_root() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Legacy", "", "1.5.2", "grass")?;
+    let legacy = instance.path.join(".minecraft");
+    fs::rename(instance.game_dir(), &legacy)?;
+    let ctx = Context::default();
+    let launcher = Launcher::new_with_context(&ctx, store);
+    assert_eq!(launcher.open_instance_folder_path(&instance, None)?, instance.path);
+    for subfolder in ["", "mods", "config", "screenshots"] {
+        let path = launcher.open_instance_folder_path(&instance, Some(subfolder))?;
+        assert_eq!(path, legacy.join(subfolder));
+        assert!(path.is_dir());
+    }
+    assert!(!instance.path.join("minecraft").exists());
+    Ok(())
 }
 
 #[test]
@@ -1017,8 +1165,12 @@ fn toolbar_folders_dropdown_matches_compact_upstream_menu_metrics() -> Result<()
     let y_root = text_center_y("Launcher Root")?;
     let y_logs = text_center_y("Launcher Logs")?;
     let y_inst = text_center_y("Instances")?;
+    let y_widgets = text_center_y("Widget Themes")?;
+    let y_icons = text_center_y("Icon Themes")?;
     assert!((y_logs - y_root - 24.0).abs() <= 0.5, "Row pitch expected 24px, got {}", y_logs - y_root);
     assert!((y_inst - y_logs - 27.0).abs() <= 0.5, "Separator pitch expected 27px, got {}", y_inst - y_logs);
+    assert!((y_icons - y_widgets - 24.0).abs() <= 0.5, "Icon Themes should occupy one menu row");
+    assert!(text_center_y("Cat Packs").is_err());
 
     fn collect_popup_rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
         match shape {
@@ -1036,7 +1188,7 @@ fn toolbar_folders_dropdown_matches_compact_upstream_menu_metrics() -> Result<()
         .find(|r| r.height() > 200.0 && r.width() > 90.0 && r.width() < 200.0)
         .context("Missing Folders dropdown popup rect")?;
     assert!(popup_rect.width() <= 145.0, "Folders dropdown too wide: {}", popup_rect.width());
-    assert!(popup_rect.height() <= 262.0, "Folders dropdown too tall: {}", popup_rect.height());
+    assert!(popup_rect.height() <= 286.0, "Folders dropdown too tall: {}", popup_rect.height());
     Ok(())
 }
 
@@ -1295,6 +1447,27 @@ fn saved_curseforge_key_is_loaded_on_launcher_startup() -> Result<()> {
     );
     assert_eq!(launcher.preferences.flame_key_override, key);
     assert!(launcher.curseforge_client().is_ok());
+    Ok(())
+}
+
+#[test]
+fn curseforge_uses_default_key_out_of_the_box_when_unconfigured() -> Result<()> {
+    let _guard = crate::build_config::tests::EnvVarGuard::remove("PRISM_CURSEFORGE_API_KEY");
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    assert!(launcher.preferences.flame_key_override.is_empty());
+    assert!(launcher.curseforge_client().is_ok());
+    launcher.open_new_instance(&ctx, String::new());
+    let Some(Dialog::New(form)) = launcher.dialog.take() else {
+        anyhow::bail!("Expected Dialog::New to open");
+    };
+    assert!(
+        form.flame.is_ok(),
+        "New Instance -> CurseForge must work out of the box with Prism Launcher's default key: {:?}",
+        form.flame.as_ref().err()
+    );
     Ok(())
 }
 
@@ -1784,10 +1957,10 @@ fn instance_tile_badge_follows_child_state_and_uses_the_top_right_corner() -> Re
         (None, None),
         (Some(GameProcessState::Started), Some(running)),
         (
-            Some(GameProcessState::Exited { success: false }),
+            Some(GameProcessState::Crashed),
             Some(crashed),
         ),
-        (Some(GameProcessState::Exited { success: true }), None),
+        (Some(GameProcessState::Exited { code: 0 }), None),
     ] {
         if let Some(state) = state {
             launcher.tx.send(Event::GameProcess(instance.id.clone(), state))?;
@@ -2300,10 +2473,11 @@ fn toolbar_context_menu_toggles_and_news_loading() -> Result<()> {
     assert!(!launcher.preferences.lock_toolbars);
 
     launcher.news_checked = true;
-    launcher.latest_news = Some(crate::news::NewsItem {
+    launcher.news_articles = vec![crate::news::NewsItem {
         title: "Test News Headline".into(),
         link: "https://example.com/news".into(),
-    });
+        content: "First article body".into(),
+    }];
 
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
     let input = egui::RawInput {
@@ -2878,6 +3052,8 @@ fn instance_delete_while_running_shows_cannot_delete_running_instance_warning() 
     launcher.select(instance.id.clone());
     launcher.launcher_cancel = Some(Arc::new(AtomicBool::new(false)));
     launcher.active_launch = Some(ActiveLaunchSession {
+        worker_instance_id: instance.id.clone(),
+        instance_uuid: None,
         instance_id: instance.id,
         account_key: None,
         started_at: None,
@@ -3233,6 +3409,8 @@ fn running_instance_prompts_before_mod_update_or_version_change() -> Result<()> 
     ctx.all_styles_mut(|s| s.animation_time = 0.0);
     launcher.launcher_cancel = Some(Arc::new(AtomicBool::new(false)));
     launcher.active_launch = Some(ActiveLaunchSession {
+        worker_instance_id: instance.id.clone(),
+        instance_uuid: None,
         instance_id: instance.id.clone(),
         account_key: None,
         started_at: None,
@@ -4319,6 +4497,7 @@ fn modpack_install_confirm_remote_and_selecting_warning_and_update_successful() 
         "Remote Pack".into(),
         String::new(),
         String::new(),
+        None,
     );
     let _ = render(&mut launcher, vec![]);
     let remote_out = render(&mut launcher, vec![]);
@@ -4749,6 +4928,206 @@ fn broken_instance_edit_shows_instance_not_editable_critical_dialog() -> Result<
 }
 
 #[test]
+#[cfg(not(target_os = "macos"))]
+fn alt_release_toggles_a_temporary_menu_without_changing_the_launcher_toolbar() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.show_menu_bar = false;
+    launcher.news_checked = true;
+    let mut render = |modifiers| ctx.run(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 620.0))),
+        modifiers,
+        ..Default::default()
+    }, |ctx| launcher.update_shell(ctx));
+    assert!(find_label_recursive(&render(egui::Modifiers::NONE), "File").is_err());
+    assert!(find_label_recursive(&render(egui::Modifiers::ALT), "File").is_err());
+    let out = render(egui::Modifiers::NONE);
+    find_label_recursive(&out, "File")?;
+    find_label_recursive(&out, "Add Instance")?;
+    assert!(find_label_recursive(&render(egui::Modifiers::ALT | egui::Modifiers::CTRL), "File").is_ok());
+    assert!(find_label_recursive(&render(egui::Modifiers::NONE), "File").is_ok());
+    let _ = render(egui::Modifiers::ALT);
+    assert!(find_label_recursive(&render(egui::Modifiers::NONE), "File").is_err());
+    assert!(!launcher.preferences.show_menu_bar);
+    Ok(())
+}
+
+#[test]
+fn installed_custom_themes_survive_startup_and_missing_packs_offer_appearance_setup() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    auth::add_offline(root.path(), "ThemeTester")?;
+    let widget_dir = root.path().join("themes/custom_one");
+    let icon_dir = root.path().join("iconthemes/my_pack");
+    fs::create_dir_all(&widget_dir)?;
+    fs::write(widget_dir.join("theme.json"), br#"{"name":"Custom One","widgets":"Fusion"}"#)?;
+    fs::create_dir_all(icon_dir.join("scalable"))?;
+    fs::write(icon_dir.join("index.theme"), "[Icon Theme]\nName=My Pack\nInherits=pe_colored\nDirectories=scalable\n")?;
+    fs::write(icon_dir.join("scalable/launch.svg"), br#"<svg viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#)?;
+    let prefs = Preferences {
+        setup_completed: true,
+        skip_java_wizard: true,
+        language: "en_US".into(),
+        theme_name: "custom_one".into(),
+        icon_theme: "my_pack".into(),
+        ..Preferences::default()
+    };
+    prefs.write(root.path())?;
+    let ctx = Context::default();
+    let store = Store::new(root.path().to_owned())?;
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.init_setup_wizard_for_startup(&ctx);
+    assert!(launcher.setup_wizard.is_none(), "Valid custom themes must not reopen setup");
+    assert_eq!(launcher.active_theme.id, "custom_one");
+    assert_eq!(launcher.preferences.icon_theme, "my_pack");
+
+    fs::rename(widget_dir.join("theme.json"), widget_dir.join("disabled.json"))?;
+    fs::rename(icon_dir.join("index.theme"), icon_dir.join("disabled.theme"))?;
+    let store = Store::new(root.path().to_owned())?;
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.init_setup_wizard_for_startup(&ctx);
+    assert!(launcher.setup_wizard.is_some());
+    let _ = ctx.run(egui::RawInput { system_theme: Some(egui::Theme::Dark), ..Default::default() }, |ctx| {
+        let _ = launcher.show_setup_wizard(ctx);
+    });
+    assert_eq!(
+        launcher.preferences.theme_name,
+        if cfg!(target_os = "linux") { "System" } else { "Dark" }
+    );
+    assert!(matches!(launcher.preferences.icon_theme.as_str(), "Material (White)" | "Breeze (White)"));
+    launcher.finish_setup_wizard(&ctx, true);
+    let saved = Preferences::read(root.path())?;
+    assert_eq!(saved.theme_name, launcher.preferences.theme_name);
+    assert_eq!(saved.icon_theme, launcher.preferences.icon_theme);
+    Ok(())
+}
+
+#[test]
+fn help_view_log_opens_launcher_history_and_reloads() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let log_dir = root.path().join("logs");
+    fs::create_dir_all(&log_dir)?;
+    let current = log_dir.join("PrismLauncher-0.log");
+    let previous = log_dir.join("PrismLauncher-1.log");
+    fs::write(&current, "Current session fixture\n")?;
+    fs::write(&previous, "Previous session fixture\n")?;
+
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.detach_dialogs = false;
+    let size = vec2(890.0, 650.0);
+    let mut help_frame = |events| ctx.run(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events,
+        ..Default::default()
+    }, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| launcher.help_menu(ui, false));
+    });
+    help_frame(vec![]);
+    let position = find_label_recursive(&help_frame(vec![]), "View Log")?;
+    for pressed in [true, false] {
+        help_frame(vec![egui::Event::PointerMoved(position), egui::Event::PointerButton {
+            pos: position, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    assert!(matches!(launcher.dialog, Some(Dialog::LauncherLogs(_))));
+    run_dialog_frame(&ctx, &mut launcher, size, vec![]);
+    let output = run_dialog_frame(&ctx, &mut launcher, size, vec![]);
+    find_label_recursive(&output, "Current session fixture")?;
+
+    fs::write(&current, "Updated session fixture\n")?;
+    let output = click_dialog_text(&ctx, &mut launcher, size, "Reload");
+    find_label_recursive(&output, "Updated session fixture")?;
+    Ok(())
+}
+
+#[test]
+fn help_clear_metadata_cache_empties_managed_caches_and_retains_other_data() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let purged = [
+        "meta/minecraft/index.json",
+        "assets/indexes/legacy.json",
+        "libraries/org/example/library.jar",
+        "cache/metadata.json",
+        "mods/minecraftforge/libs/library.jar",
+        "translations/index.json",
+    ];
+    let retained = [
+        "assets/objects/00/object",
+        "mods/my-mod.jar",
+        "java/managed-runtime",
+        "instances/my-instance/instance.cfg",
+    ];
+    for file in purged.iter().chain(&retained) {
+        let path = store.root.join(file);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, b"fixture")?;
+    }
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.world_join_support.insert("1.21".into(), Request::Ready(true));
+    let mut render = |events: Vec<egui::Event>| ctx.run(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+        events,
+        ..Default::default()
+    }, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| launcher.help_menu(ui, false));
+    });
+    let _ = render(Vec::new());
+    let out = render(Vec::new());
+    let pos = find_label_recursive(&out, "Clear Metadata Cache")?;
+    for pressed in [true, false] {
+        let _ = render(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    for file in purged {
+        assert!(!root.path().join(file).exists(), "{file} should be evicted");
+    }
+    for folder in ["meta", "assets/indexes", "libraries", "cache", "mods/minecraftforge/libs", "translations"] {
+        assert!(root.path().join(folder).is_dir(), "{folder} should be retained");
+    }
+    for file in retained {
+        assert!(root.path().join(file).is_file(), "{file} should be retained");
+    }
+    assert!(launcher.world_join_support.is_empty());
+    Ok(())
+}
+
+#[test]
+fn startup_editor_resolves_instance_id_uuid_and_unique_display_name() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let original = store.create("Original Folder", "", "1.21.1", "grass")?;
+    store.rename(&original, "Renamed Display Name")?;
+    let id = original.id.clone();
+    let config = fs::read_to_string(original.path.join("instance.cfg"))?;
+    let uuid = config.lines().find_map(|line| line.strip_prefix("uuid="))
+        .context("Missing instance UUID")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    for key in [id.as_str(), uuid, "Renamed Display Name"] {
+        launcher.show_instance_on_startup(&ctx, key.into());
+        assert!(matches!(&launcher.dialog, Some(Dialog::Edit(instance, ..)) if instance.id == id), "{key}");
+        launcher.dialog = None;
+        launcher.error = None;
+    }
+    let other = launcher.store.create("Another Folder", "", "1.21.1", "grass")?;
+    launcher.store.rename(&other, "Renamed Display Name")?;
+    launcher.instances = launcher.store.list()?;
+    launcher.show_instance_on_startup(&ctx, "Renamed Display Name".into());
+    assert!(launcher.dialog.is_none(), "An ambiguous name must not pick an instance");
+    assert!(launcher.error.is_some());
+    Ok(())
+}
+
+#[test]
 fn clear_metadata_cache_while_running_shows_warning() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
@@ -4908,17 +5287,17 @@ fn restore_failure_shows_failed_to_undo_trashing_instance_warning() -> Result<()
 #[test]
 fn low_free_memory_launch_warning_respects_preference_and_choice() -> Result<()> {
     assert!(matches!(
-        check_memory_pressure(4096, Some(2000), Some(16384), true),
+        check_memory_pressure(4096, Some(2000), Some(16384)),
         Some(MemoryPressureKind::LowFreeMemory {
             allocated_mib: 4096,
             free_mib: 2000,
             total_mib: 16384,
         })
     ));
-    assert!(check_memory_pressure(4096, Some(2000), Some(16384), false).is_none());
-    assert!(check_memory_pressure(4096, Some(0), Some(16384), true).is_none());
-    assert!(check_memory_pressure(4096, None, Some(16384), true).is_none());
-    assert!(check_memory_pressure(2000, Some(2000), Some(16384), true).is_none());
+
+    assert!(check_memory_pressure(4096, Some(0), Some(16384)).is_none());
+    assert!(check_memory_pressure(4096, None, Some(16384)).is_none());
+    assert!(check_memory_pressure(2000, Some(2000), Some(16384)).is_none());
 
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
@@ -4928,6 +5307,7 @@ fn low_free_memory_launch_warning_respects_preference_and_choice() -> Result<()>
     let mut launcher = Launcher::new_with_context(&ctx, store);
     ctx.all_styles_mut(|s| s.animation_time = 0.0);
     launcher.load_accounts();
+    launcher.test_seed_minecraft_owner();
     launcher.preferences.active_account = acc.uuid;
     launcher.preferences.max_mb = Some(1_048_576);
     launcher.preferences.min_mb = Some(512);
@@ -5063,6 +5443,8 @@ fn rename_instance_folder_guards_conflict_and_running_and_remember_no() -> Resul
     let renamed_first = launcher.instances.iter().find(|i| i.id == first.id).unwrap().clone();
     launcher.launcher_cancel = Some(Arc::new(AtomicBool::new(false)));
     launcher.active_launch = Some(ActiveLaunchSession {
+        worker_instance_id: renamed_first.id.clone(),
+        instance_uuid: None,
         instance_id: renamed_first.id.clone(),
         account_key: None,
         started_at: None,
@@ -5199,66 +5581,47 @@ fn rename_instance_folder_escape_and_close_do_not_save_remember_choice() -> Resu
 }
 
 #[test]
-fn launch_with_no_default_account_shows_no_default_account_prompt() -> Result<()> {
+fn launch_without_a_default_prompts_for_an_account_and_persists_the_choice() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
-    let instance = store.create("No Default Account Pack", "", "1.21.1", "default")?;
-    let _acc = auth::add_offline(root.path(), "Steve")?;
+    let instance = store.create("Account choice", "", "1.21.1", "grass")?;
+    let account = auth::add_offline(root.path(), "Steve")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
-    ctx.all_styles_mut(|s| s.animation_time = 0.0);
-    assert!(!launcher.accounts.is_empty());
-    launcher.set_active_account(String::new());
-    assert!(launcher.preferences.active_account.is_empty());
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.warn_low_memory = false;
+    launcher.test_seed_minecraft_owner();
 
     launcher.launch(&ctx, instance.clone());
-    assert!(!launcher.test_launch_started());
+    assert!(matches!(&launcher.dialog, Some(Dialog::ChooseLaunchAccount(draft))
+        if draft.instance.id == instance.id && draft.selected.is_none()));
+    launcher.request_close_dialog(&ctx);
+    assert!(matches!(&launcher.dialog, Some(Dialog::Message(message))
+        if matches!(message.continuation, MessageContinuation::OfferDemoLaunch(_))));
 
-    group_dialog_frame(&ctx, &mut launcher, vec![]);
-    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
-    find_label_recursive(&out, &message_viewport_title("No Default Account"))?;
-    assert!(
-        find_label_recursive(&out, &message_viewport_title("No Accounts")).is_err(),
-        "Logged-in account with No Default Account must not report No Accounts"
-    );
-    find_label_recursive(
-        &out,
-        "No default account is selected for launch. Would you like to open the account manager to select an account now?",
-    )?;
-    let info_fill = Color32::from_rgb(0x00, 0x78, 0xD4);
-    assert!(
-        find_shape_recursive(&out, &mut |shape| match shape {
-            egui::Shape::Circle(c) if c.fill == info_fill => Some(()),
-            _ => None,
-        })
-        .is_some(),
-        "No Default Account prompt must display Information icon"
-    );
-
-    let no_pos = find_label_recursive(&out, "No")?;
-    let click = |pos, pressed| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
+    launcher.dialog = None;
+    launcher.launch(&ctx, instance.clone());
+    let Some(Dialog::ChooseLaunchAccount(draft)) = &mut launcher.dialog else {
+        anyhow::bail!("Missing launch account selector");
     };
-    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(no_pos), click(no_pos, true)]);
-    group_dialog_frame(&ctx, &mut launcher, vec![click(no_pos, false)]);
-    assert!(launcher.dialog.is_none());
-    assert!(launcher.settings_backup.is_none());
-    assert!(!launcher.test_launch_started());
-
-    launcher.launch(&ctx, instance);
-    group_dialog_frame(&ctx, &mut launcher, vec![]);
-    group_dialog_frame(&ctx, &mut launcher, vec![]);
-    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
-    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
-    assert!(matches!(launcher.dialog, Some(Dialog::Settings(SettingPage::Accounts))));
-    assert!(launcher.settings_backup.is_some());
-    assert!(!launcher.test_launch_started());
+    draft.selected = Some(account.uuid.clone());
+    draft.make_default = true;
+    let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let output = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let pos = find_label_recursive(&output, "OK")?;
+    for pressed in [true, false] {
+        let _ = group_dialog_frame(&ctx, &mut launcher, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+        ]);
+    }
+    let started = launcher.test_launch_started();
+    launcher.test_cancel_and_wait_launch();
+    assert!(started);
+    assert_eq!(launcher.preferences.active_account, account.uuid);
+    assert_eq!(Preferences::read(root.path())?.active_account, account.uuid);
     Ok(())
 }
-
 #[test]
 fn kill_from_edit_dialog_persists_unsaved_settings_edits() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -5272,6 +5635,8 @@ fn kill_from_edit_dialog_persists_unsaved_settings_edits() -> Result<()> {
     let cancel = Arc::new(AtomicBool::new(false));
     launcher.launcher_cancel = Some(cancel.clone());
     launcher.active_launch = Some(ActiveLaunchSession {
+        worker_instance_id: instance.id.clone(),
+        instance_uuid: None,
         instance_id: instance.id.clone(),
         account_key: None,
         started_at: None,
@@ -5406,6 +5771,7 @@ fn launch_from_edit_low_memory_yes_clears_edit_return() -> Result<()> {
     let mut launcher = Launcher::new_with_context(&ctx, store);
     ctx.all_styles_mut(|s| s.animation_time = 0.0);
     launcher.load_accounts();
+    launcher.test_seed_minecraft_owner();
     launcher.preferences.active_account = acc.uuid;
     launcher.preferences.max_mb = Some(1_048_576);
     launcher.preferences.min_mb = Some(512);
@@ -5557,10 +5923,14 @@ fn setup_wizard_runs_once_on_fresh_profile_and_skips_after_finish() -> Result<()
         assert!(setup_label(&output, label).is_none(), "{label}");
     }
 
-    let default_preview_icon = launcher.artwork.glyph_for("new", true).unwrap().id();
-    setup_click(&ctx, &mut launcher, "Dark");
+    let theme = launcher.preferences.theme_name.clone();
+    setup_click(&ctx, &mut launcher, &theme);
     setup_click(&ctx, &mut launcher, "Bright");
     assert!(!ctx.style().visuals.dark_mode);
+    let icons = launcher.preferences.icon_theme.clone();
+    setup_click(&ctx, &mut launcher, &icons);
+    setup_click(&ctx, &mut launcher, "Simple (Colored)");
+    let default_preview_icon = launcher.artwork.glyph_for("new", true).unwrap().id();
     setup_click(&ctx, &mut launcher, "Simple (Colored)");
     let preview = setup_click(&ctx, &mut launcher, "Material (Black)");
     let light_preview_icon = launcher.artwork.glyph_for("new", true).unwrap().id();
@@ -5576,6 +5946,7 @@ fn setup_wizard_runs_once_on_fresh_profile_and_skips_after_finish() -> Result<()
     assert!(setup_label(&output, "Add Microsoft account").is_some());
     assert!(setup_label(&output, "Refresh").is_none(), "Refresh");
 
+    assert!(launcher.accounts.is_empty());
     let output = setup_click(&ctx, &mut launcher, "Add Offline account");
     assert!(setup_label(&output, "Username:").is_some());
     setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![egui::Event::Text("  FirstPlayer  ".into())], false);
@@ -5594,8 +5965,10 @@ fn setup_wizard_runs_once_on_fresh_profile_and_skips_after_finish() -> Result<()
     assert!(saved.theme == Theme::Light);
     assert_eq!(saved.theme_name, "Bright");
     assert_eq!(saved.icon_theme, "Material (Black)");
+    assert_eq!(accounts.len(), 1);
     assert_eq!(saved.active_account, accounts[0].uuid);
     assert_eq!(accounts[0].username, "FirstPlayer");
+    assert_eq!(accounts[0].account_type, auth::AccountType::Offline);
 
     let ctx = Context::default();
     let mut reopened = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
@@ -5643,12 +6016,59 @@ fn headless_cli_launch_bypasses_setup_wizard() -> Result<()> {
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
     assert!(!launcher.preferences.setup_completed);
+    launcher.test_seed_minecraft_owner();
     let command = commandline::parse(["--launch", &instance.id, "--offline", "Player"].map(std::ffi::OsString::from))?;
-    crate::apply_initial_startup(&mut launcher, &ctx, command, Vec::new());
+    crate::apply_initial_startup(&mut launcher, &ctx, command, Vec::new(), Default::default());
     let started = launcher.test_launch_started();
     launcher.test_cancel_and_wait_launch();
     assert!(launcher.setup_wizard.is_none());
     assert!(started);
+    Ok(())
+}
+
+#[test]
+fn standalone_launch_closes_with_the_worker_result_and_reports_a_missing_id() -> Result<()> {
+    for succeeded in [true, false] {
+        let root = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().into())?);
+        let status = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            if succeeded {
+                launcher.begin_standalone_startup(ctx, true, Arc::clone(&status));
+                launcher.tx.send(Event::Exited("fixture".into(), Ok(()))).unwrap();
+            } else {
+                let command = commandline::parse(["--launch", "missing"].map(std::ffi::OsString::from)).unwrap();
+                crate::apply_initial_startup(&mut launcher, ctx, command, Vec::new(), Arc::clone(&status));
+            }
+            launcher.update_shell(ctx);
+        });
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&egui::ViewportCommand::Close));
+        assert_eq!(status.load(Ordering::Relaxed), i32::from(!succeeded));
+        assert!(launcher.setup_wizard.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn standalone_show_holds_open_only_for_the_instance_editor() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().into())?;
+    let instance = store.create("Edit Fixture", "", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let status = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+    let command = commandline::parse(["--show", &instance.id].map(std::ffi::OsString::from))?;
+    crate::apply_initial_startup(&mut launcher, &ctx, command, Vec::new(), Arc::clone(&status));
+    assert!(launcher.prefer_detached_dialogs());
+    assert!(matches!(&launcher.dialog, Some(Dialog::Edit(open, ..)) if open.id == instance.id));
+    let open = ctx.run(egui::RawInput::default(), |ctx| launcher.update_shell(ctx));
+    assert!(!open.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
+    launcher.dialog = None;
+    let closed = ctx.run(egui::RawInput::default(), |ctx| launcher.update_shell(ctx));
+    assert!(closed.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
+    assert_eq!(status.load(Ordering::Relaxed), 0);
     Ok(())
 }
 
@@ -5680,6 +6100,7 @@ fn setup_wizard_account_page_skips_and_keeps_footer_visible_at_minimum_size() ->
 #[test]
 fn setup_wizard_manual_java_confirmation_allows_no_help_and_yes() -> Result<()> {
     let profile = tempfile::tempdir()?;
+    auth::add_offline(profile.path(), "JavaTester")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
     launcher.news_checked = true;
@@ -5768,6 +6189,32 @@ fn drag_toolbar_grip(
 }
 
 #[test]
+fn instance_grid_drag_moves_the_instance_to_another_group() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::new(temp.path().to_owned())?;
+    let source = store.create("Source instance", "First group", "1.21.1", "grass")?;
+    store.create("Target instance", "Second group", "1.21.1", "grass")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.news_checked = true;
+    let size = vec2(950.0, 700.0);
+    setup_frame(&ctx, &mut launcher, size, vec![], false);
+    let out = setup_frame(&ctx, &mut launcher, size, vec![], false);
+    let start = ctx.read_response(Id::new(("instance_tile", &source.id))).context("Source instance tile")?.rect.center();
+    let target = find_label_recursive(&out, "Second group")?;
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    setup_frame(&ctx, &mut launcher, size, vec![egui::Event::PointerMoved(start), button(start, true)], false);
+    setup_frame(&ctx, &mut launcher, size, vec![egui::Event::PointerMoved(start + vec2(0.0, 15.0))], false);
+    setup_frame(&ctx, &mut launcher, size, vec![egui::Event::PointerMoved(target)], false);
+    setup_frame(&ctx, &mut launcher, size, vec![button(target, false)], false);
+    let moved = launcher.store.list()?.into_iter().find(|instance| instance.id == source.id).context("Moved instance")?;
+    assert_eq!(moved.group, "Second group");
+    Ok(())
+}
+
+#[test]
 fn movable_toolbars_drag_between_their_allowed_dock_areas() -> Result<()> {
     let profile = tempfile::tempdir()?;
     let store = Store::new(profile.path().into())?;
@@ -5779,10 +6226,11 @@ fn movable_toolbars_drag_between_their_allowed_dock_areas() -> Result<()> {
     launcher.apply_theme(&ctx);
     launcher.select(instance.id);
     launcher.news_checked = true;
-    launcher.latest_news = Some(crate::news::NewsItem {
+    launcher.news_articles = vec![crate::news::NewsItem {
         title: "Headline".into(),
         link: "https://example.com".into(),
-    });
+        content: String::new(),
+    }];
     let size = vec2(1200.0, 700.0);
     let _ = setup_frame(&ctx, &mut launcher, size, vec![], false);
     assert!(ctx.read_response(Id::new(("toolbar_grip", DockToolbar::Main))).is_some());
@@ -6538,7 +6986,7 @@ fn settings_accounts_shows_add_microsoft_and_unlocked_offline_and_live_msa_statu
 }
 
 #[test]
-fn settings_accounts_hide_add_microsoft_without_client_id() -> Result<()> {
+fn settings_accounts_create_offline_profile_without_microsoft() -> Result<()> {
     let _env = crate::build_config::EnvVarGuard::set_many(&[
         ("PRISM_MSA_CLIENT_ID", None),
         ("PRISM_MSA_BUILD_CLIENT_ID", Some("")),
@@ -6554,6 +7002,19 @@ fn settings_accounts_hide_add_microsoft_without_client_id() -> Result<()> {
     let texts: Vec<String> = collect_all_texts(&out).into_iter().map(|(t, _)| t).collect();
     assert!(texts.iter().all(|text| text != "Add Microsoft"));
     assert!(texts.iter().any(|text| text == "Add Offline"));
+    assert!(launcher.accounts.is_empty());
+
+    let size = vec2(720.0, 680.0);
+    let out = click_dialog_text(&ctx, &mut launcher, size, "Add Offline");
+    assert!(setup_label(&out, "Username:").is_some());
+    launcher.offline_name_input = "LocalPlayer".into();
+    click_dialog_text(&ctx, &mut launcher, size, "Add");
+
+    let accounts = auth::accounts(root.path())?;
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].username, "LocalPlayer");
+    assert_eq!(accounts[0].account_type, auth::AccountType::Offline);
+    assert_eq!(launcher.preferences.active_account, accounts[0].uuid);
     assert!(launcher.msa_login.is_none());
     Ok(())
 }
@@ -7247,6 +7708,7 @@ fn msa_review_regressions_preflight_tokens_keys_and_gating() -> Result<()> {
     launcher.dialog = None;
 
     // 2. Empty/whitespace Offline launch override on an MSA account opens ChooseOfflineNameDialog.
+    launcher.test_seed_minecraft_owner();
     launcher.launch_with_mode(
         &ctx,
         instance,
@@ -8517,9 +8979,8 @@ fn active_progress_blocks_background_shortcuts_across_edit_tabs_and_skins() -> R
 fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() -> Result<()> {
     let srv = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = srv.local_addr()?.port();
-    drop(srv);
-    let closed_tok = format!("http://127.0.0.1:{port}/token");
-    let _env = crate::build_config::EnvVarGuard::set("PRISM_MSA_TOKEN_URL", &closed_tok);
+    let held_token = format!("http://127.0.0.1:{port}/token");
+    let _env = crate::build_config::EnvVarGuard::set("PRISM_MSA_TOKEN_URL", &held_token);
     let _http_guard = crate::system::http::test_config_guard();
 
     let root = tempfile::tempdir()?;
@@ -8617,6 +9078,7 @@ fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() 
     assert!(launcher.active_progress.is_none());
     assert!(launcher.launch_refresh_wait.is_none());
     assert_eq!(launcher.flash, "Launch aborted.");
+    drop(srv);
 
     // Wait briefly for background refresh attempt to finish and drain event cleanly.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -9116,6 +9578,7 @@ fn modpack_install_interactive_stages_honor_detach_dialogs_and_error_host() -> R
         "Remote Detached".into(),
         String::new(),
         String::new(),
+        None,
     );
     launcher.show_error(anyhow::anyhow!("Remote import notice"));
 
@@ -11187,6 +11650,300 @@ fn msa_login_default_account_reauth_replacement_and_refresh_race_guards() -> Res
         launcher.events(&ctx);
         thread::sleep(Duration::from_millis(10));
     }
+    Ok(())
+}
+
+#[test]
+fn export_dialogs_match_upstream_layout_chrome_and_scoped_trees() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let inst = store.create("26.3 SMP", "GroupA", "1.21.1", "grass")?;
+    fs::write(inst.path.join("prism-rust-launch.log"), "launch log")?;
+    fs::create_dir_all(inst.game_dir().join("config"))?;
+    fs::write(inst.game_dir().join("config/client.toml"), "ok = true")?;
+    fs::create_dir_all(inst.game_dir().join("coremods"))?;
+    fs::write(inst.game_dir().join("coremods/dummy.txt"), "x")?;
+    fs::create_dir_all(inst.game_dir().join("mods/.index"))?;
+    fs::write(inst.game_dir().join("mods/.index/sodium.pw.toml"), "slug = \"sodium\"")?;
+    fs::write(inst.game_dir().join("mods/sodium.jar"), "jar")?;
+    fs::write(inst.game_dir().join("extra.pw.toml"), "toml")?;
+    fs::write(inst.path.join(".packignore"), "minecraft/coremods\n")?;
+
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.preferences.max_mb = Some(10_096);
+
+    let render_at_size = |launcher: &mut Launcher, size: Vec2, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                launcher.show_dialog(ctx);
+            },
+        )
+    };
+    let collect_all_texts = |output: &egui::FullOutput| -> Vec<(String, egui::Rect)> {
+        fn walk(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, egui::Rect)>) {
+            for item in shapes {
+                walk_shape(&item.shape, out);
+            }
+        }
+        fn walk_shape(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((
+                        t.galley.job.text.clone(),
+                        egui::Rect::from_min_size(t.pos, t.galley.rect.size()),
+                    ));
+                }
+                egui::Shape::Vec(children) => {
+                    for ch in children {
+                        walk_shape(ch, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(&output.shapes, &mut out);
+        out
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    // 1. Detached viewport titles, exact upstream dimensions, and window button chrome (no _ / []).
+    launcher.preferences.detach_dialogs = true;
+    for (format, expected_title, expected_size) in [
+        (
+            super::pack_export::Format::PrismZip,
+            super::message_box::message_viewport_title("Export Instance"),
+            vec2(720.0, 625.0),
+        ),
+        (
+            super::pack_export::Format::Modrinth,
+            super::message_box::message_viewport_title("Export Modrinth Pack"),
+            vec2(650.0, 532.0),
+        ),
+        (
+            super::pack_export::Format::CurseForge,
+            super::message_box::message_viewport_title("Export CurseForge Pack"),
+            vec2(650.0, 532.0),
+        ),
+    ] {
+        let form = PackExportForm::new_with_format(inst.clone(), format);
+        let builder = Launcher::export_viewport_builder(&form);
+        assert_eq!(builder.title.as_deref(), Some(expected_title.as_str()));
+        assert_eq!(builder.inner_size, Some(expected_size));
+        assert_eq!(builder.minimize_button, Some(false));
+        assert_eq!(builder.maximize_button, Some(false));
+        assert_eq!(builder.resizable, Some(true));
+        launcher.dialog = Some(Dialog::Export(form));
+        let _ = render_at_size(&mut launcher, vec2(1024.0, 800.0), vec![]);
+    }
+    launcher.preferences.detach_dialogs = false;
+
+    // 2. Export Instance (PrismZip): Name/Size header, auto-expanded minecraft, no tofu glyph, aligned footer.
+    launcher.dialog = Some(Dialog::Export(PackExportForm::new_with_format(
+        inst.clone(),
+        super::pack_export::Format::PrismZip,
+    )));
+    let _ = render_at_size(&mut launcher, vec2(900.0, 720.0), vec![]);
+    let zip_out = render_at_size(&mut launcher, vec2(900.0, 720.0), vec![]);
+    let zip_texts = collect_all_texts(&zip_out);
+    let has_text = |texts: &[(String, egui::Rect)], s: &str| texts.iter().any(|(t, _)| t == s);
+    assert!(has_text(&zip_texts, "Name"));
+    assert!(has_text(&zip_texts, "Size"));
+    assert!(has_text(&zip_texts, "minecraft"));
+    assert!(has_text(&zip_texts, "config"));
+    assert!(has_text(&zip_texts, "coremods"));
+    assert!(has_text(&zip_texts, "instance.cfg"));
+    assert!(has_text(&zip_texts, "mmc-pack.json"));
+    assert!(!has_text(&zip_texts, "▸") && !has_text(&zip_texts, "▾"));
+    let zip_ok = find_label_recursive(&zip_out, "OK")?;
+    let zip_cancel = find_label_recursive(&zip_out, "Cancel")?;
+    assert!((zip_ok.y - zip_cancel.y).abs() < 2.0);
+    if !cfg!(target_os = "macos") {
+        assert!(zip_ok.x < zip_cancel.x);
+    }
+
+    // 3. Export Modrinth Pack: Description + full-width Options, Summary (no colon), QTreeView at game_dir(), no Select all.
+    launcher.dialog = Some(Dialog::Export(PackExportForm::new_with_format(
+        inst.clone(),
+        super::pack_export::Format::Modrinth,
+    )));
+    let _ = render_at_size(&mut launcher, vec2(900.0, 720.0), vec![]);
+    let mr_out = render_at_size(&mut launcher, vec2(900.0, 720.0), vec![]);
+    let mr_texts = collect_all_texts(&mr_out);
+    for required in [
+        "Description",
+        "Options",
+        "Name:",
+        "Version:",
+        "Summary",
+        "Files",
+        "Mark disabled files as optional",
+        "26.3 SMP",
+        "1.0.0",
+        "config",
+        "mods",
+        "OK",
+        "Cancel",
+    ] {
+        assert!(has_text(&mr_texts, required), "Missing Modrinth label `{required}`");
+    }
+    for forbidden in [
+        "Summary:",
+        "Author:",
+        "Recommended Memory:",
+        "Select all",
+        "Clear selection",
+        "minecraft",
+        "instance.cfg",
+        "prism-rust-launch.log",
+        ".index",
+        "extra.pw.toml",
+    ] {
+        assert!(!has_text(&mr_texts, forbidden), "Unexpected Modrinth label `{forbidden}`");
+    }
+    // Verify Description and Options GroupBoxes both span full width cleanly (no half-width Options box).
+    let collect_stroked_boxes = |output: &egui::FullOutput| -> Vec<egui::Rect> {
+        let mut rects = Vec::new();
+        for item in &output.shapes {
+            if let egui::Shape::Rect(r) = &item.shape
+                && r.stroke != egui::Stroke::NONE
+                && r.rect.width() > 300.0
+                && r.rect.height() > 100.0
+            {
+                rects.push(r.rect);
+            }
+        }
+        rects
+    };
+    let mr_boxes = collect_stroked_boxes(&mr_out);
+    let desc_box = mr_boxes
+        .iter()
+        .find(|r| r.contains(mr_texts.iter().find(|(t, _)| t == "Summary").unwrap().1.center()))
+        .copied()
+        .context("Missing Description GroupBox stroke rect")?;
+    let opts_box = mr_boxes
+        .iter()
+        .find(|r| r.contains(mr_texts.iter().find(|(t, _)| t == "Files").unwrap().1.center()))
+        .copied()
+        .context("Missing Options GroupBox stroke rect")?;
+    assert!((desc_box.width() - opts_box.width()).abs() < 2.0);
+    assert!((desc_box.left() - opts_box.left()).abs() < 2.0);
+    assert!(opts_box.width() > 580.0, "Options box should span full dialog width");
+
+    // Clicking config checkbox in Modrinth unchecks config via pointer click.
+    let (_, config_rect) = mr_texts
+        .iter()
+        .find(|(t, _)| t == "config")
+        .context("Missing config row")?;
+    let config_chk_pos = pos2(config_rect.left() - 32.0, config_rect.center().y);
+    let _ = render_at_size(
+        &mut launcher,
+        vec2(900.0, 720.0),
+        vec![egui::Event::PointerMoved(config_chk_pos), click(config_chk_pos, true)],
+    );
+    let _ = render_at_size(
+        &mut launcher,
+        vec2(900.0, 720.0),
+        vec![click(config_chk_pos, false)],
+    );
+    let _ = render_at_size(&mut launcher, vec2(900.0, 720.0), vec![]);
+    if let Some(Dialog::Export(ref mut form)) = launcher.dialog {
+        assert!(form.can_export());
+        form.save_choices(&launcher.store)?;
+        assert!(launcher.store.export_settings(&inst).is_ok());
+        assert!(
+            fs::read_to_string(inst.path.join(".packignore"))?
+                .lines()
+                .any(|line| line == "minecraft/config"),
+            "Clicking config checkbox must block minecraft/config in .packignore"
+        );
+    }
+
+    // Check Name header sorts Modrinth folders in descending order when clicked (config < coremods < mods -> mods first).
+    let (_, name_hdr_rect) = mr_texts
+        .iter()
+        .find(|(t, _)| t == "Name")
+        .context("Missing Name header")?
+        .clone();
+    let _ = render_at_size(
+        &mut launcher,
+        vec2(900.0, 720.0),
+        vec![egui::Event::PointerMoved(name_hdr_rect.center()), click(name_hdr_rect.center(), true)],
+    );
+    let mr_sorted = render_at_size(
+        &mut launcher,
+        vec2(900.0, 720.0),
+        vec![click(name_hdr_rect.center(), false)],
+    );
+    let sorted_texts = collect_all_texts(&mr_sorted);
+    let mods_y = sorted_texts.iter().find(|(t, _)| t == "mods").unwrap().1.min.y;
+    let config_y = sorted_texts.iter().find(|(t, _)| t == "config").unwrap().1.min.y;
+    assert!(mods_y < config_y, "Clicking Name header twice/once should flip config/mods order");
+
+    // 4. Export CurseForge Pack: Description with Author:, Options with 10096 MiB spinbox + scoped tree, Cancel saves choices.
+    launcher.dialog = Some(Dialog::Export(PackExportForm::new_with_format(
+        inst.clone(),
+        super::pack_export::Format::CurseForge,
+    )));
+    let _ = render_at_size(&mut launcher, vec2(900.0, 720.0), vec![]);
+    let cf_out = render_at_size(&mut launcher, vec2(900.0, 720.0), vec![]);
+    let cf_texts = collect_all_texts(&cf_out);
+    for required in [
+        "Description",
+        "Options",
+        "Name:",
+        "Version:",
+        "Author:",
+        "Recommended Memory:",
+        "10096 MiB",
+        "Files",
+        "Mark disabled files as optional",
+        "config",
+        "mods",
+        "OK",
+        "Cancel",
+    ] {
+        assert!(has_text(&cf_texts, required), "Missing CurseForge label `{required}`");
+    }
+    for forbidden in [
+        "Summary",
+        "minecraft",
+        "instance.cfg",
+        "prism-rust-launch.log",
+        ".index",
+        "extra.pw.toml",
+    ] {
+        assert!(!has_text(&cf_texts, forbidden), "Unexpected CurseForge label `{forbidden}`");
+    }
+
+    // Cancel persists settings cleanly matching QDialog::done().
+    let cancel_pos = find_label_recursive(&cf_out, "Cancel")?;
+    let _ = render_at_size(
+        &mut launcher,
+        vec2(900.0, 720.0),
+        vec![egui::Event::PointerMoved(cancel_pos), click(cancel_pos, true)],
+    );
+    let _ = render_at_size(
+        &mut launcher,
+        vec2(900.0, 720.0),
+        vec![click(cancel_pos, false)],
+    );
+    assert!(launcher.dialog.is_none());
+    let saved_cfg = launcher.store.export_settings(&inst)?;
+    assert_eq!(saved_cfg.get("ExportVersion").as_deref(), Some("1.0.0"));
+    assert_eq!(saved_cfg.get("ExportOptionalFiles").as_deref(), Some("true"));
     Ok(())
 }
 
