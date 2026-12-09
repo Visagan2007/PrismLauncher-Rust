@@ -222,15 +222,43 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_clipboard_payload_has_a_unicode_file_drop_list() {
+    fn windows_clipboard_payload_has_a_unicode_file_drop_list() -> Result<()> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::{
+            Foundation::GlobalFree,
+            System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock},
+            UI::Shell::{DragQueryFileW, HDROP},
+        };
+
         let paths = [PathBuf::from(r"C:\Fixture\My World.png"), PathBuf::from(r"C:\Fixture\家.png")];
         let bytes = file_drop_payload(&paths);
-        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 20);
-        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1);
-        let (pairs, remainder) = bytes[20..].as_chunks::<2>();
-        assert!(remainder.is_empty());
-        let tail = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect::<Vec<_>>();
-        assert_eq!(String::from_utf16(&tail).unwrap(), "C:\\Fixture\\My World.png\0C:\\Fixture\\家.png\0\0");
+        // Use the Windows shell's CF_HDROP reader without replacing the desktop clipboard.
+        let (count, decoded) = unsafe {
+            let memory = GlobalAlloc(GHND, bytes.len())?;
+            let buffer = GlobalLock(memory).cast::<u8>();
+            if buffer.is_null() {
+                let _ = GlobalFree(memory);
+                anyhow::bail!("Could not allocate a file-drop test buffer");
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
+            let _ = GlobalUnlock(memory);
+            let drop = HDROP(memory.0);
+            let count = DragQueryFileW(drop, u32::MAX, None);
+            let decoded = (0..paths.len())
+                .map(|index| {
+                    let index = index as u32;
+                    let len = DragQueryFileW(drop, index, None) as usize;
+                    let mut path = vec![0; len + 1];
+                    let read = DragQueryFileW(drop, index, Some(&mut path)) as usize;
+                    PathBuf::from(std::ffi::OsString::from_wide(&path[..read]))
+                })
+                .collect::<Vec<_>>();
+            let _ = GlobalFree(memory);
+            (count, decoded)
+        };
+        assert_eq!(count as usize, paths.len());
+        assert_eq!(decoded, paths);
+        Ok(())
     }
     use image::{Rgba, RgbaImage};
 

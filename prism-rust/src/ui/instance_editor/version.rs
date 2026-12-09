@@ -104,17 +104,21 @@ impl VersionPageState {
         modal.loading = false;
         match result {
             Ok(entries) => {
-                modal.selected = entries
+                modal.selected_version = entries
                     .iter()
-                    .position(|e| e.version == modal.current_version)
-                    .or_else(|| entries.iter().position(|e| e.kind == "recommended"))
-                    .or_else(|| (!entries.is_empty()).then_some(0));
+                    .find(|e| e.version == modal.current_version)
+                    .or_else(|| entries.iter().find(|e| e.recommended))
+                    .or_else(|| entries.first())
+                    .map(|e| e.version.clone())
+                    .unwrap_or_default();
+                modal.scroll_to_selection = !modal.selected_version.is_empty();
                 modal.versions = entries;
                 modal.error = None;
             }
             Err(error) => {
                 modal.versions.clear();
-                modal.selected = None;
+                modal.selected_version.clear();
+                modal.scroll_to_selection = false;
                 modal.error = Some(format!("{error:#}"));
             }
         }
@@ -165,8 +169,17 @@ pub(in crate::ui) struct ChangeVersionModal {
     loading: bool,
     filter: String,
     versions: Vec<ComponentVersionEntry>,
-    selected: Option<usize>,
+    selected_version: String,
+    scroll_to_selection: bool,
     error: Option<String>,
+}
+
+struct ChangeVersionLookup {
+    uid: String,
+    component_name: String,
+    current_version: String,
+    mc_version: String,
+    filter: String,
 }
 
 impl ChangeVersionModal {
@@ -178,9 +191,14 @@ impl ChangeVersionModal {
                 || contains_ignore_ascii_case(&entry.kind, query)).then_some(index)
         }).collect();
         if (search_changed && !query.is_empty())
-            || self.selected.is_none_or(|index| !visible.contains(&index))
+            || !visible
+                .iter()
+                .any(|&index| self.versions[index].version == self.selected_version)
         {
-            self.selected = visible.first().copied();
+            self.selected_version = visible
+                .first()
+                .map(|&index| self.versions[index].version.clone())
+                .unwrap_or_default();
         }
         visible
     }
@@ -283,7 +301,32 @@ impl Launcher {
         components: &[ProfileComponent],
         mc_version: String,
     ) {
-        let uid = component.uid.clone();
+        self.start_component_version_lookup(
+            ctx,
+            ChangeVersionLookup {
+                uid: component.uid.clone(),
+                component_name: component.name.clone(),
+                current_version: component.version.clone(),
+                mc_version,
+                filter: String::new(),
+            },
+            components,
+        );
+    }
+
+    fn start_component_version_lookup(
+        &mut self,
+        ctx: &Context,
+        query: ChangeVersionLookup,
+        components: &[ProfileComponent],
+    ) {
+        let ChangeVersionLookup {
+            uid,
+            component_name,
+            current_version,
+            mc_version,
+            filter,
+        } = query;
         let recommended = if matches!(uid.as_str(), "org.lwjgl" | "org.lwjgl3") {
             components
                 .iter()
@@ -296,30 +339,41 @@ impl Launcher {
         let request_id = self.next_request_id();
         self.editor_page_state.version_page.change_version = Some(ChangeVersionModal {
             uid: uid.clone(),
-            component_name: component.name.clone(),
-            current_version: component.version.clone(),
+            component_name,
+            current_version: current_version.clone(),
             request_id,
             loading: true,
-            filter: String::new(),
+            filter,
             versions: Vec::new(),
-            selected: None,
+            selected_version: current_version,
+            scroll_to_selection: false,
             error: None,
         });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| -> Result<Vec<ComponentVersionEntry>> {
                 if uid == "net.minecraft" {
-                    Ok(minecraft::versions()?
+                    let versions = minecraft::versions()?;
+                    let latest_release = versions
+                        .iter()
+                        .find(|v| v.kind == "release")
+                        .map(|v| v.id.clone());
+                    Ok(versions
                         .into_iter()
-                        .map(|v| ComponentVersionEntry {
-                            version: v.id,
-                            kind: v.kind,
-                            released: v
+                        .map(|v| {
+                            let is_recommended = latest_release.as_deref() == Some(v.id.as_str());
+                            let released = v
                                 .release_time
                                 .split('T')
                                 .next()
                                 .unwrap_or(&v.release_time)
-                                .to_owned(),
+                                .to_owned();
+                            ComponentVersionEntry {
+                                version: v.id,
+                                kind: v.kind,
+                                released,
+                                recommended: is_recommended,
+                            }
                         })
                         .collect())
                 } else if matches!(
@@ -332,21 +386,24 @@ impl Launcher {
                 ) {
                     Ok(minecraft::loader_version_details(&uid, &mc_version)?
                         .into_iter()
-                        .map(|v| ComponentVersionEntry {
-                            version: v.version,
-                            kind: if v.recommended {
-                                "recommended".into()
-                            } else if !v.kind.is_empty() {
+                        .map(|v| {
+                            let kind = if !v.kind.is_empty() {
                                 v.kind
                             } else {
                                 "release".into()
-                            },
-                            released: v
+                            };
+                            let released = v
                                 .release_time
                                 .split('T')
                                 .next()
                                 .unwrap_or(&v.release_time)
-                                .to_owned(),
+                                .to_owned();
+                            ComponentVersionEntry {
+                                version: v.version,
+                                kind,
+                                released,
+                                recommended: v.recommended,
+                            }
                         })
                         .collect())
                 } else {
@@ -631,9 +688,17 @@ impl Launcher {
                     ui.set_max_height(height);
                     ui.spacing_mut().item_spacing.y = 4.0;
 
-                    let info_reserved = if info_content.is_empty() { 0.0 } else { 124.0 };
-                    let search_h = 26.0;
-                    let table_h = (height - search_h - info_reserved - 12.0).max(110.0);
+                    let row_gap = ui.spacing().item_spacing.y;
+                    let error_h = if cache_error.is_some() {
+                        ui.text_style_height(&egui::TextStyle::Body) + row_gap
+                    } else {
+                        0.0
+                    };
+                    let search_h = widgets::EDITOR_SEARCH_HEIGHT;
+                    let info_h = widgets::measure_info_frame_height(ui, left_w, None, &info_content);
+                    let bottom_reserved =
+                        row_gap + search_h + if info_h > 0.0 { row_gap + info_h } else { 0.0 };
+                    let table_h = (height - error_h - bottom_reserved).max(110.0);
 
                     if let Some(err) = &cache_error {
                         ui.colored_label(ui.visuals().error_fg_color, err);
@@ -687,17 +752,20 @@ impl Launcher {
                             let (row_rect, row_resp) =
                                 ui.allocate_exact_size(vec2(row_w, 22.0), Sense::click());
                             let painter = ui.painter().with_clip_rect(row_rect);
-                            if is_sel {
-                                painter.rect_filled(row_rect, 0.0, highlight_bg);
-                            } else if vis_idx % 2 == 1 {
-                                painter.rect_filled(row_rect, 0.0, self.active_theme.active.alternate_base);
+                            let overlay = if is_sel {
+                                Some(highlight_bg)
                             } else if row_resp.hovered() {
-                                painter.rect_filled(
-                                    row_rect,
-                                    0.0,
-                                    ui.visuals().widgets.hovered.bg_fill,
-                                );
-                            }
+                                Some(ui.visuals().widgets.hovered.bg_fill)
+                            } else {
+                                None
+                            };
+                            widgets::paint_table_row_background(
+                                &painter,
+                                row_rect,
+                                &self.active_theme,
+                                vis_idx % 2 == 1,
+                                overlay,
+                            );
 
                             let cb_rect = egui::Rect::from_center_size(
                                 pos2(row_rect.left() + 14.0, row_rect.center().y),
@@ -819,24 +887,18 @@ impl Launcher {
                         },
                     );
 
-                    ui.add_space(2.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.editor_search)
-                            .hint_text("Search")
-                            .desired_width(left_w),
-                    );
+                    ui.add(widgets::editor_search_edit(&mut self.editor_search, left_w));
 
-                    if !info_content.is_empty() {
-                        ui.add_space(2.0);
-                        if let Some(link) = widgets::info_frame(
+                    if !info_content.is_empty()
+                        && let Some(link) = widgets::info_frame(
                             ui,
                             "version_info_frame",
                             left_w,
                             None,
                             &info_content,
-                        ) {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(link));
-                        }
+                        )
+                    {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(link));
                     }
                 },
             );
@@ -1308,7 +1370,9 @@ impl Launcher {
 
         if let Some(mut modal_state) = self.editor_page_state.version_page.change_version.take() {
             let mut commit_version: Option<String> = None;
+            let mut reload_requested = false;
             let modal_id = Id::new("change_component_version_dialog");
+            let star_tex_id = self.artwork.glyphs.get("star").map(|t| t.id());
             let modal = widgets::show_modal_with_enabled(
                 ctx,
                 modal_id,
@@ -1320,130 +1384,145 @@ impl Launcher {
                 if !parent_enabled {
                     ui.disable();
                 }
-                ui.set_width(480.0);
+                const MODAL_W: f32 = 420.0;
+                const SECTION_H: f32 = 278.0;
+                ui.set_width(MODAL_W);
                 ui.heading(format!("Change {} version", modal_state.component_name));
                 ui.separator();
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut modal_state.filter)
-                        .hint_text("Search versions")
-                        .desired_width(460.0),
-                );
                 ui.add_space(4.0);
-                if modal_state.loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Loading versions…");
-                    });
-                } else if let Some(err) = &modal_state.error {
-                    if matches!(modal_state.uid.as_str(), "net.fabricmc.intermediary" | "org.quiltmc.hashed") {
-                        ui.label("Couldn't load or download the intermediary mappings version lists!");
-                    }
-                    ui.colored_label(ui.visuals().error_fg_color, err);
-                } else if modal_state.versions.is_empty() {
-                    let message = if matches!(modal_state.uid.as_str(), "net.fabricmc.intermediary" | "org.quiltmc.hashed") {
-                        "No intermediary mappings versions are currently available."
-                    } else {
-                        "No versions are currently available."
-                    };
-                    ui.label(message);
+
+                let is_intermediary = matches!(
+                    modal_state.uid.as_str(),
+                    "net.fabricmc.intermediary" | "org.quiltmc.hashed"
+                );
+                let empty_msg = if is_intermediary {
+                    "No intermediary mappings versions are currently available."
                 } else {
-                    let filtered = modal_state.visible_versions(search.changed());
-                    let mut scroll_to_selection = search.changed();
-                    if search.has_focus() {
-                        let movement = ui.input_mut(|input| {
-                            isize::from(input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
-                                - isize::from(input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
-                        });
-                        if movement != 0
-                            && let Some(position) = filtered.iter().position(|index| Some(*index) == modal_state.selected)
-                            && let Some(next) = position.checked_add_signed(movement)
-                            && let Some(&index) = filtered.get(next)
-                        {
-                            modal_state.selected = Some(index);
-                            scroll_to_selection = true;
-                        }
+                    "No versions are currently available."
+                };
+                let formatted_err = modal_state.error.as_ref().map(|err| {
+                    if is_intermediary {
+                        format!("Couldn't load or download the intermediary mappings version lists!\n{err}")
+                    } else {
+                        err.clone()
                     }
-                    let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for idx in filtered {
-                                let entry = &modal_state.versions[idx];
-                                let is_sel = modal_state.selected == Some(idx);
-                                let (r, resp) = ui.allocate_exact_size(
-                                    vec2(ui.available_width(), 22.0),
-                                    Sense::click(),
-                                );
-                                if is_sel {
-                                    ui.painter().rect_filled(r, 0.0, highlight_bg);
-                                    if scroll_to_selection {
-                                        resp.scroll_to_me(Some(Align::Center));
-                                    }
-                                } else if resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        r,
-                                        0.0,
-                                        ui.visuals().widgets.hovered.bg_fill,
-                                    );
-                                }
-                                let col = if is_sel {
-                                    highlight_fg
-                                } else {
-                                    ui.visuals().text_color()
-                                };
-                                ui.painter().text(
-                                    pos2(r.left() + 8.0, r.center().y),
-                                    Align2::LEFT_CENTER,
-                                    &entry.version,
-                                    FontId::proportional(12.0),
-                                    col,
-                                );
-                                if !entry.kind.is_empty() {
-                                    ui.painter().text(
-                                        pos2(r.right() - 100.0, r.center().y),
-                                        Align2::LEFT_CENTER,
-                                        &entry.kind,
-                                        FontId::proportional(11.5),
-                                        col,
-                                    );
-                                }
-                                if !entry.released.is_empty() {
-                                    ui.painter().text(
-                                        pos2(r.right() - 8.0, r.center().y),
-                                        Align2::RIGHT_CENTER,
-                                        &entry.released,
-                                        FontId::proportional(11.5),
-                                        col,
-                                    );
-                                }
-                                if resp.clicked() {
-                                    modal_state.selected = Some(idx);
-                                }
-                                if resp.double_clicked() {
-                                    commit_version = Some(entry.version.clone());
-                                }
-                            }
-                        });
+                });
+
+                let filtered = modal_state.visible_versions(false);
+                let scroll_to_selection = std::mem::take(&mut modal_state.scroll_to_selection);
+                let ver_outcome = Self::render_version_select_widget(
+                    ui,
+                    widgets::VersionSelectSpec {
+                        id_salt: "change_component_version_table",
+                        width: MODAL_W,
+                        section_height: SECTION_H,
+                        loading: modal_state.loading,
+                        error: formatted_err.as_deref(),
+                        empty_message: empty_msg,
+                        star_tex_id,
+                        allow_manual_entry: false,
+                        scroll_to_selection,
+                    },
+                    &mut modal_state.selected_version,
+                    &mut modal_state.filter,
+                    filtered.len(),
+                    |row_idx| {
+                        let entry = &modal_state.versions[filtered[row_idx]];
+                        widgets::VersionTableCell {
+                            version: &entry.version,
+                            release_time: &entry.released,
+                            kind: &entry.kind,
+                            recommended: entry.recommended,
+                            installed: !modal_state.current_version.is_empty()
+                                && entry.version == modal_state.current_version,
+                        }
+                    },
+                );
+                if ver_outcome.search_changed {
+                    let _ = modal_state.visible_versions(true);
+                    modal_state.scroll_to_selection = true;
                 }
+                if ver_outcome.retry_clicked {
+                    reload_requested = true;
+                }
+                if let Some(ver) = ver_outcome.double_clicked {
+                    commit_version = Some(ver);
+                }
+
                 let can_ok = !modal_state.loading
                     && modal_state
-                        .selected
-                        .and_then(|i| modal_state.versions.get(i))
-                        .is_some();
-                widgets::dialog_buttons(ui, |ui| {
-                    let ok = ui.add_enabled(can_ok, egui::Button::new("OK")).clicked();
-                    let cancel = ui.button("Cancel").clicked();
-                    (ok, cancel)
-                })
+                        .versions
+                        .iter()
+                        .any(|entry| entry.version == modal_state.selected_version);
+
+                ui.add_space(6.0);
+                ui.allocate_ui_with_layout(
+                    vec2(MODAL_W, 26.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().button_padding = vec2(14.0, 4.0);
+                        ui.spacing_mut().interact_size = vec2(75.0, 24.0);
+                        if ui
+                            .add_enabled(
+                                !modal_state.loading,
+                                egui::Button::new("Refresh").min_size(vec2(75.0, 24.0)),
+                            )
+                            .on_hover_text("Reloads the version list.")
+                            .clicked()
+                        {
+                            reload_requested = true;
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().button_padding = vec2(14.0, 4.0);
+                            ui.spacing_mut().interact_size = vec2(75.0, 24.0);
+                            let pair = [
+                                ("OK", widgets::DialogButtonGroup::Accept),
+                                ("Cancel", widgets::DialogButtonGroup::Reject),
+                            ];
+                            let mut ok_clicked = false;
+                            let mut cancel_clicked = false;
+                            for &(label, group) in widgets::platform_button_order(&pair, |(_, g)| *g) {
+                                match group {
+                                    widgets::DialogButtonGroup::Accept => {
+                                        if ui
+                                            .add_enabled(can_ok, egui::Button::new(label).min_size(vec2(75.0, 24.0)))
+                                            .clicked()
+                                        {
+                                            ok_clicked = true;
+                                        }
+                                    }
+                                    widgets::DialogButtonGroup::Reject | widgets::DialogButtonGroup::Destructive => {
+                                        if ui.add(egui::Button::new(label).min_size(vec2(75.0, 24.0))).clicked() {
+                                            cancel_clicked = true;
+                                        }
+                                    }
+                                }
+                            }
+                            (ok_clicked, cancel_clicked)
+                        })
+                        .inner
+                    },
+                )
+                .inner
             });
-            if modal.inner.0
-                && let Some(ver) = modal_state
-                    .selected
-                    .and_then(|i| modal_state.versions.get(i))
-                    .map(|e| e.version.clone())
+            let accept_enter = parent_enabled
+                && modal.is_top_modal
+                && !modal.any_popup_open
+                && !modal_state.loading
+                && modal_state
+                    .versions
+                    .iter()
+                    .any(|entry| entry.version == modal_state.selected_version)
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            if (modal.inner.0 || accept_enter)
+                && modal_state
+                    .versions
+                    .iter()
+                    .any(|entry| entry.version == modal_state.selected_version)
             {
-                commit_version = Some(ver);
+                commit_version = Some(modal_state.selected_version.clone());
             }
             if let Some(new_ver) = commit_version {
                 match self
@@ -1459,6 +1538,18 @@ impl Launcher {
                     }
                     Err(error) => self.show_error(error),
                 }
+            } else if reload_requested {
+                self.start_component_version_lookup(
+                    ctx,
+                    ChangeVersionLookup {
+                        uid: modal_state.uid,
+                        component_name: modal_state.component_name,
+                        current_version: modal_state.current_version,
+                        mc_version: mc_version.to_owned(),
+                        filter: modal_state.filter,
+                    },
+                    comps,
+                );
             } else if !modal.inner.1 && !(parent_enabled && widgets::dialog_escape(ctx, &modal)) {
                 self.editor_page_state.version_page.change_version = Some(modal_state);
             }
@@ -1747,27 +1838,32 @@ fn component_version_entries(
     minecraft: &str,
     recommended: Option<&str>,
 ) -> Vec<ComponentVersionEntry> {
-    versions
+    let mut out: Vec<ComponentVersionEntry> = versions
         .into_iter()
         .filter(|entry| entry.minecraft_parent().is_none_or(|parent| parent == minecraft))
-        .map(|entry| {
-            let kind = if entry.recommended || recommended == Some(entry.version.as_str()) {
-                "recommended".into()
+        .map(|entry| ComponentVersionEntry {
+            recommended: entry.recommended || recommended == Some(entry.version.as_str()),
+            version: entry.version,
+            kind: if entry.kind.is_empty() {
+                "release".into()
             } else {
                 entry.kind
-            };
-            ComponentVersionEntry {
-                version: entry.version,
-                kind,
-                released: entry
-                    .release_time
-                    .as_deref()
-                    .and_then(|time| time.split('T').next())
-                    .unwrap_or_default()
-                    .to_owned(),
-            }
+            },
+            released: entry
+                .release_time
+                .as_deref()
+                .and_then(|time| time.split('T').next())
+                .unwrap_or_default()
+                .to_owned(),
         })
-        .collect()
+        .collect();
+    if recommended.is_none()
+        && !out.iter().any(|entry| entry.recommended)
+        && let Some(first_release) = out.iter_mut().find(|entry| entry.kind == "release")
+    {
+        first_release.recommended = true;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1783,20 +1879,27 @@ mod tests {
             request_id: 1,
             loading: false,
             filter: "3.3".into(),
-            versions: ["3.2.2", "3.3.1", "3.3.3"].into_iter().map(|version| ComponentVersionEntry {
-                version: version.into(), kind: "release".into(), released: String::new(),
-            }).collect(),
-            selected: Some(0),
+            versions: ["3.2.2", "3.3.1", "3.3.3"]
+                .into_iter()
+                .map(|version| ComponentVersionEntry {
+                    version: version.into(),
+                    kind: "release".into(),
+                    released: String::new(),
+                    recommended: false,
+                })
+                .collect(),
+            selected_version: "3.2.2".into(),
+            scroll_to_selection: false,
             error: None,
         };
         assert_eq!(modal.visible_versions(true), [1, 2]);
-        assert_eq!(modal.selected, Some(1));
+        assert_eq!(modal.selected_version, "3.3.1");
         modal.filter = "missing".into();
         assert!(modal.visible_versions(true).is_empty());
-        assert_eq!(modal.selected, None);
+        assert!(modal.selected_version.is_empty());
         modal.filter.clear();
         assert_eq!(modal.visible_versions(true), [0, 1, 2]);
-        assert_eq!(modal.selected, Some(0));
+        assert_eq!(modal.selected_version, "3.2.2");
     }
 
     #[test]
@@ -1809,8 +1912,10 @@ mod tests {
         let entries = component_version_entries(versions, "1.21.1", Some("compatible"));
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].version, "independent");
+        assert!(!entries[0].recommended);
         assert_eq!(entries[1].version, "compatible");
-        assert_eq!(entries[1].kind, "recommended");
+        assert!(entries[1].recommended);
+        assert_eq!(entries[1].kind, "release");
     }
 
     #[test]
@@ -2066,6 +2171,229 @@ mod tests {
         )?;
         page.refresh_with_caches(&instance, &mut caches);
         assert_eq!(page.cached[0].version, "1.21.4-custom");
+        Ok(())
+    }
+
+    #[test]
+    fn intermediary_and_hashed_mappings_enable_change_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_owned())?;
+        let instance = store.create("Mappings Fixture", "", "26.3", "default")?;
+        std::fs::write(
+            instance.path.join("mmc-pack.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "formatVersion": 1,
+                "components": [
+                    {"uid": "org.lwjgl3", "version": "3.4.3", "dependencyOnly": true},
+                    {"uid": "net.minecraft", "version": "26.3", "important": true},
+                    {"uid": "net.fabricmc.intermediary", "version": "26.3", "dependencyOnly": true},
+                    {"uid": "org.quiltmc.hashed", "version": "26.3", "dependencyOnly": true},
+                    {"uid": "net.fabricmc.fabric-loader", "version": "0.20.1"}
+                ]
+            }))?,
+        )?;
+        let comps = load_instance_components(&instance)?;
+        for uid in [
+            "org.lwjgl3",
+            "net.minecraft",
+            "net.fabricmc.intermediary",
+            "org.quiltmc.hashed",
+            "net.fabricmc.fabric-loader",
+        ] {
+            let comp = comps
+                .iter()
+                .find(|c| c.uid == uid)
+                .with_context(|| format!("Missing component {uid}"))?;
+            assert!(
+                comp.is_version_changeable(),
+                "{uid} must allow Change Version"
+            );
+        }
+
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.editor_selected_component = Some(2); // net.fabricmc.intermediary
+        let mut notes = NotesDraft::load(&launcher.store, &instance);
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0));
+        let out = ctx.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let mut page = crate::ui::EditPage::Version;
+                    assert!(launcher.edit(ui, &instance, &mut page, &mut notes, 746.0));
+                });
+            },
+        );
+        let disabled_text = ctx.style().visuals.weak_text_color();
+        let change_btn_text = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t)
+                    if t.pos.x > 700.0 && t.galley.job.text.trim() == "Change Version" =>
+                {
+                    Some(t.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .context("Missing Change Version button on Version WideBar")?;
+        assert_ne!(
+            change_btn_text, disabled_text,
+            "Change Version button must be enabled when Intermediary Mappings is selected"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn change_version_modal_matches_upstream_version_select_dialog_parity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_owned())?;
+        let instance = store.create("Picker Parity", "", "26.4", "default")?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+
+        launcher.editor_page_state.version_page.change_version = Some(ChangeVersionModal {
+            uid: "org.lwjgl3".into(),
+            component_name: "LWJGL 3".into(),
+            current_version: "3.4.3-mojang".into(),
+            request_id: 42,
+            loading: true,
+            filter: String::new(),
+            versions: Vec::new(),
+            selected_version: String::new(),
+            scroll_to_selection: false,
+            error: None,
+        });
+        let entries = component_version_entries(
+            serde_json::from_value(serde_json::json!([
+                {"version": "3.4.3-mojang", "releaseTime": "2026-12-03T00:00:00+00:00", "type": "release"},
+                {"version": "3.4.3", "releaseTime": "2026-09-01T00:00:00+00:00", "type": "release"},
+                {"version": "3.4.2-snapshot", "releaseTime": "2026-07-21T00:00:00+00:00", "type": "snapshot"}
+            ]))?,
+            "26.4",
+            Some("3.4.3-mojang"),
+        );
+        launcher
+            .editor_page_state
+            .version_page
+            .receive_component_versions(42, Ok(entries));
+        let comps = load_instance_components(&instance)?;
+
+        let render = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| launcher.render_version_subdialogs(ctx, &instance, &comps, "26.4"),
+            )
+        };
+        let _ = render(&mut launcher, vec![]);
+        let out = render(&mut launcher, vec![]);
+
+        let find_text = |needle: &str| {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text.trim() == needle => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert!(!find_text("Change LWJGL 3 version").is_empty());
+        let h_ver = find_text("Version")[0];
+        let h_rel = find_text("Released")[0];
+        let h_typ = find_text("Type")[0];
+        assert!(h_ver.right() < h_rel.left() && h_rel.right() < h_typ.left());
+        assert!((h_ver.center().y - h_rel.center().y).abs() < 0.5);
+        assert!((h_rel.center().y - h_typ.center().y).abs() < 0.5);
+
+        // Installed suffix, formatted dd-MM-yyyy date, and non-overlapping release type
+        assert!(!find_text("3.4.3-mojang (installed)").is_empty());
+        let date_r = find_text("03-12-2026")[0];
+        let type_r = find_text("release")[0];
+        assert!(
+            date_r.right() <= type_r.left() - 2.0,
+            "Released ({date_r:?}) overlaps Type ({type_r:?})"
+        );
+        assert!(
+            find_text("recommended").is_empty(),
+            "Recommended badge must be rendered as a star icon, not 'recommended' text in Type column"
+        );
+        assert!(!find_text("snapshot").is_empty());
+
+        // Search box sits BELOW the table, and aligns horizontally with the table
+        let search_txt = find_text("Search")[0];
+        assert!(search_txt.top() > h_ver.bottom() + 40.0, "Search must be below table");
+        let table_frame = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.stroke != egui::Stroke::NONE
+                        && r.rect.height() > 150.0
+                        && r.rect.contains(h_ver.center()) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.width().total_cmp(&b.width()))
+            .context("Missing VersionSelectWidget table frame")?;
+        let search_frame = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.stroke != egui::Stroke::NONE
+                        && (r.rect.height() - 23.0).abs() <= 2.0
+                        && r.rect.contains(search_txt.center()) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .next()
+            .context("Missing Search frame")?;
+        assert!((search_frame.left() - table_frame.left()).abs() <= 1.5);
+        assert!((search_frame.right() - table_frame.right()).abs() <= 1.5);
+        assert!(search_frame.top() > table_frame.bottom());
+
+        // Footer: Refresh left, OK left of Cancel on Windows/Linux
+        let refresh_txt = find_text("Refresh")[0];
+        let ok_txt = find_text("OK")[0];
+        let cancel_txt = find_text("Cancel")[0];
+        let enclosing = |inner: egui::Rect| {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.stroke != egui::Stroke::NONE
+                            && r.rect.height() < 36.0
+                            && r.rect.width() < 120.0
+                            && r.rect.contains(inner.center()) =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| a.width().total_cmp(&b.width()))
+                .expect("footer button rect")
+        };
+        let refresh_btn = enclosing(refresh_txt);
+        let ok_btn = enclosing(ok_txt);
+        let cancel_btn = enclosing(cancel_txt);
+        assert!((refresh_btn.left() - table_frame.left()).abs() <= 1.5);
+        assert!((cancel_btn.right() - table_frame.right()).abs() <= 1.5);
+        assert!(refresh_btn.right() < ok_btn.left());
+        if !cfg!(target_os = "macos") {
+            assert!(ok_btn.right() < cancel_btn.left(), "OK must sit left of Cancel");
+        }
         Ok(())
     }
 }

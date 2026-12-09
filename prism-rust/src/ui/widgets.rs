@@ -179,6 +179,7 @@ pub(super) struct VersionSelectSpec<'a> {
     pub(super) empty_message: &'a str,
     pub(super) star_tex_id: Option<egui::TextureId>,
     pub(super) allow_manual_entry: bool,
+    pub(super) scroll_to_selection: bool,
 }
 
 pub(super) struct VersionTableCell<'a> {
@@ -186,6 +187,7 @@ pub(super) struct VersionTableCell<'a> {
     pub(super) release_time: &'a str,
     pub(super) kind: &'a str,
     pub(super) recommended: bool,
+    pub(super) installed: bool,
 }
 
 #[derive(Default)]
@@ -193,6 +195,7 @@ pub(super) struct VersionSelectOutcome {
     pub(super) search_changed: bool,
     pub(super) retry_clicked: bool,
     pub(super) manual_enter: bool,
+    pub(super) double_clicked: Option<String>,
 }
 
 pub(super) fn filter_loader_versions(versions: &[minecraft::LoaderVersionInfo], query: &str) -> Vec<usize> {
@@ -245,6 +248,7 @@ pub(super) fn paint_info_label(ui: &Ui, rect: egui::Rect, fill: Color32, message
 }
 
 pub(super) const WINDOWS_WELCOME_BOLD: &str = "Tahoma Bold";
+pub(super) const WINDOWS_UI_BOLD: &str = "Segoe UI Bold";
 
 #[cfg(windows)]
 pub(super) fn windows_fonts_dir() -> PathBuf {
@@ -256,31 +260,59 @@ pub(super) fn windows_fonts_dir() -> PathBuf {
 #[cfg(windows)]
 pub(super) fn add_windows_ui_fonts(defs: &mut egui::FontDefinitions) -> bool {
     let directory = windows_fonts_dir();
-    let proportional = defs
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default();
     let regular = fs::read(directory.join("segoeui.ttf")).ok();
     let has_regular = regular.is_some();
     if let Some(data) = regular {
         let name = "Segoe UI".to_owned();
         defs.font_data
             .insert(name.clone(), Arc::new(egui::FontData::from_owned(data)));
-        proportional.insert(0, name);
+        defs.families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, name);
+    }
+    let base_family = defs
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .clone();
+    let mut register_named_family = |family_name: &str, bytes: Vec<u8>| {
+        let key = family_name.to_owned();
+        defs.font_data
+            .insert(key.clone(), Arc::new(egui::FontData::from_owned(bytes)));
+        let mut family = base_family.clone();
+        family.insert(0, key);
+        defs.families
+            .insert(egui::FontFamily::Name(Arc::from(family_name)), family);
+    };
+    if let Ok(ui_bold) =
+        fs::read(directory.join("segoeuib.ttf")).or_else(|_| fs::read(directory.join("seguisb.ttf")))
+    {
+        register_named_family(WINDOWS_UI_BOLD, ui_bold);
     }
     let Ok(bold) = fs::read(directory.join("tahomabd.ttf")) else {
         return has_regular;
     };
-    let name = WINDOWS_WELCOME_BOLD.to_owned();
-    defs.font_data
-        .insert(name.clone(), Arc::new(egui::FontData::from_owned(bold)));
-    let mut bold_family = proportional.clone();
-    bold_family.insert(0, name);
-    defs.families.insert(
-        egui::FontFamily::Name(Arc::from(WINDOWS_WELCOME_BOLD)),
-        bold_family,
-    );
+    register_named_family(WINDOWS_WELCOME_BOLD, bold);
     true
+}
+
+pub(super) fn ui_bold_font(ui: &Ui, size: f32) -> FontId {
+    let bold_family = egui::FontFamily::Name(Arc::from(WINDOWS_UI_BOLD));
+    if ui.fonts(|fonts| fonts.families().contains(&bold_family)) {
+        FontId::new(size, bold_family)
+    } else {
+        FontId::proportional(size)
+    }
+}
+
+pub(super) fn page_heading_label(ui: &mut Ui, title: &str) -> Response {
+    ui.label(
+        RichText::new(title)
+            .font(ui_bold_font(ui, 15.0))
+            .strong()
+            .color(ui.visuals().strong_text_color()),
+    )
 }
 
 pub(super) fn load_system_cjk_fonts() -> Vec<(&'static str, Vec<u8>)> {
@@ -1732,6 +1764,31 @@ pub(super) fn paint_vector_triangle(painter: &egui::Painter, center: Pos2, half_
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
+/// Paints a crisp outline chevron (`down = true` for `⌄`, `false` for `⌃`) matching Windows 11 Qt controls.
+pub(super) fn paint_vector_chevron(
+    painter: &egui::Painter,
+    center: Pos2,
+    half_w: f32,
+    half_h: f32,
+    color: Color32,
+    down: bool,
+) {
+    let pts = if down {
+        vec![
+            pos2(center.x - half_w, center.y - half_h),
+            pos2(center.x, center.y + half_h),
+            pos2(center.x + half_w, center.y - half_h),
+        ]
+    } else {
+        vec![
+            pos2(center.x - half_w, center.y + half_h),
+            pos2(center.x, center.y - half_h),
+            pos2(center.x + half_w, center.y + half_h),
+        ]
+    };
+    painter.add(egui::Shape::line(pts, Stroke::new(1.2_f32, color)));
+}
+
 /// Renders a Qt-style `MenuButtonPopup` split button (main clickable action + separated vector dropdown trigger).
 /// Returns `true` when the primary button body is clicked while enabled.
 pub(super) fn menu_split_button(
@@ -1790,7 +1847,11 @@ pub(super) fn menu_split_button(
         galley,
         text_color,
     );
-    paint_vector_triangle(p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 3.2, 2.2, text_color, true);
+    if super::theme::ResolvedTheme::from_ctx(ui.ctx()).uses_windows11_controls() {
+        paint_vector_chevron(p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 3.0, 1.7, text_color, true);
+    } else {
+        paint_vector_triangle(p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 3.2, 2.2, text_color, true);
+    }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
 
     let mut primary_clicked = false;
@@ -1829,31 +1890,35 @@ pub(super) fn menu_split_button(
     primary_clicked
 }
 
-pub(super) const WIDEBAR_BUTTON_HEIGHT: f32 = 25.0;
-pub(super) const WIDEBAR_SPACING_Y: f32 = 3.0;
+pub(super) const WIDEBAR_BUTTON_HEIGHT: f32 = 24.0;
+pub(super) const WIDEBAR_SPACING_Y: f32 = 2.0;
 pub(super) const WIDEBAR_SEPARATOR_HEIGHT: f32 = 8.0;
 pub(super) const WIDEBAR_MIN_WIDTH: f32 = 100.0;
-pub(super) const WIDEBAR_MAX_WIDTH: f32 = 108.0;
 
-/// Computes a compact right-hand `WideBar` width clamped to `[min_w, WIDEBAR_MAX_WIDTH]`
-/// for plain buttons while giving split menu buttons enough width to stay on one line.
+/// Computes the right-hand `WideBar` width (`>= min_w`) so both plain action buttons and split
+/// menu buttons render on a single line without wrapping, matching upstream Qt `WideBar`.
 pub(super) fn widebar_width(ui: &Ui, buttons: &[&str], menus: &[&str], min_w: f32) -> f32 {
     let font = FontId::proportional(12.0);
     let fg = ui.visuals().text_color();
-    let mut button_w = min_w;
+    let win11_inset = if super::theme::ResolvedTheme::from_ctx(ui.ctx()).uses_windows11_controls() {
+        2.0
+    } else {
+        0.0
+    };
+    let mut width = min_w;
     for label in buttons {
-        let w = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), fg).size().x + 14.0;
-        button_w = button_w.max(w);
+        let w = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), fg).size().x
+            + 22.0
+            + win11_inset;
+        width = width.max(w);
     }
-    let mut menu_w = min_w;
     for label in menus {
-        let w = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), fg).size().x + 28.0;
-        menu_w = menu_w.max(w);
+        let w = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), fg).size().x
+            + 30.0
+            + win11_inset;
+        width = width.max(w);
     }
-    button_w
-        .min(WIDEBAR_MAX_WIDTH.max(min_w))
-        .max(menu_w)
-        .ceil()
+    width.ceil()
 }
 
 /// Simpler two-region `WideBar` that renders top items cleanly at the top and optional bottom items flush at bottom,
@@ -1867,6 +1932,10 @@ pub(super) fn widebar_split_panel(
     top_body: impl FnOnce(&mut Ui, f32),
     bottom_body: impl FnOnce(&mut Ui, f32),
 ) {
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+    let win11 = theme.uses_windows11_controls();
+    let top_inset = if win11 { 3.0 } else { 0.0 };
+    let left_inset = if win11 { 2.0 } else { 0.0 };
     let bottom_h = if bottom_rows > 0 {
         bottom_rows as f32 * WIDEBAR_BUTTON_HEIGHT
             + (bottom_rows.saturating_sub(1)) as f32 * WIDEBAR_SPACING_Y
@@ -1874,8 +1943,8 @@ pub(super) fn widebar_split_panel(
     } else {
         0.0
     };
-    let top_h = (height - bottom_h).max(WIDEBAR_BUTTON_HEIGHT);
-    ui.allocate_ui_with_layout(
+    let top_h = (height - top_inset - bottom_h).max(WIDEBAR_BUTTON_HEIGHT);
+    let outer = ui.allocate_ui_with_layout(
         vec2(width, height),
         Layout::top_down(Align::Min),
         |ui| {
@@ -1884,29 +1953,51 @@ pub(super) fn widebar_split_panel(
             ui.set_min_height(height);
             ui.set_max_height(height);
             ui.spacing_mut().item_spacing.y = 0.0;
+            let content_w = (width - left_inset).max(1.0);
 
-            ui.allocate_ui_with_layout(vec2(width, top_h), Layout::top_down(Align::Min), |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt(id_salt)
-                    .auto_shrink([false, false])
-                    .max_height(top_h)
-                    .show(ui, |ui| {
-                        ui.set_width(width);
-                        ui.spacing_mut().item_spacing.y = WIDEBAR_SPACING_Y;
-                        let inner_w = ui.available_width().min(width).max(1.0);
-                        top_body(ui, inner_w);
-                    });
-            });
-            if bottom_rows > 0 {
-                ui.add_space(6.0);
-                ui.allocate_ui_with_layout(vec2(width, bottom_h - 6.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(width);
-                    ui.spacing_mut().item_spacing.y = WIDEBAR_SPACING_Y;
-                    bottom_body(ui, width);
-                });
+            if top_inset > 0.0 {
+                ui.add_space(top_inset);
             }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if left_inset > 0.0 {
+                    ui.add_space(left_inset);
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.allocate_ui_with_layout(vec2(content_w, top_h), Layout::top_down(Align::Min), |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(id_salt)
+                            .auto_shrink([false, false])
+                            .max_height(top_h)
+                            .show(ui, |ui| {
+                                ui.set_width(content_w);
+                                ui.spacing_mut().item_spacing.y = WIDEBAR_SPACING_Y;
+                                let inner_w = ui.available_width().min(content_w).max(1.0);
+                                top_body(ui, inner_w);
+                            });
+                    });
+                    if bottom_rows > 0 {
+                        ui.add_space(6.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(content_w, bottom_h - 6.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(content_w);
+                                ui.spacing_mut().item_spacing.y = WIDEBAR_SPACING_Y;
+                                bottom_body(ui, content_w);
+                            },
+                        );
+                    }
+                });
+            });
         },
     );
+    if win11 {
+        let r = outer.response.rect;
+        ui.painter().hline(r.left()..=r.right(), r.top(), Stroke::new(1.0_f32, theme.control_border_color()));
+        ui.painter().vline(r.left(), r.top()..=r.bottom(), Stroke::new(1.0_f32, theme.separator_color()));
+    }
 }
 
 fn widebar_button_layout(ui: &Ui, label: &str, max_text_w: f32, fg: Color32) -> (std::sync::Arc<egui::Galley>, f32) {
@@ -2033,7 +2124,11 @@ pub(super) fn widebar_menu_button(
             galley,
             fg,
         );
-        paint_vector_triangle(&p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 2.8, 1.9, fg, true);
+        if super::theme::ResolvedTheme::from_ctx(ui.ctx()).uses_windows11_controls() {
+            paint_vector_chevron(&p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 2.8, 1.6, fg, true);
+        } else {
+            paint_vector_triangle(&p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 2.8, 1.9, fg, true);
+        }
     }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
 
@@ -2302,8 +2397,148 @@ impl InfoFrameContent {
     }
 }
 
+pub(super) const EDITOR_SEARCH_HEIGHT: f32 = 24.0;
+pub(super) const EDITOR_SEARCH_MARGIN: Margin = Margin::symmetric(6, 2);
+
+/// Returns a full-width single-line search input matching Edit Instance footer/button heights.
+pub(super) fn editor_search_edit(text: &mut String, width: f32) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text)
+        .hint_text("Search")
+        .margin(EDITOR_SEARCH_MARGIN)
+        .desired_width((width - EDITOR_SEARCH_MARGIN.sum().x).max(24.0))
+        .min_size(vec2(width, EDITOR_SEARCH_HEIGHT))
+        .vertical_align(Align::Center)
+}
+
 const INFO_FRAME_MAX_HEIGHT: f32 = 120.0;
 const INFO_FRAME_ICON_SIZE: f32 = 64.0;
+
+fn draw_info_frame_sections(
+    ui: &mut Ui,
+    content: &InfoFrameContent,
+    full_popup: &mut Option<String>,
+) {
+    if !content.name.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let display_name = parse_mc_color_codes(&content.name)
+                .into_iter()
+                .map(|s| s.text)
+                .collect::<String>();
+            if !content.homepage.is_empty() {
+                ui.hyperlink_to(RichText::new(display_name).strong(), &content.homepage)
+                    .on_hover_text(&content.homepage);
+            } else {
+                render_mc_spans(ui, &parse_mc_color_codes(&content.name));
+            }
+            if !content.authors.is_empty() {
+                ui.label(format!("by {}", content.authors.join(", ")));
+            }
+        });
+    }
+    if !content.description.is_empty() {
+        let (shown, elided) = collapse_double_newlines_and_elide(&content.description, 290);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            render_mc_spans(ui, &parse_mc_color_codes(&shown));
+            if elided && ui.link("...").clicked() {
+                *full_popup = Some(content.description.clone());
+            }
+        });
+    }
+    if !content.issue_tracker.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.label("Report issues to:");
+            ui.hyperlink_to(&content.issue_tracker, &content.issue_tracker);
+        });
+    }
+    if !content.licenses.is_empty() {
+        let joined_full = content
+            .licenses
+            .iter()
+            .map(|(n, u, d)| {
+                let base = if !n.is_empty() { n.as_str() } else { u.as_str() };
+                if !d.is_empty() && d != n {
+                    format!("{base} {d}")
+                } else {
+                    base.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label("License:");
+            if joined_full.chars().count() > 290 {
+                let (short, _) = collapse_double_newlines_and_elide(&joined_full, 290);
+                ui.label(short);
+                if ui.link("...").clicked() {
+                    *full_popup = Some(format!("License: {joined_full}"));
+                }
+            } else {
+                for (idx, (name, url, desc)) in content.licenses.iter().enumerate() {
+                    if idx > 0 {
+                        ui.label(",");
+                    }
+                    let lbl = if !name.is_empty() { name } else { url };
+                    if !url.is_empty() {
+                        ui.hyperlink_to(lbl, url);
+                    } else if !lbl.is_empty() {
+                        ui.label(lbl);
+                    }
+                    if !desc.is_empty() && desc != name {
+                        ui.label(desc);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Computes the rendered outer height of [`info_frame`] at `width`, clamped to `120px`.
+pub(super) fn measure_info_frame_height(
+    ui: &mut Ui,
+    width: f32,
+    fixed_height: Option<f32>,
+    content: &InfoFrameContent,
+) -> f32 {
+    if content.is_empty() {
+        return 0.0;
+    }
+    if let Some(h) = fixed_height {
+        return h.min(INFO_FRAME_MAX_HEIGHT);
+    }
+    let icon_space = if content.icon.is_some() {
+        INFO_FRAME_ICON_SIZE + 6.0
+    } else {
+        0.0
+    };
+    let vertical_padding = 6;
+    let margin_x = 14.0;
+    let margin_y = (vertical_padding * 2 + 2) as f32;
+    let text_w = (width - icon_space - margin_x).max(40.0);
+    let mut measure_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("info_frame_measure", &content.name, width.round() as i32))
+            .invisible()
+            .sizing_pass()
+            .max_rect(egui::Rect::from_min_size(
+                ui.next_widget_position(),
+                vec2(text_w, INFO_FRAME_MAX_HEIGHT),
+            ))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    measure_ui.set_width(text_w);
+    measure_ui.set_max_width(text_w);
+    measure_ui.spacing_mut().item_spacing.y = 3.0;
+    let mut unused_popup = None;
+    draw_info_frame_sections(&mut measure_ui, content, &mut unused_popup);
+    let natural_h = (measure_ui.min_rect().height() + margin_y).ceil();
+    natural_h
+        .max(if content.icon.is_some() { INFO_FRAME_ICON_SIZE } else { 0.0 })
+        .min(INFO_FRAME_MAX_HEIGHT)
+}
 
 /// Renders upstream `InfoFrame` (max height 120px, collapsible to 0 when empty, `...` detail trigger).
 /// Returns `Some(full_text)` when user clicks an elided `...` link to open full selectable dialog.
@@ -2359,82 +2594,7 @@ pub(super) fn info_frame(
                         scroll
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 3.0;
-                                if !content.name.is_empty() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let display_name = parse_mc_color_codes(&content.name)
-                                            .into_iter()
-                                            .map(|s| s.text)
-                                            .collect::<String>();
-                                        if !content.homepage.is_empty() {
-                                            ui.hyperlink_to(RichText::new(display_name).strong(), &content.homepage)
-                                                .on_hover_text(&content.homepage);
-                                        } else {
-                                            render_mc_spans(ui, &parse_mc_color_codes(&content.name));
-                                        }
-                                        if !content.authors.is_empty() {
-                                            ui.label(format!("by {}", content.authors.join(", ")));
-                                        }
-                                    });
-                                }
-                                if !content.description.is_empty() {
-                                    let (shown, elided) = collapse_double_newlines_and_elide(&content.description, 290);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        render_mc_spans(ui, &parse_mc_color_codes(&shown));
-                                        if elided && ui.link("...").clicked() {
-                                            full_popup = Some(content.description.clone());
-                                        }
-                                    });
-                                }
-                                if !content.issue_tracker.is_empty() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                        ui.label("Report issues to:");
-                                        ui.hyperlink_to(&content.issue_tracker, &content.issue_tracker);
-                                    });
-                                }
-                                if !content.licenses.is_empty() {
-                                    let joined_full = content
-                                        .licenses
-                                        .iter()
-                                        .map(|(n, u, d)| {
-                                            let base = if !n.is_empty() { n.as_str() } else { u.as_str() };
-                                            if !d.is_empty() && d != n {
-                                                format!("{base} {d}")
-                                            } else {
-                                                base.to_owned()
-                                            }
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        ui.label("License:");
-                                        if joined_full.chars().count() > 290 {
-                                            let (short, _) = collapse_double_newlines_and_elide(&joined_full, 290);
-                                            ui.label(short);
-                                            if ui.link("...").clicked() {
-                                                full_popup = Some(format!("License: {joined_full}"));
-                                            }
-                                        } else {
-                                            for (idx, (name, url, desc)) in content.licenses.iter().enumerate() {
-                                                if idx > 0 {
-                                                    ui.label(",");
-                                                }
-                                                let lbl = if !name.is_empty() { name } else { url };
-                                                if !url.is_empty() {
-                                                    ui.hyperlink_to(lbl, url);
-                                                } else if !lbl.is_empty() {
-                                                    ui.label(lbl);
-                                                }
-                                                if !desc.is_empty() && desc != name {
-                                                    ui.label(desc);
-                                                }
-                                            }
-                                        }
-                                    });
-                                }
+                                draw_info_frame_sections(ui, content, &mut full_popup);
                             });
                     });
                 });
@@ -2507,6 +2667,27 @@ pub(super) struct DataTableSpec<'a> {
 
 /// Generalized upstream `QTreeView` framed alternating table supporting Stretch columns, clickable sort headers,
 /// optional header right-click column visibility menu, and fixed vertical height.
+/// Paints alternating stripe and optional hover/selection overlay on a table row, using Windows 11
+/// inset rounded pills or full-bleed Classic/Fusion fills.
+pub(super) fn paint_table_row_background(
+    painter: &egui::Painter,
+    row_rect: egui::Rect,
+    theme: &super::theme::ResolvedTheme,
+    alternate: bool,
+    overlay_fill: Option<Color32>,
+) {
+    if alternate {
+        painter.rect_filled(row_rect, 0.0, theme.active.alternate_base);
+    }
+    if let Some(color) = overlay_fill {
+        if theme.uses_windows11_controls() {
+            painter.rect_filled(row_rect.shrink2(vec2(2.0, 0.0)), 3.5, color);
+        } else {
+            painter.rect_filled(row_rect, 0.0, color);
+        }
+    }
+}
+
 pub(super) fn data_table_frame(
     ui: &mut Ui,
     spec: DataTableSpec<'_>,
@@ -2518,10 +2699,12 @@ pub(super) fn data_table_frame(
     let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     let base_bg = theme.active.base;
     let header_bg = theme.table_header_fill();
+    let win11 = theme.uses_windows11_controls();
+    let frame_corner = if win11 { 4.0 } else { 0.0 };
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
     let inner_w = (size.x - 4.0).max(80.0);
     let total_h = size.y.max(60.0);
-    let header_h = 22.0_f32;
+    let header_h = if win11 { 24.0_f32 } else { 22.0_f32 };
     let inner_total_h = (total_h - 4.0).max(56.0);
 
     // Compute exact pixel widths matching Qt QHeaderView::Stretch / Interactive / Fixed
@@ -2565,7 +2748,7 @@ pub(super) fn data_table_frame(
     egui::Frame::new()
         .fill(base_bg)
         .stroke(border)
-        .corner_radius(0.0)
+        .corner_radius(frame_corner)
         .inner_margin(Margin::same(1))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -2577,23 +2760,42 @@ pub(super) fn data_table_frame(
                 ui.next_widget_position(),
                 vec2(inner_w, inner_total_h),
             );
+            let visible_clip = ui.clip_rect().intersect(viewport);
+            let viewport_hdr = egui::Rect::from_min_size(viewport.min, vec2(inner_w, header_h));
+            let hdr_corner = if frame_corner > 0.0 {
+                egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }
+            } else {
+                egui::CornerRadius::ZERO
+            };
+            {
+                let bg_painter = ui.painter().with_clip_rect(visible_clip);
+                bg_painter.rect_filled(viewport_hdr, hdr_corner, header_bg);
+                bg_painter.hline(viewport_hdr.x_range(), viewport_hdr.bottom(), border);
+            }
+            ui.set_clip_rect(visible_clip);
+
             let render_table = |ui: &mut Ui| {
                 ui.set_width(table_w);
+                ui.set_clip_rect(ui.clip_rect().intersect(viewport));
                 let (hdr_rect, hdr_resp) = ui.allocate_exact_size(vec2(table_w, header_h), Sense::click());
-                let p = ui.painter();
-                p.rect_filled(hdr_rect, 0.0, header_bg);
-                p.hline(hdr_rect.x_range(), hdr_rect.bottom(), border);
+                let hdr_clip = ui.clip_rect().intersect(viewport_hdr);
+                let title_y = if win11 {
+                    hdr_rect.center().y + 1.5
+                } else {
+                    hdr_rect.center().y
+                };
 
                 let mut x = hdr_rect.left();
                 for (idx, (col, &col_w)) in columns.iter().zip(col_widths.iter()).enumerate() {
                     let cell_rect = egui::Rect::from_min_size(pos2(x, hdr_rect.top()), vec2(col_w, header_h));
                     let cell_resp = ui.interact(cell_rect, ui.make_persistent_id((id_salt, "hdr", idx, col.id)), Sense::click());
-                    if cell_resp.hovered() && col.sortable {
-                        ui.painter().rect_filled(cell_rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
+                    let cell_clip = hdr_clip.intersect(cell_rect);
+                    if cell_resp.hovered() && col.sortable && cell_clip.is_positive() {
+                        ui.painter().with_clip_rect(cell_clip).rect_filled(cell_rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
                     }
-                    if !col.title.is_empty() {
-                        ui.painter().with_clip_rect(cell_rect).text(
-                            pos2(x + 6.0, cell_rect.center().y),
+                    if !col.title.is_empty() && cell_clip.is_positive() {
+                        ui.painter().with_clip_rect(cell_clip).text(
+                            pos2(x + 6.0, title_y),
                             Align2::LEFT_CENTER,
                             col.title,
                             FontId::proportional(12.0),
@@ -2602,15 +2804,27 @@ pub(super) fn data_table_frame(
                     }
                     if let Some((scol, asc)) = *sort_col
                         && scol == idx
+                        && cell_clip.is_positive()
                     {
-                        paint_vector_triangle(
-                            ui.painter(),
-                            pos2((cell_rect.right() - 10.0).max(cell_rect.left() + 8.0), cell_rect.center().y),
-                            3.0,
-                            2.0,
-                            ui.visuals().weak_text_color(),
-                            !asc,
-                        );
+                        if win11 {
+                            paint_vector_chevron(
+                                &ui.painter().with_clip_rect(cell_clip),
+                                pos2(cell_rect.center().x, cell_rect.top() + 3.5),
+                                3.0,
+                                1.5,
+                                ui.visuals().weak_text_color(),
+                                !asc,
+                            );
+                        } else {
+                            paint_vector_triangle(
+                                &ui.painter().with_clip_rect(cell_clip),
+                                pos2((cell_rect.right() - 10.0).max(cell_rect.left() + 8.0), cell_rect.center().y),
+                                3.0,
+                                2.0,
+                                ui.visuals().weak_text_color(),
+                                !asc,
+                            );
+                        }
                     }
                     if col.sortable && cell_resp.clicked() {
                         *sort_col = match *sort_col {
@@ -2635,7 +2849,7 @@ pub(super) fn data_table_frame(
                         ).on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
                         if let Some(pointer) = handle.interact_pointer_pos() {
                             if handle.dragged() {
-                                ui.painter().vline(pointer.x, hdr_rect.y_range(), ui.visuals().selection.stroke);
+                                ui.painter().with_clip_rect(visible_clip).vline(pointer.x, hdr_rect.y_range(), ui.visuals().selection.stroke);
                             }
                             if handle.drag_stopped() {
                                 let width = (col_w + pointer.x - x).clamp(36.0, 1200.0).round();
@@ -2643,8 +2857,8 @@ pub(super) fn data_table_frame(
                             }
                         }
                     }
-                    if idx + 1 < columns.len() {
-                        ui.painter().vline(x, (hdr_rect.top() + 3.0)..=(hdr_rect.bottom() - 3.0), border);
+                    if (idx + 1 < columns.len() || x + 4.0 < hdr_rect.right()) && hdr_clip.is_positive() {
+                        ui.painter().with_clip_rect(hdr_clip).vline(x, (hdr_rect.top() + 3.0)..=(hdr_rect.bottom() - 3.0), border);
                     }
                 }
                 if let Some(menu_fn) = header_menu {
@@ -2658,6 +2872,7 @@ pub(super) fn data_table_frame(
                     .max_height(body_h);
                 if row_count > 0 && let Some(row_h) = row_height {
                     v_scroll.show_rows(ui, row_h, row_count, |ui, row_range| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(viewport));
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let row_w = ui.available_width();
                         for row in row_range {
@@ -2666,6 +2881,7 @@ pub(super) fn data_table_frame(
                     });
                 } else {
                     v_scroll.show(ui, |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(viewport));
                         ui.spacing_mut().item_spacing.y = 0.0;
                         if row_count == 0
                             && let Some(hint) = empty_hint

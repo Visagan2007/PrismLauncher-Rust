@@ -296,6 +296,20 @@ impl EditPage {
         }
     }
 
+    fn resource_kind(self) -> Option<crate::instances::resources::ResourceKind> {
+        use crate::instances::resources::ResourceKind;
+        match self {
+            EditPage::Mods => Some(ResourceKind::Mods),
+            EditPage::CoreMods => Some(ResourceKind::CoreMods),
+            EditPage::NilMods => Some(ResourceKind::NilMods),
+            EditPage::ResourcePacks => Some(ResourceKind::ResourcePacks),
+            EditPage::DataPacks => Some(ResourceKind::DataPacks),
+            EditPage::TexturePacks => Some(ResourceKind::TexturePacks),
+            EditPage::ShaderPacks => Some(ResourceKind::ShaderPacks),
+            _ => None,
+        }
+    }
+
     fn should_display(self, traits: &InstancePageTraits, has_managed_pack: bool) -> bool {
         match self {
             EditPage::ManagedPack => has_managed_pack,
@@ -576,12 +590,17 @@ impl Launcher {
                     ui.set_max_width(right_width);
                     let right_top = ui.cursor().top();
                     ui.add_space(6.0);
-                    let heading_title = page.display_name(self.managed_pack.as_ref());
-                    ui.label(
-                        RichText::new(heading_title)
-                            .size(15.0)
-                            .strong(),
-                    );
+                    let base_title = page.display_name(self.managed_pack.as_ref());
+                    let heading_title: std::borrow::Cow<'_, str> =
+                        if let Some(kind) = page.resource_kind() {
+                            match self.prepare_resource_counts(ui.ctx(), instance, kind, None) {
+                                Ok((_, counts)) => format!("{base_title} ({counts})").into(),
+                                Err(_) => base_title.into(),
+                            }
+                        } else {
+                            base_title.into()
+                        };
+                    widgets::page_heading_label(ui, heading_title.as_ref());
                     ui.add_space(6.0);
 
                     let header_used = (ui.cursor().top() - right_top).max(28.0);
@@ -1234,16 +1253,21 @@ mod edit_instance_shell_tests {
         ] {
             let profile = if page == EditPage::ResourcePacks { &modern } else { &fixture };
             let label = page.display_name(launcher.managed_pack.as_ref());
+            let expected_heading = if page.resource_kind().is_some() {
+                format!("{label} (0 installed, 0 enabled)")
+            } else {
+                label.to_string()
+            };
             let output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                     assert!(launcher.edit(ui, profile, &mut page, &mut notes, 746.0));
                 });
             });
-            let found = |expected| output.shapes.iter().any(|shape| {
+            let found = |expected: &str| output.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(text)
                     if text.pos.x > 140.0 && text.galley.job.text.trim() == expected)
             });
-            assert!(found(label), "Missing heading for {page:?}");
+            assert!(found(&expected_heading), "Missing heading `{expected_heading}` for {page:?}");
             assert!(found(control), "Missing {control} on {page:?}");
             assert!(found("Close"), "Missing Close on {page:?}");
         }
@@ -1411,28 +1435,56 @@ mod edit_instance_shell_tests {
                 .expect("Missing left content pane rect")
         };
 
-        // 1. Version toolbar compact width, spacing, bottom placement, and footer alignment
+        // 1. Version toolbar single-line width, spacing, bottom placement, and footer alignment
         let ver = render(&mut launcher, EditPage::Version);
         let ver_bar_w = (screen.right() - 6.0) - (pane_right(&ver.shapes) + 6.0);
         assert!(
-            (96.0..=112.0).contains(&ver_bar_w),
-            "Version WideBar width should be trimmed to 96..=112px, got {ver_bar_w}"
+            (125.0..=165.0).contains(&ver_bar_w),
+            "Version WideBar width should fit single-line labels cleanly in 125..=165px, got {ver_bar_w}"
         );
         let change_ver = find_text(&ver.shapes, "Change Version");
         let move_up = find_text(&ver.shapes, "Move Up");
         let move_down = find_text(&ver.shapes, "Move Down");
+        let add_jar = find_text(&ver.shapes, "Add to Minecraft.jar");
         let replace_jar = find_text(&ver.shapes, "Replace Minecraft.jar");
+        let import_comps = find_text(&ver.shapes, "Import Components");
         let reload = find_text(&ver.shapes, "Reload");
         let download_all = find_text(&ver.shapes, "Download all");
+        for label in [
+            "Change Version",
+            "Add to Minecraft.jar",
+            "Replace Minecraft.jar",
+            "Import Components",
+            "Open .minecraft",
+            "Download all",
+        ] {
+            let rows = ver
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.pos.x > 140.0 && text.galley.job.text.trim() == label =>
+                    {
+                        Some(text.galley.rows.len())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing Version WideBar galley {label}"));
+            assert_eq!(rows, 1, "Version WideBar label '{label}' must stay single-line");
+        }
         assert!(
             ((move_down.top() - move_up.top()) - widgets::WIDEBAR_BUTTON_HEIGHT - widgets::WIDEBAR_SPACING_Y).abs() < 1.0
                 && move_up.top() > change_ver.bottom(),
             "Unexpected Version WideBar button pitch"
         );
         assert!(
+            add_jar.height() < 20.0 && replace_jar.height() < 20.0 && import_comps.height() < 20.0,
+            "Wrapped Version WideBar labels unexpectedly tall: add={add_jar:?}, replace={replace_jar:?}, import={import_comps:?}"
+        );
+        assert!(
             replace_jar.left() >= screen.right() - 6.0 - ver_bar_w + 2.0
                 && replace_jar.right() <= screen.right() - 8.0,
-            "Replace Minecraft.jar clipped outside narrow toolbar: {replace_jar:?} (bar_w={ver_bar_w})"
+            "Replace Minecraft.jar clipped outside toolbar: {replace_jar:?} (bar_w={ver_bar_w})"
         );
         assert!(
             reload.top() > replace_jar.bottom() + 60.0 && download_all.bottom() > screen.bottom() - 60.0,
@@ -1845,6 +1897,748 @@ mod edit_instance_shell_tests {
             "Layout overflows/clipping detected:\n{}",
             failures.join("\n")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn edit_instance_tabs_pixel_alignment_matches_upstream() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let fixture = store.create("Alignment Parity Fixture", "", "1.21.1", "grass")?;
+        let mmc_pack = serde_json::json!({
+            "formatVersion": 1,
+            "components": [
+                {
+                    "cachedName": "LWJGL 3",
+                    "cachedVersion": "3.3.3",
+                    "uid": "org.lwjgl3",
+                    "version": "3.3.3"
+                },
+                {
+                    "cachedName": "Minecraft",
+                    "cachedVersion": "1.21.1",
+                    "important": true,
+                    "uid": "net.minecraft",
+                    "version": "1.21.1"
+                }
+            ]
+        });
+        std::fs::write(
+            fixture.path.join("mmc-pack.json"),
+            serde_json::to_string_pretty(&mmc_pack)?,
+        )?;
+        let patches_dir = fixture.path.join("patches");
+        std::fs::create_dir_all(&patches_dir)?;
+        std::fs::write(
+            patches_dir.join("org.lwjgl3.json"),
+            r#"{"formatVersion":1,"uid":"org.lwjgl3","name":"LWJGL 3","version":"3.3.3"}"#,
+        )?;
+        std::fs::write(
+            patches_dir.join("net.minecraft.json"),
+            r#"{"formatVersion":1,"uid":"net.minecraft","name":"Minecraft","version":"1.21.1","requires":[{"uid":"org.lwjgl3","equals":"3.3.3"}]}"#,
+        )?;
+
+        let logs_dir = fixture.game_dir().join("logs");
+        std::fs::create_dir_all(&logs_dir)?;
+        let sample_log = logs_dir.join("latest.log");
+        std::fs::write(&sample_log, "[main/INFO]: hello\n[main/WARN]: world\n")?;
+        let mods_dir = fixture.game_dir().join("mods");
+        std::fs::create_dir_all(&mods_dir)?;
+        std::fs::write(mods_dir.join("example-mod-1.0.jar"), b"fake jar bytes")?;
+
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.log_instance = Some(fixture.id.clone());
+        launcher.log.push_back("[main/INFO]: line 1".into());
+        launcher.editor_log_wrap_lines = false;
+        launcher.editor_other_log_wrap_lines = false;
+        launcher.editor_selected_item = Some(sample_log);
+        launcher.editor_selected_log_file = Some("latest.log".into());
+        let mut notes = NotesDraft::load(&launcher.store, &fixture);
+
+        let text_rects = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.pos.x > 140.0 && text.galley.job.text.trim() == label =>
+                    {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let enclosing_box = |shapes: &[egui::epaint::ClippedShape], inner: egui::Rect, min_w: f32| {
+            shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(r)
+                        if r.stroke != egui::Stroke::NONE
+                            && r.rect.left() > 140.0
+                            && r.rect.width() >= min_w
+                            && (16.0..=34.0).contains(&r.rect.height())
+                            && r.rect.expand(1.0).contains(inner.center()) =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| {
+                    (a.width() * a.height())
+                        .partial_cmp(&(b.width() * b.height()))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        };
+
+        let main_frame = |shapes: &[egui::epaint::ClippedShape], top_limit: f32, bot_limit: f32| {
+            shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(r)
+                        if r.stroke != egui::Stroke::NONE
+                            && r.rect.left() > 140.0
+                            && r.rect.width() > 350.0
+                            && r.rect.height() > 100.0
+                            && r.rect.top() >= top_limit
+                            && r.rect.bottom() <= bot_limit =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .max_by(|a, b| {
+                    (a.width() * a.height())
+                        .partial_cmp(&(b.width() * b.height()))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        };
+
+        let mut failures = Vec::new();
+        for (body_h, ppp) in [(746.0_f32, 1.0_f32), (860.0_f32, 1.4_f32), (540.0_f32, 1.0_f32)] {
+            ctx.set_pixels_per_point(ppp);
+            let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, body_h));
+            let mut render_with = |launcher: &mut Launcher, page_val: EditPage, events: Vec<egui::Event>| {
+                let mut page = page_val;
+                let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                raw.viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(ppp);
+                ctx.run(
+                    raw,
+                    |ctx| {
+                        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                            assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, body_h));
+                        });
+                    },
+                )
+            };
+
+            // Warm 2 frames per view so sizing passes settle, then inspect rendered geometry.
+            for (tag, page, comp_idx, select_mod) in [
+                ("Version(empty-info)", EditPage::Version, Some(0), false),
+                ("Version(short-info)", EditPage::Version, Some(1), false),
+                ("ResourcePacks", EditPage::ResourcePacks, None, false),
+                ("Mods(empty-info)", EditPage::Mods, None, false),
+                ("Mods(selected-info)", EditPage::Mods, None, true),
+                ("ShaderPacks", EditPage::ShaderPacks, None, false),
+                ("Log", EditPage::Log, None, false),
+                ("OtherLogs", EditPage::OtherLogs, None, false),
+            ] {
+                launcher.editor_selected_component = comp_idx;
+                if page == EditPage::Mods && !select_mod {
+                    launcher.editor_page_state.resource_page.clear_selection_and_modals();
+                }
+                if select_mod {
+                    let pre = render_with(&mut launcher, page, Vec::new());
+                    if let Some(pos) = pre.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text)
+                            if text.pos.x > 140.0 && text.galley.job.text.contains("example-mod-1.0") =>
+                        {
+                            Some(text.pos + text.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    }) {
+                        let _ = render_with(
+                            &mut launcher,
+                            page,
+                            vec![
+                                egui::Event::PointerMoved(pos),
+                                egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed: true,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                                egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed: false,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ],
+                        );
+                    }
+                }
+                let _ = render_with(&mut launcher, page, Vec::new());
+                let out = render_with(&mut launcher, page, Vec::new());
+
+                let help_text = text_rects(&out.shapes, "Help")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| panic!("Missing Help text on {tag}@{body_h}"));
+                let close_text = text_rects(&out.shapes, "Close")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| panic!("Missing Close text on {tag}@{body_h}"));
+                let help_box = enclosing_box(&out.shapes, help_text, 40.0)
+                    .unwrap_or_else(|| panic!("Missing Help button frame on {tag}@{body_h}"));
+                let close_box = enclosing_box(&out.shapes, close_text, 40.0)
+                    .unwrap_or_else(|| panic!("Missing Close button frame on {tag}@{body_h}"));
+
+                let search_text = text_rects(&out.shapes, "Search")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| panic!("Missing Search text on {tag}@{body_h}"));
+                let search_box = enclosing_box(&out.shapes, search_text, 150.0)
+                    .unwrap_or_else(|| panic!("Missing Search box on {tag}@{body_h}"));
+
+                if (help_box.top() - close_box.top()).abs() > 0.5
+                    || (help_box.bottom() - close_box.bottom()).abs() > 0.5
+                {
+                    failures.push(format!(
+                        "{tag}@{body_h}: Help [{:.2}, {:.2}] != Close [{:.2}, {:.2}]",
+                        help_box.top(),
+                        help_box.bottom(),
+                        close_box.top(),
+                        close_box.bottom()
+                    ));
+                }
+
+                if (search_box.height() - 24.0).abs() > 0.5 {
+                    failures.push(format!(
+                        "{tag}@{body_h}: Search height {:.2} != 24.0",
+                        search_box.height()
+                    ));
+                }
+
+                match page {
+                    EditPage::Log | EditPage::OtherLogs => {
+                        let log_box = main_frame(&out.shapes, 20.0, search_box.top() + 1.0)
+                            .unwrap_or_else(|| panic!("Missing LogView frame on {tag}@{body_h}"));
+                        let find_text = text_rects(&out.shapes, "Find")[0];
+                        let bottom_text = text_rects(&out.shapes, "Bottom")[0];
+                        let find_box = enclosing_box(&out.shapes, find_text, 40.0)
+                            .unwrap_or_else(|| panic!("Missing Find button on {tag}@{body_h}"));
+                        let bottom_box = enclosing_box(&out.shapes, bottom_text, 40.0)
+                            .unwrap_or_else(|| panic!("Missing Bottom button on {tag}@{body_h}"));
+
+                        if (search_box.left() - log_box.left()).abs() > 0.5 {
+                            failures.push(format!(
+                                "{tag}@{body_h}: Search left {:.2} != LogView left {:.2}",
+                                search_box.left(),
+                                log_box.left()
+                            ));
+                        }
+                        if (bottom_box.right() - log_box.right()).abs() > 0.5 {
+                            failures.push(format!(
+                                "{tag}@{body_h}: Bottom right {:.2} != LogView right {:.2}",
+                                bottom_box.right(),
+                                log_box.right()
+                            ));
+                        }
+                        if (bottom_box.right() - close_box.right()).abs() > 0.5 {
+                            failures.push(format!(
+                                "{tag}@{body_h}: Bottom right {:.2} != Close right {:.2}",
+                                bottom_box.right(),
+                                close_box.right()
+                            ));
+                        }
+                        if page == EditPage::OtherLogs {
+                            let reload_text = text_rects(&out.shapes, "Reload")[0];
+                            let delete_all_text = text_rects(&out.shapes, "Delete All")[0];
+                            let reload_box = enclosing_box(&out.shapes, reload_text, 40.0)
+                                .unwrap_or_else(|| panic!("Missing Reload button on {tag}@{body_h}"));
+                            let delete_all_box = enclosing_box(&out.shapes, delete_all_text, 40.0)
+                                .unwrap_or_else(|| panic!("Missing Delete All button on {tag}@{body_h}"));
+                            if (reload_box.right() - log_box.right()).abs() > 0.5 {
+                                failures.push(format!(
+                                    "{tag}@{body_h}: Reload right {:.2} != LogView right {:.2}",
+                                    reload_box.right(),
+                                    log_box.right()
+                                ));
+                            }
+                            if (delete_all_box.right() - log_box.right()).abs() > 0.5 {
+                                failures.push(format!(
+                                    "{tag}@{body_h}: Delete All right {:.2} != LogView right {:.2}",
+                                    delete_all_box.right(),
+                                    log_box.right()
+                                ));
+                            }
+                        }
+                        if (find_box.height() - 24.0).abs() > 0.5
+                            || (bottom_box.height() - 24.0).abs() > 0.5
+                        {
+                            failures.push(format!(
+                                "{tag}@{body_h}: Find/Bottom height mismatch: find={:.2}, bottom={:.2}",
+                                find_box.height(),
+                                bottom_box.height()
+                            ));
+                        }
+                        if (search_box.center().y - find_box.center().y).abs() > 0.5
+                            || (find_box.center().y - bottom_box.center().y).abs() > 0.5
+                        {
+                            failures.push(format!(
+                                "{tag}@{body_h}: Search row Y centers misaligned: search={:.2}, find={:.2}, bottom={:.2}",
+                                search_box.center().y,
+                                find_box.center().y,
+                                bottom_box.center().y
+                            ));
+                        }
+                        let log_gap = search_box.top() - log_box.bottom();
+                        if !(2.0..=6.5).contains(&log_gap) {
+                            failures.push(format!(
+                                "{tag}@{body_h}: LogView->Search gap {:.2} out of [2, 6.5]",
+                                log_gap
+                            ));
+                        }
+                        let footer_gap = help_box.top() - search_box.bottom();
+                        if !(2.0..=9.0).contains(&footer_gap) {
+                            failures.push(format!(
+                                "{tag}@{body_h}: Search->Footer gap {:.2} out of [2, 9]",
+                                footer_gap
+                            ));
+                        }
+                    }
+                    EditPage::Version => {
+                        let table_box = main_frame(&out.shapes, 20.0, search_box.top() + 1.0)
+                            .unwrap_or_else(|| panic!("Missing Version table frame on {tag}@{body_h}"));
+                        if (table_box.left() - search_box.left()).abs() > 0.5 {
+                            failures.push(format!(
+                                "{tag}@{body_h}: Search left {:.2} != Table left {:.2}",
+                                search_box.left(),
+                                table_box.left()
+                            ));
+                        }
+                        if (table_box.right() - search_box.right()).abs() > 0.5 {
+                            failures.push(format!(
+                                "{tag}@{body_h}: Search right {:.2} != Table right {:.2}",
+                                search_box.right(),
+                                table_box.right()
+                            ));
+                        }
+                        let table_gap = search_box.top() - table_box.bottom();
+                        if !(2.0..=6.5).contains(&table_gap) {
+                            failures.push(format!(
+                                "{tag}@{body_h}: Table->Search gap {:.2} out of [2, 6.5]",
+                                table_gap
+                            ));
+                        }
+                        if comp_idx == Some(0) {
+                            let footer_gap = help_box.top() - search_box.bottom();
+                            if !(2.0..=9.0).contains(&footer_gap) {
+                                failures.push(format!(
+                                    "{tag}@{body_h}: Empty-info Search->Footer gap {:.2} out of [2, 9]",
+                                    footer_gap
+                                ));
+                            }
+                        } else {
+                            let info_box = out
+                                .shapes
+                                .iter()
+                                .filter_map(|shape| match &shape.shape {
+                                    egui::Shape::Rect(r)
+                                        if r.stroke != egui::Stroke::NONE
+                                            && r.rect.left() > 140.0
+                                            && r.rect.width() > 350.0
+                                            && r.rect.top() >= search_box.bottom() - 1.0
+                                            && r.rect.bottom() <= help_box.top() + 1.0 =>
+                                    {
+                                        Some(r.rect)
+                                    }
+                                    _ => None,
+                                })
+                                .max_by(|a, b| {
+                                    a.width().partial_cmp(&b.width()).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .unwrap_or_else(|| {
+                                    panic!("Missing InfoFrame on {tag}@{body_h}")
+                                });
+                            if (info_box.left() - search_box.left()).abs() > 0.5
+                                || (info_box.right() - search_box.right()).abs() > 0.5
+                            {
+                                failures.push(format!(
+                                    "{tag}@{body_h}: InfoFrame X [{:.2}, {:.2}] != Search X [{:.2}, {:.2}]",
+                                    info_box.left(),
+                                    info_box.right(),
+                                    search_box.left(),
+                                    search_box.right()
+                                ));
+                            }
+                            if info_box.height() <= 24.0 || info_box.height() >= 80.0 {
+                                failures.push(format!(
+                                    "{tag}@{body_h}: Short InfoFrame height {:.2} expected in (24, 80)",
+                                    info_box.height()
+                                ));
+                            }
+                            let search_info_gap = info_box.top() - search_box.bottom();
+                            if !(2.0..=6.5).contains(&search_info_gap) {
+                                failures.push(format!(
+                                    "{tag}@{body_h}: Search->InfoFrame gap {:.2} out of [2, 6.5]",
+                                    search_info_gap
+                                ));
+                            }
+                            let info_footer_gap = help_box.top() - info_box.bottom();
+                            if !(2.0..=9.0).contains(&info_footer_gap) {
+                                failures.push(format!(
+                                    "{tag}@{body_h}: InfoFrame->Footer gap {:.2} out of [2, 9]",
+                                    info_footer_gap
+                                ));
+                            }
+                        }
+                    }
+                    EditPage::ResourcePacks | EditPage::Mods | EditPage::ShaderPacks => {
+                        let table_box = main_frame(&out.shapes, 20.0, search_box.top() + 1.0)
+                            .unwrap_or_else(|| panic!("Missing table frame on {tag}@{body_h}"));
+                        if (table_box.left() - search_box.left()).abs() > 0.5 {
+                            failures.push(format!(
+                                "{tag}@{body_h}: Search left {:.2} != Table left {:.2}",
+                                search_box.left(),
+                                table_box.left()
+                            ));
+                        }
+                        if (table_box.right() - search_box.right()).abs() > 0.5 {
+                            failures.push(format!(
+                                "{tag}@{body_h}: Search right {:.2} != Table right {:.2}",
+                                search_box.right(),
+                                table_box.right()
+                            ));
+                        }
+                        if select_mod {
+                            let info_box = out
+                                .shapes
+                                .iter()
+                                .filter_map(|shape| match &shape.shape {
+                                    egui::Shape::Rect(r)
+                                        if r.stroke != egui::Stroke::NONE
+                                            && r.rect.left() > 140.0
+                                            && r.rect.width() > 350.0
+                                            && r.rect.top() >= table_box.bottom() - 1.0
+                                            && r.rect.bottom() <= search_box.top() + 1.0 =>
+                                    {
+                                        Some(r.rect)
+                                    }
+                                    _ => None,
+                                })
+                                .max_by(|a, b| {
+                                    a.width().partial_cmp(&b.width()).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .unwrap_or_else(|| {
+                                    panic!("Missing Mods InfoFrame on {tag}@{body_h}")
+                                });
+                            if (info_box.right() - search_box.right()).abs() > 0.5 {
+                                failures.push(format!(
+                                    "{tag}@{body_h}: Mods InfoFrame right {:.2} != Search right {:.2}",
+                                    info_box.right(),
+                                    search_box.right()
+                                ));
+                            }
+                            if (info_box.height() - 70.0).abs() > 1.0 {
+                                failures.push(format!(
+                                    "{tag}@{body_h}: Mods InfoFrame height {:.2} != 70.0",
+                                    info_box.height()
+                                ));
+                            }
+                            let table_info_gap = info_box.top() - table_box.bottom();
+                            let info_search_gap = search_box.top() - info_box.bottom();
+                            if !(2.0..=6.5).contains(&table_info_gap) || !(2.0..=6.5).contains(&info_search_gap) {
+                                failures.push(format!(
+                                    "{tag}@{body_h}: Table->Info ({:.2}) / Info->Search ({:.2}) gap out of [2, 6.5]",
+                                    table_info_gap,
+                                    info_search_gap
+                                ));
+                            }
+                        } else {
+                            let table_gap = search_box.top() - table_box.bottom();
+                            if !(2.0..=6.5).contains(&table_gap) {
+                                failures.push(format!(
+                                    "{tag}@{body_h}: Table->Search gap {:.2} out of [2, 6.5]",
+                                    table_gap
+                                ));
+                            }
+                        }
+                        let footer_gap = help_box.top() - search_box.bottom();
+                        if !(2.0..=9.0).contains(&footer_gap) {
+                            failures.push(format!(
+                                "{tag}@{body_h}: Search->Footer gap {:.2} out of [2, 9]",
+                                footer_gap
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Alignment parity regressions detected:\n{}",
+            failures.join("\n")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resource_pages_match_win11_heading_table_clip_and_widebar_alignment() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let fixture = store.create("Resource Parity Fixture", "", "1.21.1", "grass")?;
+        let mods_dir = fixture.game_dir().join("mods");
+        let rp_dir = fixture.game_dir().join("resourcepacks");
+        let sp_dir = fixture.game_dir().join("shaderpacks");
+        fs::create_dir_all(&mods_dir)?;
+        fs::create_dir_all(&rp_dir)?;
+        fs::create_dir_all(&sp_dir)?;
+        fs::write(mods_dir.join("alpha.jar"), b"mod-a")?;
+        fs::write(mods_dir.join("beta.jar"), b"mod-b")?;
+        fs::write(mods_dir.join("gamma.jar.disabled"), b"mod-c")?;
+        fs::write(rp_dir.join("pack1.zip"), b"rp-1")?;
+        fs::write(rp_dir.join("pack2.zip"), b"rp-2")?;
+        fs::write(sp_dir.join("shader1.zip"), b"sp-1")?;
+        fs::write(sp_dir.join("shader2.zip.disabled"), b"sp-2")?;
+
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.preferences.theme_name = "windows11".into();
+        launcher.apply_theme(&ctx);
+        let mut notes = NotesDraft::load(&launcher.store, &fixture);
+
+        for (win_w, win_h, expect_all_cols) in [
+            (675.0, 500.0, false),
+            (800.0, 600.0, true),
+            (1008.0, 746.0, true),
+        ] {
+            let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(win_w, win_h));
+            for (mut page, expected_heading, forbidden_prefix, expected_cols) in [
+                (
+                    EditPage::Mods,
+                    "Mods (3 installed, 2 enabled)",
+                    "3 installed",
+                    &["Name", "Version", "Last Modified", "Provider"][..],
+                ),
+                (
+                    EditPage::ResourcePacks,
+                    "Resource Packs (2 installed, 2 enabled)",
+                    "2 installed",
+                    &["Name", "Version", "Pack Format", "Last Modified", "Provider"][..],
+                ),
+                (
+                    EditPage::ShaderPacks,
+                    "Shader Packs (2 installed, 1 enabled)",
+                    "2 installed",
+                    &["Name", "Version", "Last Modified", "Provider"][..],
+                ),
+            ] {
+                let mut render = || {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(egui::Frame::NONE)
+                                .show(ctx, |ui| {
+                                    assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, win_h));
+                                });
+                        },
+                    )
+                };
+                let _ = render();
+                let out = render();
+
+                let mut texts = Vec::new();
+                fn collect_text(
+                    shape: &egui::Shape,
+                    clip_rect: egui::Rect,
+                    out: &mut Vec<(egui::Rect, egui::Rect, String, egui::FontFamily)>,
+                ) {
+                    match shape {
+                        egui::Shape::Text(t) => {
+                            let family = t
+                                .galley
+                                .job
+                                .sections
+                                .first()
+                                .map_or(egui::FontFamily::Proportional, |s| s.format.font_id.family.clone());
+                            out.push((
+                                egui::Rect::from_min_size(t.pos, t.galley.size()),
+                                clip_rect,
+                                t.galley.job.text.clone(),
+                                family,
+                            ));
+                        }
+                        egui::Shape::Vec(items) => {
+                            for item in items {
+                                collect_text(item, clip_rect, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for clipped in &out.shapes {
+                    collect_text(&clipped.shape, clipped.clip_rect, &mut texts);
+                }
+
+                let heading = texts
+                    .iter()
+                    .find(|(r, _, text, _)| r.left() > 140.0 && text.trim() == expected_heading)
+                    .unwrap_or_else(|| {
+                        panic!("Missing inline heading `{expected_heading}` at {win_w}x{win_h}")
+                    });
+                #[cfg(windows)]
+                assert_eq!(
+                    heading.3,
+                    egui::FontFamily::Name(Arc::from(widgets::WINDOWS_UI_BOLD)),
+                    "Page heading `{expected_heading}` should use Segoe UI Bold on Windows"
+                );
+                assert!(
+                    !texts.iter().any(|(r, _, text, _)| {
+                        r.left() > 140.0 && text.trim().starts_with(forbidden_prefix)
+                    }),
+                    "Separate `{forbidden_prefix}` count row should not render above {page:?} table at {win_w}x{win_h}"
+                );
+
+                let table_box = out
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(r)
+                            if r.rect.left() > 140.0
+                                && r.rect.top() > heading.0.bottom() - 2.0
+                                && r.rect.width() > 300.0
+                                && r.rect.height() > 160.0 =>
+                        {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .max_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
+                    .unwrap_or_else(|| panic!("Missing table frame on {page:?} at {win_w}x{win_h}"));
+
+                let widebar_top = out
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::LineSegment { points, .. }
+                            if (points[0].y - points[1].y).abs() < 0.25
+                                && points[0].x >= table_box.right() - 2.0
+                                && (points[1].x - points[0].x) >= 90.0
+                                && points[0].y >= heading.0.bottom() - 2.0
+                                && points[0].y <= table_box.top() + 30.0 =>
+                        {
+                            Some((points[0].x, points[0].y))
+                        }
+                        _ => None,
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                let (widebar_left, widebar_top) = widebar_top.unwrap_or_else(|| {
+                    panic!("Missing WideBar top hairline on {page:?}@{win_w}x{win_h}")
+                });
+                assert!(
+                    (table_box.top() - widebar_top).abs() <= 1.5,
+                    "{page:?}@{win_w}x{win_h}: table_top={:.2} must align flush with WideBar top={widebar_top:.2}",
+                    table_box.top()
+                );
+
+                let required_cols: &[&str] = if expect_all_cols {
+                    expected_cols
+                } else {
+                    &["Name", "Version"]
+                };
+                for &col_title in required_cols {
+                    let header_match = texts.iter().find(|(r, _, text, _)| {
+                        r.left() >= table_box.left()
+                            && r.right() <= table_box.right() + 0.5
+                            && r.top() >= table_box.top() - 1.0
+                            && r.bottom() <= table_box.top() + 28.0
+                            && text.trim() == col_title
+                    });
+                    let (col_rect, clip_rect, _, _) = header_match.unwrap_or_else(|| {
+                        panic!("Header `{col_title}` missing or clipped on {page:?} at {win_w}x{win_h}")
+                    });
+                    assert!(
+                        clip_rect.right() <= table_box.right() + 0.5,
+                        "Header `{col_title}` clip_rect right {:.2} overflows table_box right {:.2} on {page:?}@{win_w}x{win_h}",
+                        clip_rect.right(),
+                        table_box.right()
+                    );
+                    if col_title == "Name" {
+                        let next_col_left = texts
+                            .iter()
+                            .filter(|(r, _, text, _)| {
+                                r.left() > col_rect.right()
+                                    && r.top() >= table_box.top() - 1.0
+                                    && r.bottom() <= table_box.top() + 28.0
+                                    && !text.trim().is_empty()
+                            })
+                            .map(|(r, _, _, _)| r.left())
+                            .fold(table_box.right(), f32::min);
+                        fn has_chevron_shape(
+                            shape: &egui::Shape,
+                            table_box: egui::Rect,
+                            col_rect: egui::Rect,
+                            next_col_left: f32,
+                        ) -> bool {
+                            match shape {
+                                egui::Shape::Path(path) => {
+                                    let pts = &path.points;
+                                    let bb = path.visual_bounding_rect();
+                                    pts.len() == 3
+                                        && pts[1].y < pts[0].y
+                                        && bb.top() >= table_box.top()
+                                        && bb.bottom() <= col_rect.top() + 3.0
+                                        && bb.left() >= col_rect.left()
+                                        && bb.right() <= next_col_left
+                                }
+                                egui::Shape::Vec(items) => items.iter().any(|item| {
+                                    has_chevron_shape(item, table_box, col_rect, next_col_left)
+                                }),
+                                _ => false,
+                            }
+                        }
+                        let has_top_chevron = out.shapes.iter().any(|shape| {
+                            has_chevron_shape(&shape.shape, table_box, *col_rect, next_col_left)
+                        });
+                        assert!(
+                            has_top_chevron,
+                            "Missing Win11 top-centered upward sort chevron above Name on {page:?}@{win_w}x{win_h}"
+                        );
+                    }
+                }
+
+                // Ensure no table header background or cell text bleeds past `table_box.right()` toward WideBar.
+                for clipped in &out.shapes {
+                    if let egui::Shape::Rect(r) = &clipped.shape
+                        && r.rect.left() >= table_box.left() - 1.0
+                        && r.rect.left() < widebar_left - 1.0
+                        && r.rect.top() >= table_box.top() - 1.0
+                        && r.rect.bottom() <= table_box.top() + 28.0
+                        && r.rect.height() < 40.0
+                    {
+                        assert!(
+                            r.rect.right() <= table_box.right() + 0.5
+                                && clipped.clip_rect.right() <= table_box.right() + 0.5,
+                            "Table header shape/clip leaked right of table_box ({:.2}): rect={:?}, clip={:?}",
+                            table_box.right(),
+                            r.rect,
+                            clipped.clip_rect
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -704,10 +704,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a JDK and the Minecraft Authlib 10 runtime classpath"]
+    #[ignore = "requires a JDK and a Minecraft Authlib runtime classpath"]
     fn minecraft_authlib_accepts_signed_local_skin_and_cape() -> Result<()> {
         let classpath = std::env::var_os("PRISM_TEST_AUTHLIB_CLASSPATH")
-            .context("Set PRISM_TEST_AUTHLIB_CLASSPATH to the Authlib 10 runtime classpath")?;
+            .context("Set PRISM_TEST_AUTHLIB_CLASSPATH to the Minecraft Authlib runtime classpath")?;
+        let game_version = std::env::var("PRISM_TEST_AUTHLIB_GAME_VERSION")
+            .unwrap_or_else(|_| "26.3".to_owned());
         let sandbox = tempfile::tempdir()?;
         let source = sandbox.path().join("LocalSkinFixture.java");
         let make_png = |height, color| -> Result<Vec<u8>> {
@@ -737,10 +739,20 @@ import java.util.UUID;
 import javax.imageio.ImageIO;
 
 class LocalSkinFixture {
+    private static MinecraftServicesDiscoveryService discovery(String version) throws Exception {
+        var service = MinecraftServicesDiscoveryService.class;
+        try {
+            return service.cast(service.getMethod("create", Proxy.class, String.class)
+                .invoke(null, Proxy.NO_PROXY, version));
+        } catch (NoSuchMethodException olderVersion) {
+            return service.cast(service.getMethod("create", Proxy.class)
+                .invoke(null, Proxy.NO_PROXY));
+        }
+    }
+
     public static void main(String[] args) {
         try {
-            var service = MinecraftServicesDiscoveryService.create(Proxy.NO_PROXY)
-                .createMinecraftSessionService();
+            var service = discovery(args[0]).createMinecraftSessionService();
             var response = service.fetchProfile(UUID.fromString("93a49099-225d-4020-9bca-46ea6c095e18"), true);
             var textures = service.getTextures(response.profile());
             if (textures.signatureState() != SignatureState.SIGNED) throw new AssertionError(textures);
@@ -759,7 +771,7 @@ class LocalSkinFixture {
         let output = std::process::Command::new("java")
             .current_dir(sandbox.path())
             .arg(format!("-Dminecraft.api.discovery.host={}", server.discovery_url()))
-            .arg("--class-path").arg(classpath).arg(source)
+            .arg("--class-path").arg(classpath).arg(source).arg(game_version)
             .output().context("Run the Authlib Java fixture")?;
         ensure!(output.status.success(), "Authlib fixture failed: {}", String::from_utf8_lossy(&output.stderr));
         Ok(())

@@ -413,7 +413,7 @@ pub(super) fn step_find_cursor(
 
 pub(super) fn compute_log_frame_height(ui: &Ui, page_top: f32, page_height: f32) -> f32 {
     let used_top = (ui.cursor().top() - page_top).max(0.0);
-    let bottom_reserved = ui.spacing().item_spacing.y + 6.0 + 26.0;
+    let bottom_reserved = ui.spacing().item_spacing.y + widgets::EDITOR_SEARCH_HEIGHT;
     (page_height - used_top - bottom_reserved).max(80.0)
 }
 
@@ -479,20 +479,19 @@ pub(super) fn render_search_footer(
     }
 
     ui.allocate_ui_with_layout(
-        vec2(width, 26.0),
+        vec2(width, widgets::EDITOR_SEARCH_HEIGHT),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.set_width(width);
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing.x = 6.0;
-            let trailing_w = 56.0 + 6.0 + 9.0 + 6.0 + 64.0 + 12.0;
+            // Exact trailing width: gap(6) + Find(56) + gap(6) + vertical_separator(1) + gap(6) + Bottom(64).
+            let trailing_w = 56.0 + 6.0 + 1.0 + 6.0 + 64.0 + 6.0;
             let search_w = (width - trailing_w).max(120.0);
             let search_id = Id::new((id_prefix, "search"));
-            let mut search = egui::TextEdit::singleline(search_text)
+            let mut search = widgets::editor_search_edit(search_text, search_w)
                 .id(search_id)
-                .hint_text("Search")
                 .return_key(None)
-                .desired_width(search_w)
                 .show(ui);
             if input_enabled && *focus_search {
                 search.response.request_focus();
@@ -661,7 +660,6 @@ impl Launcher {
             });
         });
 
-        ui.add_space(6.0);
         let log_h = compute_log_frame_height(ui, page_top, height);
 
         let (first, second) = self.log.as_slices();
@@ -702,7 +700,6 @@ impl Launcher {
             }
         });
 
-        ui.add_space(6.0);
         let (find_fwd, find_back, scroll_bottom) = render_search_footer(
             ui,
             width,

@@ -345,7 +345,6 @@ impl Launcher {
         let mut dummy_sort = None;
 
         let (hi_bg, hi_fg) = Self::prism_highlight_colors(ui.visuals());
-        let alt_bg = self.active_theme.active.alternate_base;
         let fallback_icon = self.artwork.glyphs.get("unknown_server").cloned();
 
         ui.horizontal_top(|ui| {
@@ -383,18 +382,20 @@ impl Launcher {
                             vec2(row_w.max(left_w - 8.0), row_h),
                             Sense::click(),
                         );
-                        let bg = if is_sel {
+                        let overlay = if is_sel {
                             Some(hi_bg)
                         } else if row_resp.hovered() {
                             Some(ui.visuals().widgets.hovered.bg_fill)
-                        } else if idx % 2 == 1 {
-                            Some(alt_bg)
                         } else {
                             None
                         };
-                        if let Some(bg_col) = bg {
-                            ui.painter().rect_filled(row_rect, 0.0, bg_col);
-                        }
+                        widgets::paint_table_row_background(
+                            ui.painter(),
+                            row_rect,
+                            &self.active_theme,
+                            idx % 2 == 1,
+                            overlay,
+                        );
                         if row_resp.double_clicked() && can_edit_row && selected_row == Some(idx) {
                             action = Some(ServerAction::Join);
                         } else if row_resp.clicked() {

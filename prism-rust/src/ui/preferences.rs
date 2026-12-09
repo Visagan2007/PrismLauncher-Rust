@@ -344,12 +344,17 @@ pub(super) struct NativeWindowState {
     pub(super) maximized: bool,
 }
 
+pub(super) fn window_size_valid(size: egui::Vec2, minimum: egui::Vec2) -> bool {
+    // Rounding physical pixels back to points can put a valid size just below the minimum.
+    size.is_finite() && size.x > 0.0 && size.y > 0.0
+        && size.x + 1.0 >= minimum.x && size.y + 1.0 >= minimum.y
+}
+
 impl NativeWindowState {
     pub(super) fn apply(self, mut builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
-        if let Some(geometry) = self.restored {
-            if geometry.size.iter().all(|n| n.is_finite() && *n > 0.0) {
-                builder = builder.with_inner_size(geometry.size);
-            }
+        let minimum = builder.min_inner_size.unwrap_or_default();
+        if let Some(geometry) = self.restored && window_size_valid(geometry.size.into(), minimum) {
+            builder = builder.with_inner_size(egui::Vec2::from(geometry.size).max(minimum));
             if geometry.position.iter().all(|n| n.is_finite())
                 && crate::system::display::window_position_visible(geometry.position)
             {

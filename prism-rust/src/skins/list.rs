@@ -221,6 +221,9 @@ impl SkinList {
 
     pub fn rename_skin(&mut self, old_name: &str, new_name: &str) -> Result<String> {
         let clean = sanitize_skin_stem(new_name)?;
+        let idx = self
+            .index_of(old_name)
+            .with_context(|| format!("Skin \"{old_name}\" was not found"))?;
         if old_name == clean {
             return Ok(clean);
         }
@@ -228,17 +231,28 @@ impl SkinList {
             !self
                 .skins
                 .iter()
-                .any(|s| s.name().eq_ignore_ascii_case(&clean)),
+                .enumerate()
+                .any(|(other, skin)| other != idx && cmp_ignore_case(skin.name_str(), &clean).is_eq()),
             "A skin named {clean} already exists"
         );
+        self.rename_skin_file(old_name, self.dir.join(format!("{clean}.png")))?;
+        Ok(clean)
+    }
+
+    pub(crate) fn rename_skin_file(&mut self, old_name: &str, new_path: PathBuf) -> Result<()> {
+        ensure!(new_path.parent() == Some(self.dir.as_path()), "Skin must stay in the gallery");
         let idx = self
             .index_of(old_name)
             .with_context(|| format!("Skin \"{old_name}\" was not found"))?;
-        self.skins[idx].rename(&clean)?;
-        let final_name = self.skins[idx].name();
+        let old_path = self.skins[idx].path.clone();
+        self.skins[idx].rename_to(new_path)?;
+        if let Err(error) = self.save() {
+            self.skins[idx].rename_to(old_path)
+                .with_context(|| format!("Could not restore skin after saving the index failed: {error:#}"))?;
+            return Err(error);
+        }
         sort_skins(&mut self.skins);
-        self.save()?;
-        Ok(final_name)
+        Ok(())
     }
 
     pub fn delete_skin(&mut self, name: &str, use_trash: bool) -> Result<()> {

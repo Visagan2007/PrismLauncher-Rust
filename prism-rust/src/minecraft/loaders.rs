@@ -306,7 +306,7 @@ pub(super) fn enrich_loader_versions_with_meta(
             {
                 item.release_time = rt.clone();
             }
-            if item.kind.is_empty() && !meta.kind.is_empty() {
+            if !meta.kind.is_empty() {
                 item.kind = meta.kind.clone();
             }
             if !direct_has_recommended && meta.recommended {

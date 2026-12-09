@@ -292,6 +292,52 @@ fn native_geometry_keeps_the_last_restored_rectangle_through_maximize() {
 }
 
 #[test]
+fn standalone_startup_does_not_replace_main_window_geometry() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let context = Context::default();
+    let mut launcher = Launcher::new_with_context(&context, Store::new(root.path().to_owned())?);
+    let saved = NativeWindowState {
+        restored: Some(ConsoleWindowGeometry { size: [920.0, 700.0], position: [80.0, 80.0] }),
+        maximized: false,
+    };
+    launcher.preferences.native_windows.insert("main".into(), saved);
+    launcher.preferences.write(root.path())?;
+    launcher.begin_standalone_startup(&context, true, Arc::new(std::sync::atomic::AtomicI32::new(0)));
+
+    let mut sink_window = egui::RawInput::default();
+    let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1.33, 1.33));
+    let viewport = sink_window.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    viewport.inner_rect = Some(rect);
+    viewport.outer_rect = Some(rect);
+    let _ = context.run(sink_window.clone(), |ctx| launcher.capture_main_window(ctx));
+    assert_eq!(launcher.preferences.native_windows["main"], saved);
+
+    let revealed = context.run(sink_window.clone(), |ctx| launcher.reveal_main_window(ctx));
+    assert!(revealed.viewport_output[&egui::ViewportId::ROOT].commands.iter().any(|command| {
+        matches!(command, egui::ViewportCommand::InnerSize(size) if *size == vec2(920.0, 700.0))
+    }));
+    let _ = context.run(sink_window, |ctx| launcher.capture_main_window(ctx));
+    assert_eq!(launcher.preferences.native_windows["main"], saved);
+    Ok(())
+}
+
+#[test]
+fn normal_startup_recovers_from_saved_standalone_window_size() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut prefs = Preferences::default();
+    prefs.native_windows.insert("main".into(), NativeWindowState {
+        restored: Some(ConsoleWindowGeometry { size: [1.33, 1.33], position: [80.0, 80.0] }),
+        maximized: false,
+    });
+    prefs.write(root.path())?;
+    let restored = restore_main_window(root.path());
+    assert_eq!(restored.inner_size, Some(vec2(800.0, 600.0)));
+    assert_eq!(restored.min_inner_size, Some(MAIN_WINDOW_MIN_SIZE.into()));
+    assert_eq!(restored.position, None);
+    Ok(())
+}
+
+#[test]
 fn saving_an_instances_folder_switches_the_store_and_survives_restart() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = Store::new(temp.path().to_owned())?;

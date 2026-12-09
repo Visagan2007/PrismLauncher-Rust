@@ -30,6 +30,8 @@ const CHANGEABLE_UIDS: &[&str] = &[
     "net.minecraft",
     "org.lwjgl3",
     "org.lwjgl",
+    "net.fabricmc.intermediary",
+    "org.quiltmc.hashed",
     "net.fabricmc.fabric-loader",
     "org.quiltmc.quilt-loader",
     "net.minecraftforge",

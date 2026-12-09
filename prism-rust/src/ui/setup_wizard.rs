@@ -506,8 +506,8 @@ impl Launcher {
         self.managed_java_install.close();
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(crate::build_config::app_window_title()));
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(620.0, 430.0)));
-        let mut main_window = egui::ViewportBuilder::default().with_inner_size([800.0, 600.0]);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(super::MAIN_WINDOW_MIN_SIZE.into()));
+        let mut main_window = super::default_main_window();
         if let Some(saved) = self.preferences.native_windows.get("main") {
             main_window = saved.apply(main_window);
         }

@@ -27,6 +27,7 @@ pub(super) const VIRTUAL_ACTIVE_SKIN_KEY: &str = "__msa_active_virtual__";
 
 pub(super) enum SkinDialogOutcome {
     KeepOpen,
+    AccountsChanged,
     Close { changed_accounts: bool },
     ImportUrl { request_id: u64, url: String },
     ImportUser { request_id: u64, username: String, capes_dir: Option<PathBuf> },
@@ -309,8 +310,27 @@ impl SkinManageState {
         self.skin_rev = self.skin_rev.wrapping_add(1);
     }
 
-    fn rename_gallery_skin(&mut self, original_name: &str, draft: &str) -> anyhow::Result<()> {
+    fn rename_gallery_skin(
+        &mut self,
+        root: &std::path::Path,
+        original_name: &str,
+        draft: &str,
+    ) -> anyhow::Result<bool> {
+        use anyhow::Context as _;
+        let original_path = self.list.get(original_name).context("Skin was not found")?.path.clone();
         let new_name = self.list.rename_skin(original_name, draft)?;
+        if new_name == original_name {
+            return Ok(false);
+        }
+        let renamed_path = &self.list.get(&new_name).context("Renamed skin was not found")?.path;
+        let changed = match auth::rename_account_skin_file(root, &original_path, renamed_path) {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.list.rename_skin_file(&new_name, original_path)
+                    .with_context(|| format!("Could not restore skin after updating accounts failed: {error:#}"))?;
+                return Err(error);
+            }
+        };
         if self.active_skin_key.as_deref() == Some(original_name) {
             self.active_skin_key = Some(new_name.clone());
         }
@@ -319,7 +339,7 @@ impl SkinManageState {
         }
         self.thumb_textures.remove(original_name);
         self.select_skin(new_name);
-        Ok(())
+        Ok(changed)
     }
 
     fn bump_skin_rev(&mut self, key: &str) {
@@ -714,17 +734,17 @@ impl SkinManageState {
                         vec2(left_w, preview_h),
                         Sense::click_and_drag(),
                     );
-                    if preview_resp.dragged() {
-                        let delta = preview_resp.drag_delta();
-                        self.preview_renderer.drag(delta.x, delta.y);
+                    if ui.is_enabled() && !ui.is_sizing_pass() {
+                        ui.input(|input| self.preview_renderer.orbit(preview_rect, &input.events));
                     }
-                    if preview_resp.double_clicked() {
+                    if preview_resp.double_clicked_by(egui::PointerButton::Primary) {
                         self.preview_renderer.reset_camera();
                     }
                     if preview_resp.hovered() {
-                        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-                        if scroll_y.abs() > 0.01 {
-                            self.preview_renderer.zoom(scroll_y);
+                        let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
+                        let points_per_step = ctx.options(|options| options.line_scroll_speed);
+                        if scroll_y != 0.0 && points_per_step > 0.0 {
+                            self.preview_renderer.zoom(scroll_y / points_per_step);
                         }
                     }
 
@@ -1059,7 +1079,9 @@ impl SkinManageState {
                                                     edit.needs_focus = false;
                                                 } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                                                     rename_finished = Some(false);
-                                                } else if response.lost_focus() || ui.input(|i| response.has_focus() && i.key_pressed(Key::Enter)) {
+                                                } else if response.lost_focus()
+                                                    || (response.has_focus() && ui.input(|input| input.key_pressed(Key::Enter)))
+                                                {
                                                     rename_finished = Some(true);
                                                 }
                                             }
@@ -1128,12 +1150,22 @@ impl SkinManageState {
                 if let Some(commit) = rename_finished
                     && let Some(edit) = self.gallery_rename.take()
                 {
-                    if commit && let Err(error) = self.rename_gallery_skin(&edit.original_name, &edit.draft) {
-                        outcome = SkinDialogOutcome::Error { title: "Rename Skin", icon: MessageBoxIcon::Warning, error };
+                    if commit {
+                        match self.rename_gallery_skin(root, &edit.original_name, &edit.draft) {
+                            Ok(true) => outcome = SkinDialogOutcome::AccountsChanged,
+                            Ok(false) => {},
+                            Err(error) => outcome = SkinDialogOutcome::Error {
+                                title: "Rename Skin", icon: MessageBoxIcon::Warning, error,
+                            },
+                        }
                     }
-                    if let Some(key) = &self.selected_key {
-                        ui.memory_mut(|m| m.request_focus(grid_id.with(key)));
-                    }
+                    // A renamed tile gets a new widget ID on the next frame.
+                    // Restore focus when the gallery has registered that tile.
+                    ui.memory_mut(|memory| {
+                        memory.surrender_focus(grid_id.with(&edit.original_name).with("rename"));
+                    });
+                    self.scroll_to_selection = true;
+                    ui.ctx().request_repaint();
                 }
                 if let Some(name) = rename_requested {
                     self.gallery_rename = Some(GalleryRename {
@@ -1469,6 +1501,53 @@ fn grid_arrow_target(ui: &mut Ui, current: usize, columns: usize, total: usize) 
 mod tests {
     use super::*;
     use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn gallery_rename_preserves_shared_offline_skins_after_reopening() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let gallery = root.path().join("skins");
+        std::fs::create_dir(&gallery)?;
+        let original = gallery.join("Gallery.png");
+        let renamed = gallery.join("gallery.png");
+        RgbaImage::from_pixel(64, 64, Rgba([40, 50, 60, 255])).save(&original)?;
+        let first = auth::add_offline(root.path(), "First")?;
+        let second = auth::add_offline(root.path(), "Second")?;
+        for account in [&first, &second] {
+            auth::set_account_skin(root.path(), &account.uuid, Some(AccountSkin {
+                name: "Gallery".into(),
+                path: (account.uuid == first.uuid).then(|| original.to_string_lossy().into_owned()),
+                model: "CLASSIC".into(),
+                ..Default::default()
+            }), None)?;
+        }
+        let saved = auth::accounts(root.path())?;
+        let account = saved.iter().find(|account| account.uuid == first.uuid).unwrap();
+        let mut state = SkinManageState::open(gallery.clone(), Some(account), false)?;
+        state.edit_skin_model("Gallery", SkinArmModel::Slim);
+        assert!(state.rename_gallery_skin(root.path(), "Gallery", "gallery")?);
+        assert_eq!(state.selected_key.as_deref(), Some("gallery"));
+        assert_eq!(state.active_skin_key.as_deref(), Some("gallery"));
+        assert_eq!(state.list.get("gallery").unwrap().model, SkinArmModel::Slim);
+        let paths = std::fs::read_dir(&gallery)?.collect::<std::io::Result<Vec<_>>>()?;
+        assert!(paths.iter().any(|entry| entry.file_name() == "gallery.png"));
+        assert!(!paths.iter().any(|entry| entry.file_name() == "Gallery.png"));
+        for account in auth::accounts(root.path())? {
+            let skin = account.skin.as_ref().unwrap();
+            assert_eq!(skin.name, "gallery");
+            assert_eq!(skin.path.as_deref(), renamed.to_str());
+            let session = auth::session(root.path(), &account.uuid)?;
+            assert!(!session.skin.unwrap().slim);
+            let reopened = SkinManageState::open(gallery.clone(), Some(&account), false)?;
+            assert_eq!(reopened.active_skin_key.as_deref(), Some("gallery"));
+        }
+        assert!(state.rename_gallery_skin(root.path(), "gallery", "Renamed")?);
+        for account in auth::accounts(root.path())? {
+            let skin = account.skin.as_ref().unwrap();
+            assert_eq!(skin.name, "Renamed");
+            assert_eq!(skin.path.as_deref(), gallery.join("Renamed.png").to_str());
+        }
+        Ok(())
+    }
 
     #[test]
     fn gallery_rescan_keeps_edits_and_refreshes_replaced_texture() -> anyhow::Result<()> {

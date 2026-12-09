@@ -10,6 +10,8 @@ pub(crate) mod launcher_log;
 pub mod local_peer;
 #[cfg(target_os = "macos")]
 pub mod macos_menu;
+#[cfg(windows)]
+pub(crate) mod windows_alt_menu;
 pub mod msa;
 pub mod progress;
 pub mod shortcut;

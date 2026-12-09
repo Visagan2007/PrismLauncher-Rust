@@ -588,6 +588,37 @@ pub fn set_account_skin(
     Ok(updated)
 }
 
+pub(crate) fn rename_account_skin_file(root: &Path, previous: &Path, renamed: &Path) -> Result<bool> {
+    let previous_name = previous.file_stem().and_then(|name| name.to_str()).unwrap_or_default();
+    let renamed_name = renamed.file_stem().and_then(|name| name.to_str()).context("Invalid skin filename")?;
+    let previous = strip_windows_verbatim(previous.to_owned());
+    let renamed = strip_windows_verbatim(renamed.to_owned());
+    let _lock = lock_accounts(root)?;
+    let AccountStore { entries: mut stored, active, .. } = read_accounts(root)?;
+    let mut changed = false;
+    for account in &mut stored {
+        // A stored profile with an embedded texture can fall back to this cache
+        // as soon as the gallery path moves.
+        let cached = strip_windows_verbatim(msa_skin_cache_path(root, account.account_key()));
+        let Some(skin) = &mut account.skin else {
+            continue;
+        };
+        let path = skin.path.as_ref().map(|path| strip_windows_verbatim(PathBuf::from(path)));
+        let uses_previous_file = path.as_deref() == Some(previous.as_path());
+        let uses_gallery_name = skin.name == previous_name
+            && path.as_ref().is_none_or(|path| path == &cached || !path.is_file());
+        if uses_previous_file || uses_gallery_name {
+            skin.name = renamed_name.to_owned();
+            skin.path = Some(renamed.to_string_lossy().into_owned());
+            changed = true;
+        }
+    }
+    if changed {
+        write_accounts(root, &stored, active.as_deref())?;
+    }
+    Ok(changed)
+}
+
 #[derive(Deserialize)]
 struct UpstreamAccountsFile {
     #[serde(default)]

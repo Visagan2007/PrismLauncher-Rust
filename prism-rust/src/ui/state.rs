@@ -665,6 +665,7 @@ pub(super) struct ComponentVersionEntry {
     pub(super) version: String,
     pub(super) kind: String,
     pub(super) released: String,
+    pub(super) recommended: bool,
 }
 
 pub(super) enum Event {

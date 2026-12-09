@@ -185,7 +185,7 @@ impl Launcher {
             ui.set_width(width);
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing.x = 6.0;
-            let trailing_w = 112.0 + 6.0 + 88.0 + 6.0 + 4.0;
+            let trailing_w = 112.0 + 6.0 + 88.0 + 6.0;
             let combo_w = (width - trailing_w).max(160.0);
             let selected_label = self
                 .editor_selected_log_file
@@ -318,7 +318,6 @@ impl Launcher {
             self.refresh_selected_other_log(&path, true);
         }
 
-        ui.add_space(6.0);
         let log_h = super::log::compute_log_frame_height(ui, page_top, height);
         let lines = LogLines {
             first: self.editor_cached_other_log.as_ref().map_or(&[], |cached| cached.lines.as_slice()),
@@ -390,7 +389,6 @@ impl Launcher {
             }
         });
 
-        ui.add_space(6.0);
         let (find_fwd, find_back, scroll_bottom) = render_search_footer(
             ui,
             width,

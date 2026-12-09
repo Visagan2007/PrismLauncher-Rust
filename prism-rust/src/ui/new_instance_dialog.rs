@@ -643,7 +643,7 @@ impl Launcher {
                             let header_top = ui.cursor().top();
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.add_space(4.0);
-                            ui.label(RichText::new(form.tab.title()).size(15.0).strong());
+                            widgets::page_heading_label(ui, form.tab.title());
                             ui.add_space(4.0);
                             let body_height = (tab_body_height - (ui.cursor().top() - header_top)).max(160.0);
                             match form.tab {
@@ -1133,6 +1133,7 @@ impl Launcher {
                     empty_message: "No versions are currently available.",
                     star_tex_id,
                     allow_manual_entry: self.version_error.is_some() && self.versions.is_empty(),
+                    scroll_to_selection: false,
                 },
                 &mut form.version,
                 &mut form.search,
@@ -1144,6 +1145,7 @@ impl Launcher {
                         release_time: &v.release_time,
                         kind: &v.kind,
                         recommended: latest_release_id == Some(v.id.as_str()),
+                        installed: false,
                     }
                 },
             );
@@ -1221,6 +1223,7 @@ impl Launcher {
                     empty_message: &empty_msg,
                     star_tex_id,
                     allow_manual_entry: false,
+                    scroll_to_selection: false,
                 },
                 &mut form.loader_version,
                 &mut form.loader_search,
@@ -1232,6 +1235,7 @@ impl Launcher {
                         release_time: &info.release_time,
                         kind: &info.kind,
                         recommended: info.recommended,
+                        installed: false,
                     }
                 },
             );
@@ -1297,6 +1301,7 @@ impl Launcher {
             empty_message,
             star_tex_id,
             allow_manual_entry,
+            scroll_to_selection,
         } = spec;
         const HEADER_H: f32 = 21.0;
         const ROW_H: f32 = 19.0;
@@ -1337,10 +1342,18 @@ impl Launcher {
             }
         }
 
-        let (base_bg, alt_bg) = Self::prism_base_colors(ui.visuals());
+        let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+        let win11 = theme.uses_windows11_controls();
+        let (base_bg, _) = Self::prism_base_colors(ui.visuals());
         let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
-        let header_bg = super::theme::ResolvedTheme::from_ctx(ui.ctx()).table_header_fill();
+        let header_bg = theme.table_header_fill();
+        let frame_corner = if win11 { 4.0 } else { 0.0 };
+        let hdr_corner = if win11 {
+            egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }
+        } else {
+            egui::CornerRadius::ZERO
+        };
         let table_height = (section_height - SEARCH_H - 7.0).max(106.0);
 
         ui.vertical(|ui| {
@@ -1349,13 +1362,14 @@ impl Launcher {
             egui::Frame::new()
                 .fill(base_bg)
                 .stroke(border)
-                .corner_radius(0.0)
+                .corner_radius(frame_corner)
                 .inner_margin(Margin::ZERO)
                 .show(ui, |ui| {
                     let inner_w = (width - 2.0).max(120.0);
-                    let released_w = 78.0_f32.min(inner_w * 0.24);
-                    let type_w = 58.0_f32.min(inner_w * 0.18);
-                    let version_w = (inner_w - released_w - type_w).max(60.0);
+                    let scroll_reserve = if row_count > 0 { 12.0_f32 } else { 0.0 };
+                    let released_w = 82.0_f32.min(inner_w * 0.24);
+                    let type_w = 68.0_f32.min(inner_w * 0.18);
+                    let version_w = (inner_w - released_w - type_w - scroll_reserve).max(60.0);
 
                     ui.set_width(inner_w);
                     ui.set_min_height((table_height - 2.0).max(80.0));
@@ -1369,7 +1383,7 @@ impl Launcher {
                     let col2_x = col1_x + released_w;
                     {
                         let hp = ui.painter().with_clip_rect(header_rect);
-                        hp.rect_filled(header_rect, 0.0, header_bg);
+                        hp.rect_filled(header_rect, hdr_corner, header_bg);
                         hp.hline(header_rect.x_range(), header_rect.bottom(), border);
                         let div_y = (header_rect.top() + 3.0)..=(header_rect.bottom() - 3.0);
                         hp.vline(col1_x, div_y.clone(), border);
@@ -1379,7 +1393,7 @@ impl Launcher {
                         for (x, max_x, title) in [
                             (col0_x, col1_x - 4.0, "Version"),
                             (col1_x, col2_x - 4.0, "Released"),
-                            (col2_x, header_rect.right() - 4.0, "Type"),
+                            (col2_x, (col2_x + type_w - 2.0).max(col2_x + 40.0).min(header_rect.right() - 2.0), "Type"),
                         ] {
                             let clip = egui::Rect::from_min_max(
                                 pos2(x, header_rect.top()),
@@ -1409,7 +1423,12 @@ impl Launcher {
                             );
                             err_ui.colored_label(ui.visuals().error_fg_color, err);
                             err_ui.add_space(4.0);
-                            if err_ui.button("Retry loading Minecraft versions").clicked() {
+                            let retry_text = if allow_manual_entry {
+                                "Retry loading Minecraft versions"
+                            } else {
+                                "Retry"
+                            };
+                            if err_ui.button(retry_text).clicked() {
                                 outcome.retry_clicked = true;
                             }
                             if allow_manual_entry {
@@ -1442,20 +1461,26 @@ impl Launcher {
                                 let is_selected = *selected_version == cell.version;
                                 let (row_rect, resp) =
                                     ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
-                                if key_selected.as_deref() == Some(cell.version) {
+                                if key_selected.as_deref() == Some(cell.version)
+                                    || (scroll_to_selection && is_selected)
+                                {
                                     resp.scroll_to_me(Some(Align::Center));
                                 }
                                 let painter = ui.painter().with_clip_rect(row_rect);
-                                let row_bg = if is_selected {
-                                    highlight_bg
+                                let overlay = if is_selected {
+                                    Some(highlight_bg)
                                 } else if resp.hovered() {
-                                    ui.visuals().widgets.hovered.bg_fill
-                                } else if idx % 2 == 1 {
-                                    alt_bg
+                                    Some(ui.visuals().widgets.hovered.bg_fill)
                                 } else {
-                                    base_bg
+                                    None
                                 };
-                                painter.rect_filled(row_rect, 0.0, row_bg);
+                                super::widgets::paint_table_row_background(
+                                    &painter,
+                                    row_rect,
+                                    &theme,
+                                    idx % 2 == 1,
+                                    overlay,
+                                );
 
                                 let fg = if is_selected {
                                     highlight_fg
@@ -1484,10 +1509,15 @@ impl Launcher {
                                     pos2(col0_x, row_rect.top()),
                                     pos2((col1_x - 4.0).max(col0_x + 1.0), row_rect.bottom()),
                                 );
+                                let version_text: std::borrow::Cow<'_, str> = if cell.installed {
+                                    std::borrow::Cow::Owned(format!("{} (installed)", cell.version))
+                                } else {
+                                    std::borrow::Cow::Borrowed(cell.version)
+                                };
                                 ui.painter().with_clip_rect(c0_clip).text(
                                     pos2(col0_x + 6.0 + ICON_SLOT_W, row_rect.center().y),
                                     Align2::LEFT_CENTER,
-                                    cell.version,
+                                    version_text.as_ref(),
                                     row_font.clone(),
                                     fg,
                                 );
@@ -1505,9 +1535,12 @@ impl Launcher {
                                     fg,
                                 );
 
+                                let c2_right = (col2_x + type_w - 2.0)
+                                    .min(row_rect.right() - 4.0)
+                                    .max(col2_x + 1.0);
                                 let c2_clip = egui::Rect::from_min_max(
                                     pos2(col2_x, row_rect.top()),
-                                    pos2((row_rect.right() - 4.0).max(col2_x + 1.0), row_rect.bottom()),
+                                    pos2(c2_right, row_rect.bottom()),
                                 );
                                 ui.painter().with_clip_rect(c2_clip).text(
                                     pos2(col2_x + 6.0, row_rect.center().y),
@@ -1526,6 +1559,9 @@ impl Launcher {
                                 };
                                 if resp.clicked() {
                                     clicked = Some(cell.version.to_owned());
+                                }
+                                if resp.double_clicked() {
+                                    outcome.double_clicked = Some(cell.version.to_owned());
                                 }
                             }
                         });

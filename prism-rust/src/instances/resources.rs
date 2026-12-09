@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256, Sha512};
 use zip::ZipArchive;
 
-use super::{Instance, is_file, read_config, write_atomic, write_config_value};
+use super::{Instance, read_config, write_atomic, write_config_value};
 use crate::mod_meta;
 
 const MAX_META_READ: u64 = 1024 * 1024;
@@ -101,6 +101,22 @@ impl ResourceKind {
                 &["zip"]
             }
         }
+    }
+
+    pub(crate) fn accepts_drop(self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|metadata| {
+            super::archive::plain_copy_entry(&metadata)
+                && ((metadata.is_dir() && !self.is_mod_like())
+                    || (metadata.is_file() && path.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy();
+                        self.supports_file_name(name.strip_suffix(".disabled").unwrap_or(&name))
+                    })))
+        })
+    }
+
+    fn supports_file_name(self, name: &str) -> bool {
+        Path::new(name).extension().and_then(|extension| extension.to_str())
+            .is_some_and(|extension| self.extensions().iter().any(|supported| extension.eq_ignore_ascii_case(supported)))
     }
 
     pub fn folder_for(self, instance: &Instance) -> Result<PathBuf> {
@@ -1468,14 +1484,8 @@ pub fn scan_resources_cached(
             .strip_suffix(".disabled")
             .unwrap_or(&file_name)
             .to_owned();
-        if !is_dir {
-            let ext_ok = Path::new(&base_name)
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| kind.extensions().iter().any(|k| k.eq_ignore_ascii_case(e)));
-            if !ext_ok {
-                continue;
-            }
+        if !is_dir && !kind.supports_file_name(&base_name) {
+            continue;
         }
 
         if is_symlink {
@@ -1682,11 +1692,24 @@ pub fn add_resource_files(folder: &Path, sources: &[PathBuf]) -> Result<usize> {
     fs::create_dir_all(folder)?;
     let mut added = 0usize;
     for source in sources {
-        ensure!(is_file(source), "Select a regular file at {}", source.display());
+        let metadata = fs::symlink_metadata(source).with_context(|| format!("Inspect {}", source.display()))?;
+        ensure!(super::archive::plain_copy_entry(&metadata) && (metadata.is_file() || metadata.is_dir()),
+            "Select a regular file or folder at {}", source.display());
         let name = source.file_name().context("File has no filename")?;
         let dest = folder.join(name);
         let source_path = source.canonicalize()?;
         if dest.canonicalize().is_ok_and(|target_path| target_path == source_path) {
+            continue;
+        }
+        if metadata.is_dir() {
+            ensure!(!folder.canonicalize()?.starts_with(&source_path), "Cannot copy a resource folder into itself");
+            let staged = tempfile::Builder::new().prefix(".resource-import-").tempdir_in(folder)?;
+            super::archive::copy_directory(source, staged.path())
+                .with_context(|| format!("Copy {}", source.display()))?;
+            ensure!(dest.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "A resource already exists at {}", dest.display());
+            fs::rename(staged.path(), &dest).with_context(|| format!("Install {}", dest.display()))?;
+            added += 1;
             continue;
         }
         let mut input = File::open(source).with_context(|| format!("Open {}", source.display()))?;
@@ -2041,6 +2064,30 @@ mod resource_tests {
         fs::write(&source, b"replacement")?;
         assert_eq!(add_resource_files(&installed, &[source])?, 1);
         assert_eq!(fs::read(&existing)?, b"replacement");
+        Ok(())
+    }
+
+    #[test]
+    fn adding_an_unpacked_pack_keeps_its_tree_and_refuses_folder_merges() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let incoming = root.path().join("Pack");
+        let installed = root.path().join("resourcepacks");
+        let nested = Path::new("assets/minecraft");
+        fs::create_dir_all(incoming.join(nested))?;
+        fs::write(incoming.join("pack.mcmeta"), b"metadata")?;
+        fs::write(incoming.join(nested).join("asset"), b"original bytes")?;
+
+        assert!(ResourceKind::ResourcePacks.accepts_drop(&incoming));
+        assert!(!ResourceKind::Mods.accepts_drop(&incoming));
+        assert_eq!(add_resource_files(&installed, std::slice::from_ref(&incoming))?, 1);
+        let pack = installed.join("Pack");
+        assert_eq!(fs::read(pack.join("pack.mcmeta"))?, b"metadata");
+        assert_eq!(fs::read(pack.join(nested).join("asset"))?, b"original bytes");
+        fs::write(incoming.join("pack.mcmeta"), b"conflicting metadata")?;
+        assert!(add_resource_files(&installed, std::slice::from_ref(&incoming)).is_err());
+        assert_eq!(fs::read(pack.join("pack.mcmeta"))?, b"metadata");
+        assert_eq!(fs::read_dir(&installed)?.count(), 1);
+        assert!(add_resource_files(&incoming.join("assets"), std::slice::from_ref(&incoming)).is_err());
         Ok(())
     }
 

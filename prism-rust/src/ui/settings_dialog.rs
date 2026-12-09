@@ -171,7 +171,7 @@ impl Launcher {
                         SettingPage::Proxy => "Proxy",
                     };
                     ui.add_space(6.0);
-                    ui.label(RichText::new(page_title).size(15.0).strong());
+                    widgets::page_heading_label(ui, page_title);
                     ui.add_space(6.0);
 
                     let header_used = (ui.cursor().top() - right_top).max(28.0);

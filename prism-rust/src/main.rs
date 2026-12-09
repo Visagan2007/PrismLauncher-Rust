@@ -92,11 +92,7 @@ fn main() -> Result<()> {
         log::info!(target: "launcher::startup", "Executable: {}", exe.display());
     }
     let store = Store::new(root.clone()).map_err(|error| show_startup_error(&root, error))?;
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(build_config::app_window_title())
-        .with_inner_size([800.0, 600.0])
-        .with_min_inner_size([620.0, 430.0]);
-    viewport = ui::restore_main_window(&root, viewport);
+    let mut viewport = ui::restore_main_window(&root);
     if !startup_shows_main_window(&command, &imports) {
         // eframe routes events for immediate viewports through the root. On Windows an
         // invisible root does not receive the redraw needed to process their close events.

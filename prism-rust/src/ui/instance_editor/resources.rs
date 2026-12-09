@@ -244,6 +244,72 @@ impl ResourcesPageState {
         }
     }
 
+    fn sync_view_cache(
+        &mut self,
+        folder: &Path,
+        kind: ResourceKind,
+        visible_cols: &[ResourceColumn],
+    ) {
+        let filter_lower = self.search_text.to_ascii_lowercase();
+        let visible_cols_keys: Vec<&'static str> = visible_cols.iter().map(|col| col.key()).collect();
+        let entries_ref = &self.entries;
+        let scope_key = Some((folder.to_path_buf(), kind));
+        let cache_valid = self.view_cache.as_ref().is_some_and(|vc| {
+            vc.scope_key == scope_key
+                && vc.revision == self.active_revision
+                && vc.search_text == filter_lower
+                && vc.sort_col == self.sort_col
+                && vc.visible_cols_keys == visible_cols_keys
+        });
+        if cache_valid {
+            return;
+        }
+        let required_by_map = build_required_by_map(entries_ref);
+        let installed_internal_ids: HashSet<String> = entries_ref
+            .iter()
+            .map(|e| e.internal_id.clone())
+            .collect();
+        let searches_pack_format = kind.all_columns().contains(&ResourceColumn::PackFormat);
+        let mut visible_indices: Vec<usize> = entries_ref
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                filter_lower.is_empty()
+                    || contains_ignore_ascii_case(&entry.name, &filter_lower)
+                    || contains_ignore_ascii_case(&entry.file_name, &filter_lower)
+                    || contains_ignore_ascii_case(entry.effective_version(), &filter_lower)
+                    || (searches_pack_format
+                        && (contains_ignore_ascii_case(&entry.description, &filter_lower)
+                            || contains_ignore_ascii_case(&entry.formatted_pack_format(kind), &filter_lower)))
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        if let Some((vis_sort_idx, asc)) = self.sort_col
+            && let Some(sort_col) = visible_cols.get(vis_sort_idx).copied()
+        {
+            visible_indices.sort_by(|&ia, &ib| {
+                let a = &entries_ref[ia];
+                let b = &entries_ref[ib];
+                let ord = compare_resource_entries(a, b, kind, sort_col, &required_by_map);
+                if asc { ord } else { ord.reverse() }
+            });
+        }
+        let total_count = entries_ref.len();
+        let enabled_count = entries_ref.iter().filter(|entry| entry.enabled).count();
+        self.view_cache = Some(MemoizedResourceView {
+            scope_key,
+            revision: self.active_revision,
+            search_text: filter_lower,
+            sort_col: self.sort_col,
+            visible_cols_keys,
+            required_by_map,
+            installed_internal_ids,
+            visible_indices,
+            total_count,
+            enabled_count,
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ensure_loaded(
         &mut self,
@@ -608,6 +674,54 @@ impl Launcher {
         out
     }
 
+    pub(super) fn prepare_resource_counts(
+        &mut self,
+        ctx: &Context,
+        instance: &Instance,
+        kind: ResourceKind,
+        override_folder: Option<&Path>,
+    ) -> Result<(PathBuf, String), String> {
+        let folder = match override_folder {
+            Some(p) => p.to_path_buf(),
+            None => kind.folder_for(instance).map_err(|err| format!("{err:#}"))?,
+        };
+        let request_id = self.next_request_id();
+        let cache_root = self.store.root.join("cache");
+        let page_state = &mut self.editor_page_state.resource_page;
+        page_state.ensure_loaded(
+            &folder,
+            kind,
+            instance,
+            self.preferences.resource_column_visibility.get(kind.column_settings_id()),
+            &mut self.editor_tab_caches,
+            Some(&cache_root),
+            Some((ctx, &self.tx, request_id)),
+        );
+        let visible_cols: Vec<ResourceColumn> = kind
+            .all_columns()
+            .iter()
+            .copied()
+            .filter(|col| !col.hideable() || !page_state.hidden_cols.contains(col.key()))
+            .collect();
+        page_state.sync_view_cache(&folder, kind, &visible_cols);
+        let selected_count = page_state
+            .entries
+            .iter()
+            .filter(|entry| page_state.selected_paths.contains(&entry.path))
+            .count();
+        let view_cache = page_state
+            .view_cache
+            .as_ref()
+            .expect("resource view_cache initialized");
+        let counts = resource_counts(
+            view_cache.total_count,
+            view_cache.enabled_count,
+            (!page_state.search_text.is_empty()).then_some(view_cache.visible_indices.len()),
+            selected_count,
+        );
+        Ok((folder, counts))
+    }
+
     pub(super) fn editor_resources_tab(
         &mut self,
         ui: &mut Ui,
@@ -617,30 +731,13 @@ impl Launcher {
         width: f32,
         height: f32,
     ) {
-        let folder = match override_folder {
-            Some(p) => p.to_path_buf(),
-            None => match kind.folder_for(instance) {
-                Ok(dir) => dir,
-                Err(err) => {
-                    ui.colored_label(ui.visuals().error_fg_color, format!("{err:#}"));
-                    return;
-                }
-            },
+        let (folder, counts) = match self.prepare_resource_counts(ui.ctx(), instance, kind, override_folder) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                ui.colored_label(ui.visuals().error_fg_color, err);
+                return;
+            }
         };
-
-        let request_id = self.next_request_id();
-        let cache_root = self.store.root.join("cache");
-        self.editor_page_state
-            .resource_page
-            .ensure_loaded(
-                &folder,
-                kind,
-                instance,
-                self.preferences.resource_column_visibility.get(kind.column_settings_id()),
-                &mut self.editor_tab_caches,
-                Some(&cache_root),
-                Some((ui.ctx(), &self.tx, request_id)),
-            );
 
         let all_cols = kind.all_columns();
         let visible_cols: Vec<ResourceColumn> = all_cols
@@ -655,15 +752,12 @@ impl Launcher {
                 id: col.key(),
                 title: if *col == ResourceColumn::Active { "" } else { col.header_label() },
                 sizing: match col {
-                    ResourceColumn::Active => widgets::ColumnSizing::Fixed(30.0),
-                    ResourceColumn::Name => widgets::ColumnSizing::Stretch { min: 170.0 },
+                    ResourceColumn::Active => widgets::ColumnSizing::Fixed(28.0),
+                    ResourceColumn::Name => widgets::ColumnSizing::Stretch { min: 110.0 },
                     _ => {
                         let default_width = match col {
-                            ResourceColumn::Version => 120.0,
-                            ResourceColumn::PackFormat => 142.0,
-                            ResourceColumn::LastModified | ResourceColumn::FileName => 135.0,
-                            ResourceColumn::Loaders | ResourceColumn::MinecraftVersions => 96.0,
-                            _ => 82.0,
+                            ResourceColumn::FileName | ResourceColumn::MinecraftVersions => 112.0,
+                            _ => 92.0,
                         };
                         let width = self.editor_page_state.resource_page.column_sizes.get(col.key())
                             .copied().filter(|width| width.is_finite() && *width > 0.0)
@@ -683,70 +777,7 @@ impl Launcher {
             })
             .collect();
 
-        let filter_lower = self.editor_page_state.resource_page.search_text.to_ascii_lowercase();
         let show_images = self.editor_page_state.resource_page.show_images;
-        let visible_cols_keys: Vec<&'static str> = visible_cols.iter().map(|col| col.key()).collect();
-
-        {
-            let page_state = &mut self.editor_page_state.resource_page;
-            let entries_ref = &page_state.entries;
-            let scope_key = Some((folder.clone(), kind));
-            let cache_valid = page_state.view_cache.as_ref().is_some_and(|vc| {
-                vc.scope_key == scope_key
-                    && vc.revision == page_state.active_revision
-                    && vc.search_text == filter_lower
-                    && vc.sort_col == page_state.sort_col
-                    && vc.visible_cols_keys == visible_cols_keys
-            });
-            if !cache_valid {
-                let required_by_map = build_required_by_map(entries_ref);
-                let installed_internal_ids: HashSet<String> = entries_ref
-                    .iter()
-                    .map(|e| e.internal_id.clone())
-                    .collect();
-                let searches_pack_format = kind.all_columns().contains(&ResourceColumn::PackFormat);
-                let mut visible_indices: Vec<usize> = entries_ref
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, entry)| {
-                        filter_lower.is_empty()
-                            || contains_ignore_ascii_case(&entry.name, &filter_lower)
-                            || contains_ignore_ascii_case(&entry.file_name, &filter_lower)
-                            || contains_ignore_ascii_case(entry.effective_version(), &filter_lower)
-                            || (searches_pack_format && (
-                                contains_ignore_ascii_case(&entry.description, &filter_lower)
-                                || contains_ignore_ascii_case(&entry.formatted_pack_format(kind), &filter_lower)
-                            ))
-                    })
-                    .map(|(idx, _)| idx)
-                    .collect();
-                if let Some((vis_sort_idx, asc)) = page_state.sort_col
-                    && let Some(sort_col) = visible_cols.get(vis_sort_idx).copied()
-                {
-                    visible_indices.sort_by(|&ia, &ib| {
-                        let a = &entries_ref[ia];
-                        let b = &entries_ref[ib];
-                        let ord = compare_resource_entries(a, b, kind, sort_col, &required_by_map);
-                        if asc { ord } else { ord.reverse() }
-                    });
-                }
-                let total_count = entries_ref.len();
-                let enabled_count = entries_ref.iter().filter(|entry| entry.enabled).count();
-                page_state.view_cache = Some(MemoizedResourceView {
-                    scope_key,
-                    revision: page_state.active_revision,
-                    search_text: filter_lower.clone(),
-                    sort_col: page_state.sort_col,
-                    visible_cols_keys,
-                    required_by_map,
-                    installed_internal_ids,
-                    visible_indices,
-                    total_count,
-                    enabled_count,
-                });
-            }
-        }
-
         let entries_snapshot = Arc::clone(&self.editor_page_state.resource_page.entries);
         let symlink_paths = Arc::clone(&self.editor_page_state.resource_page.symlink_paths);
 
@@ -822,12 +853,6 @@ impl Launcher {
             .view_cache
             .as_ref()
             .expect("resource view_cache initialized");
-        let counts = resource_counts(
-            view_cache.total_count,
-            view_cache.enabled_count,
-            (!filter_lower.is_empty()).then_some(view_cache.visible_indices.len()),
-            selected_entries.len(),
-        );
         let visible_indices = view_cache.visible_indices.clone();
         let required_by_map = view_cache.required_by_map.clone();
         let installed_internal_ids = view_cache.installed_internal_ids.clone();
@@ -1004,9 +1029,7 @@ impl Launcher {
                     ui.colored_label(ui.visuals().error_fg_color, err);
                 }
 
-                ui.label(&counts);
-                let search_margin = egui::Margin::symmetric(4, 2);
-                let search_h = ui.text_style_height(&egui::TextStyle::Body) + search_margin.sum().y;
+                let search_h = widgets::EDITOR_SEARCH_HEIGHT;
                 let row_spacing = ui.spacing().item_spacing.y;
                 let details_space = if info_content.is_empty() {
                     0.0
@@ -1018,7 +1041,6 @@ impl Launcher {
 
                 let row_h = if show_images { 38.0_f32 } else { 22.0_f32 };
                 let selected_set = &self.editor_page_state.resource_page.selected_paths;
-                let alt_bg = self.active_theme.active.alternate_base;
 
                 table_drop_rect = Some(egui::Rect::from_min_size(ui.next_widget_position(), vec2(left_w, table_h)));
                 let table_id = format!("res_table_{}_{}", kind.id(), folder.display());
@@ -1059,18 +1081,20 @@ impl Launcher {
                             vec2(row_w.max(left_w - 8.0), row_h),
                             Sense::click(),
                         );
-                        let bg = if is_sel {
+                        let overlay = if is_sel {
                             Some(hi_bg)
                         } else if row_resp.hovered() {
                             Some(ui.visuals().widgets.hovered.bg_fill)
-                        } else if vis_pos % 2 == 1 {
-                            Some(alt_bg)
                         } else {
                             None
                         };
-                        if let Some(bg_col) = bg {
-                            ui.painter().rect_filled(row_rect, 0.0, bg_col);
-                        }
+                        widgets::paint_table_row_background(
+                            ui.painter(),
+                            row_rect,
+                            &self.active_theme,
+                            vis_pos % 2 == 1,
+                            overlay,
+                        );
                         if row_resp.double_clicked() {
                             double_clicked_row = Some(entry.path.clone());
                         } else if row_resp.clicked() {
@@ -1279,14 +1303,10 @@ impl Launcher {
                     }
                 }
 
-                ui.add(
-                    egui::TextEdit::singleline(
-                        &mut self.editor_page_state.resource_page.search_text,
-                    )
-                    .hint_text("Search")
-                    .margin(search_margin)
-                    .desired_width(left_w - 4.0),
-                );
+                ui.add(widgets::editor_search_edit(
+                    &mut self.editor_page_state.resource_page.search_text,
+                    left_w,
+                ));
             });
 
             let widebar_id = format!("res_widebar_{}", kind.id());
@@ -1314,12 +1334,15 @@ impl Launcher {
                 }
             });
             if !dropped.is_empty() {
-                let accepted: Vec<_> = dropped.iter().filter(|path| {
-                    path.extension().and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| kind.extensions().iter().any(|supported| extension.eq_ignore_ascii_case(supported)))
-                }).cloned().collect();
+                let accepted: Vec<_> = dropped.iter().filter(|path| kind.accepts_drop(path)).cloned().collect();
                 if accepted.is_empty() {
-                    self.show_error(anyhow::anyhow!("Select a {} file.", kind.extensions().join(", ")));
+                    let formats = kind.extensions().join(", ");
+                    let message = if kind.is_mod_like() {
+                        format!("Select a supported file ({formats}).")
+                    } else {
+                        format!("Select a folder or a supported file ({formats}).")
+                    };
+                    self.show_error(anyhow::anyhow!(message));
                 } else {
                     match add_resource_files(&folder, &accepted) {
                         Ok(count) => {
@@ -1432,6 +1455,10 @@ impl Launcher {
             );
         }
 
+        let search_changed = search_resp_changed(&self.editor_page_state.resource_page, &counts);
+        if search_changed {
+            ui.ctx().request_repaint();
+        }
         self.render_resource_modals(ui.ctx(), instance, ui.is_enabled());
     }
 
@@ -1746,9 +1773,12 @@ impl Launcher {
                 }
             }
             ResourceAction::AddFile => {
+                let disabled_extensions = kind.extensions().iter().map(|extension| format!("{extension}.disabled"))
+                    .collect::<Vec<_>>();
                 if let Some(files) = rfd::FileDialog::new()
                     .set_title(format!("Select {}", kind.display_name()))
                     .add_filter(kind.display_name(), kind.extensions())
+                    .add_filter(format!("Disabled {}", kind.display_name()), &disabled_extensions)
                     .pick_files()
                 {
                     match add_resource_files(folder, &files) {
@@ -2845,13 +2875,31 @@ fn dependency_toggles(
     affected.into_iter().map(|(path, (enable, name))| (path, enable, name)).collect()
 }
 
+fn search_resp_changed(state: &ResourcesPageState, previous_counts: &str) -> bool {
+    let selected_count = state
+        .entries
+        .iter()
+        .filter(|entry| state.selected_paths.contains(&entry.path))
+        .count();
+    let total = state.entries.len();
+    let enabled = state.entries.iter().filter(|entry| entry.enabled).count();
+    let search_results = if state.search_text.is_empty() {
+        None
+    } else {
+        state
+            .view_cache
+            .as_ref()
+            .filter(|vc| vc.search_text == state.search_text.to_ascii_lowercase())
+            .map(|vc| vc.visible_indices.len())
+    };
+    resource_counts(total, enabled, search_results, selected_count) != previous_counts
+}
+
 fn resource_counts(total: usize, enabled: usize, search_results: Option<usize>, selected: usize) -> String {
     if selected > 1 {
         format!("{selected} items selected")
     } else if let Some(results) = search_results {
         format!("{results} search results")
-    } else if total == enabled {
-        format!("{total} installed and enabled")
     } else {
         format!("{total} installed, {enabled} enabled")
     }
@@ -3261,7 +3309,8 @@ mod tests {
         assert_eq!(resource_counts(9, 6, Some(4), 2), "2 items selected");
         assert_eq!(resource_counts(9, 6, Some(4), 1), "4 search results");
         assert_eq!(resource_counts(9, 6, None, 0), "9 installed, 6 enabled");
-        assert_eq!(resource_counts(6, 6, None, 1), "6 installed and enabled");
+        assert_eq!(resource_counts(6, 6, None, 1), "6 installed, 6 enabled");
+        assert_eq!(resource_counts(0, 0, None, 0), "0 installed, 0 enabled");
     }
 
     #[test]
@@ -3487,6 +3536,10 @@ mod tests {
         let store = crate::instances::Store::new(root.path().join("profile"))?;
         let instance = store.create("Resource drop fixture", "", "1.21.1", "grass")?;
         let world_datapacks = instance.game_dir().join("saves/Test/datapacks");
+        let unpacked = root.path().join("Unpacked fixture");
+        fs::create_dir(&unpacked)?;
+        let metadata = br#"{"pack":{"description":"Fixture","pack_format":34}}"#;
+        fs::write(unpacked.join("pack.mcmeta"), metadata)?;
         let ctx = Context::default();
         let mut launcher = Launcher::new_with_context(&ctx, store);
         for (kind, override_folder) in [
@@ -3499,17 +3552,20 @@ mod tests {
             (ResourceKind::DataPacks, None),
             (ResourceKind::DataPacks, Some(world_datapacks.as_path())),
         ] {
-            let name = format!("fixture.{}", kind.extensions()[0]);
+            let name = format!("fixture.{}.disabled", kind.extensions()[0]);
             let source = root.path().join(&name);
             fs::write(&source, b"fixture")?;
             let destination = override_folder
                 .map(Path::to_path_buf)
-                .unwrap_or(kind.folder_for(&instance)?)
-                .join(&name);
+                .unwrap_or(kind.folder_for(&instance)?);
+            let installed_archive = destination.join(&name);
+            let installed_pack = destination.join(unpacked.file_name().unwrap());
             for enabled in [false, true] {
                 let _ = ctx.run(egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 720.0))),
-                    dropped_files: vec![egui::DroppedFile { path: Some(source.clone()), ..Default::default() }],
+                    dropped_files: [&source, &unpacked].into_iter().map(|path| egui::DroppedFile {
+                        path: Some(path.to_owned()), ..Default::default()
+                    }).collect(),
                     ..Default::default()
                 }, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
@@ -3518,9 +3574,13 @@ mod tests {
                         });
                     });
                 });
-                assert_eq!(destination.is_file(), enabled, "{}", destination.display());
+                assert_eq!(installed_archive.is_file(), enabled, "{}", installed_archive.display());
+                assert_eq!(installed_pack.is_dir(), enabled && !kind.is_mod_like(), "{}", installed_pack.display());
             }
-            assert_eq!(fs::read(destination)?, b"fixture");
+            assert_eq!(fs::read(installed_archive)?, b"fixture");
+            if !kind.is_mod_like() {
+                assert_eq!(fs::read(installed_pack.join("pack.mcmeta"))?, metadata);
+            }
         }
         Ok(())
     }
@@ -4006,6 +4066,90 @@ mod tests {
             }),
             "Clicking enabled menu item must close popup menu"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn resource_packs_default_columns_fit_without_clipping_and_show_provider() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = crate::Store::new(dir.path().to_owned())?;
+        let instance = store.create("ResourceColumns", "", "1.21.1", "grass")?;
+        let rp_dir = instance.game_dir().join("resourcepacks");
+        std::fs::create_dir_all(&rp_dir)?;
+        std::fs::write(rp_dir.join("faithful.zip"), b"pack")?;
+
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.preferences.theme_name = "windows11".into();
+        launcher.apply_theme(&ctx);
+
+        // Right content pane width inside an 800pt window (~800 - 140 left nav = 660pt),
+        // leaving ~528pt for the resource table next to WideBar.
+        let panel_w = 660.0;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(panel_w, 420.0));
+        let mut render = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            launcher.editor_resources_tab(
+                                ui,
+                                &instance,
+                                ResourceKind::ResourcePacks,
+                                None,
+                                panel_w,
+                                420.0,
+                            );
+                        });
+                },
+            )
+        };
+        let _ = render();
+        let out = render();
+
+        let table_box = out
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.rect.width() > 300.0 && r.rect.height() > 160.0 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
+            .expect("Missing resource table box");
+
+        let mut header_texts = Vec::new();
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                if rect.top() >= table_box.top() - 1.0 && rect.bottom() <= table_box.top() + 28.0 {
+                    header_texts.push((rect, clipped.clip_rect, t.galley.job.text.clone()));
+                }
+            }
+        }
+
+        for expected in ["Name", "Version", "Pack Format", "Last Modified", "Provider"] {
+            let (rect, clip, _) = header_texts
+                .iter()
+                .find(|(_, _, text)| text.trim() == expected)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Expected ResourcePacks column `{expected}` within {panel_w}pt; saw {:?}",
+                        header_texts.iter().map(|h| &h.2).collect::<Vec<_>>()
+                    )
+                });
+            assert!(
+                rect.right() <= table_box.right() + 0.5 && clip.right() <= table_box.right() + 0.5,
+                "Column `{expected}` clipped or overflowed: rect={rect:?}, clip={clip:?}, table={table_box:?}"
+            );
+        }
 
         Ok(())
     }

@@ -1,6 +1,7 @@
 //! Reader and writer for Minecraft's uncompressed binary NBT `servers.dat`.
 
 use std::{
+    borrow::Cow,
     fs,
     io::{ErrorKind, Write},
     path::Path,
@@ -158,13 +159,13 @@ fn parse_servers_nbt(bytes: &[u8]) -> Result<ServersFile> {
 fn parse_server_compound(reader: &mut NbtReader<'_>) -> Result<ServerEntry> {
     let mut entry = ServerEntry::default();
     while let Some((tag, name, raw_entry)) = reader.next_named_tag()? {
-        match (name, tag) {
-            ("name", TAG_STRING) => entry.name = reader.string()?.to_owned(),
-            ("ip", TAG_STRING) => entry.ip = reader.string()?.to_owned(),
+        match (name.as_ref(), tag) {
+            ("name", TAG_STRING) => entry.name = reader.string()?.into_owned(),
+            ("ip", TAG_STRING) => entry.ip = reader.string()?.into_owned(),
             ("icon", TAG_STRING) => {
                 let s = reader.string()?;
                 if !s.is_empty() {
-                    entry.icon = Some(s.to_owned());
+                    entry.icon = Some(s.into_owned());
                 }
             }
             ("acceptTextures", TAG_BYTE) => {
@@ -231,15 +232,18 @@ fn encode_servers_nbt(file: &ServersFile) -> Result<Vec<u8>> {
 }
 
 fn write_string_bytes(out: &mut Vec<u8>, s: &str) -> Result<()> {
-    let len = u16::try_from(s.len()).context("Server entry exceeds the maximum NBT string length")?;
+    let encoded = cesu8::to_java_cesu8(s);
+    let len = u16::try_from(encoded.len()).context("Server entry exceeds the maximum NBT string length")?;
     out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(s.as_bytes());
+    out.extend_from_slice(&encoded);
     Ok(())
 }
 
 struct NbtReader<'a> {
     buf: &'a [u8],
 }
+
+type NamedTag<'a> = (u8, Cow<'a, str>, &'a [u8]);
 
 impl<'a> NbtReader<'a> {
     fn take(&mut self, len: usize) -> Result<&'a [u8]> {
@@ -265,13 +269,14 @@ impl<'a> NbtReader<'a> {
         usize::try_from(i32::from_be_bytes(b)).context("Negative NBT list/array length")
     }
 
-    fn string(&mut self) -> Result<&'a str> {
+    fn string(&mut self) -> Result<Cow<'a, str>> {
         let len = usize::from(self.u16()?);
         let raw = self.take(len)?;
-        Ok(std::str::from_utf8(raw).unwrap_or(""))
+        // Accept standard UTF-8 from older launcher files alongside Minecraft's modified UTF-8.
+        cesu8::from_java_cesu8(raw).context("Invalid NBT string encoding in servers.dat")
     }
 
-    fn next_named_tag(&mut self) -> Result<Option<(u8, &'a str, &'a [u8])>> {
+    fn next_named_tag(&mut self) -> Result<Option<NamedTag<'a>>> {
         let start = self.buf;
         let tag = self.u8()?;
         if tag == TAG_END {
@@ -433,9 +438,9 @@ mod tests {
         write_string_bytes(&mut display, "display")?;
         display.push(TAG_STRING);
         write_string_bytes(&mut display, "alias")?;
-        write_string_bytes(&mut display, "München 世界")?;
+        write_string_bytes(&mut display, "München 世界 🎮")?;
         display.push(TAG_END);
-        let mut entry = ServerEntry::new("Café", "localhost");
+        let mut entry = ServerEntry::new("Café 🎮\0Réseau", "localhost");
         entry.extra_tags = display.clone();
         let servers = ServersFile {
             servers: vec![entry],
@@ -444,6 +449,21 @@ mod tests {
 
         save_servers_dat(&path, &servers)?;
         assert_eq!(load_servers_dat(&path)?, servers);
+        Ok(())
+    }
+
+    #[test]
+    fn reads_minecraft_modified_utf8_and_older_standard_utf8() -> Result<()> {
+        // Java's DataOutput.writeUTF writes U+1F3AE as two encoded UTF-16 surrogates.
+        let modified = [0, 9, b'A', 0xed, 0xa0, 0xbc, 0xed, 0xbe, 0xae, 0xc0, 0x80];
+        let legacy = [0, 6, b'A', 0xf0, 0x9f, 0x8e, 0xae, 0];
+        for input in [modified.as_slice(), legacy.as_slice()] {
+            assert_eq!(NbtReader { buf: input }.string()?, "A🎮\0");
+        }
+        let mut out = Vec::new();
+        write_string_bytes(&mut out, "A🎮\0")?;
+        assert_eq!(out, modified);
+        assert!(NbtReader { buf: &[0, 1, 0xff] }.string().is_err());
         Ok(())
     }
 
@@ -458,9 +478,11 @@ mod tests {
         save_servers_dat(&path, &servers)?;
         let original = fs::read(&path)?;
 
-        servers.servers[0].name = "é".repeat(32_768);
-        assert!(save_servers_dat(&path, &servers).is_err());
-        assert_eq!(fs::read(&path)?, original);
+        for oversized in ["é".repeat(32_768), "🎮".repeat(10_923)] {
+            servers.servers[0].name = oversized;
+            assert!(save_servers_dat(&path, &servers).is_err());
+            assert_eq!(fs::read(&path)?, original);
+        }
         Ok(())
     }
 

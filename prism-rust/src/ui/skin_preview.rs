@@ -1,4 +1,4 @@
-use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use eframe::egui::{ColorImage, Context, Event, PointerButton, Pos2, Rect, TextureHandle, TextureOptions};
 use image::{Rgba, RgbaImage};
 
 #[derive(Clone, Copy)]
@@ -435,6 +435,7 @@ pub(super) struct SkinPreviewRenderer {
     pub(super) yaw: f32,
     pub(super) pitch: f32,
     pub(super) distance: f32,
+    orbit_pointer: Option<Pos2>,
     cached_key: Option<RenderKey>,
     texture: Option<TextureHandle>,
 }
@@ -445,6 +446,7 @@ impl Default for SkinPreviewRenderer {
             yaw: 90.0,
             pitch: 0.0,
             distance: 48.0,
+            orbit_pointer: None,
             cached_key: None,
             texture: None,
         }
@@ -452,6 +454,27 @@ impl Default for SkinPreviewRenderer {
 }
 
 impl SkinPreviewRenderer {
+    pub(super) fn orbit(&mut self, bounds: Rect, events: &[Event]) {
+        // A quick drag can start and end before egui draws the next frame.
+        for event in events {
+            match *event {
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } => {
+                    self.orbit_pointer = bounds.contains(pos).then_some(pos);
+                }
+                Event::PointerMoved(pos) => {
+                    if let Some(previous) = self.orbit_pointer {
+                        let delta = pos - previous;
+                        self.drag(delta.x, delta.y);
+                        self.orbit_pointer = Some(pos);
+                    }
+                }
+                Event::PointerButton { button: PointerButton::Primary, pressed: false, .. }
+                | Event::WindowFocused(false) | Event::PointerGone => self.orbit_pointer = None,
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn reset_camera(&mut self) {
         self.yaw = 90.0;
         self.pitch = 0.0;
@@ -463,8 +486,9 @@ impl SkinPreviewRenderer {
         self.pitch = (self.pitch + dy * 0.5).clamp(-89.0, 89.0);
     }
 
-    pub(super) fn zoom(&mut self, scroll_y: f32) {
-        self.distance = (self.distance - scroll_y * 0.08).clamp(16.0, 120.0);
+    pub(super) fn zoom(&mut self, wheel_steps: f32) {
+        // Qt reports 120 angle units per wheel step and moves 0.01 units per angle unit.
+        self.distance = (self.distance - wheel_steps * 1.2).max(16.0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -674,6 +698,39 @@ pub(super) fn render_skin_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_zoom_matches_wheel_steps_and_resets_camera() {
+        let mut preview = SkinPreviewRenderer::default();
+        preview.zoom(1.0);
+        assert!((preview.distance - 46.8).abs() < 0.001);
+        preview.zoom(100.0);
+        assert_eq!(preview.distance, 16.0);
+        preview.zoom(-100.0);
+        assert!(preview.distance > 120.0);
+        preview.drag(80.0, 20.0);
+        preview.reset_camera();
+        assert_eq!((preview.yaw, preview.pitch, preview.distance), (90.0, 0.0, 48.0));
+    }
+
+    #[test]
+    fn preview_orbits_for_primary_drag_even_when_released_in_the_same_frame() {
+        use eframe::egui::{Modifiers, pos2, vec2};
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0));
+        let first = pos2(10.0, 10.0);
+        let last = pos2(90.0, 30.0);
+        let drag = |button| [
+            Event::PointerButton { pos: first, button, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerMoved(last),
+            Event::PointerButton { pos: last, button, pressed: false, modifiers: Modifiers::NONE },
+        ];
+        let mut preview = SkinPreviewRenderer::default();
+        preview.orbit(bounds, &drag(PointerButton::Secondary));
+        assert_eq!((preview.yaw, preview.pitch), (90.0, 0.0));
+        preview.orbit(bounds, &drag(PointerButton::Primary));
+        preview.orbit(bounds, &[Event::PointerMoved(first)]);
+        assert_eq!((preview.yaw, preview.pitch), (130.0, 10.0));
+    }
 
     #[test]
     fn preview_texture_preserves_the_native_viewport_aspect_at_high_dpi() {

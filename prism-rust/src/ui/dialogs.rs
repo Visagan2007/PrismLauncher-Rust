@@ -745,6 +745,11 @@ impl Launcher {
                     .cloned();
                 match state.show(ui, &mut self.artwork, &self.store.root, target_account.as_ref(), body_height) {
                     SkinDialogOutcome::KeepOpen => true,
+                    SkinDialogOutcome::AccountsChanged => {
+                        self.load_accounts();
+                        self.artwork.invalidate_account_faces();
+                        true
+                    }
                     SkinDialogOutcome::Close { changed_accounts } => {
                         if changed_accounts {
                             self.load_accounts();

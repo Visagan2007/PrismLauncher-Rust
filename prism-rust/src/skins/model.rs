@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -116,20 +116,32 @@ impl SkinModel {
         }
     }
 
-    pub fn rename(&mut self, new_name: &str) -> Result<()> {
-        let stem = sanitize_skin_stem(new_name)?;
+    pub(super) fn rename_to(&mut self, new_path: PathBuf) -> Result<()> {
+        if new_path == self.path {
+            return Ok(());
+        }
         let parent = self
             .path
             .parent()
             .context("Skin file has no parent folder")?;
-        let new_path = parent.join(format!("{stem}.png"));
-        if new_path == self.path {
-            return Ok(());
+        if !new_path.symlink_metadata().is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+            let old_file = self.path.file_name().and_then(|name| name.to_str());
+            let new_file = new_path.file_name().and_then(|name| name.to_str());
+            let case_only = old_file.zip(new_file)
+                .is_some_and(|(old, new)| old.to_lowercase() == new.to_lowercase());
+            ensure!(case_only, "A skin already exists at {}", new_path.display());
+            // A case-insensitive lookup can resolve the destination to the current file.
+            // Reject an actual second directory entry before renaming over it.
+            for entry in fs::read_dir(parent)? {
+                let entry = entry?;
+                if let Some(file) = entry.file_name().to_str()
+                    && Some(file) != old_file
+                    && new_file.is_some_and(|new| file.to_lowercase() == new.to_lowercase())
+                {
+                    anyhow::bail!("A skin already exists at {}", new_path.display());
+                }
+            }
         }
-        ensure!(
-            !new_path.exists(),
-            "A skin named {stem} already exists"
-        );
         fs::rename(&self.path, &new_path)
             .with_context(|| format!("Rename skin to {}", new_path.display()))?;
         self.path = new_path;

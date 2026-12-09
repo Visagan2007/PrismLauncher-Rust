@@ -326,6 +326,8 @@ pub struct Launcher {
     konami: theme::rainbow::Konami,
     #[cfg(target_os = "macos")]
     native_menu: Option<NativeMenu>,
+    #[cfg(windows)]
+    windows_alt_menu: std::cell::OnceCell<Option<crate::system::windows_alt_menu::AltMenuListener>>,
     #[cfg(not(target_os = "macos"))]
     menu_alt_held: bool,
     #[cfg(not(target_os = "macos"))]
@@ -473,6 +475,8 @@ impl Launcher {
             konami: theme::rainbow::Konami::default(),
             #[cfg(target_os = "macos")]
             native_menu: None,
+            #[cfg(windows)]
+            windows_alt_menu: std::cell::OnceCell::new(),
             #[cfg(not(target_os = "macos"))]
             menu_alt_held: false,
             #[cfg(not(target_os = "macos"))]
@@ -5123,8 +5127,8 @@ impl Launcher {
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(crate::build_config::app_window_title()));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(620.0, 430.0)));
-            let builder = restore_main_window(&self.store.root, egui::ViewportBuilder::default().with_inner_size([800.0, 600.0]));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(MAIN_WINDOW_MIN_SIZE.into()));
+            let builder = restore_main_window(&self.store.root);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(builder.inner_size.unwrap_or(vec2(800.0, 600.0))));
             if let Some(position) = builder.position {
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
@@ -5559,9 +5563,11 @@ impl eframe::App for Launcher {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        if self.setup_wizard.is_none() {
-            self.capture_native_window("main", ctx);
-        }
+        #[cfg(windows)]
+        self.windows_alt_menu.get_or_init(|| {
+            crate::system::windows_alt_menu::AltMenuListener::install(_frame, ctx)
+        });
+        self.capture_main_window(ctx);
         #[cfg(all(windows, not(test)))]
         {
             // Preparing a game can start Java and helper processes. Keep the
@@ -5573,6 +5579,8 @@ impl eframe::App for Launcher {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(windows)]
+        self.windows_alt_menu.take();
         let saved = self.settings_backup.as_ref().unwrap_or(&self.preferences);
         if !saved.native_windows.is_empty() && Preferences::read(&self.store.root).is_ok()
             && let Err(error) = saved.write(&self.store.root)
@@ -5582,7 +5590,17 @@ impl eframe::App for Launcher {
     }
 }
 
-pub(crate) fn restore_main_window(root: &Path, builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
+const MAIN_WINDOW_MIN_SIZE: [f32; 2] = [620.0, 430.0];
+
+fn default_main_window() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title(crate::build_config::app_window_title())
+        .with_inner_size([800.0, 600.0])
+        .with_min_inner_size(MAIN_WINDOW_MIN_SIZE)
+}
+
+pub(crate) fn restore_main_window(root: &Path) -> egui::ViewportBuilder {
+    let builder = default_main_window();
     match Preferences::read(root).ok().and_then(|preferences| preferences.native_windows.get("main").copied()) {
         Some(state) => state.apply(builder),
         None => builder,
@@ -5590,6 +5608,15 @@ pub(crate) fn restore_main_window(root: &Path, builder: egui::ViewportBuilder) -
 }
 
 impl Launcher {
+    fn capture_main_window(&mut self, ctx: &Context) {
+        if self.setup_wizard.is_none() && self.standalone_exit.is_none()
+            && ctx.input(|input| input.viewport().inner_rect
+                .is_some_and(|rect| window_size_valid(rect.size(), MAIN_WINDOW_MIN_SIZE.into())))
+        {
+            self.capture_native_window("main", ctx);
+        }
+    }
+
     fn capture_native_window(&mut self, key: &str, ctx: &Context) {
         let state = self.preferences.native_windows.entry(key.to_owned()).or_default();
         ctx.input(|input| state.capture(input.viewport()));
@@ -5663,11 +5690,19 @@ impl Launcher {
         #[cfg(not(target_os = "macos"))]
         let show_local_menu = {
             let (modifiers, focused) = ctx.input(|input| (input.modifiers, input.focused));
+            #[cfg(windows)]
+            let native_toggle = self.windows_alt_menu.get().and_then(Option::as_ref)
+                .map(crate::system::windows_alt_menu::AltMenuListener::take_toggle);
+            #[cfg(not(windows))]
+            let native_toggle: Option<bool> = None;
             if self.preferences.show_menu_bar {
                 self.temporary_menu_bar = false;
                 self.menu_alt_held = false;
             } else if !focused || modifiers.ctrl || self.shell_busy() {
                 self.menu_alt_held = false;
+            } else if let Some(toggle) = native_toggle {
+                self.menu_alt_held = false;
+                self.temporary_menu_bar ^= toggle;
             } else if modifiers.alt {
                 self.menu_alt_held = true;
             } else if std::mem::take(&mut self.menu_alt_held) {
