@@ -1492,7 +1492,7 @@ fn read_meminfo_kib(key: &str) -> Option<u64> {
         .ok()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 fn parse_vm_stat_available_mib(stdout: &str) -> Option<u64> {
     let page_size = stdout
         .lines()
@@ -1543,6 +1543,7 @@ pub(in crate::ui) fn total_memory_mib() -> Option<u64> {
     }).filter(|memory| *memory > 0)
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 pub(in crate::ui) fn available_memory_mib() -> Option<u64> {
     #[cfg(windows)]
     {

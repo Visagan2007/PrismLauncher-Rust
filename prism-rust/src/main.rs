@@ -39,9 +39,12 @@ use sha1::{Digest, Sha1};
 use build_config::{APP_DISPLAY_NAME as APP_TITLE, APP_VERSION};
 
 fn main() -> Result<()> {
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(result) = minecraft::run_internal_host(&argv) {
+        return result;
+    }
     attach_parent_console();
 
-    let argv: Vec<_> = std::env::args_os().skip(1).collect();
     let mut command = commandline::parse(argv.iter().cloned())?;
     match command.action {
         StartupAction::Help => {

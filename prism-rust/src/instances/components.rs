@@ -1072,13 +1072,16 @@ impl Store {
         let dir = self.checked_instance(instance)?;
         let mut pack = read_pack_json(&dir)?;
         let components = pack["components"].as_array_mut().context("Missing components")?;
+        let patch_key = |uid: &str| {
+            if cfg!(windows) { uid.to_ascii_lowercase() } else { uid.to_owned() }
+        };
         let mut existing: HashSet<String> = components
             .iter()
-            .filter_map(|c| c["uid"].as_str().map(ToOwned::to_owned))
+            .filter_map(|c| c["uid"].as_str().map(patch_key))
             .collect();
         let patches_dir = dir.join("patches");
-        fs::create_dir_all(&patches_dir)?;
-        let mut imported = 0usize;
+        let staging = tempfile::Builder::new().prefix(".component-import-").tempdir_in(&dir)?;
+        let mut pending = Vec::with_capacity(files.len());
 
         for source in files {
             ensure!(is_file(source), "Missing component file {}", source.display());
@@ -1098,12 +1101,14 @@ impl Store {
                 .context("Imported component JSON must define a string \"uid\"")?;
             ensure!(is_instance_id(uid), "Invalid component uid \"{uid}\"");
             ensure!(
-                !existing.contains(uid),
+                existing.insert(patch_key(uid)),
                 "Component \"{uid}\" is already present in this instance"
             );
             let name = patch["name"].as_str().unwrap_or(uid);
             let version = patch["version"].as_str().unwrap_or_default();
-            write_atomic(&patches_dir.join(format!("{uid}.json")), &raw)?;
+            let staged = staging.path().join(format!("component-{}", pending.len()));
+            write_atomic(&staged, &raw)?;
+            pending.push((staged, patches_dir.join(format!("{uid}.json"))));
             let mut entry = json!({
                 "uid": uid,
                 "cachedName": name,
@@ -1112,11 +1117,50 @@ impl Store {
                 entry["cachedVersion"] = json!(version);
             }
             components.push(entry);
-            existing.insert(uid.to_owned());
-            imported += 1;
         }
-        write_pack_json(&dir, &pack)?;
-        Ok(imported)
+
+        fs::create_dir_all(&patches_dir)?;
+        let mut published = Vec::with_capacity(pending.len());
+        let result = (|| {
+            for (index, (source, target)) in pending.iter().enumerate() {
+                let previous = match fs::symlink_metadata(target) {
+                    Ok(metadata) => {
+                        ensure!(metadata.is_file(), "Component patch path is not a regular file: {}", target.display());
+                        let copy = staging.path().join(format!("previous-{index}"));
+                        fs::copy(target, &copy).with_context(|| format!("Back up {}", target.display()))?;
+                        #[cfg(unix)]
+                        let _ = fs::set_permissions(source, metadata.permissions());
+                        Some(copy)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error).with_context(|| format!("Inspect {}", target.display())),
+                };
+                fs::rename(source, target).with_context(|| format!("Install {}", target.display()))?;
+                published.push((target, previous));
+            }
+            write_pack_json(&dir, &pack)
+        })();
+        if let Err(error) = result {
+            let mut recovery = Vec::new();
+            for (target, previous) in published.into_iter().rev() {
+                let restored = match previous {
+                    Some(copy) => fs::rename(copy, target),
+                    None => fs::remove_file(target),
+                };
+                if let Err(failure) = restored {
+                    recovery.push(format!("{} ({failure})", target.display()));
+                }
+            }
+            if !recovery.is_empty() {
+                return Err(error).context(format!(
+                    "Could not restore {} after component import failed. Backups are in {}",
+                    recovery.join(", "),
+                    staging.keep().display(),
+                ));
+            }
+            return Err(error);
+        }
+        Ok(pending.len())
     }
 
     pub fn add_java_agents(&self, instance: &Instance, files: &[PathBuf]) -> Result<usize> {
@@ -1260,6 +1304,38 @@ mod component_tests {
         let count = store.import_component_files(&instance, std::slice::from_ref(&valid_json))?;
         assert_eq!(count, 1);
         assert!(store.import_component_files(&instance, &[valid_json]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn component_import_restores_patches_when_a_later_input_fails() -> Result<()> {
+        let (_root, store, instance) = test_store_with_instance()?;
+        let incoming = tempdir()?;
+        let first = incoming.path().join("first.json");
+        let second = incoming.path().join("second.json");
+        let files = [first, second];
+        fs::write(&files[0], br#"{"uid":"org.example.first","name":"First"}"#)?;
+        fs::write(&files[1], b"invalid JSON")?;
+        let profile = fs::read(instance.path.join(PACK))?;
+        let patches = instance.path.join("patches");
+        fs::create_dir_all(&patches)?;
+        let existing = patches.join("org.example.first.json");
+        fs::write(&existing, b"previous unlisted contents")?;
+        assert!(store.import_component_files(&instance, &files).is_err());
+        assert_eq!(fs::read(&existing)?, b"previous unlisted contents");
+        assert_eq!(fs::read(instance.path.join(PACK))?, profile);
+
+        fs::write(&files[1], br#"{"uid":"org.example.second","name":"Second"}"#)?;
+        let blocked = patches.join("org.example.second.json");
+        fs::create_dir(&blocked)?;
+        assert!(store.import_component_files(&instance, &files).is_err());
+        assert_eq!(fs::read(&existing)?, b"previous unlisted contents");
+        assert_eq!(fs::read(instance.path.join(PACK))?, profile);
+
+        fs::remove_dir(&blocked)?;
+        assert_eq!(store.import_component_files(&instance, &files)?, 2);
+        assert_eq!(fs::read(&existing)?, fs::read(&files[0])?);
+        assert_eq!(fs::read(&blocked)?, fs::read(&files[1])?);
         Ok(())
     }
 

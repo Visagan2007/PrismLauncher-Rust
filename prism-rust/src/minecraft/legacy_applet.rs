@@ -1,20 +1,190 @@
-use std::fs;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use super::models::{LaunchSettings, ResolvedLaunchTarget, Session};
 
+mod bridge;
+mod host;
 #[cfg(test)]
 mod test_runtime;
 
-pub(super) const MAIN_CLASS: &str = "prismrust.legacy.LegacyApplet";
-const APPLET_JAR: &[u8] = include_bytes!("legacy_java/legacy-applet.jar");
+pub(super) const MAIN_CLASS: &str = "net.minecraft.client.MinecraftApplet";
+const HOST_ARG: &str = "--internal-minecraft-applet";
 
-pub(super) fn stage(directory: &Path) -> Result<PathBuf> {
-    let path = directory.join("legacy-applet.jar");
-    fs::write(&path, APPLET_JAR).context("Stage the legacy applet launcher")?;
-    Ok(path)
+pub(super) fn ensure_host_arch(java_arch: &str, java_bits: Option<u8>) -> Result<()> {
+    let java_arch = match java_arch {
+        "amd64" | "x86_64" => "x86_64",
+        "x86" | "i386" | "i486" | "i586" | "i686" => "x86",
+        "aarch64" | "arm64" => "aarch64",
+        arch => arch,
+    };
+    let host_arch = std::env::consts::ARCH;
+    ensure!(
+        java_arch == host_arch && java_bits.is_none_or(|bits| u32::from(bits) == usize::BITS),
+        "Legacy Minecraft applets need a Java runtime matching the launcher architecture ({host_arch}). The selected Java is {java_arch}."
+    );
+    Ok(())
+}
+
+pub(crate) fn run_internal_host(args: &[OsString]) -> Option<Result<()>> {
+    (args.first()?.as_os_str() == HOST_ARG).then(|| {
+        let library = args.get(1).context("Missing Java VM library")?;
+        let count: usize = args
+            .get(2)
+            .context("Missing Java VM option count")?
+            .to_string_lossy()
+            .parse()?;
+        let remaining = &args[3..];
+        ensure!(count <= remaining.len(), "Missing Java VM options");
+        let (options, applet_args) = remaining.split_at(count);
+        host::run(Path::new(library), options, applet_args)
+    })
+}
+
+pub(super) fn host_command(
+    java: &Path,
+    options: Vec<OsString>,
+    applet_args: Vec<String>,
+) -> Result<(PathBuf, Vec<OsString>)> {
+    let library = jvm_library(java, &options)?;
+    #[cfg(test)]
+    let executable = std::env::var_os("PRISM_TEST_LEGACY_APPLET_HOST").map(PathBuf::from);
+    #[cfg(not(test))]
+    let executable: Option<PathBuf> = None;
+    let executable = executable
+        .map_or_else(std::env::current_exe, Ok)
+        .context("Locate the Rust applet host")?;
+    let arguments = [
+        HOST_ARG.into(),
+        library.into_os_string(),
+        options.len().to_string().into(),
+    ]
+    .into_iter()
+    .chain(options)
+    .chain(applet_args.into_iter().map(OsString::from))
+    .collect();
+    Ok((executable, arguments))
+}
+
+fn jvm_library(java: &Path, options: &[OsString]) -> Result<PathBuf> {
+    let exe = if java.components().count() == 1 {
+        std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|path| path.join(java))
+                    .find(|path| path.is_file())
+            })
+            .unwrap_or_else(|| java.to_owned())
+    } else {
+        java.to_owned()
+    };
+    let canonical = exe
+        .canonicalize()
+        .with_context(|| format!("Locate the selected Java executable {}", exe.display()))?;
+    let install = canonical
+        .parent()
+        .and_then(Path::parent)
+        .context("Selected Java has no runtime directory")?;
+    let mut layouts = ["server", "client"];
+    if options
+        .iter()
+        .rev()
+        .find(|arg| *arg == "-client" || *arg == "-server")
+        .is_some_and(|arg| arg == "-client")
+    {
+        layouts.swap(0, 1);
+    }
+    let archs: &[&str] = match std::env::consts::ARCH {
+        "x86_64" => &["amd64", "x86_64"],
+        "x86" => &["i386", "i586", "x86"],
+        "aarch64" => &["aarch64", "arm64"],
+        arch => &[arch],
+    };
+    for home in [install.join("jre"), install.to_owned()] {
+        for layout in layouts {
+            let relative = if cfg!(windows) {
+                format!("bin/{layout}/jvm.dll")
+            } else if cfg!(target_os = "macos") {
+                format!("lib/{layout}/libjvm.dylib")
+            } else {
+                format!("lib/{layout}/libjvm.so")
+            };
+            let plain = home.join(relative);
+            if plain.is_file() {
+                return Ok(crate::instances::components::strip_windows_verbatim(plain));
+            }
+            if cfg!(target_os = "linux") {
+                for arch in archs {
+                    let path = home.join(format!("lib/{arch}/{layout}/libjvm.so"));
+                    if path.is_file() {
+                        return Ok(path);
+                    }
+                }
+            }
+        }
+    }
+    anyhow::bail!("Could not find the JVM library next to {}", java.display())
+}
+
+fn invocation_options(options: &[OsString]) -> Result<Vec<String>> {
+    let mut result = Vec::with_capacity(options.len());
+    let mut options = options.iter().map(OsString::as_os_str);
+    while let Some(option) = options.next() {
+        match option
+            .to_str()
+            .context("Legacy JVM options must be valid Unicode")?
+        {
+            "-cp" | "-classpath" | "--class-path" => {
+                let path = options
+                    .next()
+                    .and_then(OsStr::to_str)
+                    .context("Missing legacy JVM classpath")?;
+                result.push(format!("-Djava.class.path={path}"));
+            }
+            // These options are interpreted by the java executable, not by JNI_CreateJavaVM.
+            "-server" | "-client" | "-XstartOnFirstThread" => {}
+            "-d64" if cfg!(target_pointer_width = "64") => {}
+            "-d32" if cfg!(target_pointer_width = "32") => {}
+            arg if cfg!(target_os = "macos")
+                && (arg.starts_with("-Xdock:name=") || arg.starts_with("-Xdock:icon=")) => {}
+            arg => result.push(arg.to_owned()),
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(target_os = "macos")]
+fn configure_macos_awt(options: &[OsString]) {
+    let pid = std::process::id();
+    // This child starts the JVM on its original thread. Use the same AWT startup
+    // variables the Java 8 executable sets for first-thread and Dock options.
+    // SAFETY: This is the internal entry point before any threads are created.
+    unsafe { std::env::set_var(format!("JAVA_STARTED_ON_FIRST_THREAD_{pid}"), "1") };
+    for option in options.iter().filter_map(|arg| arg.to_str()) {
+        for (flag, key) in [("-Xdock:name=", "APP_NAME"), ("-Xdock:icon=", "APP_ICON")] {
+            if let Some(value) = option.strip_prefix(flag) {
+                // SAFETY: Same single-threaded startup as above.
+                unsafe { std::env::set_var(format!("{key}_{pid}"), value) };
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn configure_windows_loader(library: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::LibraryLoader::SetDllDirectoryW;
+    use windows::core::PCWSTR;
+
+    let bin = library
+        .parent()
+        .and_then(Path::parent)
+        .context("JVM has no bin directory")?;
+    let bin = bin.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    // This is the isolated applet process, so its DLL search path never affects the launcher.
+    unsafe { SetDllDirectoryW(PCWSTR(bin.as_ptr())) }.context("Set the Java runtime DLL directory")
 }
 
 pub(super) fn arguments(
@@ -56,19 +226,16 @@ pub(super) fn arguments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
 
     #[test]
-    fn embedded_applet_entries_use_java_8_bytecode() -> Result<()> {
-        let mut jar = zip::ZipArchive::new(std::io::Cursor::new(APPLET_JAR))?;
-        for name in [
-            "net/minecraft/Launcher.class",
-            "prismrust/legacy/LegacyApplet.class",
-        ] {
-            let mut header = [0; 8];
-            jar.by_name(name)?.read_exact(&mut header)?;
-            assert_eq!(header, [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52]);
-        }
+    fn classpath_with_spaces_is_one_invocation_option() -> Result<()> {
+        let options = ["-Xmx512m", "-server", "-cp", "A folder;B folder"];
+        let options = options.map(OsString::from);
+        assert_eq!(
+            invocation_options(&options)?,
+            ["-Xmx512m", "-Djava.class.path=A folder;B folder"]
+        );
+        assert!(invocation_options(&["-cp".into()]).is_err());
         Ok(())
     }
 

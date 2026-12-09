@@ -2573,6 +2573,10 @@ pub(super) fn data_table_frame(
             ui.set_max_width(inner_w);
             ui.set_height(inner_total_h);
 
+            let viewport = egui::Rect::from_min_size(
+                ui.next_widget_position(),
+                vec2(inner_w, inner_total_h),
+            );
             let render_table = |ui: &mut Ui| {
                 ui.set_width(table_w);
                 let (hdr_rect, hdr_resp) = ui.allocate_exact_size(vec2(table_w, header_h), Sense::click());
@@ -2666,13 +2670,19 @@ pub(super) fn data_table_frame(
                         if row_count == 0
                             && let Some(hint) = empty_hint
                         {
-                            ui.allocate_ui_with_layout(
+                            let body = egui::Rect::from_min_size(
+                                ui.next_widget_position(),
                                 vec2(ui.available_width(), body_h),
-                                Layout::centered_and_justified(egui::Direction::TopDown),
-                                |ui| {
-                                    ui.label(RichText::new(hint).weak().size(12.5));
-                                },
                             );
+                            let visible = body.intersect(ui.clip_rect()).intersect(viewport);
+                            if visible.is_positive() {
+                                ui.scope_builder(
+                                    egui::UiBuilder::new().max_rect(visible).layout(
+                                        Layout::centered_and_justified(egui::Direction::TopDown),
+                                    ),
+                                    |ui| ui.label(RichText::new(hint).weak().size(12.5)),
+                                );
+                            }
                         } else {
                             let row_w = ui.available_width();
                             for row in 0..row_count {
@@ -2947,6 +2957,48 @@ mod widget_parity_tests {
             collect_shapes_recursive(&clipped.shape, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn data_table_centers_its_empty_message_inside_the_visible_width() {
+        let ctx = egui::Context::default();
+        let cols = [DataTableColumn {
+            id: "name",
+            title: "Name",
+            sizing: ColumnSizing::Interactive(720.0),
+            sortable: false,
+            tooltip: None,
+        }];
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(340.0, 220.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    data_table_frame(
+                        ui,
+                        DataTableSpec {
+                            id_salt: "narrow_empty_table",
+                            size: vec2(240.0, 180.0),
+                            columns: &cols,
+                            empty_hint: Some("No items found."),
+                            row_count: 0,
+                            row_height: None,
+                        },
+                        &mut None,
+                        Some(&mut |_| {}),
+                        |_, _, _, _| unreachable!(),
+                    );
+                });
+            },
+        );
+        let message = all_shapes(&output).into_iter().find_map(|shape| match shape {
+            egui::Shape::Text(text) if text.galley.text() == "No items found." => Some(text),
+            _ => None,
+        }).expect("empty message is visible on a narrow table");
+        let center = message.visual_bounding_rect().center().x;
+        assert!((center - 128.0).abs() < 8.0, "empty message center was {center}");
     }
 
     #[test]

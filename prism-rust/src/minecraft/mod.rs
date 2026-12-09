@@ -7,6 +7,7 @@ pub(crate) mod custom_commands;
 mod launch;
 mod legacy_applet;
 mod legacy_lwjgl;
+pub(crate) use legacy_applet::run_internal_host;
 mod library_order;
 pub(crate) mod profiler;
 

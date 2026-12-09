@@ -1583,7 +1583,7 @@ fn discord_detection_flag_only_added_when_main_class_signature_is_missing() {
         "org.quiltmc.loader.impl.launch.knot.KnotClient",
         "cpw.mods.bootstraplauncher.BootstrapLauncher",
         "net.minecraft.launchwrapper.Launch",
-        "prismrust.legacy.LegacyApplet",
+        "net.minecraft.client.MinecraftApplet",
     ] {
         assert_eq!(
             discord_detection_jvm_arg(&empty, &empty, &empty_os, main_class, &empty),

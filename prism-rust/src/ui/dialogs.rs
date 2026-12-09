@@ -1720,8 +1720,11 @@ impl Launcher {
                 if result == MessageBoxResult::Triggered("yes") {
                     self.spawn_prepared_launch(ctx, *pending);
                 } else {
-                    log::warn!(target: "launcher::launch", "Launch aborted because of low free memory");
-                    self.flash = "Launch aborted (low free memory).".into();
+                    let reason = pending.settings.low_memory_diagnostic.as_deref()
+                        .and_then(|line| line.strip_prefix("[WARN] "))
+                        .unwrap_or("The system is under high memory pressure.");
+                    log::warn!(target: "launcher::launch", "Launch aborted. {reason}");
+                    self.flash = format!("Launch aborted. {reason}");
                 }
             }
             MessageContinuation::ReauthMsaAndLaunch(launch) => {

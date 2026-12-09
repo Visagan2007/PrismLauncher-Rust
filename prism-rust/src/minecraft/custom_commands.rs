@@ -86,14 +86,23 @@ impl CommandContext<'_> {
         wrapper: &str,
         arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<Command> {
+        self.prepare_game_with_program(self.java, wrapper, arguments)
+    }
+
+    pub(super) fn prepare_game_with_program(
+        &self,
+        program: &Path,
+        wrapper: &str,
+        arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    ) -> Result<Command> {
         let environment = self.process_environment();
         let mut command = if wrapper.trim().is_empty() {
-            self.direct_command(self.java, &environment)?
+            self.direct_command(program, &environment)?
         } else {
             let mut command = self
                 .prepare_command(wrapper, &environment)
                 .context("Prepare wrapper command")?;
-            command.arg(self.java);
+            command.arg(program);
             command
         };
         command.args(arguments);

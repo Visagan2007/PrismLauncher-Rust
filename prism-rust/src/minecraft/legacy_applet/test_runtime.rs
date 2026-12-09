@@ -54,8 +54,11 @@ fn seed_cache(root: &Path, client: &[u8]) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires the recorded synthetic client, graphical Java 8 and public library downloads"]
+#[ignore = "requires a built Rust launcher, the recorded synthetic client, graphical Java 8 and public library downloads"]
 fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
+    let executable = std::env::var_os("PRISM_TEST_LEGACY_APPLET_HOST")
+        .context("Set PRISM_TEST_LEGACY_APPLET_HOST to the built Prism Launcher executable")?;
+    ensure!(Path::new(&executable).is_absolute() && Path::new(&executable).is_file(), "Provide an absolute path to the built Prism Launcher executable");
     let java = std::env::var("PRISM_TEST_LEGACY_APPLET_JAVA8")?;
     let client = fs::read(
         std::env::var_os("PRISM_TEST_LEGACY_APPLET_CLIENT")

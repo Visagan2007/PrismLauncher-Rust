@@ -5285,6 +5285,19 @@ fn restore_failure_shows_failed_to_undo_trashing_instance_warning() -> Result<()
 }
 
 #[test]
+fn macos_pressure_levels_use_the_correct_launch_warnings() {
+    assert_eq!(macos_memory_pressure("1\n"), None);
+    assert_eq!(macos_memory_pressure("unknown"), None);
+    let warning = macos_memory_pressure("2\n").unwrap();
+    let critical = macos_memory_pressure("4\n").unwrap();
+    assert_eq!(warning, MemoryPressureKind::MacWarning);
+    assert_eq!(critical, MemoryPressureKind::MacCritical);
+    assert!(warning.prompt().2.contains("increased memory pressure"));
+    assert!(critical.prompt().2.contains("critical memory pressure"));
+    assert_eq!(warning.diagnostic(), critical.diagnostic());
+}
+
+#[test]
 fn low_free_memory_launch_warning_respects_preference_and_choice() -> Result<()> {
     assert!(matches!(
         check_memory_pressure(4096, Some(2000), Some(16384)),
@@ -6072,6 +6085,37 @@ fn standalone_show_holds_open_only_for_the_instance_editor() -> Result<()> {
     Ok(())
 }
 
+
+#[test]
+fn setup_migrations_are_compact_and_later_full_pages_restore_their_size() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    launcher.news_checked = true;
+    launcher.setup_wizard = SetupWizardState::from_trigger(
+        SetupWizardTrigger { auto_java: true, paste: true, appearance: true, ..Default::default() },
+        &launcher.preferences,
+    );
+    let size = vec2(320.0, 172.0);
+    let viewport = egui::ViewportId::ROOT;
+    let auto_java = setup_frame(&ctx, &mut launcher, size, vec![], false);
+    assert!(auto_java.viewport_output[&viewport].commands.contains(&egui::ViewportCommand::InnerSize(vec2(500.0, 188.0))));
+    assert!(setup_label(&auto_java, "Next >").is_some());
+    assert!(setup_label(&auto_java, "Disable Auto-Download").is_some());
+
+    launcher.setup_wizard.as_mut().unwrap().advance();
+    let paste = setup_frame(&ctx, &mut launcher, size, vec![], false);
+    assert!(!paste.viewport_output[&viewport].commands.iter().any(|command| matches!(command, egui::ViewportCommand::InnerSize(_))));
+    for label in ["Use new default service", "Keep previous settings", "< Back", "Next >"] {
+        let position = setup_label(&paste, label).with_context(|| format!("Missing {label}"))?;
+        assert!(position.x < size.x && position.y < size.y, "{label} was outside the compact window");
+    }
+
+    launcher.setup_wizard.as_mut().unwrap().advance();
+    let appearance = setup_frame(&ctx, &mut launcher, size, vec![], false);
+    assert!(appearance.viewport_output[&viewport].commands.contains(&egui::ViewportCommand::InnerSize(vec2(620.0, 660.0))));
+    Ok(())
+}
 
 #[test]
 fn setup_wizard_account_page_skips_and_keeps_footer_visible_at_minimum_size() -> Result<()> {
@@ -9981,7 +10025,7 @@ fn resource_browser_and_update_flows_attach_and_clear_active_progress() -> Resul
         internal_id: "upd".into(),
         name: "Upd Mod".into(),
         version: "1.0.0".into(),
-        pack_format: String::new(),
+        pack_format: None,
         modified: String::new(),
         modified_epoch: 0,
         size_bytes: 7,

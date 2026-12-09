@@ -664,7 +664,11 @@ pub(super) fn launch_with_java_discovery(
                     )
                 },
                 |java, required, cancelled| {
-                    inspect_java(java, required, cancelled, Some(&root.join("cache/java")))
+                    let runtime = inspect_java(java, required, cancelled, Some(&root.join("cache/java")))?;
+                    if legacy_applet {
+                        legacy_applet::ensure_host_arch(&runtime.platform.arch, runtime.bits)?;
+                    }
+                    Ok(runtime)
                 },
             )?;
             let java = strip_windows_verbatim(java);
@@ -746,7 +750,7 @@ pub(super) fn launch_with_java_discovery(
                     progress,
                 )?;
                 #[cfg(debug_assertions)]
-                debug_assert_eq!(prepared.lib_dir, game_dir.join("lib"));
+                debug_assert_eq!(strip_windows_verbatim(prepared.lib_dir), game_dir.join("lib"));
                 jar_mods.insert(0, prepared.jar_mod);
             }
             let has_jar_mods = !jar_mods.is_empty();
@@ -841,13 +845,9 @@ pub(super) fn launch_with_java_discovery(
                 )?;
                 classpath.extend(patch_paths);
             }
-            let applet_jar = legacy_applet
-                .then(|| legacy_applet::stage(&natives_dir))
-                .transpose()?;
             let mut seen_classpath = std::collections::HashSet::new();
-            let classpath: Vec<PathBuf> = applet_jar
+            let classpath: Vec<PathBuf> = classpath
                 .into_iter()
-                .chain(classpath)
                 .chain([client_jar])
                 .map(strip_windows_verbatim)
                 .filter(|path| seen_classpath.insert(path.clone()))
@@ -1108,10 +1108,15 @@ pub(super) fn launch_with_java_discovery(
                 settings.window_size.map_or_else(|| "game default".into(), |(width, height)| format!("{width} x {height}"))
             };
             diagnostic(&format!("Window size: {window_size}\n"))?;
-            let arguments = jvm_arguments.into_iter()
-                .chain([std::ffi::OsString::from(main_class)])
-                .chain(game_args.into_iter().map(std::ffi::OsString::from));
-            let mut command = game_hook.prepare_game(&effective_wrapper, arguments)?;
+            let mut command = if legacy_applet {
+                let (program, arguments) = legacy_applet::host_command(&java, jvm_arguments, game_args)?;
+                game_hook.prepare_game_with_program(&program, &effective_wrapper, arguments)?
+            } else {
+                let arguments = jvm_arguments.into_iter()
+                    .chain([std::ffi::OsString::from(main_class)])
+                    .chain(game_args.into_iter().map(std::ffi::OsString::from));
+                game_hook.prepare_game(&effective_wrapper, arguments)?
+            };
             command
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())

@@ -111,13 +111,84 @@ pub(in crate::ui) use widgets::*;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::ui) enum MemoryPressureKind {
+    #[cfg(any(test, not(target_os = "macos")))]
     LowFreeMemory {
         allocated_mib: u32,
         free_mib: u64,
         total_mib: u64,
     },
+    #[cfg(any(test, target_os = "macos"))]
+    MacWarning,
+    #[cfg(any(test, target_os = "macos"))]
+    MacCritical,
 }
 
+impl MemoryPressureKind {
+    fn diagnostic(&self) -> String {
+        match self {
+            #[cfg(any(test, not(target_os = "macos")))]
+            Self::LowFreeMemory { allocated_mib, free_mib, total_mib } => format!(
+                "[WARN] Low free memory. Maximum allocated: {allocated_mib} MiB. Free: {free_mib} MiB out of {total_mib} MiB total."
+            ),
+            #[cfg(any(test, target_os = "macos"))]
+            Self::MacWarning | Self::MacCritical => "[WARN] The system is under high memory pressure.".into(),
+        }
+    }
+
+    fn prompt(&self) -> (&'static str, &'static str, String) {
+        match self {
+            #[cfg(any(test, not(target_os = "macos")))]
+            Self::LowFreeMemory { allocated_mib, free_mib, total_mib } => (
+                "low-free-memory", "Low free memory",
+                format!(
+                    "There might not be enough free RAM to launch this instance with the current memory settings.\n\n\
+                     Maximum allocated: {allocated_mib} MiB\n\
+                     Free: {free_mib} MiB (out of {total_mib} MiB total)\n\n\
+                     Launch anyway? This may cause slowdowns in the game and your system."
+                ),
+            ),
+            #[cfg(any(test, target_os = "macos"))]
+            Self::MacWarning => (
+                "high-memory-pressure", "High memory pressure",
+                "The system is under increased memory pressure.\n\
+                 This may lead to lag or slowdowns.\n\
+                 If possible, close other applications before continuing.\n\nLaunch anyway?".into(),
+            ),
+            #[cfg(any(test, target_os = "macos"))]
+            Self::MacCritical => (
+                "high-memory-pressure", "High memory pressure",
+                "Your system is under critical memory pressure.\n\
+                 This may lead to severe slowdowns, crashes or system instability.\n\
+                 It is recommended to close other applications or restart your system.\n\nLaunch anyway?".into(),
+            ),
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn macos_memory_pressure(value: &str) -> Option<MemoryPressureKind> {
+    match value.trim().parse::<u32>().ok()? {
+        2 => Some(MemoryPressureKind::MacWarning),
+        4 => Some(MemoryPressureKind::MacCritical),
+        _ => None,
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn launch_memory_pressure(_allocated_mib: u32) -> Option<MemoryPressureKind> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.memorystatus_vm_pressure_level"])
+        .output().ok()?;
+    output.status.success().then_some(())?;
+    macos_memory_pressure(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn launch_memory_pressure(allocated_mib: u32) -> Option<MemoryPressureKind> {
+    check_memory_pressure(allocated_mib, available_memory_mib(), total_memory_mib())
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
 pub(in crate::ui) fn check_memory_pressure(
     allocated_mib: u32,
     available_mib: Option<u64>,
@@ -1657,12 +1728,8 @@ impl Launcher {
         }
         settings.demo = matches!(&resolved, ResolvedLaunchAccount::Temporary { demo: true, .. });
         let allocated_mib = settings.min_mb.max(settings.max_mb);
-        let memory_pressure = check_memory_pressure(allocated_mib, available_memory_mib(), total_memory_mib());
-        if let Some(MemoryPressureKind::LowFreeMemory { free_mib, total_mib, .. }) = memory_pressure {
-            settings.low_memory_diagnostic = Some(format!(
-                "[WARN] Low free memory. Maximum allocated: {allocated_mib} MiB. Free: {free_mib} MiB out of {total_mib} MiB total."
-            ));
-        }
+        let memory_pressure = launch_memory_pressure(allocated_mib);
+        settings.low_memory_diagnostic = memory_pressure.as_ref().map(MemoryPressureKind::diagnostic);
         let pending = PendingLaunch {
             instance,
             resolved,
@@ -1674,21 +1741,12 @@ impl Launcher {
             auto_close_console,
             record_game_time,
         };
-        if let Some(MemoryPressureKind::LowFreeMemory {
-            allocated_mib,
-            free_mib,
-            total_mib,
-        }) = memory_pressure && warn_enabled {
-            let body = format!(
-                "There might not be enough free RAM to launch this instance with the current memory settings.\n\n\
-                 Maximum allocated: {allocated_mib} MiB\n\
-                 Free: {free_mib} MiB (out of {total_mib} MiB total)\n\n\
-                 Launch anyway? This may cause slowdowns in the game and your system."
-            );
+        if let Some(pressure) = memory_pressure && warn_enabled {
+            let (id, title, body) = pressure.prompt();
             if self.shell_busy() {
-                self.show_error_box("Low free memory", MessageBoxIcon::Warning, body);
+                self.show_error_box(title, MessageBoxIcon::Warning, body);
             } else {
-                let spec = MessageBoxSpec::warning("low-free-memory", "Low free memory", body)
+                let spec = MessageBoxSpec::warning(id, title, body)
                     .with_buttons([MessageButton::yes(), MessageButton::no()])
                     .with_default("no");
                 self.open_message_box(

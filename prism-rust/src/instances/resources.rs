@@ -302,7 +302,7 @@ pub struct ResourceEntry {
     pub internal_id: String,
     pub name: String,
     pub version: String,
-    pub pack_format: String,
+    pub pack_format: Option<ResourcePackFormat>,
     pub modified: String,
     pub modified_epoch: u64,
     pub size_bytes: u64,
@@ -318,6 +318,14 @@ pub struct ResourceEntry {
     pub requires_ids: Vec<String>,
     pub required_by_count: usize,
     pub meta: Option<PwTomlMetadata>,
+}
+
+type PackFormatVersion = (u32, u32);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResourcePackFormat {
+    Single(u32),
+    Range { min: PackFormatVersion, max: PackFormatVersion },
 }
 
 impl ResourceEntry {
@@ -344,105 +352,232 @@ impl ResourceEntry {
     }
 
     pub fn formatted_pack_format(&self, kind: ResourceKind) -> String {
-        let trimmed = self.pack_format.trim();
-        if trimmed.is_empty() {
-            return "Unrecognized".to_owned();
+        match &self.pack_format {
+            Some(ResourcePackFormat::Single(id)) => match pack_format_bounds(kind, (*id, 0)) {
+                Some((first, last)) => format!("{id} ({first} - {last})"),
+                None => id.to_string(),
+            },
+            Some(ResourcePackFormat::Range { min, max }) => {
+                let display = |(major, minor): PackFormatVersion| {
+                    if minor == 0 { major.to_string() } else { format!("{major}.{minor}") }
+                };
+                let formats = format!("[{} - {}]", display(*min), display(*max));
+                match (pack_format_bounds(kind, *min), pack_format_bounds(kind, *max)) {
+                    (Some((first, _)), Some((_, last))) => format!("{formats} ({first} - {last})"),
+                    _ => formats,
+                }
+            }
+            None => "Unrecognized".to_owned(),
         }
-        let Ok(id) = trimmed.parse::<i64>() else {
-            return trimmed.to_owned();
-        };
-        if id <= 0 {
-            return "Unrecognized".to_owned();
-        }
-        if let Some((min_v, max_v)) = pack_format_bounds(kind, id) {
-            format!("{id} ({min_v} - {max_v})")
-        } else {
-            id.to_string()
+    }
+
+    pub fn pack_format_sort_key(&self) -> Option<(PackFormatVersion, PackFormatVersion)> {
+        match &self.pack_format {
+            Some(ResourcePackFormat::Single(id)) => Some(((*id, 0), (*id, 0))),
+            Some(ResourcePackFormat::Range { min, max }) => Some((*min, *max)),
+            None => None,
         }
     }
 }
 
-fn pack_format_bounds(kind: ResourceKind, id: i64) -> Option<(&'static str, &'static str)> {
-    const RESOURCE_FORMATS: &[(i64, &str, &str)] = &[
-        (1, "1.6.1", "1.8.9"),
-        (2, "1.9", "1.10.2"),
-        (3, "1.11", "1.12.2"),
-        (4, "1.13", "1.14.4"),
-        (5, "1.15", "1.16.1"),
-        (6, "1.16.2", "1.16.5"),
-        (7, "1.17", "1.17.1"),
-        (8, "1.18", "1.18.2"),
-        (9, "1.19", "1.19.2"),
-        (11, "22w42a", "22w44a"),
-        (12, "1.19.3", "1.19.3"),
-        (13, "1.19.4", "1.19.4"),
-        (14, "23w14a", "23w16a"),
-        (15, "1.20", "1.20.1"),
-        (16, "23w31a", "23w31a"),
-        (17, "23w32a", "1.20.2-pre1"),
-        (18, "1.20.2", "1.20.2"),
-        (19, "23w42a", "23w42a"),
-        (20, "23w43a", "23w44a"),
-        (21, "23w45a", "23w46a"),
-        (22, "1.20.3", "1.20.4"),
-        (24, "24w03a", "24w04a"),
-        (25, "24w05a", "24w05b"),
-        (26, "24w06a", "24w07a"),
-        (28, "24w09a", "24w10a"),
-        (29, "24w11a", "24w11a"),
-        (30, "24w12a", "24w12a"),
-        (31, "24w13a", "1.20.5-pre3"),
-        (32, "1.20.5", "1.20.6"),
-        (33, "24w18a", "24w20a"),
-        (34, "1.21", "1.21.1"),
-        (35, "24w33a", "24w33a"),
-        (36, "24w34a", "24w35a"),
-        (37, "24w36a", "24w36a"),
-        (38, "24w37a", "24w37a"),
-        (39, "24w38a", "24w39a"),
-        (40, "24w40a", "24w40a"),
-        (41, "1.21.2-pre1", "1.21.2-pre2"),
-        (42, "1.21.2", "1.21.3"),
-        (43, "24w44a", "24w44a"),
-        (44, "24w45a", "24w45a"),
-        (45, "24w46a", "24w46a"),
-        (46, "1.21.4", "1.21.4"),
-        (55, "1.21.5", "1.21.5"),
-        (63, "1.21.6", "1.21.6"),
-        (64, "1.21.7", "1.21.8"),
-        (69, "1.21.9", "1.21.10"),
-        (75, "1.21.11", "1.21.11"),
+fn pack_format_bounds(kind: ResourceKind, version: PackFormatVersion) -> Option<(&'static str, &'static str)> {
+    // Match the ResourcePack and DataPack format mappings in upstream Prism.
+    const RESOURCE_FORMATS: &[(PackFormatVersion, &str, &str)] = &[
+        ((1, 0), "1.6.1", "1.8.9"),
+        ((2, 0), "1.9", "1.10.2"),
+        ((3, 0), "1.11", "1.12.2"),
+        ((4, 0), "1.13", "1.14.4"),
+        ((5, 0), "1.15", "1.16.1"),
+        ((6, 0), "1.16.2", "1.16.5"),
+        ((7, 0), "1.17", "1.17.1"),
+        ((8, 0), "1.18", "1.18.2"),
+        ((9, 0), "1.19", "1.19.2"),
+        ((11, 0), "22w42a", "22w44a"),
+        ((12, 0), "1.19.3", "1.19.3"),
+        ((13, 0), "1.19.4", "1.19.4"),
+        ((14, 0), "23w14a", "23w16a"),
+        ((15, 0), "1.20", "1.20.1"),
+        ((16, 0), "23w31a", "23w31a"),
+        ((17, 0), "23w32a", "1.20.2-pre1"),
+        ((18, 0), "1.20.2", "1.20.2"),
+        ((19, 0), "23w42a", "23w42a"),
+        ((20, 0), "23w43a", "23w44a"),
+        ((21, 0), "23w45a", "23w46a"),
+        ((22, 0), "1.20.3", "1.20.4"),
+        ((24, 0), "24w03a", "24w04a"),
+        ((25, 0), "24w05a", "24w05b"),
+        ((26, 0), "24w06a", "24w07a"),
+        ((28, 0), "24w09a", "24w10a"),
+        ((29, 0), "24w11a", "24w11a"),
+        ((30, 0), "24w12a", "24w12a"),
+        ((31, 0), "24w13a", "1.20.5-pre3"),
+        ((32, 0), "1.20.5", "1.20.6"),
+        ((33, 0), "24w18a", "24w20a"),
+        ((34, 0), "1.21", "1.21.1"),
+        ((35, 0), "24w33a", "24w33a"),
+        ((36, 0), "24w34a", "24w35a"),
+        ((37, 0), "24w36a", "24w36a"),
+        ((38, 0), "24w37a", "24w37a"),
+        ((39, 0), "24w38a", "24w39a"),
+        ((40, 0), "24w40a", "24w40a"),
+        ((41, 0), "1.21.2-pre1", "1.21.2-pre2"),
+        ((42, 0), "1.21.2", "1.21.3"),
+        ((43, 0), "24w44a", "24w44a"),
+        ((44, 0), "24w45a", "24w45a"),
+        ((45, 0), "24w46a", "24w46a"),
+        ((46, 0), "1.21.4", "1.21.4"),
+        ((47, 0), "25w02a", "25w02a"),
+        ((48, 0), "25w03a", "25w03a"),
+        ((49, 0), "25w04a", "25w04a"),
+        ((50, 0), "25w05a", "25w05a"),
+        ((51, 0), "25w06a", "25w06a"),
+        ((52, 0), "25w07a", "25w07a"),
+        ((53, 0), "25w08a", "25w09b"),
+        ((54, 0), "25w10a", "25w10a"),
+        ((55, 0), "1.21.5", "1.21.5"),
+        ((56, 0), "25w15a", "25w15a"),
+        ((57, 0), "25w16a", "25w16a"),
+        ((58, 0), "25w17a", "25w17a"),
+        ((59, 0), "25w18a", "25w18a"),
+        ((60, 0), "25w19a", "25w19a"),
+        ((61, 0), "25w20a", "25w20a"),
+        ((62, 0), "25w21a", "25w21a"),
+        ((63, 0), "1.21.6", "1.21.6"),
+        ((64, 0), "1.21.7", "1.21.8"),
+        ((65, 0), "25w31a", "25w31a"),
+        ((65, 1), "25w32a", "25w32a"),
+        ((65, 2), "25w33a", "25w33a"),
+        ((66, 0), "25w34a", "25w34b"),
+        ((67, 0), "25w35a", "25w35a"),
+        ((68, 0), "25w36a", "25w36b"),
+        ((69, 0), "1.21.9", "1.21.10"),
+        ((70, 0), "25w41a", "25w41a"),
+        ((70, 1), "25w42a", "25w42a"),
+        ((71, 0), "25w43a", "25w43a"),
+        ((72, 0), "25w44a", "25w44a"),
+        ((73, 0), "25w45a", "25w45a"),
+        ((74, 0), "25w46a", "25w46a"),
+        ((75, 0), "1.21.11", "1.21.11"),
+        ((76, 0), "26.1-snap1", "26.1-snap1"),
+        ((77, 0), "26.1-snap2", "26.1-snap2"),
+        ((78, 0), "26.1-snap3", "26.1-snap3"),
+        ((78, 1), "26.1-snap4", "26.1-snap4"),
+        ((79, 0), "26.1-snap5", "26.1-snap5"),
+        ((80, 0), "26.1-snap6", "26.1-snap6"),
+        ((81, 0), "26.1-snap7", "26.1-snap7"),
+        ((81, 1), "26.1-snap8", "26.1-snap9"),
+        ((82, 0), "26.1-snap10", "26.1-snap10"),
+        ((83, 0), "26.1-snap11", "26.1-snap11"),
     ];
-    const DATA_FORMATS: &[(i64, &str, &str)] = &[
-        (4, "1.13", "1.14.4"),
-        (5, "1.15", "1.16.1"),
-        (6, "1.16.2", "1.16.5"),
-        (7, "1.17", "1.17.1"),
-        (8, "1.18", "1.18.1"),
-        (9, "1.18.2", "1.18.2"),
-        (10, "1.19", "1.19.3"),
-        (12, "1.19.4", "1.19.4"),
-        (15, "1.20", "1.20.1"),
-        (18, "1.20.2", "1.20.2"),
-        (26, "1.20.3", "1.20.4"),
-        (41, "1.20.5", "1.20.6"),
-        (48, "1.21", "1.21.1"),
-        (57, "1.21.2", "1.21.3"),
-        (61, "1.21.4", "1.21.4"),
-        (71, "1.21.5", "1.21.5"),
-        (80, "1.21.6", "1.21.6"),
-        (81, "1.21.7", "1.21.8"),
-        (88, "1.21.9", "1.21.10"),
+    const DATA_FORMATS: &[(PackFormatVersion, &str, &str)] = &[
+        ((4, 0), "1.13", "1.14.4"),
+        ((5, 0), "1.15", "1.16.1"),
+        ((6, 0), "1.16.2", "1.16.5"),
+        ((7, 0), "1.17", "1.17.1"),
+        ((8, 0), "1.18", "1.18.1"),
+        ((9, 0), "1.18.2", "1.18.2"),
+        ((10, 0), "1.19", "1.19.3"),
+        ((11, 0), "23w03a", "23w05a"),
+        ((12, 0), "1.19.4", "1.19.4"),
+        ((13, 0), "23w12a", "23w14a"),
+        ((14, 0), "23w16a", "23w17a"),
+        ((15, 0), "1.20", "1.20.1"),
+        ((16, 0), "23w31a", "23w31a"),
+        ((17, 0), "23w32a", "23w35a"),
+        ((18, 0), "1.20.2", "1.20.2"),
+        ((19, 0), "23w40a", "23w40a"),
+        ((20, 0), "23w41a", "23w41a"),
+        ((21, 0), "23w42a", "23w42a"),
+        ((22, 0), "23w43a", "23w43b"),
+        ((23, 0), "23w44a", "23w44a"),
+        ((24, 0), "23w45a", "23w45a"),
+        ((25, 0), "23w46a", "23w46a"),
+        ((26, 0), "1.20.3", "1.20.4"),
+        ((27, 0), "23w51a", "23w51b"),
+        ((28, 0), "24w03a", "24w03b"),
+        ((29, 0), "24w04a", "24w04a"),
+        ((30, 0), "24w05a", "24w05b"),
+        ((31, 0), "24w06a", "24w06a"),
+        ((32, 0), "24w07a", "24w07a"),
+        ((33, 0), "24w09a", "24w09a"),
+        ((34, 0), "24w10a", "24w10a"),
+        ((35, 0), "24w11a", "24w11a"),
+        ((36, 0), "24w12a", "24w12a"),
+        ((37, 0), "24w13a", "24w13a"),
+        ((38, 0), "24w14a", "24w14a"),
+        ((39, 0), "1.20.5-pre1", "1.20.5-pre1"),
+        ((40, 0), "1.20.5-pre2", "1.20.5-pre2"),
+        ((41, 0), "1.20.5", "1.20.6"),
+        ((42, 0), "24w18a", "24w18a"),
+        ((43, 0), "24w19a", "24w19b"),
+        ((44, 0), "24w20a", "24w20a"),
+        ((45, 0), "24w21a", "24w21b"),
+        ((46, 0), "1.21-pre1", "1.21-pre1"),
+        ((47, 0), "1.21-pre2", "1.21-pre2"),
+        ((48, 0), "1.21", "1.21.1"),
+        ((49, 0), "24w33a", "24w33a"),
+        ((50, 0), "24w34a", "24w34a"),
+        ((51, 0), "24w35a", "24w35a"),
+        ((52, 0), "24w36a", "24w36a"),
+        ((53, 0), "24w37a", "24w37a"),
+        ((54, 0), "24w38a", "24w38a"),
+        ((55, 0), "24w39a", "24w39a"),
+        ((56, 0), "24w40a", "24w40a"),
+        ((57, 0), "1.21.2", "1.21.3"),
+        ((58, 0), "24w44a", "24w44a"),
+        ((59, 0), "24w45a", "24w45a"),
+        ((60, 0), "24w46a", "1.21.4-pre1"),
+        ((61, 0), "1.21.4", "1.21.4"),
+        ((62, 0), "25w02a", "25w02a"),
+        ((63, 0), "25w03a", "25w03a"),
+        ((64, 0), "25w04a", "25w04a"),
+        ((65, 0), "25w05a", "25w05a"),
+        ((66, 0), "25w06a", "25w06a"),
+        ((67, 0), "25w07a", "25w07a"),
+        ((68, 0), "25w08a", "25w08a"),
+        ((69, 0), "25w09a", "25w09b"),
+        ((70, 0), "25w10a", "1.21.5-pre1"),
+        ((71, 0), "1.21.5", "1.21.5"),
+        ((72, 0), "25w15a", "25w15a"),
+        ((73, 0), "25w16a", "25w16a"),
+        ((74, 0), "25w17a", "25w17a"),
+        ((75, 0), "25w18a", "25w18a"),
+        ((76, 0), "25w19a", "25w19a"),
+        ((77, 0), "25w20a", "25w20a"),
+        ((78, 0), "25w21a", "25w21a"),
+        ((79, 0), "1.21.6-pre1", "1.21.6-pre2"),
+        ((80, 0), "1.21.6", "1.21.6"),
+        ((81, 0), "1.21.7", "1.21.8"),
+        ((82, 0), "25w31a", "25w31a"),
+        ((83, 0), "25w32a", "25w32a"),
+        ((83, 1), "25w33a", "25w33a"),
+        ((84, 0), "25w34a", "25w34b"),
+        ((85, 0), "25w35a", "25w35a"),
+        ((86, 0), "25w36a", "25w36b"),
+        ((87, 0), "25w37a", "1.21.9-pre1"),
+        ((87, 1), "1.21.9-pre1", "1.21.9-pre1"),
+        ((88, 0), "1.21.9", "1.21.10"),
+        ((89, 0), "25w41a", "25w41a"),
+        ((90, 0), "25w42a", "25w42a"),
+        ((91, 0), "25w43a", "25w43a"),
+        ((92, 0), "25w44a", "25w44a"),
+        ((93, 0), "25w45a", "25w45a"),
+        ((93, 1), "25w46a", "25w46a"),
+        ((94, 0), "1.21.11-pre1", "1.21.11-pre3"),
+        ((94, 1), "1.21.11-pre4", "1.21.11"),
+        ((95, 0), "26.1-snap1", "26.1-snap1"),
+        ((96, 0), "26.1-snap2", "26.1-snap2"),
+        ((97, 0), "26.1-snap3", "26.1-snap3"),
+        ((97, 1), "26.1-snap4", "26.1-snap4"),
+        ((98, 0), "26.1-snap5", "26.1-snap5"),
+        ((99, 0), "26.1-snap6", "26.1-snap6"),
+        ((99, 1), "26.1-snap7", "26.1-snap7"),
+        ((99, 2), "26.1-snap8", "26.1-snap9"),
+        ((99, 3), "26.1-snap10", "26.1-snap10"),
+        ((100, 0), "26.1-snap11", "26.1-snap11"),
     ];
-    let table = if kind == ResourceKind::DataPacks {
-        DATA_FORMATS
-    } else {
-        RESOURCE_FORMATS
-    };
-    table
-        .iter()
-        .find(|(fmt, _, _)| *fmt == id)
-        .map(|(_, min_v, max_v)| (*min_v, *max_v))
+    let table = if kind == ResourceKind::DataPacks { DATA_FORMATS } else { RESOURCE_FORMATS };
+    table.iter().find(|(format, _, _)| *format == version).map(|(_, first, last)| (*first, *last))
 }
 
 fn unquote_toml_str(s: &str) -> String {
@@ -835,47 +970,58 @@ fn inspect_jar_extra_archive<R: Read + Seek>(
     (homepage, issues, licenses, icon_png, requires_ids)
 }
 
-fn inspect_pack_archive(path: &Path, is_dir: bool) -> (String, String, Option<Vec<u8>>, bool) {
-    let mut desc = String::new();
-    let mut format = String::new();
-    let mut icon = None;
+fn read_pack_metadata(raw: &[u8]) -> Option<(String, Option<ResourcePackFormat>)> {
+    fn unsigned(value: &Value) -> Option<u32> {
+        u32::try_from(value.as_u64()?).ok()
+    }
+
+    fn version(value: &Value) -> Option<PackFormatVersion> {
+        let (major, minor) = match value.as_array().map(Vec::as_slice) {
+            Some([major]) => (unsigned(major)?, 0),
+            Some([major, minor]) => (unsigned(major)?, unsigned(minor)?),
+            Some(_) => return None,
+            None => (unsigned(value)?, 0),
+        };
+        (major > 0).then_some((major, minor))
+    }
+
+    let meta: Value = serde_json::from_slice(raw).ok()?;
+    let pack = meta.get("pack")?.as_object()?;
+    let description = pack.get("description").map(extract_mc_text_json).unwrap_or_default();
+    let format = pack.get("pack_format").and_then(unsigned).filter(|id| *id > 0)
+        .map(ResourcePackFormat::Single)
+        .or_else(|| {
+            let min = version(pack.get("min_format")?)?;
+            let max = version(pack.get("max_format")?)?;
+            (min <= max).then_some(ResourcePackFormat::Range { min, max })
+        });
+    Some((description, format))
+}
+
+fn inspect_pack_archive(path: &Path, is_dir: bool) -> (String, Option<ResourcePackFormat>, Option<Vec<u8>>, bool) {
 
     if is_dir {
-        if let Some(raw) = read_resource_file(&path.join("pack.mcmeta"), MAX_META_READ)
-            && let Ok(v) = serde_json::from_slice::<Value>(&raw)
-            && let Some(pack) = v.get("pack")
-        {
-            desc = extract_mc_text_json(&pack["description"]);
-            if let Some(pf) = pack.get("pack_format").and_then(Value::as_i64) {
-                format = pf.to_string();
-            }
-        }
-        icon =
+        let (desc, format) = read_resource_file(&path.join("pack.mcmeta"), MAX_META_READ)
+            .and_then(|raw| read_pack_metadata(&raw)).unwrap_or_default();
+        let icon =
             read_resource_file(&path.join("pack.png"), MAX_ICON_READ).and_then(downscale_icon_png);
         return (desc, format, icon, false);
     }
 
     let Ok(file) = File::open(path) else {
-        return (desc, format, icon, false);
+        return (String::new(), None, None, false);
     };
     let hard_linked = crate::system::filesystem::has_multiple_hard_links_file(&file);
     let Ok(mut zip) = ZipArchive::new(BufReader::new(file)) else {
-        return (desc, format, icon, hard_linked);
+        return (String::new(), None, None, hard_linked);
     };
-    if let Some(raw) = read_zip_text_limited(&mut zip, "pack.mcmeta", MAX_META_READ)
-        && let Ok(v) = serde_json::from_str::<Value>(&raw)
-        && let Some(pack) = v.get("pack")
-    {
-        desc = extract_mc_text_json(&pack["description"]);
-        if let Some(pf) = pack.get("pack_format").and_then(Value::as_i64) {
-            format = pf.to_string();
-        }
-    }
-    icon = read_zip_bytes_limited(&mut zip, "pack.png", MAX_ICON_READ).and_then(downscale_icon_png);
+    let (desc, format) = read_zip_bytes_limited(&mut zip, "pack.mcmeta", MAX_META_READ)
+        .and_then(|raw| read_pack_metadata(&raw)).unwrap_or_default();
+    let icon = read_zip_bytes_limited(&mut zip, "pack.png", MAX_ICON_READ).and_then(downscale_icon_png);
     (desc, format, icon, hard_linked)
 }
 
-const RESOURCE_CACHE_SCHEMA_VERSION: u32 = 3;
+const RESOURCE_CACHE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PackFileStamp {
@@ -1153,7 +1299,7 @@ fn inspect_uncached_resource(
                     id,
                     jname,
                     jver,
-                    String::new(),
+                    None,
                     jauthors,
                     jdesc,
                     homepage,
@@ -1168,7 +1314,7 @@ fn inspect_uncached_resource(
                     stem.clone(),
                     stem,
                     String::new(),
-                    String::new(),
+                    None,
                     Vec::new(),
                     String::new(),
                     String::new(),
@@ -1184,7 +1330,7 @@ fn inspect_uncached_resource(
                 stem.clone(),
                 stem,
                 String::new(),
-                String::new(),
+                None,
                 Vec::new(),
                 String::new(),
                 String::new(),
@@ -1395,7 +1541,7 @@ pub fn scan_resources_cached(
                 internal_id: stem.clone(),
                 name: stem.clone(),
                 version: String::new(),
-                pack_format: String::new(),
+                pack_format: None,
                 modified: modified(),
                 modified_epoch,
                 size_bytes,
@@ -1966,6 +2112,33 @@ mod resource_tests {
     }
 
     #[test]
+    fn scans_pack_format_ranges_in_directories_and_archives() -> Result<()> {
+        let temp = tempdir()?;
+        let directory = temp.path().join("resource");
+        fs::create_dir(&directory)?;
+        let pack = directory.join("pack.mcmeta");
+        fs::write(&pack, br#"{"pack":{"min_format":[65,1],"max_format":69,"description":"Unpacked resource"}}"#)?;
+        let scanned = scan_resources(temp.path(), ResourceKind::ResourcePacks)?;
+        assert_eq!(scanned[0].formatted_pack_format(ResourceKind::ResourcePacks), "[65.1 - 69] (25w32a - 1.21.10)");
+        assert_eq!(scanned[0].pack_format_sort_key(), Some(((65, 1), (69, 0))));
+
+        let mut zip = ZipWriter::new(File::create(temp.path().join("data.zip"))?);
+        zip.start_file("pack.mcmeta", SimpleFileOptions::default())?;
+        zip.write_all(br#"{"pack":{"min_format":[83,1],"max_format":[94,1],"description":"Packed data"}}"#)?;
+        zip.finish()?;
+        let scanned = scan_resources(temp.path(), ResourceKind::DataPacks)?;
+        let archive = scanned.iter().find(|entry| entry.file_name == "data.zip").context("Data pack missing")?;
+        assert_eq!(archive.formatted_pack_format(ResourceKind::DataPacks), "[83.1 - 94.1] (25w33a - 1.21.11)");
+
+        fs::write(&pack, br#"{"pack":{"min_format":1000,"max_format":[1000,1]}}"#)?;
+        let scanned = scan_resources(temp.path(), ResourceKind::ResourcePacks)?;
+        let unpacked = scanned.iter().find(|entry| entry.is_dir).context("Resource pack missing")?;
+        assert_eq!(unpacked.formatted_pack_format(ResourceKind::ResourcePacks), "[1000 - 1000.1]");
+        assert!(read_pack_metadata(br#"{"pack":{"min_format":[69,2],"max_format":69}}"#).unwrap().1.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn scans_pack_mcmeta_and_toggles_and_exports_all_formats() -> Result<()> {
         let dir = tempdir()?;
         let packs_dir = dir.path().join("resourcepacks");
@@ -1981,7 +2154,7 @@ mod resource_tests {
 
         let scanned = scan_resources(&packs_dir, ResourceKind::ResourcePacks)?;
         assert_eq!(scanned.len(), 1);
-        assert_eq!(scanned[0].pack_format, "34");
+        assert_eq!(scanned[0].pack_format, Some(ResourcePackFormat::Single(34)));
         assert_eq!(scanned[0].formatted_pack_format(ResourceKind::ResourcePacks), "34 (1.21 - 1.21.1)");
         assert!(scanned[0].description.contains("§aCrisp"));
         assert!(scanned[0].enabled);

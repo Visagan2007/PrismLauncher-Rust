@@ -7,6 +7,8 @@ use super::*;
 pub(super) const WIZARD_TITLE: &str = "Prism Launcher Quick Setup";
 pub(super) const WIZARD_SIZE: [f32; 2] = [620.0, 660.0];
 pub(super) const WIZARD_MIN_SIZE: [f32; 2] = [300.0, 400.0];
+const MIGRATION_SIZE: [f32; 2] = [500.0, 188.0];
+const MIGRATION_MIN_SIZE: [f32; 2] = [320.0, 172.0];
 
 const JAVA_HELP: &str = "https://prismlauncher.org/wiki/help-pages/java-wizard";
 const JAVA_MEMORY_DELAY: Duration = Duration::from_millis(500);
@@ -57,6 +59,10 @@ impl WizardPage {
 
     fn wants_refresh_button(self) -> bool {
         matches!(self, Self::Language | Self::Java)
+    }
+
+    fn compact(self) -> bool {
+        matches!(self, Self::AutoJava | Self::Paste)
     }
 }
 
@@ -237,7 +243,7 @@ pub(super) struct SetupWizardState {
     initial_preferences: Preferences,
     hostname: String,
     downloader_enabled: bool,
-    viewport_configured: bool,
+    viewport_page: Option<WizardPage>,
     language_refreshed: bool,
     enable_automatic_java: bool,
     keep_legacy_paste: bool,
@@ -271,7 +277,7 @@ impl SetupWizardState {
             initial_preferences: prefs.clone(),
             hostname: String::new(),
             downloader_enabled,
-            viewport_configured: false,
+            viewport_page: None,
             language_refreshed: false,
             enable_automatic_java: true,
             keep_legacy_paste: false,
@@ -535,22 +541,27 @@ impl Launcher {
         let Some(mut wizard) = self.setup_wizard.take() else {
             return WizardOutcome::Dismissed;
         };
-        if !wizard.viewport_configured {
+        let page = wizard.current_page();
+        if wizard.viewport_page.is_none() {
             self.apply_wizard_appearance_defaults(ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(WIZARD_TITLE.into()));
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
-                WIZARD_MIN_SIZE,
-            )));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(WIZARD_SIZE)));
-            wizard.viewport_configured = true;
         }
+        if wizard.viewport_page.is_none_or(|previous| previous.compact() != page.compact()) {
+            let (size, min_size) = if page.compact() {
+                (MIGRATION_SIZE, MIGRATION_MIN_SIZE)
+            } else {
+                (WIZARD_SIZE, WIZARD_MIN_SIZE)
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(min_size)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(size)));
+        }
+        wizard.viewport_page = Some(page);
 
         let enabled = wizard.modal.is_none()
             && self.error.is_none()
             && self.msa_login.is_none()
             && self.active_progress.is_none();
-        let page = wizard.current_page();
         let mut action = WizardAction::None;
         egui::TopBottomPanel::bottom("setup_wizard_footer")
             .exact_height(42.0)

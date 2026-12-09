@@ -704,6 +704,7 @@ impl Launcher {
                     .iter()
                     .map(|e| e.internal_id.clone())
                     .collect();
+                let searches_pack_format = kind.all_columns().contains(&ResourceColumn::PackFormat);
                 let mut visible_indices: Vec<usize> = entries_ref
                     .iter()
                     .enumerate()
@@ -712,6 +713,10 @@ impl Launcher {
                             || contains_ignore_ascii_case(&entry.name, &filter_lower)
                             || contains_ignore_ascii_case(&entry.file_name, &filter_lower)
                             || contains_ignore_ascii_case(entry.effective_version(), &filter_lower)
+                            || (searches_pack_format && (
+                                contains_ignore_ascii_case(&entry.description, &filter_lower)
+                                || contains_ignore_ascii_case(&entry.formatted_pack_format(kind), &filter_lower)
+                            ))
                     })
                     .map(|(idx, _)| idx)
                     .collect();
@@ -1219,8 +1224,7 @@ impl Launcher {
                                 .on_hover_ui(|tip| {
                                     match col {
                                         ResourceColumn::PackFormat => {
-                                            let label = if kind == ResourceKind::DataPacks { "data" } else { "resource" };
-                                            tip.label(format!("The {label} pack format ID, as well as the Minecraft versions it was designed for."));
+                                            tip.label(entry.formatted_pack_format(kind));
                                         }
                                         ResourceColumn::Requires if !entry.requires_ids.is_empty() => {
                                             for required in &entry.requires_ids {
@@ -2943,6 +2947,7 @@ fn compare_resource_entries(
         ResourceColumn::Active => a.enabled.cmp(&b.enabled),
         ResourceColumn::LastModified => a.modified_epoch.cmp(&b.modified_epoch),
         ResourceColumn::Size => a.size_bytes.cmp(&b.size_bytes),
+        ResourceColumn::PackFormat => a.pack_format_sort_key().cmp(&b.pack_format_sort_key()),
         ResourceColumn::Requires => a.requires_ids.len().cmp(&b.requires_ids.len()),
         ResourceColumn::RequiredBy => {
             let ca = required_by.get(&a.internal_id).map_or(0, Vec::len);
