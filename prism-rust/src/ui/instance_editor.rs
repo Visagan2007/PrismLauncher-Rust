@@ -12,7 +12,9 @@ mod version;
 mod worlds;
 
 pub(super) use launcher_logs::LauncherLogsDraft;
-pub(super) use settings::{available_memory_mib, total_memory_mib};
+#[cfg(any(test, not(target_os = "macos")))]
+pub(super) use settings::available_memory_mib;
+pub(super) use settings::total_memory_mib;
 
 #[derive(Default)]
 pub(super) struct EditInstanceState {

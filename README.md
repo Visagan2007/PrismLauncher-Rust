@@ -84,16 +84,9 @@ The release executable is `prism-rust/target/release/PrismLauncher-Rust` with an
 
 Open **Settings → Accounts → Add Microsoft** to sign in through your browser or use the QR code and device code shown in the launcher. Once signed in, use **Manage Skins** to view or change your Minecraft skin. **Add Offline** creates a local profile for offline play.
 
-### Rebuild the embedded Java helper
+### Legacy Minecraft applets
 
-The Rust build embeds `legacy-applet.jar`. To regenerate it from the [included Java source](prism-rust/src/minecraft/legacy_java), run these commands from the repository root with JDK 21 and a Bash shell.
-
-```bash
-source_dir=prism-rust/src/minecraft/legacy_java
-classes_dir=$(mktemp -d)
-javac --release 8 -g:none -d "$classes_dir" "$source_dir/Launcher.java" "$source_dir/LegacyApplet.java"
-jar --create --file "$source_dir/legacy-applet.jar" --date=2022-01-01T00:00:00Z -C "$classes_dir" .
-```
+The launcher hosts legacy Minecraft applets using the selected Java runtime. Choose an applet-compatible Java runtime that matches the launcher's architecture.
 
 ### Optional service credentials
 
@@ -220,7 +213,7 @@ Download and install modpacks across major providers with built-in verification 
 
 </details>
 
-CurseForge packs can be imported and updated in place. CurseForge-format export remains open. Windows is the primary test platform. The [parity backlog](docs/prism-upstream-parity-backlog.md) tracks remaining native UI, live-service, and platform verification.
+The launcher supports CurseForge-format import and export, along with in-place updates for managed CurseForge packs. Windows is the primary test platform. The [parity backlog](docs/prism-upstream-parity-backlog.md) tracks remaining native UI, live-service, and platform verification.
 
 ## <a id="ui"></a>🎨 UI Parity
 
