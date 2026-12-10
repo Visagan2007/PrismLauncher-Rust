@@ -17,7 +17,7 @@ pub(crate) struct Ini {
 }
 
 impl Ini {
-    pub(super) fn new(source: &str) -> Self {
+    pub(crate) fn new(source: &str) -> Self {
         Self {
             lines: source
                 .trim_start_matches('\u{feff}')
@@ -26,6 +26,7 @@ impl Ini {
                 .collect(),
         }
     }
+
 
     fn index(&self, key: &str) -> Option<usize> {
         let mut general = true;
@@ -51,7 +52,7 @@ impl Ini {
         Some(unquote_ini(value.trim()))
     }
 
-    pub(super) fn general_values(&self) -> BTreeMap<&str, String> {
+    pub(crate) fn general_values(&self) -> BTreeMap<&str, String> {
         let mut general = true;
         let mut values = BTreeMap::new();
         for line in &self.lines {
@@ -181,7 +182,7 @@ pub(super) fn read_config(directory: &Path) -> Result<Ini> {
     Ok(Ini::new(&config))
 }
 
-pub(super) fn read_optional(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_optional(path: &Path) -> Result<Option<String>> {
     let length = match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure!(
@@ -211,6 +212,15 @@ pub(super) fn read_optional(path: &Path) -> Result<Option<String>> {
         path.display()
     );
     Ok(Some(text))
+}
+
+pub(crate) fn read_launcher_config(root: &Path) -> Result<Option<Ini>> {
+    for name in ["prismlauncher.cfg", "polymc.cfg", "multimc.cfg"] {
+        if let Some(contents) = read_optional(&root.join(name))? {
+            return Ok(Some(Ini::new(&contents)));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {

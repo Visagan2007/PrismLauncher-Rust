@@ -3373,6 +3373,47 @@ fn removing_account_in_settings_requires_confirmation_and_defaults_to_no() -> Re
     Ok(())
 }
 
+
+#[test]
+fn instance_folder_picker_prompts_before_changing_either_path() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|styles| styles.animation_time = 0.0);
+    let primary = launcher.preferences.instances_folder.clone();
+    launcher.settings_backup = Some(launcher.preferences.clone());
+    launcher.dialog = Some(Dialog::Settings(SettingPage::General));
+    let candidate = root.path().join("folder!");
+    fs::create_dir(&candidate)?;
+
+    launcher.try_use_primary_instance_dir(candidate.clone());
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    find_label_recursive(&out, "No")?;
+    assert_eq!(launcher.preferences.instances_folder, primary);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+    assert!(launcher.pending_settings_modal.is_none());
+    assert_eq!(launcher.preferences.instances_folder, primary);
+
+    launcher.try_add_additional_instance_dir(&candidate);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    assert!(launcher.preferences.additional_instance_dirs.is_empty());
+    let yes = find_label_recursive(&out, "Yes")?;
+    let click = |pressed| egui::Event::PointerButton {
+        pos: yes,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(yes), click(true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![click(false)]);
+    assert_eq!(launcher.preferences.additional_instance_dirs, [candidate.to_string_lossy()]);
+    Ok(())
+}
+
 #[test]
 fn running_instance_prompts_before_mod_update_or_version_change() -> Result<()> {
     use std::io::Write;

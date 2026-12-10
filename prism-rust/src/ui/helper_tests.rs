@@ -500,6 +500,23 @@ fn resolves_offline_and_demo_launch_identities_cleanly() -> Result<()> {
 }
 
 #[test]
+fn explicit_launch_profile_prefers_a_saved_account_key_to_a_username() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(dir.path().to_owned())?);
+    let chosen = auth::add_offline(dir.path(), "SharedName")?;
+    let same_name = auth::Account { username: chosen.username.clone(), uuid: "other".into(), ..Default::default() };
+    let matching_name = auth::Account { username: chosen.uuid.clone(), uuid: "also-other".into(), ..Default::default() };
+    launcher.accounts = vec![same_name, matching_name, chosen.clone()];
+
+    let account = launcher.resolve_launch_account(Some(chosen.account_key()), LaunchSessionMode::Normal)?;
+    assert!(matches!(account, Some(ResolvedLaunchAccount::Stored { uuid }) if uuid == chosen.uuid));
+    let by_name = launcher.resolve_launch_account(Some("SharedName"), LaunchSessionMode::Normal)?;
+    assert!(matches!(by_name, Some(ResolvedLaunchAccount::Stored { uuid }) if uuid == "other"));
+    Ok(())
+}
+
+#[test]
 fn detached_dialog_close_prioritizes_error_then_icon_picker_then_close() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let ctx = Context::default();

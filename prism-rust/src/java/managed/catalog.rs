@@ -9,8 +9,7 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
 use crate::meta::MetaIndex;
-#[cfg(not(test))]
-use crate::meta::PRISM_META_BASE;
+use crate::system::download_servers;
 use crate::system::http::{self, DynamicClientCache};
 use crate::system::progress::TaskProgress;
 
@@ -92,18 +91,9 @@ pub(super) fn discover_with_progress(
         requested_name.is_none_or(valid_runtime_name),
         "Invalid Mojang Java component name"
     );
-    let client = metadata_client()?;
-    let root = {
-        #[cfg(test)]
-        {
-            Url::parse(&crate::build_config::endpoints::meta_base())?
-        }
-        #[cfg(not(test))]
-        {
-            Url::parse(PRISM_META_BASE)?
-        }
-    }
-    .join(&format!("{COMPONENT}/"))?;
+    let base = http::download_servers().metadata_base();
+    let client = download_servers::metadata_client(&base)?;
+    let root = base.join(&format!("{COMPONENT}/"))?;
     let index = read_metadata(
         &client,
         &root.join("index.json")?,

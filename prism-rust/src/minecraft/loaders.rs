@@ -5,12 +5,12 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, ensure};
-use reqwest::{Url, blocking::Client, redirect::Policy};
+use reqwest::{Url, blocking::Client};
 use tempfile::NamedTempFile;
 
 use sha2::{Digest, Sha256};
 
-use crate::system::http::{self, DynamicClientCache};
+use crate::system::{download_servers, http};
 
 use super::assets_libs::{
     check_cancelled, download_client, extend_url, fetch_json, get, read_json_file, segment,
@@ -329,6 +329,9 @@ pub fn loader_version_details(
     loader_uid: &str,
     minecraft_version: &str,
 ) -> Result<Vec<LoaderVersionInfo>> {
+    if http::download_servers().metadata.is_some() {
+        return prism_loader_version_infos(loader_uid, minecraft_version);
+    }
     let result = match loader_uid {
         "net.fabricmc.fabric-loader" => {
             let base = crate::build_config::endpoints::fabric_meta();
@@ -364,22 +367,18 @@ pub fn loader_version_details(
                 Ok(versions)
             }
         }
-        Err(_) => {
-            // Fallback to Prism Meta if direct upstream request fails
-            let meta_client = crate::meta::MetaClient::default();
-            let entries =
-                meta_client.fetch_compatible_entries(loader_uid, minecraft_version)?;
-            Ok(entries
-                .into_iter()
-                .map(|entry| LoaderVersionInfo {
-                    version: entry.version,
-                    release_time: entry.release_time.unwrap_or_default(),
-                    kind: entry.kind,
-                    recommended: entry.recommended,
-                })
-                .collect())
-        }
+        Err(_) => prism_loader_version_infos(loader_uid, minecraft_version),
     }
+}
+
+fn prism_loader_version_infos(uid: &str, minecraft: &str) -> Result<Vec<LoaderVersionInfo>> {
+    let entries = crate::meta::MetaClient::default().fetch_compatible_entries(uid, minecraft)?;
+    Ok(entries.into_iter().map(|entry| LoaderVersionInfo {
+        version: entry.version,
+        release_time: entry.release_time.unwrap_or_default(),
+        kind: entry.kind,
+        recommended: entry.recommended,
+    }).collect())
 }
 
 pub(super) fn fetch_manifest(client: &Client) -> Result<VersionManifest> {
@@ -562,19 +561,18 @@ pub(super) fn read_liteloader_profile(
     let game_version = segment(game_version)?;
     let loader_version = segment(loader_version)?;
     let uid = MinecraftLoader::LiteLoader.uid();
+    let meta_base = http::download_servers().metadata_base();
 
-    let cache_path = root
-        .join("loader-profiles")
+    let cache_path = download_servers::metadata_cache(&root.join("loader-profiles"), &meta_base)
         .join(uid)
         .join(game_version)
         .join(format!("{loader_version}.json"));
 
     let fetch_verified_profile = || -> Result<serde_json::Value> {
-        let meta_base = crate::build_config::endpoints::meta_base();
-        let index_url = extend_url(&meta_base, [uid, "index.json"])?;
-        let comp_name = format!("{loader_version}.json");
-        let comp_url = extend_url(&meta_base, [uid, &comp_name])?;
-        let index_bytes = read_liteloader_metadata(&index_url, cancelled)?;
+        let metadata_client = download_servers::metadata_client(&meta_base)?;
+        let index_url = meta_base.join(&format!("{uid}/index.json"))?;
+        let comp_url = meta_base.join(&format!("{uid}/{loader_version}.json"))?;
+        let index_bytes = read_liteloader_metadata(&metadata_client, &index_url, cancelled)?;
         let index: crate::meta::MetaIndex = serde_json::from_slice(&index_bytes)
             .context("Parse Prism LiteLoader metadata index")?;
         ensure!(
@@ -592,7 +590,7 @@ pub(super) fn read_liteloader_profile(
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .context("LiteLoader metadata entry has no SHA-256 digest")?;
 
-        let comp_bytes = read_liteloader_metadata(&comp_url, cancelled)?;
+        let comp_bytes = read_liteloader_metadata(&metadata_client, &comp_url, cancelled)?;
         ensure!(
             format!("{:x}", Sha256::digest(&comp_bytes)).eq_ignore_ascii_case(expected_sha256),
             "LiteLoader profile failed its SHA-256 integrity check"
@@ -631,29 +629,8 @@ pub(super) fn read_liteloader_profile(
     profile
 }
 
-fn check_liteloader_meta_origin(url: &Url) -> Result<()> {
-    ensure!(
-        url.scheme() == "https"
-            && url.host_str() == Some("meta.prismlauncher.org")
-            && url.port_or_known_default() == Some(443)
-            && url.username().is_empty()
-            && url.password().is_none(),
-        "Unrecognized LiteLoader metadata origin"
-    );
-    Ok(())
-}
-
-fn read_liteloader_metadata(url: &Url, cancelled: &AtomicBool) -> Result<Vec<u8>> {
+fn read_liteloader_metadata(client: &Client, url: &Url, cancelled: &AtomicBool) -> Result<Vec<u8>> {
     check_cancelled(cancelled)?;
-    check_liteloader_meta_origin(url)?;
-    static CLIENT: DynamicClientCache = DynamicClientCache::new();
-    let client = CLIENT.get_or_init(|| {
-        http::client_builder(http::configured_timeout())?
-            .https_only(true)
-            .redirect(Policy::none())
-            .build()
-            .context("Initialize LiteLoader metadata downloads")
-    })?;
     let response = client.get(url.clone()).send().context("Request LiteLoader metadata")?;
     ensure!(
         response.status().is_success(),
@@ -773,11 +750,11 @@ mod tests {
 
     #[test]
     fn accepts_the_official_liteloader_metadata_origin() -> Result<()> {
-        let index = reqwest::Url::parse(crate::meta::PRISM_META_BASE)?
-            .join("com.mumfrey.liteloader/index.json")?;
-        check_liteloader_meta_origin(&index)?;
+        let base = Url::parse(download_servers::METADATA)?;
+        let index = base.join("com.mumfrey.liteloader/index.json")?;
+        assert!(download_servers::serves(&base, &index));
         assert!(!super::super::assets_libs::trusted_download(&index));
-        assert!(check_liteloader_meta_origin(&Url::parse("https://example.invalid/")?).is_err());
+        assert!(!download_servers::serves(&base, &Url::parse("https://example.invalid/")?));
         Ok(())
     }
 }

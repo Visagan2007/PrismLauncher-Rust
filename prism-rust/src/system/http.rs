@@ -115,6 +115,7 @@ pub struct HttpConfig {
     pub user_agent: Option<reqwest::header::HeaderValue>,
     pub retry_limit: u32,
     pub concurrent_downloads: u32,
+    pub(crate) download_servers: super::download_servers::DownloadServers,
 }
 
 impl Default for HttpConfig {
@@ -129,6 +130,7 @@ impl Default for HttpConfig {
             retry_limit: DEFAULT_RETRY_LIMIT,
             concurrent_downloads: DEFAULT_DOWNLOAD_WORKERS as u32,
             user_agent: None,
+            download_servers: Default::default(),
         }
     }
 }
@@ -163,6 +165,7 @@ impl HttpConfig {
             retry_limit: DEFAULT_RETRY_LIMIT,
             concurrent_downloads: DEFAULT_DOWNLOAD_WORKERS as u32,
             user_agent: None,
+            download_servers: Default::default(),
         }
     }
 
@@ -233,6 +236,10 @@ pub(crate) use tests::{HttpConfigTestGuard, test_config_guard};
 /// Returns the generation counter for the active HTTP configuration.
 pub(crate) fn config_generation() -> u64 {
     read_pool().generation
+}
+
+pub(crate) fn download_servers() -> super::download_servers::DownloadServers {
+    read_pool().config.download_servers.clone()
 }
 
 /// Returns the configured base HTTP request timeout.
@@ -1334,7 +1341,7 @@ impl HttpPool {
     fn configure(&mut self, config: HttpConfig) {
         let transport_changed = !self.config.transport_matches(&config);
         let limit_changed = !self.config.limits_match(&config);
-        if !transport_changed && !limit_changed {
+        if !transport_changed && !limit_changed && self.config.download_servers == config.download_servers {
             return;
         }
         self.config = config;

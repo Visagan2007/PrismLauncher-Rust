@@ -1,7 +1,13 @@
 use super::*;
+use super::instance_path_warning::{self, FolderChoice};
 use crate::curseforge::{FlameFilters, FlameSort};
 
 pub(in crate::ui) enum SettingsMessageModal {
+    ConfirmInstanceFolder {
+        choice: FolderChoice,
+        warning: &'static str,
+        state: MessageBoxState,
+    },
     RemoveJava {
         path: PathBuf,
         name: String,
@@ -279,6 +285,7 @@ impl Launcher {
                 }
             }
         };
+        self.preferences.normalize_download_servers();
         match self.preferences.write(&self.store.root) {
             Ok(()) => {
                 self.java_discovery = JavaDiscovery::default();
@@ -418,7 +425,7 @@ impl Launcher {
             let label_w = 136.0_f32;
             let btn_w = 75.0_f32;
             let field_w = (inner_w - label_w - btn_w - 16.0).max(120.0);
-            let mut folder_row = |label: &str, tooltip: Option<&str>, path: &mut String| {
+            let mut folder_row = |label: &str, tooltip: Option<&str>, path: &mut String, primary: bool| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let lbl = ui.add_sized([label_w, 22.0], egui::Label::new(label));
@@ -429,25 +436,34 @@ impl Launcher {
                     if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
                         && let Some(picked) = rfd::FileDialog::new().pick_folder()
                     {
+                        if primary {
+                            return Some(picked);
+                        }
                         *path = picked.to_string_lossy().into_owned();
                     }
-                });
+                    None
+                }).inner
             };
-            folder_row("Instances:", None, &mut self.preferences.instances_folder);
+            let picked_primary = folder_row("Instances:", None, &mut self.preferences.instances_folder, true);
             folder_row(
                 "Instance Template:",
                 Some("Folder that may get copied to new instances on creation, can be toggled per instance. Useful for options.txt."),
                 &mut self.preferences.template_folder,
+                false,
             );
-            folder_row("Instance Icons:", None, &mut self.preferences.icons_folder);
-            folder_row("Mods (Quick Access):", None, &mut self.preferences.mods_folder);
+            folder_row("Instance Icons:", None, &mut self.preferences.icons_folder, false);
+            folder_row("Mods (Quick Access):", None, &mut self.preferences.mods_folder, false);
             folder_row(
                 "Auto Downloaded Java:",
                 Some("Folder where Prism Launcher stores automatically downloaded Java versions. Do NOT set this to your system Java installation."),
                 &mut self.preferences.auto_java_folder,
+                false,
             );
-            folder_row("Skins:", None, &mut self.preferences.skins_folder);
-            folder_row("Downloads:", None, &mut self.preferences.downloads_folder);
+            folder_row("Skins:", None, &mut self.preferences.skins_folder, false);
+            folder_row("Downloads:", None, &mut self.preferences.downloads_folder, false);
+            if let Some(picked) = picked_primary {
+                self.try_use_primary_instance_dir(picked);
+            }
         });
         ui.add_space(8.0);
         settings_group_box(ui, "Additional Instance Folders", |ui| {
@@ -2269,6 +2285,20 @@ impl Launcher {
             return;
         };
         match &mut modal {
+            SettingsMessageModal::ConfirmInstanceFolder { choice, warning, state } => {
+                let spec = MessageBoxSpec::warning(
+                    "settings-confirm-instance-folder",
+                    "Instance folder",
+                    format!("{warning}\n\nDo you want to use this folder anyway?"),
+                ).with_buttons([MessageButton::yes(), MessageButton::no()]).with_default("no");
+                match show_embedded_message_modal_with_enabled(
+                    ctx, &mut self.artwork, &self.store.root, &spec, state, parent_enabled,
+                ) {
+                    MessageBoxResult::Pending => self.pending_settings_modal = Some(modal),
+                    MessageBoxResult::Triggered("yes") => self.use_instance_dir(choice),
+                    MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {}
+                }
+            }
             SettingsMessageModal::RemoveAccount { uuid, state } => {
                 let spec = MessageBoxSpec::question(
                     "settings-remove-account",
@@ -2398,15 +2428,16 @@ impl Launcher {
             });
             return;
         }
-        match validate_additional_instance_dir(
-            &primary,
-            &self.preferences.additional_instance_dirs,
-            picked,
-        ) {
+        let existing: Vec<_> = self.preferences.additional_instance_dirs.iter()
+            .map(|dir| self.configured_folder(dir, "instances").to_string_lossy().into_owned())
+            .collect();
+        match validate_additional_instance_dir(&primary, &existing, picked) {
             Ok(cooked) => {
-                self.preferences.additional_instance_dirs.push(cooked);
-                self.selected_additional_inst_dir =
-                    Some(self.preferences.additional_instance_dirs.len() - 1);
+                if picked.is_dir() {
+                    self.confirm_instance_dir(picked, FolderChoice::Additional(cooked));
+                } else {
+                    self.notice_unavailable_instance_dir();
+                }
             }
             Err(msg) => {
                 self.pending_settings_modal = Some(SettingsMessageModal::Notice {
@@ -2416,6 +2447,56 @@ impl Launcher {
                     body: msg.to_owned(),
                     state: MessageBoxState::default(),
                 });
+            }
+        }
+    }
+
+    pub(super) fn try_use_primary_instance_dir(&mut self, picked: PathBuf) {
+        if !picked.is_dir() {
+            self.notice_unavailable_instance_dir();
+            return;
+        }
+        if self.preferences.additional_instance_dirs.iter().any(|dir| {
+            paths_match(&picked, &self.configured_folder(dir, "instances"))
+        }) {
+            self.pending_settings_modal = Some(SettingsMessageModal::Notice {
+                id: "settings-duplicate-dir",
+                title: "Duplicate directory".to_owned(),
+                icon: MessageBoxIcon::Warning,
+                body: "This directory has already been added.".to_owned(),
+                state: MessageBoxState::default(),
+            });
+            return;
+        }
+        self.confirm_instance_dir(&picked, FolderChoice::Primary(picked.clone()));
+    }
+
+    fn notice_unavailable_instance_dir(&mut self) {
+        self.pending_settings_modal = Some(SettingsMessageModal::Notice {
+            id: "settings-unavailable-instance-folder",
+            title: "Instance folder".to_owned(),
+            icon: MessageBoxIcon::Warning,
+            body: "The selected folder is unavailable.".to_owned(),
+            state: MessageBoxState::default(),
+        });
+    }
+
+    fn confirm_instance_dir(&mut self, raw: &Path, choice: FolderChoice) {
+        if let Some(warning) = instance_path_warning::picker_warning(raw, instance_path_warning::flatpak()) {
+            self.pending_settings_modal = Some(SettingsMessageModal::ConfirmInstanceFolder {
+                choice, warning, state: MessageBoxState::default(),
+            });
+        } else {
+            self.use_instance_dir(&choice);
+        }
+    }
+
+    fn use_instance_dir(&mut self, choice: &FolderChoice) {
+        match choice {
+            FolderChoice::Primary(path) => self.preferences.instances_folder = path.to_string_lossy().into_owned(),
+            FolderChoice::Additional(path) => {
+                self.preferences.additional_instance_dirs.push(path.clone());
+                self.selected_additional_inst_dir = Some(self.preferences.additional_instance_dirs.len() - 1);
             }
         }
     }

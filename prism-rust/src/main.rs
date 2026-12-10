@@ -125,9 +125,13 @@ fn main() -> Result<()> {
         options,
         Box::new(move |cc| {
             let announce_startup = command.alive;
+            let check_instance_path = startup_shows_main_window(&command, &imports);
             let mut launcher = ui::Launcher::new(cc, store);
             launcher.attach_local_peer(peer, &cc.egui_ctx);
             apply_initial_startup(&mut launcher, &cc.egui_ctx, command, imports, standalone_status);
+            if check_instance_path {
+                launcher.queue_startup_instance_path_check();
+            }
             if announce_startup && let Err(error) = write_live_marker(&root) {
                 log::warn!(target: "launcher::startup", "Could not publish live.check");
                 eprintln!("Could not write live.check: {error:#}");

@@ -146,19 +146,27 @@ pub(crate) fn maximized_game_content_size() -> Option<(u32, u32)> {
     let mut area = RECT::default();
     let mut frame = RECT::default();
     // SAFETY: Each API fills a writable RECT. Both are owned by this invocation.
-    let dpi = unsafe {
+    unsafe {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut area as *mut RECT).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).ok()?;
         let dpi = GetDpiForSystem();
+        if dpi == 0 {
+            return None;
+        }
         AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi).ok()?;
-        dpi
-    };
-    let width = (area.right - area.left).checked_sub(frame.right - frame.left)?;
-    let height = (area.bottom - area.top).checked_sub(frame.bottom - frame.top)?;
-    let dimension = |value| (f64::from(value) * 96.0 / f64::from(dpi)).round() as u32;
-    if dpi == 0 || width <= 0 || height <= 0 {
-        return None;
     }
-    Some((dimension(width).clamp(1, MAX_WINDOW_DIMENSION), dimension(height).clamp(1, MAX_WINDOW_DIMENSION)))
+    // The work area and frame are already in physical pixels. Minecraft's Windows
+    // window backends use that same unit for their requested content size.
+    game_content_pixels((area.right - area.left, area.bottom - area.top),
+        (frame.right - frame.left, frame.bottom - frame.top))
+}
+
+#[cfg(windows)]
+fn game_content_pixels(work_area: (i32, i32), frame: (i32, i32)) -> Option<(u32, u32)> {
+    let size = |available: i32, margin: i32| {
+        let value = u32::try_from(available.checked_sub(margin)?).ok()?;
+        (value != 0).then_some(value.min(MAX_WINDOW_DIMENSION))
+    };
+    Some((size(work_area.0, frame.0)?, size(work_area.1, frame.1)?))
 }
 
 #[cfg(test)]
@@ -171,6 +179,14 @@ mod tests {
         let pixels = elevation_shield_pixels().expect("Windows stock elevation shield");
         assert_eq!(pixels.len(), 16 * 16 * 4);
         assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] > 0 && pixel[0] != pixel[2]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maximized_game_size_keeps_physical_pixels_at_high_dpi() {
+        assert_eq!(game_content_pixels((2560, 1528), (22, 57)), Some((2538, 1471)));
+        assert_eq!(game_content_pixels((1920, 1040), (16, 39)), Some((1904, 1001)));
+        assert_eq!(game_content_pixels((12, 40), (12, 42)), None);
     }
 
     #[test]

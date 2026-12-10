@@ -2752,6 +2752,50 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "downloads a public Modrinth pack and its resources into a temporary fixture"]
+    fn live_modrinth_installs_a_managed_pack_with_overrides() -> Result<()> {
+        use crate::modrinth::{self, PackFilters};
+
+        let temp = tempfile::tempdir()?;
+        let store = Store::new(temp.path().join("launcher"))?;
+        let project = modrinth::pack_details("simply-optimized-up-to-date")?;
+        let version = modrinth::pack_versions(&project.id, &PackFilters {
+            loaders: vec!["fabric".into()],
+            minecraft_versions: vec!["1.21.1".into()],
+            ..Default::default()
+        })?.into_iter().find(|version| version.id == "91uNAmXo")
+            .context("Missing Simply Optimized & Up to Date 1.21.1-1.0.0 fixture")?;
+        let cancel = AtomicBool::new(false);
+        let archive = modrinth::download_pack_archive(&version.archive, &cancel, |_, _| {})?;
+        let mut prepared = Store::prepare_mrpack_file(archive)?;
+        assert!(prepared.untrusted_files().is_empty());
+        assert!(prepared.optional_files().is_empty());
+        let files: Vec<_> = prepared.downloads.iter()
+            .map(|file| (file.path.clone(), file.sha512.clone())).collect();
+        assert_eq!(files.len(), 15);
+        let override_path = "config/c2me.toml";
+        let expected_override = io::read_to_string(prepared.archive.by_name(&format!("overrides/{override_path}"))?)?;
+        let installed = store.install_mrpack(prepared, MrpackInstallOptions {
+            name: None, group: "", icon: "default",
+            managed: Some(MrpackOrigin { project_id: &project.id, version_id: &version.id, version_name: &version.name }),
+            enabled_optional: &[], allow_untrusted: false, cancelled: Some(&cancel), on_progress: None,
+        })?;
+        assert_eq!(installed.version, "1.21.1");
+        let managed = installed.managed_pack()?.context("Missing installed pack origin")?;
+        assert_eq!((managed.project_id, managed.version_id), (project.id, version.id));
+        let profile: serde_json::Value = serde_json::from_slice(&fs::read(installed.path.join(PACK))?)?;
+        assert!(profile["components"].as_array().unwrap().iter().any(|component| {
+            component["uid"] == "net.fabricmc.fabric-loader" && component["version"] == "0.18.4"
+        }));
+        let game = installed.game_dir();
+        assert_eq!(fs::read_to_string(game.join(override_path))?, expected_override);
+        for (path, sha512) in files {
+            assert_eq!(super::super::resources::hash_file_sha512(&game.join(&path))?, sha512, "{path}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn export_looks_up_unindexed_hashes_preserving_local_sides_and_unknown_files() -> Result<()> {
         use std::io::{BufRead, Write};
         use std::net::TcpListener;

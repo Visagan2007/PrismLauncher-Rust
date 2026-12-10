@@ -4892,7 +4892,7 @@ mod resource_browser_tests {
             "fixture-key", &format!("http://{address}/v1"), reqwest::blocking::Client::builder(),
         )?;
         let server = thread::spawn(move || {
-            for path in ["/v2/version_files", "/v1/fingerprints", "/v1/mods/files", "/v1/mods"] {
+            for path in ["/v2/version_files", "/v1/fingerprints/432", "/v1/mods/files", "/v1/mods"] {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut reader = BufReader::new(&mut socket);
@@ -4923,7 +4923,7 @@ mod resource_browser_tests {
                                 "url": "https://cdn.modrinth.com/data/a.jar", "hashes": {"sha512": &modrinth_hash}}]
                         }})
                     }
-                    "/v1/fingerprints" => {
+                    "/v1/fingerprints/432" => {
                         let hashes = body["fingerprints"].as_array().unwrap();
                         assert_eq!(hashes.len(), 2);
                         assert!(hashes.contains(&serde_json::json!(curseforge_hash)));
@@ -4951,6 +4951,42 @@ mod resource_browser_tests {
         assert_eq!(curseforge.filename, "manually-added-b.jar");
         assert_eq!(curseforge.dependencies[0].addon_id, "900");
         assert!(indexed.iter().find(|entry| entry.file_name == "unrecognized.jar").unwrap().meta.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "identifies files against the production Modrinth and configured CurseForge APIs"]
+    fn live_resource_discovery_indexes_renamed_modern_and_legacy_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path();
+        let cancelled = AtomicBool::new(false);
+        let modrinth = modrinth::pack_details("sodium")?;
+        let modern = modrinth::pack_versions(&modrinth.id, &PackFilters {
+            loaders: vec!["fabric".into()], minecraft_versions: vec!["1.21.1".into()], ..Default::default()
+        })?.into_iter().next().context("Missing a public Sodium file")?;
+        let client = CurseForgeClient::from_config()?;
+        let legacy = client.file_archive(Some(6), 229876, 2483393)?;
+        let modern_path = folder.join("modern-renamed.jar");
+        let legacy_path = folder.join("legacy-renamed.jar.disabled");
+        let local_path = folder.join("local-unmatched.jar");
+        std::io::copy(&mut modrinth::download_pack_archive(&modern.archive, &cancelled, |_, _| {})?,
+            &mut fs::File::create(&modern_path)?)?;
+        std::io::copy(&mut curseforge::download_file(&legacy, &cancelled, |_, _| {})?,
+            &mut fs::File::create(&legacy_path)?)?;
+        fs::write(&local_path, b"Unmatched Prism fixture")?;
+        let scan = || crate::instances::resources::scan_resources(folder, ResourceKind::Mods);
+        discover_resource_metadata(ResourceKind::Mods, folder, &scan()?, Some(&client), None, &cancelled)
+            .context("Resource identification cancelled")?;
+        let entries = scan()?;
+        let find = |path: &Path| entries.iter().find(|entry| entry.path == path).context("Missing resource row");
+        let current = find(&modern_path)?.meta.as_ref().context("Modrinth metadata was not found")?;
+        assert_eq!((&current.project_id, &current.version_id), (&modrinth.id, &modern.id));
+        let old = find(&legacy_path)?;
+        assert!(!old.enabled);
+        let old = old.meta.as_ref().context("CurseForge metadata was not found")?;
+        assert_eq!((old.project_id.as_str(), old.version_id.as_str()), ("229876", "2483393"));
+        assert!(old.mc_versions.iter().any(|version| version == "1.12.2"));
+        assert!(find(&local_path)?.meta.is_none());
         Ok(())
     }
 
@@ -6618,6 +6654,58 @@ mod resource_browser_tests {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 !name.starts_with(".prism-stage-") && !name.starts_with(".tmp")
             })
+    }
+
+    #[test]
+    #[ignore = "downloads public resources from Modrinth and the configured CurseForge API into a temporary directory"]
+    fn live_resource_browser_installs_checked_downloads_from_both_providers() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let game_version = "1.21.1";
+        let modrinth_project = modrinth::pack_details("sodium")?;
+        let modrinth_version = modrinth::pack_versions(&modrinth_project.id, &PackFilters {
+            loaders: vec!["fabric".into()], minecraft_versions: vec![game_version.into()],
+            ..Default::default()
+        })?.into_iter().find(|version| version.version_type == "release")
+            .context("No matching Modrinth release")?;
+        let curseforge = CurseForgeClient::from_config()?;
+        let curseforge_project = curseforge.project(447673)?;
+        let curseforge_version = curseforge.project_versions(Some(6), curseforge_project.id, &FlameFilters {
+            loaders: vec!["fabric".into()], minecraft_version: Some(game_version.into()),
+            release_types: vec!["release".into()], ..Default::default()
+        })?.into_iter().find(|version| version.id == 10140842)
+            .context("Missing the public Fabric 1.21.1 Sodium Extra fixture")?;
+        let mods = root.path().join("mods");
+        let items = [
+            (UnifiedProject::from_modrinth(modrinth_project, "mod"), UnifiedVersion::from_modrinth(modrinth_version), true),
+            (UnifiedProject::from_curseforge(curseforge_project), UnifiedVersion::from_curseforge(curseforge_version), false),
+        ].map(|(project, version, enabled)| SelectedDownload {
+            provider: project.provider, project, version, target_folder: mods.clone(), kind: ResourceKind::Mods, enabled,
+        });
+        let (tx, rx) = mpsc::channel();
+        let progress = TaskProgress::noop();
+        spawn_download_batch_with_progress(
+            &Context::default(), &tx, 17, items.to_vec(), game_version.into(), vec!["fabric".into()],
+            false, HashSet::new(), Some(Arc::new(curseforge)), Some(progress),
+        );
+        let event = rx.recv_timeout(Duration::from_secs(90))?;
+        let crate::ui::Event::ResourceBrowser(ResourceBrowserEvent::DownloadFinished(request, result)) = event else {
+            anyhow::bail!("Unexpected resource browser download event");
+        };
+        assert_eq!(request, 17);
+        let report = result?;
+        assert_eq!(report.installed, 2, "{:?}", report.warnings);
+        assert!(report.blocked.is_empty());
+        for item in items {
+            let (filename, expected_id) = (&item.version.filename, &item.version.id);
+            let path = if item.enabled { mods.join(filename) } else { mods.join(format!("{filename}.disabled")) };
+            assert_eq!(fs::metadata(&path)?.len(), item.version.size);
+            if let Some(expected) = &item.version.sha512 {
+                assert_eq!(&hash_file_sha512(&path)?, expected);
+            }
+            let index = fs::read_to_string(mods.join(".index").join(format!("{}.pw.toml", item.project.slug)))?;
+            assert!(index.contains(expected_id));
+        }
+        Ok(())
     }
 
     #[test]

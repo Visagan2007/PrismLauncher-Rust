@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
 
 const META_RESPONSE_LIMIT: u64 = 32 * 1024 * 1024;
-pub const PRISM_META_BASE: &str = "https://meta.prismlauncher.org/v1/";
 
 pub(crate) fn clear_download_cache(root: &Path) -> Result<()> {
     let root = root.canonicalize().context("Open launcher data folder")?;
@@ -120,29 +119,22 @@ pub struct MetaComponent {
 }
 
 pub struct MetaClient {
-    base_url: String,
+    base_url: reqwest::Url,
 }
 
 impl Default for MetaClient {
     fn default() -> Self {
-        let base = crate::build_config::endpoints::meta_base();
-        Self::new(&base)
+        Self { base_url: crate::system::http::download_servers().metadata_base() }
     }
 }
 
 impl MetaClient {
-    pub fn new(base_url: &str) -> Self {
-        Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
-        }
-    }
-
     /// Fetches the loader index (e.g. net.minecraftforge, net.neoforged, net.fabricmc.fabric-loader)
     pub fn fetch_index(&self, uid: &str) -> Result<MetaIndex> {
         validate_segment(uid, "meta uid")?;
-        let url = format!("{}/{}/index.json", self.base_url, uid);
-        let resp = crate::system::http::api_client()?
-            .get(&url)
+        let url = self.base_url.join(&format!("{uid}/index.json"))?;
+        let resp = crate::system::download_servers::metadata_client(&self.base_url)?
+            .get(url.clone())
             .send()
             .with_context(|| format!("Failed to request meta index from {url}"))?;
         if !resp.status().is_success() {
@@ -175,9 +167,9 @@ impl MetaClient {
     pub fn fetch_component_raw(&self, uid: &str, version: &str) -> Result<serde_json::Value> {
         validate_segment(uid, "meta uid")?;
         validate_segment(version, "meta version")?;
-        let url = format!("{}/{}/{}.json", self.base_url, uid, version);
-        let resp = crate::system::http::api_client()?
-            .get(&url)
+        let url = self.base_url.join(&format!("{uid}/{version}.json"))?;
+        let resp = crate::system::download_servers::metadata_client(&self.base_url)?
+            .get(url.clone())
             .send()
             .with_context(|| format!("Failed to fetch component from {url}"))?;
         if !resp.status().is_success() {
@@ -330,7 +322,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_uid_and_version_segments() {
-        let client = MetaClient::new("http://127.0.0.1:1");
+        let client = MetaClient { base_url: reqwest::Url::parse("http://127.0.0.1:1/").unwrap() };
         for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "a?x=1", "a#frag"] {
             let err = client.fetch_index(bad).unwrap_err();
             assert!(
@@ -351,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn default_client_uses_meta_base_env_and_enforces_size_limit() -> Result<()> {
+    fn default_client_uses_configured_meta_server_and_enforces_size_limit() -> Result<()> {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
@@ -370,10 +362,14 @@ mod tests {
                     "",
                 ),
             ];
+            let mut paths = Vec::new();
             for (head, body) in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                paths.push(line.split_whitespace().nth(1).unwrap().to_owned());
+                line.clear();
                 while reader.read_line(&mut line).unwrap() > 0 {
                     if line == "\r\n" || line == "\n" {
                         break;
@@ -382,16 +378,25 @@ mod tests {
                 }
                 let _ = write!(stream, "{head}{body}");
             }
+            paths
         });
 
-        let _env = crate::build_config::tests::EnvVarGuard::set("PRISM_META_URL", &base);
+        let _guard = crate::system::http::test_config_guard();
+        let fallback = "https://env-metadata.example/";
+        let _env = crate::build_config::tests::EnvVarGuard::set("PRISM_META_URL", fallback);
+        crate::system::http::configure(crate::system::http::HttpConfig {
+            download_servers: crate::system::download_servers::DownloadServers::from_settings(&base, "", ""),
+            ..Default::default()
+        });
         let client = MetaClient::default();
         let index = client.fetch_index("net.minecraft")?;
         assert_eq!(index.uid, "net.minecraft");
 
         let oversized = client.fetch_component("net.minecraft", "1.21.1").unwrap_err();
         assert!(format!("{oversized:#}").contains("limit"));
-        worker.join().unwrap();
+        assert_eq!(worker.join().unwrap(), ["/v1/net.minecraft/index.json", "/v1/net.minecraft/1.21.1.json"]);
+        crate::system::http::configure(Default::default());
+        assert_eq!(MetaClient::default().base_url.as_str(), fallback);
         Ok(())
     }
 }

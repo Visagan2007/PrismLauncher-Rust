@@ -58,6 +58,8 @@ mod msa_login_dialog;
 mod new_instance_dialog;
 mod pack_export;
 mod preferences;
+mod legacy_preferences;
+mod instance_path_warning;
 mod profile_setup_dialog;
 mod progress_dialog;
 mod project_item;
@@ -428,6 +430,7 @@ pub struct Launcher {
     #[cfg(all(windows, target_arch = "x86_64"))]
     managed_java_install: ManagedJavaInstall,
     settings_backup: Option<Preferences>,
+    startup_instance_path_warning: Option<String>,
     new_instance_draft: Option<Box<NewForm>>,
     news_articles: Vec<crate::news::NewsItem>,
     news_failed: bool,
@@ -576,6 +579,7 @@ impl Launcher {
             #[cfg(all(windows, target_arch = "x86_64"))]
             managed_java_install: ManagedJavaInstall::default(),
             settings_backup: None,
+            startup_instance_path_warning: None,
             new_instance_draft: None,
             news_articles: Vec::new(),
             news_failed: false,
@@ -1460,13 +1464,10 @@ impl Launcher {
                 demo: true,
             }));
         }
-        let account = self.accounts.iter().find(|account| match profile {
-            Some(profile) => {
-                account.matches_key(profile)
-                    || (!account.username.is_empty() && account.username == profile)
-            }
-            None => account.matches_key(&self.preferences.active_account),
-        });
+        let account = self.accounts.iter()
+            .find(|account| account.matches_key(profile.unwrap_or(&self.preferences.active_account)))
+            .or_else(|| profile.filter(|name| !name.is_empty())
+                .and_then(|name| self.accounts.iter().find(|account| account.username == name)));
         if let Some(profile) = profile
             && account.is_none()
         {
@@ -1705,17 +1706,21 @@ impl Launcher {
             .unwrap_or(preferences.warn_low_memory);
         settings.target = target.or(overrides.target);
         let window = overrides.window.unwrap_or_else(|| preferences.game_window());
-        let bounds = ctx.input(|input| input.viewport().monitor_size);
         settings.window_maximized = window.maximized;
         settings.window_icon = self.artwork.instance_window_icon(&root, &instance.icon)
             .and_then(|icon| image::RgbaImage::from_raw(icon.width, icon.height, icon.rgba));
         let configured_size = (window.width.clamp(1, 16_384), window.height.clamp(1, 16_384));
         settings.window_size = Some(if window.maximized {
-            let fallback = bounds.filter(|size| size.x > 0.0 && size.y > 0.0)
-                .map_or(configured_size, |size| (size.x.round() as u32, size.y.round() as u32));
             #[cfg(windows)]
-            let fallback = crate::system::display::maximized_game_content_size().unwrap_or(fallback);
-            fallback
+            let display_size = crate::system::display::maximized_game_content_size()
+                .or_else(|| Self::egui_monitor_pixels(ctx));
+            #[cfg(not(windows))]
+            let display_size = ctx.input(|input| input.viewport().monitor_size)
+                .filter(|size| size.is_finite() && size.x > 0.0 && size.y > 0.0)
+                .map(|size| (size.x.round() as u32, size.y.round() as u32));
+            display_size.map_or(configured_size, |(width, height)| {
+                (width.clamp(1, 16_384), height.clamp(1, 16_384))
+            })
         } else {
             configured_size
         });
@@ -5608,6 +5613,13 @@ pub(crate) fn restore_main_window(root: &Path) -> egui::ViewportBuilder {
 }
 
 impl Launcher {
+    pub(crate) fn queue_startup_instance_path_check(&mut self) {
+        self.startup_instance_path_warning = instance_path_warning::startup_warning(
+            self.store.instances_dir(),
+            &std::env::temp_dir(),
+        );
+    }
+
     fn capture_main_window(&mut self, ctx: &Context) {
         if self.setup_wizard.is_none() && self.standalone_exit.is_none()
             && ctx.input(|input| input.viewport().inner_rect
@@ -5635,6 +5647,13 @@ impl Launcher {
         self.events(ctx);
         if self.updater.exiting {
             return;
+        }
+        if self.setup_wizard.is_none() && self.dialog.is_none()
+            && let Some(body) = self.startup_instance_path_warning.take()
+        {
+            let spec = MessageBoxSpec::warning("instance-path-warning", "Instance folder", body)
+                .with_buttons([MessageButton::ok()]).with_default("ok");
+            self.open_message_box(spec, MessageContinuation::None);
         }
         if !cfg!(test) {
             self.poll_instance_listing(ctx);

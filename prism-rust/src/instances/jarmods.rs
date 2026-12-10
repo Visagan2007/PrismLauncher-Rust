@@ -181,9 +181,12 @@ pub(crate) fn resolve_jar_mods(instance: &Path, components: &[String]) -> Result
                 "Unsupported main jar in component {uid}"
             );
             let path = jarmods.join(&mj.filename);
-            if is_file(&path) {
-                main_jar = Some(path);
-            }
+            ensure!(
+                is_file(&path),
+                "Replacement Minecraft JAR {} is missing. Restore it or remove the replacement in Edit → Version.",
+                mj.filename
+            );
+            main_jar = Some(path);
         }
         for item in patch.jar_mods {
             ensure!(

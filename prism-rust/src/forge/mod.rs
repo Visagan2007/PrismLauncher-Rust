@@ -23,6 +23,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 use crate::meta::{MetaIndex, MetaRequirement};
+use crate::system::download_servers;
 use crate::system::http::{
     self, DigestKind, DownloadJobOptions, DynamicClientCache, ExpectedHash, TransferError,
 };
@@ -36,7 +37,6 @@ pub(crate) use fml::prepare_legacy_fml_with_progress;
 const METADATA_LIMIT: u64 = 32 * 1024 * 1024;
 const WRAPPER_CLASS: &str = "io.github.zekerzhayard.forgewrapper.installer.Main";
 
-static METADATA_CLIENT: DynamicClientCache = DynamicClientCache::new();
 static WRAPPER_DOWNLOAD_CLIENT: DynamicClientCache = DynamicClientCache::new();
 static LEGACY_DOWNLOAD_CLIENT: DynamicClientCache = DynamicClientCache::new();
 
@@ -211,11 +211,12 @@ pub(crate) fn prepare_forge_with_progress(
         p.set_details("");
         p.set_progress(0, None);
     }
-    let base = meta_base_url()?.join(&format!("{}/", loader.uid()))?;
-    let metadata_client = metadata_client()?;
+    let metadata_base = http::download_servers().metadata_base();
+    let base = metadata_base.join(&format!("{}/", loader.uid()))?;
+    let metadata_client = download_servers::metadata_client(&metadata_base)?;
     let index_url = base.join("index.json")?;
     let component_url = base.join(&format!("{loader_version}.json"))?;
-    let cache = metadata_cache_path(library_root, loader, loader_version)?;
+    let cache = metadata_cache_path(library_root, &metadata_base, loader, loader_version)?;
     let (plan, metadata) = load_plan(
         loader,
         loader_version,
@@ -224,7 +225,7 @@ pub(crate) fn prepare_forge_with_progress(
         cancelled,
         |is_index| {
             let url = if is_index { &index_url } else { &component_url };
-            read_metadata(&metadata_client, url.clone(), cancelled)
+            read_metadata(&metadata_client, &metadata_base, url.clone(), cancelled)
         },
     )?;
     let downloads = match plan.launch {
@@ -321,15 +322,14 @@ fn load_verified_plan<P>(
     Ok((plan, Some(ForgeMetadata { index, component })))
 }
 
-fn metadata_cache_path(root: &Path, loader: ForgeLoader, version: &str) -> Result<PathBuf> {
+fn metadata_cache_path(root: &Path, base: &Url, loader: ForgeLoader, version: &str) -> Result<PathBuf> {
     fs::create_dir_all(root)?;
     let root = root.canonicalize()?;
     ensure!(
         local_directory(&fs::symlink_metadata(&root)?),
         "Invalid Forge cache root directory"
     );
-    let relative = Path::new(".prism-rust")
-        .join("forge-metadata")
+    let relative = download_servers::metadata_cache(Path::new(".prism-rust/forge-metadata"), base)
         .join(loader.uid())
         .join(format!("{version}.bin"));
     checked_destination(&root, &relative)
@@ -843,49 +843,6 @@ fn trusted_https(url: &Url) -> bool {
         && url.fragment().is_none()
 }
 
-fn meta_base_url() -> Result<Url> {
-    let raw = crate::build_config::endpoints::meta_base();
-    let normalized = format!("{}/", raw.trim_end_matches('/'));
-    let url = Url::parse(&normalized).context("Invalid Prism metadata base URL")?;
-    ensure!(
-        meta_base_allowed(&url),
-        "Prism metadata base URL must use HTTPS"
-    );
-    Ok(url)
-}
-
-fn meta_base_allowed(url: &Url) -> bool {
-    let valid_base = url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none();
-    if !valid_base {
-        return false;
-    }
-    if trusted_https(url) {
-        return true;
-    }
-    #[cfg(test)]
-    if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
-        return true;
-    }
-    false
-}
-
-fn metadata_url_allowed(url: &Url) -> bool {
-    let Ok(base) = meta_base_url() else {
-        return false;
-    };
-    url.scheme() == base.scheme()
-        && url.host_str() == base.host_str()
-        && url.port_or_known_default() == base.port_or_known_default()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none()
-        && url.path().starts_with(base.path())
-}
-
 fn artifact_url_allowed(url: &Url) -> bool {
     if !trusted_https(url) {
         return false;
@@ -909,10 +866,6 @@ fn cached_http_client(
     timeout: Duration,
 ) -> Result<Arc<Client>> {
     cache.get_or_init(|| http_client(allowed, timeout))
-}
-
-fn metadata_client() -> Result<Arc<Client>> {
-    cached_http_client(&METADATA_CLIENT, metadata_url_allowed, Duration::from_secs(20))
 }
 
 fn http_client(allowed: fn(&Url) -> bool, timeout: Duration) -> Result<Client> {
@@ -1039,11 +992,12 @@ fn read_maven_sha1(client: &Client, artifact_url: &Url) -> Result<String> {
 
 fn read_metadata(
     client: &Client,
+    base: &Url,
     url: Url,
     cancelled: &AtomicBool,
 ) -> std::result::Result<Vec<u8>, MetadataError> {
     check_cancelled(cancelled).map_err(MetadataError::Rejected)?;
-    if !metadata_url_allowed(&url) {
+    if !download_servers::serves(base, &url) {
         return Err(MetadataError::Rejected(anyhow::anyhow!(
             "Prism loader metadata URL is outside the trusted metadata repository"
         )));
@@ -1556,7 +1510,8 @@ mod tests {
     #[ignore = "Contacts the official Prism metadata host without downloading JARs"]
     fn live_prism_forge_metadata_preparation() -> Result<()> {
         let _env = crate::build_config::EnvVarGuard::remove("PRISM_META_URL");
-        let client = http_client(metadata_url_allowed, Duration::from_secs(20))?;
+        let metadata_base = Url::parse(download_servers::METADATA)?;
+        let client = download_servers::metadata_client(&metadata_base)?;
         let cancelled = AtomicBool::new(false);
         for (loader, version, minecraft) in [
             (ForgeLoader::Forge, "47.2.6", "1.20.1"),
@@ -1564,12 +1519,13 @@ mod tests {
             (ForgeLoader::Forge, "14.23.5.2855", "1.12.2"),
             (ForgeLoader::Forge, "14.23.5.2860", "1.12.2"),
         ] {
-            let base = meta_base_url()?.join(&format!("{}/", loader.uid()))?;
+            let base = metadata_base.join(&format!("{}/", loader.uid()))?;
             let index = base.join("index.json")?;
             let component = base.join(&format!("{version}.json"))?;
             let (plan, _) = load_plan(loader, version, minecraft, None, &cancelled, |is_index| {
                 read_metadata(
                     &client,
+                    &metadata_base,
                     if is_index {
                         index.clone()
                     } else {
@@ -1602,7 +1558,7 @@ mod tests {
         let loader = ForgeLoader::Forge;
         let version = "47.2.6";
         let minecraft = "1.20.1";
-        let cache = metadata_cache_path(directory.path(), loader, version)?;
+        let cache = metadata_cache_path(directory.path(), &Url::parse(download_servers::METADATA)?, loader, version)?;
         let cancelled = AtomicBool::new(false);
         let (index, component) = profiles(
             loader,
@@ -1689,12 +1645,29 @@ mod tests {
     }
 
     #[test]
+    fn mirror_metadata_uses_a_separate_offline_cache() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path_for = |base: &str| {
+            let url = download_servers::normalize(base).context("Parse test server")?;
+            metadata_cache_path(directory.path(), &url, ForgeLoader::Forge, "47.2.6")
+        };
+        let official = path_for(download_servers::METADATA)?;
+        let first = path_for("https://mirror.example/first")?;
+        let second = path_for("https://mirror.example/second/")?;
+        assert!(official.ends_with(".prism-rust/forge-metadata/net.minecraftforge/47.2.6.bin"));
+        assert_ne!(official, first);
+        assert_ne!(first, second);
+        assert_eq!(first, path_for("http://mirror.example/first/")?);
+        Ok(())
+    }
+
+    #[test]
     fn metadata_cache_is_not_used_to_mask_live_rejection() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let loader = ForgeLoader::NeoForge;
         let version = "21.1.180";
         let minecraft = "1.21.1";
-        let cache = metadata_cache_path(directory.path(), loader, version)?;
+        let cache = metadata_cache_path(directory.path(), &Url::parse(download_servers::METADATA)?, loader, version)?;
         let cancelled = AtomicBool::new(false);
         let (index, component) = profiles(
             loader,
@@ -2060,13 +2033,8 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        let base = format!("http://{addr}/v1/");
-        let _env = crate::build_config::tests::EnvVarGuard::set("PRISM_META_URL", &base);
-        let url = Url::parse(&format!("{base}net.minecraftforge/index.json"))?;
-        assert!(
-            metadata_url_allowed(&url),
-            "PRISM_META_URL override must be permitted by metadata_url_allowed"
-        );
+        let base = Url::parse(&format!("http://{addr}/v1/"))?;
+        let url = base.join("net.minecraftforge/index.json")?;
 
         let worker = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -2088,7 +2056,7 @@ mod tests {
         });
 
         let client = crate::system::http::direct_test_client(Duration::from_secs(5));
-        let err = match read_metadata(&client, url, &AtomicBool::new(false)) {
+        let err = match read_metadata(&client, &base, url, &AtomicBool::new(false)) {
             Ok(_) => anyhow::bail!("expected Content-Length rejection"),
             Err(MetadataError::Transport(err) | MetadataError::Rejected(err)) => err,
         };
@@ -2123,7 +2091,7 @@ mod tests {
         }
 
         assert!(
-            metadata_cache_path(&root, ForgeLoader::Forge, "47.2.6").is_err(),
+            metadata_cache_path(&root, &Url::parse(download_servers::METADATA)?, ForgeLoader::Forge, "47.2.6").is_err(),
             "metadata_cache_path must reject symlink/junction directory"
         );
 

@@ -21,6 +21,7 @@ use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
 use crate::forge::PreparedForge;
+use crate::system::download_servers::{self, ASSETS as DEFAULT_RESOURCE_BASE};
 use crate::system::http::{
     self, DigestKind, DownloadJobOptions, DynamicClientCache, ExpectedHash, TransferError,
 };
@@ -32,8 +33,6 @@ use super::models::{
     Logging, MavenCoordinate, MavenLibrary, Platform, Rule, RuleAction,
 };
 use super::{DOWNLOAD_ATTEMPTS, MAVEN_LIBRARY_LIMIT, METADATA_LIMIT, NATIVE_FILE_LIMIT};
-
-const DEFAULT_RESOURCE_BASE: &str = "https://resources.download.minecraft.net/";
 
 pub(super) fn download_client() -> Result<Client> {
     static CLIENT: DynamicClientCache = DynamicClientCache::new();
@@ -512,6 +511,7 @@ fn download_with_retry_limit(
                 dest,
                 cancel,
                 Some(step),
+                None,
             )
         },
     )
@@ -529,11 +529,12 @@ fn stream_verified_to_file(
     destination: &Path,
     cancelled: &AtomicBool,
     step: Option<&TaskStepHandle>,
+    mirror: Option<&Url>,
 ) -> std::result::Result<(), TransferError> {
     if cancelled.load(Ordering::Relaxed) {
         return Err(TransferError::cancelled(Some(url)));
     }
-    if !trusted_download(url) {
+    if !mirror.map_or_else(|| trusted_download(url), |base| download_servers::serves(base, url)) {
         return Err(TransferError::new(
             Some(url),
             format!("Unrecognized Minecraft download URL {url}"),
@@ -1124,6 +1125,7 @@ fn execute_library_transfer(
                 &item.path,
                 cancelled,
                 Some(step),
+                None,
             )?;
             let mut file = File::open(&item.path)
                 .map_err(|err| TransferError::from_anyhow(Some(&item.url), err.into()))?;
@@ -1149,6 +1151,7 @@ fn execute_library_transfer(
                 &item.path,
                 cancelled,
                 Some(step),
+                None,
             )?;
             if let Some(sidecar_path) = sidecar {
                 let _ = fs::write(sidecar_path, hash.as_bytes());
@@ -1550,6 +1553,7 @@ pub(super) fn install_assets_with_progress(
     progress: impl FnMut(usize, usize),
     task_progress: Option<&Arc<TaskProgress>>,
 ) -> Result<Option<PathBuf>> {
+    let servers = http::download_servers();
     install_assets_with_resource_base_and_progress(
         client,
         source,
@@ -1559,7 +1563,7 @@ pub(super) fn install_assets_with_progress(
         workers,
         progress,
         task_progress,
-        DEFAULT_RESOURCE_BASE,
+        servers.assets.as_ref().map_or(DEFAULT_RESOURCE_BASE, Url::as_str),
         http::configured_retry_limit(),
     )
 }
@@ -1604,8 +1608,9 @@ fn install_assets_with_resource_base_and_progress(
         .filter(|object| hashes.insert(&object.hash))
         .collect();
     unique.sort_unstable_by_key(|object| std::cmp::Reverse(object.size));
-    if let Some(p) = task_progress {
-        let base = resource_base.trim_end_matches('/');
+    let base = download_servers::normalize(resource_base).context("Invalid Minecraft asset server")?;
+    let use_mirror = base.as_str() != DEFAULT_RESOURCE_BASE;
+    if task_progress.is_some() || use_mirror {
         let mut pending = Vec::new();
         for object in &unique {
             check_cancelled(cancelled)?;
@@ -1615,25 +1620,25 @@ fn install_assets_with_resource_base_and_progress(
             if has_size(&path, object.size) {
                 continue;
             }
-            let url = Url::parse(&format!("{base}/{prefix}/{}", object.hash))
-                .context("Parse Minecraft asset URL")?;
-            ensure!(
-                trusted_download(&url),
-                "Unrecognized Minecraft download URL {url}"
-            );
+            let url = base.join(&format!("{prefix}/{}", object.hash))?;
             pending.push((url, path, &object.hash, object.size));
         }
         let cached_count = unique.len() - pending.len();
         if !pending.is_empty() {
-            p.set_status(format!(
-                "Getting the asset files from {}...",
-                asset_source_label(resource_base)
-            ));
-            p.set_details("");
-            p.set_progress(0, None);
-            if p.has_started_steps() {
-                p.set_multi_step(true);
+            if let Some(p) = task_progress {
+                p.set_status(format!("Getting the asset files from {}...", asset_source_label(resource_base)));
+                p.set_details("");
+                p.set_progress(0, None);
+                if p.has_started_steps() {
+                    p.set_multi_step(true);
+                }
             }
+            let mirror = use_mirror.then_some(&base);
+            let mirror_client = mirror.map(|base| {
+                let base = base.clone();
+                download_servers::client(http::download_client_builder()?, move |url| download_servers::serves(&base, url))
+            }).transpose()?;
+            let client = mirror_client.as_ref().unwrap_or(client);
             let mut options = DownloadJobOptions::new("Game assets", true);
             options.max_tries = retry_limit;
             options.workers = if workers > 0 {
@@ -1653,7 +1658,7 @@ fn install_assets_with_resource_base_and_progress(
                     let result = http::run_download_job(
                         pending_ref,
                         options,
-                        Some(p),
+                        task_progress,
                         cancelled,
                         |(url, _, _, _)| Some(url.clone()),
                         |(url, path, hash, size), step, cancel| {
@@ -1669,6 +1674,7 @@ fn install_assets_with_resource_base_and_progress(
                                 path,
                                 cancel,
                                 Some(step),
+                                mirror,
                             )?;
                             let done = completed_count
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -2209,11 +2215,11 @@ mod tests {
                     send_bytes(&mut stream, "200 OK", &index_ok_srv);
                 } else if req_line.contains("/index-fail.json") {
                     send_bytes(&mut stream, "200 OK", &index_fail_srv);
-                } else if req_line.contains(&hash1_srv) {
+                } else if req_line.contains(&format!("/asset-mirror/{}/{hash1_srv} ", &hash1_srv[..2])) {
                     send_bytes(&mut stream, "200 OK", asset1);
-                } else if req_line.contains(&hash2_srv) {
+                } else if req_line.contains(&format!("/asset-mirror/{}/{hash2_srv} ", &hash2_srv[..2])) {
                     send_bytes(&mut stream, "200 OK", asset2);
-                } else if req_line.contains(&fail_hash) {
+                } else if req_line.contains(&format!("/asset-mirror/{}/{fail_hash} ", &fail_hash[..2])) {
                     let hit = fail_hits_s.fetch_add(1, Ordering::Relaxed);
                     if hit == 0 {
                         send_bytes(&mut stream, "200 OK", b"invalid hash");
@@ -2227,7 +2233,12 @@ mod tests {
         });
 
         let client = crate::system::http::direct_test_client(Duration::from_secs(5));
-        let base_url = format!("http://{addr}/");
+        let base_url = format!("http://{addr}/asset-mirror/");
+        let _config = http::test_config_guard();
+        http::configure(http::HttpConfig {
+            download_servers: download_servers::DownloadServers::from_settings("", &base_url, ""),
+            ..Default::default()
+        });
 
         // Part A: happy path with 1 cached + 2 missing objects.
         let source_ok = AssetIndexDownload {
@@ -2243,7 +2254,7 @@ mod tests {
         fs::write(&stale_index, vec![b' '; index_ok_json.len()])?;
         let progress_ok = TaskProgress::noop();
         let seen_callbacks = std::sync::Mutex::new(Vec::new());
-        install_assets_with_resource_base_and_progress(
+        install_assets_with_progress(
             &client,
             &source_ok,
             &assets_dir,
@@ -2252,8 +2263,6 @@ mod tests {
             2,
             |done, total| seen_callbacks.lock().unwrap().push((done, total)),
             Some(&progress_ok),
-            &base_url,
-            2,
         )?;
         assert_eq!(fs::read(&stale_index)?, index_ok_json);
         let snap_ok = progress_ok.snapshot();

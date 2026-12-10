@@ -371,6 +371,50 @@ mod tests {
     use crate::instances::{ArchiveKind, resources::write_pw_toml};
 
     #[test]
+    #[ignore = "uses the configured CurseForge API and public CDN to export and reimport a real resource"]
+    fn live_curseforge_export_round_trips_a_public_file_and_override() -> Result<()> {
+        use crate::curseforge::download_file;
+        use crate::instances::{FlameInstallOptions, resources::hash_file_sha512};
+        use std::sync::atomic::AtomicBool;
+
+        let temporary = tempfile::tempdir()?;
+        let store = Store::new(temporary.path().join("launcher"))?;
+        let source = store.create_with_loader(
+            "Source", "", "1.21.1", "default", Some(("net.fabricmc.fabric-loader", "0.18.4")), None,
+        )?;
+        let client = CurseForgeClient::from_config()?;
+        let file = client.file_archive(Some(6), 447673, 10140842)?;
+        let cancel = AtomicBool::new(false);
+        let game = source.game_dir();
+        fs::create_dir_all(game.join("mods"))?;
+        fs::create_dir_all(game.join("config"))?;
+        let local_file = Path::new("mods").join(format!("{}.disabled", file.file_name));
+        std::io::copy(&mut download_file(&file, &cancel, |_, _| {})?, &mut File::create(game.join(&local_file))?)?;
+        let override_file = PathBuf::from("config/export-fixture.txt");
+        fs::write(game.join(&override_file), b"fixture override")?;
+        let destination = temporary.path().join("curseforge.zip");
+        store.export_curseforge(&source, &destination, FlameExportOptions {
+            name: "Export fixture", version: "1.0", author: "Fixture", recommended_ram: None,
+            optional_files: true, included_files: &[local_file.clone(), override_file.clone()],
+        }, Some(&client), &TaskProgress::noop())?;
+
+        let prepared = Store::prepare_flame_pack(&destination)?;
+        let manifest_file = prepared.manifest.files.get(&file.file_id).context("Export did not resolve the public resource")?;
+        assert_eq!(manifest_file.project_id, file.project_id);
+        assert!(!manifest_file.required);
+        let resolved = client.resolve_pack_files(std::slice::from_ref(manifest_file))?;
+        let restored = store.install_flame_pack(prepared, &resolved, FlameInstallOptions {
+            name: None, group: "", icon: "default", managed: None,
+            enabled_optional: &[file.file_id], manual_files: &BTreeMap::new(), skipped_blocked: &[],
+            allow_untrusted: false, cancelled: Some(&cancel), on_progress: None,
+        }, |file| download_file(file, &cancel, |_, _| {}))?;
+        assert_eq!(fs::read(restored.game_dir().join(override_file))?, b"fixture override");
+        assert_eq!(hash_file_sha512(&restored.game_dir().join("mods").join(file.file_name))?,
+            hash_file_sha512(&game.join(local_file))?);
+        Ok(())
+    }
+
+    #[test]
     fn curseforge_export_resolves_fingerprints_and_writes_a_compatible_archive() -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let store = Store::new(temporary.path().join("launcher"))?;
@@ -411,7 +455,7 @@ mod tests {
             reqwest::blocking::Client::builder(),
         )?;
         let server = std::thread::spawn(move || {
-            for endpoint in ["/fingerprints", "/mods"] {
+            for endpoint in ["/fingerprints/432", "/mods"] {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -434,7 +478,7 @@ mod tests {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 let body: Value = serde_json::from_slice(&body).unwrap();
-                let response = if endpoint == "/fingerprints" {
+                let response = if endpoint == "/fingerprints/432" {
                     let hashes = body["fingerprints"].as_array().unwrap();
                     assert_eq!(hashes.len(), 2);
                     assert!(hashes.contains(&json!(1307008579_u32)));

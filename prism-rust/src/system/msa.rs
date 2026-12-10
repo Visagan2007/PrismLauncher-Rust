@@ -772,7 +772,7 @@ impl MsaSkinSyncError {
 
 enum SkinOpError {
     Cancelled,
-    Msg(String),
+    Request(anyhow::Error),
 }
 
 pub fn execute_msa_skin_sync_with_progress(
@@ -879,7 +879,8 @@ pub(crate) fn execute_msa_skin_sync_with_client_and_progress(
         account = refresh_session(&account, "Failed refreshing Microsoft session.")?;
     }
 
-    let run_op = |token: &str| -> Result<(), SkinOpError> {
+    let mut skin_uploaded = false;
+    let mut run_op = |token: &str| -> Result<(), SkinOpError> {
         let base_profile = endpoints::minecraft_profile_url();
         let base_profile = base_profile.trim_end_matches('/');
         match &op {
@@ -888,7 +889,7 @@ pub(crate) fn execute_msa_skin_sync_with_client_and_progress(
                 model,
                 cape_id,
             } => {
-                if let Some(bytes) = png_bytes {
+                if let Some(bytes) = png_bytes.as_ref().filter(|_| !skin_uploaded) {
                     if is_cancelled() {
                         return Err(SkinOpError::Cancelled);
                     }
@@ -915,9 +916,10 @@ pub(crate) fn execute_msa_skin_sync_with_client_and_progress(
                         return Err(if is_cancelled() {
                             SkinOpError::Cancelled
                         } else {
-                            SkinOpError::Msg(format!("{e:#}"))
+                            SkinOpError::Request(e)
                         });
                     }
+                    skin_uploaded = true;
                 }
                 if let Some(cid) = cape_id {
                     if is_cancelled() {
@@ -946,7 +948,7 @@ pub(crate) fn execute_msa_skin_sync_with_client_and_progress(
                         return Err(if is_cancelled() {
                             SkinOpError::Cancelled
                         } else {
-                            SkinOpError::Msg(format!("{e:#}"))
+                            SkinOpError::Request(e)
                         });
                     }
                 }
@@ -974,7 +976,7 @@ pub(crate) fn execute_msa_skin_sync_with_client_and_progress(
                     if is_cancelled() {
                         SkinOpError::Cancelled
                     } else {
-                        SkinOpError::Msg(format!("{e:#}"))
+                        SkinOpError::Request(e)
                     }
                 })
             }
@@ -991,9 +993,11 @@ pub(crate) fn execute_msa_skin_sync_with_client_and_progress(
     match run_op(&token) {
         Ok(()) => {}
         Err(SkinOpError::Cancelled) => return Err(MsaSkinSyncError::canceled()),
-        Err(SkinOpError::Msg(err)) => {
-            if err.contains("401") && client_id.is_some() {
-                account = refresh_session(&account, &err)?;
+        Err(SkinOpError::Request(err)) => {
+            let unauthorized = err.downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status) == Some(reqwest::StatusCode::UNAUTHORIZED);
+            if unauthorized && client_id.is_some() {
+                account = refresh_session(&account, &err.to_string())?;
                 let retry_token = account
                     .yggdrasil_token
                     .as_ref()
@@ -1004,12 +1008,12 @@ pub(crate) fn execute_msa_skin_sync_with_client_and_progress(
                 match run_op(&retry_token) {
                     Ok(()) => {}
                     Err(SkinOpError::Cancelled) => return Err(MsaSkinSyncError::canceled()),
-                    Err(SkinOpError::Msg(retry_err)) => {
-                        return Err(MsaSkinSyncError::from_msg(retry_err));
+                    Err(SkinOpError::Request(retry_err)) => {
+                        return Err(MsaSkinSyncError::from_msg(retry_err.to_string()));
                     }
                 }
             } else {
-                return Err(MsaSkinSyncError::from_msg(err));
+                return Err(MsaSkinSyncError::from_msg(err.to_string()));
             }
         }
     }
@@ -2368,6 +2372,63 @@ mod tests {
         assert!(observed.contains(&"Deleting active skin...".to_owned()), "stages: {observed:?}");
         assert!(observed.contains(&"Refreshing Minecraft profile...".to_owned()), "stages: {observed:?}");
         assert_eq!(prog2.snapshot().status, "Refreshing Minecraft profile...");
+    }
+
+    #[test]
+    fn cape_retry_refreshes_the_token_without_reuploading_the_skin() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let endpoints = [
+            ("PRISM_MSA_TOKEN_URL", format!("{base}/token")),
+            ("PRISM_XBOX_USER_AUTH_URL", format!("{base}/xbox")),
+            ("PRISM_XBOX_XSTS_AUTH_URL", format!("{base}/xsts")),
+            ("PRISM_MC_LAUNCHER_LOGIN_URL", format!("{base}/launcher/login")),
+            ("PRISM_MC_ENTITLEMENTS_URL", format!("{base}/entitlements/license")),
+            ("PRISM_MC_PROFILE_URL", format!("{base}/minecraft/profile")),
+        ];
+        let variables = endpoints.iter().map(|(key, url)| (*key, Some(url.as_str()))).collect::<Vec<_>>();
+        let _environment = EnvVarGuard::set_many(&variables);
+        const UUID: &str = "0123456789abcdef0123456789abcdef";
+        const PROFILE: &str = r#"{"id":"0123456789abcdef0123456789abcdef","name":"Fixture","skins":[],"capes":[]}"#;
+        let server = std::thread::spawn(move || {
+            for (expected, status, body) in [
+                ("POST /minecraft/profile/skins", "200 OK", "{}"),
+                ("PUT /minecraft/profile/capes/active", "401 Unauthorized", "{}"),
+                ("POST /token", "200 OK", r#"{"access_token":"new-ms","refresh_token":"new-refresh","expires_in":3600}"#),
+                ("POST /xbox", "200 OK", r#"{"Token":"user-token","DisplayClaims":{"xui":[{"uhs":"fixture"}]}}"#),
+                ("POST /xsts", "200 OK", r#"{"Token":"xsts-token","DisplayClaims":{"xui":[{"uhs":"fixture"}]}}"#),
+                ("POST /launcher/login", "200 OK", r#"{"access_token":"new-mc","expires_in":86400}"#),
+                ("GET /entitlements/license", "200 OK", r#"{"items":[{"name":"game_minecraft"}]}"#),
+                ("GET /minecraft/profile ", "200 OK", PROFILE),
+                ("PUT /minecraft/profile/capes/active", "200 OK", "{}"),
+                ("GET /minecraft/profile ", "200 OK", PROFILE),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let (request, _, _) = read_http_request(&mut socket);
+                assert!(request.starts_with(expected), "Expected {expected}, got {request}");
+                write_http_response(&mut socket, status, body);
+            }
+        });
+        let root = tempfile::tempdir()?;
+        crate::system::auth::upsert_msa(root.path(), Account {
+            id: "skin-retry-fixture".into(), uuid: UUID.into(), username: "Fixture".into(),
+            account_type: AccountType::Msa, msa_client_id: "fixture-client".into(),
+            msa_token: Some(StoredToken { refresh_token: "old-refresh".into(), ..Default::default() }),
+            yggdrasil_token: Some(StoredToken { token: "old-mc".into(), not_after: i64::MAX / 2, ..Default::default() }),
+            ..Default::default()
+        })?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(64, 64).write_to(&mut png, image::ImageFormat::Png)?;
+        let account = execute_msa_skin_sync_with_client_and_progress(
+            root.path(), Some(&direct_test_client(Duration::from_secs(3))), &HttpConfig::default(),
+            Some("fixture-client"), "skin-retry-fixture", MsaSkinSyncOp::Upload {
+                png_bytes: Some(png.into_inner()), model: crate::skins::model::SkinArmModel::Classic,
+                cape_id: Some("fixture-cape".into()),
+            }, &AtomicBool::new(false), None,
+        ).map_err(|error| anyhow::anyhow!(error.message))?;
+        server.join().expect("skin and cape request sequence");
+        assert_eq!(account.yggdrasil_token.unwrap().token, "new-mc");
+        Ok(())
     }
 
     #[test]

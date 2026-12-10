@@ -320,10 +320,10 @@ impl ShortcutDraft {
         }
         let profile = if self.override_account {
             let acct = accounts.get(self.account_index)?;
-            Some(if acct.username.trim().is_empty() {
-                acct.account_key().to_owned()
-            } else {
+            Some(if acct.account_key().is_empty() {
                 acct.username.clone()
+            } else {
+                acct.account_key().to_owned()
             })
         } else {
             None
@@ -585,12 +585,12 @@ mod tests {
     fn shortcut_joins_the_selected_save_and_overrides_an_offline_profile() {
         let accounts = [
             Account {
-                username: "Other".into(),
+                username: "SharedName".into(),
                 uuid: "01".into(),
                 ..Default::default()
             },
             Account {
-                username: "Preferred".into(),
+                username: "SharedName".into(),
                 uuid: "02".into(),
                 ..Default::default()
             },
@@ -616,7 +616,7 @@ mod tests {
         assert_eq!(ready.name, "Fixture - My World");
         assert_eq!(ready.icon, "custom");
         assert_eq!(ready.target, Some(LaunchTarget::World("my-save".into())));
-        assert_eq!(ready.profile.as_deref(), Some("Preferred"));
+        assert_eq!(ready.profile.as_deref(), Some("02"));
         assert!(draft.request("Fixture", &accounts, false).is_none());
     }
 }

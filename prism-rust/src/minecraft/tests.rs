@@ -51,6 +51,9 @@ fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
     let store = crate::instances::Store::new(root.path().join("profile"))?;
     let game_version = "parity-fixture";
     let instance = store.create("Launch Fixture", "", game_version, "grass")?;
+    let legacy_game_dir = instance.path.join(".minecraft");
+    fs::rename(instance.game_dir(), &legacy_game_dir)?;
+    assert_eq!(instance.checked_game_dir()?, legacy_game_dir);
     let version_dir = store.root.join("versions").join(game_version);
     let indexes = store.root.join("assets/indexes");
     fs::create_dir_all(&version_dir)?;
@@ -488,6 +491,16 @@ fn main() -> std::io::Result<()> {
         let text = io::read_to_string(merged.by_name(entry)?)?;
         assert_eq!(text, expected);
     }
+
+    let replacement_path = super::launch::launch_components(&instance)?.main_jar.unwrap();
+    let missing_path = replacement_path.with_extension("missing");
+    fs::rename(&replacement_path, &missing_path)?;
+    fs::write(&phases, [])?;
+    let error = run(&settings).unwrap_err();
+    assert!(error.to_string().contains("Replacement Minecraft JAR"), "{error:#}");
+    assert_eq!(fs::read_to_string(&phases)?, "pre-load\n");
+    assert!(!instance.path.join("minecraft").exists());
+    fs::rename(missing_path, replacement_path)?;
 
     fs::write(&phases, [])?;
     settings.commands.pre_launch = format!(

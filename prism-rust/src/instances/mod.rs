@@ -738,13 +738,14 @@ impl Store {
         fs::create_dir_all(&root)
             .with_context(|| format!("Create data folder {}", root.display()))?;
         let root = root.canonicalize()?;
-        let settings = root.join("prismlauncher.cfg");
         let rust_instances = read_optional(&root.join("prism-rust.json"))?
             .and_then(|source| serde_json::from_str::<Value>(&source).ok())
             .and_then(|source| source.get("instances_folder").and_then(Value::as_str).map(str::to_owned));
-        let legacy_instances = read_optional(&settings)?
-            .map(|source| Ini::new(&source))
-            .and_then(|settings| settings.get("InstanceDir"));
+        let legacy_instances = if rust_instances.is_none() {
+            ini::read_launcher_config(&root)?.and_then(|settings| settings.get("InstanceDir"))
+        } else {
+            None
+        };
         let instances_relative = rust_instances.as_deref().or(legacy_instances.as_deref())
             .map(str::trim)
             .filter(|path| !path.is_empty())

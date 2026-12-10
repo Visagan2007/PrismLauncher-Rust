@@ -12,19 +12,17 @@ use serde::Deserialize;
 use tempfile::NamedTempFile;
 
 use super::{
-    Artifact, ForgeLoader, Library, artifact_matches, cached_http_client, check_cancelled,
+    Artifact, ForgeLoader, Library, artifact_matches, check_cancelled,
     checked_destination, coordinate_path, digest_stream, ensure_cached_artifact, load_verified_plan,
-    local_directory, meta_base_url, metadata_cache_path, metadata_client, open_regular_file,
+    local_directory, metadata_cache_path, open_regular_file,
     read_metadata, release_digest, request_artifact, stream_cached_artifact_with_step,
     trusted_https, valid_digest, validate_segment, verify_minecraft, verify_profile_digest,
 };
 use crate::meta::MetaRequirement;
-use crate::system::http::{self, DownloadJobOptions, DynamicClientCache};
+use crate::system::download_servers;
+use crate::system::http::{self, DownloadJobOptions};
 use crate::system::progress::TaskProgress;
 
-static FML_DOWNLOAD_CLIENT: DynamicClientCache = DynamicClientCache::new();
-
-const FML_BASE: &str = "https://files.prismlauncher.org/fmllibs/";
 const FORGE_HOST: &str = "maven.minecraftforge.net";
 
 #[derive(Clone, Copy)]
@@ -211,11 +209,14 @@ pub(crate) fn prepare_legacy_fml_with_progress(
     }
     let pinned = pinned_libraries(minecraft)?;
     let loader = ForgeLoader::Forge;
-    let base = meta_base_url()?.join(&format!("{}/", loader.uid()))?;
+    let servers = http::download_servers();
+    let metadata_base = servers.metadata_base();
+    let fml_base = servers.legacy_fml_base();
+    let base = metadata_base.join(&format!("{}/", loader.uid()))?;
     let index_url = base.join("index.json")?;
     let component_url = base.join(&format!("{forge_version}.json"))?;
-    let metadata_client = metadata_client()?;
-    let cache_path = metadata_cache_path(cache_root, loader, forge_version)?;
+    let metadata_client = download_servers::metadata_client(&metadata_base)?;
+    let cache_path = metadata_cache_path(cache_root, &metadata_base, loader, forge_version)?;
     let (plan, metadata) = load_verified_plan(
         loader,
         forge_version,
@@ -224,14 +225,13 @@ pub(crate) fn prepare_legacy_fml_with_progress(
         cancelled,
         |is_index| {
             let url = if is_index { &index_url } else { &component_url };
-            read_metadata(&metadata_client, url.clone(), cancelled)
+            read_metadata(&metadata_client, &metadata_base, url.clone(), cancelled)
         },
-        |index, bytes| Plan::parse(forge_version, minecraft, index, bytes, &pinned),
+        |index, bytes| Plan::parse(forge_version, minecraft, index, bytes, &pinned, &fml_base),
     )?;
-    let downloads = cached_http_client(
-        &FML_DOWNLOAD_CLIENT,
-        artifact_url_allowed,
-        Duration::from_secs(120),
+    let downloads = download_servers::client(
+        http::client_builder(http::configured_timeout().max(Duration::from_secs(120)))?,
+        move |url| artifact_url_allowed(&fml_base, url),
     )?;
     let prepared = match progress {
         Some(p) => plan.materialize_with_progress(cache_root, game_dir, cancelled, &downloads, p)?,
@@ -254,6 +254,7 @@ impl Plan {
         index: &[u8],
         bytes: &[u8],
         pinned: &[PinnedLibrary],
+        fml_base: &Url,
     ) -> Result<Self> {
         verify_profile_digest(
             bytes,
@@ -297,7 +298,7 @@ impl Plan {
         let url = Url::parse(&artifact.url).context("Invalid legacy Forge jar mod URL")?;
         ensure!(
             artifact.path.as_deref().is_none_or(|path| path == relative)
-                && artifact_url_allowed(&url)
+                && forge_jar_url_allowed(&url)
                 && url.host_str() == Some(FORGE_HOST)
                 && url.path().strip_prefix('/') == Some(&relative),
             "Legacy Forge jar mod URL disagrees with its Maven coordinate"
@@ -306,7 +307,6 @@ impl Plan {
             valid_digest(&artifact.sha1, 40) && (1..=16 * 1024 * 1024).contains(&artifact.size),
             "Legacy Forge jar mod has invalid integrity metadata"
         );
-        let fml_base = Url::parse(FML_BASE)?;
         let libraries = pinned
             .iter()
             .map(|library| {
@@ -508,21 +508,8 @@ fn stage_fml_sources(
     Ok(())
 }
 
-fn artifact_url_allowed(url: &Url) -> bool {
-    if !trusted_https(url) {
-        return false;
-    }
-    match url.host_str() {
-        Some("files.prismlauncher.org") => {
-            url.path().strip_prefix("/fmllibs/").is_some_and(|name| {
-                SERIES_14
-                    .iter()
-                    .chain(SERIES_15)
-                    .chain(DEOBFUSCATION)
-                    .any(|library| library.name == name)
-            })
-        }
-        Some(FORGE_HOST) => url
+fn forge_jar_url_allowed(url: &Url) -> bool {
+    trusted_https(url) && url.host_str() == Some(FORGE_HOST) && url
             .path()
             .strip_prefix("/net/minecraftforge/forge/")
             .is_some_and(|path| {
@@ -531,9 +518,14 @@ fn artifact_url_allowed(url: &Url) -> bool {
                 };
                 let name = format!("forge-{version}-universal.zip");
                 validate_segment(version).is_ok() && filename == name
-            }),
-        _ => false,
-    }
+            })
+}
+
+fn artifact_url_allowed(base: &Url, url: &Url) -> bool {
+    forge_jar_url_allowed(url)
+        || (download_servers::serves(base, url) && SERIES_14
+            .iter().chain(SERIES_15).chain(DEOBFUSCATION)
+            .any(|library| url.path().strip_prefix(base.path()) == Some(library.name)))
 }
 
 #[cfg(test)]
@@ -576,6 +568,10 @@ mod tests {
     }
 
     fn plan(profile: &Value) -> Result<Plan> {
+        plan_for_server(profile, &Url::parse(download_servers::LEGACY_FML)?)
+    }
+
+    fn plan_for_server(profile: &Value, base: &Url) -> Result<Plan> {
         let bytes = serde_json::to_vec(profile)?;
         let index = serde_json::to_vec(&json!({
             "formatVersion": 1,
@@ -593,6 +589,7 @@ mod tests {
             &index,
             &bytes,
             &pinned_libraries(MINECRAFT)?,
+            base,
         )?;
         for library in &mut plan.libraries {
             library.size = CONTENT.len() as u64;
@@ -619,6 +616,55 @@ mod tests {
             );
         }
         assert!(pinned_libraries("1.6.1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fml_mirror_routes_only_pinned_library_paths() -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = Url::parse(&format!("http://{}/legacy/files/", listener.local_addr()?))?;
+        let url = base.join(TEST_LIBRARY)?;
+        assert!(artifact_url_allowed(&base, &url));
+        assert!(!artifact_url_allowed(&base, &base.join("../argo-small-3.2.jar")?));
+        assert!(!artifact_url_allowed(&base, &base.join("unverified.jar")?));
+        assert!(!artifact_url_allowed(&base, &base.join("argo-small-3.2.jar?unexpected=1")?));
+
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("minecraft");
+        fs::create_dir(&game)?;
+        let mut plan = plan_for_server(&fixture(), &base)?;
+        plan.libraries.retain(|part| part.url == url);
+        assert_eq!(plan.libraries.len(), 1);
+        let seeded_jar = temp.path().join(&plan.jar_mod.path);
+        fs::create_dir_all(seeded_jar.parent().unwrap())?;
+        fs::write(seeded_jar, CONTENT)?;
+
+        let server = std::thread::spawn(move || -> std::io::Result<String> {
+            let (mut stream, _) = listener.accept()?;
+            let mut request = BufReader::new(&mut stream);
+            let mut request_line = String::new();
+            request.read_line(&mut request_line)?;
+            loop {
+                let mut header = String::new();
+                if request.read_line(&mut header)? == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", CONTENT.len())?;
+            stream.write_all(CONTENT)?;
+            Ok(request_line)
+        });
+        let client = download_servers::client(
+            http::direct_test_client_builder(Duration::from_secs(5)),
+            move |url| artifact_url_allowed(&base, url),
+        )?;
+        let progress = TaskProgress::noop();
+        let prepared = plan.materialize_with_progress(temp.path(), &game, progress.cancelled_flag(), &client, &progress)?;
+        assert_eq!(fs::read(prepared.lib_dir.join(TEST_LIBRARY))?, CONTENT);
+        assert!(server.join().unwrap()?.starts_with(&format!("GET /legacy/files/{TEST_LIBRARY} ")));
         Ok(())
     }
 
@@ -700,7 +746,7 @@ mod tests {
             "http://files.prismlauncher.org/fmllibs/asm-all-4.1.jar",
             "https://maven.minecraftforge.net/net/minecraftforge/forge/1.5.2-forge/installer.jar",
         ] {
-            assert!(!artifact_url_allowed(&Url::parse(url)?));
+            assert!(!artifact_url_allowed(&Url::parse(download_servers::LEGACY_FML)?, &Url::parse(url)?));
         }
         Ok(())
     }

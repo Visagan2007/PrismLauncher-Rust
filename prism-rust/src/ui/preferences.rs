@@ -547,8 +547,11 @@ pub(super) struct Preferences {
     pub(super) legacy_pastebin_url: String,
     #[serde(alias = "UserAskedAboutAutomaticJavaDownload")]
     pub(super) asked_about_automatic_java: bool,
+    #[serde(alias = "MetaURLOverride")]
     pub(super) metadata_server_url: String,
+    #[serde(alias = "ResourceURLOverride", alias = "ResourceURL")]
     pub(super) assets_server_url: String,
+    #[serde(alias = "LegacyFMLLibsURLOverride")]
     pub(super) legacy_fml_libs_url: String,
     pub(super) user_agent: String,
     #[serde(default, alias = "ModrinthToken", skip_serializing_if = "String::is_empty")]
@@ -698,9 +701,9 @@ impl Default for Preferences {
             pastebin_base_url: "https://api.mclo.gs".into(),
             legacy_pastebin_url: String::new(),
             asked_about_automatic_java: false,
-            metadata_server_url: "https://meta.prismlauncher.org/v1/".into(),
-            assets_server_url: "https://resources.download.minecraft.net/".into(),
-            legacy_fml_libs_url: "https://files.prismlauncher.org/fmllibs/".into(),
+            metadata_server_url: String::new(),
+            assets_server_url: String::new(),
+            legacy_fml_libs_url: String::new(),
             user_agent: String::new(),
             modrinth_token: String::new(),
             flame_key_override: String::new(),
@@ -805,7 +808,7 @@ impl Preferences {
     }
 
     pub(super) fn http_config(&self) -> crate::system::http::HttpConfig {
-        crate::system::http::HttpConfig::from_settings(
+        let mut config = crate::system::http::HttpConfig::from_settings(
             &self.proxy_type,
             &self.proxy_addr,
             self.proxy_port,
@@ -814,7 +817,24 @@ impl Preferences {
             self.request_timeout_secs,
         )
         .with_transfer_limits(self.network_retry_limit, self.concurrent_downloads)
-        .with_user_agent(&self.user_agent)
+        .with_user_agent(&self.user_agent);
+        config.download_servers = self.download_servers();
+        config
+    }
+
+    fn download_servers(&self) -> crate::system::download_servers::DownloadServers {
+        crate::system::download_servers::DownloadServers::from_settings(
+            &self.metadata_server_url,
+            &self.assets_server_url,
+            &self.legacy_fml_libs_url,
+        )
+    }
+
+    pub(super) fn normalize_download_servers(&mut self) {
+        let servers = self.download_servers();
+        self.metadata_server_url = servers.metadata.map(String::from).unwrap_or_default();
+        self.assets_server_url = servers.assets.map(String::from).unwrap_or_default();
+        self.legacy_fml_libs_url = servers.legacy_fml.map(String::from).unwrap_or_default();
     }
 }
 
@@ -833,11 +853,21 @@ impl Preferences {
 
     pub(super) fn read(root: &Path) -> Result<Self> {
         let path = Self::file_path(root);
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("Reading launcher settings"),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
+        let (mut saved, exists) = match fs::read(&path) {
+            Ok(bytes) => (serde_json::from_slice(&bytes).context("Reading launcher settings")?, true),
+            Err(error) if error.kind() == ErrorKind::NotFound => (serde_json::Map::new(), false),
+            Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
+        };
+        match super::legacy_preferences::import(root, &mut saved) {
+            Ok(false) if !exists => return Ok(Self::default()),
+            Err(error) if !exists => return Err(error.context("Reading legacy launcher settings")),
+            Err(error) => log::warn!("Unable to read fallback launcher settings: {error:#}"),
+            Ok(_) => {}
         }
+        let mut preferences: Self = serde_json::from_value(serde_json::Value::Object(saved))
+            .context("Reading launcher settings")?;
+        preferences.normalize_download_servers();
+        Ok(preferences)
     }
 
     pub(super) fn write(&self, root: &Path) -> Result<()> {
@@ -1243,3 +1273,23 @@ mod tests {
         assert_eq!(high_cfg.concurrent_downloads, 50);
     }
 }
+    #[test]
+    fn server_overrides_normalize_on_load_and_clear_to_defaults() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        fs::write(Preferences::file_path(directory.path()), r#"{
+            "MetaURLOverride": " http://mirror.example/catalog ",
+            "ResourceURL": "http://[::1]:8080/objects",
+            "LegacyFMLLibsURLOverride": "file:///bad"
+        }"#)?;
+        let mut preferences = Preferences::read(directory.path())?;
+        assert_eq!(preferences.metadata_server_url, "https://mirror.example/catalog/");
+        assert_eq!(preferences.assets_server_url, "http://[::1]:8080/objects/");
+        assert!(preferences.legacy_fml_libs_url.is_empty());
+        assert_eq!(preferences.http_config().download_servers.metadata.unwrap().as_str(), preferences.metadata_server_url);
+        preferences.metadata_server_url.clear();
+        preferences.assets_server_url = "https://resources.download.minecraft.net".into();
+        preferences.normalize_download_servers();
+        preferences.write(directory.path())?;
+        assert_eq!(Preferences::read(directory.path())?.http_config().download_servers, Default::default());
+        Ok(())
+    }

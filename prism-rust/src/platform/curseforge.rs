@@ -751,6 +751,10 @@ impl CurseForgeClient {
                 .client
                 .get(format!("{}/mods/{project_id}/files", self.api_base))
                 .query(&[("index", offset), ("pageSize", page_size)]);
+            let request = match filters.minecraft_version.as_deref() {
+                Some(version) if !version.is_empty() => request.query(&[("gameVersion", version)]),
+                _ => request,
+            };
             let result: DataResponse<Vec<FlameFileMetadata>> =
                 self.request(request, "Load CurseForge project versions")?;
             let count = result.data.len();
@@ -812,7 +816,7 @@ impl CurseForgeClient {
         struct MatchedFile { id: u32, mod_id: u32, file_fingerprint: u32, is_available: bool }
 
         let result: DataResponse<Matches> = self.request(
-            self.client.post(format!("{}/fingerprints", self.api_base))
+            self.client.post(format!("{}/fingerprints/{MINECRAFT_GAME_ID}", self.api_base))
                 .json(&json!({ "fingerprints": fingerprints })),
             "Match CurseForge fingerprints",
         )?;
@@ -1689,8 +1693,8 @@ mod tests {
             "Pack title for 1.21.1 [Release]"
         );
         let requests = requests.join().unwrap();
-        assert_eq!(requests[1].url.query(), Some("index=0&pageSize=50"));
-        assert_eq!(requests[2].url.query(), Some("index=2&pageSize=50"));
+        assert_eq!(requests[1].url.query(), Some("index=0&pageSize=50&gameVersion=1.21.1"));
+        assert_eq!(requests[2].url.query(), Some("index=2&pageSize=50&gameVersion=1.21.1"));
         Ok(())
     }
 
@@ -1899,6 +1903,40 @@ mod tests {
             let icon = pack_icon(url)?;
             assert!(icon.width() > 0 && icon.height() > 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the configured CurseForge API and downloads a public mod into a temporary fixture"]
+    fn live_curseforge_download_resolves_dependencies_fingerprint_and_changelog() -> Result<()> {
+        const SODIUM_EXTRA: u32 = 447673;
+        const SODIUM_EXTRA_FILE: u32 = 10140842;
+        let client = CurseForgeClient::from_config()?;
+        let filters = FlameFilters {
+            loaders: vec!["fabric".into()],
+            minecraft_version: Some("1.21.1".into()),
+            release_types: vec!["Release".into()],
+            ..Default::default()
+        };
+        let versions = client.project_versions(Some(6), SODIUM_EXTRA, &filters)?;
+        let version = versions.iter().find(|version| version.id == SODIUM_EXTRA_FILE)
+            .context("Missing the public Fabric 1.21.1 Sodium Extra fixture")?;
+        assert!(version.loaders.iter().any(|loader| loader.eq_ignore_ascii_case("fabric")));
+        let required: Vec<_> = version.dependencies.iter().filter(|dependency| dependency.kind() == "required")
+            .map(|dependency| dependency.mod_id).collect();
+        let projects = client.projects(&required)?;
+        assert!(projects.values().any(|project| project.slug == "sodium"));
+        assert!(!client.pack_changelog(SODIUM_EXTRA, version.id)?.trim().is_empty());
+
+        let cancelled = AtomicBool::new(false);
+        let mut downloaded = download_file(&version.archive, &cancelled, |_, _| {})?;
+        let fingerprint = file_fingerprint(&mut downloaded, &cancelled)?;
+        assert_eq!(fingerprint, 3_691_677_422);
+        let matches = client.match_fingerprints(&[fingerprint])?;
+        let file = matches.get(&fingerprint).with_context(|| {
+            format!("CurseForge did not identify file {} by fingerprint {fingerprint}", version.id)
+        })?;
+        assert_eq!((file.project_id, file.file_id), (SODIUM_EXTRA, version.id));
         Ok(())
     }
 

@@ -2,6 +2,7 @@ pub mod archive_input;
 pub mod auth;
 pub mod commandline;
 pub mod display;
+pub(crate) mod download_servers;
 #[cfg(all(windows, not(test)))]
 pub(crate) mod efficiency;
 pub(crate) mod filesystem;

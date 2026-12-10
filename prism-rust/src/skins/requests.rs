@@ -395,11 +395,9 @@ fn send_checked_status(
         }
     };
     check_cancelled()?;
-    ensure!(
-        resp.status().is_success(),
-        "{fail_prefix} ({})",
-        resp.status()
-    );
+    let status = resp.status();
+    resp.error_for_status_ref().with_context(|| format!("{fail_prefix} ({status})"))?;
+    ensure!(status.is_success(), "{fail_prefix} ({status})");
     Ok(())
 }
 
@@ -1004,6 +1002,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().to_ascii_lowercase().contains("cancel"), "got {err:#}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "downloads a public Minecraft skin through Mojang profile services"]
+    fn live_public_skin_import_uses_mojang_texture_services() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let capes = root.path().join("capes");
+        let progress = TaskProgress::noop();
+        let skin = lookup_player_skin_with_progress("jeb_", Some(&capes), Some(&progress))?;
+        assert_eq!(skin.profile.name, "jeb_");
+        assert!(skin.profile.skin_url.starts_with("https://textures.minecraft.net/texture/"));
+        let decoded = crate::skins::model::decode_skin_bytes(&skin.skin_png)?;
+        assert_eq!(decoded.dimensions(), (64, 64));
+        if skin.profile.cape_url.is_some() {
+            let cape_id = skin.cape_id.context("Advertised cape was not cached")?;
+            let path = capes.join(format!("{cape_id}.png"));
+            crate::skins::model::load_cape_image(&path)?;
+        }
         Ok(())
     }
 
