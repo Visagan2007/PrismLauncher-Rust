@@ -145,6 +145,7 @@ impl IconLibrary {
         if trash_icon(path) {
             return Ok(());
         }
+        ensure!(!crate::system::desktop_services::is_flatpak(), "The desktop Trash could not accept this icon");
         unlink_icon(path)
     }
 
@@ -220,7 +221,7 @@ fn unlink_icon(path: &Path) -> Result<()> {
 
 fn move_to_trash(path: &Path) -> bool {
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    return trash::delete(path).is_ok();
+    return crate::system::desktop_services::trash(path).is_ok();
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = path;

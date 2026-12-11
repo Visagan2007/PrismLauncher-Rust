@@ -535,6 +535,11 @@ pub fn default_root() -> PathBuf {
     {
         return root;
     }
+    if cfg!(target_os = "linux") && let Some(root) = crate::system::desktop_services::snap_data_root(
+        env::var_os("SNAP").as_deref(), env::var_os("SNAP_USER_COMMON").as_deref(),
+    ) {
+        return root;
+    }
     let home = env::var_os("HOME").map(PathBuf::from);
     let platform_data = if cfg!(target_os = "macos") {
         home.map(|path| path.join("Library/Application Support"))

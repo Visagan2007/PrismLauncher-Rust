@@ -42,6 +42,7 @@ const OAUTH_LOOPBACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MsaFailureKind {
     Offline,
+    ServerUnavailable,
     Disabled,
     FailedSoft,
     FailedHard,
@@ -69,6 +70,10 @@ impl MsaStepError {
             message: message.into(),
             network_error: true,
         }
+    }
+
+    fn server_unavailable(message: impl Into<String>) -> Self {
+        Self { kind: MsaFailureKind::ServerUnavailable, ..Self::offline(message) }
     }
 
     fn disabled(message: impl Into<String>) -> Self {
@@ -458,7 +463,7 @@ pub(crate) fn acquire_msa_token_browser(
             .send()
     })?;
     if status.is_server_error() {
-        return Err(MsaStepError::offline(format!(
+        return Err(MsaStepError::server_unavailable(format!(
             "Microsoft token endpoint returned HTTP {status}."
         )));
     }
@@ -489,7 +494,7 @@ pub(crate) fn acquire_msa_token_device_code(
                 .send()
         })?;
         if dc_status.is_server_error() {
-            return Err(MsaStepError::offline(format!(
+            return Err(MsaStepError::server_unavailable(format!(
                 "Device code request failed with HTTP {dc_status}."
             )));
         }
@@ -658,7 +663,7 @@ pub(crate) fn refresh_msa_token(
             .send()
     })?;
     if status.is_server_error() {
-        return Err(MsaStepError::offline(format!(
+        return Err(MsaStepError::server_unavailable(format!(
             "Failed to refresh token (HTTP {status})."
         )));
     }
@@ -715,6 +720,7 @@ pub struct AuthFlowOutcome {
     pub state: AccountState,
     pub error: Option<String>,
     pub network_error: bool,
+    pub server_unavailable: bool,
 }
 
 pub(crate) fn fetch_profile_and_skin(
@@ -742,6 +748,7 @@ pub struct MsaSkinSyncError {
     pub message: String,
     pub hard_failure: bool,
     pub network_error: bool,
+    pub server_unavailable: bool,
 }
 
 impl MsaSkinSyncError {
@@ -750,6 +757,7 @@ impl MsaSkinSyncError {
             message: "Skin update cancelled.".into(),
             hard_failure: false,
             network_error: false,
+            server_unavailable: false,
         }
     }
 
@@ -758,6 +766,7 @@ impl MsaSkinSyncError {
             message: message.into(),
             hard_failure: false,
             network_error: false,
+            server_unavailable: false,
         }
     }
 
@@ -766,6 +775,7 @@ impl MsaSkinSyncError {
             message: outcome.error.clone().unwrap_or_else(|| fallback.into()),
             hard_failure: outcome.state == AccountState::Expired,
             network_error: outcome.network_error,
+            server_unavailable: outcome.server_unavailable,
         }
     }
 }
@@ -1037,6 +1047,7 @@ pub(crate) fn execute_msa_skin_sync_with_client_and_progress(
         message: e.message,
         hard_failure: e.kind == MsaFailureKind::FailedHard,
         network_error: e.network_error,
+        server_unavailable: e.kind == MsaFailureKind::ServerUnavailable,
     })?;
     crate::system::auth::upsert_msa(root, account).map_err(|e| {
         MsaSkinSyncError::from_msg(format!("Failed saving synced account profile: {e:#}"))
@@ -1072,7 +1083,7 @@ pub(crate) fn fetch_profile_and_skin_with_client(
         return Ok(());
     }
     if is_offline_status(status) {
-        return Err(MsaStepError::offline(format!(
+        return Err(MsaStepError::server_unavailable(format!(
             "Minecraft profile lookup failed with HTTP {status}."
         )));
     }
@@ -1151,6 +1162,7 @@ pub fn execute_auth_flow(
             state: AccountState::Errored,
             error: Some(err.message),
             network_error: err.network_error,
+            server_unavailable: false,
         },
     }
 }
@@ -1222,10 +1234,11 @@ pub(crate) fn execute_auth_flow_with_client(
             state: AccountState::Online,
             error: None,
             network_error: false,
+            server_unavailable: false,
         },
         Err(err) => {
             let state = match err.kind {
-                MsaFailureKind::Offline => AccountState::Offline,
+                MsaFailureKind::Offline | MsaFailureKind::ServerUnavailable => AccountState::Offline,
                 MsaFailureKind::Disabled => AccountState::Disabled,
                 MsaFailureKind::FailedSoft => AccountState::Errored,
                 MsaFailureKind::FailedHard => {
@@ -1254,6 +1267,7 @@ pub(crate) fn execute_auth_flow_with_client(
                 state,
                 error: Some(err.message),
                 network_error: err.network_error,
+                server_unavailable: err.kind == MsaFailureKind::ServerUnavailable,
             }
         }
     }
@@ -1349,7 +1363,7 @@ fn xbox_user_auth(
             .send()
     })?;
     if is_offline_status(status) {
-        return Err(MsaStepError::offline(format!(
+        return Err(MsaStepError::server_unavailable(format!(
             "Xbox Live user authentication failed (HTTP {status})."
         )));
     }
@@ -1423,7 +1437,7 @@ fn xbox_xsts_auth(
         return Err(MsaStepError::soft(format_xsts_xerr(code)));
     }
     if is_offline_status(status) {
-        return Err(MsaStepError::offline(format!(
+        return Err(MsaStepError::server_unavailable(format!(
             "XSTS authentication failed (HTTP {status})."
         )));
     }
@@ -1473,7 +1487,7 @@ fn minecraft_launcher_login(
             .send()
     })?;
     if is_offline_status(status) {
-        return Err(MsaStepError::offline(format!(
+        return Err(MsaStepError::server_unavailable(format!(
             "Minecraft launcher login failed (HTTP {status})."
         )));
     }
@@ -2115,6 +2129,46 @@ mod tests {
         );
         assert!(r_family.error.unwrap().contains("underaged"));
         h.join().unwrap();
+    }
+
+    #[test]
+    fn refresh_distinguishes_authentication_outage_from_transport_failure() {
+        for server_available in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/token", listener.local_addr().unwrap());
+            let _endpoint = EnvVarGuard::set("PRISM_MSA_TOKEN_URL", &url);
+            let server = if server_available {
+                Some(std::thread::spawn(move || {
+                    let (mut connection, _) = listener.accept().unwrap();
+                    let (_, path, _) = read_http_request(&mut connection);
+                    assert_eq!(path, "/token");
+                    write_http_response(&mut connection, "503 Service Unavailable", "temporary outage");
+                }))
+            } else {
+                drop(listener);
+                None
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let outcome = execute_auth_flow_with_client(
+                dir.path(),
+                &direct_test_client(Duration::from_secs(2)),
+                "fixture-client",
+                MsaFlowAction::Refresh(Box::new(Account {
+                    account_type: AccountType::Msa,
+                    msa_client_id: "fixture-client".into(),
+                    msa_token: Some(StoredToken { refresh_token: "fixture-refresh".into(), ..Default::default() }),
+                    ..Default::default()
+                })),
+                &AtomicBool::new(false),
+                |_| {},
+            );
+            if let Some(server) = server {
+                server.join().unwrap();
+            }
+            assert_eq!(outcome.state, AccountState::Offline);
+            assert!(outcome.network_error);
+            assert_eq!(outcome.server_unavailable, server_available);
+        }
     }
 
     #[test]

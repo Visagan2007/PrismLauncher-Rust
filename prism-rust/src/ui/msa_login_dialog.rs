@@ -865,6 +865,7 @@ mod tests {
                 state: AccountState::Errored,
                 error: Some("Browser listener failed to bind".into()),
                 network_error: false,
+                server_unavailable: false,
             },
         );
 
@@ -893,6 +894,7 @@ mod tests {
                 state: AccountState::Errored,
                 error: Some("Browser failed".into()),
                 network_error: false,
+                server_unavailable: false,
             },
         );
         abort_dialog.cancel();
@@ -905,6 +907,7 @@ mod tests {
                 state: AccountState::Offline,
                 error: Some("Device code endpoint unreachable".into()),
                 network_error: true,
+                server_unavailable: false,
             },
         );
         let (res, out) = run_frame(&ctx, &mut dialog, vec![]);
@@ -942,6 +945,7 @@ mod tests {
                 state: AccountState::Online,
                 error: None,
                 network_error: false,
+                server_unavailable: false,
             },
         );
         assert!(!b_cancel.load(Ordering::Relaxed));

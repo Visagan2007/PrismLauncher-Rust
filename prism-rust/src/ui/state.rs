@@ -733,7 +733,6 @@ pub(super) enum Event {
         bool,
     ),
     JavaDiscovered(u64, DiscoveryResult),
-    #[cfg(all(windows, target_arch = "x86_64"))]
     ManagedJavaFinished(u64, Result<crate::java_detector::JavaRuntime>),
     LogUploaded {
         instance_id: String,
@@ -787,7 +786,8 @@ pub(super) enum Event {
         outcome: crate::system::msa::AuthFlowOutcome,
     },
     AccountRefreshFinished {
-        key: String,
+        original: Box<auth::Account>,
+        request: Arc<AtomicBool>,
         outcome: crate::system::msa::AuthFlowOutcome,
     },
     ProfileNameChecked {
@@ -841,9 +841,18 @@ pub(super) struct InlineRename {
 pub(super) struct OfflineLaunchDraft {
     pub(super) instance: Instance,
     pub(super) target: Option<LaunchTarget>,
+    pub(super) account_key: String,
+    pub(super) reason: OfflineLaunchReason,
     pub(super) name: String,
     pub(super) allow_invalid: bool,
     pub(super) focus: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum OfflineLaunchReason {
+    Explicit,
+    ConnectionLost,
+    AuthenticationUnavailable,
 }
 
 #[derive(Clone)]
@@ -862,7 +871,7 @@ pub(super) enum LaunchSessionMode {
 }
 
 pub(super) enum ResolvedLaunchAccount {
-    Stored { uuid: String },
+    Stored { uuid: String, offline_name: Option<String> },
     Temporary { session: Box<crate::minecraft::Session>, demo: bool },
 }
 
@@ -910,6 +919,7 @@ pub(super) struct AccountRuntimeState {
     pub(super) state: auth::AccountState,
     pub(super) error: Option<String>,
     pub(super) network_error: bool,
+    pub(super) server_unavailable: bool,
     pub(super) validity: auth::Validity,
     pub(super) in_use: bool,
 }
@@ -1027,9 +1037,15 @@ impl AccountRefreshScheduler {
     }
 
     pub(super) fn claim_active(&mut self, key: &str, cancel: Arc<AtomicBool>) {
+        debug_assert!(self.active.as_deref().is_none_or(|active| active == key));
         self.queue.retain(|(existing, _)| existing != key);
         self.active = Some(key.to_owned());
         self.active_cancel = Some(cancel);
+    }
+
+    pub(super) fn owns_request(&self, key: &str, request: &Arc<AtomicBool>) -> bool {
+        self.active.as_deref() == Some(key)
+            && self.active_cancel.as_ref().is_some_and(|active| Arc::ptr_eq(active, request))
     }
 
     pub(super) fn cancel_active(&self, key: &str) {

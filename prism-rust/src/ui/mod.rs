@@ -95,7 +95,6 @@ pub(in crate::ui) use icon_picker::{IconEntry, IconPicker, IconPickerAction};
 pub(in crate::ui) use icon_theme::IconTheme;
 pub(in crate::ui) use instance_editor::*;
 pub(in crate::ui) use java_discovery::{DiscoveryResult, JavaDiscovery};
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub(in crate::ui) use java_discovery::ManagedJavaInstall;
 pub(in crate::ui) use managed_pack::{ManagedPackEditor, ManagedPackEvent};
 pub(in crate::ui) use message_box::*;
@@ -240,6 +239,13 @@ struct ActiveLaunchSession {
     minimized_by_launch: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GameWindowState {
+    Visible,
+    MinimizedByClose,
+    Closing,
+}
+
 const BUG_REPORT_LINK: (&str, &str) = (
     "PRISM_BUG_TRACKER_URL", "https://github.com/PrismLauncher/PrismLauncher/issues",
 );
@@ -359,6 +365,7 @@ pub struct Launcher {
     queued_imports: VecDeque<ArchiveInput>,
     setup_wizard: Option<SetupWizardState>,
     standalone_exit: Option<Arc<std::sync::atomic::AtomicI32>>,
+    game_window_state: GameWindowState,
     pending_startup_launch: Option<commandline::LaunchIntent>,
     pending_instance_editor: Option<String>,
     version_error: Option<String>,
@@ -431,12 +438,13 @@ pub struct Launcher {
     curseforge_key_check: Request<()>,
     pub(in crate::ui) pending_settings_modal: Option<SettingsMessageModal>,
     java_discovery: JavaDiscovery,
-    #[cfg(all(windows, target_arch = "x86_64"))]
     managed_java_install: ManagedJavaInstall,
     settings_backup: Option<Preferences>,
     startup_instance_path_warning: Option<String>,
     #[cfg(target_os = "macos")]
     pub(crate) folder_access: folder_access::FolderAccess,
+    #[cfg(target_os = "macos")]
+    mac_open_events: Option<crate::system::macos_open::MacOpenEvents>,
     new_instance_draft: Option<Box<NewForm>>,
     news_articles: Vec<crate::news::NewsItem>,
     news_failed: bool,
@@ -510,6 +518,7 @@ impl Launcher {
             queued_imports: VecDeque::new(),
             setup_wizard: None,
             standalone_exit: None,
+            game_window_state: GameWindowState::Visible,
             pending_startup_launch: None,
             pending_instance_editor: None,
             version_error: None,
@@ -582,12 +591,13 @@ impl Launcher {
             curseforge_key_check: Request::Idle,
             pending_settings_modal: None,
             java_discovery: JavaDiscovery::default(),
-            #[cfg(all(windows, target_arch = "x86_64"))]
             managed_java_install: ManagedJavaInstall::default(),
             settings_backup: None,
             startup_instance_path_warning: None,
             #[cfg(target_os = "macos")]
             folder_access: folder_access::FolderAccess::default(),
+            #[cfg(target_os = "macos")]
+            mac_open_events: None,
             new_instance_draft: None,
             news_articles: Vec::new(),
             news_failed: false,
@@ -1219,6 +1229,7 @@ impl Launcher {
                             },
                             error: None,
                             network_error: false,
+                            server_unavailable: false,
                             validity: account.validity,
                             in_use: false,
                         });
@@ -1298,7 +1309,6 @@ impl Launcher {
     }
 
     fn clear_editor_state(&mut self) {
-        #[cfg(all(windows, target_arch = "x86_64"))]
         if self.editor_page_state.settings_page.java_downloader_open {
             self.managed_java_install.close();
         }
@@ -1356,7 +1366,6 @@ impl Launcher {
         self.curseforge_key_check = Request::Idle;
         self.pending_settings_modal = None;
         self.java_discovery = JavaDiscovery::default();
-        #[cfg(all(windows, target_arch = "x86_64"))]
         self.managed_java_install.close();
     }
 
@@ -1434,9 +1443,10 @@ impl Launcher {
         self.launch_with_mode(ctx, instance, None, None, LaunchSessionMode::Offline(None));
     }
 
-    fn launch_demo(&mut self, instance: Instance) {
+    fn launch_demo(&mut self, instance: Instance, target: Option<LaunchTarget>) {
         if self.launcher_cancel.is_none() && minecraft::supports_demo(&instance.version) {
             self.dialog = Some(Dialog::Demo(instance, DemoNameDraft {
+                target,
                 name: if self.preferences.last_offline_player_name.trim().is_empty() {
                     "Player".into()
                 } else {
@@ -1447,7 +1457,7 @@ impl Launcher {
         }
     }
 
-    fn offer_launch_demo(&mut self, instance: Instance) {
+    fn offer_launch_demo(&mut self, instance: Instance, target: Option<LaunchTarget>) {
         if minecraft::supports_demo(&instance.version) {
             let spec = MessageBoxSpec::information(
                 "launch-without-account",
@@ -1456,7 +1466,7 @@ impl Launcher {
             )
             .with_buttons([MessageButton::yes(), MessageButton::no()])
             .with_default("no");
-            self.open_message_box(spec, MessageContinuation::OfferDemoLaunch(instance));
+            self.open_message_box(spec, MessageContinuation::OfferDemoLaunch(instance, target));
         } else {
             self.resume_edit_instance();
         }
@@ -1498,6 +1508,12 @@ impl Launcher {
             }
             let trimmed = raw_name.trim();
             if !trimmed.is_empty() {
+                if let Some(account) = account.filter(|a| a.account_type == auth::AccountType::Msa) {
+                    return Ok(Some(ResolvedLaunchAccount::Stored {
+                        uuid: account.account_key().to_owned(),
+                        offline_name: Some(trimmed.to_owned()),
+                    }));
+                }
                 return Ok(Some(ResolvedLaunchAccount::Temporary {
                     session: Box::new(auth::offline_session(trimmed)),
                     demo: false,
@@ -1506,6 +1522,7 @@ impl Launcher {
         }
         Ok(account.map(|account| ResolvedLaunchAccount::Stored {
             uuid: account.account_key().to_owned(),
+            offline_name: None,
         }))
     }
 
@@ -1546,7 +1563,8 @@ impl Launcher {
             self.flash = "This instance is still downloading files.".into();
             return;
         }
-        if self.launcher_cancel.is_some() || self.updater.download.is_some()
+        if self.launcher_cancel.is_some() || self.launch_refresh_wait.is_some()
+            || self.updater.download.is_some()
             || self.updater.exiting || !self.save_edit_page_settings()
         {
             return;
@@ -1629,7 +1647,7 @@ impl Launcher {
             }
         };
         let offline = matches!(mode, LaunchSessionMode::Offline(_))
-            || matches!(&resolved, ResolvedLaunchAccount::Stored { uuid }
+            || matches!(&resolved, ResolvedLaunchAccount::Stored { uuid, .. }
                 if self.accounts.iter().any(|account| account.matches_key(uuid) && account.account_type == auth::AccountType::Offline));
         if offline && !self.has_minecraft_owner() {
             let spec = MessageBoxSpec::information(
@@ -1642,7 +1660,7 @@ impl Launcher {
             self.open_message_box(spec, MessageContinuation::OpenAccounts);
             return;
         }
-        if let ResolvedLaunchAccount::Stored { uuid: ref key } = resolved
+        if let ResolvedLaunchAccount::Stored { uuid: ref key, .. } = resolved
             && !self.check_msa_launch_preflight(ctx, &instance, target.clone(), key, &mode)
         {
             return;
@@ -1816,7 +1834,7 @@ impl Launcher {
         self.launcher_cancel = Some(cancelled.clone());
         self.active_launch_progress_instance = Some(instance.id.clone());
         let claimed_key = match &resolved {
-            ResolvedLaunchAccount::Stored { uuid } => Some(uuid.clone()),
+            ResolvedLaunchAccount::Stored { uuid, .. } => Some(uuid.clone()),
             ResolvedLaunchAccount::Temporary { .. } => None,
         };
         if let Some(ref key) = claimed_key {
@@ -1858,7 +1876,10 @@ impl Launcher {
                         }
                         Ok(*session)
                     }
-                    ResolvedLaunchAccount::Stored { uuid } => auth::session(&root, &uuid),
+                    ResolvedLaunchAccount::Stored { uuid, offline_name: Some(name) } => {
+                        auth::offline_account_session(&root, &uuid, &name)
+                    }
+                    ResolvedLaunchAccount::Stored { uuid, offline_name: None } => auth::session(&root, &uuid),
                 };
                 match session {
                     Ok(session) => minecraft::launch_with_progress(
@@ -2199,7 +2220,6 @@ impl Launcher {
                     self.receive_wizard_java_probe(id, result, is_32bit);
                 }
                 Event::JavaDiscovered(id, result) => self.java_discovery.finish(id, result),
-                #[cfg(all(windows, target_arch = "x86_64"))]
                 Event::ManagedJavaFinished(id, result) => {
                     if !self.managed_java_install.is_active_job(id) {
                         continue;
@@ -2374,6 +2394,7 @@ impl Launcher {
                                         state: auth::AccountState::Online,
                                         error: None,
                                         network_error: false,
+                                        server_unavailable: false,
                                         validity: saved.validity,
                                         in_use,
                                     },
@@ -2408,6 +2429,7 @@ impl Launcher {
                                                 state: auth::AccountState::Expired,
                                                 error: Some(err.message.clone()),
                                                 network_error: err.network_error,
+                                                server_unavailable: err.server_unavailable,
                                                 validity: auth::Validity::None,
                                                 in_use,
                                             },
@@ -2429,6 +2451,7 @@ impl Launcher {
                                                 state: st,
                                                 error: Some(err.message.clone()),
                                                 network_error: err.network_error,
+                                                server_unavailable: err.server_unavailable,
                                                 validity,
                                                 in_use,
                                             },
@@ -2536,9 +2559,12 @@ impl Launcher {
                     }
                     ctx.request_repaint();
                 }
-                Event::AccountRefreshFinished { key, outcome } => {
-                    self.account_refresh.on_finished(&key, Instant::now());
-                    self.apply_account_refresh_outcome(ctx, &key, outcome);
+                Event::AccountRefreshFinished { original, request, outcome } => {
+                    let key = original.account_key();
+                    if self.account_refresh.owns_request(key, &request) {
+                        self.account_refresh.on_finished(key, Instant::now());
+                        self.apply_account_refresh_outcome(ctx, &original, outcome);
+                    }
                     ctx.request_repaint();
                 }
                 Event::ProfileNameChecked {
@@ -2571,6 +2597,7 @@ impl Launcher {
                                         state: auth::AccountState::Online,
                                         error: None,
                                         network_error: false,
+                                        server_unavailable: false,
                                         validity: saved.validity,
                                         in_use: false,
                                     },
@@ -2719,6 +2746,9 @@ impl Launcher {
                         && next_instance.id == instance
                         && same_profile
                     {
+                        if self.game_window_state == GameWindowState::MinimizedByClose {
+                            self.reveal_main_window(ctx);
+                        }
                         if active.as_ref().is_some_and(|s| s.minimized_by_launch) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -2730,6 +2760,9 @@ impl Launcher {
                     let should_quit = !failed
                         && !cancelled
                         && active.as_ref().is_some_and(|s| s.quit_after_game_stop);
+                    if failed && self.game_window_state == GameWindowState::MinimizedByClose {
+                        self.reveal_main_window(ctx);
+                    }
                     if !should_quit && active.as_ref().is_some_and(|s| s.minimized_by_launch) {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -2762,7 +2795,8 @@ impl Launcher {
                     }
                     if let Some(status) = &self.standalone_exit {
                         status.store(i32::from(failed || cancelled), Ordering::Relaxed);
-                    } else if should_quit {
+                    } else if should_quit || self.game_window_state == GameWindowState::MinimizedByClose {
+                        self.game_window_state = GameWindowState::Closing;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
@@ -4412,7 +4446,7 @@ impl Launcher {
         if ui.add_enabled_ui(minecraft::supports_demo(&instance.version), |ui| {
             self.menu_item_with_shortcut(ui, false, "Launch Demo", "Ctrl+Alt+O").clicked()
         }).inner {
-            self.launch_demo(instance.clone());
+            self.launch_demo(instance.clone(), None);
             ui.close_menu();
         }
 
@@ -5224,6 +5258,10 @@ impl Launcher {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
         }
+        if self.game_window_state == GameWindowState::MinimizedByClose {
+            self.game_window_state = GameWindowState::Visible;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
@@ -5287,13 +5325,52 @@ impl Launcher {
         self.local_peer = Some(peer);
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn attach_mac_open_events(
+        &mut self, events: crate::system::macos_open::MacOpenEvents, ctx: &Context,
+    ) {
+        events.wake(ctx);
+        self.mac_open_events = Some(events);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn process_mac_open_events(&mut self, ctx: &Context) {
+        while let Some(request) = self.mac_open_events.as_ref().and_then(|events| events.try_recv()) {
+            self.handle_desktop_open(ctx, request);
+        }
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn handle_desktop_open(&mut self, ctx: &Context, request: crate::system::desktop_open::DesktopOpen) {
+        use crate::system::desktop_open::DesktopOpen;
+
+        self.reveal_main_window(ctx);
+        if let DesktopOpen::Import(items) = request {
+            let mut imports = Vec::new();
+            let mut error = None;
+            for item in items {
+                match ArchiveInput::parse(item) {
+                    Ok(input) => imports.push(input),
+                    Err(reason) if error.is_none() => error = Some(reason),
+                    Err(_) => {}
+                }
+            }
+            self.queue_imports(imports);
+            if let Some(error) = error {
+                self.show_error(error.context("Open instance archive"));
+            }
+        }
+    }
+
     fn process_forwarded_startup(&mut self, ctx: &Context) {
         while let Some(request) = self.local_peer.as_ref().and_then(LocalPeer::try_recv) {
             let result = (|| {
                 let mut command = commandline::parse(request.argv().iter().cloned())?;
                 ensure!(command.action == StartupAction::Run, "Invalid forwarded startup action");
                 if let Some(launch) = &mut command.launch {
-                    if self.launcher_cancel.is_some() || self.updater.download.is_some() || self.updater.exiting {
+                    if self.launcher_cancel.is_some() || self.launch_refresh_wait.is_some()
+                        || self.updater.download.is_some() || self.updater.exiting
+                    {
                         return Ok(1);
                     }
                     let id = self.resolve_startup_instance(&launch.instance_id)?.id.clone();
@@ -5448,7 +5525,7 @@ impl Launcher {
                         if id == "launch-offline" {
                             self.launch_offline(ctx, instance);
                         } else if minecraft::supports_demo(&instance.version) {
-                            self.launch_demo(instance);
+                            self.launch_demo(instance, None);
                         }
                     }
                     None
@@ -5728,8 +5805,15 @@ impl Launcher {
         if self.updater.exiting {
             return;
         }
+        if self.game_window_state == GameWindowState::MinimizedByClose
+            && ctx.input(|input| input.viewport().minimized == Some(false) && input.focused)
+        {
+            self.game_window_state = GameWindowState::Visible;
+        }
         self.sync_os_adaptive_theme(ctx);
         self.sync_default_window_size(ctx);
+        #[cfg(target_os = "macos")]
+        self.process_mac_open_events(ctx);
         self.process_forwarded_startup(ctx);
         self.events(ctx);
         if self.updater.exiting {
@@ -6239,6 +6323,7 @@ impl Launcher {
         match auth::upsert_msa(&self.store.root, account) {
             Ok(saved) => {
                 let saved_key = saved.account_key().to_owned();
+                self.account_refresh.discard(&saved_key);
                 let mut replaced_default = false;
                 if let Some((_, _, ref failed_key)) = reauth_launch
                     && !saved.matches_key(failed_key)
@@ -6265,6 +6350,7 @@ impl Launcher {
                         state: auth::AccountState::Online,
                         error: None,
                         network_error: false,
+                        server_unavailable: false,
                         validity: saved.validity,
                         in_use: false,
                     },
@@ -6334,8 +6420,12 @@ impl Launcher {
             return true;
         }
         if let LaunchSessionMode::Offline(ref offline_arg) = *mode {
+            if !account.owns_minecraft() {
+                self.offer_no_entitlement_demo(instance.clone(), target);
+                return false;
+            }
             if offline_arg.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                self.open_choose_offline_name(instance.clone(), target, &account);
+                self.open_choose_offline_name(instance.clone(), target, &account, OfflineLaunchReason::Explicit);
                 return false;
             }
             return true;
@@ -6353,29 +6443,28 @@ impl Launcher {
         let mut check = account.clone();
         check.validity = runtime.validity;
 
-        if runtime.state == auth::AccountState::Working
+        if matches!(runtime.state, auth::AccountState::Working | auth::AccountState::Offline)
             || check.should_refresh(now_unix, runtime.in_use)
         {
-            if let Some(client_id) = crate::build_config::msa_client_id(Some(
+            if crate::build_config::msa_client_id(Some(
                 &self.preferences.msa_client_id_override,
-            )) {
+            )).is_some() {
                 let progress =
                     self.begin_active_progress(ctx, "Please wait...", "Refreshing Account...");
                 progress.set_abortable(true, true);
+                progress.set_abort_label("Skip");
                 let cancel = progress.cancelled_arc();
-                if runtime.state != auth::AccountState::Working {
-                    self.spawn_account_refresh(ctx, account.clone(), client_id, cancel.clone());
-                }
                 self.launch_refresh_wait = Some(PendingRefreshLaunch {
                     account_key: account.account_key().to_owned(),
                     instance: instance.clone(),
                     target,
                     cancel,
                 });
+                self.pump_account_refresh(ctx);
                 return false;
             }
             if runtime.state == auth::AccountState::Offline {
-                self.open_choose_offline_name(instance.clone(), target, &account);
+                self.open_choose_offline_name(instance.clone(), target, &account, Self::offline_launch_reason(&runtime));
                 return false;
             }
             self.account_states.insert(
@@ -6386,6 +6475,7 @@ impl Launcher {
                         "No Microsoft Authentication Client ID is configured.".to_owned(),
                     ),
                     network_error: false,
+                    server_unavailable: false,
                     validity: auth::Validity::None,
                     in_use: runtime.in_use,
                 },
@@ -6424,7 +6514,7 @@ impl Launcher {
                 });
         match runtime.state {
             auth::AccountState::Offline => {
-                self.open_choose_offline_name(instance, target, account);
+                self.open_choose_offline_name(instance, target, account, Self::offline_launch_reason(runtime));
                 false
             }
             auth::AccountState::Expired
@@ -6474,22 +6564,7 @@ impl Launcher {
             }
             auth::AccountState::Online | auth::AccountState::Working => {
                 if !account.owns_minecraft() {
-                    if minecraft::supports_demo(&instance.version) {
-                        let spec = MessageBoxSpec::information(
-                            "msa-demo-offer",
-                            "Minecraft Not Owned",
-                            "This Microsoft account does not own Minecraft: Java Edition.\n\nWould you like to launch in Demo mode instead?",
-                        )
-                        .with_buttons([MessageButton::yes(), MessageButton::no()])
-                        .with_default("yes");
-                        self.open_message_box(spec, MessageContinuation::OfferDemoLaunch(instance));
-                    } else {
-                        self.show_error_box(
-                            "Minecraft Not Owned",
-                            MessageBoxIcon::Information,
-                            "This Microsoft account does not own Minecraft: Java Edition, and this version does not support Demo mode.",
-                        );
-                    }
+                    self.offer_no_entitlement_demo(instance, target);
                     false
                 } else if !account.has_profile() {
                     self.dialog = Some(Dialog::ProfileSetup(Box::new(
@@ -6506,22 +6581,55 @@ impl Launcher {
         }
     }
 
+    fn offer_no_entitlement_demo(&mut self, instance: Instance, target: Option<LaunchTarget>) {
+        if minecraft::supports_demo(&instance.version) {
+            let spec = MessageBoxSpec::warning(
+                "msa-demo-offer",
+                "Play demo?",
+                "This account does not own Minecraft.\nYou need to purchase the game first to play the full version.\n\nDo you want to play the demo?",
+            )
+            .with_buttons([
+                MessageButton { label: "Play Demo".into(), ..MessageButton::yes() },
+                MessageButton::cancel(),
+            ])
+            .with_default("cancel");
+            self.open_message_box(spec, MessageContinuation::OfferDemoLaunch(instance, target));
+        } else {
+            self.show_error_box(
+                "Minecraft Not Owned",
+                MessageBoxIcon::Information,
+                "This Microsoft account does not own Minecraft: Java Edition, and this version does not support Demo mode.",
+            );
+        }
+    }
+
+    fn offline_launch_reason(runtime: &AccountRuntimeState) -> OfflineLaunchReason {
+        if runtime.server_unavailable {
+            OfflineLaunchReason::AuthenticationUnavailable
+        } else {
+            OfflineLaunchReason::ConnectionLost
+        }
+    }
+
     fn open_choose_offline_name(
         &mut self,
         instance: Instance,
         target: Option<LaunchTarget>,
         account: &Account,
+        reason: OfflineLaunchReason,
     ) {
-        let name = if !account.username.trim().is_empty() {
-            account.username.clone()
-        } else if !self.preferences.last_offline_player_name.trim().is_empty() {
+        let name = if !self.preferences.last_offline_player_name.trim().is_empty() {
             self.preferences.last_offline_player_name.clone()
+        } else if !account.username.trim().is_empty() {
+            account.username.clone()
         } else {
             "Player".into()
         };
         self.dialog = Some(Dialog::ChooseOfflineName(Box::new(OfflineLaunchDraft {
             instance,
             target,
+            account_key: account.account_key().to_owned(),
+            reason,
             name,
             allow_invalid: false,
             focus: true,
@@ -6529,6 +6637,21 @@ impl Launcher {
     }
 
     fn pump_account_refresh(&mut self, ctx: &Context) {
+        if let Some(wait) = &self.launch_refresh_wait {
+            if self.account_refresh.active.is_some() || wait.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let account = self.accounts.iter().find(|a| a.matches_key(&wait.account_key)).cloned();
+            let client_id = crate::build_config::msa_client_id(Some(&self.preferences.msa_client_id_override));
+            if let (Some(account), Some(client_id)) = (account, client_id) {
+                self.spawn_account_refresh(ctx, account, client_id, wait.cancel.clone());
+            } else {
+                self.launch_refresh_wait = None;
+                self.clear_active_progress();
+                self.show_error(anyhow::anyhow!("The account or Microsoft client ID is no longer available for launch."));
+            }
+            return;
+        }
         let now = Instant::now();
         let now_unix = Self::now_unix_secs();
         self.account_refresh.tick_hourly(
@@ -6578,15 +6701,16 @@ impl Launcher {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
+            let original = Box::new(account);
             let outcome = crate::system::msa::execute_auth_flow(
                 &root,
                 &http,
                 &client_id,
-                crate::system::msa::MsaFlowAction::Refresh(Box::new(account)),
+                crate::system::msa::MsaFlowAction::Refresh(original.clone()),
                 &cancel,
                 |_| {},
             );
-            let _ = tx.send(Event::AccountRefreshFinished { key, outcome });
+            let _ = tx.send(Event::AccountRefreshFinished { original, request: cancel, outcome });
             ctx.request_repaint();
         });
     }
@@ -6594,87 +6718,56 @@ impl Launcher {
     fn apply_account_refresh_outcome(
         &mut self,
         ctx: &Context,
-        key: &str,
+        original: &Account,
         outcome: crate::system::msa::AuthFlowOutcome,
     ) {
-        if !self.accounts.iter().any(|a| a.matches_key(key)) {
-            if self
-                .launch_refresh_wait
-                .as_ref()
-                .is_some_and(|wait| wait.account_key == key)
-            {
-                self.launch_refresh_wait = None;
+        let key = original.account_key();
+        let write = auth::save_msa_refresh_result(&self.store.root, original, &outcome.account, outcome.state);
+        if !matches!(write, Ok(true)) {
+            self.load_accounts();
+            if let Some(state) = self.account_states.get_mut(key) {
+                state.state = auth::AccountState::Unchecked;
+                state.error = None;
+                state.network_error = false;
+                state.server_unavailable = false;
+                state.validity = self.accounts.iter().find(|a| a.matches_key(key))
+                    .map_or(auth::Validity::None, |account| account.validity);
+            }
+            let wait = self.launch_refresh_wait.take_if(|wait| wait.account_key == key);
+            if wait.is_some() {
                 self.clear_active_progress();
+            }
+            match write {
+                Ok(_) => {
+                    if let Some(wait) = wait && !wait.cancel.load(Ordering::Relaxed) {
+                        self.launch_with_target(ctx, wait.instance, wait.target, Some(key));
+                    }
+                }
+                Err(error) => self.show_error(error.context("Save the account refresh")),
             }
             return;
         }
         let cancelled = !outcome.network_error
             && outcome.state == auth::AccountState::Errored
             && outcome.error.as_deref() == Some("Authentication canceled.");
-        match outcome.state {
-            _ if cancelled => {
-                let existing_validity = self
-                    .accounts
-                    .iter()
-                    .find(|a| a.matches_key(key))
-                    .map_or(auth::Validity::None, |a| a.validity);
-                self.account_states.insert(
-                    key.to_owned(),
-                    AccountRuntimeState {
-                        state: auth::AccountState::Unchecked,
-                        error: None,
-                        network_error: false,
-                        validity: existing_validity,
-                        in_use: self.account_states.get(key).is_some_and(|s| s.in_use),
-                    },
-                );
-            }
-            auth::AccountState::Online => {
-                let _ = auth::upsert_msa(&self.store.root, outcome.account.clone());
-                self.account_states.insert(
-                    key.to_owned(),
-                    AccountRuntimeState {
-                        state: auth::AccountState::Online,
-                        error: None,
-                        network_error: false,
-                        validity: outcome.account.validity,
-                        in_use: self.account_states.get(key).is_some_and(|s| s.in_use),
-                    },
-                );
-                self.load_accounts();
-                self.artwork.invalidate_account_faces();
-            }
-            auth::AccountState::Expired => {
-                let _ = auth::clear_msa_tokens_on_hard_failure(&self.store.root, key);
-                self.account_states.insert(
-                    key.to_owned(),
-                    AccountRuntimeState {
-                        state: auth::AccountState::Expired,
-                        error: outcome.error,
-                        network_error: outcome.network_error,
-                        validity: auth::Validity::None,
-                        in_use: self.account_states.get(key).is_some_and(|s| s.in_use),
-                    },
-                );
-                self.load_accounts();
-            }
-            other => {
-                let existing_validity = self
-                    .accounts
-                    .iter()
-                    .find(|a| a.matches_key(key))
-                    .map_or(auth::Validity::None, |a| a.validity);
-                self.account_states.insert(
-                    key.to_owned(),
-                    AccountRuntimeState {
-                        state: other,
-                        error: outcome.error,
-                        network_error: outcome.network_error,
-                        validity: existing_validity,
-                        in_use: self.account_states.get(key).is_some_and(|s| s.in_use),
-                    },
-                );
-            }
+        let validity = match outcome.state {
+            auth::AccountState::Online => outcome.account.validity,
+            auth::AccountState::Expired => auth::Validity::None,
+            _ => original.validity,
+        };
+        self.account_states.insert(key.to_owned(), AccountRuntimeState {
+            state: if cancelled { auth::AccountState::Unchecked } else { outcome.state },
+            error: if cancelled { None } else { outcome.error },
+            network_error: outcome.network_error,
+            server_unavailable: outcome.server_unavailable,
+            validity,
+            in_use: self.account_states.get(key).is_some_and(|s| s.in_use),
+        });
+        if matches!(outcome.state, auth::AccountState::Online | auth::AccountState::Expired) {
+            self.load_accounts();
+        }
+        if outcome.state == auth::AccountState::Online {
+            self.artwork.invalidate_account_faces();
         }
 
         if self

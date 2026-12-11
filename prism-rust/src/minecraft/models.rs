@@ -198,6 +198,27 @@ pub(super) struct Library {
     pub(super) extract: Extract,
 }
 
+impl Library {
+    /// Prism metadata can omit Mojang's download paths.
+    pub(super) fn fill_missing_download_paths(&mut self) -> Result<()> {
+        let coordinate = MavenCoordinate::parse(&self.name)?;
+        let directory = coordinate.directory_parts().collect::<Vec<_>>().join("/");
+        if let Some(artifact) = &mut self.downloads.artifact
+            && artifact.path.is_empty()
+        {
+            artifact.path = format!("{directory}/{}", coordinate.file_name());
+        }
+        for (classifier, download) in &mut self.downloads.classifiers {
+            if download.path.is_empty() {
+                let native_name = format!("{}:{}:{}:{classifier}", coordinate.group, coordinate.artifact, coordinate.version);
+                let native = MavenCoordinate::parse(&native_name)?;
+                download.path = format!("{directory}/{}", native.file_name());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct LibraryDownloads {
     pub(super) artifact: Option<LibraryDownload>,
@@ -207,6 +228,7 @@ pub(super) struct LibraryDownloads {
 
 #[derive(Deserialize)]
 pub(super) struct LibraryDownload {
+    #[serde(default)]
     pub(super) path: String,
     #[serde(flatten)]
     pub(super) file: Download,
@@ -313,13 +335,15 @@ pub(super) struct Components {
 pub(super) struct Component {
     pub(super) uid: String,
     pub(super) version: Option<String>,
+    #[serde(rename = "cachedVersion")]
+    pub(super) cached_version: Option<String>,
     #[serde(default)]
     pub(super) disabled: bool,
 }
 
 pub(super) struct LaunchComponents {
     pub(super) loader: Option<(MinecraftLoader, String)>,
-    pub(super) lwjgl2_version: Option<String>,
+    pub(super) runtime_libraries: Vec<super::runtime_libraries::RuntimeSelection>,
     pub(super) main_jar: Option<PathBuf>,
     pub(super) jar_mods: Vec<PathBuf>,
     pub(super) extra_jvm_args: Vec<String>,

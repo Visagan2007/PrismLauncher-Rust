@@ -344,7 +344,7 @@ fn setup_migrations_persist_when_later_pages_are_dismissed() -> Result<()> {
 }
 
 fn supports_managed_java_downloader() -> bool {
-    cfg!(all(windows, target_arch = "x86_64"))
+    crate::managed_java::platform_name().is_some()
 }
 
 fn memory_threshold_status(
@@ -502,7 +502,6 @@ impl Launcher {
         }
         self.apply_http_config();
         self.java_discovery = JavaDiscovery::Idle;
-        #[cfg(all(windows, target_arch = "x86_64"))]
         self.managed_java_install.close();
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(crate::build_config::app_window_title()));
@@ -1009,7 +1008,6 @@ impl Launcher {
             if !was_automatic {
                 java.clear_probe();
                 self.java_discovery = JavaDiscovery::Idle;
-                #[cfg(all(windows, target_arch = "x86_64"))]
                 self.managed_java_install.close();
             }
             return;
@@ -1035,15 +1033,12 @@ impl Launcher {
         }
 
         if ui.button("Download Java").clicked() {
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            {
+            if supports_managed_java_downloader() {
                 self.managed_java_install.open = true;
+            } else {
+                ui.ctx().open_url(egui::OpenUrl::new_tab("https://adoptium.net/"));
             }
-            #[cfg(not(all(windows, target_arch = "x86_64")))]
-            ui.ctx()
-                .open_url(egui::OpenUrl::new_tab("https://adoptium.net/"));
         }
-        #[cfg(all(windows, target_arch = "x86_64"))]
         self.managed_java_controls(ui);
 
         let used_height = ui.cursor().top() - body_top;
@@ -1227,7 +1222,6 @@ impl Launcher {
         java.is_32bit = !runtime_is_64bit(runtime);
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(super) fn select_wizard_installed_java(&mut self, ctx: &Context, runtime: &JavaRuntime) {
         if let Some(mut wizard) = self.setup_wizard.take() {
             if !wizard.java.autodownload {

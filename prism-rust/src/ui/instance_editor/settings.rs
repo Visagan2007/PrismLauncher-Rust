@@ -47,7 +47,6 @@ pub(in crate::ui) struct SettingsPageState {
     java_picker_open: bool,
     java_32_bit_warning: Option<MessageBoxState>,
     java_jvm_args_warning: Option<(String, String, MessageBoxState)>,
-    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(in crate::ui) java_downloader_open: bool,
     commands_unapproved: bool,
 }
@@ -61,10 +60,7 @@ impl SettingsPageState {
     }
 
     fn has_modal(&self) -> bool {
-        #[cfg(all(windows, target_arch = "x86_64"))]
         let downloader = self.java_downloader_open;
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
-        let downloader = false;
         self.java_picker_open
             || downloader
             || self.java_32_bit_warning.is_some()
@@ -300,7 +296,6 @@ impl Launcher {
         let mut test_java_clicked = false;
         let mut save_commands_action = false;
         let mut open_java_detect = false;
-        #[cfg(all(windows, target_arch = "x86_64"))]
         let mut open_java_downloader = false;
 
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -793,8 +788,7 @@ impl Launcher {
                                     {
                                         test_clicked = true;
                                     }
-                                    #[cfg(all(windows, target_arch = "x86_64"))]
-                                    if ui.button("Open Java Downloader").clicked() {
+                                    if crate::managed_java::platform_name().is_some() && ui.button("Open Java Downloader").clicked() {
                                         open_java_downloader = true;
                                     }
                                 });
@@ -1374,7 +1368,6 @@ impl Launcher {
             }
         }
 
-        #[cfg(all(windows, target_arch = "x86_64"))]
         {
             if open_java_downloader && !ui.is_sizing_pass() {
                 self.editor_page_state.settings_page.java_downloader_open = true;

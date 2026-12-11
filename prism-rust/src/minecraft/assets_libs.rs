@@ -44,7 +44,11 @@ pub(super) fn download_client() -> Result<Client> {
             let builder = http::download_client_builder()?;
             builder
                 .redirect(Policy::custom(|attempt| {
-                    if attempt.previous().len() >= 5 || !trusted_download(attempt.url()) {
+                    let native_redirect = attempt.previous().first()
+                        .is_some_and(|origin| lwjgl_download_redirect(origin, attempt.url()));
+                    if attempt.previous().len() >= 5
+                        || !(trusted_download(attempt.url()) || native_redirect)
+                    {
                         attempt.error("Unexpected Minecraft download redirect")
                     } else {
                         attempt.follow()
@@ -69,11 +73,8 @@ pub(super) fn trusted_download(url: &Url) -> bool {
     if is_test_loopback(url) {
         return true;
     }
-    url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.port_or_known_default() == Some(443)
-        && matches!(
+    public_https(url)
+        && (lwjgl_github_path(url).is_some() || matches!(
             url.host_str(),
             Some(
                 "piston-meta.mojang.com"
@@ -92,15 +93,54 @@ pub(super) fn trusted_download(url: &Url) -> bool {
                     | "dl.liteloader.com"
                     | "repo.maven.apache.org"
                     | "repo1.maven.org"
+                    | "build.lwjgl.org"
             )
-        )
+        ))
+}
+
+fn public_https(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+}
+
+fn lwjgl_github_path(url: &Url) -> Option<(&str, &str, &str)> {
+    if url.host_str() != Some("github.com") {
+        return None;
+    }
+    let mut parts = url.path().trim_start_matches('/').splitn(4, '/');
+    let (owner, repo, action, rest) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    match (owner, repo, action) {
+        ("MinecraftMachina", "lwjgl" | "lwjgl3", "releases")
+        | ("timoreo22", "lwjgl-freetype", "releases") if rest.starts_with("download/") => {
+            Some((owner, repo, rest))
+        }
+        ("theofficialgman", "lwjgl3-binaries-arm32" | "lwjgl3-binaries-arm64", "raw")
+        | ("r58Playz", "jinput-m1", "raw") => Some((owner, repo, rest)),
+        _ => None,
+    }
+}
+
+fn lwjgl_download_redirect(origin: &Url, destination: &Url) -> bool {
+    let Some((owner, repo, rest)) = lwjgl_github_path(origin) else {
+        return false;
+    };
+    public_https(origin) && public_https(destination)
+        && if rest.starts_with("download/") {
+            destination.host_str() == Some("release-assets.githubusercontent.com")
+                && destination.path().starts_with("/github-production-release-asset/")
+        } else {
+            destination.host_str() == Some("raw.githubusercontent.com")
+                && destination.path() == format!("/{owner}/{repo}/{rest}")
+        }
 }
 
 pub(super) fn get(client: &Client, url: &str) -> Result<Response> {
     get_response(client, &parse_download_url(url)?)
 }
 
-fn parse_download_url(url: &str) -> Result<Url> {
+pub(super) fn parse_download_url(url: &str) -> Result<Url> {
     let url = Url::parse(url).context("Parse Minecraft download URL")?;
     ensure!(
         trusted_download(&url),
@@ -781,7 +821,7 @@ pub(super) fn allowed_with_features(
             continue;
         }
         if let Some(os) = &rule.os {
-            if os.name.as_deref().is_some_and(|name| name != platform.name)
+            if os.name.as_deref().is_some_and(|name| !os_matches(name, platform))
                 || os.arch.as_deref().is_some_and(|arch| arch != platform.arch)
             {
                 continue;
@@ -797,32 +837,36 @@ pub(super) fn allowed_with_features(
     Ok(allowed)
 }
 
-fn native_artifact_matches(name: &str, platform: &Platform) -> bool {
-    let Some(classifier) = name
-        .split(':')
-        .nth(3)
-        .filter(|name| name.starts_with("natives-"))
-    else {
-        return true;
-    };
-    let classifier = classifier.strip_prefix("natives-").expect("native classifier prefix");
-    let classifier = classifier.split('@').next().unwrap_or(classifier);
-    let (os, classifier_arch) = classifier.split_once('-').unwrap_or((classifier, "x64"));
-    let os_matches = os == platform.name || matches!((os, platform.name), ("macos", "osx") | ("osx", "macos"));
-    let arch = match platform.arch.as_str() {
+fn native_arch(arch: &str) -> &str {
+    match arch {
         "aarch64" | "arm64" => "arm64",
         "arm" | "arm32" | "armv7l" => "arm32",
-        "i386" | "i686" | "x86" => "x86",
-        "x64" | "x86_64" | "amd64" => "x64",
+        "32" | "i386" | "i686" | "x86" => "x86",
+        "64" | "x64" | "x86_64" | "x86-64" | "amd64" => "x64",
         arch => arch,
-    };
-    let classifier_arch = match classifier_arch {
-        "aarch64" => "arm64",
-        "32" => "x86",
-        "64" | "amd64" | "x86_64" | "x86-64" => "x64",
-        arch => arch,
-    };
-    os_matches && classifier_arch == arch
+    }
+}
+
+fn os_matches(name: &str, platform: &Platform) -> bool {
+    let (os, arch) = name.split_once('-').map_or((name, None), |(os, arch)| (os, Some(arch)));
+    let same_os = os == platform.name || matches!((os, platform.name), ("macos", "osx") | ("osx", "macos"));
+    same_os && arch.is_none_or(|arch| native_arch(arch) == native_arch(&platform.arch))
+}
+
+fn native_artifact_matches(name: &str, platform: &Platform) -> bool {
+    let mut parts = name.split(':');
+    let group = parts.next().unwrap_or_default();
+    let artifact = parts.next().unwrap_or_default();
+    let classifier = parts.nth(1).and_then(|classifier| classifier.strip_prefix("natives-"))
+        .or_else(|| match (group, artifact.split_once("-natives-")) {
+            ("org.lwjgl", Some((_, native))) => Some(native),
+            _ => None,
+        });
+    let Some(classifier) = classifier else { return true };
+    let classifier = classifier.split('@').next().unwrap_or(classifier);
+    let classifier = classifier.strip_suffix("-patch").unwrap_or(classifier);
+    os_matches(classifier, platform)
+        && (classifier.contains('-') || native_arch(&platform.arch) == "x64")
 }
 
 #[derive(Clone, Copy)]
@@ -866,8 +910,9 @@ pub(super) fn parse_patch_libraries(
             continue;
         }
         if value.get("downloads").is_some() {
-            let lib: Library = serde_json::from_value(value.clone())
+            let mut lib: Library = serde_json::from_value(value.clone())
                 .context("Parse Mojang-format patch library")?;
+            lib.fill_missing_download_paths()?;
             parsed.push(PatchLibrary::Mojang(lib));
         } else {
             let lib: MavenLibrary = serde_json::from_value(value.clone())
@@ -903,7 +948,7 @@ pub(super) fn install_patch_libraries_with_progress(
                         download(client, &artifact.file, &path, cancelled)?;
                         paths.push(path);
                     }
-                    if let Some(classifier) = library.natives.get(platform.name) {
+                    if let Some(classifier) = declared_native_classifier(library, platform) {
                         let classifier = native_classifier_for_library(library, classifier, platform);
                         if let Some(artifact) = library.downloads.classifiers.get(&classifier) {
                             let path = destination.join(relative(&artifact.path)?);
@@ -953,7 +998,7 @@ pub(super) fn install_patch_libraries_with_progress(
                     }
                     paths.push(path);
                 }
-                if let Some(classifier) = library.natives.get(platform.name) {
+                if let Some(classifier) = declared_native_classifier(library, platform) {
                     let classifier = native_classifier_for_library(library, classifier, platform);
                     if let Some(artifact) = library.downloads.classifiers.get(&classifier) {
                         let path = destination.join(relative(&artifact.path)?);
@@ -1026,6 +1071,13 @@ fn native_classifier_for_library(library: &Library, declared: &str, platform: &P
         }
     }
     classifier
+}
+
+fn declared_native_classifier<'a>(library: &'a Library, platform: &Platform) -> Option<&'a str> {
+    let arch = native_arch(&platform.arch);
+    library.natives.get(&format!("{}-{arch}", platform.name))
+        .or_else(|| library.natives.get(platform.name))
+        .map(String::as_str)
 }
 
 fn arm64_classifier(classifier: &str) -> bool {
@@ -1240,7 +1292,7 @@ pub(super) fn select_libraries<'a>(
         if !allowed(library.rules.as_deref(), platform)? {
             continue;
         }
-        let kind = if library.natives.contains_key(platform.name) {
+        let kind = if declared_native_classifier(library, platform).is_some() {
             LibraryKind::Native
         } else if library.natives.is_empty()
             && library.downloads.artifact.is_some()
@@ -1345,7 +1397,13 @@ fn install_libraries_with_retry_limit(
     let mut has_lwjgl = false;
     let mut has_lwjgl_native = false;
     let is_lwjgl = |name: &str| {
-        name.starts_with("org.lwjgl:lwjgl:") || name.starts_with("org.lwjgl.lwjgl:lwjgl-platform:")
+        name.starts_with("org.lwjgl:lwjgl:")
+            || name.starts_with("org.lwjgl.lwjgl:lwjgl:")
+            || name.starts_with("org.lwjgl.lwjgl:lwjgl-platform:")
+    };
+    let is_lwjgl_native = |name: &str| {
+        name.starts_with("org.lwjgl:lwjgl-natives-")
+            || (is_lwjgl(name) && name.contains(":natives-"))
     };
     for library in libraries.regular {
         check_cancelled(cancelled)?;
@@ -1353,7 +1411,7 @@ fn install_libraries_with_retry_limit(
             LaunchLibrary::Mojang(library) => {
                 let lwjgl = is_lwjgl(&library.name);
                 has_lwjgl |= lwjgl;
-                has_lwjgl_native |= lwjgl && library.name.contains(":natives-");
+                has_lwjgl_native |= is_lwjgl_native(&library.name);
                 let artifact = library
                     .downloads
                     .artifact
@@ -1365,7 +1423,7 @@ fn install_libraries_with_retry_limit(
             }
             LaunchLibrary::Loader(library) => {
                 has_lwjgl |= is_lwjgl(&library.name);
-                has_lwjgl_native |= is_lwjgl(&library.name) && library.name.contains(":natives-");
+                has_lwjgl_native |= is_lwjgl_native(&library.name);
                 let coordinate = MavenCoordinate::parse(&library.name)?;
                 let path = loader_library_path(&coordinate, destination);
                 transfers.push((path.clone(), Payload::Loader(library, coordinate)));
@@ -1382,7 +1440,7 @@ fn install_libraries_with_retry_limit(
             bail!("Unsupported native library source");
         };
         let lwjgl = is_lwjgl(&library.name);
-        if let Some(classifier) = library.natives.get(platform.name) {
+        if let Some(classifier) = declared_native_classifier(library, platform) {
             let classifier = native_classifier_for_library(library, classifier, platform);
             if lwjgl
                 && matches!(platform.arch.as_str(), "aarch64" | "arm64")
@@ -1581,18 +1639,16 @@ pub(super) fn install_assets_with_progress(
     client: &Client,
     source: &AssetIndexDownload,
     assets: &Path,
-    game_dir: &Path,
     cancelled: &AtomicBool,
     workers: usize,
     progress: impl FnMut(usize, usize),
     task_progress: Option<&Arc<TaskProgress>>,
-) -> Result<Option<PathBuf>> {
+) -> Result<AssetIndex> {
     let servers = http::download_servers();
     install_assets_with_resource_base_and_progress(
         client,
         source,
         assets,
-        game_dir,
         cancelled,
         workers,
         progress,
@@ -1607,14 +1663,13 @@ fn install_assets_with_resource_base_and_progress(
     client: &Client,
     source: &AssetIndexDownload,
     assets: &Path,
-    game_dir: &Path,
     cancelled: &AtomicBool,
     workers: usize,
     mut progress: impl FnMut(usize, usize),
     task_progress: Option<&Arc<TaskProgress>>,
     resource_base: &str,
     retry_limit: u32,
-) -> Result<Option<PathBuf>> {
+) -> Result<AssetIndex> {
     let id = segment(&source.id)?;
     let index_path = assets.join("indexes").join(format!("{id}.json"));
     if let Some(p) = task_progress {
@@ -1739,6 +1794,18 @@ fn install_assets_with_resource_base_and_progress(
         )?;
     }
     check_cancelled(cancelled)?;
+    Ok(index)
+}
+
+pub(super) fn reconstruct_legacy_assets(
+    index: AssetIndex,
+    id: &str,
+    assets: &Path,
+    game_dir: &Path,
+    cancelled: &AtomicBool,
+    diagnostic: impl Fn(&str) -> Result<()>,
+) -> Result<Option<PathBuf>> {
+    let id = segment(id)?;
     let target = if index.virtual_assets {
         Some(assets.join("virtual").join(id))
     } else if index.map_to_resources {
@@ -1747,14 +1814,23 @@ fn install_assets_with_resource_base_and_progress(
         None
     };
     if let Some(root) = &target {
+        let objects = assets.join("objects");
+        let mut first_error = None;
         for (name, object) in &index.objects {
             check_cancelled(cancelled)?;
             check_hash(&object.hash)?;
             let path = root.join(relative(name)?);
             if !path.exists() {
                 let source = objects.join(&object.hash[..2]).join(&object.hash);
-                copy_asset_if_missing(&source, &path)?;
+                if let Err(error) = copy_asset_if_missing(&source, &path)
+                    && first_error.is_none()
+                {
+                    first_error = Some(format!("Failed to reconstruct Minecraft assets at {}. {error:#}", path.display()));
+                }
             }
+        }
+        if let Some(error) = first_error {
+            diagnostic(&error)?;
         }
     }
     check_cancelled(cancelled)?;
@@ -2184,6 +2260,7 @@ mod tests {
                 "virtual": virtual_assets,
                 "map_to_resources": map_to_resources,
                 "objects": {
+                    "blocked/error.ogg": { "hash": hash, "size": bytes.len() },
                     "sound/custom.ogg": { "hash": hash, "size": bytes.len() },
                     "sound/missing.ogg": { "hash": hash, "size": bytes.len() }
                 }
@@ -2195,6 +2272,7 @@ mod tests {
             fs::write(&custom_asset, "custom")?;
             fs::hard_link(&custom_asset, expected.join("sound/custom.ogg"))?;
             fs::write(expected.join("unindexed.txt"), "leave alone")?;
+            fs::write(expected.join("blocked"), "directory conflict")?;
             let source = AssetIndexDownload {
                 id: "legacy".into(),
                 file: Download {
@@ -2206,13 +2284,21 @@ mod tests {
             let client = crate::system::http::direct_test_client(Duration::from_secs(2));
             let cancelled = AtomicBool::new(true);
             let install = || install_assets_with_resource_base_and_progress(
-                &client, &source, &assets, &game_dir, &cancelled, 1, |_, _| {},
+                &client, &source, &assets, &cancelled, 1, |_, _| {},
                 None, DEFAULT_RESOURCE_BASE, 0,
             );
             assert!(install().is_err());
             assert!(!expected.join("sound/missing.ogg").exists());
             cancelled.store(false, Ordering::Relaxed);
-            assert_eq!(install()?.as_deref(), Some(expected.as_path()));
+            let index = install()?;
+            assert!(!expected.join("sound/missing.ogg").exists());
+            let warnings = std::cell::RefCell::new(Vec::new());
+            let rebuilt = reconstruct_legacy_assets(
+                index, &source.id, &assets, &game_dir, &cancelled,
+                |message| { warnings.borrow_mut().push(message.to_owned()); Ok(()) },
+            )?;
+            assert_eq!(rebuilt.as_deref(), Some(expected.as_path()));
+            assert!(warnings.borrow()[0].contains("Failed to reconstruct Minecraft assets"));
             assert_eq!(fs::read(expected.join("sound/custom.ogg"))?, b"custom");
             assert_eq!(fs::read(custom_asset)?, b"custom");
             assert_eq!(fs::read(expected.join("sound/missing.ogg"))?, bytes);
@@ -2234,8 +2320,6 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let assets_dir = dir.path().join("assets");
-        let game_dir = dir.path().join("minecraft");
-        fs::create_dir_all(&game_dir)?;
 
         let cached_asset = b"cached-asset-payload";
         let cached_hash = format!("{:x}", Sha1::digest(cached_asset));
@@ -2341,7 +2425,6 @@ mod tests {
             &client,
             &source_ok,
             &assets_dir,
-            &game_dir,
             progress_ok.cancelled_flag(),
             2,
             |done, total| seen_callbacks.lock().unwrap().push((done, total)),
@@ -2399,7 +2482,6 @@ mod tests {
             &client,
             &source_fail,
             &assets_dir,
-            &game_dir,
             progress_fail.cancelled_flag(),
             1,
             |_, _| {},
@@ -2407,7 +2489,7 @@ mod tests {
             &base_url,
             2,
         )
-        .unwrap_err();
+        .err().context("Expected failed asset download")?;
         ui_thread.join().unwrap();
         server.join().unwrap();
         assert!(err.to_string().contains("502") || err.to_string().contains("failed"));

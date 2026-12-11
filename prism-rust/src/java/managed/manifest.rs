@@ -8,9 +8,9 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
-const MAX_ENTRIES: usize = 8192;
-const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+pub(super) const MAX_ENTRIES: usize = 8192;
+pub(super) const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const MIN_COMPRESSED_SAVINGS: u64 = 64 * 1024;
 
 #[derive(Debug)]
@@ -18,6 +18,8 @@ pub(crate) struct ManifestPlan {
     pub(crate) directories: Vec<PathBuf>,
     pub(crate) files: Vec<ManifestFile>,
     pub(crate) total_bytes: u64,
+    pub(super) java: PathBuf,
+    pub(super) links: Vec<RuntimeLink>,
 }
 
 #[derive(Debug)]
@@ -25,6 +27,14 @@ pub(crate) struct ManifestFile {
     pub(crate) path: PathBuf,
     pub(crate) raw: ManifestDownload,
     pub(crate) lzma: Option<ManifestDownload>,
+    pub(super) executable: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct RuntimeLink {
+    pub(super) path: PathBuf,
+    pub(super) target: PathBuf,
+    pub(super) resolved: PathBuf,
 }
 
 #[derive(Debug)]
@@ -44,7 +54,14 @@ struct Manifest {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Entry {
     Directory,
-    File { downloads: Downloads },
+    File {
+        downloads: Downloads,
+        #[serde(default)]
+        executable: bool,
+    },
+    Link {
+        target: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -84,23 +101,24 @@ fn entries<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<(String, En
     deserializer.deserialize_map(Entries)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_windows_manifest(bytes: &[u8]) -> Result<ManifestPlan> {
+    parse_manifest(bytes, super::RuntimeSystem::Windows)
+}
+
+pub(super) fn parse_manifest(bytes: &[u8], system: super::RuntimeSystem) -> Result<ManifestPlan> {
     ensure!(
         bytes.len() <= MAX_MANIFEST_BYTES,
         "Managed Java manifest is too large"
     );
     let manifest: Manifest = serde_json::from_slice(bytes).context("Read managed Java manifest")?;
     let mut files = Vec::new();
+    let mut links = Vec::new();
     let mut total_bytes = 0;
     let mut declared = HashSet::new();
     let mut paths = BTreeMap::new();
     for (name, entry) in manifest.files {
-        ensure!(name.len() <= 240, "Invalid managed Java path {name:?}");
-        let components: Vec<_> = name.split('/').collect();
-        ensure!(
-            components.len() <= 32 && components.iter().all(|part| safe_windows_component(part)),
-            "Invalid managed Java path {name:?}"
-        );
+        let components = path_components(&name)?;
         ensure!(
             declared.insert(name.to_ascii_lowercase()),
             "Duplicate managed Java path {name:?}"
@@ -122,7 +140,11 @@ pub(crate) fn parse_windows_manifest(bytes: &[u8]) -> Result<ManifestPlan> {
         }
         ensure!(paths.len() <= MAX_ENTRIES, "Too many managed Java paths");
 
-        if let Entry::File { downloads } = entry {
+        if let Entry::File {
+            downloads,
+            executable,
+        } = entry
+        {
             let raw = ManifestDownload::validate(&name, downloads.raw)?;
             // Older or incomplete manifests can still describe a usable raw file.
             let lzma = downloads
@@ -142,26 +164,110 @@ pub(crate) fn parse_windows_manifest(bytes: &[u8]) -> Result<ManifestPlan> {
                 path: name.into(),
                 raw,
                 lzma,
+                executable,
             });
+        } else if let Entry::Link { target } = entry {
+            ensure!(
+                system != super::RuntimeSystem::Windows,
+                "Links in Windows Java manifests are unsupported"
+            );
+            links.push(runtime_link(name, &target)?);
         }
     }
 
-    ensure!(
+    let java = java_path(
         files
             .iter()
-            .any(|file| file.path == Path::new("bin/java.exe") && file.raw.size > 0),
-        "Managed Java manifest lacks bin/java.exe"
-    );
-    let directories = paths
+            .filter(|file| {
+                file.raw.size > 0 && (system == super::RuntimeSystem::Windows || file.executable)
+            })
+            .map(|file| file.path.as_path()),
+        system,
+    )?;
+    let directories: Vec<PathBuf> = paths
         .into_values()
         .filter(|(_, directory)| *directory)
         .map(|(name, _)| name.into())
         .collect();
+    let non_links: HashSet<_> = files
+        .iter()
+        .map(|file| file.path.as_path())
+        .chain(directories.iter().map(PathBuf::as_path))
+        .collect();
+    for link in &links {
+        ensure!(
+            non_links.contains(link.resolved.as_path()) && !link.path.starts_with(&link.resolved),
+            "Invalid managed Java link target {}",
+            link.target.display()
+        );
+    }
     Ok(ManifestPlan {
         directories,
         files,
         total_bytes,
+        java,
+        links,
     })
+}
+
+pub(super) fn path_components(name: &str) -> Result<Vec<&str>> {
+    let components: Vec<_> = name.split('/').collect();
+    ensure!(
+        name.len() <= 240
+            && components.len() <= 32
+            && components.iter().all(|part| safe_windows_component(part)),
+        "Invalid managed Java path {name:?}"
+    );
+    Ok(components)
+}
+
+pub(super) fn runtime_link(path: String, target: &str) -> Result<RuntimeLink> {
+    let mut resolved = path_components(&path)?;
+    resolved.pop();
+    ensure!(target.len() <= 240, "Managed Java link target is too long");
+    for part in target.split('/') {
+        match part {
+            "." => {}
+            ".." => ensure!(
+                resolved.pop().is_some(),
+                "Managed Java link escapes its runtime"
+            ),
+            part if safe_windows_component(part) => resolved.push(part),
+            _ => anyhow::bail!("Invalid managed Java link target {target:?}"),
+        }
+    }
+    ensure!(
+        !resolved.is_empty(),
+        "Managed Java link targets its runtime root"
+    );
+    let resolved = resolved.iter().collect::<PathBuf>();
+    Ok(RuntimeLink {
+        path: path.into(),
+        target: target.into(),
+        resolved,
+    })
+}
+
+pub(super) fn java_path<'a>(
+    files: impl Iterator<Item = &'a Path>,
+    system: super::RuntimeSystem,
+) -> Result<PathBuf> {
+    let direct = Path::new(system.java_path());
+    let bundled = Path::new("Contents/Home/bin/java");
+    let mut candidates = files.filter(|path| {
+        *path == direct
+            || (system == super::RuntimeSystem::Mac
+                && path.ends_with(bundled)
+                && path.components().count() <= 5)
+    });
+    let java = candidates
+        .next()
+        .with_context(|| format!("Managed Java runtime lacks {}", direct.display()))?;
+    ensure!(
+        candidates.next().is_none(),
+        "Managed runtime has multiple Java executables"
+    );
+    Ok(java.to_owned())
 }
 
 impl ManifestDownload {
@@ -275,6 +381,38 @@ mod tests {
 
     fn parse(files: Value) -> Result<ManifestPlan> {
         parse_windows_manifest(&serde_json::to_vec(&json!({"files": files}))?)
+    }
+
+    #[test]
+    fn verifies_platform_executables_and_contained_bundle_links() -> Result<()> {
+        use super::super::RuntimeSystem;
+
+        let mut java = raw_file(9);
+        java["executable"] = json!(true);
+        let mut manifest = json!({"files": {
+            "jre.bundle/Contents/Home/bin/java": java,
+            "jre.bundle/Contents/Home/lib/libjli.dylib": raw_file(7),
+            "jre.bundle/Contents/MacOS/libjli.dylib": {
+                "type": "link", "target": "../Home/lib/libjli.dylib"
+            }
+        }});
+        let plan = parse_manifest(&serde_json::to_vec(&manifest)?, RuntimeSystem::Mac)?;
+        assert_eq!(plan.java, Path::new("jre.bundle/Contents/Home/bin/java"));
+        assert!(
+            plan.files
+                .iter()
+                .any(|file| file.path == plan.java && file.executable)
+        );
+        assert_eq!(
+            plan.links[0].resolved,
+            Path::new("jre.bundle/Contents/Home/lib/libjli.dylib")
+        );
+        let key = "jre.bundle/Contents/MacOS/libjli.dylib";
+        for invalid in ["../../../../outside", "/absolute", "../Home/lib/missing"] {
+            manifest["files"][key]["target"] = json!(invalid);
+            assert!(parse_manifest(&serde_json::to_vec(&manifest)?, RuntimeSystem::Mac).is_err());
+        }
+        Ok(())
     }
 
     #[test]

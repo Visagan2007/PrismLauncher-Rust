@@ -750,7 +750,7 @@ impl Launcher {
                             && (!notes.dirty() || self.save_notes(instance, notes))
                         {
                             match mode {
-                                2 => self.launch_demo(instance.clone()),
+                                2 => self.launch_demo(instance.clone(), None),
                                 1 => self.launch_offline(ui.ctx(), instance.clone()),
                                 _ => self.launch(ui.ctx(), instance.clone()),
                             }

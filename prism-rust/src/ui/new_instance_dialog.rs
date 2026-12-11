@@ -1153,27 +1153,18 @@ impl Launcher {
             if outcome.retry_clicked {
                 self.load_versions(ui.ctx());
             }
-            if outcome.search_changed {
-                let updated = self.filter_versions(form);
-                if let Some(&first_idx) = updated.first() {
-                    form.version = self.versions[first_idx].id.clone();
-                }
-            }
-            if form.version != prev_version && form.mod_loader.uid().is_some() {
-                self.load_loaders(ui.ctx(), form);
-            }
-
             // Filter QGroupBox + Refresh Column
+            let mut filters_changed = false;
             ui.vertical(|ui| {
                 ui.set_width(PANEL_WIDTH);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let col_top = ui.cursor().top();
                 prism_group_box(ui, "Filter", PANEL_WIDTH, right_pitch_gap, |ui| {
-                    prism_checkbox(ui, &mut form.filter_releases, "Releases");
-                    prism_checkbox(ui, &mut form.filter_snapshots, "Snapshots");
-                    prism_checkbox(ui, &mut form.filter_betas, "Betas");
-                    prism_checkbox(ui, &mut form.filter_alphas, "Alphas");
-                    prism_checkbox(ui, &mut form.filter_experiments, "Experiments");
+                    filters_changed |= prism_checkbox(ui, &mut form.filter_releases, "Releases").changed();
+                    filters_changed |= prism_checkbox(ui, &mut form.filter_snapshots, "Snapshots").changed();
+                    filters_changed |= prism_checkbox(ui, &mut form.filter_betas, "Betas").changed();
+                    filters_changed |= prism_checkbox(ui, &mut form.filter_alphas, "Alphas").changed();
+                    filters_changed |= prism_checkbox(ui, &mut form.filter_experiments, "Experiments").changed();
                 });
                 let spacer = (col_top + section_height - ui.cursor().top() - 23.0).max(5.0);
                 ui.add_space(spacer);
@@ -1184,6 +1175,19 @@ impl Launcher {
                     self.load_versions(ui.ctx());
                 }
             });
+            if !self.versions.is_empty() {
+                let visible = if filters_changed || outcome.search_changed { self.filter_versions(form) } else { visible };
+                let selected_is_visible = visible.iter().any(|&idx| self.versions[idx].id == form.version);
+                if !selected_is_visible || outcome.search_changed && !form.search.is_empty() {
+                    form.version = visible.first().map(|&idx| self.versions[idx].id.clone()).unwrap_or_default();
+                }
+            }
+            if form.version != prev_version {
+                ui.ctx().request_repaint();
+                if form.mod_loader.uid().is_some() {
+                    self.load_loaders(ui.ctx(), form);
+                }
+            }
         });
 
         ui.add_space(4.0);
@@ -1634,6 +1638,8 @@ impl Launcher {
     /// Returns the indices (into `self.versions`) of the versions that pass the filters.
     pub(super) fn filter_versions(&self, form: &NewForm) -> Vec<usize> {
         let search = form.search.trim().to_ascii_lowercase();
+        let filter_by_type = form.filter_releases || form.filter_snapshots || form.filter_betas
+            || form.filter_alphas || form.filter_experiments;
         self.versions
             .iter()
             .enumerate()
@@ -1641,7 +1647,7 @@ impl Launcher {
                 if !search.is_empty() && !contains_ignore_ascii_case(&v.id, &search) {
                     return false;
                 }
-                match v.kind.as_str() {
+                !filter_by_type || match v.kind.as_str() {
                     "release" => form.filter_releases,
                     "snapshot" => form.filter_snapshots,
                     "old_beta" => form.filter_betas,

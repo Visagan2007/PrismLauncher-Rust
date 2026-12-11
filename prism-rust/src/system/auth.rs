@@ -321,6 +321,17 @@ pub fn session(root: &Path, account_key: &str) -> Result<Session> {
     })
 }
 
+pub(crate) fn offline_account_session(root: &Path, account_key: &str, name: &str) -> Result<Session> {
+    let mut session = session(root, account_key)?;
+    if session.uuid.is_empty() {
+        session.uuid = offline_session(name).uuid;
+    }
+    session.username = name.to_owned();
+    session.access_token = "0".into();
+    session.session = "-".into();
+    Ok(session)
+}
+
 pub(crate) fn attach_skin_for_username(root: &Path, session: &mut Session) {
     if session.skin.is_some() {
         return;
@@ -545,6 +556,43 @@ pub fn clear_msa_tokens_on_hard_failure(root: &Path, account_key: &str) -> Resul
     else {
         return Ok(None);
     };
+    clear_msa_tokens(account);
+    let updated = account.clone();
+    write_accounts(root, &stored, active.as_deref())?;
+    Ok(Some(updated))
+}
+
+pub(crate) fn save_msa_refresh_result(
+    root: &Path,
+    original: &Account,
+    refreshed: &Account,
+    state: AccountState,
+) -> Result<bool> {
+    let _lock = lock_accounts(root)?;
+    let AccountStore { entries: mut stored, active, .. } = read_accounts_for_update(root)?;
+    let Some(account) = stored.iter_mut().find(|entry| entry.account_key() == original.account_key()) else {
+        return Ok(false);
+    };
+    if account != original {
+        return Ok(false);
+    }
+    match state {
+        AccountState::Online => {
+            let mut updated = refreshed.clone();
+            updated.id.clone_from(&account.id);
+            if updated.id.is_empty() && updated.uuid != account.uuid {
+                updated.id = account.account_key().to_owned();
+            }
+            *account = updated;
+        }
+        AccountState::Expired => clear_msa_tokens(account),
+        _ => return Ok(true),
+    }
+    write_accounts(root, &stored, active.as_deref())?;
+    Ok(true)
+}
+
+fn clear_msa_tokens(account: &mut Account) {
     if let Some(tok) = &mut account.msa_token {
         tok.token.clear();
         tok.refresh_token.clear();
@@ -562,9 +610,6 @@ pub fn clear_msa_tokens_on_hard_failure(root: &Path, account_key: &str) -> Resul
         tok.validity = Validity::None;
     }
     account.validity = Validity::None;
-    let updated = account.clone();
-    write_accounts(root, &stored, active.as_deref())?;
-    Ok(Some(updated))
 }
 
 pub fn set_account_skin(
@@ -1642,6 +1687,49 @@ mod tests {
         );
         assert_eq!(msa_sess.user_type, "msa");
         assert!(msa_sess.is_online());
+
+        let offline_msa = offline_account_session(root, msa.account_key(), "LocalAlias")?;
+        assert_eq!(offline_msa.uuid, msa.uuid);
+        assert_eq!(offline_msa.username, "LocalAlias");
+        assert_eq!(offline_msa.access_token, "0");
+        assert_eq!(offline_msa.session, "-");
+        assert!(!offline_msa.is_online());
+        let online_again = session(root, msa.account_key())?;
+        assert_eq!(online_again.username, msa.username);
+        assert_eq!(online_again.access_token, "live-mc-jwt");
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_results_cannot_restore_removed_accounts_or_overwrite_new_sign_in() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        upsert_msa(root, Account {
+            id: "refresh-first".into(),
+            uuid: "1234567890abcdef1234567890abcdef".into(),
+            username: "RefreshFirst".into(),
+            msa_token: Some(StoredToken { refresh_token: "original".into(), ..Default::default() }),
+            ..Default::default()
+        })?;
+        let second = add_offline(root, "DefaultChanged")?;
+        let original = accounts(root)?.remove(0);
+        save_account_selection(root, second.account_key(), &[])?;
+        let mut fresh = original.clone();
+        fresh.yggdrasil_token = Some(StoredToken { token: "renewed".into(), ..Default::default() });
+        assert!(save_msa_refresh_result(root, &original, &fresh, AccountState::Online)?);
+        assert_eq!(load_account_store(root)?.active.as_deref(), Some(second.account_key()));
+
+        assert!(!save_msa_refresh_result(root, &original, &original, AccountState::Expired)?);
+        assert_eq!(session(root, original.account_key())?.access_token, "renewed");
+        let current = accounts(root)?.remove(0);
+        assert!(save_msa_refresh_result(root, &current, &current, AccountState::Offline)?);
+        assert_eq!(session(root, original.account_key())?.access_token, "renewed");
+        assert!(save_msa_refresh_result(root, &current, &current, AccountState::Expired)?);
+        assert_eq!(session(root, original.account_key())?.access_token, "0");
+
+        remove(root, original.account_key())?;
+        assert!(!save_msa_refresh_result(root, &current, &fresh, AccountState::Online)?);
+        assert_eq!(accounts(root)?.len(), 1);
         Ok(())
     }
 

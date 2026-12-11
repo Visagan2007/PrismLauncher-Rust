@@ -1,16 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{Url, blocking::Client};
-use tempfile::NamedTempFile;
-
-use sha2::{Digest, Sha256};
-
-use crate::system::{download_servers, http};
+use crate::system::{download_servers, http, http_cache::{self, CacheMode}};
 
 use super::assets_libs::{
     check_cancelled, download_client, extend_url, fetch_json, get, read_json_file, segment,
@@ -393,7 +387,8 @@ pub(super) fn version_details(
 ) -> Result<VersionDetails> {
     segment(id)?;
     check_cancelled(cancelled)?;
-    let versions = launch_manifest(root, id, || fetch_manifest(client))?;
+    let url = super::assets_libs::parse_download_url(&version_manifest_url())?;
+    let versions = launch_manifest(client, &url, root, id, cancelled)?;
     let entry = versions
         .versions
         .iter()
@@ -419,49 +414,25 @@ pub(super) fn version_details(
 }
 
 pub(super) fn launch_manifest(
+    client: &Client,
+    url: &Url,
     root: &Path,
     version: &str,
-    download: impl FnOnce() -> Result<VersionManifest>,
+    cancelled: &AtomicBool,
 ) -> Result<VersionManifest> {
     let path = root.join("versions/version_manifest_v2.json");
-    let contains_version =
-        |manifest: &VersionManifest| manifest.versions.iter().any(|entry| entry.id == version);
-    let cached = (|| {
-        let metadata = fs::metadata(&path).ok()?;
-        if !metadata.is_file() {
-            return None;
-        }
-        // A modification time in the future (clock change) only makes the copy
-        // stale; it must not make the offline fallback unusable.
-        let fresh = metadata
-            .modified()
-            .ok()?
-            .elapsed()
-            .is_ok_and(|age| age < MANIFEST_FRESHNESS);
-        let manifest = read_json_file(&path, METADATA_LIMIT).ok()?;
-        contains_version(&manifest).then_some((manifest, fresh))
-    })();
-    if let Some((manifest, true)) = cached {
-        return Ok(manifest);
-    }
-    let manifest = match download() {
-        Ok(manifest) => manifest,
-        Err(error) => return cached.map(|(manifest, _)| manifest).ok_or(error),
-    };
-    if let Some(parent) = path.parent() {
-        // This cache helps future launches. The current manifest is usable immediately.
-        let saved = (|| -> Result<()> {
-            fs::create_dir_all(parent)?;
-            let mut file = NamedTempFile::new_in(parent)?;
-            file.write_all(&serde_json::to_vec(&manifest)?)?;
-            file.persist(&path)?;
-            Ok(())
-        })();
-        if let Err(error) = saved {
-            eprintln!("Could not cache the Minecraft version list: {error:#}");
-        }
-    }
-    Ok(manifest)
+    http_cache::get(
+        client, url, &path, METADATA_LIMIT, CacheMode::Reuse(MANIFEST_FRESHNESS),
+        Some(cancelled),
+        |body| {
+            let manifest: VersionManifest = serde_json::from_slice(body)?;
+            ensure!(
+                manifest.versions.iter().any(|entry| entry.id == version),
+                "Minecraft {version} is absent from the official catalog"
+            );
+            Ok(manifest)
+        },
+    )
 }
 
 pub(super) fn read_loader_profile(
@@ -487,49 +458,17 @@ pub(super) fn read_loader_profile(
         .join(loader.uid())
         .join(game_version)
         .join(format!("{loader_version}.json"));
-    let cached = || -> Result<LoaderProfile> {
-        let profile = read_json_file(&path, METADATA_LIMIT)?;
-        validate_loader_profile(&profile, game_version)?;
-        Ok(profile)
-    };
-    if fs::symlink_metadata(&path)
-        .ok()
-        .filter(fs::Metadata::is_file)
-        .and_then(|metadata| metadata.modified().ok()?.elapsed().ok())
-        .is_some_and(|age| age < MANIFEST_FRESHNESS)
-        && let Ok(profile) = cached()
-    {
-        return Ok(profile);
-    }
-    let response = match get(client, url.as_ref()) {
-        Ok(response) => response,
-        Err(error)
-            if error
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(|error| error.is_connect() || error.is_timeout()) =>
-        {
-            return cached().or(Err(error));
-        }
-        Err(error) => return Err(error),
-    };
-    let body = crate::system::http::read_limited_bytes(response, METADATA_LIMIT, Some(cancelled))?;
-    let profile = serde_json::from_slice(&body)
-        .with_context(|| format!("Parse {} {loader_version} profile", loader.name()))?;
-    validate_loader_profile(&profile, game_version)?;
-    let save = (|| -> Result<()> {
-        let parent = path
-            .parent()
-            .context("Loader metadata has no cache directory")?;
-        fs::create_dir_all(parent)?;
-        let mut file = NamedTempFile::new_in(parent)?;
-        file.write_all(&body)?;
-        file.persist(&path)?;
-        Ok(())
-    })();
-    if let Err(error) = save {
-        eprintln!("Could not cache loader metadata: {error:#}");
-    }
-    Ok(profile)
+    let url = super::assets_libs::parse_download_url(url.as_str())?;
+    http_cache::get(
+        client, &url, &path, METADATA_LIMIT, CacheMode::Reuse(MANIFEST_FRESHNESS),
+        Some(cancelled),
+        |body| {
+            let profile = serde_json::from_slice(body)
+                .with_context(|| format!("Parse {} {loader_version} profile", loader.name()))?;
+            validate_loader_profile(&profile, game_version)?;
+            Ok(profile)
+        },
+    )
 }
 
 fn validate_loader_profile(profile: &LoaderProfile, game_version: &str) -> Result<()> {
@@ -568,54 +507,26 @@ pub(super) fn read_liteloader_profile(
         .join(game_version)
         .join(format!("{loader_version}.json"));
 
-    let fetch_verified_profile = || -> Result<serde_json::Value> {
-        let metadata_client = download_servers::metadata_client(&meta_base)?;
-        let index_url = meta_base.join(&format!("{uid}/index.json"))?;
-        let comp_url = meta_base.join(&format!("{uid}/{loader_version}.json"))?;
-        let index_bytes = read_liteloader_metadata(&metadata_client, &index_url, cancelled)?;
-        let index: crate::meta::MetaIndex = serde_json::from_slice(&index_bytes)
-            .context("Parse Prism LiteLoader metadata index")?;
-        ensure!(
-            index.uid == uid && index.format_version == 1,
-            "Unexpected Prism LiteLoader metadata index identity"
-        );
-        let entry = index
-            .versions
-            .iter()
-            .find(|v| v.version == loader_version)
-            .with_context(|| format!("Prism Meta has no LiteLoader release {loader_version}"))?;
-        let expected_sha256 = entry
-            .sha256
-            .as_deref()
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .context("LiteLoader metadata entry has no SHA-256 digest")?;
-
-        let comp_bytes = read_liteloader_metadata(&metadata_client, &comp_url, cancelled)?;
-        ensure!(
-            format!("{:x}", Sha256::digest(&comp_bytes)).eq_ignore_ascii_case(expected_sha256),
-            "LiteLoader profile failed its SHA-256 integrity check"
-        );
-        let value: serde_json::Value = serde_json::from_slice(&comp_bytes)?;
-        if let Some(parent) = cache_path.parent() {
-            let _ = fs::create_dir_all(parent);
-            if let Ok(mut tmp) = NamedTempFile::new_in(parent)
-                && tmp.write_all(&comp_bytes).is_ok()
-            {
-                let _ = tmp.persist(&cache_path);
-            }
-        }
-        Ok(value)
-    };
-
-    let raw_profile = match fetch_verified_profile() {
+    let cached_profile = crate::meta::MetaClient::with_cache(root, false)
+        .fetch_verified_component(uid, loader_version, Some(cancelled), |body| {
+            let profile: serde_json::Value = serde_json::from_slice(body)?;
+            ensure!(
+                profile["formatVersion"].as_u64() == Some(1)
+                    && profile["uid"].as_str() == Some(uid)
+                    && profile["version"].as_str() == Some(loader_version),
+                "LiteLoader metadata profile does not match selected version"
+            );
+            Ok(profile)
+        });
+    let raw_profile = match cached_profile {
         Ok(value) => value,
-        Err(err) => {
-            if let Ok(cached) = read_json_file::<serde_json::Value>(&cache_path, METADATA_LIMIT) {
-                cached
-            } else {
-                return Err(err);
-            }
+        Err(error) if error.downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| error.is_connect() || error.is_timeout()) => {
+            // Older versions stored an already validated LiteLoader profile
+            // outside the shared component cache.
+            read_json_file::<serde_json::Value>(&cache_path, METADATA_LIMIT).or(Err(error))?
         }
+        Err(error) => return Err(error),
     };
 
     check_cancelled(cancelled)?;
@@ -627,17 +538,6 @@ pub(super) fn read_liteloader_profile(
     });
     check_cancelled(cancelled)?;
     profile
-}
-
-fn read_liteloader_metadata(client: &Client, url: &Url, cancelled: &AtomicBool) -> Result<Vec<u8>> {
-    check_cancelled(cancelled)?;
-    let response = client.get(url.clone()).send().context("Request LiteLoader metadata")?;
-    ensure!(
-        response.status().is_success(),
-        "LiteLoader metadata server returned HTTP {}",
-        response.status()
-    );
-    http::read_limited_bytes(response, METADATA_LIMIT, Some(cancelled))
 }
 
 fn liteloader_checksum(

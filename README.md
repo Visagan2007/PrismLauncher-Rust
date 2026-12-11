@@ -19,11 +19,9 @@ This project has no affiliation with or endorsement from the upstream Prism Laun
 <br>
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-3b82f6?style=for-the-badge&labelColor=15172b" alt="GPLv3 license"></a>
 
-<br><br>
+<p><img src="prism-rust/assets/docs/divider.svg" alt="" width="100%"></p>
 
-<img src="prism-rust/assets/docs/divider.svg" alt="" width="100%">
-
-<br>
+<p><a href="https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest"><img src="prism-rust/assets/docs/download-button.svg" alt="Download Prism Rust (Latest Release)"></a></p>
 
 <b>
 <a href="#getting-started">Get started</a> &nbsp;•&nbsp;

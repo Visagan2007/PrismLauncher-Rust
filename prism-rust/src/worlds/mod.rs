@@ -964,11 +964,8 @@ fn install_world_archive_with_step(
 pub fn delete_world(world_path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(world_path)?;
     ensure!(meta.is_dir(), "World path is not a directory");
-    if trash::delete(world_path).is_err() {
-        fs::remove_dir_all(world_path)
-            .with_context(|| format!("Delete world folder {}", world_path.display()))?;
-    }
-    Ok(())
+    crate::system::desktop_services::trash_or_remove(world_path, |path| fs::remove_dir_all(path))
+        .with_context(|| format!("Delete world folder {}", world_path.display()))
 }
 
 /// Removes `icon.png` inside a world directory if present. Returns `true` if removed.

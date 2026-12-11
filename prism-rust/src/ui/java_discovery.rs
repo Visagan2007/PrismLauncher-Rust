@@ -4,10 +4,8 @@ use std::sync::{
 };
 
 use crate::java_detector::{JavaRuntime, discover_java_runtimes};
-#[cfg(all(windows, target_arch = "x86_64"))]
 use crate::managed_java;
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 use super::run_guarded;
 use super::{
     Align, Align2, Context, Event, FontId, JavaSubTab, Launcher, Preferences, Sense,
@@ -45,7 +43,6 @@ impl JavaDiscovery {
     }
 }
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 pub(super) struct ManagedJavaInstall {
     pub(super) open: bool,
     major: u32,
@@ -53,20 +50,17 @@ pub(super) struct ManagedJavaInstall {
     message: Option<Result<String, String>>,
 }
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 struct InstallJob {
     id: u64,
     cancelled: Arc<AtomicBool>,
 }
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 impl Drop for InstallJob {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 }
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 impl Default for ManagedJavaInstall {
     fn default() -> Self {
         Self {
@@ -78,7 +72,6 @@ impl Default for ManagedJavaInstall {
     }
 }
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 impl ManagedJavaInstall {
     pub(super) fn close(&mut self) {
         self.open = false;
@@ -132,7 +125,6 @@ impl Preferences {
 
 impl Launcher {
     pub(super) fn start_java_discovery(&mut self, ctx: &Context) {
-        #[cfg(all(windows, target_arch = "x86_64"))]
         if self.managed_java_install.job.is_some() {
             return;
         }
@@ -153,17 +145,13 @@ impl Launcher {
     }
 
     pub(super) fn java_installations(&mut self, ui: &mut Ui) {
-        #[cfg(all(windows, target_arch = "x86_64"))]
         let installing = self.managed_java_install.job.is_some();
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
-        let installing = false;
         if matches!(self.java_discovery, JavaDiscovery::Idle) && !installing && !ui.is_sizing_pass()
         {
             self.start_java_discovery(ui.ctx());
         }
         ui.horizontal(|ui| {
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            if ui
+            if managed_java::platform_name().is_some() && ui
                 .add_enabled(
                     !self.managed_java_install.open && !installing,
                     egui::Button::new("Download"),
@@ -172,8 +160,7 @@ impl Launcher {
             {
                 self.managed_java_install.open = true;
             }
-            #[cfg(not(all(windows, target_arch = "x86_64")))]
-            if ui.button("Download").clicked() {
+            if managed_java::platform_name().is_none() && ui.button("Download").clicked() {
                 ui.ctx()
                     .open_url(egui::OpenUrl::new_tab("https://adoptium.net/"));
             }
@@ -206,7 +193,6 @@ impl Launcher {
             });
         });
         ui.add_space(4.0);
-        #[cfg(all(windows, target_arch = "x86_64"))]
         self.managed_java_controls(ui);
 
         let runtimes = match &self.java_discovery {
@@ -326,7 +312,6 @@ impl Launcher {
     }
 
     pub(super) fn confirm_managed_java_removal(&mut self, ctx: &Context, path: &Path) {
-        #[cfg(all(windows, target_arch = "x86_64"))]
         if self.managed_java_install.job.is_some() {
             return;
         }
@@ -344,7 +329,6 @@ impl Launcher {
         }
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(super) fn managed_java_controls(&mut self, ui: &mut Ui) {
         let panel = &mut self.managed_java_install;
         if !panel.open && panel.job.is_none() {
@@ -354,7 +338,9 @@ impl Launcher {
         let mut start = false;
         ui.group(|ui| {
             ui.strong("Install Java");
-            ui.label("Mojang · Windows x64");
+            if managed_java::platform_name() == Some("windows-x64") {
+                ui.label("Mojang · Windows x64");
+            }
             ui.add_enabled_ui(!installing, |ui| {
                 ui.horizontal(|ui| {
                     for major in managed_java::SUPPORTED_MAJORS {
@@ -384,7 +370,6 @@ impl Launcher {
         }
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
     fn start_managed_java_install(&mut self, ctx: &Context) {
         let id = self.next_request_id();
         let major = self.managed_java_install.major;
@@ -397,7 +382,7 @@ impl Launcher {
         let progress = self.begin_active_progress(
             ctx,
             "Please wait...",
-            "Reading Mojang Java metadata...",
+            managed_java::METADATA_STATUS,
         );
         progress.set_abortable(true, true);
         let cancelled = progress.cancelled_arc();

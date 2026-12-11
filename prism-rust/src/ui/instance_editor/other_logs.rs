@@ -481,7 +481,7 @@ impl Launcher {
         }
 
         if let Some(path) = delete_one_confirmed {
-            let res = trash::delete(&path).or_else(|_| fs::remove_file(&path).map_err(anyhow::Error::from));
+            let res = crate::system::desktop_services::trash_or_remove(&path, |path| fs::remove_file(path));
             if let Err(error) = res {
                 self.editor_selected_item = Some(path);
                 self.show_error(error.context("Deleting selected log file"));
@@ -497,8 +497,7 @@ impl Launcher {
         if let Some(targets) = delete_all_confirmed {
             let mut failures = Vec::new();
             for (path, display) in targets {
-                let result = trash::delete(&path)
-                    .or_else(|_| fs::remove_file(&path).map_err(anyhow::Error::from));
+                let result = crate::system::desktop_services::trash_or_remove(&path, |path| fs::remove_file(path));
                 if let Err(error) = result {
                     failures.push(format!("{display}: {error}"));
                 }

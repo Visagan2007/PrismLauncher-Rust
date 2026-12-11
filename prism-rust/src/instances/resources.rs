@@ -1677,12 +1677,10 @@ pub fn toggle_resource_enabled(path: &Path, enable: bool) -> Result<PathBuf> {
 pub fn remove_resources(folder: &Path, entries: &[&ResourceEntry]) -> Result<()> {
     for item in entries {
         if item.is_dir {
-            trash::delete(&item.path)
-                .or_else(|_| fs::remove_dir_all(&item.path).map_err(anyhow::Error::from))
+            crate::system::desktop_services::trash_or_remove(&item.path, |path| fs::remove_dir_all(path))
                 .with_context(|| format!("Removing {}", item.path.display()))?;
         } else {
-            trash::delete(&item.path)
-                .or_else(|_| fs::remove_file(&item.path).map_err(anyhow::Error::from))
+            crate::system::desktop_services::trash_or_remove(&item.path, |path| fs::remove_file(path))
                 .with_context(|| format!("Removing {}", item.path.display()))?;
         }
         if let Some(m) = &item.meta {

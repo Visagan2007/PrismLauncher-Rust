@@ -27,6 +27,7 @@ use crate::system::download_servers;
 use crate::system::http::{
     self, DigestKind, DownloadJobOptions, DynamicClientCache, ExpectedHash, TransferError,
 };
+use crate::system::http_cache::{self, CacheMode};
 use crate::system::progress::{TaskProgress, TaskStepHandle};
 
 mod fml;
@@ -224,8 +225,34 @@ pub(crate) fn prepare_forge_with_progress(
         Some(&cache),
         cancelled,
         |is_index| {
-            let url = if is_index { &index_url } else { &component_url };
-            read_metadata(&metadata_client, &metadata_base, url.clone(), cancelled)
+            if !is_index {
+                return read_metadata(&metadata_client, &metadata_base, component_url.clone(), cancelled);
+            }
+            let result = http_cache::get(
+                &metadata_client,
+                &index_url,
+                &cache.with_file_name("index.json"),
+                METADATA_LIMIT,
+                CacheMode::Reuse(Duration::ZERO),
+                Some(cancelled),
+                |bytes| {
+                    release_digest(loader, loader_version, minecraft_version, bytes)?;
+                    Ok(bytes.to_vec())
+                },
+            );
+            result.map_err(|error| {
+                if error.chain().any(|cause| {
+                    cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+                        !error.is_redirect() && (error.is_connect() || error.is_timeout()
+                            || error.is_request() || error.is_body())
+                    })
+                })
+                {
+                    MetadataError::Transport(error)
+                } else {
+                    MetadataError::Rejected(error)
+                }
+            })
         },
     )?;
     let downloads = match plan.launch {

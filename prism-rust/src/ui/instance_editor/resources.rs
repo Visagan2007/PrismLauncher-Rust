@@ -1650,6 +1650,7 @@ impl Launcher {
                         self.preferences.override_mod_download_loaders,
                         flame_client,
                     )
+                    .with_installed_resources(all_entries)
                     .with_disclosure_filter(&self.preferences.disclosure_filter)
                     .with_update_channel(UpdateChannel::from_preference(
                         &self.preferences.mod_update_channel,

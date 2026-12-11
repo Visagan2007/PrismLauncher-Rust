@@ -474,10 +474,11 @@ impl Launcher {
             return;
         }
         self.editor_page_state.version_page.deps_sync_in_flight = Some(instance.path.clone());
+        let root = self.store.root.clone();
         let (path, tx, ctx) = (instance.path.clone(), self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                crate::instances::components::resolve_instance_dependencies(&path)
+                crate::instances::components::resolve_instance_dependencies(&root, &path, explicit_reload)
             });
             let _ = tx.send(Event::VersionDepsResolved {
                 instance_path: path,

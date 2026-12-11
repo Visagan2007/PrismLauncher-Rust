@@ -20,6 +20,7 @@ pub(crate) fn supports_demo(version: &str) -> bool {
 }
 mod loaders;
 mod log_format;
+mod runtime_libraries;
 pub(crate) mod models;
 mod server_lookup;
 mod server_ping;

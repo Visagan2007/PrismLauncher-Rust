@@ -911,12 +911,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "contacts ATLauncher live catalog and downloads pack artwork"]
-    fn test_live_fetch_catalog() {
-        let packs = fetch_catalog().unwrap();
-        assert!(!packs.is_empty());
+    #[ignore = "contacts the ATLauncher live catalog and downloads public pack artwork and a manifest"]
+    fn test_live_fetch_catalog() -> Result<()> {
+        let packs = fetch_catalog()?;
         let view = catalog_view(&packs, "", AtlSort::Popularity);
-        assert_eq!(view[0].name, "All The Forge 10");
-        assert!(pack_icon(view[0]).is_ok());
+        let pack = view.first().context("ATLauncher returned an empty catalog")?;
+        let release = pack.versions.first().context("ATLauncher pack has no release")?;
+        let icon = pack_icon(pack)?;
+        assert!(icon.width() > 0 && icon.height() > 0);
+        let manifest = fetch_manifest(pack, release)?;
+        assert_eq!(manifest.minecraft, release.minecraft);
+        assert_eq!(manifest.version, release.version);
+        Ok(())
     }
 }

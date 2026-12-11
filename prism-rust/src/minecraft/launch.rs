@@ -25,7 +25,7 @@ use crate::system::progress::TaskProgress;
 use super::assets_libs::{
     allowed, allowed_with_features, check_cancelled, download_client, download_with_progress,
     install_assets_with_progress, install_libraries_with_progress,
-    install_log_configuration_with_progress, read_json_file, segment, select_libraries,
+    install_log_configuration_with_progress, read_json_file, reconstruct_legacy_assets, segment, select_libraries,
 };
 use super::custom_commands::{CommandContext, CommandPhase};
 use super::loaders::{read_loader_profile, version_details};
@@ -34,8 +34,9 @@ use super::models::{
     Argument, ArgumentValue, Arguments, Components, LaunchComponents, LaunchSettings, LaunchTarget,
     MinecraftLoader, Platform, ResolvedLaunchTarget, Session, VersionDetails,
 };
+use super::runtime_libraries::{RuntimeKind, RuntimeSelection, apply_runtime_libraries};
 use super::{DEFAULT_MINECRAFT_PORT, MAX_LOG_LINE, METADATA_LIMIT, OUTPUT_DRAIN_GRACE};
-use super::{legacy_applet, legacy_lwjgl, server_lookup};
+use super::{legacy_applet, server_lookup};
 use crate::instances::components::{resolve_component_patch_overrides, strip_windows_verbatim};
 
 pub(super) fn is_legacy_applet(details: &VersionDetails, components: &LaunchComponents) -> bool {
@@ -209,9 +210,6 @@ pub(crate) fn download_instance_files_with_progress(
     );
     let mut details = version_details(&client, &root, &instance.version, cancelled)?;
     let legacy_applet = is_legacy_applet(&details, &components);
-    if legacy_applet {
-        details.libraries = legacy_lwjgl::libraries(&platform)?;
-    }
     let libraries = root.join("libraries");
     let assets = root.join("assets");
     notify("Downloading Minecraft client and libraries…".into());
@@ -278,6 +276,16 @@ pub(crate) fn download_instance_files_with_progress(
             progress,
         )?;
     }
+    apply_runtime_libraries(
+        &components.runtime_libraries,
+        legacy_applet,
+        &platform,
+        &root,
+        &mut details.libraries,
+        loader_profile.as_mut(),
+        forge_profile.as_mut(),
+        cancelled,
+    )?;
     let selected_libraries = select_libraries(
         &details.libraries,
         loader_profile.as_ref(),
@@ -314,7 +322,6 @@ pub(crate) fn download_instance_files_with_progress(
         &client,
         &details.asset_index,
         &assets,
-        &game_dir,
         cancelled,
         workers,
         asset_progress(&notify),
@@ -680,19 +687,6 @@ pub(super) fn launch_with_java_discovery(
                 writeln!(&log, "{message}").context("Write Java memory warning")?;
                 notify(message.into());
             }
-            if legacy_applet {
-                ensure!(
-                    components
-                        .lwjgl2_version
-                        .as_deref()
-                        .is_none_or(|version| version == legacy_lwjgl::VERSION),
-                    "Minecraft 1.5.2 applet launch supports LWJGL {}",
-                    legacy_lwjgl::VERSION
-                );
-                // Prism's 1.5.2 component only supplies the game JAR and uses
-                // its own LWJGL component. Mojang's current manifest uses LaunchWrapper.
-                details.libraries = legacy_lwjgl::libraries(&platform)?;
-            }
             let game_hook = CommandContext {
                 java: &java,
                 ..hook
@@ -791,6 +785,16 @@ pub(super) fn launch_with_java_discovery(
                     )?);
                 }
             }
+            apply_runtime_libraries(
+                &components.runtime_libraries,
+                legacy_applet,
+                &platform,
+                &root,
+                &mut details.libraries,
+                loader_profile.as_mut(),
+                forge_profile.as_mut(),
+                cancelled,
+            )?;
             let selected_libraries = select_libraries(
                 &details.libraries,
                 loader_profile.as_ref(),
@@ -835,15 +839,17 @@ pub(super) fn launch_with_java_discovery(
                 .collect();
 
             preparing("Checking Minecraft assets…".into());
-            let virtual_assets = install_assets_with_progress(
+            let index = install_assets_with_progress(
                 &client,
                 &details.asset_index,
                 &assets,
-                &game_dir,
                 cancelled,
                 settings.download_workers,
                 asset_progress(&preparing),
                 progress,
+            )?;
+            let virtual_assets = reconstruct_legacy_assets(
+                index, &details.asset_index.id, &assets, &game_dir, cancelled, &diagnostic,
             )?;
             let jvm_classpath = classpath.iter().cloned().map(jvm_native_path);
             let classpath_arg = std::env::join_paths(jvm_classpath).context("Build Minecraft classpath")?;
@@ -887,7 +893,9 @@ pub(super) fn launch_with_java_discovery(
                 details.minecraft_arguments = Some(mc_args.clone());
             }
             let (mut jvm_args, mut game_args) = launch_arguments(&details, &platform, &values)?;
-            let uses_lwjgl2 = legacy_applet || components.lwjgl2_version.is_some()
+            let uses_lwjgl2 = components.runtime_libraries.iter().any(|selection| {
+                selection.kind == RuntimeKind::Lwjgl2 && !selection.disabled
+            })
                 || details.libraries.iter().any(|library| library.name.starts_with("org.lwjgl.lwjgl:lwjgl:"));
             apply_platform_jvm_args(
                 &platform, &components.patch_overrides.traits, uses_lwjgl2,
@@ -1155,11 +1163,31 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
     let pack: Components = read_json_file(&instance.path.join("mmc-pack.json"), METADATA_LIMIT)
         .context("Read instance components")?;
     let mut selected = None;
-    let mut lwjgl2_version = None;
+    let mut runtime_libraries = Vec::<RuntimeSelection>::new();
     let mut mappings_present = false;
     let mut jar_mods = Vec::new();
     let mut minecraft_present = false;
     for component in pack.components {
+        if let Some(kind) = RuntimeKind::from_uid(&component.uid) {
+            ensure!(
+                !runtime_libraries.iter().any(|selection| selection.kind == kind),
+                "The instance has multiple {} components",
+                component.uid
+            );
+            mappings_present |= !kind.is_lwjgl() && !component.disabled;
+            let has_local_libraries = crate::instances::components::read_component_patch(
+                &instance.path.join("patches"),
+                &component.uid,
+            )
+            .is_some_and(|patch| patch["libraries"].is_array());
+            runtime_libraries.push(RuntimeSelection {
+                kind,
+                version: component.version.or(component.cached_version),
+                disabled: component.disabled,
+                has_local_libraries,
+            });
+            continue;
+        }
         if component.disabled {
             continue;
         }
@@ -1169,9 +1197,7 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
                 ensure!(!instance.version.trim().is_empty(), "Select a Minecraft version in Edit → Version");
                 minecraft_present = true;
             }
-            "org.lwjgl3" | "net.minecraft.java" => {}
-            "org.lwjgl" => lwjgl2_version = component.version,
-            "net.fabricmc.intermediary" | "org.quiltmc.hashed" => mappings_present = true,
+            "net.minecraft.java" => {}
             uid if is_local_jar_mod(uid) => jar_mods.push(component.uid),
             uid => {
                 let Some(loader) = MinecraftLoader::from_uid(uid) else {
@@ -1200,7 +1226,7 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
     let patch_overrides = resolve_component_patch_overrides(instance)?;
     Ok(LaunchComponents {
         loader: selected,
-        lwjgl2_version,
+        runtime_libraries,
         main_jar: resolved_jars.main_jar,
         jar_mods: resolved_jars.jar_mods,
         extra_jvm_args,
@@ -1467,10 +1493,9 @@ fn install_launch_java(
     notify: &impl Fn(String),
     progress: Option<&Arc<TaskProgress>>,
 ) -> Result<Option<JavaRuntime>> {
-    #[cfg(all(windows, target_arch = "x86_64"))]
     {
         use crate::managed_java::{self, InstallProgress};
-        if managed_java::SUPPORTED_MAJORS.contains(&major) {
+        if managed_java::platform_name().is_some() && managed_java::SUPPORTED_MAJORS.contains(&major) {
             let progress_cb = |phase| match phase {
                 InstallProgress::ReadingMetadata => {
                     notify(format!("Reading managed Java {major} metadata…"));
@@ -1496,10 +1521,9 @@ fn install_launch_java(
                 progress,
             )
             .map(Some)
-            .context("Automatically install Mojang Java");
+            .context("Automatically install managed Java");
         }
     }
-    let _ = (root, major, component, cancelled, workers, notify, progress);
     Ok(None)
 }
 
@@ -1826,6 +1850,67 @@ impl Drop for ChildGuard {
     }
 }
 
+struct GameProcessTree {
+    #[cfg(unix)]
+    group: Option<libc::pid_t>,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl GameProcessTree {
+    fn attach(child: &Child) -> Self {
+        #[cfg(unix)]
+        return Self { group: libc::pid_t::try_from(child.id()).ok() };
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+            use windows::core::PCWSTR;
+
+            let attach = || -> windows::core::Result<OwnedHandle> {
+                // SAFETY: The new job has no name or inheritable attributes. Its handle is owned
+                // here. `child` keeps the process handle valid for the assignment.
+                unsafe {
+                    let handle = CreateJobObjectW(None, PCWSTR::null())?;
+                    let job = OwnedHandle::from_raw_handle(handle.0);
+                    AssignProcessToJobObject(handle, HANDLE(child.as_raw_handle()))?;
+                    Ok(job)
+                }
+            };
+            let job = attach().inspect_err(|error| {
+                log::warn!(target: "launcher::launch", "Could not supervise the game process tree: {error}");
+            }).ok();
+            Self { job }
+        }
+    }
+
+    fn release(&mut self) {
+        #[cfg(unix)]
+        { self.group = None; }
+        #[cfg(windows)]
+        { self.job = None; }
+    }
+}
+
+impl Drop for GameProcessTree {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            // SAFETY: The launcher created this process group for the game.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::JobObjects::TerminateJobObject;
+            // SAFETY: `job` owns this handle and contains only the launched game and its children.
+            let _ = unsafe { TerminateJobObject(HANDLE(job.as_raw_handle()), 1) };
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SessionRedactor {
     replacements: Vec<(String, &'static str)>,
@@ -1936,10 +2021,13 @@ pub(super) fn run_game_with_redactor(
 ) -> Result<()> {
     const POLL: Duration = Duration::from_millis(100);
     check_cancelled(cancelled)?;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = ChildGuard(command.spawn().map_err(|error| {
         game_state(GameProcessState::FailedToStart);
         error
     }).context("Start Minecraft Java process")?);
+    let mut process_tree = GameProcessTree::attach(&child.0);
     let stdout = child.0.stdout.take().context("Open Minecraft stdout")?;
     let stderr = child.0.stderr.take().context("Open Minecraft stderr")?;
     let (tx, rx) = mpsc::sync_channel(256);
@@ -1967,6 +2055,7 @@ pub(super) fn run_game_with_redactor(
         match startup {
             Ok(pid) => pid,
             Err(error) => {
+                drop(process_tree);
                 drop(child);
                 let deadline = Instant::now() + OUTPUT_DRAIN_GRACE;
                 while Instant::now() < deadline {
@@ -2048,8 +2137,12 @@ pub(super) fn run_game_with_redactor(
     #[cfg(target_os = "linux")]
     drop(game_mode);
     let status = match status {
-        Ok(status) => status,
+        Ok(status) => {
+            process_tree.release();
+            status
+        }
         Err(error) => {
+            drop(process_tree);
             drop(child);
             game_state(GameProcessState::Aborted);
             return Err(error);

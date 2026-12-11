@@ -460,7 +460,6 @@ impl Store {
         );
         let name = options.name.unwrap_or(&pack.name);
         validate_label("ATLauncher pack name", name)?;
-        check_legacy_profile(manifest)?;
         let mods = atlauncher_selected_mods(manifest, options.enabled_optional)?;
         let mut targets = BTreeSet::new();
         let mut resources = Vec::new();
@@ -494,6 +493,7 @@ impl Store {
             };
             resources.push((item, placement, manual));
         }
+        check_legacy_profile(manifest, &resources)?;
         resources.sort_by_key(|(_, destination, _)| match destination {
             Placement::Extract { .. } => 0,
             Placement::Exact { .. } => 1,
@@ -668,13 +668,13 @@ fn resolve_loader(
     Ok(Some((uid, version)))
 }
 
-fn check_legacy_profile(manifest: &AtlManifest) -> Result<()> {
+fn check_legacy_profile(manifest: &AtlManifest, resources: &[AtlPlannedMod<'_>]) -> Result<()> {
     ensure!(
         manifest.libraries.is_empty(),
         "This ATLauncher pack requires custom launch libraries"
     );
     let applies = |dependency: &str| {
-        dependency.is_empty() || manifest.mods.iter().any(|item| item.name == dependency)
+        dependency.is_empty() || resources.iter().any(|(item, _, _)| item.name == dependency)
     };
     if let Some(main) = &manifest.main_class {
         ensure!(
@@ -1249,6 +1249,8 @@ mod tests {
             "version": "fixture-1",
             "minecraft": "1.21.1",
             "loader": {"type": "fabric", "metadata": {"loader": "0.16.14"}},
+            "mainClass": {"mainClass": "fixture.OptionalMain", "depends": "Skipped"},
+            "extraArguments": {"arguments": "--tweakClass fixture.OptionalTweaker", "depends": "Skipped"},
             "configs": {"filesize": configs.len(), "sha1": format!("{:x}", Sha1::digest(&configs))},
             "mods": [
                 resource("Required", "mods", "server", "required.jar", "required.jar", b"required"),

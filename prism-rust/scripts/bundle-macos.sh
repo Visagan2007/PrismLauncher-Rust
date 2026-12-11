@@ -117,6 +117,28 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeExtensions</key><array><string>zip</string><string>mrpack</string></array>
+            <key>CFBundleTypeName</key><string>Prism instance archive</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+        </dict>
+    </array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>$bundle_id.import</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>prismlauncher</string>
+                <string>prism-rust</string>
+                <string>modrinth</string>
+                <string>curseforge</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 PLIST

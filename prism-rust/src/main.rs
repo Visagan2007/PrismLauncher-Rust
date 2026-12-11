@@ -14,7 +14,6 @@ pub mod worlds;
 
 // Short crate-local paths for commonly used modules.
 pub use java::{java_detector, java_version};
-#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
 pub use java::managed_java;
 pub use platform::{atlauncher, curseforge, ftb, ftb_legacy, mod_meta, modrinth, technic};
 pub use services::{meta, news};
@@ -93,6 +92,9 @@ fn main() -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     let folder_access = ui::folder_access::FolderAccess::restore(&root);
+    #[cfg(target_os = "macos")]
+    let mac_open = system::macos_open::MacOpenEvents::register()
+        .map_err(|error| show_startup_error(&root, error))?;
     let store = Store::new(root.clone()).map_err(|error| show_startup_error(&root, error))?;
     let mut viewport = ui::restore_main_window(&root);
     if !startup_shows_main_window(&command, &imports) {
@@ -130,7 +132,10 @@ fn main() -> Result<()> {
             let check_instance_path = startup_shows_main_window(&command, &imports);
             let mut launcher = ui::Launcher::new(cc, store);
             #[cfg(target_os = "macos")]
-            { launcher.folder_access = folder_access; }
+            {
+                launcher.folder_access = folder_access;
+                launcher.attach_mac_open_events(mac_open, &cc.egui_ctx);
+            }
             launcher.attach_local_peer(peer, &cc.egui_ctx);
             apply_initial_startup(&mut launcher, &cc.egui_ctx, command, imports, standalone_status);
             if check_instance_path {

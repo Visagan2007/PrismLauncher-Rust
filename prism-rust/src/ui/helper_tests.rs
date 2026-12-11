@@ -488,7 +488,7 @@ fn resolves_offline_and_demo_launch_identities_cleanly() -> Result<()> {
         .expect("empty offline name falls back to active account");
     assert!(matches!(
         fallback,
-        ResolvedLaunchAccount::Stored { ref uuid } if uuid == &saved.uuid
+        ResolvedLaunchAccount::Stored { ref uuid, .. } if uuid == &saved.uuid
     ));
 
     assert!(
@@ -510,9 +510,9 @@ fn explicit_launch_profile_prefers_a_saved_account_key_to_a_username() -> Result
     launcher.accounts = vec![same_name, matching_name, chosen.clone()];
 
     let account = launcher.resolve_launch_account(Some(chosen.account_key()), LaunchSessionMode::Normal)?;
-    assert!(matches!(account, Some(ResolvedLaunchAccount::Stored { uuid }) if uuid == chosen.uuid));
+    assert!(matches!(account, Some(ResolvedLaunchAccount::Stored { uuid, .. }) if uuid == chosen.uuid));
     let by_name = launcher.resolve_launch_account(Some("SharedName"), LaunchSessionMode::Normal)?;
-    assert!(matches!(by_name, Some(ResolvedLaunchAccount::Stored { uuid }) if uuid == "other"));
+    assert!(matches!(by_name, Some(ResolvedLaunchAccount::Stored { uuid, .. }) if uuid == "other"));
     Ok(())
 }
 

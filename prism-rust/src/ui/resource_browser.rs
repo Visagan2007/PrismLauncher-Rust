@@ -33,6 +33,8 @@ use crate::services::meta::MetaClient;
 use crate::system::http::{self, DownloadJobOptions, TransferError};
 use crate::system::progress::{TaskProgress, TaskStepHandle, truncate_url_human_friendly};
 
+mod dependency_resolution;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui) enum UpdateChannel {
     ReleasesOnly,
@@ -558,6 +560,7 @@ pub(in crate::ui) struct ResourceBrowserModal {
     pub(in crate::ui) instance_mc_version: String,
     pub(in crate::ui) instance_loaders: Vec<String>,
     pub(in crate::ui) installed_ids: HashSet<String>,
+    installed_dependencies: dependency_resolution::InstalledDependencies,
     pub(in crate::ui) active_provider: ProviderTab,
     pub(in crate::ui) flame_client: Option<Arc<CurseForgeClient>>,
     pub(in crate::ui) search_query: String,
@@ -616,6 +619,7 @@ impl ResourceBrowserModal {
             instance_mc_version,
             instance_loaders,
             installed_ids,
+            installed_dependencies: Default::default(),
             active_provider: ProviderTab::Modrinth,
             flame_client: flame_client.map(Arc::new),
             search_query: String::new(),
@@ -666,6 +670,18 @@ impl ResourceBrowserModal {
             }
             _ => false,
         }
+    }
+
+    pub(in crate::ui) fn with_installed_resources(mut self, entries: &[ResourceEntry]) -> Self {
+        self.installed_dependencies.versions = entries.iter()
+            .filter_map(|entry| entry.meta.as_ref())
+            .filter(|meta| !meta.project_id.is_empty() && matches!(meta.provider.as_str(), "modrinth" | "flame" | "curseforge"))
+            .map(|meta| ((ProviderTab::from_str(&meta.provider), meta.project_id.clone()), meta.version_id.clone()))
+            .collect();
+        self.installed_dependencies.files = entries.iter()
+            .map(|entry| dependency_resolution::comparable_filename(&entry.file_name))
+            .filter(|name| !name.is_empty()).collect();
+        self
     }
 
     pub(in crate::ui) fn with_disclosure_filter(mut self, filter: &[String]) -> Self {
@@ -1517,10 +1533,6 @@ impl ResourceBrowserModal {
             && base_items.iter().any(|item| {
                 item.version.dependencies.iter().any(|d| {
                         d.dep_type == "required"
-                            && d.project_id.as_deref().is_some_and(|pid| {
-                                !self.installed_ids.contains(pid)
-                                    && !base_items.iter().any(|b| b.provider == item.provider && b.project.id == pid)
-                            })
                     })
             });
 
@@ -1556,6 +1568,7 @@ impl ResourceBrowserModal {
             self.instance_mc_version.clone(),
             self.instance_loaders.clone(),
             self.installed_ids.clone(),
+            self.installed_dependencies.clone(),
             self.flame_client.clone(),
             cancel,
             Some(progress),
@@ -3007,168 +3020,17 @@ fn spawn_resolve_review_dependencies(
     mc_version: String,
     loaders: Vec<String>,
     installed_ids: HashSet<String>,
+    installed: dependency_resolution::InstalledDependencies,
     flame_client: Option<Arc<CurseForgeClient>>,
     cancel: Arc<AtomicBool>,
     progress: Option<Arc<TaskProgress>>,
 ) {
     let (ctx, tx) = (ctx.clone(), tx.clone());
     thread::spawn(move || {
-        let selected: HashSet<_> = base_items.iter()
-            .map(|item| (item.provider, item.project.id.as_str()))
-            .collect();
-        let filters = PackFilters {
-            loaders,
-            minecraft_versions: if mc_version.is_empty() {
-                Vec::new()
-            } else {
-                vec![mc_version.clone()]
-            },
-            ..Default::default()
-        };
-        let Some(first_folder) = base_items.first().map(|i| i.target_folder.clone()) else {
-            let _ = tx.send(super::Event::ResourceBrowser(
-                ResourceBrowserEvent::DependenciesResolved(req_id, Vec::new(), Vec::new()),
-            ));
-            ctx.request_repaint();
-            return;
-        };
-        let first_kind = base_items.first().map(|i| i.kind).unwrap_or(ResourceKind::Mods);
-
-        let mut needed_map: BTreeMap<(ProviderTab, String), Vec<String>> = BTreeMap::new();
-        for item in &base_items {
-            for dep in &item.version.dependencies {
-                if dep.dep_type != "required" {
-                    continue;
-                }
-                if let Some(pid) = dep.project_id.as_deref()
-                    && !installed_ids.contains(pid)
-                    && !selected.contains(&(item.provider, pid))
-                {
-                    needed_map
-                        .entry((item.provider, pid.to_owned()))
-                        .or_default()
-                        .push(item.project.title.clone());
-                }
-            }
-        }
-        let needed: Vec<_> = needed_map.into_iter().collect();
-
-        if needed.is_empty() {
-            let items = if cancel.load(Ordering::Relaxed)
-                || progress.as_ref().is_some_and(|p| p.is_cancelled())
-            {
-                Vec::new()
-            } else {
-                build_review_items(&base_items, Vec::new())
-            };
-            let _ = tx.send(super::Event::ResourceBrowser(
-                ResourceBrowserEvent::DependenciesResolved(req_id, items, Vec::new()),
-            ));
-            ctx.request_repaint();
-            return;
-        }
-
-        let is_cancelled = || {
-            cancel.load(Ordering::Relaxed) || progress.as_ref().is_some_and(|p| p.is_cancelled())
-        };
-        type DependencyResult = std::result::Result<ReviewItem, String>;
-        let slots: Vec<Mutex<Option<DependencyResult>>> =
-            (0..needed.len()).map(|_| Mutex::new(None)).collect();
-        let pairs: Vec<_> = needed.iter().zip(slots.iter()).collect();
-        let total = pairs.len();
-        if let Some(p) = &progress {
-            p.set_abortable(true, true);
-            p.set_status("Checking for dependencies...");
-            p.set_progress(0, Some(total as u64));
-        }
-
-        let _ = super::run_guarded(|| {
-            let api_base = modrinth::api_base();
-            let _ = http::run_download_job(
-                &pairs,
-                DownloadJobOptions {
-                    job_name: "Checking for dependencies...",
-                    workers: http::configured_concurrent_downloads(),
-                    max_tries: 0,
-                    ask_retry: false,
-                },
-                progress.as_ref(),
-                &cancel,
-                |&(((provider, dep_pid), _), _)| {
-                    (total > 1 && *provider == ProviderTab::Modrinth)
-                        .then(|| reqwest::Url::parse(&format!("{api_base}/project/{dep_pid}")).ok())
-                        .flatten()
-                },
-                |&(((provider, dep_pid), req_by), slot), step, worker_cancel| {
-                    if worker_cancel.load(Ordering::Relaxed) || is_cancelled() {
-                        return Err(TransferError::cancelled(None));
-                    }
-                    if total == 1 {
-                        step.set_status("Checking for dependencies...");
-                    } else {
-                        step.set_status(format!("Checking dependency {dep_pid}..."));
-                    }
-                    let result = load_resource_dependency(
-                        *provider,
-                        dep_pid,
-                        first_kind,
-                        &filters,
-                        flame_client.as_deref(),
-                        worker_cancel,
-                    );
-                    match result {
-                        Ok((project, version)) => {
-                            let maybe_installed = installed_ids.contains(&project.id)
-                                || installed_ids.contains(&project.slug);
-                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(ReviewItem {
-                                download: SelectedDownload {
-                                    provider: *provider,
-                                    project,
-                                    version,
-                                    target_folder: first_folder.clone(),
-                                    kind: first_kind,
-                                    enabled: !maybe_installed,
-                                },
-                                required_by: req_by.clone(),
-                                maybe_installed,
-                                expanded: true,
-                            }));
-                            if total == 1 && let Some(p) = &progress {
-                                p.set_progress(1, Some(1));
-                            }
-                            Ok(())
-                        }
-                        Err(_) if worker_cancel.load(Ordering::Relaxed) || is_cancelled() => {
-                            Err(TransferError::cancelled(None))
-                        }
-                        Err(error) => {
-                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!(
-                                "{} dependency {dep_pid} (required by {}): {error:#}",
-                                provider.label(), req_by.join(", ")
-                            )));
-                            Err(TransferError::from_anyhow(None, error))
-                        }
-                    }
-                },
-            );
-            Ok(())
-        });
-
-        let (items, warnings) = if is_cancelled() {
-            (Vec::new(), Vec::new())
-        } else {
-            let mut deps = Vec::new();
-            let mut warnings = Vec::new();
-            for slot in slots {
-                if let Some(entry) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                    match entry {
-                        Ok(item) => deps.push(item),
-                        Err(warn) => warnings.push(warn),
-                    }
-                }
-            }
-            (build_review_items(&base_items, deps), warnings)
-        };
+        let (items, warnings) = super::run_guarded(|| Ok(dependency_resolution::resolve(
+            &base_items, &mc_version, &loaders, &installed_ids, &installed,
+            flame_client.as_deref(), &cancel, progress.as_ref(),
+        ))).unwrap_or_else(|error| (build_review_items(&base_items, Vec::new()), vec![format!("{error:#}")]));
         let _ = tx.send(super::Event::ResourceBrowser(
             ResourceBrowserEvent::DependenciesResolved(req_id, items, warnings),
         ));
@@ -3633,56 +3495,14 @@ fn resolve_required_dependencies(
     warnings: &mut Vec<String>,
     cancelled: &AtomicBool,
 ) {
-    let mut seen = HashSet::new();
-    for item in items.iter() {
-        seen.insert((item.provider, item.project.id.clone()));
-    }
-    let filters = PackFilters {
-        loaders: loaders.to_vec(),
-        minecraft_versions: if mc_version.is_empty() {
-            Vec::new()
-        } else {
-            vec![mc_version.to_owned()]
-        },
-        ..Default::default()
-    };
-    let mut extra = Vec::new();
-    for item in items.iter() {
-        if cancelled.load(Ordering::Relaxed) {
-            return;
-        }
-        for dep in &item.version.dependencies {
-            if cancelled.load(Ordering::Relaxed) {
-                return;
-            }
-            if dep.dep_type != "required" {
-                continue;
-            }
-            let Some(dep_pid) = dep.project_id.as_deref() else {
-                continue;
-            };
-            if installed_ids.contains(dep_pid) || !seen.insert((item.provider, dep_pid.to_owned())) {
-                continue;
-            }
-            match load_resource_dependency(
-                item.provider, dep_pid, item.kind, &filters, flame_client, cancelled,
-            ) {
-                Ok((project, version)) => extra.push(SelectedDownload {
-                    provider: item.provider,
-                    project,
-                    version,
-                    target_folder: item.target_folder.clone(),
-                    kind: item.kind,
-                    enabled: true,
-                }),
-                Err(error) if !cancelled.load(Ordering::Relaxed) => {
-                    warnings.push(format!("{} dependency {dep_pid}: {error:#}", item.provider.label()));
-                }
-                Err(_) => return,
-            }
-        }
-    }
-    items.extend(extra);
+    let (review, dependency_warnings) = dependency_resolution::resolve(
+        items, mc_version, loaders, installed_ids, &dependency_resolution::InstalledDependencies::default(),
+        flame_client, cancelled, None,
+    );
+    warnings.extend(dependency_warnings);
+    items.extend(review.into_iter()
+        .filter(|row| !row.required_by.is_empty() && row.download.enabled)
+        .map(|row| row.download));
 }
 
 struct StagedDownloadSpec<'a> {
@@ -7475,6 +7295,7 @@ mod resource_browser_tests {
                                 "date_published": "2026-01-01T00:00:00Z",
                                 "game_versions": ["1.21.1"],
                                 "loaders": ["fabric"],
+                                "dependencies": [{"version_id": "leaf-pinned", "dependency_type": "required"}],
                                 "files": [{
                                     "filename": "dep-ok.jar",
                                     "primary": true,
@@ -7493,6 +7314,22 @@ mod resource_browser_tests {
                                 "slug": "dep-ok"
                             })
                             .to_string();
+                            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        } else if req_line.contains("/v2/version/leaf-pinned") {
+                            let body = serde_json::json!({
+                                "id": "leaf-pinned", "project_id": "dep-leaf", "name": "Pinned leaf",
+                                "version_number": "0.9", "version_type": "release", "date_published": "2026-01-01T00:00:00Z",
+                                "game_versions": ["1.21.1"], "loaders": ["fabric"],
+                                "dependencies": [
+                                    {"project_id": "root", "dependency_type": "required"},
+                                    {"project_id": "dep-ok", "dependency_type": "required"}
+                                ],
+                                "files": [{"filename": "dep-leaf.jar", "primary": true, "size": 10,
+                                    "url": "https://cdn.modrinth.com/dep-leaf.jar", "hashes": {"sha512": "a".repeat(128)}}]
+                            }).to_string();
+                            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        } else if req_line.contains("GET /v2/project/dep-leaf ") {
+                            let body = r#"{"id":"dep-leaf","title":"Leaf","description":"Nested mod","slug":"dep-leaf"}"#;
                             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         } else {
                             let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -7530,19 +7367,28 @@ mod resource_browser_tests {
                 version_id: None,
                 dep_type: "required".into(),
             },
+            UnifiedDependency { project_id: Some("bundled".into()), version_id: None, dep_type: "required".into() },
+            UnifiedDependency { project_id: Some("bundled".into()), version_id: None, dep_type: "embedded".into() },
+            UnifiedDependency { project_id: None, version_id: Some("already-pinned".into()), dep_type: "required".into() },
         ];
 
         let saw_retry = Arc::new(AtomicBool::new(false));
         let saw_retry_w = Arc::clone(&saw_retry);
+        let saw_first_batch = Arc::new(AtomicBool::new(false));
+        let saw_first_batch_w = Arc::clone(&saw_first_batch);
         let cell = Arc::new(Mutex::new(None::<Arc<TaskProgress>>));
         let cell_w = Arc::clone(&cell);
         let progress = TaskProgress::new(
             "Please wait...",
             Arc::new(move || {
-                if let Some(p) = cell_w.lock().unwrap().as_ref()
-                    && p.snapshot().retry_prompt.is_some()
-                {
-                    saw_retry_w.store(true, Ordering::Release);
+                if let Some(p) = cell_w.lock().unwrap().as_ref() {
+                    let snapshot = p.snapshot();
+                    if snapshot.retry_prompt.is_some() {
+                        saw_retry_w.store(true, Ordering::Release);
+                    }
+                    if snapshot.is_multi_step && snapshot.total == Some(2) {
+                        saw_first_batch_w.store(true, Ordering::Release);
+                    }
                 }
             }),
         );
@@ -7561,6 +7407,10 @@ mod resource_browser_tests {
             "1.21.1".into(),
             vec!["fabric".into()],
             HashSet::new(),
+            dependency_resolution::InstalledDependencies {
+                versions: HashMap::from([((ProviderTab::Modrinth, "installed".into()), "already-pinned".into())]),
+                ..Default::default()
+            },
             None,
             cancel,
             Some(Arc::clone(&progress)),
@@ -7571,16 +7421,20 @@ mod resource_browser_tests {
         server.join().unwrap();
 
         assert!(!saw_retry.load(Ordering::Acquire), "dep resolution must use ask_retry = false");
-        let snap = progress.snapshot();
-        assert!(snap.is_multi_step);
-        assert_eq!(snap.total, Some(2));
+        assert!(saw_first_batch.load(Ordering::Acquire));
         match ev {
             super::super::Event::ResourceBrowser(ResourceBrowserEvent::DependenciesResolved(
                 12,
                 items,
                 warnings,
             )) => {
-                assert!(items.iter().any(|i| i.download.project.id == "dep-ok"));
+                assert_eq!(items.len(), 3);
+                let parent = items.iter().find(|item| item.download.project.id == "dep-ok").unwrap();
+                assert_eq!(parent.required_by, ["Leaf", "Root Mod"]);
+                let leaf = items.iter().find(|item| item.download.project.id == "dep-leaf").unwrap();
+                assert_eq!(leaf.download.version.id, "leaf-pinned");
+                assert_eq!(leaf.required_by, ["Dep OK"]);
+                assert_eq!(warnings.len(), 1);
                 assert!(
                     warnings.iter().any(|w| w.contains("dep-fail")),
                     "warnings={warnings:?}"

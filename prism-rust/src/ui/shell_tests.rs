@@ -1664,6 +1664,56 @@ fn curseforge_uses_default_key_out_of_the_box_when_unconfigured() -> Result<()> 
 }
 
 #[test]
+fn custom_version_filters_keep_selection_in_the_visible_list() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.versions = [
+        ("1.21.1", "release"),
+        ("24w20a", "snapshot"),
+        ("b1.8.1", "old_beta"),
+        ("a1.2.6", "old_alpha"),
+        ("experimental-1", "experiment"),
+    ].into_iter().map(|(id, kind)| serde_json::from_value(serde_json::json!({
+        "id": id, "type": kind, "url": "https://example.test/version.json"
+    }))).collect::<std::result::Result<_, _>>()?;
+    let mut form = NewForm { version: "1.21.1".into(), ..Default::default() };
+    assert_eq!(launcher.filter_versions(&form), vec![0]);
+
+    let render = |launcher: &mut Launcher, form: &mut NewForm| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 660.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, form, 620.0));
+        });
+    };
+
+    form.filter_releases = false;
+    for (kind, index) in [("snapshot", 1), ("old_beta", 2), ("old_alpha", 3), ("experiment", 4)] {
+        form.filter_snapshots = kind == "snapshot";
+        form.filter_betas = kind == "old_beta";
+        form.filter_alphas = kind == "old_alpha";
+        form.filter_experiments = kind == "experiment";
+        assert_eq!(launcher.filter_versions(&form), vec![index]);
+        render(&mut launcher, &mut form);
+        assert_eq!(form.version, launcher.versions[index].id);
+    }
+
+    form.filter_experiments = false;
+    assert_eq!(launcher.filter_versions(&form), vec![0, 1, 2, 3, 4]);
+    form.search = "no matching version".into();
+    render(&mut launcher, &mut form);
+    assert!(form.version.is_empty());
+    form.search.clear();
+    render(&mut launcher, &mut form);
+    assert_eq!(form.version, "1.21.1");
+    Ok(())
+}
+
+#[test]
 fn new_instance_all_tabs_render_headers_pinned_footer_and_framed_panes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_path_buf())?;
@@ -5290,12 +5340,16 @@ fn help_clear_metadata_cache_empties_managed_caches_and_retains_other_data() -> 
         "cache/metadata.json",
         "mods/minecraftforge/libs/library.jar",
         "translations/index.json",
+        "loader-profiles/net.fabricmc.fabric-loader/1.21.1/0.16.5.json",
+        "versions/version_manifest_v2.json",
+        "versions/.http-validators/version_manifest_v2.json",
     ];
     let retained = [
         "assets/objects/00/object",
         "mods/my-mod.jar",
         "java/managed-runtime",
         "instances/my-instance/instance.cfg",
+        "versions/1.21.1/1.21.1.jar",
     ];
     for file in purged.iter().chain(&retained) {
         let path = store.root.join(file);
@@ -5326,13 +5380,57 @@ fn help_clear_metadata_cache_empties_managed_caches_and_retains_other_data() -> 
     for file in purged {
         assert!(!root.path().join(file).exists(), "{file} should be evicted");
     }
-    for folder in ["meta", "assets/indexes", "libraries", "cache", "mods/minecraftforge/libs", "translations"] {
+    for folder in ["meta", "assets/indexes", "libraries", "cache", "mods/minecraftforge/libs", "translations", "loader-profiles", "versions"] {
         assert!(root.path().join(folder).is_dir(), "{folder} should be retained");
     }
     for file in retained {
         assert!(root.path().join(file).is_file(), "{file} should be retained");
     }
     assert!(launcher.world_join_support.is_empty());
+    Ok(())
+}
+
+#[test]
+fn native_open_reveals_the_root_and_queues_valid_requests_in_order() -> Result<()> {
+    use crate::system::desktop_open::DesktopOpen;
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let archive = root.path().join("日本語 pack.mrpack");
+    fs::write(&archive, b"fixture")?;
+    let file_url = reqwest::Url::from_file_path(&archive)
+        .map_err(|_| anyhow::anyhow!("Invalid test archive path"))?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let exit_status = Arc::new(std::sync::atomic::AtomicI32::new(1));
+    launcher.standalone_exit = Some(Arc::clone(&exit_status));
+    launcher.game_window_state = GameWindowState::MinimizedByClose;
+
+    let out = ctx.run(egui::RawInput::default(), |ctx| {
+        launcher.handle_desktop_open(ctx, DesktopOpen::Reopen);
+    });
+    let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
+    assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+    assert!(commands.contains(&egui::ViewportCommand::Focus));
+    assert_eq!(exit_status.load(Ordering::Relaxed), 0);
+    assert!(launcher.standalone_exit.is_none());
+    assert!(launcher.queued_imports.is_empty());
+
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        launcher.handle_desktop_open(
+            ctx,
+            DesktopOpen::Import(vec![
+                file_url.as_str().into(),
+                "unknown-protocol://nothing".into(),
+                "modrinth://modpack/fabulously-optimized".into(),
+            ]),
+        );
+    });
+    assert!(matches!(launcher.queued_imports.pop_front(), Some(ArchiveInput::Local(path)) if path == archive));
+    assert!(matches!(launcher.queued_imports.pop_front(), Some(ArchiveInput::Modrinth(slug)) if slug == "fabulously-optimized"));
+    assert!(launcher.queued_imports.is_empty());
+    assert!(launcher.error.is_some());
     Ok(())
 }
 
@@ -5888,7 +5986,7 @@ fn launch_without_a_default_prompts_for_an_account_and_persists_the_choice() -> 
         if draft.instance.id == instance.id && draft.selected.is_none()));
     launcher.request_close_dialog(&ctx);
     assert!(matches!(&launcher.dialog, Some(Dialog::Message(message))
-        if matches!(message.continuation, MessageContinuation::OfferDemoLaunch(_))));
+        if matches!(message.continuation, MessageContinuation::OfferDemoLaunch(..))));
 
     launcher.dialog = None;
     launcher.launch(&ctx, instance.clone());
@@ -7274,6 +7372,7 @@ fn settings_accounts_shows_add_microsoft_and_unlocked_offline_and_live_msa_statu
             state: auth::AccountState::Expired,
             error: Some("Session expired".into()),
             network_error: false,
+            server_unavailable: false,
             validity: auth::Validity::None,
             in_use: true,
         },
@@ -7444,6 +7543,41 @@ fn setup_wizard_account_page_offers_microsoft_and_offline_and_qr_login() -> Resu
 }
 
 #[test]
+fn modified_launch_shortcuts_take_precedence_and_gate_demo_by_version() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let modern = store.create("Demo fixture", "", "1.3.1", "default")?;
+    let legacy = store.create("Legacy fixture", "", "1.2.5", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let press_demo = |launcher: &mut Launcher| {
+        let modifiers = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+        let input = egui::RawInput {
+            modifiers,
+            events: vec![egui::Event::Key {
+                key: egui::Key::O,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| launcher.shortcuts(ctx));
+    };
+
+    launcher.select(modern.id.clone());
+    press_demo(&mut launcher);
+    assert!(matches!(&launcher.dialog, Some(Dialog::Demo(instance, _)) if instance.id == modern.id));
+    launcher.dialog = None;
+
+    launcher.select(legacy.id);
+    press_demo(&mut launcher);
+    assert!(launcher.dialog.is_none());
+    Ok(())
+}
+
+#[test]
 fn launch_msa_preflight_handles_reauth_offline_fallback_and_demo_gating() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
@@ -7481,21 +7615,36 @@ fn launch_msa_preflight_handles_reauth_offline_fallback_and_demo_gating() -> Res
     launcher.set_active_account("msa-preflight".into());
 
     // 1. Offline MSA account -> Normal launch opens ChooseOfflineNameDialog cleanly.
+    let target = Some(LaunchTarget::Server("localhost:25565".into()));
+    launcher.preferences.last_offline_player_name = "Remembered".into();
     launcher.account_states.insert(
         "msa-preflight".into(),
         AccountRuntimeState {
             state: auth::AccountState::Offline,
             error: Some("Network offline".into()),
             network_error: true,
+            server_unavailable: false,
             validity: auth::Validity::Certain,
             in_use: false,
         },
     );
-    launcher.launch_with_target(&ctx, instance.clone(), None, None);
+    let account = launcher.accounts[0].clone();
+    let offline = launcher.account_states[account.account_key()].clone();
+    assert!(!launcher.finish_msa_launch_checks(&ctx, instance.clone(), target.clone(), &account, &offline));
     assert!(
-        matches!(launcher.dialog, Some(Dialog::ChooseOfflineName(_))),
+        matches!(&launcher.dialog, Some(Dialog::ChooseOfflineName(draft))
+            if draft.name == "Remembered" && draft.reason == OfflineLaunchReason::ConnectionLost
+                && draft.account_key == account.account_key()
+                && matches!(&draft.target, Some(LaunchTarget::Server(address)) if address == "localhost:25565")),
         "Expected ChooseOfflineName dialog on Offline MSA normal launch"
     );
+    let outage = AccountRuntimeState { server_unavailable: true, ..offline };
+    assert!(!launcher.finish_msa_launch_checks(&ctx, instance.clone(), target.clone(), &account, &outage));
+    assert!(matches!(&launcher.dialog, Some(Dialog::ChooseOfflineName(draft))
+        if draft.reason == OfflineLaunchReason::AuthenticationUnavailable));
+    let resolved = launcher.resolve_launch_account(Some(account.account_key()), LaunchSessionMode::Offline(Some("Remembered".into())))?;
+    assert!(matches!(resolved, Some(ResolvedLaunchAccount::Stored { uuid, offline_name: Some(name) })
+        if uuid == account.account_key() && name == "Remembered"));
     launcher.dialog = None;
 
     // 2. Expired / Errored MSA account -> prompts re-auth MessageBox.
@@ -7505,6 +7654,7 @@ fn launch_msa_preflight_handles_reauth_offline_fallback_and_demo_gating() -> Res
             state: auth::AccountState::Expired,
             error: Some("Token expired".into()),
             network_error: false,
+            server_unavailable: false,
             validity: auth::Validity::None,
             in_use: false,
         },
@@ -7526,13 +7676,15 @@ fn launch_msa_preflight_handles_reauth_offline_fallback_and_demo_gating() -> Res
             state: auth::AccountState::Online,
             error: None,
             network_error: false,
+            server_unavailable: false,
             validity: auth::Validity::Certain,
             in_use: false,
         },
     );
     launcher.launch_offline(&ctx, instance.clone());
     assert!(
-        matches!(launcher.dialog, Some(Dialog::ChooseOfflineName(_))),
+        matches!(&launcher.dialog, Some(Dialog::ChooseOfflineName(draft))
+            if draft.reason == OfflineLaunchReason::Explicit && draft.name == "Remembered"),
         "Expected ChooseOfflineName dialog on Launch Offline with MSA account"
     );
     launcher.dialog = None;
@@ -7554,15 +7706,17 @@ fn launch_msa_preflight_handles_reauth_offline_fallback_and_demo_gating() -> Res
             state: auth::AccountState::Online,
             error: None,
             network_error: false,
+            server_unavailable: false,
             validity: auth::Validity::Certain,
             in_use: false,
         },
     );
-    launcher.launch_with_target(&ctx, instance.clone(), None, None);
+    launcher.launch_with_target(&ctx, instance.clone(), target, None);
     assert!(
         matches!(
             &launcher.dialog,
-            Some(Dialog::Message(q)) if matches!(q.continuation, MessageContinuation::OfferDemoLaunch(_))
+            Some(Dialog::Message(q)) if matches!(&q.continuation,
+                MessageContinuation::OfferDemoLaunch(_, Some(LaunchTarget::Server(address))) if address == "localhost:25565")
         ),
         "Expected Demo offer prompt when !owns_minecraft"
     );
@@ -7583,6 +7737,7 @@ fn launch_msa_preflight_handles_reauth_offline_fallback_and_demo_gating() -> Res
             state: auth::AccountState::Online,
             error: None,
             network_error: false,
+            server_unavailable: false,
             validity: auth::Validity::Certain,
             in_use: false,
         },
@@ -7599,6 +7754,7 @@ fn launch_msa_preflight_handles_reauth_offline_fallback_and_demo_gating() -> Res
         instance,
         resolved: ResolvedLaunchAccount::Stored {
             uuid: "msa-preflight".into(),
+            offline_name: None,
         },
         settings: LaunchSettings::default(),
         close_after_launch: false,
@@ -8006,6 +8162,7 @@ fn msa_review_regressions_preflight_tokens_keys_and_gating() -> Result<()> {
             state: auth::AccountState::Unchecked,
             error: None,
             network_error: false,
+            server_unavailable: false,
             validity: auth::Validity::Assumed,
             in_use: false,
         },
@@ -8171,6 +8328,7 @@ fn msa_review_regressions_preflight_tokens_keys_and_gating() -> Result<()> {
                 message: "Auth revoked".into(),
                 hard_failure: true,
                 network_error: false,
+                server_unavailable: false,
             }),
         })
         .ok();
@@ -8635,6 +8793,72 @@ fn active_progress_detached_allow_error_host_routes_error_to_topmost_viewport_on
     );
     assert!(launcher.setup_wizard.is_some());
 
+    Ok(())
+}
+
+#[test]
+fn main_window_close_keeps_the_game_supervised_and_reveals_failures() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Window lifecycle", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let closed_frame = |launcher: &mut Launcher| {
+        let mut input = egui::RawInput::default();
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+        ctx.run(input, |ctx| launcher.protect_dialog_on_close(ctx)).viewport_output
+            .remove(&egui::ViewportId::ROOT).unwrap().commands
+    };
+
+    for (failed, reactivate, quit_after_game_stop) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        launcher.game_window_state = GameWindowState::Visible;
+        launcher.dialog = None;
+        launcher.launcher_cancel = Some(Arc::new(AtomicBool::new(false)));
+        launcher.active_launch = Some(ActiveLaunchSession {
+            instance_id: instance.id.clone(),
+            worker_instance_id: instance.id.clone(),
+            instance_uuid: instance.persisted_uuid(),
+            account_key: None,
+            started_at: Some(Instant::now()),
+            close_after_launch: false,
+            quit_after_game_stop,
+            show_console_on_launch: false,
+            show_console_on_error: true,
+            auto_close_console: false,
+            record_game_time: false,
+            minimized_by_launch: false,
+        });
+
+        let commands = closed_frame(&mut launcher);
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(true)));
+        assert!(!launcher.launcher_cancel.as_ref().unwrap().load(Ordering::Relaxed));
+        if reactivate {
+            let reopened = ctx.run(egui::RawInput::default(), |ctx| launcher.reveal_main_window(ctx));
+            assert!(reopened.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Visible(true)));
+            launcher.open_edit_log(instance.clone());
+        }
+        let result = if failed { Err(anyhow::anyhow!("Fixture game failed")) } else { Ok(()) };
+        launcher.tx.send(Event::Exited(instance.id.clone(), result))?;
+        let exited = ctx.run(egui::RawInput::default(), |ctx| launcher.events(ctx));
+        let commands = &exited.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(launcher.active_launch.is_none());
+        assert_eq!(commands.contains(&egui::ViewportCommand::Close), quit_after_game_stop || (!failed && !reactivate));
+        if failed {
+            assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+            assert_eq!(launcher.error.as_deref(), Some("Fixture game failed"));
+            assert!(matches!(&launcher.dialog, Some(Dialog::Edit(_, EditPage::Log, _))));
+            launcher.clear_error();
+        }
+        if quit_after_game_stop {
+            assert!(!closed_frame(&mut launcher).contains(&egui::ViewportCommand::CancelClose));
+        }
+    }
     Ok(())
 }
 
@@ -9298,6 +9522,86 @@ fn active_progress_blocks_background_shortcuts_across_edit_tabs_and_skins() -> R
 }
 
 #[test]
+fn launch_refresh_waits_for_the_active_account_and_ignores_superseded_results() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Refresh contention", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let fixture = |id: &str, uuid: &str| Account {
+        id: id.into(),
+        uuid: uuid.into(),
+        username: "RefreshFixture".into(),
+        account_type: auth::AccountType::Msa,
+        msa_client_id: "11111111-2222-4333-8444-555555555555".into(),
+        msa_token: Some(auth::StoredToken { refresh_token: "fixture".into(), ..Default::default() }),
+        ..Default::default()
+    };
+    let first = auth::upsert_msa(root.path(), fixture("refresh-first", "1234567890abcdef1234567890abcdef"))?;
+    let second = auth::upsert_msa(root.path(), fixture("refresh-second", "abcdef1234567890abcdef1234567890"))?;
+    launcher.load_accounts();
+    let first = launcher.accounts.iter().find(|account| account.matches_key(first.account_key())).unwrap().clone();
+    let second_key = second.account_key();
+    launcher.preferences.msa_client_id_override = "a1111111-2222-4333-8444-555555555555".into();
+    launcher.set_active_account(second_key.into());
+    let old_request = Arc::new(AtomicBool::new(false));
+    launcher.account_refresh.claim_active(first.account_key(), old_request.clone());
+
+    let target = Some(LaunchTarget::Server("localhost:25565".into()));
+    launcher.launch_with_target(&ctx, instance.clone(), target.clone(), None);
+    assert!(launcher.account_refresh.owns_request(first.account_key(), &old_request));
+    let queued = launcher.launch_refresh_wait.as_ref().context("Launch should queue for the active refresh")?;
+    assert_eq!(queued.account_key, second_key);
+    queued.cancel.store(true, Ordering::Relaxed);
+    launcher.poll_launch_refresh_abort();
+    assert!(!old_request.load(Ordering::Relaxed));
+    assert!(launcher.launch_refresh_wait.is_none());
+
+    launcher.launch_with_target(&ctx, instance, target, None);
+    launcher.set_active_account(first.account_key().into());
+    launcher.account_refresh.discard(first.account_key());
+    let replacement = Arc::new(AtomicBool::new(false));
+    launcher.account_refresh.claim_active(first.account_key(), replacement.clone());
+    let outcome = |state| crate::system::msa::AuthFlowOutcome {
+        account: first.clone(),
+        state,
+        error: Some("Fixture account refresh ended".into()),
+        network_error: false,
+        server_unavailable: false,
+    };
+    launcher.tx.send(Event::AccountRefreshFinished {
+        original: Box::new(first.clone()), request: old_request,
+        outcome: outcome(auth::AccountState::Expired),
+    })?;
+    launcher.events(&ctx);
+    assert!(launcher.account_refresh.owns_request(first.account_key(), &replacement));
+    assert!(auth::accounts(root.path())?[0].msa_token.as_ref().is_some_and(|token| token.refresh_token == "fixture"));
+
+    launcher.tx.send(Event::AccountRefreshFinished {
+        original: Box::new(first.clone()), request: replacement,
+        outcome: outcome(auth::AccountState::Gone),
+    })?;
+    launcher.events(&ctx);
+    assert_eq!(launcher.account_runtime_state(&first), auth::AccountState::Gone);
+    launcher.pump_account_refresh(&ctx);
+    assert_eq!(launcher.account_refresh.active.as_deref(), Some(second_key));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while launcher.launch_refresh_wait.is_some() && Instant::now() < deadline {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(launcher.preferences.active_account, first.account_key());
+    assert!(launcher.launch_refresh_wait.is_none());
+    assert!(launcher.active_progress.is_none());
+    assert_eq!(launcher.account_runtime_state(&second), auth::AccountState::Disabled);
+    assert!(matches!(&launcher.dialog, Some(Dialog::Message(dialog))
+        if matches!(&dialog.continuation, MessageContinuation::ReauthMsaAndLaunch(request)
+            if request.2 == second_key && matches!(&request.1,
+                Some(LaunchTarget::Server(address)) if address == "localhost:25565"))));
+    Ok(())
+}
+
+#[test]
 fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() -> Result<()> {
     let srv = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = srv.local_addr()?.port();
@@ -9350,6 +9654,7 @@ fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() 
             state: auth::AccountState::Online,
             error: None,
             network_error: false,
+            server_unavailable: false,
             validity: auth::Validity::Certain,
             in_use: false,
         },
@@ -9367,6 +9672,7 @@ fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() 
     assert_eq!(refresh_snap.status, "Refreshing Account...");
     assert!(refresh_snap.show_abort);
     assert!(refresh_snap.can_abort);
+    assert_eq!(refresh_snap.abort_label, "Skip");
     assert!(launcher.shell_busy());
 
     let run_shell = |launcher: &mut Launcher, events: Vec<egui::Event>| {
@@ -9382,9 +9688,9 @@ fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() 
     let _ = run_shell(&mut launcher, vec![]);
     let out = run_shell(&mut launcher, vec![]);
     find_label_recursive(&out, "Refreshing Account...")?;
-    let abort_pos = find_label_recursive(&out, "Abort")?;
+    let skip_pos = find_label_recursive(&out, "Skip")?;
 
-    // Clicking Abort in ProgressDialog cancels the pre-launch refresh and clears active_progress + launch_refresh_wait.
+    // Skipping pre-launch refresh cancels the pending launch.
     let click = |pos, pressed| egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
@@ -9393,9 +9699,9 @@ fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() 
     };
     let _ = run_shell(
         &mut launcher,
-        vec![egui::Event::PointerMoved(abort_pos), click(abort_pos, true)],
+        vec![egui::Event::PointerMoved(skip_pos), click(skip_pos, true)],
     );
-    let _ = run_shell(&mut launcher, vec![click(abort_pos, false)]);
+    let _ = run_shell(&mut launcher, vec![click(skip_pos, false)]);
     let _ = run_shell(&mut launcher, vec![]);
     assert!(launcher.active_progress.is_none());
     assert!(launcher.launch_refresh_wait.is_none());
@@ -9423,6 +9729,7 @@ fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() 
         instance: instance.clone(),
         resolved: ResolvedLaunchAccount::Stored {
             uuid: "msa-refresh-flow".into(),
+            offline_name: None,
         },
         settings: LaunchSettings {
             min_mb: 512,
@@ -11195,6 +11502,7 @@ fn skin_manager_capes_and_actions_use_active_progress_without_inline_spinner_and
             state: auth::AccountState::Online,
             error: None,
             network_error: false,
+            server_unavailable: false,
             validity: auth::Validity::Certain,
             in_use: false,
         },
@@ -11906,14 +12214,16 @@ fn msa_login_default_account_reauth_replacement_and_refresh_race_guards() -> Res
     assert_eq!(launcher.preferences.active_account, "msa-first");
 
     // Cancelled refresh restores Unchecked without stamping Errored, and stale outcomes for removed accounts are ignored.
+    let first = launcher.accounts[0].clone();
     launcher.apply_account_refresh_outcome(
         &ctx,
-        "msa-first",
+        &first,
         crate::system::msa::AuthFlowOutcome {
             account: launcher.accounts[0].clone(),
             state: auth::AccountState::Errored,
             error: Some("Authentication canceled.".into()),
             network_error: false,
+            server_unavailable: false,
         },
     );
     assert_eq!(
@@ -11925,12 +12235,13 @@ fn msa_login_default_account_reauth_replacement_and_refresh_race_guards() -> Res
     launcher.load_accounts();
     launcher.apply_account_refresh_outcome(
         &ctx,
-        "msa-second",
+        &ghost,
         crate::system::msa::AuthFlowOutcome {
-            account: ghost,
+            account: ghost.clone(),
             state: auth::AccountState::Online,
             error: None,
             network_error: false,
+            server_unavailable: false,
         },
     );
     assert_eq!(launcher.accounts.len(), 1);

@@ -1,13 +1,27 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path};
+use sha2::{Digest, Sha256};
+use std::{fs, io, path::{Path, PathBuf}, sync::atomic::AtomicBool, time::Duration};
+
+use crate::system::{download_servers, http, http_cache::{self, CacheMode}};
 
 const META_RESPONSE_LIMIT: u64 = 32 * 1024 * 1024;
+const META_FRESHNESS: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) fn clear_download_cache(root: &Path) -> Result<()> {
     let root = root.canonicalize().context("Open launcher data folder")?;
     let mut failures = Vec::new();
-    for relative in ["assets/indexes", "libraries", "mods/minecraftforge/libs", "cache", "translations", "meta"] {
+    for (relative, filename) in [
+        ("assets/indexes", None),
+        ("libraries", None),
+        ("mods/minecraftforge/libs", None),
+        ("cache", None),
+        ("translations", None),
+        ("meta", None),
+        ("loader-profiles", None),
+        ("versions", Some("version_manifest_v2.json")),
+        ("versions/.http-validators", Some("version_manifest_v2.json")),
+    ] {
         let path = root.join(relative);
         let result = (|| -> Result<()> {
             let folder = match path.canonicalize() {
@@ -22,6 +36,14 @@ pub(crate) fn clear_download_cache(root: &Path) -> Result<()> {
                         a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
                     }));
             ensure!(same_path, "Cache folder is linked to {}", folder.display());
+            if let Some(filename) = filename {
+                let file = folder.join(filename);
+                match fs::remove_file(&file) {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) => return Err(error).with_context(|| format!("Remove {}", file.display())),
+                }
+            }
             for entry in fs::read_dir(&folder)? {
                 let entry = entry?;
                 let item = entry.path();
@@ -120,30 +142,42 @@ pub struct MetaComponent {
 
 pub struct MetaClient {
     base_url: reqwest::Url,
+    cache: Option<PathBuf>,
+    mode: CacheMode,
 }
 
 impl Default for MetaClient {
     fn default() -> Self {
-        Self { base_url: crate::system::http::download_servers().metadata_base() }
+        Self {
+            base_url: http::download_servers().metadata_base(),
+            cache: None,
+            mode: CacheMode::Reuse(META_FRESHNESS),
+        }
     }
 }
 
 impl MetaClient {
+    pub(crate) fn with_cache(root: &Path, reload: bool) -> Self {
+        let mut client = Self::default();
+        client.cache = Some(download_servers::metadata_cache(&root.join("meta"), &client.base_url));
+        if reload {
+            client.mode = CacheMode::Reload;
+        }
+        client
+    }
+
     /// Fetches the loader index (e.g. net.minecraftforge, net.neoforged, net.fabricmc.fabric-loader)
     pub fn fetch_index(&self, uid: &str) -> Result<MetaIndex> {
+        self.fetch_index_with_cancel(uid, None)
+    }
+
+    fn fetch_index_with_cancel(&self, uid: &str, cancelled: Option<&AtomicBool>) -> Result<MetaIndex> {
         validate_segment(uid, "meta uid")?;
-        let url = self.base_url.join(&format!("{uid}/index.json"))?;
-        let resp = crate::system::download_servers::metadata_client(&self.base_url)?
-            .get(url.clone())
-            .send()
-            .with_context(|| format!("Failed to request meta index from {url}"))?;
-        if !resp.status().is_success() {
-            bail!("Meta server returned status {} for {url}", resp.status());
-        }
-        let bytes = crate::system::http::read_limited_bytes(resp, META_RESPONSE_LIMIT, None)
-            .with_context(|| format!("Failed to read meta index response from {url}"))?;
-        serde_json::from_slice::<MetaIndex>(&bytes)
-            .with_context(|| format!("Failed to parse meta index JSON from {url}"))
+        self.read_package_file(uid, "index.json", cancelled, |body| {
+            let index: MetaIndex = serde_json::from_slice(body)?;
+            ensure!(index.format_version == 1 && index.uid == uid, "Unexpected {uid} metadata index identity");
+            Ok(index)
+        })
     }
 
     /// Fetches available loader version entries with metadata that match a specific Minecraft version
@@ -165,20 +199,69 @@ impl MetaClient {
 
     /// Fetches raw component specification JSON preserving all patch fields.
     pub fn fetch_component_raw(&self, uid: &str, version: &str) -> Result<serde_json::Value> {
+        let decode = |body: &[u8]| -> Result<serde_json::Value> {
+            let value: serde_json::Value = serde_json::from_slice(body)?;
+            ensure!(
+                value["formatVersion"].as_u64() == Some(1)
+                    && value["uid"].as_str() == Some(uid)
+                    && value["version"].as_str() == Some(version),
+                "Unexpected {uid} {version} metadata identity"
+            );
+            Ok(value)
+        };
         validate_segment(uid, "meta uid")?;
         validate_segment(version, "meta version")?;
-        let url = self.base_url.join(&format!("{uid}/{version}.json"))?;
-        let resp = crate::system::download_servers::metadata_client(&self.base_url)?
+        if self.cache.is_some() {
+            return self.fetch_verified_component(uid, version, None, decode);
+        }
+        self.read_package_file(uid, &format!("{version}.json"), None, decode)
+    }
+
+    pub(crate) fn fetch_verified_component<T>(
+        &self,
+        uid: &str,
+        version: &str,
+        cancelled: Option<&AtomicBool>,
+        decode: impl Fn(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        validate_segment(version, "meta version")?;
+        let index = self.fetch_index_with_cancel(uid, cancelled)?;
+        let expected = index.versions.iter()
+            .find(|entry| entry.version == version)
+            .and_then(|entry| entry.sha256.as_deref())
+            .with_context(|| format!("Prism metadata has no verified {uid} release {version}"))?;
+        self.read_package_file(uid, &format!("{version}.json"), cancelled, |body| {
+            ensure!(
+                format!("{:x}", Sha256::digest(body)).eq_ignore_ascii_case(expected),
+                "{uid} {version} failed its SHA-256 integrity check"
+            );
+            decode(body)
+        })
+    }
+
+    fn read_package_file<T>(
+        &self,
+        uid: &str,
+        file: &str,
+        cancelled: Option<&AtomicBool>,
+        decode: impl Fn(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let url = self.base_url.join(&format!("{uid}/{file}"))?;
+        let client = download_servers::metadata_client(&self.base_url)?;
+        if let Some(cache) = &self.cache {
+            let path = cache.join(uid).join(file);
+            return http_cache::get(&client, &url, &path, META_RESPONSE_LIMIT, self.mode, cancelled, decode);
+        }
+        let response = client
             .get(url.clone())
             .send()
-            .with_context(|| format!("Failed to fetch component from {url}"))?;
-        if !resp.status().is_success() {
-            bail!("Meta server returned status {} for {url}", resp.status());
+            .with_context(|| format!("Failed to request metadata from {url}"))?;
+        if !response.status().is_success() {
+            bail!("Meta server returned status {} for {url}", response.status());
         }
-        let bytes = crate::system::http::read_limited_bytes(resp, META_RESPONSE_LIMIT, None)
-            .with_context(|| format!("Failed to read component response from {url}"))?;
-        serde_json::from_slice::<serde_json::Value>(&bytes)
-            .with_context(|| format!("Failed to parse component JSON from {url}"))
+        let bytes = http::read_limited_bytes(response, META_RESPONSE_LIMIT, cancelled)
+            .with_context(|| format!("Failed to read metadata response from {url}"))?;
+        decode(&bytes).with_context(|| format!("Failed to validate metadata from {url}"))
     }
 }
 
@@ -322,7 +405,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_uid_and_version_segments() {
-        let client = MetaClient { base_url: reqwest::Url::parse("http://127.0.0.1:1/").unwrap() };
+        let client = MetaClient { base_url: reqwest::Url::parse("http://127.0.0.1:1/").unwrap(), ..Default::default() };
         for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "a?x=1", "a#frag"] {
             let err = client.fetch_index(bad).unwrap_err();
             assert!(

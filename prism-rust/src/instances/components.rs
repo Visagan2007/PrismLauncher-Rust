@@ -193,8 +193,8 @@ pub(in crate::instances) fn update_profile_version_and_loader(
     write_atomic(&path, &serde_json::to_vec_pretty(&profile)?)
 }
 
-pub(crate) fn resolve_instance_dependencies(instance_dir: &Path) -> Result<bool> {
-    let client = MetaClient::default();
+pub(crate) fn resolve_instance_dependencies(root: &Path, instance_dir: &Path, reload: bool) -> Result<bool> {
+    let client = MetaClient::with_cache(root, reload);
     resolve_instance_dependencies_with_fetch(instance_dir, |uid, ver| {
         client.fetch_component(uid, ver)
     })
@@ -907,7 +907,7 @@ impl Store {
             .unwrap_or_else(|| friendly_component_name(uid));
 
         let patch_value = if !version.is_empty() {
-            MetaClient::default()
+            MetaClient::with_cache(&self.root, false)
                 .fetch_component_raw(uid, version)
                 .unwrap_or_else(|_| {
                     json!({

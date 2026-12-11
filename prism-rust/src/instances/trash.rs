@@ -367,7 +367,9 @@ fn restore_shortcut(id: OsString, shortcut: &RegisteredShortcut) -> Result<()> {
 }
 
 fn native_available() -> bool {
+    // The desktop portal can trash files but has no restore operation.
     cfg!(any(windows, target_os = "linux", target_os = "macos"))
+        && !crate::system::desktop_services::is_flatpak()
 }
 
 #[cfg(not(target_os = "macos"))]

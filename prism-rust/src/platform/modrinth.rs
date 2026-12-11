@@ -609,6 +609,18 @@ pub(crate) fn pack_versions_cancellable(
     pack_versions_at_with_cancel(&client()?, &api_base(), project_id, filters, cancelled)
 }
 
+pub(crate) fn pack_version_cancellable(version_id: &str, cancelled: &AtomicBool) -> Result<PackVersion> {
+    validate_identifier(version_id)?;
+    ensure!(!cancelled.load(Ordering::Relaxed), "Modrinth dependency lookup cancelled");
+    let response = client()?
+        .get(format!("{}/version/{version_id}", api_base()))
+        .send().map_err(reqwest::Error::without_url).context("Load Modrinth dependency version")?;
+    let version: PackVersion = decode_json_with_cancel(response, "Modrinth dependency version", Some(cancelled))?;
+    ensure!(version.id == version_id && !version.project_id.is_empty() && !version.archive.url.is_empty(),
+        "Modrinth returned invalid metadata for dependency version {version_id}");
+    Ok(version)
+}
+
 pub fn managed_pack_versions(project_id: &str) -> Result<Vec<PackVersion>> {
     validate_identifier(project_id)?;
     let results = get_json(

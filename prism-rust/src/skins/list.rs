@@ -262,10 +262,8 @@ impl SkinList {
         let path = self.skins[idx].path.clone();
         if path.exists() {
             if use_trash {
-                if trash::delete(&path).is_err() {
-                    fs::remove_file(&path)
-                        .with_context(|| format!("Delete skin {}", path.display()))?;
-                }
+                crate::system::desktop_services::trash_or_remove(&path, |path| fs::remove_file(path))
+                    .with_context(|| format!("Delete skin {}", path.display()))?;
             } else {
                 fs::remove_file(&path)
                     .with_context(|| format!("Delete skin {}", path.display()))?;

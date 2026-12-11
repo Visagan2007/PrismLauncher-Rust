@@ -748,7 +748,7 @@ impl Launcher {
                                 self.show_error(anyhow::anyhow!("Screenshot is no longer writable: {}", p.display()));
                                 continue;
                             }
-                            let res = trash::delete(p).or_else(|_| fs::remove_file(p));
+                            let res = crate::system::desktop_services::trash_or_remove(p, |path| fs::remove_file(path));
                             match res {
                                 Ok(()) => {
                                     if let Some(item) = self.editor_page_state.screenshots_page.entries

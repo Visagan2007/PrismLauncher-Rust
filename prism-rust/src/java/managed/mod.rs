@@ -1,8 +1,8 @@
-//! Installed Mojang Java runtimes backed by verified Windows x64 manifests.
+//! Staged Java runtime installations from verified Prism metadata.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,23 +10,69 @@ use anyhow::{Context, Result, ensure};
 use lzma_rust2::LzmaReader;
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::{NamedTempFile, TempDir, TempPath};
 
 use crate::java_detector::{JavaRuntime, launch_java_properties};
 use crate::minecraft::copy_hash;
 use crate::system::http::{
     self, DigestKind, DownloadJobOptions, DynamicClientCache, ExpectedHash, TransferError,
 };
-use crate::system::progress::{
-    TaskProgress, TaskStepHandle, truncate_url_human_friendly,
-};
+use crate::system::progress::{TaskProgress, TaskStepHandle, truncate_url_human_friendly};
 
+mod archive;
 mod catalog;
 mod manifest;
 
 use manifest::{ManifestDownload, ManifestFile, ManifestPlan};
 
 pub(crate) const SUPPORTED_MAJORS: [u32; 5] = [8, 16, 17, 21, 25];
+pub(crate) const METADATA_STATUS: &str = if cfg!(windows) {
+    "Reading Mojang Java metadata..."
+} else {
+    "Reading Java runtime metadata..."
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RuntimeSystem {
+    Windows,
+    Linux,
+    Mac,
+}
+
+impl RuntimeSystem {
+    fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::Mac
+        } else {
+            Self::Linux
+        }
+    }
+
+    fn java_path(self) -> &'static str {
+        match self {
+            Self::Windows => "bin/java.exe",
+            _ => "bin/java",
+        }
+    }
+}
+
+pub(crate) fn platform_name() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("windows-x64"),
+        ("windows", "x86") => Some("windows-x86"),
+        ("windows", "aarch64") => Some("windows-arm64"),
+        ("macos", "x86_64") => Some("mac-os-x64"),
+        ("macos", "aarch64") => Some("mac-os-arm64"),
+        ("linux", "x86_64") => Some("linux-x64"),
+        ("linux", "x86") => Some("linux-x86"),
+        ("linux", "arm") => Some("linux-arm32"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        ("linux", "riscv64") => Some("linux-riscv64"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum InstallProgress {
@@ -149,19 +195,22 @@ fn find_installed_runtime(
     }
     for runtime_dir in directories {
         check_cancelled_with(cancelled, progress)?;
-        let bin = runtime_dir.join("bin");
-        let java = bin.join("java.exe");
-        if !fs::symlink_metadata(&runtime_dir).is_ok_and(|meta| meta.is_dir())
-            || !fs::symlink_metadata(&bin).is_ok_and(|meta| meta.is_dir())
-            || !fs::symlink_metadata(&java).is_ok_and(|meta| meta.is_file())
+        if !fs::symlink_metadata(&runtime_dir).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        let java = runtime_dir.join(RuntimeSystem::current().java_path());
+        let installation = runtime_dir.canonicalize()?;
+        if !java
+            .canonicalize()
+            .is_ok_and(|path| path.starts_with(&installation) && path.is_file())
         {
             continue;
         }
         let result = probe(&java);
         check_cancelled_with(cancelled, progress)?;
         if let Ok(mut runtime) = result {
-            let javaw = bin.join("javaw.exe");
-            if fs::symlink_metadata(&javaw).is_ok_and(|meta| meta.is_file()) {
+            let javaw = runtime_dir.join("bin/javaw.exe");
+            if cfg!(windows) && fs::symlink_metadata(&javaw).is_ok_and(|meta| meta.is_file()) {
                 runtime.path = javaw;
             }
             return Ok(Some(runtime));
@@ -178,19 +227,27 @@ fn find_installed_runtime(
 
 fn check_major(major: u32) -> Result<()> {
     ensure!(
-        SUPPORTED_MAJORS.contains(&major),
-        "Managed Java {major} is unsupported on Windows x64"
+        platform_name().is_some() && SUPPORTED_MAJORS.contains(&major),
+        "Managed Java {major} is unsupported on this platform"
     );
     Ok(())
 }
 
 fn probe_runtime(java: &Path, major: u32, cancelled: &AtomicBool) -> Result<JavaRuntime> {
     let properties = launch_java_properties(java, cancelled).context("Check Java runtime")?;
+    let arch = match properties.arch.as_str() {
+        "amd64" | "x86_64" | "x64" => "x86_64",
+        "i386" | "i686" | "x86" => "x86",
+        "aarch64" | "arm64" => "aarch64",
+        "arm32" | "armv7l" => "arm",
+        arch => arch,
+    };
     ensure!(
         properties.major_version == major
-            && matches!(properties.arch.as_str(), "amd64" | "x86_64")
-            && properties.bits == Some(64),
-        "Runtime does not report Java {major} for Windows x64"
+            && arch == std::env::consts::ARCH
+            && properties.bits == Some(usize::BITS as u8),
+        "Runtime does not report Java {major} for {}",
+        platform_name().unwrap_or(std::env::consts::ARCH)
     );
     Ok(JavaRuntime {
         path: java.to_owned(),
@@ -258,14 +315,37 @@ fn install_runtime_with_probe(
     check_cancelled_with(cancelled, progress)?;
     check_major(major)?;
     if let Some(p) = progress {
-        p.set_status("Reading Mojang Java metadata...");
+        p.set_status(METADATA_STATUS);
         p.set_details("");
         p.set_progress(0, None);
     }
     notify(InstallProgress::ReadingMetadata);
     let release = catalog::discover_with_progress(major, component, cancelled, progress)?;
+    let destination = managed_root.join(&release.name);
+    let verify =
+        |java: &Path| probe(java, release.major, cancelled).context("Verify staged Java runtime");
+    if let catalog::RuntimeDownload::Archive { url, kind, hash } = &release.download {
+        return install_archive(
+            &destination,
+            url,
+            ExpectedHash {
+                kind: *kind,
+                hex: hash,
+            },
+            cancelled,
+            progress,
+            notify,
+            verify,
+        )
+        .with_context(|| {
+            format!(
+                "Install managed Java {} ({})",
+                release.major, release.version
+            )
+        });
+    }
     let body = catalog::read_manifest_with_progress(&release, cancelled, progress)?;
-    let plan = manifest::parse_windows_manifest(&body)?;
+    let plan = manifest::parse_manifest(&body, RuntimeSystem::current())?;
     static CLIENT: DynamicClientCache = DynamicClientCache::new();
     let client = CLIENT.get_or_init(|| {
         #[cfg(not(test))]
@@ -280,10 +360,8 @@ fn install_runtime_with_probe(
             .context("Connect to Mojang runtime downloads")
     })?;
 
-    let release_major = release.major;
-    let release_version = release.version.clone();
     install_plan_core(
-        &managed_root.join(&release.name),
+        &destination,
         plan,
         cancelled,
         workers,
@@ -292,9 +370,94 @@ fn install_runtime_with_probe(
         |file, temp_stage, step, worker_cancel| {
             transfer_file_to_temp(&client, temp_stage, file, step, worker_cancel, progress)
         },
-        |java| probe(java, release_major, cancelled).context("Verify staged Java runtime"),
+        verify,
     )
-    .with_context(|| format!("Install managed Java {release_major} ({release_version})"))
+    .with_context(|| {
+        format!(
+            "Install managed Java {} ({})",
+            release.major, release.version
+        )
+    })
+}
+
+fn install_archive(
+    destination: &Path,
+    url: &reqwest::Url,
+    expected_hash: ExpectedHash<'_>,
+    cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
+    notify: impl Fn(InstallProgress),
+    verify: impl FnOnce(&Path) -> Result<JavaRuntime>,
+) -> Result<JavaRuntime> {
+    ensure!(
+        catalog::archive_url_allowed(url),
+        "Unrecognized Java runtime archive location"
+    );
+    check_cancelled_with(cancelled, progress)?;
+    let mut staging = RuntimeStage::new(destination)?;
+    static CLIENT: DynamicClientCache = DynamicClientCache::new();
+    let client = CLIENT.get_or_init(|| {
+        http::client_builder(http::configured_timeout())?
+            .redirect(Policy::custom(|attempt| {
+                if attempt.previous().len() == 1
+                    && catalog::archive_redirect_allowed(&attempt.previous()[0], attempt.url())
+                {
+                    attempt.follow()
+                } else {
+                    attempt.error("Unexpected Java archive redirect")
+                }
+            }))
+            .build()
+            .context("Connect to Java archive downloads")
+    })?;
+    notify(InstallProgress::Downloading {
+        completed: 0,
+        total: 1,
+    });
+    let archive = Mutex::new(None);
+    http::run_download_job(
+        &[url],
+        DownloadJobOptions::new("Downloading Java", progress.is_some()),
+        progress,
+        cancelled,
+        |_| Some(url.clone()),
+        |_, step, worker_cancel| {
+            let file = stream_java_payload(
+                &client,
+                staging.directory.path(),
+                url,
+                512 * 1024 * 1024,
+                None,
+                expected_hash,
+                Some(step),
+                worker_cancel,
+                progress,
+            )?;
+            *archive.lock().unwrap_or_else(|error| error.into_inner()) = Some(file);
+            Ok(())
+        },
+    )?;
+    let archive = archive
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner())
+        .context("Missing staged Java archive")?;
+    notify(InstallProgress::Downloading {
+        completed: 1,
+        total: 1,
+    });
+    if let Some(progress) = progress {
+        progress.set_status("Extracting Java...");
+    }
+    check_cancelled_with(cancelled, progress)?;
+    let (payload, java) = archive::unpack(
+        File::open(&archive)?,
+        url.path().ends_with(".tar.gz"),
+        &staging.payload,
+        RuntimeSystem::current(),
+        cancelled,
+    )?;
+    staging.payload = payload;
+    staging.finish(&java, cancelled, progress, notify, verify)
 }
 
 fn stream_variant_to_temp(
@@ -305,13 +468,41 @@ fn stream_variant_to_temp(
     cancelled: &AtomicBool,
     progress: Option<&Arc<TaskProgress>>,
 ) -> std::result::Result<TempPath, TransferError> {
+    stream_java_payload(
+        client,
+        temp_stage,
+        &variant.url,
+        variant.size,
+        Some(variant.size),
+        ExpectedHash {
+            kind: DigestKind::Sha1,
+            hex: &variant.sha1,
+        },
+        step,
+        cancelled,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_java_payload(
+    client: &Client,
+    temp_stage: &Path,
+    url: &reqwest::Url,
+    max_bytes: u64,
+    expected_size: Option<u64>,
+    hash: ExpectedHash<'_>,
+    step: Option<&TaskStepHandle>,
+    cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
+) -> std::result::Result<TempPath, TransferError> {
     if is_cancelled_with(cancelled, progress) || step.is_some_and(|s| s.is_cancelled()) {
-        return Err(TransferError::cancelled(Some(&variant.url)));
+        return Err(TransferError::cancelled(Some(url)));
     }
     let response = client
-        .get(variant.url.clone())
+        .get(url.clone())
         .send()
-        .map_err(|err| TransferError::from_reqwest(Some(&variant.url), err))?;
+        .map_err(|err| TransferError::from_reqwest(Some(url), err))?;
     let status = response.status();
     if !status.is_success() {
         let retry_after = (status.as_u16() == 429)
@@ -324,32 +515,29 @@ fn stream_variant_to_temp(
             })
             .flatten();
         return Err(TransferError::from_http_status(
-            Some(&variant.url),
+            Some(url),
             status,
             retry_after,
         ));
     }
     let mut temp_file = NamedTempFile::new_in(temp_stage)
-        .map_err(|err| TransferError::from_anyhow(Some(&variant.url), err.into()))?;
+        .map_err(|err| TransferError::from_anyhow(Some(url), err.into()))?;
     http::stream_to_file(
         response,
         &mut temp_file,
-        variant.size,
-        Some(variant.size),
-        Some(ExpectedHash {
-            kind: DigestKind::Sha1,
-            hex: &variant.sha1,
-        }),
+        max_bytes,
+        expected_size,
+        Some(hash),
         Some(cancelled),
         step,
     )
-    .map_err(|err| TransferError::from_anyhow(Some(&variant.url), err))?;
+    .map_err(|err| TransferError::from_anyhow(Some(url), err))?;
     if is_cancelled_with(cancelled, progress) || step.is_some_and(|s| s.is_cancelled()) {
-        return Err(TransferError::cancelled(Some(&variant.url)));
+        return Err(TransferError::cancelled(Some(url)));
     }
     temp_file
         .flush()
-        .map_err(|err| TransferError::from_anyhow(Some(&variant.url), err.into()))?;
+        .map_err(|err| TransferError::from_anyhow(Some(url), err.into()))?;
     Ok(temp_file.into_temp_path())
 }
 
@@ -400,12 +588,7 @@ fn transfer_file_to_temp(
                     ));
                 }
                 return stream_variant_to_temp(
-                    client,
-                    temp_stage,
-                    &file.raw,
-                    step,
-                    cancelled,
-                    progress,
+                    client, temp_stage, &file.raw, step, cancelled, progress,
                 )
                 .map_err(|mut raw_err| {
                     if !raw_err.is_cancelled {
@@ -494,30 +677,9 @@ fn install_plan_core(
         plan.total_bytes > 0,
         "Managed Java manifest contains no runtime bytes"
     );
-    let name = destination
-        .file_name()
-        .context("Missing managed Java installation name")?;
-    let root = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .context("Missing managed Java directory")?;
-    fs::create_dir_all(root).context("Create managed Java directory")?;
-    let root = root.canonicalize().context("Open managed Java directory")?;
-    let destination = root.join(name);
-    match fs::symlink_metadata(&destination) {
-        Ok(_) => anyhow::bail!("A runtime already exists at {}", destination.display()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("Check managed Java destination"),
-    }
-
-    let staging = tempfile::Builder::new()
-        .prefix(".prism-java-")
-        .tempdir_in(&root)?;
-    // Discovery visits children of the managed directory. Keep the runtime
-    // one level below the temporary directory until publication.
-    let payload = staging.path().join("payload");
-    let temp_stage = staging.path().join("downloads");
-    fs::create_dir(&payload)?;
+    let staging = RuntimeStage::new(destination)?;
+    let payload = &staging.payload;
+    let temp_stage = staging.directory.path().join("downloads");
     fs::create_dir(&temp_stage)?;
     for directory in &plan.directories {
         check_cancelled_with(cancelled, progress)?;
@@ -603,6 +765,9 @@ fn install_plan_core(
             temp.persist(&dest)
                 .map_err(|e| e.error)
                 .with_context(|| format!("Store Java file {}", file.path.display()))?;
+            if file.executable {
+                set_executable(&dest)?;
+            }
         }
     } else if let Some(p) = progress {
         p.set_status("Downloading Java");
@@ -610,31 +775,150 @@ fn install_plan_core(
         p.set_details(format!("{total} out of {total} complete"));
     }
 
-    check_cancelled_with(cancelled, progress)?;
-    notify(InstallProgress::Verifying);
-    if let Some(p) = progress {
-        p.set_status("Verifying Java installation...");
-        p.set_details("");
-        p.set_progress(0, None);
+    create_runtime_links(payload, &plan.links, cancelled)?;
+    staging.finish(&plan.java, cancelled, progress, notify, probe)
+}
+
+struct RuntimeStage {
+    directory: TempDir,
+    payload: PathBuf,
+    destination: PathBuf,
+}
+
+impl RuntimeStage {
+    fn new(destination: &Path) -> Result<Self> {
+        let name = destination
+            .file_name()
+            .context("Missing managed Java installation name")?;
+        let root = destination
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .context("Missing managed Java directory")?;
+        fs::create_dir_all(root).context("Create managed Java directory")?;
+        let root = root.canonicalize().context("Open managed Java directory")?;
+        let destination = root.join(name);
+        match fs::symlink_metadata(&destination) {
+            Ok(_) => anyhow::bail!("A runtime already exists at {}", destination.display()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Check managed Java destination"),
+        }
+        // Discovery looks for runtimes at the top level. Keep this payload
+        // inside the temporary directory until validation and publication.
+        let directory = tempfile::Builder::new()
+            .prefix(".prism-java-")
+            .tempdir_in(&root)?;
+        let payload = directory.path().join("payload");
+        fs::create_dir(&payload)?;
+        Ok(Self {
+            directory,
+            payload,
+            destination,
+        })
     }
-    let mut runtime = probe(&payload.join("bin").join("java.exe"))?;
-    let executable = if payload.join("bin").join("javaw.exe").is_file() {
-        "javaw.exe"
-    } else {
-        "java.exe"
-    };
-    check_cancelled_with(cancelled, progress)?;
-    publish(&payload, &destination).context("Publish managed Java runtime")?;
-    runtime.path = destination.join("bin").join(executable);
-    Ok(runtime)
+
+    fn finish(
+        self,
+        java: &Path,
+        cancelled: &AtomicBool,
+        progress: Option<&Arc<TaskProgress>>,
+        notify: impl Fn(InstallProgress),
+        probe: impl FnOnce(&Path) -> Result<JavaRuntime>,
+    ) -> Result<JavaRuntime> {
+        check_cancelled_with(cancelled, progress)?;
+        let published_java = if java.ends_with("Contents/Home/bin/java") {
+            prepare_macos_bundle(&self.payload, java, cancelled)?;
+            PathBuf::from("bin/java")
+        } else if java == Path::new("bin/java.exe") && self.payload.join("bin/javaw.exe").is_file()
+        {
+            PathBuf::from("bin/javaw.exe")
+        } else {
+            java.to_path_buf()
+        };
+        check_cancelled_with(cancelled, progress)?;
+        notify(InstallProgress::Verifying);
+        if let Some(p) = progress {
+            p.set_status("Verifying Java installation...");
+            p.set_details("");
+            p.set_progress(0, None);
+        }
+        let mut runtime = probe(&self.payload.join(java))?;
+        check_cancelled_with(cancelled, progress)?;
+        publish(&self.payload, &self.destination).context("Publish managed Java runtime")?;
+        runtime.path = self.destination.join(published_java);
+        Ok(runtime)
+    }
+}
+
+fn set_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(path)?.permissions();
+        permissions.set_mode(permissions.mode() | 0o111);
+        fs::set_permissions(path, permissions)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn create_runtime_links(
+    root: &Path,
+    links: &[manifest::RuntimeLink],
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    for link in links {
+        check_cancelled(cancelled)?;
+        let path = root.join(&link.path);
+        let target = root.join(&link.resolved);
+        ensure!(
+            fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file() || meta.is_dir()),
+            "Managed Java link has no valid target at {}",
+            target.display()
+        );
+        create_symlink(&link.target, &path)?;
+    }
+    Ok(())
+}
+
+fn prepare_macos_bundle(root: &Path, java: &Path, cancelled: &AtomicBool) -> Result<()> {
+    let home = java
+        .parent()
+        .and_then(Path::parent)
+        .context("Missing Java bundle home")?;
+    for entry in fs::read_dir(root.join(home))? {
+        check_cancelled(cancelled)?;
+        let entry = entry?;
+        let name = entry.file_name();
+        create_symlink(&home.join(&name), &root.join(name))?;
+    }
+    Ok(())
+}
+
+fn create_symlink(target: &Path, path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, path)
+        .with_context(|| format!("Create Java link {}", path.display()));
+    #[cfg(not(unix))]
+    anyhow::bail!(
+        "Managed Java link at {} is unsupported on this platform: {}",
+        path.display(),
+        target.display()
+    );
 }
 
 fn is_cancelled_with(cancelled: &AtomicBool, progress: Option<&Arc<TaskProgress>>) -> bool {
     cancelled.load(Ordering::Relaxed) || progress.is_some_and(|p| p.is_cancelled())
 }
 
-fn check_cancelled_with(cancelled: &AtomicBool, progress: Option<&Arc<TaskProgress>>) -> Result<()> {
-    ensure!(!is_cancelled_with(cancelled, progress), "Java installation cancelled");
+fn check_cancelled_with(
+    cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<()> {
+    ensure!(
+        !is_cancelled_with(cancelled, progress),
+        "Java installation cancelled"
+    );
     Ok(())
 }
 
@@ -667,7 +951,7 @@ fn publish(staged: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(not(windows))]
 fn publish(staged: &Path, destination: &Path) -> io::Result<()> {
     if fs::symlink_metadata(destination).is_ok() {
         return Err(io::ErrorKind::AlreadyExists.into());
@@ -1297,7 +1581,7 @@ mod tests {
 
         let statuses = observed_statuses.lock().unwrap().clone();
         assert!(
-            statuses.contains(&"Reading Mojang Java metadata...".to_owned()),
+            statuses.contains(&METADATA_STATUS.to_owned()),
             "missing phase 1 status in {statuses:?}"
         );
         assert!(
@@ -1317,7 +1601,8 @@ mod tests {
         assert!(
             snap.steps
                 .iter()
-                .any(|s| s.status.starts_with("Requesting http://") && s.state == TaskStepState::Succeeded),
+                .any(|s| s.status.starts_with("Requesting http://")
+                    && s.state == TaskStepState::Succeeded),
             "expected Requesting subtask rows, got {:?}",
             snap.steps
         );
@@ -1373,8 +1658,7 @@ mod tests {
         fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
             let msg = self.message;
             Box::pin(async move {
-                Err(Box::new(io::Error::other(msg))
-                    as Box<dyn std::error::Error + Send + Sync>)
+                Err(Box::new(io::Error::other(msg)) as Box<dyn std::error::Error + Send + Sync>)
             })
         }
     }
@@ -1529,6 +1813,7 @@ mod tests {
         let lzma_sha = sha1_hex(FIXTURE_LZMA);
         let raw_sha = sha1_hex(FIXTURE);
         let file = ManifestFile {
+            executable: false,
             path: "bin/java.exe".into(),
             raw: make_manifest_download(
                 &format!("http://{}/v1/objects/{raw_sha}/java.exe", server.addr),
@@ -1573,7 +1858,10 @@ mod tests {
 
         assert_eq!(lzma_hits.load(Ordering::Relaxed), 2);
         assert_eq!(raw_hits.load(Ordering::Relaxed), 0);
-        let temp = staged.into_inner().unwrap().context("missing staged file")?;
+        let temp = staged
+            .into_inner()
+            .unwrap()
+            .context("missing staged file")?;
         assert_eq!(fs::read(&temp)?, FIXTURE);
         let statuses = observed_statuses.lock().unwrap().clone();
         assert!(
@@ -1592,6 +1880,7 @@ mod tests {
             }))
             .build()?;
         let offline_file = ManifestFile {
+            executable: false,
             path: "bin/java.exe".into(),
             raw: make_manifest_download(
                 &format!("http://{}/v1/objects/{raw_sha}/java.exe", server.addr),
@@ -1685,7 +1974,8 @@ mod tests {
                 } else {
                     raw_hits_s.fetch_add(1, Ordering::Relaxed);
                     (
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned(),
                         Vec::new(),
                     )
                 }
@@ -1731,6 +2021,7 @@ mod tests {
 
         // Part A: lzma 500 -> raw 404 preserves http_status == Some(404) and skips auto-retry.
         let file_404 = ManifestFile {
+            executable: false,
             path: "bin/java.exe".into(),
             raw: make_manifest_download(
                 &format!("http://{}/v1/objects/{raw_sha}/java.exe", server.addr),
@@ -1880,6 +2171,7 @@ mod tests {
             }))
             .build()?;
         let file_raw_offline = ManifestFile {
+            executable: false,
             path: "bin/java.exe".into(),
             raw: make_manifest_download(
                 &format!("http://offline.invalid/v1/objects/{raw_sha}/java.exe"),

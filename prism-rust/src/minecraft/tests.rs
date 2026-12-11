@@ -8,7 +8,7 @@ use std::sync::mpsc;
 #[cfg(unix)]
 use std::thread;
 use std::time::Duration;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
@@ -45,7 +45,7 @@ use super::models::{
 use super::{DEFAULT_MINECRAFT_PORT, MANIFEST_FRESHNESS, MAX_LOG_LINE};
 
 #[test]
-#[ignore = "compiles and runs a disposable Java command recorder"]
+#[ignore = "compiles and runs a disposable Rust recorder in place of Java"]
 fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = crate::instances::Store::new(root.path().join("profile"))?;
@@ -151,7 +151,7 @@ fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
         serde_json::to_vec(&serde_json::json!({"versions":[{
             "id":game_version, "type":"release",
             "url":"https://piston-meta.mojang.com/fixture-version.json",
-            "sha1":format!("{:x}", Sha1::digest(metadata))
+            "sha1":format!("{:x}", Sha1::digest(&metadata))
         }]}))?,
     )?;
 
@@ -346,13 +346,12 @@ fn main() -> std::io::Result<()> {
             "-Xmx2048m",
             "-cp",
             classpath.to_str().unwrap(),
-            DISCORD_DETECTION_ARG,
-            "fixture.Minecraft",
-            "--username",
-            "Fixture",
-            "--accessToken",
-            "0",
         ];
+        #[cfg(windows)]
+        expected.push("-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump");
+        expected.extend([
+            DISCORD_DETECTION_ARG, "fixture.Minecraft", "--username", "Fixture", "--accessToken", "0",
+        ]);
         if settings.demo {
             expected.push("--demo");
         }
@@ -392,6 +391,57 @@ fn main() -> std::io::Result<()> {
                 .any(|line| line == "[01:01:01] [main/WARN] [fixture]: decoded & intact")
         );
     }
+
+    let stock_glfw = "org/lwjgl/lwjgl-glfw/3.4.3/lwjgl-glfw-3.4.3.jar";
+    let mut fixture_metadata: serde_json::Value = serde_json::from_slice(&metadata)?;
+    let mut stock_artifact = artifact(b"stock GLFW", "stock-glfw.jar");
+    stock_artifact["path"] = stock_glfw.into();
+    fixture_metadata["libraries"].as_array_mut().unwrap().push(serde_json::json!({
+        "name": "org.lwjgl:lwjgl-glfw:3.4.3", "downloads": {"artifact": stock_artifact}
+    }));
+    let fixture_metadata = serde_json::to_vec(&fixture_metadata)?;
+    fs::write(version_dir.join(format!("{game_version}.json")), &fixture_metadata)?;
+    fs::write(store.root.join("versions/version_manifest_v2.json"), serde_json::to_vec(&serde_json::json!({
+        "versions": [{"id": game_version, "type": "release", "url": "https://piston-meta.mojang.com/fixture-version.json",
+            "sha1": format!("{:x}", Sha1::digest(&fixture_metadata))}]
+    }))?)?;
+    let stock_path = store.root.join("libraries").join(stock_glfw);
+    fs::create_dir_all(stock_path.parent().unwrap())?;
+    fs::write(&stock_path, b"stock GLFW")?;
+    let patch_dir = instance.path.join("patches");
+    fs::create_dir(&patch_dir)?;
+    let local_libs = instance.path.join("libraries");
+    fs::create_dir(&local_libs)?;
+    fs::write(local_libs.join("selected-glfw.jar"), b"local GLFW")?;
+    fs::write(store.root.join("libraries/selected-glfw.jar"), b"global GLFW")?;
+    fs::write(patch_dir.join("org.lwjgl3.json"), serde_json::to_vec(&serde_json::json!({
+        "formatVersion": 1, "uid": "org.lwjgl3", "version": "3.3.3", "libraries": [
+            {"name": "org.lwjgl:lwjgl-glfw:3.3.3", "MMC-hint": "local", "MMC-filename": "selected-glfw.jar"}
+        ]
+    }))?)?;
+    let pack_path = instance.path.join("mmc-pack.json");
+    let original_pack = fs::read(&pack_path)?;
+    let pack: serde_json::Value = serde_json::from_slice(&original_pack)?;
+    for enabled in [true, false, true] {
+        let mut fixture_pack = pack.clone();
+        fixture_pack["components"].as_array_mut().unwrap().push(serde_json::json!({
+            "uid": "org.lwjgl3", "cachedVersion": "3.3.3", "disabled": !enabled,
+        }));
+        fs::write(&pack_path, serde_json::to_vec(&fixture_pack)?)?;
+        super::launch::download_instance_files_with_progress(&store.root, &instance, &AtomicBool::new(false), 2, |_| {}, None)?;
+        run(&settings)?;
+        let invocation = fs::read_to_string(instance.game_dir().join("fixture.argv"))?;
+        let classpath = invocation.split_terminator('\0')
+            .skip_while(|arg| *arg != "-cp").nth(1).unwrap();
+        let entries: Vec<_> = std::env::split_paths(classpath).collect();
+        let selected: Vec<_> = entries.iter().filter(|path| path.ends_with("selected-glfw.jar")).collect();
+        assert!(!entries.iter().any(|path| path.ends_with("lwjgl-glfw-3.4.3.jar")));
+        assert_eq!(selected.len(), usize::from(enabled), "{entries:?}");
+        if let Some(path) = selected.first() {
+            assert_eq!(path.canonicalize()?, local_libs.join("selected-glfw.jar").canonicalize()?);
+        }
+    }
+    fs::write(&pack_path, original_pack)?;
 
     // Launch with a configured skin passes -Dminecraft.api.discovery.host before the main class
     fs::write(&phases, [])?;
@@ -525,21 +575,26 @@ fn main() -> std::io::Result<()> {
 fn launch_manifest_reuses_fresh_and_offline_version_lists() -> Result<()> {
     let root = tempfile::tempdir()?;
     let document = br#"{"versions":[{"id":"fixture","type":"release","url":"https://piston-meta.mojang.com/fixture.json","sha1":"0123456789012345678901234567890123456789"}]}"#;
-    let manifest = launch_manifest(root.path(), "fixture", || {
-        Ok(serde_json::from_slice(document)?)
-    })?;
-    assert_eq!(manifest.versions[0].id, "fixture");
-    let fresh = launch_manifest(root.path(), "fixture", || panic!("Use the fresh cache"))?;
-    assert_eq!(fresh.versions[0].sha1, manifest.versions[0].sha1);
-
+    let client = download_client()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = reqwest::Url::parse(&format!("http://{}/manifest.json", listener.local_addr()?))?;
+    let cancelled = AtomicBool::new(false);
     let path = root.path().join("versions/version_manifest_v2.json");
-    let file = File::options().write(true).open(path)?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, document)?;
+    let fresh = launch_manifest(&client, &url, root.path(), "fixture", &cancelled)?;
+    assert_eq!(fresh.versions[0].id, "fixture");
+    drop(listener);
+    let file = File::options().write(true).open(&path)?;
     file.set_times(fs::FileTimes::new().set_modified(
         std::time::SystemTime::now() - MANIFEST_FRESHNESS - Duration::from_secs(10),
     ))?;
-    let offline = launch_manifest(root.path(), "fixture", || bail!("Offline"))?;
-    assert_eq!(offline.versions[0].sha1, manifest.versions[0].sha1);
-    assert!(launch_manifest(root.path(), "missing", || bail!("Offline")).is_err());
+    let offline = launch_manifest(&client, &url, root.path(), "fixture", &cancelled)?;
+    assert_eq!(offline.versions[0].sha1, fresh.versions[0].sha1);
+    assert!(launch_manifest(&client, &url, root.path(), "missing", &cancelled).is_err());
+
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))?;
+    assert_eq!(launch_manifest(&client, &url, root.path(), "fixture", &cancelled)?.versions[0].id, "fixture");
     Ok(())
 }
 
@@ -1035,23 +1090,6 @@ fn json_files_are_read_through_a_size_cap() -> Result<()> {
 }
 
 #[test]
-fn manifest_with_a_future_timestamp_still_serves_as_the_offline_fallback() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let document = br#"{"versions":[{"id":"fixture","type":"release","url":"https://piston-meta.mojang.com/fixture.json","sha1":"0123456789012345678901234567890123456789"}]}"#;
-    launch_manifest(root.path(), "fixture", || {
-        Ok(serde_json::from_slice(document)?)
-    })?;
-    let path = root.path().join("versions/version_manifest_v2.json");
-    File::options().write(true).open(path)?.set_times(
-        fs::FileTimes::new()
-            .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600)),
-    )?;
-    let offline = launch_manifest(root.path(), "fixture", || bail!("Offline"))?;
-    assert_eq!(offline.versions[0].id, "fixture");
-    Ok(())
-}
-
-#[test]
 fn cached_assets_are_trusted_by_size_without_touching_the_network() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let content = b"asset";
@@ -1124,6 +1162,78 @@ fn cancelling_stops_and_reaps_the_game() {
     });
     assert_eq!(error.to_string(), "Launch was canceled");
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[cfg(windows)]
+fn windows_game_process_command(mode: &str) -> Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args([
+        "--ignored", "--exact", "minecraft::tests::windows_game_process_fixture", "--nocapture",
+    ]).env("PRISM_TEST_GAME_PROCESS_MODE", mode);
+    Ok(command)
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "spawned by the Windows game supervisor tests"]
+fn windows_game_process_fixture() -> Result<()> {
+    let mode = std::env::var("PRISM_TEST_GAME_PROCESS_MODE")?;
+    if mode == "descendant" {
+        std::thread::sleep(Duration::from_secs(8));
+        return Ok(());
+    }
+    let mut descendant = windows_game_process_command("descendant")?.spawn()?;
+    println!("fixture descendant PID {}", descendant.id());
+    if mode == "wait" {
+        descendant.wait()?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_game_wrapper_cancellation_and_inherited_pipes() -> Result<()> {
+    use std::cell::RefCell;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, TerminateProcess, WaitForSingleObject};
+
+    for mode in ["wait", "exit"] {
+        let mut command = windows_game_process_command(mode)?;
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let log = NamedTempFile::new()?;
+        let cancelled = AtomicBool::new(false);
+        let descendant = RefCell::new(None::<OwnedHandle>);
+        let states = RefCell::new(Vec::new());
+        let start = Instant::now();
+        let result = run_game(command, log.reopen()?, &cancelled, &|line| {
+            if let Some((_, pid)) = line.split_once("fixture descendant PID ") {
+                let pid = pid.trim().parse().unwrap();
+                // SAFETY: This PID is from the disposable fixture and the returned handle is owned.
+                let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | windows::Win32::System::Threading::PROCESS_TERMINATE, false, pid) }.unwrap();
+                *descendant.borrow_mut() = Some(unsafe { OwnedHandle::from_raw_handle(handle.0) });
+                cancelled.store(mode == "wait", Ordering::Relaxed);
+            }
+        }, &|state| states.borrow_mut().push(state), None);
+        assert!(start.elapsed() < Duration::from_secs(6), "Wrapper blocked on inherited pipes");
+        let descendant = descendant.into_inner().expect("Fixture did not start a descendant");
+        let handle = HANDLE(descendant.as_raw_handle());
+        // SAFETY: The handle is owned by this test and identifies its disposable descendant.
+        let ended = unsafe { WaitForSingleObject(handle, if mode == "wait" { 1_000 } else { 0 }) };
+        if ended == WAIT_TIMEOUT {
+            unsafe { TerminateProcess(handle, 1)?; }
+        }
+        if mode == "wait" {
+            assert_eq!(result.unwrap_err().to_string(), "Launch was canceled");
+            assert!(matches!(states.borrow().last(), Some(GameProcessState::Aborted)));
+            assert_eq!(ended, WAIT_OBJECT_0, "Stopping the wrapper left its descendant alive");
+        } else {
+            result?;
+            assert!(matches!(states.borrow().last(), Some(GameProcessState::Exited { code: 0 })));
+            assert_eq!(ended, WAIT_TIMEOUT);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(unix, windows))]
@@ -1864,7 +1974,7 @@ fn detects_pre_1_6_applets_and_parses_liteloader_and_patch_overrides() -> Result
     };
     let empty_components = super::models::LaunchComponents {
         loader: None,
-        lwjgl2_version: None,
+        runtime_libraries: Vec::new(),
         main_jar: None,
         jar_mods: Vec::new(),
         extra_jvm_args: Vec::new(),

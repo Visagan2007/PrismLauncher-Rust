@@ -74,7 +74,7 @@ pub(super) enum MessageContinuation {
     ProceedLaunch(Box<PendingLaunch>),
     ProfilerLaunch { instance_id: String, prompt: crate::minecraft::profiler::ProfilerPrompt },
     ReauthMsaAndLaunch(Box<(Instance, Option<LaunchTarget>, String)>),
-    OfferDemoLaunch(Instance),
+    OfferDemoLaunch(Instance, Option<LaunchTarget>),
     OpenUpdateRelease(String),
     RenameInstanceFolder { instance: Instance, target_id: String },
 }
@@ -182,6 +182,7 @@ impl Dialog {
 }
 
 pub(super) struct DemoNameDraft {
+    pub(super) target: Option<LaunchTarget>,
     pub(super) name: String,
     pub(super) allow_invalid: bool,
     pub(super) focus: bool,
@@ -229,15 +230,20 @@ impl Launcher {
     }
 
     pub(super) fn protect_dialog_on_close(&mut self, ctx: &Context) {
-        if self.updater.exiting {
+        if self.updater.exiting || !ctx.input(|input| input.viewport().close_requested()) {
             return;
         }
-        let close_requested = ctx.input(|input| input.viewport().close_requested());
-        if close_requested {
-            self.flush_pending_saves(ctx, true);
+        self.flush_pending_saves(ctx, true);
+        if self.game_window_state == super::GameWindowState::Closing {
+            return;
         }
-        if close_requested && (self.request_close_dialog(ctx) || self.has_unfinished_progress()) {
+        if self.request_close_dialog(ctx) || self.has_unfinished_progress() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else if self.active_launch.is_some() {
+            self.game_window_state = super::GameWindowState::MinimizedByClose;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // A hidden root stops receiving worker and local peer repaint requests on Windows.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
     }
 
@@ -293,6 +299,18 @@ impl Launcher {
                 break;
             }
         }
+        if self.enabled(Action::Launch) && !ctx.wants_keyboard_input()
+            && let Some(instance) = self.selected_instance().cloned()
+        {
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::O)) {
+                self.launch_offline(ctx, instance);
+                return;
+            }
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::O)) {
+                self.launch_demo(instance, None);
+                return;
+            }
+        }
         let keys = [
             (egui::Modifiers::COMMAND, egui::Key::N, Action::New),
             (egui::Modifiers::COMMAND, egui::Key::O, Action::Launch),
@@ -312,16 +330,6 @@ impl Launcher {
                 self.act(ctx, action);
                 break;
             }
-        }
-        if self.enabled(Action::Launch) && !ctx.wants_keyboard_input() {
-            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::O)) {
-                if let Some(instance) = self.selected_instance().cloned() {
-                    self.launch_offline(ctx, instance);
-                }
-            } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::O))
-                && let Some(instance) = self.selected_instance().cloned() {
-                    self.launch_demo(instance);
-                }
         }
     }
 
@@ -376,7 +384,7 @@ impl Launcher {
                             }
                         }
                         Dialog::ChooseOfflineName(..) => self.resume_edit_instance(),
-                        Dialog::ChooseLaunchAccount(draft) => self.offer_launch_demo(draft.instance),
+                        Dialog::ChooseLaunchAccount(draft) => self.offer_launch_demo(draft.instance, draft.target),
                         Dialog::Skins(state) => {
                             if state.busy_request.is_some() {
                                 return true;
@@ -468,7 +476,7 @@ impl Launcher {
                     ui.button("Cancel").clicked(),
                 ));
                 if cancel {
-                    self.offer_launch_demo(draft.instance.clone());
+                    self.offer_launch_demo(draft.instance.clone(), draft.target.clone());
                     false
                 } else if ok && let Some(key) = draft.selected.as_deref() {
                     if draft.make_default {
@@ -501,7 +509,7 @@ impl Launcher {
                     self.launch_with_mode(
                         ui.ctx(),
                         instance.clone(),
-                        None,
+                        draft.target.clone(),
                         None,
                         LaunchSessionMode::Demo(draft.name.trim().to_owned()),
                     );
@@ -511,6 +519,15 @@ impl Launcher {
                 }
             }
             Dialog::ChooseOfflineName(draft) => {
+                match draft.reason {
+                    OfflineLaunchReason::Explicit => {}
+                    OfflineLaunchReason::ConnectionLost => {
+                        ui.label("You are not connected to the Internet. Minecraft will launch in offline mode.");
+                    }
+                    OfflineLaunchReason::AuthenticationUnavailable => {
+                        ui.label("The Minecraft authentication servers are currently unavailable. Minecraft will launch in offline mode.");
+                    }
+                }
                 ui.label("Player name");
                 let input = ui.add(
                     egui::TextEdit::singleline(&mut draft.name).desired_width(ui.available_width()),
@@ -527,14 +544,14 @@ impl Launcher {
                     ui.button("Cancel").clicked(),
                 ));
                 if valid && (ok || pressed_enter(ui, &input)) && !ui.is_sizing_pass() {
-                    let chosen = draft.name.clone();
+                    let chosen = draft.name.trim().to_owned();
                     self.preferences.last_offline_player_name = chosen.clone();
                     self.save_preferences();
                     self.launch_with_mode(
                         ui.ctx(),
                         draft.instance.clone(),
                         draft.target.clone(),
-                        None,
+                        Some(&draft.account_key),
                         LaunchSessionMode::Offline(Some(chosen)),
                     );
                     false
@@ -567,6 +584,7 @@ impl Launcher {
                                         state: auth::AccountState::Online,
                                         error: None,
                                         network_error: false,
+                                        server_unavailable: false,
                                         validity: saved.validity,
                                         in_use: false,
                                     },
@@ -926,6 +944,7 @@ impl Launcher {
                                 .into(),
                         hard_failure: false,
                         network_error: false,
+                        server_unavailable: false,
                     })
                 });
                 let _ = tx.send(Event::MsaSkinSynced { request_id, result });
@@ -991,9 +1010,15 @@ impl Launcher {
             Dialog::ImportResource(_) => ("Import Resource".into(), "import-resource", true),
             Dialog::Shortcut(..) => ("Create Instance Shortcut".into(), "create-shortcut", true),
             Dialog::Demo(..) => ("Choose Demo Player Name".into(), "demo-name", false),
-            Dialog::ChooseOfflineName(..) => {
-                ("Choose Offline Player Name".into(), "offline-name", false)
-            }
+            Dialog::ChooseOfflineName(draft) => (
+                match draft.reason {
+                    OfflineLaunchReason::Explicit => "Choose Offline Player Name",
+                    OfflineLaunchReason::ConnectionLost => "No internet connection",
+                    OfflineLaunchReason::AuthenticationUnavailable => "Auth servers offline",
+                }.into(),
+                "offline-name",
+                false,
+            ),
             Dialog::ChooseLaunchAccount(..) => ("Select Account".into(), "launch-account", false),
             Dialog::ProfileSetup(..) => ("Profile Setup".into(), "profile-setup", false),
             Dialog::RenameGroup { .. } => ("Rename group".into(), "rename-group", false),
@@ -1782,9 +1807,9 @@ impl Launcher {
                     }
                 }
             }
-            MessageContinuation::OfferDemoLaunch(instance) => {
+            MessageContinuation::OfferDemoLaunch(instance, target) => {
                 if result == MessageBoxResult::Triggered("yes") {
-                    self.launch_demo(instance);
+                    self.launch_demo(instance, target);
                 }
             }
             MessageContinuation::RenameInstanceFolder { instance, target_id } => {
