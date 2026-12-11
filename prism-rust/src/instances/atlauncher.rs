@@ -1649,10 +1649,14 @@ mod tests {
             fs::read(installed.game_dir().join("mods/modB.jar"))?,
             mod_b
         );
-        let snap = progress.snapshot();
+        let mut snap = progress.snapshot();
         assert!(snap.is_multi_step);
-        assert_eq!(snap.steps.len(), 3);
+        assert_eq!(snap.steps.len(), 4);
         assert!(snap.steps.iter().all(|s| s.state == TaskStepState::Succeeded));
+        let group_uid = snap.steps[1].uid;
+        assert!(snap.steps[2..].iter().all(|s| s.parent_uid == Some(group_uid)));
+        snap.steps.remove(1);
+        assert_eq!(snap.steps.len(), 3);
         assert!(
             snap.steps
                 .iter()

@@ -805,19 +805,30 @@ fn native_artifact_matches(name: &str, platform: &Platform) -> bool {
     else {
         return true;
     };
+    let classifier = classifier.strip_prefix("natives-").expect("native classifier prefix");
+    let classifier = classifier.split('@').next().unwrap_or(classifier);
+    let (os, classifier_arch) = classifier.split_once('-').unwrap_or((classifier, "x64"));
+    let os_matches = os == platform.name || matches!((os, platform.name), ("macos", "osx") | ("osx", "macos"));
     let arch = match platform.arch.as_str() {
         "aarch64" | "arm64" => "arm64",
         "arm" | "arm32" | "armv7l" => "arm32",
         "i386" | "i686" | "x86" => "x86",
-        _ => "x64",
+        "x64" | "x86_64" | "amd64" => "x64",
+        arch => arch,
     };
-    match classifier.rsplit('-').next() {
-        Some("arm64") => arch == "arm64",
-        Some("arm32") => arch == "arm32",
-        Some("x86") => arch == "x86",
-        Some("riscv64") => platform.arch == "riscv64",
-        _ => arch == "x64",
-    }
+    let classifier_arch = match classifier_arch {
+        "aarch64" => "arm64",
+        "32" => "x86",
+        "64" | "amd64" | "x86_64" | "x86-64" => "x64",
+        arch => arch,
+    };
+    os_matches && classifier_arch == arch
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NativeDestination<'a> {
+    pub(super) directory: &'a Path,
+    pub(super) java_major: u32,
 }
 
 pub(super) enum LaunchLibrary<'a> {
@@ -871,7 +882,7 @@ pub(super) fn install_patch_libraries_with_progress(
     client: &Client,
     libraries: &[PatchLibrary],
     destination: &Path,
-    natives: Option<&Path>,
+    natives: Option<NativeDestination<'_>>,
     platform: &Platform,
     cancelled: &AtomicBool,
     progress: Option<&Arc<TaskProgress>>,
@@ -882,7 +893,9 @@ pub(super) fn install_patch_libraries_with_progress(
             check_cancelled(cancelled)?;
             match lib {
                 PatchLibrary::Mojang(library) => {
-                    if !allowed(library.rules.as_deref(), platform)? {
+                    if !allowed(library.rules.as_deref(), platform)?
+                        || (library.natives.is_empty() && !native_artifact_matches(&library.name, platform))
+                    {
                         continue;
                     }
                     if let Some(artifact) = &library.downloads.artifact {
@@ -891,7 +904,7 @@ pub(super) fn install_patch_libraries_with_progress(
                         paths.push(path);
                     }
                     if let Some(classifier) = library.natives.get(platform.name) {
-                        let classifier = native_classifier_for_arch(classifier, platform);
+                        let classifier = native_classifier_for_library(library, classifier, platform);
                         if let Some(artifact) = library.downloads.classifiers.get(&classifier) {
                             let path = destination.join(relative(&artifact.path)?);
                             download(client, &artifact.file, &path, cancelled)?;
@@ -927,7 +940,9 @@ pub(super) fn install_patch_libraries_with_progress(
         check_cancelled(cancelled)?;
         match lib {
             PatchLibrary::Mojang(library) => {
-                if !allowed(library.rules.as_deref(), platform)? {
+                if !allowed(library.rules.as_deref(), platform)?
+                    || (library.natives.is_empty() && !native_artifact_matches(&library.name, platform))
+                {
                     continue;
                 }
                 if let Some(artifact) = &library.downloads.artifact {
@@ -939,7 +954,7 @@ pub(super) fn install_patch_libraries_with_progress(
                     paths.push(path);
                 }
                 if let Some(classifier) = library.natives.get(platform.name) {
-                    let classifier = native_classifier_for_arch(classifier, platform);
+                    let classifier = native_classifier_for_library(library, classifier, platform);
                     if let Some(artifact) = library.downloads.classifiers.get(&classifier) {
                         let path = destination.join(relative(&artifact.path)?);
                         unique_destinations &=
@@ -1000,6 +1015,22 @@ fn native_classifier_for_arch(classifier: &str, platform: &Platform) -> String {
     classifier.replace("${arch}", bits)
 }
 
+fn native_classifier_for_library(library: &Library, declared: &str, platform: &Platform) -> String {
+    let classifier = native_classifier_for_arch(declared, platform);
+    if matches!(platform.arch.as_str(), "aarch64" | "arm64") && !arm64_classifier(&classifier) {
+        for architecture in ["arm64", "aarch64"] {
+            let explicit = format!("{classifier}-{architecture}");
+            if library.downloads.classifiers.contains_key(&explicit) {
+                return explicit;
+            }
+        }
+    }
+    classifier
+}
+
+fn arm64_classifier(classifier: &str) -> bool {
+    matches!(classifier.rsplit('-').next(), Some("arm64" | "aarch64"))
+}
 enum LibraryIntegrity {
     Sha1 {
         expected: Option<String>,
@@ -1259,7 +1290,7 @@ pub(super) fn install_libraries(
         libraries,
         platform,
         destination,
-        natives,
+        natives.map(|directory| NativeDestination { directory, java_major: 21 }),
         cancelled,
         workers,
         None,
@@ -1272,7 +1303,7 @@ pub(super) fn install_libraries_with_progress(
     libraries: library_order::LibraryOrder<LaunchLibrary<'_>>,
     platform: &Platform,
     destination: &Path,
-    natives: Option<&Path>,
+    natives: Option<NativeDestination<'_>>,
     cancelled: &AtomicBool,
     workers: usize,
     progress: Option<&Arc<TaskProgress>>,
@@ -1296,7 +1327,7 @@ fn install_libraries_with_retry_limit(
     libraries: library_order::LibraryOrder<LaunchLibrary<'_>>,
     platform: &Platform,
     destination: &Path,
-    natives: Option<&Path>,
+    natives: Option<NativeDestination<'_>>,
     cancelled: &AtomicBool,
     workers: usize,
     progress: Option<&Arc<TaskProgress>>,
@@ -1352,10 +1383,10 @@ fn install_libraries_with_retry_limit(
         };
         let lwjgl = is_lwjgl(&library.name);
         if let Some(classifier) = library.natives.get(platform.name) {
-            let classifier = native_classifier_for_arch(classifier, platform);
+            let classifier = native_classifier_for_library(library, classifier, platform);
             if lwjgl
                 && matches!(platform.arch.as_str(), "aarch64" | "arm64")
-                && !classifier.ends_with("arm64")
+                && !arm64_classifier(&classifier)
             {
                 bail!(
                     "Minecraft supplies only Intel native libraries for this release. Select an x86-64 Java runtime"
@@ -1487,7 +1518,7 @@ fn install_libraries_with_retry_limit(
 
 fn extract_natives(
     archive: &Path,
-    destination: &Path,
+    destination: NativeDestination<'_>,
     excludes: &[String],
     cancelled: &AtomicBool,
 ) -> Result<()> {
@@ -1502,7 +1533,10 @@ fn extract_natives(
         {
             continue;
         }
-        let path = destination.join(relative(file.name())?);
+        let mut path = destination.directory.join(relative(file.name())?);
+        if destination.java_major >= 8 && path.extension().is_some_and(|extension| extension == "jnilib") {
+            path.set_extension("dylib");
+        }
         ensure!(
             file.unix_mode()
                 .is_none_or(|mode| mode & 0o170000 != 0o120000),
@@ -1810,6 +1844,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn modern_and_legacy_native_classifiers_match_os_and_jvm_architecture() -> Result<()> {
+        let platform = |name, arch: &str| Platform { name, arch: arch.into(), version: String::new() };
+        let arm_mac = platform("osx", "aarch64");
+        assert!(native_artifact_matches("org.lwjgl:lwjgl:3:natives-macos-arm64", &arm_mac));
+        assert!(!native_artifact_matches("org.lwjgl:lwjgl:3:natives-macos", &arm_mac));
+        assert!(!native_artifact_matches("org.lwjgl:lwjgl:3:natives-linux-arm64", &arm_mac));
+        let x64_win = platform("windows", "amd64");
+        assert!(native_artifact_matches("org.lwjgl:lwjgl:3:natives-windows", &x64_win));
+        assert!(!native_artifact_matches("org.lwjgl:lwjgl:3:natives-windows-x86", &x64_win));
+        let x86_win = platform("windows", "x86");
+        assert!(native_artifact_matches("org.lwjgl:lwjgl:3:natives-windows-x86", &x86_win));
+        assert_eq!(native_classifier_for_arch("natives-windows-${arch}", &x86_win), "natives-windows-32");
+        assert_eq!(native_classifier_for_arch("natives-windows-${arch}", &x64_win), "natives-windows-64");
+        let library: Library = serde_json::from_value(serde_json::json!({
+            "name": "org.lwjgl.lwjgl:lwjgl-platform:2",
+            "natives": {"osx":"natives-osx"},
+            "downloads": {"classifiers": {"natives-osx-arm64": {"path":"arm.jar","sha1":"","size":1,"url":"https://resources.example/arm.jar"}}}
+        }))?;
+        assert_eq!(native_classifier_for_library(&library, "natives-osx", &arm_mac), "natives-osx-arm64");
+        Ok(())
+    }
+
+    #[test]
+    fn native_extraction_converts_jnilib_only_for_java_eight_and_newer() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let bundle = fixture.path().join("fixture.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&bundle)?);
+        for name in ["lib/lwjgl.jnilib", "lib/unchanged.dll", "excluded/extra.jnilib", "META-INF/manifest"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+            zip.write_all(name.as_bytes())?;
+        }
+        zip.finish()?;
+        for java_major in [7, 8, 21] {
+            let directory = fixture.path().join(java_major.to_string());
+            let destination = NativeDestination { directory: &directory, java_major };
+            extract_natives(&bundle, destination, &["excluded/".into()], &AtomicBool::new(false))?;
+            assert_eq!(directory.join("lib/lwjgl.jnilib").is_file(), java_major < 8);
+            assert_eq!(directory.join("lib/lwjgl.dylib").is_file(), java_major >= 8);
+            assert!(directory.join("lib/unchanged.dll").is_file());
+            assert!(!directory.join("META-INF").exists());
+            assert!(!directory.join("excluded").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn loader_library_respects_the_current_metadata_checksum() -> Result<()> {
         let cache = tempfile::tempdir()?;
         let cached = cache.path().join("org/fixture/library/1/library-1.jar");
@@ -2071,7 +2151,10 @@ mod tests {
         assert_eq!(snap_b.details, "2 out of 2 complete");
         assert_eq!(snap_b.current, 2);
         assert_eq!(snap_b.total, Some(2));
-        assert_eq!(snap_b.steps.len(), 2);
+        assert_eq!(snap_b.steps.len(), 3);
+        let group = &snap_b.steps[0];
+        assert_eq!(group.status, "Required library files");
+        assert!(snap_b.steps[1..].iter().all(|s| s.parent_uid == Some(group.uid)));
         assert!(
             snap_b
                 .steps

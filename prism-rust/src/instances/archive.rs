@@ -36,17 +36,7 @@ impl Store {
     pub(crate) fn inspect_archive(source: &Path) -> Result<ArchiveKind> {
         let archive =
             ZipArchive::new(BufReader::new(File::open(source)?)).context("Read modpack archive")?;
-        // Match the first recognized entry in ZIP order, like InstanceImportTask.
-        Ok((0..archive.len())
-            .filter_map(|index| archive.name_for_index(index))
-            .find_map(|name| match name {
-                "modrinth.index.json" => Some(ArchiveKind::Modrinth),
-                "bin/modpack.jar" | "bin/version.json" => Some(ArchiveKind::Technic),
-                "manifest.json" => Some(ArchiveKind::Flame),
-                _ if name.rsplit('/').next() == Some(CONFIG) => Some(ArchiveKind::Prism),
-                _ => None,
-            })
-            .unwrap_or(ArchiveKind::Unknown))
+        Ok(archive_kind(&archive))
     }
 
     pub fn import_zip(&self, source: &Path, name: Option<&str>, group: &str) -> Result<Instance> {
@@ -259,6 +249,20 @@ impl Store {
         temp.persist_noclobber(destination)?;
         Ok(())
     }
+}
+
+pub(super) fn archive_kind<R: Read + std::io::Seek>(archive: &ZipArchive<R>) -> ArchiveKind {
+    // Match the first recognized entry in ZIP order, like InstanceImportTask.
+    (0..archive.len())
+        .filter_map(|index| archive.name_for_index(index))
+        .find_map(|name| match name {
+            "modrinth.index.json" => Some(ArchiveKind::Modrinth),
+            "bin/modpack.jar" | "bin/version.json" => Some(ArchiveKind::Technic),
+            "manifest.json" => Some(ArchiveKind::Flame),
+            _ if name.rsplit('/').next() == Some(CONFIG) => Some(ArchiveKind::Prism),
+            _ => None,
+        })
+        .unwrap_or(ArchiveKind::Unknown)
 }
 
 fn extract_prism_zip<R: Read + Seek>(

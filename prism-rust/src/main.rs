@@ -91,6 +91,8 @@ fn main() -> Result<()> {
     if let Ok(exe) = std::env::current_exe() {
         log::info!(target: "launcher::startup", "Executable: {}", exe.display());
     }
+    #[cfg(target_os = "macos")]
+    let folder_access = ui::folder_access::FolderAccess::restore(&root);
     let store = Store::new(root.clone()).map_err(|error| show_startup_error(&root, error))?;
     let mut viewport = ui::restore_main_window(&root);
     if !startup_shows_main_window(&command, &imports) {
@@ -127,6 +129,8 @@ fn main() -> Result<()> {
             let announce_startup = command.alive;
             let check_instance_path = startup_shows_main_window(&command, &imports);
             let mut launcher = ui::Launcher::new(cc, store);
+            #[cfg(target_os = "macos")]
+            { launcher.folder_access = folder_access; }
             launcher.attach_local_peer(peer, &cc.egui_ctx);
             apply_initial_startup(&mut launcher, &cc.egui_ctx, command, imports, standalone_status);
             if check_instance_path {

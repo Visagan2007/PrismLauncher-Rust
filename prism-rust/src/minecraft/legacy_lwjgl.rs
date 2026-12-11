@@ -253,7 +253,7 @@ mod tests {
         for (os, names) in [
             ("windows", ["jinput-raw_64.dll", "lwjgl64.dll"]),
             ("linux", ["libjinput-linux64.so", "liblwjgl64.so"]),
-            ("osx", ["libjinput-osx.jnilib", "liblwjgl.dylib"]),
+            ("osx", ["libjinput-osx.dylib", "liblwjgl.dylib"]),
         ] {
             let platform = platform(os, "amd64");
             let libraries = libraries(&platform)?;
@@ -271,7 +271,9 @@ mod tests {
             )?;
             assert_eq!(classpath.len(), 4);
             assert!(classpath.iter().all(|path| path.is_file()));
-            assert!(names.iter().all(|name| natives.join(name).is_file()));
+            for name in names {
+                assert!(natives.join(name).is_file(), "Missing {name} in the {os} fixture");
+            }
             assert!(!natives.join("META-INF").exists());
         }
         Ok(())

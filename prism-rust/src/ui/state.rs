@@ -668,8 +668,21 @@ pub(super) struct ComponentVersionEntry {
     pub(super) recommended: bool,
 }
 
+pub(super) enum InstanceTrashOutcome {
+    Deleted { id: String, warnings: Vec<String> },
+    Restored(crate::instances::RestoredInstance),
+}
+
 pub(super) enum Event {
     InstanceListingStamp { directory: PathBuf, result: Result<u64> },
+    InstanceTrashFinished {
+        restoring: bool,
+        result: Result<InstanceTrashOutcome>,
+    },
+    ResourceImportFinished {
+        kind: crate::instances::resource_import::ImportKind,
+        result: Result<PathBuf>,
+    },
     Versions(Result<Vec<Version>>),
     WorldJoinSupport(String, u64, Result<bool>),
     LoaderVersions(u64, Result<Vec<minecraft::LoaderVersionInfo>>),

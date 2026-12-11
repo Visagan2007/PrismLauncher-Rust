@@ -34,8 +34,10 @@ mod jarmods;
 mod managed;
 mod mrpack;
 pub mod resources;
+pub(crate) mod resource_import;
 pub mod servers_dat;
 mod technic;
+mod trash;
 #[cfg(test)]
 mod tests;
 
@@ -70,6 +72,7 @@ pub use mrpack::{
     MrpackExportOptions, MrpackInstallOptions, MrpackOrigin, MrpackUpdateOptions, PreparedMrpack,
 };
 pub(crate) use technic::{TechnicArchive, TechnicInstallOptions};
+pub(crate) use trash::{DeleteMode, EMPTY_HISTORY, RestoredInstance};
 
 const PACK: &str = "mmc-pack.json";
 const TRASH: &str = ".prism-rust-trash";
@@ -1152,77 +1155,6 @@ impl Store {
         self.commit(staging.path(), name, &group)
     }
 
-    pub fn delete(&self, instance: &Instance) -> Result<()> {
-        let _lock = self.lock()?;
-        let source = self.checked_instance(instance)?;
-        let group = self.read_groups()?.group_for(&instance.id);
-        let trash = self.trash_dir()?;
-        let slot = Builder::new().prefix("deleted-").tempdir_in(&trash)?;
-        let deletion = Deletion {
-            id: instance.id.clone(),
-            group,
-            removed_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-        };
-        fs::write(
-            slot.path().join("deletion.json"),
-            serde_json::to_vec(&deletion)?,
-        )?;
-        let stored = slot.path().join("instance");
-        fs::rename(&source, &stored)?;
-
-        if let Err(error) = self.update_group(&instance.id, "") {
-            if let Err(rollback) = fs::rename(&stored, &source) {
-                let retained = slot.keep();
-                return Err(error.context(format!(
-                    "Could not restore the instance after the group update failed. Its data is at {} ({rollback})",
-                    retained.join("instance").display(),
-                )));
-            }
-            return Err(error);
-        }
-        let _retained = slot.keep();
-        Ok(())
-    }
-
-    pub fn restore_last_deleted(&self) -> Result<Instance> {
-        let _lock = self.lock()?;
-        let trash = self.trash_dir()?;
-        let mut newest = None::<(Deletion, PathBuf)>;
-        for entry in sorted_entries(&trash)? {
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let slot = entry.path();
-            // A damaged trash slot must not block restoring the others.
-            let Ok(Some(data)) = read_optional(&slot.join("deletion.json")) else {
-                continue;
-            };
-            let Ok(deletion) = serde_json::from_str::<Deletion>(&data) else {
-                continue;
-            };
-            if !is_instance_id(&deletion.id) || !is_directory(&slot.join("instance")) {
-                continue;
-            }
-            if newest
-                .as_ref()
-                .is_none_or(|(current, _)| deletion.removed_at > current.removed_at)
-            {
-                newest = Some((deletion, slot));
-            }
-        }
-        let (deletion, slot) = newest.context("There is no deleted instance to restore")?;
-        let destination = self.instances.join(&deletion.id);
-        let id = match fs::symlink_metadata(destination) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => deletion.id,
-            Ok(_) => next_id(&self.instances, &deletion.id)?,
-            Err(error) => return Err(error.into()),
-        };
-        let instance = self.commit_at(&slot.join("instance"), id, &deletion.group)?;
-        let _ = fs::remove_file(slot.join("deletion.json"));
-        let _ = fs::remove_dir(&slot);
-        Ok(instance)
-    }
-
     fn check_instances_dir(&self) -> Result<()> {
         ensure!(
             is_directory(&self.instances) && self.instances.canonicalize()? == self.instances,
@@ -1410,13 +1342,6 @@ fn rename_for_publish(source: &Path, destination: &Path) -> io::Result<()> {
             result => return result,
         }
     }
-}
-
-#[derive(Serialize, Deserialize)]
-struct Deletion {
-    id: String,
-    group: String,
-    removed_at: u128,
 }
 
 fn has_instance_uuid(config: &Ini) -> bool {

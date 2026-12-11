@@ -19,7 +19,7 @@ use crate::instances::{Instance, resources::ResourceKind};
 use crate::minecraft::{self, LaunchTarget};
 use crate::worlds::{
     CachedWorldRecord, WorldInfo, WorldScanOutcome, copy_world_with_name_with_progress,
-    delete_world, install_world_zips_with_progress, list_worlds_incremental, rename_world,
+    delete_world, install_world_inputs_with_progress, list_worlds_incremental, rename_world,
     reset_world_icon,
 };
 
@@ -328,11 +328,11 @@ impl Launcher {
         self.editor_tab_caches.upsert_worlds_tab(saves_dir, existing);
     }
 
-    fn spawn_world_import(&mut self, ctx: &Context, saves_dir: PathBuf, zip_paths: Vec<PathBuf>) {
-        if zip_paths.is_empty() {
+    fn spawn_world_import(&mut self, ctx: &Context, saves_dir: PathBuf, inputs: Vec<PathBuf>) {
+        if inputs.is_empty() {
             return;
         }
-        let status = if zip_paths.len() > 1 {
+        let status = if inputs.len() > 1 {
             "Importing worlds..."
         } else {
             "Importing world..."
@@ -346,7 +346,7 @@ impl Launcher {
             .name("world-import".into())
             .spawn(move || {
                 let res = super::run_guarded(|| {
-                    install_world_zips_with_progress(&saves_dir, &zip_paths, Some(&worker_progress))
+                    install_world_inputs_with_progress(&saves_dir, &inputs, Some(&worker_progress))
                 });
                 let (imported, errors, aborted) = match res {
                     Ok(batch) => (batch.imported, batch.errors, batch.aborted),
@@ -461,24 +461,22 @@ impl Launcher {
             req_id,
         );
 
-        // Handle dropped .zip files only when the tab is active, enabled, and modal-free.
+        // Native file drops belong to the active Worlds page.
         if ui.is_enabled()
             && !self.editor_page_state.worlds_page.has_modal()
             && self.active_progress.is_none()
         {
-            let dropped_zips: Vec<PathBuf> = ui.ctx().input(|i| {
-                i.raw
-                    .dropped_files
-                    .iter()
-                    .filter_map(|d| d.path.clone())
+            let dropped_paths: Vec<PathBuf> = ui.ctx().input_mut(|input| {
+                std::mem::take(&mut input.raw.dropped_files)
+                    .into_iter()
+                    .filter_map(|d| d.path)
                     .filter(|p| {
-                        p.extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                        p.is_dir() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
                     })
                     .collect()
             });
-            if !dropped_zips.is_empty() {
-                self.spawn_world_import(ui.ctx(), saves_dir.clone(), dropped_zips);
+            if !dropped_paths.is_empty() {
+                self.spawn_world_import(ui.ctx(), saves_dir.clone(), dropped_paths);
             }
         }
 
@@ -510,6 +508,13 @@ impl Launcher {
         let mut triggered_refresh = false;
         let mut triggered_open_folder = false;
         let mut triggered_open_tools_settings = false;
+        #[cfg(windows)]
+        let mut dragged_folders = Vec::new();
+        let can_drag = cfg!(windows)
+            && ui.is_enabled()
+            && !is_running
+            && self.active_progress.is_none()
+            && !self.editor_page_state.worlds_page.has_modal();
 
         if ui.is_enabled()
             && !self.editor_page_state.worlds_page.has_modal()
@@ -613,7 +618,7 @@ impl Launcher {
                         let is_sel = selected_set.contains(&world.folder_name);
                         let (row_rect, row_resp) = ui.allocate_exact_size(
                             vec2(row_w.max(left_w - 8.0), row_h),
-                            Sense::click(),
+                            if can_drag { Sense::click_and_drag() } else { Sense::click() },
                         );
                         let overlay = if is_sel {
                             Some(hi_bg)
@@ -635,6 +640,16 @@ impl Launcher {
                             }
                         } else if row_resp.clicked() || (row_resp.secondary_clicked() && !is_sel) {
                             clicked_row = Some((idx, world.folder_name.clone()));
+                        }
+                        #[cfg(windows)]
+                        if can_drag && row_resp.drag_started_by(egui::PointerButton::Primary) {
+                            if is_sel {
+                                dragged_folders.extend(selected_indices.iter()
+                                    .map(|&i| worlds_snapshot[i].path.clone()));
+                            } else {
+                                dragged_folders.push(world.path.clone());
+                                clicked_row = Some((idx, world.folder_name.clone()));
+                            }
                         }
 
                         let fg = if is_sel {
@@ -986,6 +1001,14 @@ impl Launcher {
                 },
             );
         });
+
+        #[cfg(windows)]
+        if !dragged_folders.is_empty() {
+            match crate::system::windows_file_drag::drag_folders(&dragged_folders) {
+                Ok(()) => triggered_refresh = true,
+                Err(error) => self.show_error(error),
+            }
+        }
 
         if triggered_open_folder {
             if let Err(error) = fs::create_dir_all(&saves_dir) {

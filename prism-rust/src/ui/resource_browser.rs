@@ -4143,22 +4143,22 @@ fn discover_resource_metadata(
     progress: Option<&TaskProgress>,
     cancelled: &AtomicBool,
 ) -> Option<Vec<ResourceEntry>> {
-    let mut hashes = BTreeMap::new();
-    for (index, entry) in entries.iter().enumerate() {
-        if cancelled.load(Ordering::Relaxed) {
-            return None;
-        }
-        if entry.meta.is_some() || entry.is_dir || entry.path.parent() != Some(folder) {
-            continue;
-        }
-        if let Ok(snapshot) = fs::metadata(&entry.path)
-            && snapshot.is_file()
-            && let Ok(hash) = hash_file_sha512(&entry.path)
+    use crate::{instances::resources::hash_file_sha512_cancellable, system::task_batch};
+    let candidates: Vec<_> = entries.iter().enumerate().filter(|(_, entry)| {
+        entry.meta.is_none() && !entry.is_dir && entry.path.parent() == Some(folder)
+    }).collect();
+    let hashes: BTreeMap<_, _> = task_batch::map(&candidates, task_batch::limit(), |(index, entry)| {
+        Ok(if !cancelled.load(Ordering::Relaxed)
+            && let Ok(snapshot) = fs::metadata(&entry.path) && snapshot.is_file()
+            && let Ok(hash) = hash_file_sha512_cancellable(&entry.path, Some(cancelled))
         {
-            hashes.insert(index, (hash, snapshot));
-        }
-    }
-    if hashes.is_empty() {
+            Some((*index, (hash, snapshot)))
+        } else {
+            None
+        })
+    }, |_| {}).inspect_err(|error| log::error!("Resource hash batch failed: {error:#}")).ok()?
+        .into_iter().flatten().collect();
+    if hashes.is_empty() || cancelled.load(Ordering::Relaxed) {
         return None;
     }
     if let Some(progress) = progress {
@@ -4182,17 +4182,20 @@ fn discover_resource_metadata(
     let mut curseforge_matches = HashMap::new();
     let mut curseforge_files = HashMap::new();
     if let Some(client) = flame_client {
-        for (&index, (hash, _)) in &hashes {
-            if cancelled.load(Ordering::Relaxed) {
-                return None;
-            }
-            if !versions.contains_key(hash)
+        let unmatched: Vec<_> = hashes.iter().filter_map(|(&index, (hash, _))| {
+            (!versions.contains_key(hash)).then_some(index)
+        }).collect();
+        fingerprints.extend(task_batch::map(&unmatched, task_batch::limit(), |&index| {
+            Ok(if !cancelled.load(Ordering::Relaxed)
                 && let Ok(mut file) = fs::File::open(&entries[index].path)
                 && let Ok(fingerprint) = curseforge::file_fingerprint(&mut file, cancelled)
             {
-                fingerprints.insert(index, fingerprint);
-            }
-        }
+                Some((index, fingerprint))
+            } else {
+                None
+            })
+        }, |_| {}).inspect_err(|error| log::error!("Resource fingerprint batch failed: {error:#}")).ok()?
+            .into_iter().flatten());
         let unique: Vec<_> = fingerprints.values().copied().collect::<BTreeSet<_>>().into_iter().collect();
         for batch in unique.chunks(50) {
             if cancelled.load(Ordering::Relaxed) {
@@ -4281,6 +4284,7 @@ fn check_updates_blocking_with_progress(
     flame_client: Option<&CurseForgeClient>,
     progress: Option<&Arc<TaskProgress>>,
 ) -> Option<ResourceUpdateReport> {
+    use crate::{instances::resources::hash_file_sha512_cancellable, system::task_batch};
     let is_cancelled = || progress.is_some_and(|p| p.is_cancelled());
     if is_cancelled() {
         return None;
@@ -4305,7 +4309,18 @@ fn check_updates_blocking_with_progress(
     let mut cf_items: Vec<&ResourceEntry> = Vec::new();
     let mut fallback_loaders: BTreeSet<String> = BTreeSet::new();
 
-    for entry in candidates {
+    let hashes = task_batch::map(candidates, task_batch::limit(), |entry| {
+        Ok(if !cancel_flag.load(Ordering::Relaxed) && !entry.is_dir
+            && let Some(meta) = &entry.meta
+            && !meta.lock_update && ProviderTab::from_str(&meta.provider) == ProviderTab::Modrinth
+            && !(meta.hash_format.eq_ignore_ascii_case("sha512") && !meta.hash.is_empty())
+        {
+            Some(hash_file_sha512_cancellable(&entry.path, Some(cancel_flag)))
+        } else {
+            None
+        })
+    }, |_| {}).inspect_err(|error| log::error!("Resource update hash batch failed: {error:#}")).ok()?;
+    for (entry, hash) in candidates.iter().zip(hashes) {
         if is_cancelled() {
             return None;
         }
@@ -4325,17 +4340,12 @@ fn check_updates_blocking_with_progress(
             }
         }
         if ProviderTab::from_str(&meta.provider) == ProviderTab::Modrinth {
-            let hash = if meta.hash_format.eq_ignore_ascii_case("sha512") && !meta.hash.is_empty() {
-                meta.hash.to_ascii_lowercase()
-            } else {
-                match hash_file_sha512(&entry.path) {
-                    Ok(h) => h.to_ascii_lowercase(),
-                    Err(err) => {
-                        report
-                            .failed_checks
-                            .push((entry.name.clone(), format!("Hash error: {err}"), None));
-                        continue;
-                    }
+            let hash = match hash {
+                None => meta.hash.to_ascii_lowercase(),
+                Some(Ok(hash)) => hash,
+                Some(Err(error)) => {
+                    report.failed_checks.push((entry.name.clone(), format!("Hash error: {error}"), None));
+                    continue;
                 }
             };
             mr_hashes.insert(hash, (entry, meta.version_number.clone()));
@@ -4424,7 +4434,7 @@ fn check_updates_blocking_with_progress(
             &work_slots,
             DownloadJobOptions {
                 job_name: "Checking for updates...",
-                workers: http::configured_concurrent_downloads(),
+                workers: task_batch::limit(),
                 max_tries: 0,
                 ask_retry: false,
             },

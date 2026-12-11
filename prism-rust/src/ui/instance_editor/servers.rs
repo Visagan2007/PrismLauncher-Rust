@@ -677,7 +677,7 @@ impl Launcher {
                 jobs.push_back((row, address.to_owned()));
             }
         }
-        let workers = jobs.len().min(8);
+        let workers = jobs.len().min(crate::system::task_batch::limit());
         let jobs = Arc::new(Mutex::new(jobs));
         for _ in 0..workers {
             let jobs = jobs.clone();

@@ -227,20 +227,44 @@ fn scan_folder(
     recursive: bool,
     cancelled: &AtomicBool,
 ) {
+    use crate::system::task_batch;
+    let workers = task_batch::limit();
     let mut folders = vec![root];
     while let Some(folder) = folders.pop() {
         let Ok(entries) = fs::read_dir(folder) else {
             continue;
         };
+        let mut candidates = Vec::new();
         for entry in entries.flatten() {
             if cancelled.load(Ordering::Relaxed) || found.len() == files.len() {
                 return;
             }
             if let Ok(kind) = entry.file_type() {
                 if kind.is_file() {
-                    match_candidate(files, found, &entry.path(), false, cancelled);
+                    candidates.push(entry.path());
                 } else if recursive && kind.is_dir() {
                     folders.push(entry.path());
+                }
+            }
+        }
+        for batch in candidates.chunks(workers) {
+            if cancelled.load(Ordering::Relaxed) || found.len() == files.len() {
+                return;
+            }
+            let matches = task_batch::map(batch, workers, |path| {
+                let mut matches = BTreeMap::new();
+                match_candidate(files, &mut matches, path, false, cancelled);
+                Ok(matches)
+            }, |_| {});
+            match matches {
+                Ok(matches) => {
+                    for (id, path) in matches.into_iter().flatten() {
+                        found.entry(id).or_insert(path);
+                    }
+                }
+                Err(error) => {
+                    log::error!("Blocked mod file scan failed: {error:#}");
+                    return;
                 }
             }
         }

@@ -122,19 +122,23 @@ pub(super) fn apply_workaround_jvm_args(
         ("SDL", "org.lwjgl.sdl.libname", &settings.native_sdl),
     ];
     for (label, prop, configured) in native_mappings {
-        if let Some(path) = configured
-            && !path.as_os_str().is_empty()
-        {
-            if path.exists() {
-                let clean = strip_windows_verbatim(path.clone());
-                notify(format!("Using system {label} at {}.", clean.display()));
-                jvm_args.push(format!("-D{prop}={}", clean.display()));
-            } else {
-                notify(format!(
-                    "Warning: Configured system {label} path does not exist: {}",
-                    path.display()
-                ));
-            }
+        let Some(configured) = configured else { continue };
+        let path = if configured.as_os_str().is_empty() {
+            #[cfg(target_os = "linux")]
+            let detected = super::linux_performance::system_native_library(label);
+            #[cfg(not(target_os = "linux"))]
+            let detected: Option<PathBuf> = None;
+            let Some(path) = detected else { continue };
+            path
+        } else {
+            configured.clone()
+        };
+        if path.is_file() {
+            let clean = strip_windows_verbatim(path);
+            notify(format!("Using system {label} at {}.", clean.display()));
+            jvm_args.push(format!("-D{prop}={}", clean.display()));
+        } else {
+            notify(format!("Warning: Configured system {label} path does not exist: {}", path.display()));
         }
     }
     if settings.online_fixes && legacy_services && java_major >= 9 {
@@ -144,43 +148,16 @@ pub(super) fn apply_workaround_jvm_args(
 }
 
 pub(super) fn effective_launch_environment(settings: &LaunchSettings) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
     #[cfg(target_os = "linux")]
     {
-        if settings.use_discrete_gpu {
-            env.insert("DRI_PRIME".into(), "1".into());
-            env.insert("__NV_PRIME_RENDER_OFFLOAD".into(), "1".into());
-            env.insert("__VK_LAYER_NV_optimus".into(), "NVIDIA_only".into());
-            env.insert("__GLX_VENDOR_LIBRARY_NAME".into(), "nvidia".into());
-        }
-        if settings.use_zink {
-            env.insert("__GLX_VENDOR_LIBRARY_NAME".into(), "mesa".into());
-            env.insert("MESA_LOADER_DRIVER_OVERRIDE".into(), "zink".into());
-            env.insert("GALLIUM_DRIVER".into(), "zink".into());
-            env.insert("LIBGL_KOPPER_DRI2".into(), "1".into());
-        }
-        if settings.enable_mangohud {
-            env.insert("MANGOHUD".into(), "1".into());
-        }
+        let mut env = settings.environment.clone();
+        super::linux_performance::apply(settings, &mut env);
+        env
     }
-    for (key, value) in &settings.environment {
-        env.insert(key.clone(), value.clone());
+    #[cfg(not(target_os = "linux"))]
+    {
+        settings.environment.clone()
     }
-    env
-}
-
-pub(super) fn effective_wrapper_command(settings: &LaunchSettings) -> String {
-    let trimmed = settings.commands.wrapper.trim();
-    #[cfg(target_os = "linux")]
-    if settings.enable_feral_gamemode {
-        if trimmed.is_empty() {
-            return "gamemoderun".to_owned();
-        }
-        if !trimmed.split_ascii_whitespace().any(|tok| tok == "gamemoderun") {
-            return format!("gamemoderun {trimmed}");
-        }
-    }
-    trimmed.to_owned()
 }
 
 pub(crate) fn supports_world_join(root: &Path, version: &str) -> Result<bool> {
@@ -411,6 +388,7 @@ pub(super) fn launch(
 pub(crate) enum GameProcessState {
     Preparing(String),
     AutomaticJavaSelected { path: PathBuf, previous_override: Option<String> },
+    ProfilerReady(super::profiler::ProfilerPrompt),
     Started,
     Exited { code: i32 },
     Crashed,
@@ -528,7 +506,7 @@ pub(super) fn launch_with_java_discovery(
         java_executable(&settings.java).unwrap_or_else(|_| configured_path.to_owned()),
     );
     let effective_env = effective_launch_environment(settings);
-    let effective_wrapper = effective_wrapper_command(settings);
+    let effective_wrapper = settings.commands.wrapper.trim();
     let log = NamedTempFile::new_in(&instance_dir)?
         .persist(instance_dir.join("prism-rust-launch.log"))
         .context("Create launch log")?;
@@ -579,7 +557,7 @@ pub(super) fn launch_with_java_discovery(
             game_dir: &game_dir,
             java: &preload_java,
             java_arguments: &configured_jvm_args,
-            environment: &effective_env,
+            environment: &settings.environment,
         };
         let run_hook = |hook: &CommandContext<'_>, phase, input: &str| -> Result<()> {
             let mut output = &log;
@@ -604,7 +582,7 @@ pub(super) fn launch_with_java_discovery(
         let natives = TempDir::new_in(&instance_dir).context("Create native library directory")?;
         let natives_dir = strip_windows_verbatim(natives.path().to_path_buf());
         // The parsed metadata and argument tables are dropped before the game starts.
-        let (command, java, _skin_server, java_major) = {
+        let (command, java, _skin_server, java_major, profiled) = {
             let client = download_client()?;
 
             preparing(format!("Reading Minecraft {} metadata…", instance.version));
@@ -819,12 +797,15 @@ pub(super) fn launch_with_java_discovery(
                 forge_profile.as_ref(),
                 &platform,
             )?;
+            let native_destination = super::assets_libs::NativeDestination {
+                directory: &natives_dir, java_major: major_version,
+            };
             let mut classpath = install_libraries_with_progress(
                 &client,
                 selected_libraries,
                 &platform,
                 &libraries,
-                Some(&natives_dir),
+                Some(native_destination),
                 cancelled,
                 settings.download_workers,
                 progress,
@@ -838,7 +819,7 @@ pub(super) fn launch_with_java_discovery(
                     &client,
                     &patch_libs,
                     &libraries,
-                    Some(&natives_dir),
+                    Some(native_destination),
                     &platform,
                     cancelled,
                     progress,
@@ -864,8 +845,8 @@ pub(super) fn launch_with_java_discovery(
                 asset_progress(&preparing),
                 progress,
             )?;
-            let classpath_arg =
-                std::env::join_paths(&classpath).context("Build Minecraft classpath")?;
+            let jvm_classpath = classpath.iter().cloned().map(jvm_native_path);
+            let classpath_arg = std::env::join_paths(jvm_classpath).context("Build Minecraft classpath")?;
             let classpath_arg = classpath_arg.to_string_lossy();
             let game_assets = virtual_assets
                 .as_deref()
@@ -874,7 +855,8 @@ pub(super) fn launch_with_java_discovery(
             let game_dir_text = game_dir.to_string_lossy();
             let assets_text = assets.to_string_lossy();
             let libraries_text = libraries.to_string_lossy();
-            let natives_text = natives_dir.to_string_lossy();
+            let jvm_natives = jvm_native_path(natives_dir.clone());
+            let natives_text = jvm_natives.to_string_lossy();
             let separator = if cfg!(windows) { ";" } else { ":" };
             let values = BTreeMap::from([
                 ("auth_player_name", session.username.as_str()),
@@ -905,6 +887,12 @@ pub(super) fn launch_with_java_discovery(
                 details.minecraft_arguments = Some(mc_args.clone());
             }
             let (mut jvm_args, mut game_args) = launch_arguments(&details, &platform, &values)?;
+            let uses_lwjgl2 = legacy_applet || components.lwjgl2_version.is_some()
+                || details.libraries.iter().any(|library| library.name.starts_with("org.lwjgl.lwjgl:lwjgl:"));
+            apply_platform_jvm_args(
+                &platform, &components.patch_overrides.traits, uses_lwjgl2,
+                xrandr_available, &mut jvm_args,
+            );
             if details.arguments.is_some()
                 && let Some(mc_args) = &components.patch_overrides.minecraft_arguments
             {
@@ -1051,7 +1039,7 @@ pub(super) fn launch_with_java_discovery(
                 &main_class,
                 &game_args,
             );
-            let jvm_arguments = configured_jvm_args
+            let mut jvm_arguments = configured_jvm_args
                 .iter()
                 .cloned()
                 .chain(extra_jvm_args)
@@ -1061,6 +1049,9 @@ pub(super) fn launch_with_java_discovery(
                 .chain(loader_jvm)
                 .chain(log_arg.into_iter().map(std::ffi::OsString::from))
                 .collect::<Vec<_>>();
+            let profiled = settings.profiler.as_ref().map(|profiler| {
+                super::profiler::StartupGate::prepare(&mut jvm_arguments).map(|gate| (profiler, gate))
+            }).transpose()?;
             diagnostic(&format!("Main class: {main_class}\n"))?;
             for (kind, label) in [
                 (ResourceKind::Mods, "Mods"),
@@ -1108,14 +1099,15 @@ pub(super) fn launch_with_java_discovery(
                 settings.window_size.map_or_else(|| "game default".into(), |(width, height)| format!("{width} x {height}"))
             };
             diagnostic(&format!("Window size: {window_size}\n"))?;
+            let game_hook = CommandContext { environment: &effective_env, ..game_hook };
             let mut command = if legacy_applet {
                 let (program, arguments) = legacy_applet::host_command(&java, jvm_arguments, game_args)?;
-                game_hook.prepare_game_with_program(&program, &effective_wrapper, arguments)?
+                game_hook.prepare_game_with_program(&program, effective_wrapper, arguments)?
             } else {
                 let arguments = jvm_arguments.into_iter()
                     .chain([std::ffi::OsString::from(main_class)])
                     .chain(game_args.into_iter().map(std::ffi::OsString::from));
-                game_hook.prepare_game(&effective_wrapper, arguments)?
+                game_hook.prepare_game(effective_wrapper, arguments)?
             };
             command
                 .stdin(Stdio::null())
@@ -1123,7 +1115,7 @@ pub(super) fn launch_with_java_discovery(
                 .stderr(Stdio::piped());
             preparing(format!("Launching Minecraft {}…", details.id));
             set_phase_status(progress, format!("Launching Minecraft {}...", details.id));
-            (command, java, skin_server, major_version)
+            (command, java, skin_server, major_version, profiled)
         };
         run_game_with_redactor(
             command,
@@ -1131,7 +1123,8 @@ pub(super) fn launch_with_java_discovery(
             cancelled,
             &emit,
             &game_state,
-            settings.profiler.as_ref(),
+            profiled,
+            settings.enable_feral_gamemode,
             &redactor,
             java_major,
         )?;
@@ -1738,6 +1731,51 @@ fn interpolate(
     Ok(resolved)
 }
 
+fn jvm_native_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        super::windows_native_path::for_java(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+fn xrandr_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|directory| {
+                fs::metadata(directory.join("xrandr")).is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                })
+            })
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+pub(super) fn apply_platform_jvm_args(
+    platform: &Platform, traits: &[String], uses_lwjgl2: bool,
+    has_xrandr: impl FnOnce() -> bool, jvm: &mut Vec<String>,
+) {
+    match platform.name {
+        "osx" if traits.iter().any(|value| value == "FirstThreadOnMacOS") => {
+            append_flag_if_missing(jvm, "-XstartOnFirstThread");
+        }
+        "windows" => append_flag_if_missing(
+            jvm, "-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump",
+        ),
+        "linux" if uses_lwjgl2 && !has_xrandr() => append_flag_if_missing(jvm, "-DLWJGL_DISABLE_XRANDR=true"),
+        _ => {}
+    }
+}
+
 fn launch_arguments(
     details: &VersionDetails,
     platform: &Platform,
@@ -1831,7 +1869,7 @@ pub(super) fn run_game(
     cancelled: &AtomicBool,
     notify: &impl Fn(String),
     game_state: &impl Fn(GameProcessState),
-    profiler: Option<&super::profiler::Profiler>,
+    profiled: Option<(&super::profiler::Profiler, super::profiler::StartupGate)>,
 ) -> Result<()> {
     run_game_with_redactor(
         command,
@@ -1839,7 +1877,8 @@ pub(super) fn run_game(
         cancelled,
         notify,
         game_state,
-        profiler,
+        profiled,
+        false,
         &SessionRedactor::default(),
         18,
     )
@@ -1890,7 +1929,8 @@ pub(super) fn run_game_with_redactor(
     cancelled: &AtomicBool,
     notify: &impl Fn(String),
     game_state: &impl Fn(GameProcessState),
-    profiler: Option<&super::profiler::Profiler>,
+    profiled: Option<(&super::profiler::Profiler, super::profiler::StartupGate)>,
+    feral_gamemode: bool,
     redactor: &SessionRedactor,
     java_major: u32,
 ) -> Result<()> {
@@ -1900,13 +1940,6 @@ pub(super) fn run_game_with_redactor(
         game_state(GameProcessState::FailedToStart);
         error
     }).context("Start Minecraft Java process")?);
-    let pid = format!("Minecraft process ID: {}", child.0.id());
-    writeln!(log, "{pid}\n").context("Write Minecraft process ID")?;
-    notify(pid);
-    if let Some(profiler) = profiler {
-        notify(redactor.redact(&profiler.start(child.0.id())?));
-    }
-    game_state(GameProcessState::Started);
     let stdout = child.0.stdout.take().context("Open Minecraft stdout")?;
     let stderr = child.0.stderr.take().context("Open Minecraft stderr")?;
     let (tx, rx) = mpsc::sync_channel(256);
@@ -1917,6 +1950,48 @@ pub(super) fn run_game_with_redactor(
     // Both threads end once their pipe closes or the receiver is dropped.
     thread::spawn(move || read_game_output(stdout, |line| tx.send((0, line)).is_ok()));
     thread::spawn(move || read_game_output(stderr, |line| err_tx.send((1, line)).is_ok()));
+    #[cfg(target_os = "linux")]
+    let mut game_mode = None;
+    #[cfg(not(target_os = "linux"))]
+    let _ = feral_gamemode;
+    let pid = if let Some((profiler, gate)) = profiled {
+        let startup = gate.wait_for_launch(&mut child.0, profiler, cancelled, |prompt| {
+            log::info!(target: "launcher::launch", "Minecraft JVM {} is waiting for the profiler", prompt.pid);
+            #[cfg(target_os = "linux")]
+            if feral_gamemode {
+                game_mode = super::linux_performance::GameModeSession::request(prompt.pid);
+            }
+            notify(redactor.redact(&prompt.message));
+            game_state(GameProcessState::ProfilerReady(prompt));
+        });
+        match startup {
+            Ok(pid) => pid,
+            Err(error) => {
+                drop(child);
+                let deadline = Instant::now() + OUTPUT_DRAIN_GRACE;
+                while Instant::now() < deadline {
+                    let Ok((_, bytes)) = rx.recv_timeout(POLL) else { break };
+                    let line = redactor.redact(&decode_game_output(&bytes, java_major));
+                    let _ = writeln!(log, "{line}");
+                    notify(line);
+                }
+                let is_cancelled = cancelled.load(std::sync::atomic::Ordering::Acquire)
+                    || error.to_string() == "Profiler launch cancelled";
+                game_state(if is_cancelled { GameProcessState::Aborted } else { GameProcessState::FailedToStart });
+                return Err(error).context("Start the Minecraft profiler");
+            }
+        }
+    } else {
+        #[cfg(target_os = "linux")]
+        if feral_gamemode {
+            game_mode = super::linux_performance::GameModeSession::request(child.0.id());
+        }
+        child.0.id()
+    };
+    let pid = format!("Minecraft process ID: {pid}");
+    writeln!(log, "{pid}\n").context("Write Minecraft process ID")?;
+    notify(pid);
+    game_state(GameProcessState::Started);
 
     // One write syscall per line is wasteful for a chatty game, so lines are
     // buffered and flushed whenever output pauses and when the game ends.
@@ -1970,6 +2045,8 @@ pub(super) fn run_game_with_redactor(
     if let Err(err) = log.flush() {
         log_error.get_or_insert(err);
     }
+    #[cfg(target_os = "linux")]
+    drop(game_mode);
     let status = match status {
         Ok(status) => status,
         Err(error) => {

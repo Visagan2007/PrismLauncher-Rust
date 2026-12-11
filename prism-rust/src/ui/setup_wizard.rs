@@ -964,6 +964,7 @@ impl Launcher {
                             ui,
                             value,
                             SpinboxSpec {
+                                label: label.trim_end_matches(':'),
                                 range: JAVA_MEMORY_RANGE,
                                 step: 128,
                                 width: 118.0,

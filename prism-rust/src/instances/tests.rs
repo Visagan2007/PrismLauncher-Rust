@@ -421,9 +421,9 @@ fn instance_lifecycle_and_zip_round_trip() -> Result<()> {
     let duplicate = store.copy(&first, "First")?;
     assert_eq!(duplicate.id, "First(1)");
     assert_eq!(duplicate.group, "Group");
-    store.delete(&duplicate)?;
+    store.delete_with_local_undo(&duplicate)?;
     assert!(!duplicate.path.exists());
-    let restored = store.restore_last_deleted()?;
+    let restored = store.restore_last_deleted()?.instance;
     assert_eq!(restored.id, duplicate.id);
     assert_eq!(restored.group, "Group");
 
@@ -852,11 +852,11 @@ fn restore_skips_damaged_trash_slots() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::new(directory.path().to_owned())?;
     let instance = store.create("Keep me", "", "1.21.1", "default")?;
-    store.delete(&instance)?;
+    store.delete_with_local_undo(&instance)?;
     let damaged = store.instances_dir().join(TRASH).join("deleted-damaged");
     fs::create_dir_all(damaged.join("instance"))?;
     fs::write(damaged.join("deletion.json"), "{not json")?;
-    assert_eq!(store.restore_last_deleted()?.id, instance.id);
+    assert_eq!(store.restore_last_deleted()?.instance.id, instance.id);
     Ok(())
 }
 

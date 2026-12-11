@@ -360,6 +360,7 @@ impl Launcher {
                                         ui,
                                         &mut state.draft.win_width,
                                         SpinboxSpec {
+                                            label: "Game window width",
                                             range: 1..=65_536,
                                             width: 76.0,
                                             ..Default::default()
@@ -370,6 +371,7 @@ impl Launcher {
                                         ui,
                                         &mut state.draft.win_height,
                                         SpinboxSpec {
+                                            label: "Game window height",
                                             range: 1..=65_536,
                                             width: 76.0,
                                             ..Default::default()
@@ -838,6 +840,7 @@ impl Launcher {
                                         ui,
                                         &mut min,
                                         SpinboxSpec {
+                                            label: "Minimum memory",
                                             range: 8..=1_048_576,
                                             step: 128,
                                             width: 118.0,
@@ -858,6 +861,7 @@ impl Launcher {
                                         ui,
                                         &mut max,
                                         SpinboxSpec {
+                                            label: "Maximum memory",
                                             range: 8..=1_048_576,
                                             step: 128,
                                             width: 118.0,

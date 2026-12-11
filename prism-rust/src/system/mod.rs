@@ -13,7 +13,10 @@ pub mod local_peer;
 pub mod macos_menu;
 #[cfg(windows)]
 pub(crate) mod windows_alt_menu;
+#[cfg(windows)]
+pub(crate) mod windows_file_drag;
 pub mod msa;
 pub mod progress;
 pub mod shortcut;
+pub(crate) mod task_batch;
 pub(crate) mod self_update;

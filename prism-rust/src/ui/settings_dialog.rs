@@ -101,61 +101,68 @@ impl Launcher {
                     .inner_margin(Margin::same(1))
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
-                            let inner_w = PAGE_LIST_WIDTH - 4.0;
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.set_width(inner_w);
-                            ui.set_max_width(inner_w);
-                            ui.set_min_height((container_height - 4.0).max(360.0));
-                            for (section, label, icon) in [
-                                (SettingPage::General, "General", "settings"),
-                                (SettingPage::Language, "Language", "language"),
-                                (SettingPage::Appearance, "Appearance", "appearance"),
-                                (SettingPage::Minecraft, "Minecraft", "minecraft"),
-                                (SettingPage::Java, "Java", "java"),
-                                (SettingPage::Accounts, "Accounts", "accounts"),
-                                (SettingPage::Services, "Services", "worlds"),
-                                (SettingPage::Tools, "Tools", "externaltools"),
-                                (SettingPage::Proxy, "Proxy", "proxy"),
-                            ] {
-                                let is_selected = *page == section;
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    vec2(inner_w, PAGE_ROW_HEIGHT),
-                                    Sense::click(),
-                                );
-                                let painter = ui.painter().with_clip_rect(rect);
-                                if is_selected {
-                                    painter.rect_filled(rect, 0.0, highlight_bg);
-                                } else if resp.hovered() {
-                                    painter.rect_filled(rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
-                                }
-                                let icon_rect = egui::Rect::from_min_size(
-                                    pos2(rect.left() + 4.0, rect.center().y - 12.0),
-                                    vec2(24.0, 24.0),
-                                );
-                                if let Some(texture) = self.artwork.glyphs.get(icon) {
-                                    painter.image(
-                                        texture.id(),
-                                        icon_rect,
-                                        egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                                        Color32::WHITE,
+                            let ctx = ui.ctx().clone();
+                            let navigation = ui.make_persistent_id("settings_pages_accessibility");
+                            accessibility::container(&ctx, navigation, egui::accesskit::Role::TabList, "Settings pages");
+                            ctx.with_accessibility_parent(navigation, || {
+                                let inner_w = PAGE_LIST_WIDTH - 4.0;
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ui.set_min_height((container_height - 4.0).max(360.0));
+                                for (section, label, icon) in [
+                                    (SettingPage::General, "General", "settings"),
+                                    (SettingPage::Language, "Language", "language"),
+                                    (SettingPage::Appearance, "Appearance", "appearance"),
+                                    (SettingPage::Minecraft, "Minecraft", "minecraft"),
+                                    (SettingPage::Java, "Java", "java"),
+                                    (SettingPage::Accounts, "Accounts", "accounts"),
+                                    (SettingPage::Services, "Services", "worlds"),
+                                    (SettingPage::Tools, "Tools", "externaltools"),
+                                    (SettingPage::Proxy, "Proxy", "proxy"),
+                                ] {
+                                    let is_selected = *page == section;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        vec2(inner_w, PAGE_ROW_HEIGHT),
+                                        Sense::click(),
                                     );
+                                    let painter = ui.painter().with_clip_rect(rect);
+                                    if is_selected {
+                                        painter.rect_filled(rect, 0.0, highlight_bg);
+                                    } else if resp.hovered() {
+                                        painter.rect_filled(rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
+                                    }
+                                    let icon_rect = egui::Rect::from_min_size(
+                                        pos2(rect.left() + 4.0, rect.center().y - 12.0),
+                                        vec2(24.0, 24.0),
+                                    );
+                                    if let Some(texture) = self.artwork.glyphs.get(icon) {
+                                        painter.image(
+                                            texture.id(),
+                                            icon_rect,
+                                            egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                    let text_color = if is_selected {
+                                        highlight_fg
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    painter.text(
+                                        pos2(rect.left() + 32.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        label,
+                                        FontId::proportional(12.5),
+                                        text_color,
+                                    );
+                                    accessibility::selectable(&resp, egui::accesskit::Role::Tab, label, is_selected);
+                                    accessibility::paint_focus(ui, &resp);
+                                    if resp.clicked() {
+                                        *page = section;
+                                    }
                                 }
-                                let text_color = if is_selected {
-                                    highlight_fg
-                                } else {
-                                    ui.visuals().text_color()
-                                };
-                                painter.text(
-                                    pos2(rect.left() + 32.0, rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    label,
-                                    FontId::proportional(12.5),
-                                    text_color,
-                                );
-                                if resp.clicked() {
-                                    *page = section;
-                                }
-                            }
+                            });
                         });
                     });
 
@@ -269,6 +276,8 @@ impl Launcher {
     }
 
     pub(super) fn apply_settings_changes(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        let folder_access = self.folder_access.prepare(&self.store.root, &self.preferences);
         let requested = self.configured_folder(&self.preferences.instances_folder, "instances");
         let replacement_store = if paths_match(&requested, self.store.instances_dir()) {
             None
@@ -286,8 +295,16 @@ impl Launcher {
             }
         };
         self.preferences.normalize_download_servers();
+        #[cfg(target_os = "macos")]
+        let previous_bookmarks = folder_access.as_ref().map(|(bookmarks, _)| {
+            std::mem::replace(&mut self.preferences.macos_folder_bookmarks, bookmarks.clone())
+        });
         match self.preferences.write(&self.store.root) {
             Ok(()) => {
+                #[cfg(target_os = "macos")]
+                if let Some((_, pending)) = folder_access {
+                    self.folder_access.keep(pending);
+                }
                 self.java_discovery = JavaDiscovery::default();
                 let sorting_changed = self.settings_backup.take().is_some_and(|backup| {
                     backup.instance_sorting != self.preferences.instance_sorting
@@ -342,6 +359,10 @@ impl Launcher {
                 true
             }
             Err(error) => {
+                #[cfg(target_os = "macos")]
+                if let Some(bookmarks) = previous_bookmarks {
+                    self.preferences.macos_folder_bookmarks = bookmarks;
+                }
                 self.show_error(error.context("Saving launcher settings"));
                 false
             }
@@ -404,6 +425,7 @@ impl Launcher {
                         ui,
                         &mut hours,
                         SpinboxSpec {
+                            label: "Update interval",
                             range: 0..=168,
                             width: 136.0,
                             prefix: "Every ",
@@ -632,6 +654,7 @@ impl Launcher {
                     ui,
                     &mut self.preferences.console_max_lines,
                     SpinboxSpec {
+                        label: "Log history limit",
                         range: 0..=1_000_000,
                         step: 1000,
                         width: 136.0,
@@ -660,6 +683,7 @@ impl Launcher {
                         ui,
                         val,
                         SpinboxSpec {
+                            label: label.trim_end_matches(':'),
                             range,
                             width: spin_w,
                             suffix,
@@ -692,7 +716,10 @@ impl Launcher {
         let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
         let (base_bg, alt_bg) = Self::prism_base_colors(ui.visuals());
 
-        settings_table_frame(
+        let ctx = ui.ctx().clone();
+        let list = ui.make_persistent_id("language_accessibility_list");
+        accessibility::container(&ctx, list, egui::accesskit::Role::ListBox, "Languages");
+        ctx.with_accessibility_parent(list, || settings_table_frame(
             ui,
             TableFrameSpec {
                 id_salt: "language_table",
@@ -731,11 +758,16 @@ impl Launcher {
                     FontId::proportional(12.0),
                     fg,
                 );
+                accessibility::selectable(&resp, egui::accesskit::Role::ListBoxOption, name, is_selected);
+                ctx.accesskit_node_builder(resp.id, |node| {
+                    node.set_description(format!("Translation completeness {pct}"));
+                });
+                accessibility::paint_focus(ui, &resp);
                 if resp.clicked() {
                     self.preferences.language = name.into();
                 }
             },
-        );
+        ));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -868,6 +900,7 @@ impl Launcher {
                     ui,
                     &mut self.preferences.console_font_size,
                     SpinboxSpec {
+                        label: "Console font size",
                         range: 5..=16,
                         width: 58.0,
                         ..Default::default()
@@ -948,6 +981,7 @@ impl Launcher {
                                     ui,
                                     &mut self.preferences.window_width,
                                     SpinboxSpec {
+                                        label: "Game window width",
                                         range: 1..=65_536,
                                         width: 76.0,
                                         ..Default::default()
@@ -960,6 +994,7 @@ impl Launcher {
                                     ui,
                                     &mut self.preferences.window_height,
                                     SpinboxSpec {
+                                        label: "Game window height",
                                         range: 1..=65_536,
                                         width: 76.0,
                                         ..Default::default()
@@ -1090,6 +1125,11 @@ impl Launcher {
                         });
                         ui.add_space(8.0);
                         settings_group_box(ui, "Performance", |ui| {
+                            #[cfg(target_os = "linux")]
+                            {
+                                prism_checkbox(ui, &mut self.preferences.enable_feral_gamemode, "Enable Feral GameMode");
+                                prism_checkbox(ui, &mut self.preferences.enable_mangohud, "Enable MangoHud");
+                            }
                             prism_checkbox(
                                 ui,
                                 &mut self.preferences.use_discrete_gpu,
@@ -1351,6 +1391,7 @@ impl Launcher {
                                     ui,
                                     &mut min,
                                     SpinboxSpec {
+                                        label: "Minimum memory",
                                         range: 8..=1_048_576,
                                         step: 128,
                                         width: 118.0,
@@ -1370,6 +1411,7 @@ impl Launcher {
                                     ui,
                                     &mut max,
                                     SpinboxSpec {
+                                        label: "Maximum memory",
                                         range: 8..=1_048_576,
                                         step: 128,
                                         width: 118.0,
@@ -1389,6 +1431,7 @@ impl Launcher {
                                     ui,
                                     &mut permgen,
                                     SpinboxSpec {
+                                        label: "PermGen memory",
                                         range: 4..=1_048_576,
                                         step: 8,
                                         width: 118.0,
@@ -2245,6 +2288,7 @@ impl Launcher {
                         ui,
                         &mut port,
                         SpinboxSpec {
+                            label: "Proxy port",
                             range: 0..=65_535,
                             width: port_w,
                             ..Default::default()

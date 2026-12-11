@@ -1457,7 +1457,7 @@ pub fn scan_resources_cached(
     let mut all_entries = Vec::with_capacity(prev_records_slice.len());
     let mut symlink_paths = HashSet::new();
     let mut unresolved_paths = Vec::new();
-    let mut parsed_count = 0usize;
+    let mut inspections = Vec::new();
     let mut cached_count = 0usize;
     let mut cache_dirty = index_dirty;
 
@@ -1528,6 +1528,7 @@ pub fn scan_resources_cached(
                     exact.or_else(|| bucket.iter().position(|r| stamp.archive_matches(&r.stamp)));
                 pos.map(|idx| bucket.swap_remove(idx))
             });
+        let order = all_entries.len() + inspections.len();
 
         if let Some(cached_rec) = cached_rec {
             let mut rec = cached_rec.clone();
@@ -1540,10 +1541,10 @@ pub fn scan_resources_cached(
             rec.entry.enabled = enabled;
             rec.entry.size_bytes = size_bytes;
             apply_pw_meta_overlay(&mut rec.entry, &rec.raw_name, &rec.raw_version, &base_name, pw_meta);
-            all_entries.push(rec.entry.clone());
-            resolved_records.push(rec);
+            all_entries.push((order, rec.entry.clone()));
+            resolved_records.push((order, rec));
             cached_count += 1;
-        } else if max_sync_parse.is_some_and(|limit| parsed_count >= limit) {
+        } else if max_sync_parse.is_some_and(|limit| inspections.len() >= limit) {
             let stem = base_stem_for_file(&base_name, is_dir);
             let mut stub = ResourceEntry {
                 path: path.clone(),
@@ -1569,25 +1570,31 @@ pub fn scan_resources_cached(
                 meta: None,
             };
             apply_pw_meta_overlay(&mut stub, &stem, "", &base_name, pw_meta);
-            all_entries.push(stub);
+            all_entries.push((order, stub));
             unresolved_paths.push(path);
             cache_dirty = true;
         } else {
-            let rec = inspect_uncached_resource(
-                path,
-                kind,
-                &stamp,
-                &base_name,
-                modified(),
-                modified_epoch,
-                pw_meta,
-            );
-            all_entries.push(rec.entry.clone());
-            resolved_records.push(rec);
-            parsed_count += 1;
+            inspections.push((order, path, stamp, base_name, modified(), modified_epoch, pw_meta));
             cache_dirty = true;
         }
     }
+
+    let parsed_count = inspections.len();
+    let workers = if max_sync_parse.is_some() { 1 } else { crate::system::task_batch::limit() };
+    let inspected = crate::system::task_batch::map(&inspections, workers,
+        |(order, path, stamp, base_name, modified, modified_epoch, pw_meta)| {
+            Ok((*order, inspect_uncached_resource(
+                path.clone(), kind, stamp, base_name, modified.clone(), *modified_epoch, pw_meta.clone(),
+            )))
+        }, |_| {},
+    )?;
+    for (order, record) in inspected {
+        all_entries.push((order, record.entry.clone()));
+        resolved_records.push((order, record));
+    }
+    all_entries.sort_unstable_by_key(|(order, _)| *order);
+    resolved_records.sort_unstable_by_key(|(order, _)| *order);
+    let mut all_entries: Vec<_> = all_entries.into_iter().map(|(_, entry)| entry).collect();
 
     if prev_buckets.values().any(|remaining| !remaining.is_empty()) {
         cache_dirty = true;
@@ -1617,7 +1624,7 @@ pub fn scan_resources_cached(
         version: RESOURCE_CACHE_SCHEMA_VERSION,
         kind_id: kind.id().to_owned(),
         cache: ResourceScanCache {
-            records: resolved_records,
+            records: resolved_records.into_iter().map(|(_, record)| record).collect(),
             index_records,
         },
     };
@@ -1745,10 +1752,15 @@ pub fn reset_update_metadata(folder: &Path, entries: &[&ResourceEntry]) -> Resul
 }
 
 pub fn hash_file_sha512(path: &Path) -> Result<String> {
+    hash_file_sha512_cancellable(path, None)
+}
+
+pub(crate) fn hash_file_sha512_cancellable(path: &Path, cancelled: Option<&std::sync::atomic::AtomicBool>) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha512::new();
     let mut buf = [0u8; 32 * 1024];
     loop {
+        ensure!(!cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)), "Hashing cancelled");
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;

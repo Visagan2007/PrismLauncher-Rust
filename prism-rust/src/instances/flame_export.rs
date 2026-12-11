@@ -212,7 +212,7 @@ fn collect_files(
     let total = included.len() as u64;
     let mut throttle = BatchProgressThrottle::new(total, 0);
     progress.set_progress(0, Some(total));
-    for (index, path) in included.iter().enumerate() {
+    for path in included {
         check_cancelled(progress)?;
         let name = export_path_name(path)?;
         let unique_name = if cfg!(windows) {
@@ -224,7 +224,6 @@ fn collect_files(
             unique.insert(unique_name),
             "Duplicate CurseForge export path {name}"
         );
-        let mut file = open_export_file(game, path)?;
         let enabled_name = name.strip_suffix(".disabled").unwrap_or(&name);
         let folder = enabled_name.split('/').next().unwrap_or_default();
         let filename = enabled_name.rsplit('/').next().unwrap_or_default();
@@ -246,28 +245,39 @@ fn collect_files(
             .map(|meta| meta.name.clone())
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| filename.to_owned());
-        let fingerprint = if lookup && (is_mod || is_resource_pack) && reference.is_none() {
-            let snapshot = file.metadata()?;
-            let result = file_fingerprint(&mut file, progress.cancelled_flag())?;
-            verify_export_snapshot(&file, &snapshot, snapshot.len(), &name)?;
-            Some(result)
-        } else {
-            None
-        };
-        files.push(SelectedFile {
+        let should_fingerprint = lookup && (is_mod || is_resource_pack) && reference.is_none();
+        files.push((SelectedFile {
             name,
             path: path.clone(),
-            fingerprint,
+            fingerprint: None,
             reference,
             title,
             is_mod,
-        });
-        let done = index as u64 + 1;
-        if throttle.should_emit_done(done, total, false) {
-            progress.set_progress(done, Some(total));
-        }
+        }, should_fingerprint));
     }
-    Ok(files)
+    let fingerprints = crate::system::task_batch::map(&files, crate::system::task_batch::limit(),
+        |(selected, should_fingerprint)| {
+            check_cancelled(progress)?;
+            let mut file = open_export_file(game, &selected.path)?;
+            if *should_fingerprint {
+                let snapshot = file.metadata()?;
+                let fingerprint = file_fingerprint(&mut file, progress.cancelled_flag())?;
+                verify_export_snapshot(&file, &snapshot, snapshot.len(), &selected.name)?;
+                Ok(Some(fingerprint))
+            } else {
+                Ok(None)
+            }
+        }, |done| {
+            let done = done as u64;
+            if throttle.should_emit_done(done, total, false) {
+                progress.set_progress(done, Some(total));
+            }
+        },
+    )?;
+    Ok(files.into_iter().zip(fingerprints).map(|((mut file, _), fingerprint)| {
+        file.fingerprint = fingerprint;
+        file
+    }).collect())
 }
 
 fn local_reference(meta: &PwTomlMetadata) -> Option<FlameFileRef> {

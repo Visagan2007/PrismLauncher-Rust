@@ -98,7 +98,7 @@ pub(super) fn default_console_max_lines() -> u32 {
 }
 
 pub(super) fn default_concurrent_tasks() -> u32 {
-    10
+    crate::system::task_batch::DEFAULT_TASK_LIMIT
 }
 
 pub(super) fn default_concurrent_downloads() -> u32 {
@@ -446,6 +446,8 @@ pub(super) struct Preferences {
     pub(super) auto_java_folder: String,
     pub(super) skins_folder: String,
     pub(super) downloads_folder: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) macos_folder_bookmarks: BTreeMap<String, String>,
     #[serde(default, alias = "DownloadsDirWatchRecursive")]
     pub(super) downloads_dir_watch_recursive: bool,
     #[serde(default, alias = "MoveModsFromDownloadsDir")]
@@ -636,6 +638,7 @@ impl Default for Preferences {
                 .or_else(|| std::env::var_os("HOME"))
                 .map(|p| PathBuf::from(p).join("Downloads").to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Downloads".into()),
+            macos_folder_bookmarks: BTreeMap::new(),
             downloads_dir_watch_recursive: false,
             downloads_dir_move: false,
             mod_metadata_disabled: false,
@@ -819,6 +822,7 @@ impl Preferences {
         .with_transfer_limits(self.network_retry_limit, self.concurrent_downloads)
         .with_user_agent(&self.user_agent);
         config.download_servers = self.download_servers();
+        config.concurrent_tasks = self.concurrent_tasks;
         config
     }
 
@@ -980,17 +984,14 @@ impl Preferences {
             native_glfw: self
                 .use_native_glfw
                 .then(|| self.glfw_path.trim())
-                .filter(|path| !path.is_empty())
                 .map(PathBuf::from),
             native_openal: self
                 .use_native_openal
                 .then(|| self.openal_path.trim())
-                .filter(|path| !path.is_empty())
                 .map(PathBuf::from),
             native_sdl: self
                 .use_native_sdl
                 .then(|| self.sdl_path.trim())
-                .filter(|path| !path.is_empty())
                 .map(PathBuf::from),
             use_discrete_gpu: self.use_discrete_gpu,
             use_zink: self.use_zink,
@@ -1253,6 +1254,7 @@ mod tests {
         let default_cfg = Preferences::default().http_config();
         assert_eq!(default_cfg.retry_limit, 2);
         assert_eq!(default_cfg.concurrent_downloads, 6);
+        assert_eq!(default_cfg.concurrent_tasks, 10);
 
         let low_cfg = Preferences {
             network_retry_limit: 5,
@@ -1266,11 +1268,13 @@ mod tests {
         let high_cfg = Preferences {
             network_retry_limit: 0,
             concurrent_downloads: 99,
+            concurrent_tasks: 13,
             ..Default::default()
         }
         .http_config();
         assert_eq!(high_cfg.retry_limit, 0);
         assert_eq!(high_cfg.concurrent_downloads, 50);
+        assert_eq!(high_cfg.concurrent_tasks, 13);
     }
 }
     #[test]

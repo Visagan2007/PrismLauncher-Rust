@@ -60,10 +60,14 @@ mod pack_export;
 mod preferences;
 mod legacy_preferences;
 mod instance_path_warning;
+mod accessibility;
+#[cfg(target_os = "macos")]
+pub(crate) mod folder_access;
 mod profile_setup_dialog;
 mod progress_dialog;
 mod project_item;
 mod resource_browser;
+mod resource_import;
 pub(super) mod rich_text;
 mod screenshot;
 mod settings_dialog;
@@ -431,6 +435,8 @@ pub struct Launcher {
     managed_java_install: ManagedJavaInstall,
     settings_backup: Option<Preferences>,
     startup_instance_path_warning: Option<String>,
+    #[cfg(target_os = "macos")]
+    pub(crate) folder_access: folder_access::FolderAccess,
     new_instance_draft: Option<Box<NewForm>>,
     news_articles: Vec<crate::news::NewsItem>,
     news_failed: bool,
@@ -580,6 +586,8 @@ impl Launcher {
             managed_java_install: ManagedJavaInstall::default(),
             settings_backup: None,
             startup_instance_path_warning: None,
+            #[cfg(target_os = "macos")]
+            folder_access: folder_access::FolderAccess::default(),
             new_instance_draft: None,
             news_articles: Vec::new(),
             news_failed: false,
@@ -942,15 +950,26 @@ impl Launcher {
             .with_default("ok");
             self.open_message_box(spec, MessageContinuation::None);
         } else {
+            let count = self.store.registered_shortcut_count(&instance);
+            let shortcuts = match count {
+                0 => String::new(),
+                1 => " and its registered shortcut".to_owned(),
+                _ => format!(" and its {count} registered shortcuts"),
+            };
+            let trash_name = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
             let spec = MessageBoxSpec::warning(
                 "delete-instance",
                 "Confirm Deletion",
                 format!(
-                    "You are about to delete \"{}\".\nThis may be permanent and will completely delete the instance.\n\nAre you sure?",
+                    "You are about to delete \"{}\"{shortcuts}.\nThe instance will be sent to your {trash_name} if possible.\n\nAre you sure?",
                     instance.name
                 ),
             )
-            .with_buttons([MessageButton::yes(), MessageButton::no()])
+            .with_buttons([
+                MessageButton::yes(),
+                MessageButton::no(),
+                MessageButton::custom("permanent", "Delete Permanently…", MessageButtonRole::Destructive),
+            ])
             .with_default("no");
             self.open_message_box(spec, MessageContinuation::DeleteInstance(instance));
         }
@@ -1658,19 +1677,16 @@ impl Launcher {
                 .glfw
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
             settings.native_openal = native_libs
                 .openal
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
             settings.native_sdl = native_libs
                 .sdl
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
         }
         if let Some(perf) = overrides.performance {
@@ -2040,6 +2056,7 @@ impl Launcher {
                 Event::ResourceBrowser(ev) => self.receive_resource_browser_event(ctx, ev),
                 Event::ResourceUpdatesChecked(ev) => self.receive_resource_update_event(ev),
                 Event::ResourceUpdateApplied(result) => self.receive_resource_update_applied(result),
+                Event::ResourceImportFinished { kind, result } => self.receive_imported_resource(kind, result),
                 Event::ResourceTabScanned {
                     folder,
                     kind,
@@ -2446,6 +2463,9 @@ impl Launcher {
                     self.clear_active_progress();
                     ctx.request_repaint();
                 }
+                Event::InstanceTrashFinished { restoring, result } => {
+                    self.receive_instance_trash(restoring, result);
+                }
                 Event::WorldTaskFinished {
                     saves_dir,
                     kind,
@@ -2589,6 +2609,9 @@ impl Launcher {
                             self.flash = message;
                         }
                     }
+                    GameProcessState::ProfilerReady(prompt) => {
+                        self.receive_profiler_prompt(instance, prompt);
+                    }
                     GameProcessState::Started => {
                         if self.active_launch_progress_instance.as_deref() == Some(instance.as_str())
                         {
@@ -2653,6 +2676,11 @@ impl Launcher {
                     }
                     let instance = self.current_launch_id(worker_id);
                     let same_profile = self.launch_matches_profile(&instance);
+                    if matches!(&self.dialog, Some(Dialog::Message(dialog))
+                        if matches!(&dialog.continuation, MessageContinuation::ProfilerLaunch { instance_id, .. } if instance_id == &instance))
+                    {
+                        self.dialog = None;
+                    }
                     if self.active_launch_progress_instance.as_deref() == Some(instance.as_str()) {
                         self.clear_active_progress();
                     }
@@ -2898,27 +2926,9 @@ impl Launcher {
                 self.settings_backup = Some(self.preferences.clone());
                 self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
             }
-            Action::Restore => match self.store.restore_last_deleted() {
-                Ok(instance) => {
-                    self.reload();
-                    self.select(instance.id);
-                    self.flash = format!("Restored {}.", instance.name);
-                }
-                Err(error) => {
-                    if format!("{error:#}") == "There is no deleted instance to restore" {
-                        self.show_error(error);
-                    } else {
-                        let spec = MessageBoxSpec::warning(
-                            "restore-failed",
-                            "Failed to undo trashing instance",
-                            "Some instances and shortcuts could not be restored.\nPlease check your trashbin to manually restore them.",
-                        )
-                        .with_buttons([MessageButton::ok()])
-                        .with_default("ok");
-                        self.open_message_box(spec, MessageContinuation::None);
-                    }
-                }
-            },
+            Action::Restore => self.run_instance_trash_task(ctx, "Restoring instance…", true, |store| {
+                store.restore_last_deleted().map(InstanceTrashOutcome::Restored)
+            }),
             Action::Kill => {
                 if self.launcher_cancel.is_some() {
                     let spec = MessageBoxSpec::question(
@@ -3020,7 +3030,7 @@ impl Launcher {
                         let resp = ui.menu_button("", |ui| {
                             self.launch_menu(ui, instance);
                         });
-                        self.paint_submenu_label(ui, resp.response.rect, Some("launch"), None, "Launch");
+                        self.paint_submenu_label(ui, &resp.response, resp.inner.is_some(), Some("launch"), None, "Launch");
                     } else {
                         self.action_item(ui, "Launch", Action::Launch);
                     }
@@ -3038,7 +3048,7 @@ impl Launcher {
                         let resp = ui.menu_button("", |ui| {
                             self.export_menu(ui, instance);
                         });
-                        self.paint_submenu_label(ui, resp.response.rect, Some("export"), None, "Export...");
+                        self.paint_submenu_label(ui, &resp.response, resp.inner.is_some(), Some("export"), None, "Export...");
                     } else {
                         self.action_item(ui, "Export...", Action::Export);
                     }
@@ -3147,8 +3157,8 @@ impl Launcher {
             }).max(160.0)
         };
         let width = ui.available_width().max(content_width);
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
-        if enabled && resp.hovered() {
+        let (rect, resp) = accessibility::menu_item(ui, width, 24.0, enabled, label);
+        if enabled && (resp.hovered() || resp.has_focus()) {
             ui.painter().rect_filled(rect, 3.0, ui.visuals().widgets.hovered.bg_fill);
         }
         let icon_rect = egui::Rect::from_min_size(
@@ -3216,6 +3226,7 @@ impl Launcher {
                 ui.visuals().weak_text_color(),
             );
         }
+        accessibility::paint_focus(ui, &resp);
         if enabled && resp.clicked() {
             self.act(ui.ctx(), action);
             ui.close_menu();
@@ -3225,11 +3236,15 @@ impl Launcher {
     fn paint_submenu_label(
         &self,
         ui: &mut Ui,
-        rect: egui::Rect,
+        response: &Response,
+        expanded: bool,
         icon_key: Option<&str>,
         icon_override: Option<egui::TextureId>,
         label: &str,
     ) {
+        accessibility::popup_trigger(response, label, expanded);
+        accessibility::paint_focus(ui, response);
+        let rect = response.rect;
         let enabled = ui.is_enabled();
 
         let icon_rect = egui::Rect::from_min_size(
@@ -3833,7 +3848,8 @@ impl Launcher {
             .as_ref()
             .is_some_and(|drag| drag.toolbar == toolbar);
         let grip_resp = toolbar_drag_handle(ui, id, horizontal_bar, dragging);
-        grip_resp.context_menu(|ui| self.toolbar_context_menu(ui));
+        let show_menu = widgets::instance_context_menu_requested(&grip_resp) || (grip_resp.clicked() && grip_resp.interact_pointer_pos().is_none());
+        widgets::instance_context_menu(ui, &grip_resp, show_menu, |ui| self.toolbar_context_menu(ui));
         if !self.shell_busy() && grip_resp.drag_started_by(egui::PointerButton::Primary) {
             let pointer_pos = grip_resp
                 .interact_pointer_pos()
@@ -3921,6 +3937,11 @@ impl Launcher {
                             face_tex,
                             &label_owned,
                         );
+                        if account.is_some() {
+                            ui.ctx().accesskit_node_builder(accounts.id, |node| {
+                                node.set_label(format!("Accounts, {label_owned}"));
+                            });
+                        }
                         accounts.context_menu(|ui| self.toolbar_context_menu(ui));
                         toolbar_menu(ui, "toolbar-accounts", &accounts, |ui| {
                             self.account_menu(ui)
@@ -3942,15 +3963,20 @@ impl Launcher {
     ) {
         resp.context_menu(|ui| self.toolbar_context_menu(ui));
         let arrow_clicked = is_dropdown
-            && resp.clicked()
-            && resp
-                .interact_pointer_pos()
-                .is_some_and(|pos| pos.x >= resp.rect.right() - 16.0);
+            && (resp.clicked() && resp.interact_pointer_pos().is_some_and(|pos| pos.x >= resp.rect.right() - 16.0)
+                || accessibility::has_action(resp, egui::accesskit::Action::ShowContextMenu)
+                || (resp.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown))));
         if is_dropdown && enabled {
             let popup_id = ui.make_persistent_id(("instance-action", key));
             if arrow_clicked {
                 ui.memory_mut(|memory| memory.toggle_popup(popup_id));
             }
+            let expanded = ui.memory(|memory| memory.is_popup_open(popup_id));
+            ui.ctx().accesskit_node_builder(resp.id, |node| {
+                node.set_has_popup(egui::accesskit::HasPopup::Menu);
+                node.set_expanded(expanded);
+                node.add_action(egui::accesskit::Action::ShowContextMenu);
+            });
             widgets::popup_menu_below_widget(
                 ui,
                 popup_id,
@@ -3997,9 +4023,13 @@ impl Launcher {
                         vec2((ui.available_width() - 4.0).max(1.0), INSTANCE_ICON_SLOT_HEIGHT),
                         sense,
                     );
+                    icon_resp.widget_info(|| egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button, icon_resp.enabled() && selected.is_some(), "Change instance icon",
+                    ));
                     if selected.is_some() && (icon_resp.hovered() || icon_resp.has_focus()) {
                         paint_sidebar_info_highlight(ui, slot);
                     }
+                    accessibility::paint_focus(ui, &icon_resp);
                     let icon_size = 80.0_f32.min(slot.width());
                     let icon_rect = egui::Rect::from_center_size(
                         slot.center(),
@@ -4031,6 +4061,9 @@ impl Launcher {
                             .is_some_and(|rename| rename.instance_id == instance.id);
                         let name_size = vec2((ui.available_width() - 4.0).max(1.0), 20.0);
                         let (name_rect, name_resp) = ui.allocate_exact_size(name_size, Sense::click());
+                        name_resp.widget_info(|| egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button, name_resp.enabled(), format!("Rename {}", instance.name),
+                        ));
                         if name_resp.hovered() || name_resp.has_focus() || renaming_here {
                             paint_sidebar_info_highlight(ui, name_rect);
                         }
@@ -4331,7 +4364,7 @@ impl Launcher {
                                             } => {
                                                 ui.add_enabled_ui(self.enabled(action), |ui| {
                                                     let row = ui.menu_button("", |ui| self.instance_action_menu(ui, action));
-                                                    self.paint_submenu_label(ui, row.response.rect, Some(key), None, label);
+                                                    self.paint_submenu_label(ui, &row.response, row.inner.is_some(), Some(key), None, label);
                                                 });
                                             }
                                             HorzEntry::Action {
@@ -4463,7 +4496,7 @@ impl Launcher {
     fn instance_folder_submenu(&mut self, ui: &mut Ui) {
         ui.add_enabled_ui(self.enabled(Action::Folder), |ui| {
             let menu = ui.menu_button("", |ui| self.instance_action_menu(ui, Action::Folder));
-            self.paint_submenu_label(ui, menu.response.rect, Some("viewfolder"), None, "Folder");
+            self.paint_submenu_label(ui, &menu.response, menu.inner.is_some(), Some("viewfolder"), None, "Folder");
         });
     }
 
@@ -4559,8 +4592,9 @@ impl Launcher {
                             } else {
                                 "No instance selected".into()
                             };
-                            ui.add(egui::Label::new(&status).truncate())
-                                .on_hover_text(status);
+                            let response = ui.add(egui::Label::new(&status).truncate());
+                            accessibility::status(&response, &status, true);
+                            response.on_hover_text(status);
                         },
                     );
                 }
@@ -4578,8 +4612,9 @@ impl Launcher {
                                 crate::instances::prettify_duration(total_playtime, self.preferences.durations_in_hours)
                             };
                             let text = format!("Total playtime: {playtime}");
-                            ui.add(egui::Label::new(RichText::new(&text).size(12.0)).truncate())
-                                .on_hover_text(text);
+                            let response = ui.add(egui::Label::new(RichText::new(&text).size(12.0)).truncate());
+                            accessibility::status(&response, &text, false);
+                            response.on_hover_text(text);
                         }
                     },
                 );
@@ -4636,6 +4671,8 @@ impl Launcher {
 
 
     fn instance_grid(&mut self, ui: &mut Ui) {
+        use egui::accesskit::{Action as AccessAction, Role};
+
         let fill = ui.visuals().extreme_bg_color;
         let mut group_drop = None;
         Frame::new()
@@ -4643,6 +4680,9 @@ impl Launcher {
             .show(ui, |ui| {
                 if self.instances.is_empty() {
                     let (grid_rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::labeled(
+                        egui::WidgetType::Label, resp.enabled(), "Welcome. Use Add Instance to get started.",
+                    ));
                     resp.context_menu(|ui| self.instance_grid_menu(ui, None));
                     paint_info_label(
                         ui,
@@ -4655,95 +4695,122 @@ impl Launcher {
                 }
                 let background = ui.interact(ui.max_rect(), ui.id().with("grid_background"), Sense::click());
                 background.context_menu(|ui| self.instance_grid_menu(ui, None));
-                egui::ScrollArea::vertical()
-                    .id_salt("instances_grid_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        Frame::new().inner_margin(Margin::same(5)).show(ui, |ui| {
-                            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                            // Group by index so rendering does not clone every instance.
-                            let mut grouped = BTreeMap::<String, Vec<usize>>::new();
-                            for (index, instance) in self.instances.iter().enumerate() {
-                                match grouped.get_mut(instance.group.as_str()) {
-                                    Some(indices) => indices.push(index),
-                                    None => {
-                                        grouped.insert(instance.group.clone(), vec![index]);
+                let grid = ui.id().with("instance_grid_accessibility");
+                let ctx = ui.ctx().clone();
+                accessibility::container(&ctx, grid, Role::Grid, "Instances");
+                ctx.with_accessibility_parent(grid, || {
+                    egui::ScrollArea::vertical()
+                        .id_salt("instances_grid_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            Frame::new().inner_margin(Margin::same(5)).show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                                // Group by index so rendering does not clone every instance.
+                                let mut grouped = BTreeMap::<String, Vec<usize>>::new();
+                                for (index, instance) in self.instances.iter().enumerate() {
+                                    match grouped.get_mut(instance.group.as_str()) {
+                                        Some(indices) => indices.push(index),
+                                        None => {
+                                            grouped.insert(instance.group.clone(), vec![index]);
+                                        }
                                     }
                                 }
-                            }
-                            let tile_width = ui.available_width().min(100.0);
-                            let spacing = ui.spacing().item_spacing.x;
-                            let columns = (ui.available_width() / (tile_width + spacing)).floor().max(1.0) as usize;
-                            let grid_has_focus = ui.memory(|memory| memory.focused().is_none_or(|focused| {
-                                focused == background.id || self.instances.iter().any(|instance| {
-                                    focused == Id::new(("instance_tile", &instance.id))
-                                })
-                            }));
-                            if ui.is_enabled() && !self.shell_busy() && grid_has_focus && self.inline_rename.is_none()
-                                && let Some(key) = ui.input_mut(|input| {
-                                    [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::ArrowLeft,
-                                        egui::Key::ArrowRight, egui::Key::Home, egui::Key::End]
-                                        .into_iter().find(|key| input.consume_key(egui::Modifiers::NONE, *key))
-                                })
-                            {
-                                let rows: Vec<_> = grouped.iter().filter(|(group, _)| !self.collapsed.contains(*group))
-                                    .flat_map(|(_, indices)| indices.chunks(columns)).collect();
-                                let current = self.instances.iter().position(|instance| Some(&instance.id) == self.selected.as_ref());
-                                if let Some(index) = grid_move(&rows, current, &mut self.grid_preferred_column, key) {
-                                    let id = self.instances[index].id.clone();
-                                    self.select(id.clone());
-                                    self.grid_focus_scroll = Some(id);
-                                }
-                            }
-                            for (group, indices) in grouped {
-                                let collapsed = self.collapsed.contains(&group);
-                                let label = if group.is_empty() { "Ungrouped" } else { &group };
-                                let group_icon = self.group_icons.get(&group);
-                                let response = instance_group_header(
-                                    ui, label, collapsed, group_icon.is_some(), |ui, rect| {
-                                        if let Some(icon) = group_icon {
-                                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                                            child.set_clip_rect(ui.clip_rect().intersect(rect));
-                                            self.artwork.instance_icon(&mut child, &self.store.root, icon, rect.width());
-                                        }
-                                    },
-                                );
-                                response.context_menu(|ui| self.instance_grid_menu(ui, Some(&group)));
-                                if group_drop.is_none() {
-                                    group_drop = self.instance_group_drop(ui, &response, &group);
-                                }
-                                if response.clicked() {
-                                    match self.store.set_group_collapsed(&group, !collapsed) {
-                                        Ok(()) if collapsed => {
-                                            self.collapsed.remove(&group);
-                                        }
-                                        Ok(()) => {
-                                            self.collapsed.insert(group.clone());
-                                        }
-                                        Err(error) => self.show_error(error.context("Saving group visibility")),
+                                let tile_width = ui.available_width().min(100.0);
+                                let spacing = ui.spacing().item_spacing.x;
+                                let columns = (ui.available_width() / (tile_width + spacing)).floor().max(1.0) as usize;
+                                let visible_groups = || grouped.iter().filter(|(group, _)| !self.collapsed.contains(*group));
+                                let row_count = visible_groups().map(|(_, entries)| entries.len().div_ceil(columns)).sum();
+                                let max_columns = visible_groups().map(|(_, entries)| columns.min(entries.len())).max().unwrap_or(0);
+                                ctx.accesskit_node_builder(grid, |node| {
+                                    node.set_row_count(row_count);
+                                    node.set_column_count(max_columns);
+                                });
+                                let grid_has_focus = ui.memory(|memory| memory.focused().is_none_or(|focused| {
+                                    focused == background.id || self.instances.iter().any(|instance| {
+                                        focused == Id::new(("instance_tile", &instance.id))
+                                    })
+                                }));
+                                if ui.is_enabled() && !self.shell_busy() && grid_has_focus && self.inline_rename.is_none()
+                                    && let Some(key) = ui.input_mut(|input| {
+                                        [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::ArrowLeft,
+                                            egui::Key::ArrowRight, egui::Key::Home, egui::Key::End]
+                                            .into_iter().find(|key| input.consume_key(egui::Modifiers::NONE, *key))
+                                    })
+                                {
+                                    let rows: Vec<_> = grouped.iter().filter(|(group, _)| !self.collapsed.contains(*group))
+                                        .flat_map(|(_, indices)| indices.chunks(columns)).collect();
+                                    let current = self.instances.iter().position(|instance| Some(&instance.id) == self.selected.as_ref());
+                                    if let Some(index) = grid_move(&rows, current, &mut self.grid_preferred_column, key) {
+                                        let id = self.instances[index].id.clone();
+                                        self.select(id.clone());
+                                        self.grid_focus_scroll = Some(id);
                                     }
                                 }
-                                if collapsed {
-                                    continue;
-                                }
-                                let body = ui.scope_builder(egui::UiBuilder::new().id_salt(("group_body", &group)).sense(Sense::click()), |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    for row in indices.chunks(columns) {
-                                        ui.horizontal_top(|ui| {
-                                            for &index in row {
-                                                self.instance_tile(ui, index, tile_width);
+                                let mut row_index = 0;
+                                for (group, indices) in grouped {
+                                    let collapsed = self.collapsed.contains(&group);
+                                    let label = if group.is_empty() { "Ungrouped" } else { &group };
+                                    let group_node = grid.with(&group);
+                                    accessibility::container(&ctx, group_node, Role::RowGroup, label);
+                                    ctx.with_accessibility_parent(group_node, || {
+                                        let group_icon = self.group_icons.get(&group);
+                                        let response = instance_group_header(
+                                            ui, label, collapsed, group_icon.is_some(), |ui, rect| {
+                                                if let Some(icon) = group_icon {
+                                                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                                                    child.set_clip_rect(ui.clip_rect().intersect(rect));
+                                                    self.artwork.instance_icon(&mut child, &self.store.root, icon, rect.width());
+                                                }
+                                            },
+                                        );
+                                        let show_menu = widgets::instance_context_menu_requested(&response);
+                                        widgets::instance_context_menu(ui, &response, show_menu, |ui| self.instance_grid_menu(ui, Some(&group)));
+                                        if group_drop.is_none() {
+                                            group_drop = self.instance_group_drop(ui, &response, &group);
+                                        }
+                                        let group_action = if collapsed { AccessAction::Expand } else { AccessAction::Collapse };
+                                        if response.clicked() || accessibility::has_action(&response, group_action) {
+                                            match self.store.set_group_collapsed(&group, !collapsed) {
+                                                Ok(()) if collapsed => {
+                                                    self.collapsed.remove(&group);
+                                                }
+                                                Ok(()) => {
+                                                    self.collapsed.insert(group.clone());
+                                                }
+                                                Err(error) => self.show_error(error.context("Saving group visibility")),
                                             }
-                                        });
-                                    }
-                                }).response;
-                                body.context_menu(|ui| self.instance_grid_menu(ui, Some(&group)));
-                                if group_drop.is_none() {
-                                    group_drop = self.instance_group_drop(ui, &body, &group);
+                                        }
+                                        if collapsed {
+                                            return;
+                                        }
+                                        let body = ui.scope_builder(egui::UiBuilder::new().id_salt(("group_body", &group)).sense(Sense::click()), |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            for row in indices.chunks(columns) {
+                                                let row_node = group_node.with(row[0]);
+                                                ctx.accesskit_node_builder(row_node, |node| {
+                                                    node.set_role(Role::Row);
+                                                    node.set_row_index(row_index);
+                                                });
+                                                ctx.with_accessibility_parent(row_node, || {
+                                                    ui.horizontal_top(|ui| {
+                                                        for (column, &index) in row.iter().enumerate() {
+                                                            self.instance_tile(ui, index, tile_width, (row_index, column));
+                                                        }
+                                                    });
+                                                });
+                                                row_index += 1;
+                                            }
+                                        }).response;
+                                        body.context_menu(|ui| self.instance_grid_menu(ui, Some(&group)));
+                                        if group_drop.is_none() {
+                                            group_drop = self.instance_group_drop(ui, &body, &group);
+                                        }
+                                        ui.add_space(6.0);
+                                    });
                                 }
-                                ui.add_space(6.0);
-                            }
+                            });
                         });
-                    });
+                });
             });
         if let Some((id, group)) = group_drop
             && let Some(instance) = self.instances.iter().find(|instance| instance.id == id)
@@ -4805,7 +4872,7 @@ impl Launcher {
         }
     }
 
-    fn instance_tile(&mut self, ui: &mut Ui, index: usize, tile_width: f32) {
+    fn instance_tile(&mut self, ui: &mut Ui, index: usize, tile_width: f32, position: (usize, usize)) {
         const ICON_HEIGHT: f32 = 53.0;
         const LABEL_HEIGHT: f32 = 22.0;
         let Some(instance) = self.instances.get(index) else {
@@ -4864,7 +4931,16 @@ impl Launcher {
         };
         let can_drag = self.inline_rename.is_none() && !self.shell_busy()
             && !self.is_instance_running(instance) && !self.instance_downloads.contains(&instance.id);
-        let response = ui.interact(hit_rect, id, if can_drag { Sense::click_and_drag() } else { Sense::click() });
+        let cell = id.with("grid_cell");
+        let ctx = ui.ctx().clone();
+        ctx.accesskit_node_builder(cell, |node| {
+            node.set_role(egui::accesskit::Role::Cell);
+            node.set_row_index(position.0);
+            node.set_column_index(position.1);
+        });
+        let response = ctx.with_accessibility_parent(cell, || {
+            ui.interact(hit_rect, id, if can_drag { Sense::click_and_drag() } else { Sense::click() })
+        });
         if can_drag && response.drag_started_by(egui::PointerButton::Primary) {
             response.dnd_set_drag_payload(InstanceDrag(instance.id.clone()));
         }
@@ -5005,8 +5081,13 @@ impl Launcher {
             }
         }
 
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &instance.name)
+        // UI Automation exposes the selection pattern for list items. Keep the
+        // grid coordinates on the surrounding cell and selection on this control.
+        accessibility::selectable(&response, egui::accesskit::Role::ListItem, &instance.name, selected);
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            if !instance.version.is_empty() {
+                node.set_description(format!("Minecraft {}", instance.version));
+            }
         });
         // `on_hover_ui` only builds the text while the tile is actually hovered.
         let response = response.on_hover_ui(|ui| {
@@ -5021,7 +5102,8 @@ impl Launcher {
         let keyboard_launch = can_launch
             && response.has_focus()
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        let select_id = (response.clicked() || response.secondary_clicked() || keyboard_launch)
+        let show_menu = !self.shell_busy() && widgets::instance_context_menu_requested(&response);
+        let select_id = (response.clicked() || response.secondary_clicked() || keyboard_launch || show_menu)
             .then(|| instance.id.clone());
 
         if let Some(new_name) = committed_rename
@@ -5045,7 +5127,7 @@ impl Launcher {
                 self.launch(ui.ctx(), instance);
             }
         }
-        response.context_menu(|ui| {
+        widgets::instance_context_menu(ui, &response, show_menu, |ui| {
             // Re-read the instance here: the closure needs `&mut self`, so it cannot
             // hold a reference into `self.instances`.
             let Some(instance) = self.instances.get(index).cloned() else {
@@ -5066,7 +5148,7 @@ impl Launcher {
                 let resp = ui.menu_button("", |ui| {
                     self.launch_menu(ui, instance.clone());
                 });
-                self.paint_submenu_label(ui, resp.response.rect, Some("launch"), None, "Launch");
+                self.paint_submenu_label(ui, &resp.response, resp.inner.is_some(), Some("launch"), None, "Launch");
             });
             self.action_item(ui, "Kill", Action::Kill);
             ui.separator();
@@ -5078,7 +5160,7 @@ impl Launcher {
                 let resp = ui.menu_button("", |ui| {
                     self.export_menu(ui, instance.clone());
                 });
-                self.paint_submenu_label(ui, resp.response.rect, Some("export"), None, "Export...");
+                self.paint_submenu_label(ui, &resp.response, resp.inner.is_some(), Some("export"), None, "Export...");
             });
             self.action_item(ui, "Copy...", Action::Copy);
             self.action_item(ui, "Delete", Action::Delete);
@@ -5252,7 +5334,7 @@ impl Launcher {
         }
         let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
         for path in dropped.into_iter().filter_map(|file| file.path) {
-            if is_dropped_archive(&path) {
+            if is_dropped_archive(&path) || resource_import::is_mod_drop(&path) {
                 self.queued_imports.push_back(ArchiveInput::Local(path));
             }
         }
@@ -5260,6 +5342,11 @@ impl Launcher {
             return;
         }
         let Some(input) = self.queued_imports.pop_front() else { return };
+        if let ArchiveInput::Local(path) = &input
+            && self.route_local_resource(path)
+        {
+            return;
+        }
         self.act(ctx, Action::New);
         if let Some(Dialog::New(form)) = &mut self.dialog {
             form.set_archive_input(input);

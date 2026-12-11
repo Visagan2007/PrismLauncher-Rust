@@ -509,41 +509,48 @@ pub fn copy_world_with_name_with_progress(
     check_world_cancelled(progress, "World copy")?;
     let trimmed = new_name.trim();
     ensure!(!trimmed.is_empty(), "World name cannot be empty");
+    let parent = world_path
+        .parent()
+        .context("World path has no parent directory")?;
+    let dest = copy_world_directory(world_path, parent, trimmed, progress, None)?;
+    if dest.join("level.dat").is_file() {
+        let _ = rename_world(&dest, trimmed);
+    }
+    Ok(dest)
+}
+
+fn copy_world_directory(
+    world_path: &Path,
+    parent: &Path,
+    name: &str,
+    progress: Option<&Arc<TaskProgress>>,
+    step: Option<&TaskStepHandle>,
+) -> Result<PathBuf> {
     let root_meta = fs::symlink_metadata(world_path)?;
     ensure!(
         is_plain_entry(&root_meta) && root_meta.is_dir(),
         "World path is not a regular directory: {}",
         world_path.display()
     );
-    let parent = world_path
-        .parent()
-        .context("World path has no parent directory")?;
-    let base_folder = sanitize_world_folder_name(trimmed);
+    let base_folder = sanitize_world_folder_name(name);
 
-    if let Some(p) = progress {
+    if step.is_none() && let Some(p) = progress {
         p.set_multi_step(false);
         p.set_status("Copying world...");
-        p.set_details(trimmed);
+        p.set_details(name);
         p.set_progress(0, None);
     }
 
     let (total_files, total_bytes) = scan_copy_totals(world_path, progress)?;
     check_world_cancelled(progress, "World copy")?;
-    if let Some(p) = progress {
-        if total_bytes > 0 {
-            p.set_progress(0, Some(total_bytes));
-        } else {
-            p.set_progress(0, Some(total_files.max(1)));
-        }
-    }
-
     const COPY_CHUNK_SIZE: usize = 64 * 1024;
     let staging = tempfile::Builder::new()
         .prefix(".copy-world-")
         .tempdir_in(parent)?;
     let mut state = CopyProgressState {
         progress,
-        label: trimmed,
+        step,
+        label: name,
         total_bytes,
         total_files,
         copied_bytes: 0,
@@ -551,24 +558,18 @@ pub fn copy_world_with_name_with_progress(
         last_details: Instant::now(),
         buf: vec![0_u8; COPY_CHUNK_SIZE],
     };
+    let total = if total_bytes > 0 { total_bytes } else { total_files.max(1) };
+    state.report(0, total);
     copy_dir_contents_with_progress(world_path, staging.path(), &mut state)?;
     check_world_cancelled(progress, "World copy")?;
     let dest = allocate_world_dir(parent, &base_folder, staging)?;
-    if dest.join("level.dat").is_file() {
-        let _ = rename_world(&dest, trimmed);
+    if total_bytes > 0 {
+        state.report(state.copied_bytes, total_bytes.max(state.copied_bytes));
+    } else {
+        let total = total_files.max(1);
+        state.report(total, total);
     }
-    if let Some(p) = progress {
-        if total_bytes > 0 {
-            p.set_progress(
-                state.copied_bytes,
-                Some(state.total_bytes.max(state.copied_bytes)),
-            );
-        } else {
-            let total = total_files.max(1);
-            p.set_progress(total, Some(total));
-        }
-        p.set_details(trimmed);
-    }
+    state.details(name);
     Ok(dest)
 }
 
@@ -579,18 +580,39 @@ pub fn install_world_zip(saves_dir: &Path, zip_path: &Path) -> Result<PathBuf> {
 }
 
 /// Extracts a zipped Minecraft world into `saves_dir` with progress reporting and cancellation.
+#[cfg(test)]
 pub fn install_world_zip_with_progress(
     saves_dir: &Path,
     zip_path: &Path,
     progress: Option<&Arc<TaskProgress>>,
 ) -> Result<PathBuf> {
-    install_world_zip_with_step(saves_dir, zip_path, progress, None)
+    let name = zip_path.file_name().unwrap_or(std::ffi::OsStr::new("world.zip"));
+    install_named_world_zip_with_progress(saves_dir, zip_path, name, progress)
 }
 
-/// Imports one or more world zip archives into `saves_dir` with single- or multi-step progress.
-pub fn install_world_zips_with_progress(
+#[cfg(test)]
+fn install_named_world_zip_with_progress(
     saves_dir: &Path,
-    zip_paths: &[PathBuf],
+    zip_path: &Path,
+    name: &std::ffi::OsStr,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<PathBuf> {
+    install_world_zip_with_step(saves_dir, zip_path, name, progress, None)
+}
+
+pub(crate) fn install_open_world_zip_with_progress(
+    saves_dir: &Path,
+    input: File,
+    name: &std::ffi::OsStr,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<PathBuf> {
+    install_world_archive_with_step(saves_dir, input, name, progress, None)
+}
+
+/// Imports world folders and zip archives into `saves_dir`.
+pub fn install_world_inputs_with_progress(
+    saves_dir: &Path,
+    inputs: &[PathBuf],
     progress: Option<&Arc<TaskProgress>>,
 ) -> Result<WorldImportBatchResult> {
     if progress.is_some_and(|p| p.is_cancelled()) {
@@ -599,13 +621,13 @@ pub fn install_world_zips_with_progress(
             ..Default::default()
         });
     }
-    if zip_paths.is_empty() {
+    if inputs.is_empty() {
         return Ok(WorldImportBatchResult::default());
     }
-    if let [single] = zip_paths {
-        return match install_world_zip_with_step(saves_dir, single, progress, None) {
+    if let [single] = inputs {
+        return match install_world_input(saves_dir, single, progress, None) {
             Ok(dest) => Ok(WorldImportBatchResult {
-                imported: vec![dest],
+                imported: dest.into_iter().collect(),
                 errors: Vec::new(),
                 aborted: false,
             }),
@@ -626,7 +648,7 @@ pub fn install_world_zips_with_progress(
         };
     }
 
-    let total = zip_paths.len() as u64;
+    let total = inputs.len() as u64;
     if let Some(p) = progress {
         p.set_multi_step(true);
         p.set_status("Importing worlds...");
@@ -635,22 +657,22 @@ pub fn install_world_zips_with_progress(
     }
 
     let mut result = WorldImportBatchResult::default();
-    for (idx, zip_path) in zip_paths.iter().enumerate() {
+    for (idx, input) in inputs.iter().enumerate() {
         if progress.is_some_and(|p| p.is_cancelled()) {
             result.aborted = true;
             break;
         }
-        let zip_name = zip_path
+        let input_name = input
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("world.zip");
-        let step = progress.map(|p| p.begin_step(format!("Importing {zip_name}")));
-        match install_world_zip_with_step(saves_dir, zip_path, progress, step.as_ref()) {
+            .unwrap_or("world");
+        let step = progress.map(|p| p.begin_step(format!("Importing {input_name}")));
+        match install_world_input(saves_dir, input, progress, step.as_ref()) {
             Ok(dest) => {
                 if let Some(s) = step {
                     s.finish_ok();
                 }
-                result.imported.push(dest);
+                result.imported.extend(dest);
             }
             Err(err) => {
                 if let Some(s) = step {
@@ -660,7 +682,7 @@ pub fn install_world_zips_with_progress(
                     result.aborted = true;
                     break;
                 }
-                result.errors.push(format!("{zip_name}: {err:#}"));
+                result.errors.push(format!("{input_name}: {err:#}"));
             }
         }
         let done = (idx + 1) as u64;
@@ -670,6 +692,45 @@ pub fn install_world_zips_with_progress(
         }
     }
     Ok(result)
+}
+
+fn install_world_input(
+    saves_dir: &Path,
+    input: &Path,
+    progress: Option<&Arc<TaskProgress>>,
+    step: Option<&TaskStepHandle>,
+) -> Result<Option<PathBuf>> {
+    check_world_cancelled(progress, "World import")?;
+    let source_meta = fs::symlink_metadata(input)?;
+    ensure!(is_plain_entry(&source_meta), "World input is a link");
+    if !source_meta.is_dir() {
+        let name = input.file_name().unwrap_or(std::ffi::OsStr::new("world.zip"));
+        return install_world_zip_with_step(saves_dir, input, name, progress, step).map(Some);
+    }
+
+    let path = fs::canonicalize(input)?;
+    let mut ancestor = saves_dir;
+    let saves_path = loop {
+        match fs::canonicalize(ancestor) {
+            Ok(path) => break path.join(saves_dir.strip_prefix(ancestor)?),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                ancestor = ancestor.parent().context("Saves directory has no existing ancestor")?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    if path.parent() == Some(saves_path.as_path()) {
+        return Ok(None);
+    }
+    ensure!(!saves_path.starts_with(&path), "Cannot import a world into itself");
+    let level_dat = input.join("level.dat");
+    let metadata = fs::symlink_metadata(&level_dat).context("World folder is missing level.dat")?;
+    ensure!(metadata.is_file() && is_plain_entry(&metadata), "level.dat is not a regular file");
+    let world = nbt::read_level_data(&read_gzip_nbt(&level_dat)?)
+        .context("Failed to parse level.dat NBT")?;
+    let label = input.file_name().and_then(|name| name.to_str()).unwrap_or("World");
+    fs::create_dir_all(saves_dir)?;
+    copy_world_directory(input, saves_dir, world.name.as_deref().unwrap_or(label), progress, step).map(Some)
 }
 
 fn normalized_zip_subpath(rel: &Path, prefix: &str) -> Option<String> {
@@ -688,6 +749,18 @@ fn normalized_zip_subpath(rel: &Path, prefix: &str) -> Option<String> {
 fn install_world_zip_with_step(
     saves_dir: &Path,
     zip_path: &Path,
+    filename: &std::ffi::OsStr,
+    progress: Option<&Arc<TaskProgress>>,
+    step: Option<&TaskStepHandle>,
+) -> Result<PathBuf> {
+    let file = File::open(zip_path).with_context(|| format!("Open {}", zip_path.display()))?;
+    install_world_archive_with_step(saves_dir, file, filename, progress, step)
+}
+
+fn install_world_archive_with_step(
+    saves_dir: &Path,
+    file: File,
+    filename: &std::ffi::OsStr,
     progress: Option<&Arc<TaskProgress>>,
     step: Option<&TaskStepHandle>,
 ) -> Result<PathBuf> {
@@ -695,10 +768,7 @@ fn install_world_zip_with_step(
     const CHUNK_SIZE: usize = 64 * 1024;
 
     check_world_cancelled(progress, "World import")?;
-    let zip_name = zip_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("world.zip");
+    let zip_name = filename.to_str().unwrap_or("world.zip");
     if step.is_none()
         && let Some(p) = progress
     {
@@ -709,10 +779,7 @@ fn install_world_zip_with_step(
     }
 
     fs::create_dir_all(saves_dir).context("Create saves directory")?;
-    let file = io::BufReader::new(
-        File::open(zip_path).with_context(|| format!("Open {}", zip_path.display()))?,
-    );
-    let mut archive = zip::ZipArchive::new(file).context("Read world zip archive")?;
+    let mut archive = zip::ZipArchive::new(io::BufReader::new(file)).context("Read world zip archive")?;
 
     let mut level_prefix: Option<(usize, String)> = None;
     for i in 0..archive.len() {
@@ -750,7 +817,7 @@ fn install_world_zip_with_step(
 
     let (_, prefix) =
         level_prefix.context("Selected archive does not contain a Minecraft world (level.dat)")?;
-    let fallback_stem = zip_path
+    let fallback_stem = Path::new(filename)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Imported World");
@@ -991,6 +1058,7 @@ fn allocate_world_dir(
 
 struct CopyProgressState<'a> {
     progress: Option<&'a Arc<TaskProgress>>,
+    step: Option<&'a TaskStepHandle>,
     label: &'a str,
     total_bytes: u64,
     total_files: u64,
@@ -998,6 +1066,24 @@ struct CopyProgressState<'a> {
     files_done: u64,
     last_details: Instant,
     buf: Vec<u8>,
+}
+
+impl CopyProgressState<'_> {
+    fn report(&self, done: u64, total: u64) {
+        if let Some(step) = self.step {
+            step.set_progress(done, Some(total));
+        } else if let Some(progress) = self.progress {
+            progress.set_progress(done, Some(total));
+        }
+    }
+
+    fn details(&self, details: impl Into<String>) {
+        if let Some(step) = self.step {
+            step.set_details(details);
+        } else if let Some(progress) = self.progress {
+            progress.set_details(details);
+        }
+    }
 }
 
 fn scan_copy_totals(src: &Path, progress: Option<&Arc<TaskProgress>>) -> Result<(u64, u64)> {
@@ -1058,16 +1144,14 @@ fn copy_dir_contents_with_progress(
                 };
                 output.write_all(&state.buf[..read])?;
                 state.copied_bytes = state.copied_bytes.saturating_add(read as u64);
-                if state.total_bytes > 0
-                    && let Some(p) = state.progress
-                {
+                if state.total_bytes > 0 {
                     let total = state.total_bytes.max(state.copied_bytes);
-                    p.set_progress(state.copied_bytes, Some(total));
+                    state.report(state.copied_bytes, total);
                     if state.copied_bytes >= total
                         || state.last_details.elapsed() >= Duration::from_millis(50)
                     {
                         state.last_details = Instant::now();
-                        p.set_details(format!(
+                        state.details(format!(
                             "{} ({} / {})",
                             state.label,
                             human_readable_file_size(state.copied_bytes as f64, 2),
@@ -1077,10 +1161,8 @@ fn copy_dir_contents_with_progress(
                 }
             }
             state.files_done += 1;
-            if state.total_bytes == 0
-                && let Some(p) = state.progress
-            {
-                p.set_progress(state.files_done, Some(state.total_files.max(1)));
+            if state.total_bytes == 0 {
+                state.report(state.files_done, state.total_files.max(1));
             }
         }
     }
@@ -1444,6 +1526,37 @@ mod tests {
     }
 
     #[test]
+    fn imports_world_folders_and_ignores_a_drop_onto_the_same_saves() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("world folder");
+        let saves = fixture.path().join("minecraft").join("saves");
+        fs::create_dir(&source)?;
+        let mut data = Vec::new();
+        string_tag(&mut data, "LevelName", "An existing world");
+        write_level_dat(&source, &root_with_data(data))?;
+        fs::write(source.join("playerdata.dat"), b"save contents")?;
+
+        let result = install_world_inputs_with_progress(&saves, &[source.clone()], None)?;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let world = &result.imported[0];
+        assert_eq!(parse_world(world)?.level_name, "An existing world");
+        assert_eq!(fs::read(world.join("playerdata.dat"))?, b"save contents");
+        assert!(source.is_dir());
+
+        let duplicate = install_world_inputs_with_progress(&saves, &[world.clone()], None)?;
+        assert!(duplicate.errors.is_empty());
+        assert!(duplicate.imported.is_empty());
+        assert_eq!(fs::read_dir(saves)?.count(), 1);
+
+        let nested = source.join("minecraft").join("saves");
+        let result = install_world_inputs_with_progress(&nested, &[source], None)?;
+        assert!(result.imported.is_empty());
+        assert!(result.errors[0].contains("Cannot import a world into itself"));
+        assert!(!nested.exists());
+        Ok(())
+    }
+
+    #[test]
     fn copy_world_with_name_and_install_world_zip_work() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let saves = dir.path().join("saves");
@@ -1588,7 +1701,7 @@ mod tests {
         }
         let saves_batch = dir.path().join("saves_batch");
         let batch_prog = crate::system::progress::TaskProgress::noop();
-        let batch_res = install_world_zips_with_progress(
+        let batch_res = install_world_inputs_with_progress(
             &saves_batch,
             &[zip1.clone(), zip2],
             Some(&batch_prog),
@@ -1683,7 +1796,7 @@ mod tests {
         }));
         let _ = slot.set(Arc::clone(&prog));
 
-        let batch = install_world_zips_with_progress(&saves, &[zip1, zip2], Some(&prog))?;
+        let batch = install_world_inputs_with_progress(&saves, &[zip1, zip2], Some(&prog))?;
         assert!(batch.aborted);
         assert!(batch.errors.is_empty(), "errors={:?}", batch.errors);
         assert_eq!(batch.imported, vec![saves.join("FirstWorld")]);

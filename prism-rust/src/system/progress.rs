@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -291,6 +291,7 @@ pub enum TaskStepState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskStepSnapshot {
     pub uid: u64,
+    pub parent_uid: Option<u64>,
     pub status: String,
     pub details: String,
     pub current: u64,
@@ -316,6 +317,7 @@ pub enum RetryDecision {
 /// Active retry dialog payload shared between the download coordinator and UI.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RetryDialogState {
+    pub id: u64,
     pub job_name: String,
     pub attempt: u32,
     pub total_requests: usize,
@@ -358,6 +360,25 @@ struct TaskState {
     last_step: u64,
     active_steps: BTreeMap<u64, TaskStepSnapshot>,
     completed_steps: VecDeque<TaskStepSnapshot>,
+    download_groups: BTreeSet<u64>,
+}
+
+impl TaskState {
+    fn update_download_summary(&mut self) {
+        let (done, total) = self.download_groups.iter().fold((0, 0), |(done, total), uid| {
+            let group = &self.active_steps[uid];
+            (done + group.current, total + group.total.unwrap_or_default())
+        });
+        self.global.current = done;
+        self.global.total = Some(total);
+        self.global.details = format!("{done} out of {total} complete");
+    }
+}
+
+#[derive(Default)]
+struct RetryQueue {
+    next_id: u64,
+    dialogs: VecDeque<RetryDialogState>,
 }
 
 fn assign_if_changed<T: PartialEq>(dst: &mut T, val: T) -> bool {
@@ -374,7 +395,7 @@ pub struct TaskProgress {
     state: Mutex<TaskState>,
     cancelled: Arc<AtomicBool>,
     finished: AtomicBool,
-    retry_gate: (Mutex<Option<RetryDialogState>>, Condvar),
+    retry_gate: (Mutex<RetryQueue>, Condvar),
     origin: Instant,
     last_wake_ms: AtomicU64,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -399,10 +420,11 @@ impl TaskProgress {
                 last_step: 0,
                 active_steps: BTreeMap::new(),
                 completed_steps: VecDeque::new(),
+                download_groups: BTreeSet::new(),
             }),
             cancelled: Arc::new(AtomicBool::new(false)),
             finished: AtomicBool::new(false),
-            retry_gate: (Mutex::new(None), Condvar::new()),
+            retry_gate: (Mutex::new(RetryQueue::default()), Condvar::new()),
             origin: Instant::now(),
             last_wake_ms: AtomicU64::new(NO_REPORT_MS),
             wake,
@@ -576,12 +598,41 @@ impl TaskProgress {
         status: impl Into<String>,
         promote_multi: bool,
     ) -> TaskStepHandle {
-        let status = status.into();
+        self.begin_step_under(status.into(), promote_multi, None, None)
+    }
+
+    pub(crate) fn begin_download_group(self: &Arc<Self>, status: &str, total: u64) -> TaskStepHandle {
+        self.begin_step_under(status.to_owned(), true, None, Some(total))
+    }
+
+    pub(crate) fn report_flat_download_count(&self, done: u64, total: u64) {
+        let changed = {
+            let mut state = self.lock_state();
+            if !state.download_groups.is_empty() {
+                return;
+            }
+            let global = &mut state.global;
+            assign_if_changed(&mut global.current, done)
+                | assign_if_changed(&mut global.total, Some(total))
+                | assign_if_changed(&mut global.details, format!("{done} out of {total} complete"))
+        };
+        if changed {
+            self.wake_now();
+        }
+    }
+
+    fn begin_step_under(
+        self: &Arc<Self>,
+        status: String,
+        promote_multi: bool,
+        parent_uid: Option<u64>,
+        download_total: Option<u64>,
+    ) -> TaskStepHandle {
         let uid = {
             let mut state = self.lock_state();
             state.last_step += 1;
             let uid = state.last_step;
-            if promote_multi && uid > 1 {
+            if download_total.is_some() || (promote_multi && uid > 1) {
                 state.global.is_multi_step = true;
             } else if !state.global.is_multi_step {
                 if !status.is_empty() {
@@ -593,12 +644,17 @@ impl TaskProgress {
             }
             state.active_steps.insert(uid, TaskStepSnapshot {
                 uid,
+                parent_uid,
                 status,
-                details: String::new(),
+                details: download_total.map_or_else(String::new, |total| format!("0 out of {total} complete")),
                 current: 0,
-                total: None,
+                total: download_total,
                 state: TaskStepState::Running,
             });
+            if download_total.is_some() {
+                state.download_groups.insert(uid);
+                state.update_download_summary();
+            }
             uid
         };
         self.wake_now();
@@ -614,9 +670,7 @@ impl TaskProgress {
     fn cancel_retry_waiters(&self) {
         let (lock, cvar) = &self.retry_gate;
         let mut gate = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dialog) = gate.as_mut() {
-            dialog.decision = RetryDecision::Abort;
-        }
+        gate.dialogs.clear();
         cvar.notify_all();
     }
 
@@ -673,7 +727,10 @@ impl TaskProgress {
             return RetryDecision::Abort;
         }
 
-        *gate = Some(RetryDialogState {
+        gate.next_id += 1;
+        let id = gate.next_id;
+        gate.dialogs.push_back(RetryDialogState {
+            id,
             job_name: job_name.into(),
             attempt,
             total_requests,
@@ -688,40 +745,52 @@ impl TaskProgress {
             .wait_while(guard, |g| {
                 !self.is_cancelled()
                     && !self.is_finished()
-                    && g.as_ref()
+                    && g.dialogs.iter().find(|d| d.id == id)
                         .is_some_and(|d| d.decision == RetryDecision::Pending)
             })
             .unwrap_or_else(|e| e.into_inner());
 
-        let decision = if self.is_cancelled() || self.is_finished() {
-            RetryDecision::Abort
-        } else {
-            guard.as_ref().map_or(RetryDecision::Abort, |d| d.decision)
-        };
-        *guard = None;
+        let decision = guard.dialogs.iter().position(|d| d.id == id)
+            .and_then(|index| guard.dialogs.remove(index))
+            .filter(|_| !self.is_cancelled() && !self.is_finished())
+            .map_or(RetryDecision::Abort, |dialog| dialog.decision);
         drop(guard);
         self.wake_now();
         decision
     }
 
     /// Resolves an active retry prompt from the UI thread and wakes the waiting worker.
-    pub fn resolve_retry(&self, decision: RetryDecision) {
+    pub fn resolve_retry_prompt(&self, id: u64, decision: RetryDecision) {
         if decision == RetryDecision::Pending {
             return;
         }
         let (lock, cvar) = &self.retry_gate;
         let mut gate = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dialog) = gate.as_mut() {
+        let next = gate.dialogs.iter_mut().find(|d| d.decision == RetryDecision::Pending);
+        if let Some(dialog) = next.filter(|d| d.id == id) {
             dialog.decision = decision;
+        } else {
+            return;
         }
         cvar.notify_all();
         drop(gate);
         self.wake_now();
     }
 
+    #[cfg(test)]
+    pub fn resolve_retry(&self, decision: RetryDecision) {
+        if let Some(prompt) = self.snapshot().retry_prompt {
+            self.resolve_retry_prompt(prompt.id, decision);
+        }
+    }
+
     /// The dialog only renders active transfers. Retry details are kept separately.
     pub(crate) fn ui_snapshot(&self) -> TaskSnapshot {
-        self.snapshot_with_steps(|state| state.active_steps.values().cloned().collect())
+        self.snapshot_with_steps(|state| {
+            let mut steps: Vec<_> = state.active_steps.values().cloned().collect();
+            steps.sort_unstable_by_key(|step| (step.parent_uid.unwrap_or(step.uid), step.uid));
+            steps
+        })
     }
 
     /// Includes a bounded history of completed transfers for diagnostics and tests.
@@ -759,8 +828,8 @@ impl TaskProgress {
         };
         let retry_prompt = {
             let gate = self.retry_gate.0.lock().unwrap_or_else(|e| e.into_inner());
-            gate.as_ref()
-                .filter(|d| d.decision == RetryDecision::Pending)
+            gate.dialogs.iter()
+                .find(|d| d.decision == RetryDecision::Pending)
                 .cloned()
         };
 
@@ -794,6 +863,23 @@ pub struct TaskStepHandle {
 }
 
 impl TaskStepHandle {
+    pub(crate) fn begin_child(&self, status: impl Into<String>) -> TaskStepHandle {
+        self.progress.begin_step_under(status.into(), true, Some(self.uid), None)
+    }
+
+    pub(crate) fn report_download_count(&self, done: u64, total: u64) {
+        {
+            let mut state = self.progress.lock_state();
+            let Some(group) = state.active_steps.get_mut(&self.uid) else {
+                return;
+            };
+            group.current = done;
+            group.details = format!("{done} out of {total} complete");
+            state.update_download_summary();
+        }
+        self.progress.wake_now();
+    }
+
     /// Sets this step's status line and wakes the UI immediately.
     pub fn set_status(&self, status: impl Into<String>) {
         let status = status.into();
@@ -889,6 +975,9 @@ impl TaskStepHandle {
         let changed = {
             let mut state = self.progress.lock_state();
             if let Some(mut step) = state.active_steps.remove(&self.uid) {
+                if state.download_groups.remove(&self.uid) && !state.download_groups.is_empty() {
+                    state.update_download_summary();
+                }
                 step.state = target_state;
                 if state.completed_steps.len() >= MAX_COMPLETED_STEPS {
                     state.completed_steps.pop_front();
@@ -1209,6 +1298,73 @@ mod tests {
             progress.prompt_retry("Mods Download", 5, 4, vec![]),
             RetryDecision::Abort
         );
+    }
+
+    #[test]
+    fn download_groups_keep_independent_counts_and_order_children_under_their_parent() {
+        let progress = TaskProgress::noop();
+        let first = progress.begin_download_group("Libraries", 2);
+        let second = progress.begin_download_group("Assets", 4);
+        let first_child = first.begin_child("Library 2");
+        let second_child = second.begin_child("Asset 4");
+        first.report_download_count(1, 2);
+        second.report_download_count(3, 4);
+        progress.report_flat_download_count(1, 1);
+
+        let visible = progress.ui_snapshot();
+        assert_eq!((visible.current, visible.total), (4, Some(6)));
+        let rows: Vec<_> = visible.steps.iter()
+            .map(|step| (step.status.as_str(), step.current, step.parent_uid))
+            .collect();
+        assert_eq!(rows, [
+            ("Libraries", 1, None),
+            ("Library 2", 0, Some(first.uid)),
+            ("Assets", 3, None),
+            ("Asset 4", 0, Some(second.uid)),
+        ]);
+
+        first_child.finish_ok();
+        first.finish_ok();
+        let visible = progress.ui_snapshot();
+        assert_eq!((visible.current, visible.total), (3, Some(4)));
+        assert_eq!(visible.steps[0].status, "Assets");
+        second_child.finish_ok();
+        second.finish_ok();
+    }
+
+    #[test]
+    fn concurrent_retry_prompts_keep_waiters_and_decisions_separate() {
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+        let progress = TaskProgress::new("Parallel jobs", Arc::new(move || {
+            let _ = woke_tx.send(());
+        }));
+        thread::scope(|scope| {
+            let first = scope.spawn(|| progress.prompt_retry("First", 1, 1, vec![]));
+            woke_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let first_id = progress.snapshot().retry_prompt.unwrap().id;
+            let second = scope.spawn(|| progress.prompt_retry("Second", 1, 1, vec![]));
+            woke_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let third = scope.spawn(|| progress.prompt_retry("Third", 1, 1, vec![]));
+            woke_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            let visible_first = progress.snapshot().retry_prompt.unwrap();
+            progress.resolve_retry_prompt(first_id, RetryDecision::Retry);
+            let first_decision = first.join().unwrap();
+            let visible_second = progress.snapshot().retry_prompt.unwrap();
+            progress.resolve_retry_prompt(first_id, RetryDecision::Retry);
+            let after_stale_decision = progress.snapshot().retry_prompt.unwrap();
+            progress.resolve_retry_prompt(visible_second.id, RetryDecision::Abort);
+            let second_decision = second.join().unwrap();
+            let visible_third = progress.snapshot().retry_prompt.unwrap();
+            progress.finish();
+            assert_eq!(visible_first.job_name, "First");
+            assert_eq!(visible_second.job_name, "Second");
+            assert_eq!(after_stale_decision, visible_second);
+            assert_eq!(visible_third.job_name, "Third");
+            assert_eq!(first_decision, RetryDecision::Retry);
+            assert_eq!(second_decision, RetryDecision::Abort);
+            assert_eq!(third.join().unwrap(), RetryDecision::Abort);
+        });
     }
 
     #[test]

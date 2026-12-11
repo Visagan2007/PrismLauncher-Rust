@@ -24,6 +24,8 @@ use crate::instances::{
 };
 use crate::instances::{FtbDownloads, FtbInstallOptions, ftb_curseforge_references};
 use crate::instances::{LegacyFtbInstallOptions, TechnicArchive, TechnicInstallOptions};
+use crate::instances::resource_import::{self as resource_files, FileSource, ImportKind, ResourceImport};
+use crate::instances::resources::{PwTomlDependency, PwTomlMetadata, ResourceKind};
 use crate::modrinth::{self, PackProject, PackVersion};
 use crate::system::http::TransferError;
 use crate::technic::{
@@ -262,6 +264,7 @@ pub(super) enum PreparedArchive {
     Modrinth(PreparedMrpack, Option<String>),
     CurseForge(PreparedFlamePack, Option<String>),
     Imported(Instance),
+    Resource(ResourceImport),
 }
 
 pub(super) struct FtbInstall {
@@ -897,7 +900,12 @@ impl Launcher {
         });
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
-            let result = super::run_guarded(|| prepare_archive(&archive, root, &target, None));
+            let result = super::run_guarded(|| {
+                if let Some(resource) = super::resource_import::local_resource(&archive)? {
+                    return Ok(PreparedArchive::Resource(resource));
+                }
+                prepare_archive(&archive, root, &target, None)
+            });
             let _ = tx.send(Event::ModpackPrepared(result));
             ctx.request_repaint();
         });
@@ -1066,6 +1074,10 @@ impl Launcher {
             return;
         }
         match result {
+            Ok(PreparedArchive::Resource(resource)) => {
+                job.progress.progress.finish();
+                self.open_resource_import(resource);
+            }
             Ok(PreparedArchive::AtLauncher(review, suggested_icon)) => {
                 if job.target.icon.is_empty()
                     && let Some(icon) = suggested_icon
@@ -1808,7 +1820,7 @@ impl Launcher {
 
     fn download_remote_import(&mut self, ctx: &Context, mut job: PackInstall, url: reqwest::Url) {
         log::info!(target: "launcher::jobs", "Downloading an instance archive");
-        let progress = job.reset_progress(ctx, "Downloading modpack...", true, true);
+        let progress = job.reset_progress(ctx, "Downloading archive...", true, true);
         let cancelled = job.cancelled.clone();
         let target = job.target.clone();
         job.stage = InstallStage::Downloading;
@@ -1816,22 +1828,23 @@ impl Launcher {
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                archive_input::download_remote_with_progress(
-                    &url,
-                    &cancelled,
-                    Some(&progress),
-                    |_, _| {},
-                )
-                .and_then(|file| {
-                    anyhow::ensure!(
-                        !cancelled.load(Ordering::Relaxed) && !progress.is_cancelled(),
-                        "Cancelled"
-                    );
-                    progress.set_status("Preparing modpack archive...");
-                    progress.set_details("");
-                    progress.set_progress(0, None);
-                    prepare_archive(file.path(), root, &target, Some(&cancelled))
-                })
+                let download = archive_input::download_named_remote_with_progress(&url, &cancelled, Some(&progress))?;
+                anyhow::ensure!(
+                    !cancelled.load(Ordering::Relaxed) && !progress.is_cancelled(),
+                    "Cancelled"
+                );
+                progress.set_status("Inspecting archive...");
+                progress.set_details("");
+                progress.set_progress(0, None);
+                if let Some(kind) = resource_files::identify(download.file.path(), &download.filename)? {
+                    return Ok(PreparedArchive::Resource(ResourceImport {
+                        kind,
+                        filename: download.filename,
+                        source: FileSource::Download(download.file.into_file()),
+                        metadata: None,
+                    }));
+                }
+                prepare_archive(download.file.path(), root, &target, Some(&cancelled))
             });
             let _ = tx.send(Event::ModpackPrepared(result));
             ctx.request_repaint();
@@ -1852,7 +1865,7 @@ impl Launcher {
         let (progress, progress_state, cancelled) = new_progress_state(
             ctx,
             progress_title(&name),
-            "Downloading modpack...",
+            "Downloading CurseForge file...",
             true,
             true,
         );
@@ -1880,32 +1893,37 @@ impl Launcher {
         thread::spawn(move || {
             let result = super::run_guarded(|| {
                 let client = client?;
-                let archive = client.pack_archive(project_id, file_id)?;
+                let (project, version) = client.linked_version(project_id, file_id)?;
+                let archive = &version.archive;
                 anyhow::ensure!(
                     archive.download_url.is_some(),
-                    "This modpack is blocked for third-party launchers. Download it through CurseForge and import the local archive."
+                    "{} is blocked for third-party launchers. Download it through CurseForge and import the saved file.",
+                    archive.file_name
                 );
                 let file = curseforge::download_file_with_progress(
-                    &archive,
+                    archive,
                     &cancelled,
                     Some(&progress),
                     |_, _| {},
                 )?;
+                if project.class_id != Some(curseforge::MODPACK_CLASS_ID) {
+                    return prepare_linked_resource(project, version, file).map(PreparedArchive::Resource);
+                }
                 let pack = Store::prepare_flame_pack_file(file)?;
                 let suggested_icon = if fetch_icon && !cancelled.load(Ordering::Relaxed) {
-                    client.pack_details(project_id).ok().and_then(|details| {
-                        let url = details.logo.as_ref()?.download_url()?;
-                        let slug_or_id = if details.slug.is_empty() {
-                            details.id.to_string()
+                    (|| {
+                        let url = project.logo.as_ref()?.download_url()?;
+                        let slug_or_id = if project.slug.is_empty() {
+                            project.id.to_string()
                         } else {
-                            details.slug.clone()
+                            project.slug.clone()
                         };
                         let key =
                             sanitize_icon_key(&format!("curseforge_{slug_or_id}"), "curseforge");
                         curseforge::pack_icon(url)
                             .ok()
                             .and_then(|rgba| install_icon_image(&icons_dir, &key, &rgba, true).ok())
-                    })
+                    })()
                 } else {
                     None
                 };
@@ -2141,6 +2159,68 @@ fn show_interactive_modpack_contents(
     }
 }
 
+fn prepare_linked_resource(project: FlameSearchItem, version: FlameVersion, file: File) -> Result<ResourceImport> {
+    let filename = std::ffi::OsString::from(&version.archive.file_name);
+    resource_files::validate_filename(&filename)?;
+    let detected = resource_files::identify_file(file.try_clone()?, &filename)?;
+    let kind = if project.class_id == Some(curseforge::DATAPACK_CLASS_ID) {
+        ImportKind::Resource(ResourceKind::DataPacks)
+    } else if let Some(kind) = detected {
+        kind
+    } else if project.class_id == Some(curseforge::MOD_CLASS_ID)
+        && std::path::Path::new(&filename).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("jar"))
+        && zip::ZipArchive::new(file.try_clone()?).is_ok()
+    {
+        ImportKind::Resource(ResourceKind::Mods)
+    } else {
+        anyhow::bail!("Could not identify the CurseForge resource {}", version.archive.file_name);
+    };
+    let metadata = matches!(kind, ImportKind::Resource(_))
+        .then(|| Box::new(linked_resource_metadata(project, version)));
+    Ok(ResourceImport { kind, filename, source: FileSource::Download(file), metadata })
+}
+
+fn linked_resource_metadata(project: FlameSearchItem, version: FlameVersion) -> PwTomlMetadata {
+    let version = super::resource_browser::UnifiedVersion::from_curseforge(version);
+    let (hash_format, hash) = if let Some(sha1) = version.sha1 {
+        ("sha1", sha1)
+    } else {
+        ("md5", version.md5.unwrap_or_default())
+    };
+    let slug = if !project.slug.is_empty()
+        && project.slug.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        project.slug
+    } else {
+        format!("curseforge-{}", project.id)
+    };
+    PwTomlMetadata {
+        slug,
+        name: project.name,
+        filename: version.filename,
+        side: "both".into(),
+        loaders: version.loaders,
+        mc_versions: version.game_versions,
+        release_type: version.version_type,
+        version_number: version.version_number,
+        dependencies: version.dependencies.into_iter().filter_map(|dependency| {
+            Some(PwTomlDependency {
+                addon_id: dependency.project_id?,
+                dep_type: dependency.dep_type,
+                version: dependency.version_id.unwrap_or_default(),
+            })
+        }).collect(),
+        lock_update: false,
+        download_mode: "url".into(),
+        download_url: version.download_url.unwrap_or_default(),
+        hash_format: hash_format.to_owned(),
+        hash,
+        provider: "curseforge".into(),
+        project_id: version.project_id,
+        version_id: version.id,
+    }
+}
+
 fn prepare_archive(
     source: &std::path::Path,
     root: PathBuf,
@@ -2199,6 +2279,50 @@ fn prepare_archive(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn curseforge_resource_install_records_download_and_project_metadata() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let file = temporary.path().join("download");
+        let mut zip = zip::ZipWriter::new(File::create(&file)?);
+        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+        zip.write_all(br#"{"id":"linkedmod"}"#)?;
+        zip.finish()?;
+        let project: FlameSearchItem = serde_json::from_value(serde_json::json!({
+            "id": 125, "classId": 6, "name": "Linked Mod", "slug": "linked-mod"
+        }))?;
+        let version = FlameVersion {
+            id: 400,
+            name: "1.2.3".into(),
+            date_published: String::new(),
+            game_versions: vec!["1.21.1".into()],
+            loaders: vec!["fabric".into()],
+            release_type: 1,
+            dependencies: Vec::new(),
+            archive: FlameResolvedFile {
+                project_id: 125, project_class_id: Some(6), file_id: 400,
+                file_name: "Linked Mod 1.2.3.jar".into(), target_folder: "mods".into(),
+                size: std::fs::metadata(&file)?.len(),
+                sha1: Some("42".repeat(20)), md5: None,
+                download_url: Some("https://edge.forgecdn.net/files/fixture.jar".into()),
+                browser_download_url: None,
+            },
+        };
+        let resource = prepare_linked_resource(project, version, File::open(&file)?)?;
+        let store = Store::new(temporary.path().join("data"))?;
+        let instance = store.create("Receiver", "", "1.21.1", "default")?;
+        let installed = resource.install(&store, &instance, &TaskProgress::noop())?;
+        assert_eq!(std::fs::read(installed)?, std::fs::read(file)?);
+        let metadata = instance.game_dir().join("mods/.index/linked-mod.pw.toml");
+        let raw = std::fs::read_to_string(metadata)?;
+        let parsed = crate::instances::resources::parse_pw_toml("linked-mod", &raw);
+        assert_eq!(parsed.provider, "curseforge");
+        assert_eq!(parsed.project_id, "125");
+        assert_eq!(parsed.version_id, "400");
+        assert_eq!(parsed.loaders, ["fabric"]);
+        assert_eq!(parsed.hash, "42".repeat(20));
+        Ok(())
+    }
 
     #[test]
     fn import_dispatches_technic_zip_by_content() -> Result<()> {

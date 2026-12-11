@@ -285,8 +285,31 @@ pub(crate) fn download_remote_with_url_filter_and_progress(
     cancelled: &AtomicBool,
     allow_url: fn(&Url) -> bool,
     progress: Option<&Arc<TaskProgress>>,
-    mut on_progress: impl FnMut(u64, u64),
+    on_progress: impl FnMut(u64, u64),
 ) -> Result<NamedTempFile> {
+    download_archive(url, cancelled, allow_url, progress, on_progress).map(|download| download.file)
+}
+
+pub(crate) struct DownloadedArchive {
+    pub file: NamedTempFile,
+    pub filename: OsString,
+}
+
+pub(crate) fn download_named_remote_with_progress(
+    url: &Url,
+    cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<DownloadedArchive> {
+    download_archive(url, cancelled, is_http_url, progress, |_, _| {})
+}
+
+fn download_archive(
+    url: &Url,
+    cancelled: &AtomicBool,
+    allow_url: fn(&Url) -> bool,
+    progress: Option<&Arc<TaskProgress>>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<DownloadedArchive> {
     let check_cancelled = || {
         ensure!(
             !cancelled.load(Ordering::Relaxed) && !progress.is_some_and(|p| p.is_cancelled()),
@@ -302,7 +325,7 @@ pub(crate) fn download_remote_with_url_filter_and_progress(
             truncate_url_human_friendly(url, 80, false)
         ))
     });
-    let result = (|| -> Result<NamedTempFile> {
+    let result = (|| -> Result<DownloadedArchive> {
         let client = http::download_client_builder()?
             .referer(false)
             .redirect(redirect::Policy::custom(move |attempt| {
@@ -323,6 +346,12 @@ pub(crate) fn download_remote_with_url_filter_and_progress(
         ensure!(
             status.is_success() && status != StatusCode::PARTIAL_CONTENT,
             "Archive server returned HTTP {status}"
+        );
+        let filename = archive_filename(
+            response.headers().get(reqwest::header::CONTENT_DISPOSITION)
+                .and_then(|value| value.to_str().ok()),
+            response.url(),
+            url,
         );
         const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
         let expected_size = response.content_length();
@@ -359,7 +388,7 @@ pub(crate) fn download_remote_with_url_filter_and_progress(
             .as_file_mut()
             .rewind()
             .context("Rewind the temporary archive")?;
-        Ok(archive)
+        Ok(DownloadedArchive { file: archive, filename })
     })();
     match (step, &result) {
         (Some(step), Ok(_)) => step.finish_ok(),
@@ -367,6 +396,38 @@ pub(crate) fn download_remote_with_url_filter_and_progress(
         (None, _) => {}
     }
     result
+}
+
+fn archive_filename(disposition: Option<&str>, response: &Url, original: &Url) -> OsString {
+    let valid = |candidate: String| {
+        let name = OsString::from(candidate);
+        (crate::instances::resource_import::validate_filename(&name).is_ok()
+            && Path::new(&name).extension().is_some()).then_some(name)
+    };
+    if let Some(disposition) = disposition {
+        let mut ordinary = None;
+        for parameter in disposition.split(';').skip(1) {
+            let Some((key, value)) = parameter.trim().split_once('=') else { continue };
+            let value = value.trim();
+            if key.eq_ignore_ascii_case("filename*") {
+                let mut parts = value.splitn(3, '\'');
+                if parts.next().is_some_and(|charset| charset.eq_ignore_ascii_case("utf-8"))
+                    && let Some(name) = parts.nth(1).and_then(|part| percent_decode(part).ok()).and_then(valid)
+                {
+                    return name;
+                }
+            } else if key.eq_ignore_ascii_case("filename") {
+                ordinary = valid(value.trim_matches('"').to_owned());
+            }
+        }
+        if let Some(ordinary) = ordinary {
+            return ordinary;
+        }
+    }
+    [response, original].into_iter().find_map(|url| {
+        let segment = url.path_segments()?.next_back()?;
+        valid(percent_decode(segment).ok()?)
+    }).unwrap_or_else(|| OsString::from("download.zip"))
 }
 
 fn may_follow_redirect(previous: &[Url], next: &Url) -> bool {
@@ -680,6 +741,20 @@ mod tests {
             "expected speed/ETA telemetry in details, got {:?}",
             snap.details
         );
+        Ok(())
+    }
+    #[test]
+    fn remote_resource_uses_download_filename_and_rejects_path_traversal() -> Result<()> {
+        let (base, requests) = http_fixture(vec![
+            "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"fallback.zip\"; filename*=UTF-8''Example%20Mod.jar\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfile",
+            "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"../target.jar\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfile",
+        ]);
+        let cancel = AtomicBool::new(false);
+        let named = download_named_remote_with_progress(&base.join("download")?, &cancel, None)?;
+        let rejected = download_named_remote_with_progress(&base.join("correct.zip")?, &cancel, None)?;
+        assert_eq!(named.filename, "Example Mod.jar");
+        assert_eq!(rejected.filename, "correct.zip");
+        assert_eq!(requests.join().unwrap().len(), 2);
         Ok(())
     }
 }

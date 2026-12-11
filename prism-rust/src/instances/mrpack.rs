@@ -241,44 +241,47 @@ impl Store {
         let mut unindexed = BTreeSet::new();
         let mut installed_indexes = BTreeMap::new();
         let mut installed_references = BTreeMap::new();
-        for (idx, (name, relative)) in files.into_iter().enumerate() {
-            check_cancelled_with_progress(options.cancelled, progress)?;
-            let mut file = open_export_file(&game, &relative)?;
-            let fingerprint = if is_export_resource(&name)
-                && (options.lookup_unindexed || !references.is_empty())
-            {
-                let fingerprint = fingerprint_export_file(
-                    &mut file, &name, options.cancelled, progress,
-                )?;
-                if options.lookup_unindexed {
-                    if let Some(parent) = relative.parent() {
-                        let metadata = installed_indexes.entry(parent.to_owned())
-                            .or_insert_with(|| installed_resource_index(&game.join(parent)));
-                        if let Some(filename) = relative.file_name().and_then(|name| name.to_str()) {
-                            let enabled = filename.strip_suffix(".disabled").unwrap_or(filename);
-                            if let Some(reference) = metadata.get(&enabled.to_ascii_lowercase())
-                                .and_then(|metadata| installed_export_reference(metadata, &fingerprint))
-                            {
-                                installed_references.insert(relative.clone(), reference);
-                            }
+        let files: Vec<_> = files.into_iter().collect();
+        let hash_resources = options.lookup_unindexed || !references.is_empty();
+        let cancelled = options.cancelled;
+        let fingerprints = crate::system::task_batch::map(&files, crate::system::task_batch::limit(),
+            |(name, relative)| {
+                check_cancelled_with_progress(cancelled, progress)?;
+                let mut file = open_export_file(&game, relative)?;
+                if hash_resources && is_export_resource(name) {
+                    fingerprint_export_file(&mut file, name, cancelled, progress).map(Some)
+                } else {
+                    Ok(None)
+                }
+            }, |scanned| {
+                if let Some(p) = progress
+                    && hash_throttle.should_emit_done(scanned as u64, total as u64, false)
+                {
+                    p.set_progress(scanned as u64, Some(total as u64));
+                    p.set_details(format!("{scanned} out of {total} complete"));
+                }
+            },
+        )?;
+        for ((name, relative), fingerprint) in files.into_iter().zip(fingerprints) {
+            check_cancelled_with_progress(cancelled, progress)?;
+            if let Some(fingerprint) = &fingerprint && options.lookup_unindexed {
+                if let Some(parent) = relative.parent() {
+                    let metadata = installed_indexes.entry(parent.to_owned())
+                        .or_insert_with(|| installed_resource_index(&game.join(parent)));
+                    if let Some(filename) = relative.file_name().and_then(|name| name.to_str()) {
+                        let enabled = filename.strip_suffix(".disabled").unwrap_or(filename);
+                        if let Some(reference) = metadata.get(&enabled.to_ascii_lowercase())
+                            .and_then(|metadata| installed_export_reference(metadata, fingerprint))
+                        {
+                            installed_references.insert(relative.clone(), reference);
                         }
                     }
-                    if !installed_references.contains_key(&relative) && !references.contains_key(&fingerprint.sha512) {
-                        unindexed.insert(fingerprint.sha512.clone());
-                    }
                 }
-                Some(fingerprint)
-            } else {
-                None
-            };
-            scanned_files.push((name, relative, fingerprint));
-            let scanned = idx + 1;
-            if let Some(p) = progress
-                && hash_throttle.should_emit_done(scanned as u64, total as u64, false)
-            {
-                p.set_progress(scanned as u64, Some(total as u64));
-                p.set_details(format!("{scanned} out of {total} complete"));
+                if !installed_references.contains_key(&relative) && !references.contains_key(&fingerprint.sha512) {
+                    unindexed.insert(fingerprint.sha512.clone());
+                }
             }
+            scanned_files.push((name, relative, fingerprint));
         }
 
         let mut provider_references = BTreeMap::new();
@@ -1581,7 +1584,7 @@ fn download_mrpack_item_to_stage(
         match attempt {
             Ok(file) => return Ok(file),
             Err(err) => {
-                if err.is_cancelled || is_cancelled() {
+                if err.is_cancelled || err.permanent_local_failure || is_cancelled() {
                     return Err(err);
                 }
                 errors.push(err);
@@ -1619,6 +1622,7 @@ fn download_mrpack_item_to_stage(
         retry_after_secs,
         is_network_offline,
         is_cancelled: false,
+        permanent_local_failure: false,
     })
 }
 
@@ -2518,12 +2522,15 @@ mod tests {
         assert_eq!(snap_a.current, 2);
         assert_eq!(snap_a.total, Some(2));
         assert_eq!(snap_a.details, "2 out of 2 complete");
-        assert_eq!(snap_a.steps.len(), 2);
+        assert_eq!(snap_a.steps.len(), 3);
+        let group = &snap_a.steps[0];
+        assert_eq!(group.state, TaskStepState::Succeeded);
         assert!(
-            snap_a
-                .steps
+            snap_a.steps[1..]
                 .iter()
-                .all(|s| s.state == TaskStepState::Succeeded && s.status.starts_with("Requesting http://"))
+                .all(|s| s.parent_uid == Some(group.uid)
+                    && s.state == TaskStepState::Succeeded
+                    && s.status.starts_with("Requesting http://"))
         );
         assert!(
             seen_statuses

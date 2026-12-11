@@ -22,6 +22,7 @@ pub(in crate::ui) struct ProgressDialogUiState {
     pub(in crate::ui) abort_button_id: Option<Id>,
     pub(in crate::ui) retry_selection: BTreeSet<usize>,
     pub(in crate::ui) retry_anchor: Option<usize>,
+    retry_prompt_id: Option<u64>,
     pub(in crate::ui) modal_size: Option<Vec2>,
     last_base_height: Option<f32>,
     native_theme: Option<egui::SystemTheme>,
@@ -36,6 +37,7 @@ impl ProgressDialogUiState {
             abort_button_id: None,
             retry_selection: BTreeSet::new(),
             retry_anchor: None,
+            retry_prompt_id: None,
             modal_size: None,
             last_base_height: None,
             native_theme: None,
@@ -57,6 +59,7 @@ pub(in crate::ui) fn show_progress_dialog(
     if snap.retry_prompt.is_none() {
         state.retry_selection.clear();
         state.retry_anchor = None;
+        state.retry_prompt_id = None;
     }
     if !snap.finished {
         ctx.request_repaint_after(Duration::from_millis(100));
@@ -557,7 +560,11 @@ fn render_subtask_row(
     animate: bool,
 ) {
     ui.push_id(step.uid, |ui| {
-        Frame::new().inner_margin(Margin::same(9)).show(ui, |ui| {
+        let mut margin = Margin::same(9);
+        if step.parent_uid.is_some() {
+            margin.left += 14;
+        }
+        Frame::new().inner_margin(margin).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width();
             StatusRow::new(ctx, &step.status, &step.details, 11.0, theme.active.text, width, 13.0)
@@ -605,6 +612,10 @@ fn show_network_job_failed_modal(
     state: &mut ProgressDialogUiState,
     prompt: &RetryDialogState,
 ) {
+    if state.retry_prompt_id.replace(prompt.id) != Some(prompt.id) {
+        state.retry_selection.clear();
+        state.retry_anchor = None;
+    }
     let len = prompt.failed_requests.len();
     state.retry_selection.retain(|&idx| idx < len);
     if state.retry_anchor.is_some_and(|a| a >= len) {
@@ -929,7 +940,7 @@ fn show_network_job_failed_modal(
     if let Some(resolved) = decision {
         state.retry_selection.clear();
         state.retry_anchor = None;
-        state.progress.resolve_retry(resolved);
+        state.progress.resolve_retry_prompt(prompt.id, resolved);
     }
 }
 
@@ -1151,6 +1162,7 @@ mod tests {
             steps: vec![
                 TaskStepSnapshot {
                     uid: 1,
+                    parent_uid: None,
                     status: "Done step".to_owned(),
                     details: String::new(),
                     current: 100,
@@ -1159,6 +1171,7 @@ mod tests {
                 },
                 TaskStepSnapshot {
                     uid: 2,
+                    parent_uid: None,
                     status: "Failed step".to_owned(),
                     details: String::new(),
                     current: 10,
@@ -1167,6 +1180,7 @@ mod tests {
                 },
                 TaskStepSnapshot {
                     uid: 3,
+                    parent_uid: None,
                     status: "Running step".to_owned(),
                     details: "512.00 KiB / 1.00 MiB\n256.00 KiB /s ( 2 s)".to_owned(),
                     current: 512,
@@ -1175,6 +1189,7 @@ mod tests {
                 },
                 TaskStepSnapshot {
                     uid: 4,
+                    parent_uid: None,
                     status: "Waiting step".to_owned(),
                     details: String::new(),
                     current: 0,

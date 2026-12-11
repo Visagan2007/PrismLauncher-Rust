@@ -1,7 +1,11 @@
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
+
+mod startup;
+pub(crate) use startup::ProfilerPrompt;
+pub(super) use startup::StartupGate;
 
 #[derive(Debug)]
 pub(crate) enum Profiler {
@@ -32,6 +36,7 @@ impl Profiler {
                     "jpenable"
                 });
                 ensure!(program.is_file(), "Could not find {}.", program.display());
+                ensure!(port != 0, "Set a nonzero JProfiler port in External Tools.");
                 Self::JProfilerAttach { program, port }
             }
             "jvisualvm" => {
@@ -64,9 +69,14 @@ impl Profiler {
         }))
     }
 
-    pub(super) fn start(&self, pid: u32) -> Result<String> {
+    fn start(&self, pid: u32) -> Result<StartedProfiler> {
         let mut command = match self {
-            Self::Generic => return Ok(format!("Started process: {pid}")),
+            Self::Generic => {
+                return Ok(StartedProfiler {
+                    message: format!("Started process: {pid}"),
+                    process: None,
+                });
+            }
             Self::JProfilerAttach { program, port } => {
                 let mut command = Command::new(program);
                 command.args(["-d", &pid.to_string(), "--gui", "-p", &port.to_string()]);
@@ -78,7 +88,7 @@ impl Profiler {
                 command
             }
         };
-        let mut process = command
+        let process = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -86,13 +96,50 @@ impl Profiler {
             .with_context(|| {
                 format!("Start profiler {}", command.get_program().to_string_lossy())
             })?;
-        std::thread::spawn(move || {
-            let _ = process.wait();
-        });
-        Ok(match self {
-            Self::JProfilerAttach { port, .. } => format!("Listening on port: {port}"),
-            _ => "VisualVM started".to_owned(),
+        Ok(StartedProfiler {
+            process: Some(process),
+            message: match self {
+                Self::JProfilerAttach { port, .. } => format!("Listening on port: {port}"),
+                _ => "VisualVM started".to_owned(),
+            },
         })
+    }
+}
+
+struct StartedProfiler {
+    process: Option<Child>,
+    message: String,
+}
+
+impl StartedProfiler {
+    fn check_startup(&mut self) -> Result<()> {
+        if let Some(process) = &mut self.process
+            && let Some(status) = process.try_wait().context("Check profiler startup")?
+        {
+            self.process = None;
+            ensure!(
+                status.success(),
+                "The profiler exited during startup with {status}"
+            );
+        }
+        Ok(())
+    }
+
+    fn detach(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            std::thread::spawn(move || {
+                let _ = process.wait();
+            });
+        }
+    }
+}
+
+impl Drop for StartedProfiler {
+    fn drop(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
     }
 }
 
@@ -104,7 +151,7 @@ mod tests {
     fn checks_profiler_availability_and_exposes_the_profiled_pid() -> Result<()> {
         assert!(Profiler::configured("", "", 42042, "")?.is_none());
         let generic = Profiler::configured("generic", "", 42042, "")?.unwrap();
-        assert_eq!(generic.start(17)?, "Started process: 17");
+        assert_eq!(generic.start(17)?.message, "Started process: 17");
         assert!(Profiler::configured("jprofiler", "", 42042, "").is_err());
         let fixture = tempfile::tempdir()?;
         let visual_vm = fixture.path().join("visualvm.exe");

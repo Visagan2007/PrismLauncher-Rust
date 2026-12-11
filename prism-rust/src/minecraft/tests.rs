@@ -1814,6 +1814,26 @@ fn java_compatibility_supports_multiple_majors_pinned_paths_and_autodownload_wit
 }
 
 #[test]
+fn platform_jvm_workarounds_follow_traits_and_lwjgl_generation() {
+    use super::launch::apply_platform_jvm_args;
+    let platform = |name| super::models::Platform { name, arch: "x86_64".into(), version: String::new() };
+    let mut jvm = Vec::new();
+    let traits = ["FirstThreadOnMacOS".into()];
+    apply_platform_jvm_args(&platform("osx"), &traits, false, || panic!("xrandr is Linux-only"), &mut jvm);
+    apply_platform_jvm_args(&platform("osx"), &traits, false, || false, &mut jvm);
+    assert_eq!(jvm, ["-XstartOnFirstThread"]);
+    jvm.clear();
+    apply_platform_jvm_args(&platform("windows"), &[], false, || false, &mut jvm);
+    assert_eq!(jvm, ["-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump"]);
+    jvm.clear();
+    apply_platform_jvm_args(&platform("linux"), &[], false, || panic!("LWJGL3 does not require xrandr"), &mut jvm);
+    apply_platform_jvm_args(&platform("linux"), &[], true, || true, &mut jvm);
+    assert!(jvm.is_empty());
+    apply_platform_jvm_args(&platform("linux"), &[], true, || false, &mut jvm);
+    assert_eq!(jvm, ["-DLWJGL_DISABLE_XRANDR=true"]);
+}
+
+#[test]
 fn detects_pre_1_6_applets_and_parses_liteloader_and_patch_overrides() -> Result<()> {
     let make_details = |id: &str, asset_id: &str, mc_args: Option<&str>| {
         super::models::VersionDetails {

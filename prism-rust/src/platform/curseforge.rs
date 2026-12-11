@@ -853,6 +853,16 @@ impl CurseForgeClient {
                 "The CurseForge link belongs to a different resource category"
             );
         }
+        self.linked_file_metadata(project_id, file_id)?.resolve(&project)
+    }
+
+    pub(crate) fn linked_version(&self, project_id: u32, file_id: u32) -> Result<(FlameSearchItem, FlameVersion)> {
+        let project = self.project(project_id)?;
+        let version = self.linked_file_metadata(project_id, file_id)?.version(&project)?;
+        Ok((project, version))
+    }
+
+    fn linked_file_metadata(&self, project_id: u32, file_id: u32) -> Result<FlameFileMetadata> {
         let response: DataResponse<FlameFileMetadata> = self.request(
             self.client.get(format!(
                 "{}/mods/{project_id}/files/{file_id}",
@@ -864,7 +874,7 @@ impl CurseForgeClient {
             response.data.id == file_id,
             "CurseForge returned a different file than requested"
         );
-        response.data.resolve(&project)
+        Ok(response.data)
     }
 
     pub fn resolve_pack_files(&self, files: &[FlameFileRef]) -> Result<Vec<FlameResolvedFile>> {
@@ -1647,6 +1657,32 @@ mod tests {
         );
         assert_eq!(requests[6].url.path(), "/v1/categories");
         assert_eq!(requests[6].url.query(), Some("gameId=432&classId=4471"));
+        Ok(())
+    }
+
+    #[test]
+    fn linked_resource_versions_keep_file_identity_and_distributor_permissions() -> Result<()> {
+        let file = json!({
+            "id": 9, "modId": 7, "displayName": "Linked resource", "fileName": "example.jar",
+            "fileLength": 10, "downloadUrl": "https://edge.forgecdn.net/files/example.jar",
+            "gameVersions": ["1.21.1", "Fabric"], "releaseType": 1,
+        });
+        let (client, requests) = mock_api(vec![
+            ("200 OK", "", json!({"data":{"id":7,"name":"Example","classId":6,"allowModDistribution":true}})),
+            ("200 OK", "", json!({"data": file.clone()})),
+            ("200 OK", "", json!({"data":{"id":7,"name":"Example","classId":6,"allowModDistribution":false}})),
+            ("200 OK", "", json!({"data":file})),
+        ]);
+        let (project, allowed) = client.linked_version(7, 9)?;
+        assert_eq!(project.class_id, Some(MOD_CLASS_ID));
+        assert_eq!(allowed.archive.file_name, "example.jar");
+        assert!(allowed.archive.download_url.is_some());
+        assert_eq!(allowed.loaders, ["fabric"]);
+        let (_, blocked) = client.linked_version(7, 9)?;
+        assert!(blocked.archive.download_url.is_none());
+        let requests = requests.join().unwrap();
+        assert_eq!(requests[0].url.path(), "/v1/mods/7");
+        assert_eq!(requests[1].url.path(), "/v1/mods/7/files/9");
         Ok(())
     }
 

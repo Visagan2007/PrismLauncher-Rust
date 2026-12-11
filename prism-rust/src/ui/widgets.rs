@@ -54,6 +54,8 @@ pub(super) fn toolbar_drag_handle(
     } else {
         egui::CursorIcon::Grab
     };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, resp.enabled(), "Toolbar options"));
+    super::accessibility::paint_focus(ui, &resp);
     resp.on_hover_cursor(cursor).on_hover_text("Drag to move toolbar")
 }
 
@@ -555,10 +557,16 @@ pub(super) fn instance_group_header(
     if text.right() + 8.0 < rect.right() {
         painter.hline(text.right() + 8.0..=rect.right(), center.y + 1.0, Stroke::new(1.0_f32, color.gamma_multiply_u8(32)));
     }
-    if response.has_focus() {
-        painter.rect_stroke(rect, 0.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
-    }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    super::accessibility::paint_focus(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, response.enabled(), label));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        use egui::accesskit::{Action, Role};
+        node.set_role(Role::DisclosureTriangle);
+        node.set_expanded(!collapsed);
+        if response.enabled() {
+            node.add_action(if collapsed { Action::Expand } else { Action::Collapse });
+        }
+    });
     response
 }
 
@@ -782,6 +790,7 @@ pub(super) fn prism_radio<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, val
 }
 
 pub(super) struct SpinboxSpec<'a> {
+    pub(super) label: &'a str,
     pub(super) range: std::ops::RangeInclusive<u32>,
     pub(super) step: u32,
     pub(super) width: f32,
@@ -793,6 +802,7 @@ pub(super) struct SpinboxSpec<'a> {
 impl Default for SpinboxSpec<'_> {
     fn default() -> Self {
         Self {
+            label: "Value",
             range: 0..=100,
             step: 1,
             width: 80.0,
@@ -805,6 +815,7 @@ impl Default for SpinboxSpec<'_> {
 
 pub(super) fn settings_spinbox(ui: &mut Ui, value: &mut u32, spec: SpinboxSpec<'_>) -> bool {
     let SpinboxSpec {
+        label,
         range,
         step,
         width,
@@ -874,7 +885,9 @@ pub(super) fn settings_spinbox(ui: &mut Ui, value: &mut u32, spec: SpinboxSpec<'
                             drag = drag.suffix(suffix);
                         }
                     }
-                    changed |= ui.add_sized([text_w, 20.0], drag).changed();
+                    let response = ui.add_sized([text_w, 20.0], drag);
+                    ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(label));
+                    changed |= response.changed();
                 });
 
                 let (step_rect, _) = ui.allocate_exact_size(vec2(step_w, 22.0), Sense::hover());
@@ -888,6 +901,8 @@ pub(super) fn settings_spinbox(ui: &mut Ui, value: &mut u32, spec: SpinboxSpec<'
                 );
                 let up_resp = ui.interact(up_rect, ui.make_persistent_id(("spin_up", step_rect.min.x as i32, step_rect.min.y as i32)), Sense::click());
                 let dn_resp = ui.interact(dn_rect, ui.make_persistent_id(("spin_dn", step_rect.min.x as i32, step_rect.min.y as i32)), Sense::click());
+                up_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, up_resp.enabled(), format!("Increase {label}")));
+                dn_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, dn_resp.enabled(), format!("Decrease {label}")));
                 if enabled && up_resp.clicked() {
                     let next = value.saturating_add(step).min(max);
                     if next != *value {
@@ -914,6 +929,8 @@ pub(super) fn settings_spinbox(ui: &mut Ui, value: &mut u32, spec: SpinboxSpec<'
                 p.hline(step_rect.x_range(), step_rect.center().y, border);
                 let up_c = up_rect.center();
                 let dn_c = dn_rect.center();
+                super::accessibility::paint_focus(ui, &up_resp);
+                super::accessibility::paint_focus(ui, &dn_resp);
                 let tri = Stroke::new(1.2_f32, text_color);
                 p.line_segment([up_c + vec2(-3.0, 1.5), up_c + vec2(0.0, -1.5)], tri);
                 p.line_segment([up_c + vec2(0.0, -1.5), up_c + vec2(3.0, 1.5)], tri);
@@ -969,60 +986,68 @@ pub(super) fn settings_tab_bar<T: Copy + PartialEq>(
     let active_bg = theme.active.window;
     let inactive_bg = theme.active.alternate_base;
     let bar_h = 25.0_f32;
-    let (bar_rect, _) = ui.allocate_exact_size(vec2(width, bar_h), Sense::hover());
+    let (bar_rect, bar) = ui.allocate_exact_size(vec2(width, bar_h), Sense::hover());
+    let ctx = ui.ctx().clone();
+    super::accessibility::container(&ctx, bar.id, egui::accesskit::Role::TabList, "Settings tabs");
     let mut x = bar_rect.left();
-    for (tab, label) in tabs {
-        let selected = *current == *tab;
-        let galley = ui.painter().layout_no_wrap(
-            (*label).to_owned(),
-            FontId::proportional(12.5),
-            if selected {
-                ui.visuals().strong_text_color()
+    ctx.with_accessibility_parent(bar.id, || {
+        for (tab, label) in tabs {
+            let selected = *current == *tab;
+            let galley = ui.painter().layout_no_wrap(
+                (*label).to_owned(),
+                FontId::proportional(12.5),
+                if selected {
+                    ui.visuals().strong_text_color()
+                } else {
+                    ui.visuals().text_color()
+                },
+            );
+            let tab_w = galley.size().x + 18.0;
+            let top_offset = if selected { 0.0 } else { 2.0 };
+            let tab_rect = egui::Rect::from_min_max(
+                pos2(x, bar_rect.top() + top_offset),
+                pos2(x + tab_w, bar_rect.bottom()),
+            );
+            let tab_hit = tab_rect.intersect(bar_rect);
+            let resp = if tab_hit.is_positive() {
+                Some(ui.interact(tab_hit, ui.make_persistent_id(("tab", *label)), Sense::click()))
             } else {
-                ui.visuals().text_color()
-            },
-        );
-        let tab_w = galley.size().x + 18.0;
-        let top_offset = if selected { 0.0 } else { 2.0 };
-        let tab_rect = egui::Rect::from_min_max(
-            pos2(x, bar_rect.top() + top_offset),
-            pos2(x + tab_w, bar_rect.bottom()),
-        );
-        let tab_hit = tab_rect.intersect(bar_rect);
-        let resp = if tab_hit.is_positive() {
-            Some(ui.interact(tab_hit, ui.make_persistent_id(("tab", *label)), Sense::click()))
-        } else {
-            None
-        };
-        if resp.as_ref().is_some_and(egui::Response::clicked) {
-            *current = *tab;
-        }
-        let bg = if selected {
-            active_bg
-        } else if resp.as_ref().is_some_and(egui::Response::hovered) {
-            ui.visuals().widgets.hovered.bg_fill
-        } else {
-            inactive_bg
-        };
-        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(bar_rect));
-        p.rect_filled(tab_rect, 0.0, bg);
-        p.hline(tab_rect.x_range(), tab_rect.top(), border);
-        p.vline(tab_rect.left(), tab_rect.y_range(), border);
-        p.vline(tab_rect.right(), tab_rect.y_range(), border);
-        if !selected {
-            p.hline(tab_rect.x_range(), bar_rect.bottom(), border);
-        }
-        p.galley(
-            pos2(tab_rect.center().x - galley.size().x * 0.5, tab_rect.center().y - galley.size().y * 0.5),
-            galley,
-            if selected {
-                ui.visuals().strong_text_color()
+                None
+            };
+            if resp.as_ref().is_some_and(egui::Response::clicked) {
+                *current = *tab;
+            }
+            let bg = if selected {
+                active_bg
+            } else if resp.as_ref().is_some_and(egui::Response::hovered) {
+                ui.visuals().widgets.hovered.bg_fill
             } else {
-                ui.visuals().text_color()
-            },
-        );
-        x += tab_w;
-    }
+                inactive_bg
+            };
+            let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(bar_rect));
+            p.rect_filled(tab_rect, 0.0, bg);
+            p.hline(tab_rect.x_range(), tab_rect.top(), border);
+            p.vline(tab_rect.left(), tab_rect.y_range(), border);
+            p.vline(tab_rect.right(), tab_rect.y_range(), border);
+            if !selected {
+                p.hline(tab_rect.x_range(), bar_rect.bottom(), border);
+            }
+            p.galley(
+                pos2(tab_rect.center().x - galley.size().x * 0.5, tab_rect.center().y - galley.size().y * 0.5),
+                galley,
+                if selected {
+                    ui.visuals().strong_text_color()
+                } else {
+                    ui.visuals().text_color()
+                },
+            );
+            if let Some(response) = resp {
+                super::accessibility::selectable(&response, egui::accesskit::Role::Tab, label, selected);
+                super::accessibility::paint_focus(ui, &response);
+            }
+            x += tab_w;
+        }
+    });
     if x < bar_rect.right() {
         ui.painter().hline(x..=bar_rect.right(), bar_rect.bottom(), border);
     }
@@ -1372,6 +1397,11 @@ pub(super) fn toolbar_menu(ui: &mut Ui, id: &'static str, button: &Response, con
     if button.clicked() {
         ui.memory_mut(|memory| memory.toggle_popup(popup_id));
     }
+    let expanded = ui.memory(|memory| memory.is_popup_open(popup_id));
+    ui.ctx().accesskit_node_builder(button.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(expanded);
+    });
     popup_menu_below_widget(
         ui,
         popup_id,
@@ -1379,6 +1409,40 @@ pub(super) fn toolbar_menu(ui: &mut Ui, id: &'static str, button: &Response, con
         egui::PopupCloseBehavior::CloseOnClick,
         contents,
     );
+}
+
+pub(super) fn instance_context_menu_requested(response: &Response) -> bool {
+    response.enabled() && (
+        super::accessibility::has_action(response, egui::accesskit::Action::ShowContextMenu)
+        || (response.has_focus() && response.ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)))
+    )
+}
+
+pub(super) fn instance_context_menu(ui: &mut Ui, response: &Response, invoke: bool, add_contents: impl FnOnce(&mut Ui)) {
+    use egui::accesskit::{Action, HasPopup};
+    let popup = response.id.with("keyboard_context_menu");
+    if invoke {
+        ui.memory_mut(|memory| memory.open_popup(popup));
+        response.request_focus();
+    }
+    if response.enabled() && ui.memory(|memory| memory.is_popup_open(popup)) {
+        popup_menu_below_widget(ui, popup, response, egui::PopupCloseBehavior::CloseOnClick, add_contents);
+        if !ui.memory(|memory| memory.is_popup_open(popup)) {
+            response.request_focus();
+        }
+    } else {
+        response.context_menu(add_contents);
+    }
+    let expanded = response.context_menu_opened() || ui.memory(|memory| memory.is_popup_open(popup));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_has_popup(HasPopup::Menu);
+        if response.enabled() {
+            node.add_action(Action::ShowContextMenu);
+        }
+        if node.role() != egui::accesskit::Role::DisclosureTriangle {
+            node.set_expanded(expanded);
+        }
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1625,6 +1689,7 @@ fn icon_button_impl_with_override(
         painter.rect_filled(rect, 3.0, visuals.bg_fill);
     }
     let enabled = ui.is_enabled();
+    super::accessibility::paint_focus(ui, &response);
     let mut label_x = rect.left() + icon_inset;
     if let Some(tex_id) = icon_override {
         let icon_x = if label.is_empty() {

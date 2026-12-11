@@ -87,7 +87,7 @@ pub(crate) fn discover_java_runtimes(
             collect_executables(&directory, &mut candidates);
         }
     }
-    verify_candidates(candidates, cancelled, query_runtime)
+    verify_candidates(candidates, cancelled, crate::system::task_batch::limit(), query_runtime)
 }
 
 fn collect_explicit_java_paths(paths: &std::ffi::OsStr, candidates: &mut Vec<PathBuf>, cancelled: &AtomicBool) {
@@ -306,9 +306,10 @@ fn collect_executables(directory: &Path, candidates: &mut Vec<PathBuf>) {
 fn verify_candidates(
     candidates: Vec<PathBuf>,
     cancelled: &AtomicBool,
-    mut query: impl FnMut(&Path, &AtomicBool) -> Result<JavaRuntime>,
+    workers: usize,
+    query: impl Fn(&Path, &AtomicBool) -> Result<JavaRuntime> + Sync,
 ) -> Vec<JavaRuntime> {
-    let mut runtimes = Vec::new();
+    let mut unique = Vec::new();
     let mut seen = HashSet::new();
     for path in candidates {
         if cancelled.load(Ordering::Relaxed) {
@@ -323,15 +324,19 @@ fn verify_candidates(
             .unwrap_or_else(|_| path.clone());
         #[cfg(not(windows))]
         let key = path.clone();
-        if path.is_file()
-            && seen.insert(key)
-            && let Ok(runtime) = query(&path, cancelled)
-        {
-            runtimes.push(runtime);
+        if path.is_file() && seen.insert(key) {
+            unique.push(path);
         }
     }
+    let runtimes = crate::system::task_batch::map(&unique, workers, |path| {
+        Ok((!cancelled.load(Ordering::Relaxed)).then(|| query(path, cancelled).ok()).flatten())
+    }, |_| {}).unwrap_or_else(|error| {
+        log::error!("Java discovery batch failed: {error:#}");
+        Vec::new()
+    });
     let mut keyed: Vec<_> = runtimes
         .into_iter()
+        .flatten()
         .map(|runtime| {
             let parsed = JavaVersion::parse(&runtime.version);
             (parsed, runtime)
@@ -1002,12 +1007,12 @@ mod tests {
         assert_eq!(candidates.len(), 3);
         // The same executable may also be found by JAVA_HOME or PATH.
         candidates.push(legacy.clone());
-        let mut checked = 0;
-        let runtimes = verify_candidates(candidates, &cancelled, |path, cancelled| {
-            checked += 1;
+        let checked = std::sync::atomic::AtomicUsize::new(0);
+        let runtimes = verify_candidates(candidates, &cancelled, 3, |path, cancelled| {
+            checked.fetch_add(1, Ordering::Relaxed);
             fixture_runtime(path, cancelled)
         });
-        assert_eq!(checked, 3);
+        assert_eq!(checked.load(Ordering::Relaxed), 3);
         assert_eq!(runtimes.len(), 2);
         assert_eq!(runtimes[0].path, modern.canonicalize()?);
         assert_eq!(runtimes[0].major_version, 21);
@@ -1028,7 +1033,7 @@ mod tests {
         assert_eq!(candidates, [bundle.clone()]);
         let paths = env::join_paths([root.path().join("User Java"), explicit.clone()])?;
         collect_explicit_java_paths(&paths, &mut candidates, &cancelled);
-        let runtimes = verify_candidates(candidates, &cancelled, fixture_runtime);
+        let runtimes = verify_candidates(candidates, &cancelled, 2, fixture_runtime);
         assert_eq!(runtimes.len(), 2);
         assert_eq!(runtimes[0].path, bundle.canonicalize()?);
         assert_eq!(runtimes[1].path, explicit.canonicalize()?);
@@ -1044,7 +1049,7 @@ mod tests {
         fs::write(&graphical, "21.0.5")?;
         let mut candidates = Vec::new();
         collect_installation(root.path(), &mut candidates);
-        let runtimes = verify_candidates(candidates, &AtomicBool::new(false), fixture_runtime);
+        let runtimes = verify_candidates(candidates, &AtomicBool::new(false), 2, fixture_runtime);
         assert_eq!(runtimes.len(), 1);
         assert_eq!(runtimes[0].path, graphical.canonicalize()?);
         Ok(())
@@ -1059,6 +1064,7 @@ mod tests {
         let runtimes = verify_candidates(
             vec![first.clone(), second],
             &cancelled,
+            1,
             |path, cancelled| {
                 assert_eq!(path, first.canonicalize()?);
                 let result = fixture_runtime(path, cancelled);

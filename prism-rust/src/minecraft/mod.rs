@@ -10,6 +10,10 @@ mod legacy_lwjgl;
 pub(crate) use legacy_applet::run_internal_host;
 mod library_order;
 pub(crate) mod profiler;
+#[cfg(any(target_os = "linux", test))]
+mod linux_performance;
+#[cfg(windows)]
+mod windows_native_path;
 
 pub(crate) fn supports_demo(version: &str) -> bool {
     library_order::compare_versions(version, "1.3.1").is_ge()

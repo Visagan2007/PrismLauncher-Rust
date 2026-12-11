@@ -66,11 +66,13 @@ pub(super) enum MessageContinuation {
     None,
     ResumeAfterSettings,
     DeleteInstance(Instance),
+    PermanentlyDeleteInstance(Instance),
     DeleteGroup(String),
     KillMinecraft,
     OpenAccounts,
     OpenServicesSettings,
     ProceedLaunch(Box<PendingLaunch>),
+    ProfilerLaunch { instance_id: String, prompt: crate::minecraft::profiler::ProfilerPrompt },
     ReauthMsaAndLaunch(Box<(Instance, Option<LaunchTarget>, String)>),
     OfferDemoLaunch(Instance),
     OpenUpdateRelease(String),
@@ -85,6 +87,7 @@ pub(super) struct QueuedMessageDialog {
 
 pub(super) enum Dialog {
     New(Box<NewForm>),
+    ImportResource(Box<super::resource_import::ResourceImportDraft>),
     Settings(SettingPage),
     Edit(Instance, EditPage, NotesDraft),
     Demo(Instance, DemoNameDraft),
@@ -402,6 +405,7 @@ impl Launcher {
         match dialog {
             Dialog::UpdateAvailable(update) => self.render_update_available(ui, update, body_height),
             Dialog::New(form) => self.new_instance(ui, form, body_height),
+            Dialog::ImportResource(form) => self.render_resource_import(ui, form, body_height),
             Dialog::LauncherLogs(draft) => self.render_launcher_logs(ui, draft, body_height),
             Dialog::News { selected, show_articles } => {
                 let mut close = false;
@@ -984,6 +988,7 @@ impl Launcher {
                 false,
             ),
             Dialog::Copy(_) => ("Copy Instance".into(), "copy-instance", true),
+            Dialog::ImportResource(_) => ("Import Resource".into(), "import-resource", true),
             Dialog::Shortcut(..) => ("Create Instance Shortcut".into(), "create-shortcut", true),
             Dialog::Demo(..) => ("Choose Demo Player Name".into(), "demo-name", false),
             Dialog::ChooseOfflineName(..) => {
@@ -1011,6 +1016,7 @@ impl Launcher {
             Dialog::UpdateAvailable(_) => 604.0,
             Dialog::GroupIcon(..) | Dialog::InstanceIcon(..) => 636.0,
             Dialog::Copy(_) => 535.0,
+            Dialog::ImportResource(_) => 535.0,
             Dialog::Shortcut(..) => 410.0,
             Dialog::New(_) => 730.0,
             Dialog::Settings(_) => 640.0,
@@ -1027,6 +1033,7 @@ impl Launcher {
             Dialog::UpdateAvailable(_) => 300.0,
             Dialog::GroupIcon(..) | Dialog::InstanceIcon(..) => 475.0,
             Dialog::Copy(_) => 312.0,
+            Dialog::ImportResource(_) => 340.0,
             Dialog::Shortcut(..) => 290.0,
             Dialog::New(_) => 604.0,
             Dialog::Settings(_) => 610.0,
@@ -1675,22 +1682,40 @@ impl Launcher {
                 }
             }
             MessageContinuation::ResumeAfterSettings => self.resume_after_settings(),
-            MessageContinuation::DeleteInstance(instance) => {
+            MessageContinuation::ProfilerLaunch { instance_id, prompt } => {
+                let current = self.active_launch.as_ref().is_some_and(|launch| {
+                    launch.instance_id == instance_id && launch.started_at.is_none()
+                });
+                let launch = current && result == MessageBoxResult::Triggered("launch")
+                    && self.launcher_cancel.as_ref().is_some_and(|cancelled| !cancelled.load(Ordering::Acquire));
+                if launch && state.checked
+                    && let Some(instance) = self.instances.iter().find(|instance| instance.id == instance_id)
+                    && let Err(error) = self.store.set_instance_profiler(instance, "")
+                {
+                    self.show_error(error.context("Disable the instance profiler"));
+                }
+                if current && !launch && let Some(cancelled) = &self.launcher_cancel {
+                    cancelled.store(true, Ordering::Release);
+                }
+                prompt.resolve(launch);
+            }
+            MessageContinuation::DeleteInstance(instance) => match result {
+                MessageBoxResult::Triggered("yes") => {
+                    self.start_instance_deletion(ctx, instance, crate::instances::DeleteMode::Trash);
+                }
+                MessageBoxResult::Triggered("permanent") => {
+                    let spec = MessageBoxSpec::warning(
+                        "permanently-delete-instance",
+                        "Permanently Delete Instance",
+                        format!("Permanently delete \"{}\" and its registered shortcuts? This cannot be undone.", instance.name),
+                    ).with_buttons([MessageButton::yes(), MessageButton::no()]).with_default("no");
+                    self.open_message_box(spec, MessageContinuation::PermanentlyDeleteInstance(instance));
+                }
+                _ => {}
+            },
+            MessageContinuation::PermanentlyDeleteInstance(instance) => {
                 if result == MessageBoxResult::Triggered("yes") {
-                    match self.store.delete(&instance) {
-                        Ok(()) => {
-                            if self
-                                .preferences
-                                .applied_instance_commands
-                                .remove(&instance.id)
-                                .is_some()
-                            {
-                                self.save_preferences();
-                            }
-                            self.reload();
-                        }
-                        Err(error) => self.show_error(error),
-                    }
+                    self.start_instance_deletion(ctx, instance, crate::instances::DeleteMode::Permanent);
                 }
             }
             MessageContinuation::DeleteGroup(group) => {
@@ -2175,7 +2200,7 @@ impl Launcher {
     ) -> Result<()> {
         let icons = self.configured_folder(&self.preferences.icons_folder, "icons");
         let icon = shortcut_dialog::save_icon(&self.store.root, &icons, &request.icon)?;
-        let id = instance.persisted_uuid().map_or_else(|| instance.id.clone(), |uuid| uuid.simple().to_string());
+        let id = self.store.shortcut_target(instance)?.simple().to_string();
         shortcut::create_with_options(
             path,
             &self.store.root,
@@ -2188,15 +2213,91 @@ impl Launcher {
             },
         )?;
         self.flash = format!("Created shortcut for {}.", instance.name);
-        let spec = MessageBoxSpec::information(
-            "shortcut-created",
-            "Create Shortcut",
-            "Shortcut created successfully!",
-        )
+        let spec = match self.store.register_shortcut(instance, path) {
+            Ok(()) => MessageBoxSpec::information(
+                "shortcut-created",
+                "Create Shortcut",
+                "Shortcut created successfully!",
+            ),
+            Err(error) => MessageBoxSpec::warning(
+                "shortcut-registration",
+                "Shortcut created",
+                format!("The shortcut was saved, but could not be registered for instance deletion.\n{error:#}"),
+            ),
+        }
         .with_buttons([MessageButton::ok()])
         .with_default("ok");
         self.open_message_box(spec, MessageContinuation::None);
         Ok(())
+    }
+
+    fn start_instance_deletion(&mut self, ctx: &Context, instance: Instance, mode: crate::instances::DeleteMode) {
+        if self.is_instance_running(&instance) || self.instance_downloads.contains(&instance.id) {
+            self.request_delete_instance(instance);
+            return;
+        }
+        self.run_instance_trash_task(ctx, "Deleting instance…", false, move |store| {
+            let warnings = store.delete_instance(&instance, mode)?;
+            Ok(InstanceTrashOutcome::Deleted { id: instance.id, warnings })
+        });
+    }
+
+    pub(super) fn run_instance_trash_task(
+        &mut self,
+        ctx: &Context,
+        status: &str,
+        restoring: bool,
+        work: impl FnOnce(Store) -> Result<InstanceTrashOutcome> + Send + 'static,
+    ) {
+        self.begin_active_progress(ctx, "Please wait…", status);
+        let store = self.store.clone();
+        let sender = self.tx.clone();
+        let worker_ctx = ctx.clone();
+        if let Err(error) = std::thread::Builder::new().name("instance-trash".into()).spawn(move || {
+            let result = run_guarded(|| work(store));
+            let _ = sender.send(Event::InstanceTrashFinished { restoring, result });
+            worker_ctx.request_repaint();
+        }) {
+            self.clear_active_progress();
+            self.show_error(error.into());
+        }
+    }
+
+    pub(super) fn receive_instance_trash(&mut self, restoring: bool, result: Result<InstanceTrashOutcome>) {
+        self.clear_active_progress();
+        self.reload();
+        let warning = match result {
+            Ok(InstanceTrashOutcome::Deleted { id, warnings }) => {
+                if self.preferences.applied_instance_commands.remove(&id).is_some() {
+                    self.save_preferences();
+                }
+                (!warnings.is_empty()).then(|| MessageBoxSpec::warning(
+                    "instance-deletion-warnings", "Instance Deletion", warnings.join("\n"),
+                ))
+            }
+            Ok(InstanceTrashOutcome::Restored(restored)) => {
+                let instance = restored.instance;
+                self.select(instance.id);
+                self.flash = format!("Restored {}.", instance.name);
+                (!restored.shortcut_errors.is_empty()).then(|| MessageBoxSpec::warning(
+                    "restore-shortcuts-failed", "Some shortcuts could not be restored", restored.shortcut_errors.join("\n"),
+                ))
+            }
+            Err(error) if restoring && error.to_string() != crate::instances::EMPTY_HISTORY => {
+                Some(MessageBoxSpec::warning(
+                    "restore-failed",
+                    "Failed to undo trashing instance",
+                    "Some instances and shortcuts could not be restored.\nPlease check your trashbin to manually restore them.",
+                ).with_details(format!("{error:#}")))
+            }
+            Err(error) => {
+                self.show_error(error);
+                None
+            }
+        };
+        if let Some(spec) = warning {
+            self.open_message_box(spec.with_buttons([MessageButton::ok()]).with_default("ok"), MessageContinuation::None);
+        }
     }
 
     pub(super) fn choose_group_icon(&mut self, group: &str) {
@@ -2204,6 +2305,33 @@ impl Launcher {
         if let Some(picker) = self.open_icon_picker(&icon) {
             self.dialog = Some(Dialog::GroupIcon(group.to_owned(), picker));
         }
+    }
+
+    pub(super) fn receive_profiler_prompt(&mut self, instance_id: String, prompt: crate::minecraft::profiler::ProfilerPrompt) {
+        let current = self.active_launch.as_ref().is_some_and(|launch| {
+            launch.instance_id == instance_id && launch.started_at.is_none()
+        }) && self.launcher_cancel.as_ref().is_some_and(|cancelled| !cancelled.load(Ordering::Acquire));
+        if !current {
+            prompt.resolve(false);
+            return;
+        }
+        if self.active_launch_progress_instance.as_deref() == Some(&instance_id) {
+            self.clear_active_progress();
+        }
+        if let Some(Dialog::Edit(instance, page, _)) = &self.dialog {
+            self.edit_return = Some((instance.id.clone(), *page));
+        }
+        let spec = MessageBoxSpec::information(
+            "profiler-launch",
+            "Waiting for Profiler",
+            format!("The game is paused while you configure the profiler. Select Launch to start Minecraft.\n\n{}", prompt.message),
+        ).with_checkbox("Disable profiler on next launch")
+            .with_buttons([
+                MessageButton::custom("launch", "Launch", MessageButtonRole::Accept),
+                MessageButton::cancel(),
+            ])
+            .with_default("launch");
+        self.open_message_box(spec, MessageContinuation::ProfilerLaunch { instance_id, prompt });
     }
 
     pub(super) fn open_icon_picker(&mut self, key: &str) -> Option<IconPickerDraft> {

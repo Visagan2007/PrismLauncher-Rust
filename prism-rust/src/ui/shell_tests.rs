@@ -4,6 +4,119 @@ use eframe::App;
 use egui::containers::panel::PanelState;
 
 #[test]
+fn accesskit_exposes_instance_grid_selection_and_context_actions() -> Result<()> {
+    use egui::accesskit::{Action, ActionRequest, Live, Role};
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let first = store.create("First", "Mine", "1.20.1", "default")?;
+    let second = store.create("Second", "Mine", "1.21.1", "default")?;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.select(first.id);
+    let draw = |launcher: &mut Launcher, events: Vec<egui::Event>| {
+        ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(720.0, 500.0))),
+            events,
+            ..Default::default()
+        }, |ctx| {
+            egui::TopBottomPanel::bottom("accessibility_footer").show(ctx, |ui| launcher.footer(ui));
+            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_grid(ui));
+        }).platform_output.accesskit_update.expect("AccessKit tree")
+    };
+    let action = |target, action| egui::Event::AccessKitActionRequest(ActionRequest { action, target, data: None });
+    let initial = draw(&mut launcher, vec![]);
+    let (_, grid) = accessibility_node(&initial, Role::Grid, "Instances")?;
+    assert_eq!(grid.row_count(), Some(1));
+    assert_eq!(grid.column_count(), Some(2));
+    accessibility_node(&initial, Role::RowGroup, "Mine")?;
+    let (group, heading) = accessibility_node(&initial, Role::DisclosureTriangle, "Mine")?;
+    assert_eq!(heading.is_expanded(), Some(true));
+    let (_, first_item) = accessibility_node(&initial, Role::ListItem, "First")?;
+    let (second_id, second_item) = accessibility_node(&initial, Role::ListItem, "Second")?;
+    assert_eq!(first_item.is_selected(), Some(true));
+    assert_eq!(second_item.is_selected(), Some(false));
+    let (_, second_cell) = initial.nodes.iter().find(|(_, node)| {
+        node.role() == Role::Cell && node.children().contains(&second_id)
+    }).context("Second instance has no accessible grid cell")?;
+    assert_eq!(second_cell.row_index(), Some(0));
+    assert_eq!(second_cell.column_index(), Some(1));
+    assert!(initial.nodes.iter().any(|(_, node)| node.role() == Role::Status && node.live() == Some(Live::Polite)));
+
+    draw(&mut launcher, vec![action(second_id, Action::ShowContextMenu)]);
+    let opened = draw(&mut launcher, vec![]);
+    assert_eq!(launcher.selected.as_ref(), Some(&second.id));
+    accessibility_node(&opened, Role::MenuItem, "Rename")?;
+    assert!(accessibility_node(&opened, Role::MenuItem, "Kill")?.1.is_disabled());
+    draw(&mut launcher, vec![group_dialog_key(egui::Key::Escape, true)]);
+    let closed = draw(&mut launcher, vec![group_dialog_key(egui::Key::Escape, false)]);
+    assert!(accessibility_node(&closed, Role::MenuItem, "Rename").is_err());
+
+    draw(&mut launcher, vec![action(group, Action::Collapse)]);
+    let collapsed = draw(&mut launcher, vec![]);
+    assert_eq!(accessibility_node(&collapsed, Role::DisclosureTriangle, "Mine")?.1.is_expanded(), Some(false));
+    assert!(accessibility_node(&collapsed, Role::ListItem, "Second").is_err());
+    draw(&mut launcher, vec![action(group, Action::Expand)]);
+    let expanded = draw(&mut launcher, vec![]);
+    assert_eq!(accessibility_node(&expanded, Role::ListItem, "Second")?.1.is_selected(), Some(true));
+    Ok(())
+}
+
+#[test]
+fn accesskit_exposes_settings_pages_tabs_language_and_spin_buttons() -> Result<()> {
+    use egui::accesskit::{Action, ActionRequest, Role};
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let render = |launcher: &mut Launcher, page: &mut SettingPage, events| {
+        ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(960.0, 730.0))),
+            events,
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.settings(ui, page, 720.0));
+        }).platform_output.accesskit_update.expect("AccessKit tree")
+    };
+    let action = |target| egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Click, target, data: None,
+    });
+    let mut page = SettingPage::General;
+    let general = render(&mut launcher, &mut page, vec![]);
+    assert_eq!(accessibility_node(&general, Role::Tab, "General")?.1.is_selected(), Some(true));
+    let (language, _) = accessibility_node(&general, Role::Tab, "Language")?;
+    accessibility_node(&general, Role::Button, "Increase Log history limit")?;
+    render(&mut launcher, &mut page, vec![action(language)]);
+    let languages = render(&mut launcher, &mut page, vec![]);
+    assert_eq!(accessibility_node(&languages, Role::Tab, "Language")?.1.is_selected(), Some(true));
+    let (australian, option) = accessibility_node(&languages, Role::ListBoxOption, "Australian English")?;
+    assert!(option.description().is_some_and(|value| value.contains('%')));
+    render(&mut launcher, &mut page, vec![action(australian)]);
+    assert_eq!(launcher.preferences.language, "Australian English");
+
+    let mut page = SettingPage::Minecraft;
+    let minecraft = render(&mut launcher, &mut page, vec![]);
+    let (tab, _) = accessibility_node(&minecraft, Role::Tab, "Tweaks")?;
+    render(&mut launcher, &mut page, vec![action(tab)]);
+    let tweaks = render(&mut launcher, &mut page, vec![]);
+    assert_eq!(accessibility_node(&tweaks, Role::Tab, "Tweaks")?.1.is_selected(), Some(true));
+    Ok(())
+}
+
+fn accessibility_node<'a>(
+    update: &'a egui::accesskit::TreeUpdate,
+    role: egui::accesskit::Role,
+    label: &str,
+) -> Result<(egui::accesskit::NodeId, &'a egui::accesskit::Node)> {
+    update.nodes.iter().find(|(_, node)| node.role() == role && node.label() == Some(label))
+        .map(|(id, node)| (*id, node))
+        .with_context(|| format!("Missing {role:?} named {label}"))
+}
+
+#[test]
 fn instance_listing_events_refresh_external_additions_renames_edits_and_removals() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
@@ -364,6 +477,85 @@ fn group_dialog_key(key: egui::Key, pressed: bool) -> egui::Event {
 }
 
 #[test]
+fn main_window_mod_drop_installs_only_to_the_selected_instance() -> Result<()> {
+    use std::io::Write;
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().join("launcher"))?;
+    let first = store.create("First Target", "", "1.21.1", "default")?;
+    let other = store.create("Other Target", "", "1.21.1", "default")?;
+    let source = root.path().join("fixture.jar");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&source)?);
+    zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+    zip.write_all(br#"{"id":"testmod"}"#)?;
+    zip.finish()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let _ = ctx.run(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+        dropped_files: vec![egui::DroppedFile { path: Some(source.clone()), ..Default::default() }],
+        ..Default::default()
+    }, |ctx| launcher.handle_archive_input(ctx));
+    assert!(matches!(launcher.dialog, Some(Dialog::ImportResource(_))));
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let frame = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let select = group_dialog_label(&frame, "Other Target")?;
+    let mouse = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(select), mouse(select, true)]);
+    let frame = group_dialog_frame(&ctx, &mut launcher, vec![mouse(select, false)]);
+    let ok = group_dialog_label(&frame, "OK")?;
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(ok), mouse(ok, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![mouse(ok, false)]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while launcher.active_progress.is_some() {
+        launcher.events(&ctx);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!first.game_dir().join("mods/fixture.jar").exists());
+    assert_eq!(fs::read(other.game_dir().join("mods/fixture.jar"))?, fs::read(source)?);
+    assert!(launcher.dialog.is_none());
+    Ok(())
+}
+
+#[test]
+fn resource_drop_explains_missing_instances_and_world_scoped_data_packs() -> Result<()> {
+    use crate::instances::resource_import::{FileSource, ImportKind, ResourceImport};
+    use crate::instances::resources::ResourceKind;
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let resource = || ResourceImport {
+        kind: ImportKind::Resource(ResourceKind::DataPacks),
+        filename: "example.zip".into(),
+        source: FileSource::Local(root.path().join("example.zip")),
+        metadata: None,
+    };
+    let mut launcher = Launcher::new_with_context(&ctx, store.clone());
+    launcher.open_resource_import(resource());
+    assert!(matches!(launcher.dialog, Some(Dialog::Message(ref dialog)) if dialog.spec.id == "resource-import-no-instance"));
+    store.create("Receiver", "", "1.21.1", "default")?;
+    launcher.reload();
+    launcher.open_resource_import(resource());
+    assert!(matches!(launcher.dialog, Some(Dialog::Message(ref dialog)) if dialog.spec.id == "resource-import-datapack"));
+    Ok(())
+}
+
+fn wait_for_instance_trash_task(ctx: &Context, launcher: &mut Launcher) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while launcher.active_progress.is_some() {
+        launcher.events(ctx);
+        assert!(std::time::Instant::now() < deadline, "Instance trash worker timed out");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn ungrouped_instances_show_a_header_and_name_only_selection() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
@@ -464,7 +656,7 @@ fn selection_survives_restart_but_a_missing_selection_stays_empty() -> Result<()
 
     let mut reopened = Launcher::new_with_context(&ctx, Store::new(root.path().to_owned())?);
     assert_eq!(reopened.selected_instance().map(|item| &item.id), Some(&second.id));
-    store.delete(&second)?;
+    store.delete_with_local_undo(&second)?;
     reopened.reload();
     assert!(reopened.selected_instance().is_none());
     assert!(reopened.preferences.last_instance.is_empty());
@@ -1967,7 +2159,7 @@ fn instance_tile_badge_follows_child_state_and_uses_the_top_right_corner() -> Re
         }
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             launcher.events(ctx);
-            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0));
+            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0, (0, 0)));
         });
         let tile = ctx.read_response(id).expect("Tile response").rect;
         let badges: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -2276,7 +2468,7 @@ fn instance_tile_truncates_to_single_line_until_inline_rename_expands_full_name(
     let tile_id = Id::new(("instance_tile", &instance.id));
 
     let output = ctx.run(egui::RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0));
+        egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0, (0, 0)));
     });
     let tile_rect = ctx.read_response(tile_id).expect("Tile response").rect;
     assert!(
@@ -2309,7 +2501,7 @@ fn instance_tile_truncates_to_single_line_until_inline_rename_expands_full_name(
     let mut rename_output = egui::FullOutput::default();
     for _ in 0..2 {
         rename_output = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0));
+            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0, (0, 0)));
         });
     }
     assert!(launcher.inline_rename.is_some());
@@ -2377,7 +2569,7 @@ fn instance_tile_truncates_to_single_line_until_inline_rename_expands_full_name(
             ..Default::default()
         },
         |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0));
+            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_tile(ui, 0, 100.0, (0, 0)));
         },
     );
     assert!(launcher.inline_rename.is_none());
@@ -2386,7 +2578,7 @@ fn instance_tile_truncates_to_single_line_until_inline_rename_expands_full_name(
     let mut post_tile_rect = egui::Rect::NOTHING;
     let post_rename_output = ctx.run(egui::RawInput::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
-            launcher.instance_tile(ui, 0, 100.0);
+            launcher.instance_tile(ui, 0, 100.0, (0, 0));
             post_tile_rect = ui.ctx().read_response(tile_id).expect("Tile response").rect;
         });
     });
@@ -3004,8 +3196,9 @@ fn instance_delete_defaults_to_no_and_shows_warning_chrome() -> Result<()> {
 
     let caption = message_viewport_title("Confirm Deletion");
     group_dialog_label(&output, &caption)?;
-    let expected_body = "You are about to delete \"Dawn 1.21.11\".\nThis may be permanent and will completely delete the instance.\n\nAre you sure?";
-    let body_pos = group_dialog_label(&output, expected_body)?;
+    let trash_name = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+    let expected_body = format!("You are about to delete \"Dawn 1.21.11\".\nThe instance will be sent to your {trash_name} if possible.\n\nAre you sure?");
+    let body_pos = group_dialog_label(&output, &expected_body)?;
     let yes = group_dialog_label(&output, "Yes")?;
     let no = group_dialog_label(&output, "No")?;
     assert_eq!(yes.x > no.x, cfg!(target_os = "macos"));
@@ -3037,8 +3230,10 @@ fn instance_delete_defaults_to_no_and_shows_warning_chrome() -> Result<()> {
     };
     group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(yes), click(true)]);
     group_dialog_frame(&ctx, &mut launcher, vec![click(false)]);
+    wait_for_instance_trash_task(&ctx, &mut launcher);
     assert!(launcher.dialog.is_none());
     assert!(launcher.store.list()?.is_empty());
+    assert_eq!(launcher.store.restore_last_deleted()?.instance.name, "Dawn 1.21.11");
     Ok(())
 }
 
@@ -5297,11 +5492,52 @@ fn new_instance_unavailable_directory_shows_directory_unavailable_warning() -> R
 }
 
 #[test]
+fn profiler_prompt_releases_launch_and_can_disable_the_saved_profiler() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Profiled", "", "1.21.1", "default")?;
+    store.set_instance_profiler(&instance, "generic")?;
+    let ctx = Context::default();
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.launcher_cancel = Some(Arc::new(AtomicBool::new(false)));
+    launcher.active_launch = Some(ActiveLaunchSession {
+        instance_id: instance.id.clone(), worker_instance_id: instance.id.clone(),
+        instance_uuid: instance.persisted_uuid(), account_key: None, started_at: None,
+        close_after_launch: false, quit_after_game_stop: false, show_console_on_launch: false,
+        show_console_on_error: false, auto_close_console: false, record_game_time: false,
+        minimized_by_launch: false,
+    });
+    launcher.begin_active_progress(&ctx, "Please wait", "Starting Java");
+    launcher.active_launch_progress_instance = Some(instance.id.clone());
+    let prompt = crate::minecraft::profiler::ProfilerPrompt::new("Started process: 417".into(), 417);
+    launcher.tx.send(Event::GameProcess(instance.id.clone(), GameProcessState::ProfilerReady(prompt.clone())))?;
+    launcher.events(&ctx);
+    assert!(!prompt.launch_selected());
+    assert!(launcher.active_progress.is_none());
+    assert!(launcher.active_launch.as_ref().is_some_and(|launch| launch.started_at.is_none()));
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let frame = group_dialog_frame(&ctx, &mut launcher, vec![]);
+    let checkbox = group_dialog_label(&frame, "Disable profiler on next launch")?;
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(checkbox), press(checkbox, true)]);
+    let frame = group_dialog_frame(&ctx, &mut launcher, vec![press(checkbox, false)]);
+    let launch = group_dialog_label(&frame, "Launch")?;
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(launch), press(launch, true)]);
+    group_dialog_frame(&ctx, &mut launcher, vec![press(launch, false)]);
+    assert!(prompt.launch_selected());
+    assert!(instance.profiler()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn restore_failure_shows_failed_to_undo_trashing_instance_warning() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
     let instance = store.create("Trashed Pack", "", "1.21.1", "default")?;
-    store.delete(&instance)?;
+    store.delete_with_local_undo(&instance)?;
     let trash_root = store.instances_dir().join(".prism-rust-trash");
     for entry in fs::read_dir(&trash_root)? {
         let cfg = entry?.path().join("instance").join("instance.cfg");
@@ -5315,6 +5551,7 @@ fn restore_failure_shows_failed_to_undo_trashing_instance_warning() -> Result<()
     ctx.all_styles_mut(|s| s.animation_time = 0.0);
 
     launcher.act(&ctx, Action::Restore);
+    wait_for_instance_trash_task(&ctx, &mut launcher);
     group_dialog_frame(&ctx, &mut launcher, vec![]);
     let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
     find_label_recursive(&out, &message_viewport_title("Failed to undo trashing instance"))?;

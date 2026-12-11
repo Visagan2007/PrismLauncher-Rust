@@ -6,8 +6,8 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::io::{self, BufWriter, Read, Write};
 use std::net::Ipv6Addr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,61 +38,7 @@ const MAX_RATE_LIMIT_RETRIES: u32 = 4;
 const MAX_RATE_LIMIT_DELAY_SECS: u64 = 60;
 const FIRST_RATE_LIMIT_DELAY_SECS: u64 = 10;
 
-/// Runs independent transfers with bounded concurrency. Progress is delivered
-/// in completion order on the calling thread.
-pub(crate) fn download_batch<T: Sync>(
-    items: &[T],
-    workers: usize,
-    transfer: impl Fn(&T) -> Result<()> + Sync,
-    mut progress: impl FnMut(usize),
-) -> Result<()> {
-    let workers = workers.clamp(1, 50).min(items.len());
-    if workers <= 1 {
-        for (index, item) in items.iter().enumerate() {
-            transfer(item)?;
-            progress(index + 1);
-        }
-        return Ok(());
-    }
-
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let (completed, receiver) = mpsc::channel();
-    thread::scope(|scope| {
-        let mut jobs = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let completed = completed.clone();
-            let (next, failed, transfer) = (&next, &failed, &transfer);
-            jobs.push(scope.spawn(move || -> Result<()> {
-                while !failed.load(Ordering::Relaxed) {
-                    let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                        break;
-                    };
-                    if let Err(error) = transfer(item) {
-                        failed.store(true, Ordering::Relaxed);
-                        return Err(error);
-                    }
-                    let _ = completed.send(());
-                }
-                Ok(())
-            }));
-        }
-        drop(completed);
-        for (index, ()) in receiver.into_iter().enumerate() {
-            progress(index + 1);
-        }
-        let mut first_error = None;
-        for job in jobs {
-            let result = job
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Download worker panicked")));
-            if let Err(error) = result {
-                first_error.get_or_insert(error);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
-    })
-}
+pub(crate) use super::task_batch::run_batch as download_batch;
 
 /// Launcher proxy mode matching upstream Prism Launcher settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +61,7 @@ pub struct HttpConfig {
     pub user_agent: Option<reqwest::header::HeaderValue>,
     pub retry_limit: u32,
     pub concurrent_downloads: u32,
+    pub(crate) concurrent_tasks: u32,
     pub(crate) download_servers: super::download_servers::DownloadServers,
 }
 
@@ -129,6 +76,7 @@ impl Default for HttpConfig {
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             retry_limit: DEFAULT_RETRY_LIMIT,
             concurrent_downloads: DEFAULT_DOWNLOAD_WORKERS as u32,
+            concurrent_tasks: super::task_batch::DEFAULT_TASK_LIMIT,
             user_agent: None,
             download_servers: Default::default(),
         }
@@ -164,6 +112,7 @@ impl HttpConfig {
             timeout_secs: u64::from(timeout_secs).clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS),
             retry_limit: DEFAULT_RETRY_LIMIT,
             concurrent_downloads: DEFAULT_DOWNLOAD_WORKERS as u32,
+            concurrent_tasks: super::task_batch::DEFAULT_TASK_LIMIT,
             user_agent: None,
             download_servers: Default::default(),
         }
@@ -198,6 +147,7 @@ impl HttpConfig {
     fn limits_match(&self, other: &Self) -> bool {
         self.retry_limit == other.retry_limit
             && self.concurrent_downloads == other.concurrent_downloads
+            && self.concurrent_tasks == other.concurrent_tasks
     }
 }
 
@@ -258,6 +208,10 @@ pub(crate) fn configured_concurrent_downloads() -> usize {
         MIN_CONCURRENT_DOWNLOADS as usize,
         MAX_CONCURRENT_DOWNLOADS as usize,
     )
+}
+
+pub(crate) fn configured_task_limit() -> usize {
+    read_pool().config.concurrent_tasks.clamp(1, super::task_batch::MAX_TASK_LIMIT) as usize
 }
 
 /// Returns a pooled blocking HTTP client for API metadata requests.
@@ -551,9 +505,9 @@ fn stream_reader_to_writer<W: Write>(
             .filter(|&len| len <= max_bytes)
             .ok_or_else(|| anyhow::anyhow!("Response exceeds the {max_bytes}-byte size limit"))?;
         let slice = &chunk[..read];
-        if let Err(error) = writer.write_all(slice) {
-            bail!("Could not write downloaded data ({:?})", error.kind());
-        }
+        writer.write_all(slice).map_err(|error| {
+            TransferError::local_failure(None, format!("Could not write downloaded data ({:?})", error.kind()))
+        })?;
         if let Some(h) = hasher.as_mut() {
             h.update(slice);
         }
@@ -651,6 +605,7 @@ pub(crate) struct TransferError {
     pub retry_after_secs: Option<u64>,
     pub is_network_offline: bool,
     pub is_cancelled: bool,
+    pub permanent_local_failure: bool,
 }
 
 impl TransferError {
@@ -667,6 +622,14 @@ impl TransferError {
             retry_after_secs: None,
             is_network_offline: false,
             is_cancelled: false,
+            permanent_local_failure: false,
+        }
+    }
+
+    fn local_failure(url: Option<&Url>, message: impl Into<String>) -> Self {
+        Self {
+            permanent_local_failure: true,
+            ..Self::new(url, message)
         }
     }
 
@@ -678,6 +641,7 @@ impl TransferError {
             retry_after_secs: None,
             is_network_offline: false,
             is_cancelled: true,
+            permanent_local_failure: false,
         }
     }
 
@@ -698,6 +662,7 @@ impl TransferError {
             retry_after_secs,
             is_network_offline: false,
             is_cancelled: false,
+            permanent_local_failure: false,
         }
     }
 
@@ -712,6 +677,7 @@ impl TransferError {
             retry_after_secs: None,
             is_network_offline,
             is_cancelled: false,
+            permanent_local_failure: false,
         }
     }
 
@@ -732,6 +698,19 @@ impl TransferError {
             Err(other) => other,
         };
         let message = err.to_string();
+        if err.chain().filter_map(|cause| cause.downcast_ref::<io::Error>()).any(|cause| {
+            matches!(
+                cause.kind(),
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::AlreadyExists
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::IsADirectory
+                    | io::ErrorKind::StorageFull
+                    | io::ErrorKind::ReadOnlyFilesystem
+            )
+        }) {
+            return Self::local_failure(url, message);
+        }
         let is_cancelled = message.eq_ignore_ascii_case("HTTP request cancelled");
         Self {
             url_for_display: url.map(Self::scrub_url).unwrap_or_default(),
@@ -740,6 +719,7 @@ impl TransferError {
             retry_after_secs: None,
             is_network_offline: false,
             is_cancelled,
+            permanent_local_failure: false,
         }
     }
 }
@@ -962,11 +942,11 @@ pub(crate) fn run_download_job<T: Sync>(
     let noop_progress;
     let active_progress = match progress {
         Some(p) => {
-            p.set_multi_step(multi_step);
             if multi_step || p.is_multi_step() {
-                p.set_progress(0, Some(total_items as u64));
-                p.set_details(format!("0 out of {total_items} complete"));
                 p.set_status_if_empty(options.job_name);
+                if !multi_step {
+                    p.report_flat_download_count(0, total_items as u64);
+                }
             }
             p
         }
@@ -976,6 +956,36 @@ pub(crate) fn run_download_job<T: Sync>(
         }
     };
 
+    let group = progress.filter(|_| multi_step)
+        .map(|p| p.begin_download_group(job_label(options.job_name), total_items as u64));
+    let result = run_download_attempts(
+        items, options, active_progress, progress, group.as_ref(), cancelled, multi_step,
+        &item_url, &transfer,
+    );
+    if let Some(group) = group {
+        if result.is_ok() {
+            group.finish_ok();
+        } else {
+            group.finish_err();
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_download_attempts<T: Sync>(
+    items: &[T],
+    options: DownloadJobOptions<'_>,
+    active_progress: &Arc<TaskProgress>,
+    progress: Option<&Arc<TaskProgress>>,
+    group: Option<&TaskStepHandle>,
+    cancelled: &AtomicBool,
+    multi_step: bool,
+    item_url: &(impl Fn(&T) -> Option<Url> + Sync),
+    transfer: &(impl Fn(&T, &TaskStepHandle, &AtomicBool) -> std::result::Result<(), TransferError> + Sync),
+) -> Result<()> {
+    let is_cancelled = || cancelled.load(Ordering::Relaxed) || active_progress.is_cancelled();
+    let total_items = items.len();
     let succeeded = Mutex::new(0usize);
     let mut failed_map: Vec<Option<TransferError>> = vec![None; total_items];
     let mut pending_indices: Vec<usize> = (0..total_items).collect();
@@ -993,11 +1003,12 @@ pub(crate) fn run_download_job<T: Sync>(
             options.workers,
             active_progress,
             progress,
+            group,
             cancelled,
             multi_step,
             &succeeded,
-            &item_url,
-            &transfer,
+            item_url,
+            transfer,
         )?;
 
         let mut saw_cancel_err = false;
@@ -1027,7 +1038,7 @@ pub(crate) fn run_download_job<T: Sync>(
             .filter(|&idx| {
                 failed_map[idx]
                     .as_ref()
-                    .is_some_and(|e| e.http_status != Some(404) && !e.is_cancelled)
+                    .is_some_and(|e| e.http_status != Some(404) && !e.permanent_local_failure)
             })
             .collect();
 
@@ -1040,16 +1051,19 @@ pub(crate) fn run_download_job<T: Sync>(
             continue;
         }
 
-        let all_network_offline = failed_indices.iter().all(|&idx| {
+        let retryable: Vec<_> = failed_indices.iter().copied().filter(|&idx| {
+            failed_map[idx].as_ref().is_some_and(|e| !e.permanent_local_failure)
+        }).collect();
+        let can_prompt = retryable.iter().any(|&idx| {
             failed_map[idx]
                 .as_ref()
-                .is_some_and(|e| e.is_network_offline)
+                .is_some_and(|e| !e.is_network_offline)
         });
 
         if options.ask_retry
             && let Some(p) = progress
             && !is_cancelled()
-            && !all_network_offline
+            && can_prompt
         {
             let failed_infos = failed_indices
                 .iter()
@@ -1073,10 +1087,10 @@ pub(crate) fn run_download_job<T: Sync>(
                 RetryDecision::Retry => {
                     current_max_tries += 1;
                     attempt += 1;
-                    for &idx in &failed_indices {
+                    for &idx in &retryable {
                         failed_map[idx] = None;
                     }
-                    pending_indices = failed_indices;
+                    pending_indices = retryable;
                     continue;
                 }
                 RetryDecision::Abort | RetryDecision::Pending => {
@@ -1117,6 +1131,7 @@ fn run_download_pass<T: Sync>(
     workers: usize,
     active_progress: &Arc<TaskProgress>,
     progress: Option<&Arc<TaskProgress>>,
+    group: Option<&TaskStepHandle>,
     cancelled: &AtomicBool,
     multi_step: bool,
     succeeded: &Mutex<usize>,
@@ -1152,6 +1167,9 @@ fn run_download_pass<T: Sync>(
                     let Some(idx) = next_idx else {
                         break;
                     };
+                    if cancelled.load(Ordering::Relaxed) || active_progress.is_cancelled() {
+                        break;
+                    }
                     let item = &items[idx];
                     let url = item_url(item);
                     let initial_status = url
@@ -1160,10 +1178,13 @@ fn run_download_pass<T: Sync>(
                             format!("Requesting {}", truncate_url_human_friendly(u, 80, true))
                         })
                         .unwrap_or_default();
-                    let step = active_progress.begin_step_with_mode(
-                        initial_status.clone(),
-                        multi_step || active_progress.is_multi_step(),
-                    );
+                    let step = match group {
+                        Some(parent) => parent.begin_child(&initial_status),
+                        None => active_progress.begin_step_with_mode(
+                            &initial_status,
+                            multi_step || active_progress.is_multi_step(),
+                        ),
+                    };
 
                     let outcome = execute_item_with_rate_limit(
                         item,
@@ -1180,11 +1201,12 @@ fn run_download_pass<T: Sync>(
                             let mut done_guard = succeeded.lock().unwrap_or_else(|e| e.into_inner());
                             *done_guard += 1;
                             let done = *done_guard;
-                            if let Some(p) = progress
+                            if let Some(parent) = group {
+                                parent.report_download_count(done as u64, total_items as u64);
+                            } else if let Some(p) = progress
                                 && (multi_step || p.is_multi_step())
                             {
-                                p.set_progress(done as u64, Some(total_items as u64));
-                                p.set_details(format!("{done} out of {total_items} complete"));
+                                p.report_flat_download_count(done as u64, total_items as u64);
                             }
                         }
                         Err(err) => {
@@ -1489,6 +1511,7 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+    use std::sync::{atomic::AtomicUsize, mpsc};
 
     static GLOBAL_CONFIG_LOCK: Mutex<()> = Mutex::new(());
     pub(super) static GLOBAL_CONFIG_OWNER: Mutex<Option<thread::ThreadId>> = Mutex::new(None);
@@ -2585,6 +2608,73 @@ mod tests {
     }
 
     #[test]
+    fn download_abort_skips_unstarted_children() {
+        let progress = TaskProgress::noop();
+        let invoked = AtomicUsize::new(0);
+        let result = run_download_job(
+            &[1, 2, 3],
+            DownloadJobOptions {
+                job_name: "Queued transfers",
+                workers: 1,
+                max_tries: 1,
+                ask_retry: true,
+            },
+            Some(&progress),
+            progress.cancelled_flag(),
+            |_| None,
+            |_, _, _| {
+                invoked.fetch_add(1, Ordering::Relaxed);
+                progress.abort();
+                Err(TransferError::cancelled(None))
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(invoked.load(Ordering::Relaxed), 1);
+        let snap = progress.snapshot();
+        assert_eq!(snap.steps.len(), 2);
+        assert_eq!(snap.steps[1].parent_uid, Some(snap.steps[0].uid));
+        assert!(snap.retry_prompt.is_none());
+    }
+
+    #[test]
+    fn download_retries_only_recoverable_children() {
+        let progress = TaskProgress::noop();
+        let local = AtomicUsize::new(0);
+        let network = AtomicUsize::new(0);
+        let result = run_download_job(
+            &[true, false],
+            DownloadJobOptions {
+                job_name: "Mixed failures",
+                workers: 2,
+                max_tries: 1,
+                ask_retry: true,
+            },
+            Some(&progress),
+            progress.cancelled_flag(),
+            |_| None,
+            |permanent, _, _| {
+                if *permanent {
+                    local.fetch_add(1, Ordering::Relaxed);
+                    let error = io::Error::from(io::ErrorKind::PermissionDenied);
+                    return Err(TransferError::from_anyhow(None, error.into()));
+                }
+                if network.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(TransferError::from_http_status(
+                        None,
+                        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                        None,
+                    ));
+                }
+                Ok(())
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("Mixed failures"));
+        assert_eq!(local.load(Ordering::Relaxed), 1);
+        assert_eq!(network.load(Ordering::Relaxed), 2);
+        assert!(progress.snapshot().retry_prompt.is_none());
+    }
+
+    #[test]
     fn run_download_job_skips_auto_retry_on_404_and_runs_siblings() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
@@ -2877,6 +2967,7 @@ mod tests {
                     retry_after_secs: None,
                     is_network_offline: false,
                     is_cancelled: false,
+                    permanent_local_failure: false,
                 })
             },
         )

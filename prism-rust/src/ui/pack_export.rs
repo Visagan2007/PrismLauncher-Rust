@@ -1686,6 +1686,7 @@ impl Launcher {
                             ui,
                             &mut form.recommended_memory_mb,
                             SpinboxSpec {
+                                label: "Recommended memory",
                                 range: 8..=32_768,
                                 step: 128,
                                 width: 118.0,

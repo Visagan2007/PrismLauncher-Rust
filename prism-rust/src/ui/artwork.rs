@@ -690,7 +690,8 @@ impl Artwork {
             return;
         }
         if let Some(tex_id) = tex_id {
-            ui.image((tex_id, vec2(size, size)));
+            let image = ui.image((tex_id, vec2(size, size)));
+            ui.ctx().accesskit_node_builder(image.id, |node| node.set_hidden());
         } else {
             let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
             draw_prism(ui, rect);
