@@ -32,7 +32,8 @@ use super::loaders::{read_loader_profile, version_details};
 use super::log_format::{LogItem, LogParser};
 use super::models::{
     Argument, ArgumentValue, Arguments, Components, LaunchComponents, LaunchSettings, LaunchTarget,
-    MinecraftLoader, Platform, ResolvedLaunchTarget, Session, VersionDetails,
+    LiteLoaderSelection, LoaderProfile, MinecraftLoader, Platform, ResolvedLaunchTarget, Session,
+    VersionDetails,
 };
 use super::runtime_libraries::{RuntimeKind, RuntimeSelection, apply_runtime_libraries};
 use super::{DEFAULT_MINECRAFT_PORT, MAX_LOG_LINE, METADATA_LIMIT, OUTPUT_DRAIN_GRACE};
@@ -51,7 +52,45 @@ pub(super) fn is_legacy_applet(details: &VersionDetails, components: &LaunchComp
         Some((MinecraftLoader::Forge, _)) => details.id == "1.5.2",
         Some(_) => false,
     };
-    pre_1_6 && no_tweaker && compatible_loader
+    pre_1_6 && no_tweaker && compatible_loader && components.lite_loader.is_none()
+        && components.patch_overrides.main_class.is_none()
+}
+
+pub(super) fn apply_prism_launch_metadata(details: &mut VersionDetails, components: &mut LaunchComponents) {
+    if let Some((kind, version)) = details.prism.lwjgl.take()
+        && !components.runtime_libraries.iter().any(|selection| selection.kind.is_lwjgl())
+    {
+        components.runtime_libraries.push(RuntimeSelection {
+            kind,
+            version: Some(version),
+            disabled: false,
+            has_local_libraries: false,
+        });
+    }
+    if components.patch_overrides.compatible_java_majors.is_empty() {
+        components.patch_overrides.compatible_java_majors = std::mem::take(&mut details.prism.java_majors);
+    }
+    components.patch_overrides.traits.append(&mut details.prism.traits);
+    components.extra_jvm_args.append(&mut details.prism.jvm_args);
+}
+
+fn prepare_liteloader_profile(
+    client: &reqwest::blocking::Client,
+    root: &Path,
+    minecraft: &str,
+    selection: Option<&LiteLoaderSelection>,
+    cancelled: &AtomicBool,
+    notify: impl Fn(String),
+    progress: Option<&Arc<TaskProgress>>,
+) -> Result<Option<LoaderProfile>> {
+    let Some(selection) = selection.filter(|selection| !selection.local) else {
+        return Ok(None);
+    };
+    let status = format!("Checking LiteLoader {} libraries", selection.version);
+    notify(format!("{status}…"));
+    set_phase_status(progress, format!("{status}..."));
+    super::loaders::read_liteloader_profile(client, root, minecraft, &selection.version, cancelled)
+        .map(Some)
 }
 
 pub(super) fn compatible_java_majors(
@@ -196,7 +235,7 @@ pub(crate) fn download_instance_files_with_progress(
     let game_dir = instance.checked_game_dir()?;
     fs::create_dir_all(&game_dir).context("Create Minecraft folder")?;
     let game_dir = strip_windows_verbatim(game_dir.canonicalize().context("Open Minecraft folder")?);
-    let components = launch_components(instance)?;
+    let mut components = launch_components(instance)?;
     let client = download_client()?;
     let platform = Platform {
         name: platform_name()?,
@@ -209,6 +248,7 @@ pub(crate) fn download_instance_files_with_progress(
         format!("Reading Minecraft {} metadata...", instance.version),
     );
     let mut details = version_details(&client, &root, &instance.version, cancelled)?;
+    apply_prism_launch_metadata(&mut details, &mut components);
     let legacy_applet = is_legacy_applet(&details, &components);
     let libraries = root.join("libraries");
     let assets = root.join("assets");
@@ -222,7 +262,9 @@ pub(crate) fn download_instance_files_with_progress(
         cancelled,
         progress,
     )?;
-    let mut loader_profile = None;
+    let mut loader_profile = prepare_liteloader_profile(
+        &client, &root, &details.id, components.lite_loader.as_ref(), cancelled, &notify, progress,
+    )?;
     let mut forge_profile = None;
     if !legacy_applet && let Some((loader, version)) = &components.loader {
         notify(format!("Checking {} {version} libraries…", loader.name()));
@@ -236,18 +278,6 @@ pub(crate) fn download_instance_files_with_progress(
                 cancelled,
                 workers,
                 progress,
-            )?);
-        } else if matches!(loader, MinecraftLoader::LiteLoader) {
-            set_phase_status(
-                progress,
-                format!("Checking {} {version} libraries...", loader.name()),
-            );
-            loader_profile = Some(super::loaders::read_liteloader_profile(
-                &client,
-                &root,
-                &details.id,
-                version,
-                cancelled,
             )?);
         } else {
             set_phase_status(
@@ -583,7 +613,7 @@ pub(super) fn launch_with_java_discovery(
             Ok(())
         };
         run_hook(&hook, CommandPhase::PreLoad, &settings.commands.pre_load)?;
-        let components = launch_components(instance)?;
+        let mut components = launch_components(instance)?;
         // The natives must outlive the game process, so they live outside the
         // preparation scope below.
         let natives = TempDir::new_in(&instance_dir).context("Create native library directory")?;
@@ -598,6 +628,7 @@ pub(super) fn launch_with_java_discovery(
                 format!("Reading Minecraft {} metadata...", instance.version),
             );
             let mut details = version_details(&client, &root, &instance.version, cancelled)?;
+            apply_prism_launch_metadata(&mut details, &mut components);
             let legacy_applet = is_legacy_applet(&details, &components);
             let required_java = details.java_version.as_ref().map_or(8, |v| v.major_version);
             let compat_majors = compatible_java_majors(
@@ -741,7 +772,9 @@ pub(super) fn launch_with_java_discovery(
                 merge_local_jar_mods(&base_jar, &patched, &jar_mods, cancelled)?;
                 patched
             };
-            let mut loader_profile = None;
+            let mut loader_profile = prepare_liteloader_profile(
+                &client, &root, &details.id, components.lite_loader.as_ref(), cancelled, &preparing, progress,
+            )?;
             let mut forge_profile = None;
             if !legacy_applet
                 && let Some((loader, version)) = components.loader
@@ -757,18 +790,6 @@ pub(super) fn launch_with_java_discovery(
                         cancelled,
                         settings.download_workers,
                         progress,
-                    )?);
-                } else if matches!(loader, MinecraftLoader::LiteLoader) {
-                    set_phase_status(
-                        progress,
-                        format!("Checking {} {version} libraries...", loader.name()),
-                    );
-                    loader_profile = Some(super::loaders::read_liteloader_profile(
-                        &client,
-                        &root,
-                        &details.id,
-                        &version,
-                        cancelled,
                     )?);
                 } else {
                     set_phase_status(
@@ -911,7 +932,7 @@ pub(super) fn launch_with_java_discovery(
             }
             let standard_window =
                 details.arguments.is_some() || details.main_class == "net.minecraft.client.main.Main";
-            let (main_class, loader_jvm) = if legacy_applet {
+            let (mut main_class, loader_jvm) = if legacy_applet {
                 (legacy_applet::MAIN_CLASS.to_owned(), Vec::new())
             } else if let Some(forge) = forge_profile {
                 let loader_arguments = forge
@@ -924,17 +945,22 @@ pub(super) fn launch_with_java_discovery(
                 } else {
                     game_args = loader_arguments;
                 }
+                if let Some(profile) = loader_profile {
+                    jvm_args.extend(interpolate(&profile.arguments.jvm, &platform, &values)?);
+                    game_args.extend(interpolate(&profile.arguments.game, &platform, &values)?);
+                }
                 (forge.main_class, forge.jvm_args)
             } else if let Some(profile) = loader_profile {
                 jvm_args.extend(interpolate(&profile.arguments.jvm, &platform, &values)?);
                 game_args.extend(interpolate(&profile.arguments.game, &platform, &values)?);
                 (profile.main_class, Vec::new())
-            } else if let Some(override_main) = components.patch_overrides.main_class {
-                (override_main, Vec::new())
             } else {
                 (details.main_class, Vec::new())
             };
             if !legacy_applet {
+                if let Some(override_main) = components.patch_overrides.main_class {
+                    main_class = override_main;
+                }
                 for tweaker in &components.patch_overrides.tweakers {
                     if !game_args
                         .windows(2)
@@ -1163,6 +1189,7 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
     let pack: Components = read_json_file(&instance.path.join("mmc-pack.json"), METADATA_LIMIT)
         .context("Read instance components")?;
     let mut selected = None;
+    let mut lite_loader = None;
     let mut runtime_libraries = Vec::<RuntimeSelection>::new();
     let mut mappings_present = false;
     let mut jar_mods = Vec::new();
@@ -1208,17 +1235,50 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
                     }
                     bail!("Launching the component {uid} is unsupported");
                 };
-                ensure!(selected.is_none(), "Select only one Minecraft mod loader");
                 let version = component
                     .version
                     .with_context(|| format!("{} has no selected version", loader.name()))?;
-                selected = Some((loader, segment(&version)?.to_owned()));
+                segment(&version)?;
+                if matches!(loader, MinecraftLoader::LiteLoader) {
+                    ensure!(lite_loader.is_none(), "Enable only one LiteLoader component");
+                    let patch = crate::instances::components::read_component_patch(
+                        &instance.path.join("patches"), uid,
+                    );
+                    let coordinate = format!("com.mumfrey:liteloader:{version}");
+                    let local_patch = patch.as_ref().filter(|patch| {
+                        patch["libraries"].as_array().is_some_and(|libraries| {
+                            libraries.iter().any(|library| {
+                                library["name"] == coordinate && library["MMC-hint"] == "local"
+                            })
+                        })
+                    });
+                    if let Some(patch) = local_patch {
+                        ensure!(
+                            patch["uid"] == uid && patch["version"] == version,
+                            "The local LiteLoader patch does not match the selected version"
+                        );
+                        ensure!(patch["requires"].as_array().is_some_and(|requires| {
+                            requires.iter().any(|entry| {
+                                entry["uid"] == "net.minecraft" && entry["equals"] == instance.version
+                            })
+                        }), "The local LiteLoader patch does not support Minecraft {}", instance.version);
+                    }
+                    lite_loader = Some(LiteLoaderSelection { version, local: local_patch.is_some() });
+                } else {
+                    ensure!(selected.is_none(), "Select only one Minecraft mod loader");
+                    selected = Some((loader, version));
+                }
             }
         }
     }
     ensure!(minecraft_present, "Enable a Minecraft component in Edit → Version");
     ensure!(
-        !mappings_present || selected.is_some(),
+        lite_loader.is_none() || selected.as_ref().is_none_or(|(loader, _)|
+            !crate::instances::components::loader_components_conflict(loader.uid(), MinecraftLoader::LiteLoader.uid())),
+        "LiteLoader can only be combined with Forge"
+    );
+    ensure!(
+        !mappings_present || selected.is_some() || lite_loader.is_some(),
         "The instance needs a mod loader for its mappings"
     );
     let resolved_jars = resolve_jar_mods(&instance.path, &jar_mods)?;
@@ -1226,6 +1286,7 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
     let patch_overrides = resolve_component_patch_overrides(instance)?;
     Ok(LaunchComponents {
         loader: selected,
+        lite_loader,
         runtime_libraries,
         main_jar: resolved_jars.main_jar,
         jar_mods: resolved_jars.jar_mods,

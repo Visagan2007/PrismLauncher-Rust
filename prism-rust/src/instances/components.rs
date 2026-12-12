@@ -47,6 +47,15 @@ const ALL_LOADER_UIDS: &[&str] = &[
     "com.mumfrey.liteloader",
 ];
 
+pub(crate) fn loader_components_conflict(first: &str, second: &str) -> bool {
+    first != second
+        && ALL_LOADER_UIDS.contains(&first)
+        && ALL_LOADER_UIDS.contains(&second)
+        && !matches!((first, second),
+            ("net.minecraftforge", "com.mumfrey.liteloader")
+                | ("com.mumfrey.liteloader", "net.minecraftforge"))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ComponentSeverity {
     Good,
@@ -471,7 +480,7 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
 
     let mut mc_version = String::new();
     let mut active_versions: BTreeMap<String, String> = BTreeMap::new();
-    let mut enabled_loaders = 0usize;
+    let mut enabled_loaders = Vec::new();
 
     for entry in arr {
         let uid = entry["uid"].as_str().unwrap_or_default();
@@ -483,13 +492,18 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
         if enabled && !uid.is_empty() {
             active_versions.insert(uid.to_owned(), ver.to_owned());
             if ALL_LOADER_UIDS.contains(&uid) {
-                enabled_loaders += 1;
+                enabled_loaders.push(uid);
             }
             if uid == "net.minecraft" {
                 mc_version = ver.to_owned();
             }
         }
     }
+    let loader_conflict = match enabled_loaders.as_slice() {
+        [] | [_] => false,
+        [first, second] => first == second || loader_components_conflict(first, second),
+        _ => true,
+    };
 
     let mut result = Vec::with_capacity(arr.len());
     for (index, entry) in arr.iter().enumerate() {
@@ -561,9 +575,9 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
                 severity = ComponentSeverity::Bad;
                 problems.push(format!("Missing agent patch file patches/{uid}.json."));
             }
-            if ALL_LOADER_UIDS.contains(&uid.as_str()) && enabled_loaders > 1 {
+            if ALL_LOADER_UIDS.contains(&uid.as_str()) && loader_conflict {
                 severity = ComponentSeverity::Bad;
-                problems.push("Multiple mod loaders are enabled at the same time.".into());
+                problems.push("Conflicting mod loaders are enabled.".into());
             }
             for (req_uid, req_eq) in &requires {
                 match active_versions.get(req_uid) {

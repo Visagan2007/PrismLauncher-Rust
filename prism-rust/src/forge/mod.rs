@@ -1002,7 +1002,7 @@ fn read_maven_sha1(client: &Client, artifact_url: &Url) -> Result<String> {
         .send()
         .and_then(Response::error_for_status)
         .map_err(reqwest::Error::without_url)
-        .context("Request Forge Maven checksum")?;
+        .with_context(|| format!("Request Forge Maven checksum for {}", artifact_url.path()))?;
     if let Some(len) = response.content_length() {
         ensure!(len <= 1024, "Forge Maven checksum is too large");
     }

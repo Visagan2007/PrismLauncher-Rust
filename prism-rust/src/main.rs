@@ -42,7 +42,8 @@ fn main() -> Result<()> {
     if let Some(result) = minecraft::run_internal_host(&argv) {
         return result;
     }
-    attach_parent_console();
+    #[cfg(all(windows, not(debug_assertions)))]
+    system::windows_console::attach_parent();
 
     let mut command = commandline::parse(argv.iter().cloned())?;
     match command.action {
@@ -172,28 +173,6 @@ fn show_startup_error(root: &Path, error: anyhow::Error) -> anyhow::Error {
         .set_description(&message)
         .show();
     error
-}
-
-/// Release builds on Windows use the GUI subsystem, which starts with no console, so
-/// `--help`, `--version`, `--list-versions` and error messages would print nowhere.
-/// Attach to the parent terminal (if any) so they show up. When started from Explorer
-/// there is no parent console and the call fails harmlessly.
-fn attach_parent_console() {
-    #[cfg(all(windows, not(debug_assertions)))]
-    {
-        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
-
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn AttachConsole(process_id: u32) -> i32;
-        }
-
-        // SAFETY: AttachConsole takes a plain integer and has no memory-safety
-        // preconditions; its failure result is intentionally ignored.
-        unsafe {
-            AttachConsole(ATTACH_PARENT_PROCESS);
-        }
-    }
 }
 
 /// Runs `emit` against buffered, locked stdout (one write instead of one per line).

@@ -394,23 +394,34 @@ fn parse_loader<'de, D: Deserializer<'de>>(
     }))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum AtlDownload {
     Server,
     Browser,
     Direct,
+    #[default]
     #[serde(other)]
     Unknown,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub(crate) struct AtlLibrary {}
+pub(crate) struct AtlLibrary {
+    pub url: String,
+    pub file: String,
+    pub download: AtlDownload,
+    #[serde(default, deserialize_with = "optional_string")]
+    pub server: String,
+    #[serde(default, deserialize_with = "optional_string")]
+    pub md5: String,
+}
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AtlMod {
     pub name: String,
+    #[serde(default, deserialize_with = "optional_string")]
+    pub version: String,
     pub url: String,
     pub file: String,
     #[serde(default, deserialize_with = "optional_string")]

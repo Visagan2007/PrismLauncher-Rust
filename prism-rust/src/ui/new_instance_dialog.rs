@@ -97,6 +97,7 @@ pub(super) struct NewForm {
     pub(super) available_loaders: Vec<minecraft::LoaderVersionInfo>,
     pub(super) loader_search: String,
     pub(super) loaders_loading: bool,
+    pub(super) loader_error: Option<String>,
     pub(super) loader_request_id: u64,
     pub(super) selected_inst_dir: String,
     pub(super) dir_unavailable_modal: Option<(String, MessageBoxState)>,
@@ -147,6 +148,7 @@ impl Default for NewForm {
             available_loaders: Vec::new(),
             loader_search: String::new(),
             loaders_loading: false,
+            loader_error: None,
             loader_request_id: 0,
             selected_inst_dir: String::new(),
             dir_unavailable_modal: None,
@@ -269,6 +271,15 @@ impl NewForm {
         }
         self.name = suggested;
         true
+    }
+
+    pub(super) fn can_create_custom(&self) -> bool {
+        !self.name.trim().is_empty()
+            && !self.version.trim().is_empty()
+            && (self.mod_loader == ModLoaderChoice::None
+                || (!self.loaders_loading
+                    && self.loader_error.is_none()
+                    && (!self.loader_version.trim().is_empty() || self.available_loaders.is_empty())))
     }
 
     pub(super) fn set_archive_input(&mut self, input: ArchiveInput) {
@@ -728,14 +739,7 @@ impl Launcher {
                     }
 
                     let ready = self.modpack_install.is_none() && match form.tab {
-                        NewInstanceTab::Custom => {
-                            !form.name.trim().is_empty()
-                                && !form.version.trim().is_empty()
-                                && (form.mod_loader == ModLoaderChoice::None
-                                    || (!form.loaders_loading
-                                        && (!form.loader_version.trim().is_empty()
-                                            || form.available_loaders.is_empty())))
-                        }
+                        NewInstanceTab::Custom => form.can_create_custom(),
                         NewInstanceTab::Import => form.archive.is_some(),
                         NewInstanceTab::Modrinth => form.modrinth.selection().is_some(),
                         NewInstanceTab::AtLauncher => form.atl.install_selection().is_some(),
@@ -830,14 +834,7 @@ impl Launcher {
         }
 
         let ready = self.modpack_install.is_none() && match form.tab {
-            NewInstanceTab::Custom => {
-                !form.name.trim().is_empty()
-                    && !form.version.trim().is_empty()
-                    && (form.mod_loader == ModLoaderChoice::None
-                        || (!form.loaders_loading
-                            && (!form.loader_version.trim().is_empty()
-                                || form.available_loaders.is_empty())))
-            }
+            NewInstanceTab::Custom => form.can_create_custom(),
             NewInstanceTab::Import => form.archive.is_some(),
             NewInstanceTab::Modrinth => form.modrinth.selection().is_some(),
             NewInstanceTab::AtLauncher => form.atl.install_selection().is_some(),
@@ -1223,7 +1220,7 @@ impl Launcher {
                     width: table_width,
                     section_height,
                     loading: form.loaders_loading,
-                    error: None,
+                    error: form.loader_error.as_deref(),
                     empty_message: &empty_msg,
                     star_tex_id,
                     allow_manual_entry: false,
@@ -1250,6 +1247,9 @@ impl Launcher {
                     .map(|&idx| form.available_loaders[idx].version.clone())
                     .unwrap_or_default();
             }
+            if loader_outcome.retry_clicked {
+                self.load_loaders(ui.ctx(), form);
+            }
 
             // Mod Loader QGroupBox + Refresh Column
             ui.vertical(|ui| {
@@ -1268,8 +1268,9 @@ impl Launcher {
                 });
                 let spacer = (col_top + section_height - ui.cursor().top() - 23.0).max(5.0);
                 ui.add_space(spacer);
-                let can_refresh =
-                    form.mod_loader.uid().is_some() && !form.version.trim().is_empty();
+                let can_refresh = !form.loaders_loading
+                    && form.mod_loader.uid().is_some()
+                    && !form.version.trim().is_empty();
                 let mut refresh_clicked = false;
                 ui.add_enabled_ui(can_refresh, |ui| {
                     refresh_clicked = ui

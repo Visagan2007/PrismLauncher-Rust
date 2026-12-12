@@ -19,6 +19,8 @@ pub mod macos_menu;
 pub(crate) mod macos_open;
 #[cfg(windows)]
 pub(crate) mod windows_alt_menu;
+#[cfg(all(windows, not(debug_assertions)))]
+pub(crate) mod windows_console;
 #[cfg(windows)]
 pub(crate) mod windows_file_drag;
 pub mod msa;

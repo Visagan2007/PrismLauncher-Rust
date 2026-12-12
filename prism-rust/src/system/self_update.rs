@@ -70,7 +70,13 @@ impl UpdaterState {
                     .extension()
                     .is_some_and(|extension| extension == "old")
         });
-        if !matches_exe {
+        if !matches_exe
+            || self.pending_result.as_ref().is_some_and(|result| {
+                // Another process can still be running the previous release while
+                // the replacement starts. The previous release cannot confirm it.
+                result.succeeded && result.from_version == version && result.to_version != version
+            })
+        {
             return Ok(false);
         }
         let result = self.pending_result.take().expect("matching pending result");
@@ -290,6 +296,57 @@ impl UpdateInstall {
         &self.backup
     }
 
+    #[cfg(windows)]
+    pub(crate) fn swap(&self) -> Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
+        use windows::core::PCWSTR;
+
+        ensure!(!self.backup.try_exists()?, "Launcher backup already exists");
+        let directory = self
+            .exe
+            .parent()
+            .context("Locate launcher executable directory")?
+            .canonicalize()
+            .context("Resolve launcher executable directory")?;
+        let wide = |path: &Path| -> Result<Vec<u16>> {
+            let name = path
+                .file_name()
+                .context("Locate launcher update filename")?;
+            Ok(directory
+                .join(name)
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect())
+        };
+        let exe = wide(&self.exe)?;
+        let staged = wide(&self.staged)?;
+        let backup = wide(&self.backup)?;
+        // Windows can replace a mapped executable and name the original as
+        // a backup in the same call. The paths and buffers remain valid here.
+        let result = unsafe {
+            ReplaceFileW(
+                PCWSTR(exe.as_ptr()),
+                PCWSTR(staged.as_ptr()),
+                PCWSTR(backup.as_ptr()),
+                REPLACE_FILE_FLAGS(0),
+                None,
+                None,
+            )
+        };
+        if let Err(error) = result {
+            // A partial OS failure can leave the original under the backup name.
+            if !self.exe.try_exists()? && self.backup.is_file() {
+                self.restore_backup()
+                    .with_context(|| format!("Install staged launcher: {error}"))?;
+            }
+            return Err(error).context("Install staged launcher");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
     pub(crate) fn swap(&self) -> Result<()> {
         ensure!(!self.backup.try_exists()?, "Launcher backup already exists");
         fs::rename(&self.exe, &self.backup).context("Move the running launcher to its backup")?;
@@ -433,6 +490,9 @@ mod tests {
         assert_eq!(state.check_delay(true, 1, false, now), Some(Duration::ZERO));
         assert!(!state.finish_startup(dir.path(), &dir.path().join("other-launcher"), "2.0.0")?);
         assert!(state.pending_result.is_some());
+        assert!(!state.finish_startup(dir.path(), &dir.path().join("launcher"), "1.0.0")?);
+        assert!(state.pending_result.is_some());
+        assert!(UpdaterState::load(dir.path())?.pending_result.is_some());
         assert!(state.finish_startup(dir.path(), &dir.path().join("launcher"), "2.0.0")?);
         assert!(!state.finish_startup(dir.path(), &dir.path().join("launcher"), "2.0.0")?);
         assert_eq!(state.check_delay(false, 6, false, now), None);
@@ -561,6 +621,80 @@ mod tests {
         fs::write(&old, b"only launcher copy")?;
         cleanup_on_startup(&exe)?;
         assert!(old.exists());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "invoked by the isolated updater recovery test"]
+    fn stage_update_in_child_for_recovery_test() -> Result<()> {
+        let exe = PathBuf::from(
+            std::env::var_os("PRISM_TEST_UPDATER_EXE")
+                .context("Missing fixture executable path")?,
+        );
+        let mut install = UpdateInstall::prepare(exe.clone())?;
+        install.stage(|file| Ok(file.write_all(test_binary())?))?;
+        fs::write(exe.with_extension("ready"), [])?;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            // Keep the updater and its lock alive until the parent kills us.
+            std::hint::black_box(&install);
+        }
+    }
+
+    #[test]
+    fn recovers_an_update_killed_while_another_profile_waits_for_the_binary() -> Result<()> {
+        use std::process::{Child, Command, Stdio};
+        struct Fixture(Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("launcher.exe");
+        let profile = dir.path().join("second profile");
+        fs::create_dir(&profile)?;
+        let old = b"original launcher";
+        fs::write(&exe, old)?;
+        let ready = exe.with_extension("ready");
+        let child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "system::self_update::tests::stage_update_in_child_for_recovery_test",
+                "--ignored",
+            ])
+            .env("PRISM_TEST_UPDATER_EXE", &exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .current_dir(&profile)
+            .spawn()?;
+        let mut child = Fixture(child);
+        let staged = sibling(&exe, &format!("{}.new", child.0.id()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            ensure!(
+                child.0.try_wait()?.is_none(),
+                "Child exited before staging the update"
+            );
+            ensure!(
+                Instant::now() < deadline,
+                "Child did not stage the update in time"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(fs::read(&staged)?, test_binary());
+        assert!(UpdateInstall::prepare(exe.clone()).is_err());
+        drop(child);
+        assert!(
+            staged.exists(),
+            "An abruptly killed updater leaves the staged binary"
+        );
+        cleanup_on_startup(&exe)?;
+        assert!(!staged.exists());
+        assert_eq!(fs::read(&exe)?, old);
+        assert!(UpdateInstall::prepare(exe).is_ok());
         Ok(())
     }
 }

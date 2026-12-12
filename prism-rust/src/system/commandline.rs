@@ -215,7 +215,16 @@ fn option_value(
 
 /// Parses arguments after the executable name without resolving paths or URLs.
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CommandLine> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|argument| argument == "--open-archive") {
+        args.next();
+        let import = args.next().filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("An archive path or URL is required"))?;
+        if args.next().is_some() {
+            bail!("Expected a single archive path or URL");
+        }
+        return Ok(CommandLine { imports: vec![import], ..CommandLine::default() });
+    }
     let mut parsed = ParsedOptions::default();
     let mut positional = Vec::new();
 
@@ -273,6 +282,17 @@ mod tests {
 
     fn parse_args<const N: usize>(args: [&str; N]) -> Result<CommandLine> {
         parse(args.map(OsString::from))
+    }
+
+    #[test]
+    fn shell_associations_accept_exactly_one_archive() -> Result<()> {
+        let parsed = parse_args(["--open-archive", "C:\\My Packs\\Adventure.mrpack"])?;
+        assert_eq!(parsed.imports, [OsString::from("C:\\My Packs\\Adventure.mrpack")]);
+        assert_eq!(parsed.action, StartupAction::Run);
+        assert!(parse_args(["--open-archive", "modrinth://modpack/fixture", "--launch", "instance"]).is_err());
+        assert!(parse_args(["--open-archive"]).is_err());
+        assert!(parse_args(["--open-archive", ""]).is_err());
+        Ok(())
     }
 
     #[test]

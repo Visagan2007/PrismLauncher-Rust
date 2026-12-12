@@ -159,6 +159,16 @@ pub(super) struct VersionDetails {
     pub(super) arguments: Option<Arguments>,
     pub(super) minecraft_arguments: Option<String>,
     pub(super) logging: Option<Logging>,
+    #[serde(skip)]
+    pub(super) prism: PrismLaunchMetadata,
+}
+
+#[derive(Default)]
+pub(super) struct PrismLaunchMetadata {
+    pub(super) lwjgl: Option<(super::runtime_libraries::RuntimeKind, String)>,
+    pub(super) java_majors: Vec<u32>,
+    pub(super) jvm_args: Vec<String>,
+    pub(super) traits: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -343,11 +353,17 @@ pub(super) struct Component {
 
 pub(super) struct LaunchComponents {
     pub(super) loader: Option<(MinecraftLoader, String)>,
+    pub(super) lite_loader: Option<LiteLoaderSelection>,
     pub(super) runtime_libraries: Vec<super::runtime_libraries::RuntimeSelection>,
     pub(super) main_jar: Option<PathBuf>,
     pub(super) jar_mods: Vec<PathBuf>,
     pub(super) extra_jvm_args: Vec<String>,
     pub(super) patch_overrides: crate::instances::components::ComponentPatchOverrides,
+}
+
+pub(super) struct LiteLoaderSelection {
+    pub(super) version: String,
+    pub(super) local: bool,
 }
 
 #[derive(Clone, Copy)]

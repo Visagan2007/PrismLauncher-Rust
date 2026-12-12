@@ -2,6 +2,8 @@
 target/
 *.rs.bk
 *.pdb
+*.lib
+*.a
 *.exe
 *.dll
 *.so
@@ -11,7 +13,26 @@ target/
 *.exp
 *.app/
 *.class
+*.dmg
+*.AppImage
+*.appimage
+*.msi
+*.pkg
+*.deb
+*.rpm
+*.snap
+*.flatpak
+.flatpak-builder/
+.portable-*.zip
 /release-assets/
+/PrismLauncher-Rust
+/PrismLauncher-Rust-linux-*
+/PrismLauncher-Rust-macos-*
+/PrismLauncher-Rust-windows-*
+/release.json
+/release-notes.md
+/expected-assets.txt
+/uploaded-assets.txt
 
 # C++ and CMake build artifacts (upstream reference)
 build/
@@ -24,6 +45,11 @@ CMakeSettings.json
 compile_commands.json
 *.pro.user
 CMakeLists.txt.user*
+/install/
+/install-*/
+vcpkg_installed/
+.ninja_deps
+.ninja_log
 
 # Local instance, runtime, and cache data
 PrismRust/
@@ -35,28 +61,47 @@ instances/
 !/prism-rust/assets/icon-themes/**/instances/
 backups/
 *.tmp
+.tmp*
 .prism-rust/
 .prism-rust-trash/
 .prism-rust-stage-*/
 .prism-rust-import-*/
+.prism-stage-*/
+.prism-backup-*/
+.component-import-*/
+.resource-import-*/
+.copy-world-*/
+.import-world-*/
+.prism-java-*/
+prism-rust-archive-*/
 .prism-rust-local-peer.lock
 .prism-rust-local-peer.json
 .prism-rust-lock
 *.update.lock
 .PrismLauncher-Rust.*.new
 .PrismLauncher-Rust.*.old
+.prism-rust.*.new
+.prism-rust.*.old
+.http-validators/
+.msa_cache/
 live.check
 /assets/
 /cache/
 /icons/
 /iconthemes/
+/instance-template/
+/java/
 /libraries/
+/loader-profiles/
 /meta/
+/mods/
 /shortcut-icons/
 /skins/
 /themes/
+/translations/
 /versions/
 /Managed Java/
+/.minecraft/
 
 # Testing, coverage, and profiling
 coverage/
@@ -71,9 +116,18 @@ tarpaulin-report.html
 cobertura.xml
 perf.data
 perf.data.old
+flamegraph.svg
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
 playwright-report/
 test-results/
 
@@ -90,6 +144,9 @@ test-results/
 .settings/
 *.kdev4
 *.code-workspace
+*.sublime-project
+*.sublime-workspace
+.history/
 *.swp
 *.swo
 *.swn
@@ -100,29 +157,43 @@ test-results/
 .AppleDouble
 .LSOverride
 ._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+.TemporaryItems
 Thumbs.db
 Thumbs.db:encryptable
 ehthumbs.db
 ehthumbs_vista.db
 desktop.ini
 $RECYCLE.BIN/
+*:Zone.Identifier
 *.stackdump
 .directory
 .Trash-*
 .fuse_hidden*
 .nfs*
 
-# Logs, environment, and secrets
+# Logs, runtime config, crash dumps, and secrets
 *.log
 logs/
 crash-reports/
+*.dmp
+*.mdmp
 accounts.json
+accounts.lock
 instgroups.json
 updater-state.json
 private_packs.txt
 prismlauncher.cfg
+prismlauncher_update.cfg
 prism-rust.json
 prism-rust-invalid-*.json
+/qtlogging.ini
+*.p12
+*.pfx
+*.keychain-db
+notary-result.json
 .env
 .env.*
 !.env.example
@@ -137,9 +208,12 @@ superpowers/
 .worktrees/
 # Generated Graphify graphs and extraction caches.
 graphify-out/
+/output/
 .claude/settings.local.json
 .claude/worktrees/
 CLAUDE.local.md
+AGENTS.local.md
+GEMINI.local.md
 .playwright-mcp/
 
 # Upstream C++ reference source (not part of the Rust build)

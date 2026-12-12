@@ -1001,6 +1001,32 @@ fn new_instance_shell_renders_location_combobox_full_height_sidebar_and_recommen
         _ => false,
     });
     assert!(!has_location_label, "Location row must stay hidden unless additional_instance_dirs is non-empty");
+
+    form.loader_version.clear();
+    form.available_loaders.clear();
+    form.loaders_loading = true;
+    form.loader_request_id = 78;
+    launcher.dialog = Some(Dialog::New(form));
+    launcher.tx.send(Event::LoaderVersions(77, Err(anyhow::anyhow!("Stale loader error"))))?;
+    launcher.tx.send(Event::LoaderVersions(78, Err(anyhow::anyhow!("Loader service unavailable"))))?;
+    launcher.events(&ctx);
+    let Some(Dialog::New(mut form)) = launcher.dialog.take() else {
+        anyhow::bail!("Expected the New dialog to remain open after a loader error");
+    };
+    assert_eq!(form.loader_error.as_deref(), Some("Loader service unavailable"));
+    assert!(!form.loaders_loading);
+    assert!(!form.can_create_custom());
+    let failure = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 630.0));
+    });
+    for label in ["Loader service unavailable", "Retry"] {
+        assert!(failure.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.job.text == label)));
+    }
+    form.mod_loader = ModLoaderChoice::None;
+    launcher.load_loaders(&ctx, &mut form);
+    assert!(form.loader_error.is_none());
+    assert!(form.can_create_custom());
     Ok(())
 }
 
@@ -12013,6 +12039,15 @@ fn worlds_tab_guards_drops_under_modals_and_uses_active_progress_for_import_and_
         let _ = run_shell(launcher, vec![click(pos, false)], vec![]);
         Ok(run_shell(launcher, vec![], vec![]))
     };
+    let wait_for_world_task = |launcher: &mut Launcher| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && launcher.active_progress.is_some() {
+            launcher.events(&ctx);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(launcher.active_progress.is_none());
+        assert!(launcher.error.is_none());
+    };
 
     // 1. Open Copy InputName modal -> dropped .zip must be IGNORED while worlds_page.has_modal().
     let _ = run_shell(&mut launcher, vec![], vec![]);
@@ -12068,13 +12103,7 @@ fn worlds_tab_guards_drops_under_modals_and_uses_active_progress_for_import_and_
         "Importing world..."
     );
     assert!(launcher.active_progress.as_ref().unwrap().progress.snapshot().show_abort);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && launcher.active_progress.is_some() {
-        launcher.events(&ctx);
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(launcher.active_progress.is_none());
-    assert!(launcher.error.is_none());
+    wait_for_world_task(&mut launcher);
     assert_eq!(launcher.flash, "Imported world 'PackedWorld'.");
     assert!(saves_dir.join("PackedWorld").is_dir());
     let after_import_out = run_shell(&mut launcher, vec![], vec![]);
@@ -12120,19 +12149,45 @@ fn worlds_tab_guards_drops_under_modals_and_uses_active_progress_for_import_and_
         "Copying world..."
     );
     find_label_recursive(&copy_prog_out, "Abort")?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && launcher.active_progress.is_some() {
-        launcher.events(&ctx);
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(launcher.active_progress.is_none());
-    assert!(launcher.error.is_none());
+    wait_for_world_task(&mut launcher);
     assert_eq!(launcher.flash, "Copied world 'DupeWorld'.");
     assert!(saves_dir.join("DupeWorld").is_dir());
     let after_copy_out = run_shell(&mut launcher, vec![], vec![]);
     find_label_recursive(&after_copy_out, "DupeWorld")?;
 
-    // 5. Aborted Event::WorldTaskFinished clears active_progress and suppresses error modal.
+    // A folder drop imports the world by its NBT name and preserves the source.
+    let source_folder = root.path().join("External World");
+    fs::create_dir(&source_folder)?;
+    let mut level = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    level.write_all(b"\x0A\x00\x00\x0A\x00\x04Data\x08\x00\x09LevelName\x00\x0CFolder World\x00\x00")?;
+    let level = level.finish()?;
+    fs::write(source_folder.join("level.dat"), &level)?;
+    let marker = b"world data fixture";
+    fs::write(source_folder.join("playerdata.dat"), marker)?;
+    let drop_folder = |launcher: &mut Launcher, path: &Path| {
+        let _ = run_shell(
+            launcher,
+            vec![],
+            vec![egui::DroppedFile { path: Some(path.to_owned()), ..Default::default() }],
+        );
+        assert!(launcher.active_progress.is_some());
+        wait_for_world_task(launcher);
+    };
+    drop_folder(&mut launcher, &source_folder);
+    assert_eq!(launcher.flash, "Imported world 'Folder World'.");
+    let imported_folder = saves_dir.join("Folder World");
+    let after_folder_drop = run_shell(&mut launcher, vec![], vec![]);
+    find_label_recursive(&after_folder_drop, "Folder World")?;
+
+    let saves_count = fs::read_dir(&saves_dir)?.count();
+    drop_folder(&mut launcher, &imported_folder);
+    assert_eq!(fs::read_dir(&saves_dir)?.count(), saves_count);
+    for folder in [&source_folder, &imported_folder] {
+        assert_eq!(fs::read(folder.join("level.dat"))?, level);
+        assert_eq!(fs::read(folder.join("playerdata.dat"))?, marker);
+    }
+
+    // Aborted Event::WorldTaskFinished clears active_progress and suppresses error modal.
     let abort_prog = launcher.begin_active_progress(&ctx, "Please wait...", "Copying world...");
     abort_prog.abort();
     let _ = launcher.tx.send(Event::WorldTaskFinished {
@@ -12147,7 +12202,7 @@ fn worlds_tab_guards_drops_under_modals_and_uses_active_progress_for_import_and_
     assert!(launcher.error.is_none());
     assert_eq!(launcher.flash, "World operation cancelled.");
 
-    // 6. Partially-committed multi-zip abort invalidates worlds_page + cache and flashes summary.
+    // Partially-committed multi-zip abort invalidates worlds_page + cache and flashes summary.
     let partial_prog = launcher.begin_active_progress(&ctx, "Please wait...", "Importing worlds...");
     partial_prog.abort();
     let _ = launcher.tx.send(Event::WorldTaskFinished {

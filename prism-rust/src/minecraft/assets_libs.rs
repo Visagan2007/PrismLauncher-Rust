@@ -44,10 +44,12 @@ pub(super) fn download_client() -> Result<Client> {
             let builder = http::download_client_builder()?;
             builder
                 .redirect(Policy::custom(|attempt| {
-                    let native_redirect = attempt.previous().first()
-                        .is_some_and(|origin| lwjgl_download_redirect(origin, attempt.url()));
+                    let scoped_redirect = attempt.previous().first().is_some_and(|origin| {
+                        lwjgl_download_redirect(origin, attempt.url())
+                            || archive_snapshot_redirect(origin, attempt.url())
+                    });
                     if attempt.previous().len() >= 5
-                        || !(trusted_download(attempt.url()) || native_redirect)
+                        || !(trusted_download(attempt.url()) || scoped_redirect)
                     {
                         attempt.error("Unexpected Minecraft download redirect")
                     } else {
@@ -74,7 +76,7 @@ pub(super) fn trusted_download(url: &Url) -> bool {
         return true;
     }
     public_https(url)
-        && (lwjgl_github_path(url).is_some() || matches!(
+        && (archive_snapshot_path(url).is_some() || lwjgl_github_path(url).is_some() || matches!(
             url.host_str(),
             Some(
                 "piston-meta.mojang.com"
@@ -96,6 +98,22 @@ pub(super) fn trusted_download(url: &Url) -> bool {
                     | "build.lwjgl.org"
             )
         ))
+}
+
+fn archive_snapshot_path(url: &Url) -> Option<&str> {
+    if url.host_str() != Some("archive.org") || !public_https(url) {
+        return None;
+    }
+    let item = url.path().strip_prefix("/download/")?;
+    let (collection, file) = item.split_once('/')?;
+    (collection == "assets.minecraft.net-2013-11-13" && file.ends_with(".jar")).then_some(item)
+}
+
+fn archive_snapshot_redirect(origin: &Url, target: &Url) -> bool {
+    let Some(item) = archive_snapshot_path(origin) else { return false };
+    public_https(target)
+        && target.host_str().is_some_and(|host| host.ends_with(".archive.org"))
+        && target.path().split_once("/items/").is_some_and(|(_, file)| file == item)
 }
 
 fn public_https(url: &Url) -> bool {
@@ -1918,6 +1936,26 @@ pub(super) fn install_log_configuration_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minecraft_archive_download_stays_within_the_same_collection_file() -> Result<()> {
+        let snapshot = "assets.minecraft.net-2013-11-13/assets.minecraft.net/13w12_/minecraft.jar";
+        let source = Url::parse(&format!("https://archive.org/download/{snapshot}"))?;
+        let mirror = Url::parse(&format!("https://dn721705.ca.archive.org/0/items/{snapshot}"))?;
+        assert!(trusted_download(&source));
+        assert!(!trusted_download(&mirror));
+        assert!(archive_snapshot_redirect(&source, &mirror));
+        for url in [
+            "https://archive.org/download/other-collection/example.jar".to_owned(),
+            "https://dn721705.ca.archive.org/0/items/other-collection/example.jar".to_owned(),
+            format!("https://archive.org.example/0/items/{snapshot}"),
+        ] {
+            let untrusted = Url::parse(&url)?;
+            assert!(!trusted_download(&untrusted));
+            assert!(!archive_snapshot_redirect(&source, &untrusted));
+        }
+        Ok(())
+    }
 
     #[test]
     fn modern_and_legacy_native_classifiers_match_os_and_jvm_architecture() -> Result<()> {

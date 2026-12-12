@@ -4,6 +4,8 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{Url, blocking::Client};
+use serde::Deserialize;
+use crate::meta::{MetaClient, MetaIndex, MetaRequirement};
 use crate::system::{download_servers, http, http_cache::{self, CacheMode}};
 
 use super::assets_libs::{
@@ -12,9 +14,12 @@ use super::assets_libs::{
 };
 use super::library_order;
 use super::models::{
-    Argument, Arguments, LiteLoaderManifest, LoaderProfile, LoaderVersionEntry,
-    LoaderVersionInfo, MavenLibrary, MinecraftLoader, Version, VersionDetails, VersionManifest,
+    Argument, Arguments, AssetIndexDownload, GameDownloads, JavaVersion, Library, LibraryDownloads,
+    LiteLoaderManifest, LoaderProfile, LoaderVersionEntry, LoaderVersionInfo, LogConfiguration,
+    Logging, MavenLibrary, MinecraftLoader, PrismLaunchMetadata, Version, VersionDetails,
+    VersionManifest,
 };
+use super::runtime_libraries::RuntimeKind;
 use super::{MANIFEST_FRESHNESS, METADATA_LIMIT};
 
 fn version_manifest_url() -> String {
@@ -22,7 +27,31 @@ fn version_manifest_url() -> String {
 }
 
 pub fn versions() -> Result<Vec<Version>> {
-    Ok(fetch_manifest(&download_client()?)?.versions)
+    let mut versions = fetch_manifest(&download_client()?)?.versions;
+    if let Ok(index) = MetaClient::default().fetch_index("net.minecraft") {
+        merge_prism_catalog(&mut versions, index);
+    }
+    Ok(versions)
+}
+
+fn merge_prism_catalog(versions: &mut Vec<Version>, index: MetaIndex) {
+    let mut known: HashSet<_> = versions.iter().map(|entry| entry.id.clone()).collect();
+    versions.extend(index.versions.into_iter().filter_map(|entry| {
+        if !matches!(entry.kind.as_str(), "experiment" | "old_snapshot")
+            || entry.sha256.as_deref().is_none_or(str::is_empty)
+            || !known.insert(entry.version.clone())
+        {
+            return None;
+        }
+        Some(Version {
+            id: entry.version,
+            kind: entry.kind,
+            url: String::new(),
+            sha1: String::new(),
+            release_time: entry.release_time.unwrap_or_default(),
+        })
+    }));
+    versions.sort_by(|left, right| right.release_time.cmp(&left.release_time));
 }
 
 pub(super) fn sort_loader_version_entries(entries: &mut [LoaderVersionEntry]) {
@@ -388,7 +417,15 @@ pub(super) fn version_details(
     segment(id)?;
     check_cancelled(cancelled)?;
     let url = super::assets_libs::parse_download_url(&version_manifest_url())?;
-    let versions = launch_manifest(client, &url, root, id, cancelled)?;
+    let versions = match launch_manifest(client, &url, root, id, cancelled) {
+        Ok(versions) => versions,
+        Err(official) => {
+            check_cancelled(cancelled)?;
+            return MetaClient::with_cache(root, false).fetch_verified_component(
+                "net.minecraft", id, Some(cancelled), |body| parse_prism_version(body, id),
+            ).with_context(|| format!("Could not load the official Minecraft catalog for {id}: {official:#}"));
+        }
+    };
     let entry = versions
         .versions
         .iter()
@@ -411,6 +448,78 @@ pub(super) fn version_details(
         "Minecraft version metadata does not match the selected version"
     );
     Ok(details)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrismGameProfile {
+    format_version: u32,
+    uid: String,
+    version: String,
+    #[serde(rename = "type")]
+    kind: String,
+    main_class: Option<String>,
+    main_jar: PrismGameJar,
+    asset_index: AssetIndexDownload,
+    #[serde(default)]
+    libraries: Vec<Library>,
+    #[serde(default)]
+    requires: Vec<MetaRequirement>,
+    compatible_java_name: Option<String>,
+    #[serde(default)]
+    compatible_java_majors: Vec<u32>,
+    minecraft_arguments: Option<String>,
+    logging: Option<LogConfiguration>,
+    #[serde(default, rename = "+traits")]
+    traits: Vec<String>,
+    #[serde(default, rename = "+jvmArgs")]
+    jvm_args: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PrismGameJar {
+    downloads: LibraryDownloads,
+}
+
+pub(super) fn parse_prism_version(body: &[u8], expected_id: &str) -> Result<VersionDetails> {
+    let mut profile: PrismGameProfile = serde_json::from_slice(body)
+        .context("Read the Prism Minecraft profile")?;
+    ensure!(profile.format_version == 1 && profile.uid == "net.minecraft" && profile.version == expected_id,
+        "Unexpected Prism Minecraft metadata identity");
+    let client = profile.main_jar.downloads.artifact.context("Prism Minecraft profile has no client download")?.file;
+    let lwjgl = profile.requires.into_iter().find_map(|entry| {
+        let kind = RuntimeKind::from_uid(&entry.uid).filter(|kind| kind.is_lwjgl())?;
+        Some((kind, entry.equals.or(entry.suggests)?))
+    });
+    for library in &mut profile.libraries {
+        library.fill_missing_download_paths()?;
+    }
+    let java_version = profile.compatible_java_majors.first().map(|major| JavaVersion {
+        major_version: *major,
+        component: profile.compatible_java_name,
+    });
+    let main_class = profile.main_class.or_else(|| {
+        profile.traits.iter().any(|value| value == "legacyLaunch")
+            .then(|| "net.minecraft.client.Minecraft".to_owned())
+    }).context("Prism Minecraft profile has no main class")?;
+    Ok(VersionDetails {
+        id: profile.version,
+        kind: profile.kind,
+        main_class,
+        java_version,
+        asset_index: profile.asset_index,
+        downloads: GameDownloads { client },
+        libraries: profile.libraries,
+        arguments: None,
+        minecraft_arguments: profile.minecraft_arguments,
+        logging: profile.logging.map(|client| Logging { client }),
+        prism: PrismLaunchMetadata {
+            lwjgl,
+            java_majors: profile.compatible_java_majors,
+            jvm_args: profile.jvm_args,
+            traits: profile.traits,
+        },
+    })
 }
 
 pub(super) fn launch_manifest(

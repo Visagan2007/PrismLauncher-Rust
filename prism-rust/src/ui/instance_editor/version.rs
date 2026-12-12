@@ -1797,35 +1797,10 @@ pub(super) fn conflicting_enabled_loaders(
     target_uid: &str,
     comps: &[ProfileComponent],
 ) -> Vec<(usize, String, String)> {
-    let conflicts: &[&str] = match target_uid {
-        "net.neoforged" => &[
-            "net.minecraftforge",
-            "net.fabricmc.fabric-loader",
-            "org.quiltmc.quilt-loader",
-        ],
-        "net.minecraftforge" => &[
-            "net.neoforged",
-            "net.fabricmc.fabric-loader",
-            "org.quiltmc.quilt-loader",
-        ],
-        "net.fabricmc.fabric-loader" => &[
-            "net.minecraftforge",
-            "net.neoforged",
-            "org.quiltmc.quilt-loader",
-        ],
-        "org.quiltmc.quilt-loader" => &[
-            "net.minecraftforge",
-            "net.neoforged",
-            "net.fabricmc.fabric-loader",
-        ],
-        _ => &[],
-    };
-    if conflicts.is_empty() {
-        return Vec::new();
-    }
     comps
         .iter()
-        .filter(|comp| comp.enabled && !comp.is_custom && conflicts.contains(&comp.uid.as_str()))
+        .filter(|comp| comp.enabled && !comp.is_custom
+            && crate::instances::components::loader_components_conflict(target_uid, &comp.uid))
         .map(|comp| {
             let label = format!("{} {}", comp.name, comp.version).trim().to_owned();
             (comp.index, comp.uid.clone(), label)
@@ -1966,7 +1941,10 @@ mod tests {
             )]
         );
         assert!(conflicting_enabled_loaders("net.fabricmc.fabric-loader", &comps).is_empty());
-        assert!(conflicting_enabled_loaders("com.mumfrey.liteloader", &comps).is_empty());
+        assert_eq!(
+            conflicting_enabled_loaders("com.mumfrey.liteloader", &comps),
+            vec![(1, "net.fabricmc.fabric-loader".to_owned(), "Fabric Loader 0.16.10".to_owned())]
+        );
 
         let forge_comps = vec![
             make_comp(0, "net.minecraft", "Minecraft", "1.21.1", true, false),

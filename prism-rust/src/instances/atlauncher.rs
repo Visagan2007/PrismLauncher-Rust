@@ -18,12 +18,12 @@ use std::{
 use zip::ZipArchive;
 
 use super::{
-    CONFIG, Instance, Store, initialize_instance, is_loader_version, read_config, safe_zip_path,
-    validate_label,
+    CONFIG, Instance, Store, add_jar_mod, initialize_instance, is_loader_version, read_config,
+    safe_zip_path, validate_label,
 };
 use crate::{
     atlauncher::{
-        AtlContentSource, AtlDownload, AtlLoader, AtlManifest, AtlMod, AtlPack, AtlRelease,
+        AtlContentSource, AtlDownload, AtlLibrary, AtlLoader, AtlManifest, AtlMod, AtlPack, AtlRelease,
     },
     meta::MetaClient,
     system::http::{self, DigestKind, DownloadJobOptions, ExpectedHash, TransferError},
@@ -69,6 +69,12 @@ enum Integrity<'a> {
 
 type AtlPlannedMod<'a> = (&'a AtlMod, Placement, Option<&'a Path>);
 type AtlAcquire<'a> = dyn FnMut(&AtlManifest, Vec<AtlPlannedMod<'_>>, &Path) -> Result<()> + 'a;
+const ATL_PROFILE_UID: &str = "org.multimc.atlauncher.pack";
+const LEGACY_JAR_INPUTS: &str = "atlauncher-jar-inputs";
+const FORGE_UID: &str = "net.minecraftforge";
+const LITELOADER_UID: &str = "com.mumfrey.liteloader";
+const LITELOADER_MAIN: &str = "net.minecraft.launchwrapper.Launch";
+const LITELOADER_TWEAKER: &str = "com.mumfrey.liteloader.launch.LiteLoaderTweaker";
 
 impl Store {
     #[cfg(test)]
@@ -461,9 +467,16 @@ impl Store {
         let name = options.name.unwrap_or(&pack.name);
         validate_label("ATLauncher pack name", name)?;
         let mods = atlauncher_selected_mods(manifest, options.enabled_optional)?;
+        let eff_cancel = effective_cancelled(options.cancelled, progress);
+        let preferred_loader = resolve_loader(manifest, options.loader_version, eff_cancel)?;
+        let forge = legacy_forge_component(&mods, &manifest.minecraft, preferred_loader.as_ref(), eff_cancel)?;
+        let mut jar_inputs = Vec::new();
         let mut targets = BTreeSet::new();
         let mut resources = Vec::new();
         for item in mods {
+            if forge.is_some_and(|selected| std::ptr::eq(item, selected)) {
+                continue;
+            }
             let Some(placement) = placement(item, &manifest.minecraft)? else {
                 continue;
             };
@@ -491,16 +504,65 @@ impl Store {
                 );
                 None
             };
+            if let Placement::Copy(path) = &placement
+                && path.starts_with(LEGACY_JAR_INPUTS)
+            {
+                jar_inputs.push(path.clone());
+            }
             resources.push((item, placement, manual));
         }
-        check_legacy_profile(manifest, &resources)?;
+        let mut patch = pack_profile_patch(manifest, &resources, forge)?;
+        let libraries = manifest.libraries.iter().map(plan_library).collect::<Result<Vec<_>>>()?;
+        let metadata = MetaClient::with_cache(&self.root, false);
+        let mut seen_liteloader = BTreeSet::new();
+        let mut liteloader = None;
+        for (item, coordinate) in &libraries {
+            let mut component_library = false;
+            if let Some(version) = legacy_liteloader_version(&item.md5)
+                && version.split(['_', '-']).next() == Some(manifest.minecraft.as_str())
+            {
+                if !seen_liteloader.insert(version) {
+                    continue;
+                }
+                let profile = metadata.fetch_verified_component(
+                    LITELOADER_UID, version, eff_cancel,
+                    |bytes| localize_liteloader_profile(bytes, &manifest.minecraft, version, &item.file),
+                );
+                check_cancelled_with_progress(options.cancelled, progress)?;
+                if let Ok(profile) = profile {
+                    ensure!(liteloader.is_none(), "ATLauncher pack specifies multiple LiteLoader versions");
+                    liteloader = Some(profile);
+                    component_library = true;
+                }
+            }
+            let target = PathBuf::from("libraries").join(&item.file);
+            ensure!(targets.insert(path_key(&target)), "Duplicate ATLauncher library {}", item.file);
+            if !component_library {
+                patch["libraries"].as_array_mut().expect("initialized patch libraries").push(serde_json::json!({
+                    "name": coordinate, "MMC-hint": "local", "MMC-filename": item.file,
+                }));
+            }
+            resources.push((item, Placement::Copy(target), None));
+        }
+        if let Some(profile) = &liteloader {
+            // The LiteLoader component must own its entry points so disabling it disables its tweaker.
+            let overrides = patch.as_object_mut().expect("initialized pack patch");
+            if overrides.get("mainClass") == profile.get("mainClass") {
+                overrides.remove("mainClass");
+            }
+            if let Some(tweakers) = overrides.get_mut("+tweakers").and_then(serde_json::Value::as_array_mut) {
+                tweakers.retain(|tweaker| tweaker.as_str() != Some(LITELOADER_TWEAKER));
+                if tweakers.is_empty() {
+                    overrides.remove("+tweakers");
+                }
+            }
+        }
         resources.sort_by_key(|(_, destination, _)| match destination {
             Placement::Extract { .. } => 0,
             Placement::Exact { .. } => 1,
             Placement::Copy(_) => 2,
         });
-        let eff_cancel = effective_cancelled(options.cancelled, progress);
-        let loader = resolve_loader(manifest, options.loader_version, eff_cancel)?;
+        let loader = preferred_loader.or_else(|| forge.map(|item| (FORGE_UID, item.version.clone())));
         let icon = if matches!(options.icon, "" | "default") {
             "atlauncher"
         } else {
@@ -516,9 +578,19 @@ impl Store {
                 .as_ref()
                 .map(|(uid, version)| (*uid, version.as_str())),
         )?;
+        write_pack_profiles(stage.path(), &patch, liteloader.as_ref())?;
         record_pack(stage.path(), pack, release)?;
         let game = stage.path().join("minecraft");
         acquire(manifest, resources, &game)?;
+        for input in &jar_inputs {
+            check_cancelled_with_progress(options.cancelled, progress)?;
+            let input = stage.path().join(input);
+            add_jar_mod(stage.path(), &input).context("Register ATLauncher legacy JAR mod")?;
+            fs::remove_file(input)?;
+        }
+        if !jar_inputs.is_empty() {
+            fs::remove_dir(stage.path().join(LEGACY_JAR_INPUTS))?;
+        }
         check_cancelled_with_progress(options.cancelled, progress)?;
         let _lock = self.lock()?;
         check_cancelled_with_progress(options.cancelled, progress)?;
@@ -595,7 +667,7 @@ fn loader_uid(loader: &AtlLoader) -> Result<Option<&'static str>> {
     Ok(match loader.kind.to_ascii_lowercase().as_str() {
         "" => None,
         "fabric" => Some("net.fabricmc.fabric-loader"),
-        "forge" => Some("net.minecraftforge"),
+        "forge" => Some(FORGE_UID),
         "neoforge" => Some("net.neoforged"),
         kind => bail!("Unknown ATLauncher loader type {kind}"),
     })
@@ -668,31 +740,233 @@ fn resolve_loader(
     Ok(Some((uid, version)))
 }
 
-fn check_legacy_profile(manifest: &AtlManifest, resources: &[AtlPlannedMod<'_>]) -> Result<()> {
-    ensure!(
-        manifest.libraries.is_empty(),
-        "This ATLauncher pack requires custom launch libraries"
-    );
-    let applies = |dependency: &str| {
-        dependency.is_empty() || resources.iter().any(|(item, _, _)| item.name == dependency)
+fn legacy_forge_component<'a>(
+    mods: &[&'a AtlMod],
+    minecraft: &str,
+    preferred: Option<&(&str, String)>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Option<&'a AtlMod>> {
+    let Some(candidate) = mods.iter().copied().find(|item| {
+        item.kind == "forge" && is_loader_version(&item.version)
+    }) else {
+        return Ok(None);
     };
-    if let Some(main) = &manifest.main_class {
-        ensure!(
-            main.main_class.is_empty() || !applies(&main.depends),
-            "This ATLauncher pack requires a custom main class"
-        );
+    if let Some((uid, version)) = preferred {
+        return Ok((*uid == FORGE_UID && *version == candidate.version).then_some(candidate));
     }
-    if let Some(extra) = &manifest.extra_arguments {
-        ensure!(
-            !applies(&extra.depends)
-                || !extra
-                    .arguments
-                    .split_whitespace()
-                    .any(|argument| argument == "--tweakClass"
-                        || argument.starts_with("--tweakClass=")),
-            "This ATLauncher pack requires a legacy tweaker"
-        );
+    check_cancelled(cancelled)?;
+    let index = MetaClient::default().fetch_index(FORGE_UID);
+    check_cancelled(cancelled)?;
+    let available = index.is_ok_and(|index| index.versions.iter().any(|entry| {
+        entry.version == candidate.version && entry.minecraft_parent() == Some(minecraft)
+    }));
+    Ok(available.then_some(candidate))
+}
+
+fn pack_profile_patch(
+    manifest: &AtlManifest,
+    resources: &[AtlPlannedMod<'_>],
+    forge: Option<&AtlMod>,
+) -> Result<serde_json::Value> {
+    let applies = |dependency: &str| {
+        dependency.is_empty() || forge.is_some_and(|item| item.name == dependency)
+            || resources.iter().any(|(item, _, _)| item.name == dependency)
+    };
+    let mut patch = serde_json::json!({
+        "formatVersion": 1, "uid": ATL_PROFILE_UID, "name": "ATLauncher Pack",
+        "version": manifest.version, "libraries": [],
+    });
+    if let Some(main) = &manifest.main_class
+        && applies(&main.depends) && !main.main_class.is_empty()
+    {
+        patch["mainClass"] = validated_class(&main.main_class)?.into();
     }
+    if let Some(extra) = &manifest.extra_arguments
+        && applies(&extra.depends)
+    {
+        let mut tweakers = Vec::new();
+        let args = crate::minecraft::custom_commands::split_args(&extra.arguments);
+        let mut args = args.iter().map(String::as_str);
+        while let Some(arg) = args.next() {
+            let class = if arg == "--tweakClass" {
+                Some(args.next().context("ATLauncher tweaker is missing its class")?)
+            } else {
+                arg.strip_prefix("--tweakClass=")
+            };
+            if let Some(class) = class {
+                let class = validated_class(class)?;
+                if !tweakers.contains(&class) {
+                    tweakers.push(class);
+                }
+            }
+        }
+        if !tweakers.is_empty() {
+            patch["+tweakers"] = serde_json::json!(tweakers);
+        }
+    }
+    Ok(patch)
+}
+
+fn validated_class(class: &str) -> Result<&str> {
+    let class = class.trim();
+    ensure!(class.split('.').all(|part| {
+        !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+    }), "Invalid ATLauncher Java class {class:?}");
+    Ok(class)
+}
+
+fn legacy_liteloader_version(md5: &str) -> Option<&'static str> {
+    const RELEASES: &[(&str, &str)] = &[
+        ("61179803bcd5fb7790789b790908663d", "1.12-SNAPSHOT"),
+        ("1420785ecbfed5aff4a586c5c9dd97eb", "1.12.2-SNAPSHOT"),
+        ("073f68e2fcb518b91fd0d99462441714", "1.6.2_03"),
+        ("10a15b52fc59b1bfb9c05b56de1097d6", "1.6.2_02"),
+        ("b52f90f08303edd3d4c374e268a5acf1", "1.6.2_04"),
+        ("ea747e24e03e24b7cad5bc8a246e0319", "1.6.2_01"),
+        ("55785ccc82c07ff0ba038fe24be63ea2", "1.7.10_01"),
+        ("63ada46e033d0cb6782bada09ad5ca4e", "1.7.10_04"),
+        ("7983e4b28217c9ae8569074388409c86", "1.7.10_03"),
+        ("c09882458d74fe0697c7681b8993097e", "1.7.10_02"),
+        ("db7235aefd407ac1fde09a7baba50839", "1.7.10_00"),
+        ("6e9028816027f53957bd8fcdfabae064", "1.8"),
+        ("5e732dc446f9fe2abe5f9decaec40cde", "1.10-SNAPSHOT"),
+        ("3a98b5ed95810bf164e71c1a53be568d", "1.11.2-SNAPSHOT"),
+        ("ba8e6285966d7d988a96496f48cbddaa", "1.8.9-SNAPSHOT"),
+        ("8524af3ac3325a82444cc75ae6e9112f", "1.11-SNAPSHOT"),
+        ("53639d52340479ccf206a04f5e16606f", "1.5.2_01"),
+        ("1fcdcf66ce0a0806b7ad8686afdce3f7", "1.6.4_00"),
+        ("531c116f71ae2b11033f9a11a0f8e668", "1.6.4_01"),
+        ("4009eeb99c9068f608d3483a6439af88", "1.7.2_03"),
+        ("66f343354b8417abce1a10d557d2c6e9", "1.7.2_04"),
+        ("ab554c21f28fbc4ae9b098bcb5f4cceb", "1.7.2_05"),
+        ("e1d76a05a3723920e2f80a5e66c45f16", "1.7.2_02"),
+        ("00318cb0c787934d523f63cdfe8ddde4", "1.9-SNAPSHOT"),
+        ("986fd1ee9525cb0dcab7609401cef754", "1.9.4-SNAPSHOT"),
+        ("571ad5e6edd5ff40259570c9be588bb5", "1.9.4"),
+        ("1cdd72f7232e45551f16cc8ffd27ccf3", "1.10.2-SNAPSHOT"),
+        ("8a7c21f32d77ee08b393dd3921ced8eb", "1.10.2"),
+        ("b9bef8abc8dc309069aeba6fbbe58980", "1.12.1-SNAPSHOT"),
+    ];
+    RELEASES.iter().find_map(|&(checksum, version)| checksum.eq_ignore_ascii_case(md5).then_some(version))
+}
+
+fn localize_liteloader_profile(
+    bytes: &[u8],
+    minecraft: &str,
+    version: &str,
+    filename: &str,
+) -> Result<serde_json::Value> {
+    let mut profile: serde_json::Value = serde_json::from_slice(bytes)?;
+    ensure!(
+        profile["formatVersion"].as_u64() == Some(1)
+            && profile["uid"].as_str() == Some(LITELOADER_UID)
+            && profile["version"].as_str() == Some(version)
+            && profile["mainClass"].as_str() == Some(LITELOADER_MAIN)
+            && profile["+tweakers"].as_array().is_some_and(|tweakers| {
+                tweakers.iter().any(|value| value.as_str() == Some(LITELOADER_TWEAKER))
+            }),
+        "Unexpected ATLauncher LiteLoader {version} profile"
+    );
+    let requirements = profile["requires"].as_array().context("LiteLoader profile is missing requirements")?;
+    let mut parents = requirements.iter().filter(|entry| entry["uid"].as_str() == Some("net.minecraft"));
+    ensure!(
+        parents.next().and_then(|entry| entry["equals"].as_str()) == Some(minecraft)
+            && parents.next().is_none(),
+        "LiteLoader {version} does not target Minecraft {minecraft}"
+    );
+
+    let libraries = profile["libraries"].as_array_mut().context("LiteLoader profile is missing libraries")?;
+    let coordinate = format!("com.mumfrey:liteloader:{version}");
+    let mut localized = false;
+    for library in libraries {
+        let name = library["name"].as_str().context("LiteLoader library is missing its Maven coordinate")?;
+        if name.starts_with("com.mumfrey:liteloader:") {
+            ensure!(!localized && name == coordinate, "Unexpected LiteLoader JAR {name}");
+            *library = serde_json::json!({
+                "name": coordinate, "MMC-hint": "local", "MMC-filename": filename,
+            });
+            localized = true;
+        } else if matches!(library["url"].as_str(), Some("http://repo.liteloader.com/" | "https://repo.liteloader.com/")) {
+            library["url"] = "https://repo.maven.apache.org/maven2/".into();
+        }
+    }
+    ensure!(localized, "LiteLoader profile does not identify its expected JAR");
+    Ok(profile)
+}
+
+fn plan_library(library: &AtlLibrary) -> Result<(AtlMod, String)> {
+    ensure!(
+        matches!(library.download, AtlDownload::Direct | AtlDownload::Server),
+        "Unsupported download type for ATLauncher library {}", library.file
+    );
+    let file = relative_path(&library.file)?;
+    ensure!(
+        file.components().count() == 1 && file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jar")),
+        "Invalid ATLauncher library file {}", library.file
+    );
+    ensure!(
+        library.md5.is_empty() || valid_hex(&library.md5, 32),
+        "Invalid ATLauncher library MD5 for {}", library.file
+    );
+    let stem = file.file_stem().and_then(|stem| stem.to_str()).context("Invalid ATLauncher library file")?;
+    let coord = library_coordinate(&library.server, stem).unwrap_or_else(|| {
+        let id: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+            c
+        } else { '_' }).collect();
+        format!("org.multimc.atlauncher:{id}:1")
+    });
+    Ok((AtlMod {
+        name: format!("Library {}", library.file),
+        file: library.file.clone(),
+        url: library.url.clone(),
+        md5: library.md5.clone(),
+        download: library.download,
+        ..AtlMod::default()
+    }, coord))
+}
+
+fn library_coordinate(server: &str, stem: &str) -> Option<String> {
+    let coordinate_part = |part: &str| !part.is_empty()
+        && part.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b'+'));
+    if let Some((group_artifact, _)) = server.rsplit_once('/')
+        && let Some((group_and_name, version)) = group_artifact.rsplit_once('/')
+        && let Some((group, name)) = group_and_name.rsplit_once('/')
+        && group.split('/').all(coordinate_part) && coordinate_part(name) && coordinate_part(version)
+    {
+        return Some(format!("{}:{name}:{version}", group.replace('/', ".")));
+    }
+    for (name, group) in [("guava", "com.google.guava"), ("commons-lang3", "org.apache.commons")] {
+        if let Some(version) = stem.strip_prefix(name).and_then(|suffix| suffix.strip_prefix('-'))
+            && coordinate_part(version)
+        {
+            return Some(format!("{group}:{name}:{version}"));
+        }
+    }
+    None
+}
+
+fn write_pack_profiles(
+    stage: &Path,
+    patch: &serde_json::Value,
+    liteloader: Option<&serde_json::Value>,
+) -> Result<()> {
+    let has_pack_patch = !patch["mainClass"].is_null() || !patch["+tweakers"].is_null()
+        || patch["libraries"].as_array().is_some_and(|libraries| !libraries.is_empty());
+    if !has_pack_patch && liteloader.is_none() {
+        return Ok(());
+    }
+    let patches = stage.join("patches");
+    fs::create_dir_all(&patches)?;
+    let pack = stage.join("mmc-pack.json");
+    let mut contents: serde_json::Value = serde_json::from_slice(&fs::read(&pack)?)?;
+    let components = contents["components"].as_array_mut().context("Missing ATLauncher instance components")?;
+    for (uid, profile) in [(LITELOADER_UID, liteloader), (ATL_PROFILE_UID, has_pack_patch.then_some(patch))] {
+        if let Some(profile) = profile {
+            fs::write(patches.join(format!("{uid}.json")), serde_json::to_vec_pretty(profile)?)?;
+            components.push(serde_json::json!({"uid": uid, "version": profile["version"]}));
+        }
+    }
+    fs::write(pack, serde_json::to_vec_pretty(&contents)?)?;
     Ok(())
 }
 
@@ -715,6 +989,11 @@ fn record_pack(stage: &Path, pack: &AtlPack, release: &AtlRelease) -> Result<()>
 fn placement(item: &AtlMod, minecraft: &str) -> Result<Option<Placement>> {
     Ok(match item.kind.as_str() {
         "root" | "mcpc" | "millenaire" => None,
+        "forge" | "jar" => {
+            let name = relative_path(&item.file)?;
+            ensure!(name.components().count() == 1, "Invalid ATLauncher JAR mod file {}", item.file);
+            Some(Placement::Copy(Path::new(LEGACY_JAR_INPUTS).join(name)))
+        }
         "extract" => {
             let folder = item.extract_folder.replace("%s%", "/");
             let folder = folder.trim_matches('/');
@@ -741,7 +1020,9 @@ fn placement(item: &AtlMod, minecraft: &str) -> Result<Option<Placement>> {
             file: relative_path(&item.decomp_file)?,
         }),
         kind => Some(Placement::Copy(
-            target_directory(kind, minecraft)?.join(relative_path(&item.file)?),
+            Path::new("minecraft")
+                .join(target_directory(kind, minecraft)?)
+                .join(relative_path(&item.file)?),
         )),
     })
 }
@@ -950,7 +1231,7 @@ fn commit_staged_asset(
 ) -> Result<()> {
     match placement {
         Placement::Copy(path) => {
-            let path = game.join(path);
+            let path = game.parent().context("Missing ATLauncher instance folder")?.join(path);
             fs::create_dir_all(path.parent().context("ATLauncher file has no parent")?)?;
             copy_asset(file, File::create(path)?, None, Integrity::None, cancelled)?;
             Ok(())
@@ -982,7 +1263,7 @@ fn install_asset(
 ) -> Result<()> {
     match placement {
         Placement::Copy(path) => {
-            let path = game.join(path);
+            let path = game.parent().context("Missing ATLauncher instance folder")?.join(path);
             fs::create_dir_all(path.parent().context("ATLauncher file has no parent")?)?;
             copy_asset(source, File::create(path)?, None, md5_for(item), cancelled)?;
             Ok(())
@@ -1443,6 +1724,222 @@ mod tests {
         assert!(store.list()?.is_empty());
         assert_eq!(fs::read_dir(store.instances_dir())?.count(), 0);
         assert!(!root.path().join("outside.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn installs_verified_launch_libraries_and_active_legacy_entry_points() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().join("launcher"))?;
+        let pack = pack()?;
+        let release = &pack.versions[0];
+        let payload = b"fixture runtime library";
+        let jar_mod = zip(&[("Legacy.class", "legacy fixture")])?;
+        let mut source = json!({
+            "version": release.version, "minecraft": release.minecraft, "noConfigs": true,
+            "mainClass": {"mainClass": "fixture.CustomMain"},
+            "extraArguments": {"arguments": "--tweakClass \"fixture.FirstTweaker\" --tweakClass=fixture.SecondTweaker --tweakClass=fixture.FirstTweaker"},
+            "libraries": [{
+                "file": "launch-support.jar",
+                "server": "com/example/support/1.0/support-1.0.jar",
+                "url": "launch-support.jar", "download": "server",
+                "md5": format!("{:x}", Md5::digest(payload))
+            }],
+            "mods": [resource("Legacy fix", "jar", "server", "legacy.jar", "legacy.jar", &jar_mod)]
+        });
+        let install = |manifest: &AtlManifest| store.install_atlauncher_pack(
+            &pack, release, manifest,
+            AtlInstallOptions {
+                name: None, group: "", icon: "default", enabled_optional: &[],
+                loader_version: None, manual_files: &BTreeMap::new(), skipped_browser: &[],
+                cancelled: None, on_progress: None,
+            },
+            |asset| {
+                match asset {
+                    AtlAsset::ServerFile("launch-support.jar") => Ok(Cursor::new(payload.as_slice())),
+                    AtlAsset::ServerFile("legacy.jar") => Ok(Cursor::new(jar_mod.as_slice())),
+                    _ => bail!("Unexpected fixture download"),
+                }
+            },
+        );
+        let installed = install(&serde_json::from_value(source.clone())?)?;
+        assert_eq!(fs::read(installed.path.join("libraries/launch-support.jar"))?, payload);
+        let overrides = super::super::components::resolve_component_patch_overrides(&installed)?;
+        assert_eq!(overrides.main_class.as_deref(), Some("fixture.CustomMain"));
+        assert_eq!(overrides.tweakers, ["fixture.FirstTweaker", "fixture.SecondTweaker"]);
+        assert_eq!(overrides.libraries[0]["name"], "com.example:support:1.0");
+        assert_eq!(overrides.libraries[0]["MMC-filename"], "launch-support.jar");
+        assert_eq!(overrides.libraries[0]["MMC-hint"], "local");
+        let pack: serde_json::Value = serde_json::from_slice(&fs::read(installed.path.join("mmc-pack.json"))?)?;
+        let jar_uid = pack["components"].as_array().unwrap().iter()
+            .filter_map(|component| component["uid"].as_str())
+            .find(|uid| super::super::is_local_jar_mod(uid)).context("Missing staged JAR mod")?;
+        let installed_jars = super::super::jarmods::jar_mod_paths(&installed.path, &[jar_uid.to_owned()])?;
+        assert_eq!(fs::read(&installed_jars[0])?, jar_mod);
+        assert!(!installed.path.join(LEGACY_JAR_INPUTS).exists());
+
+        source["libraries"][0]["md5"] = json!("0".repeat(32));
+        assert!(install(&serde_json::from_value(source)?).is_err());
+        assert_eq!(store.list()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn plans_legacy_liteloader_as_a_verified_independent_component() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().join("launcher"))?;
+        let pack: AtlPack = serde_json::from_value(json!({
+            "id": 1, "type": "public", "name": "Legacy Pack",
+            "versions": [{"version": "fixture", "minecraft": "1.7.10"}],
+        }))?;
+        let release = &pack.versions[0];
+        let version = "1.7.10_04";
+        let checksum = "63ADA46E033D0CB6782BADA09AD5CA4E";
+        let manifest: AtlManifest = serde_json::from_value(json!({
+            "version": release.version, "minecraft": release.minecraft, "noConfigs": true,
+            "loader": {"type": "forge", "metadata": {"version": "10.13.4.1614"}},
+            "mainClass": {"mainClass": LITELOADER_MAIN},
+            "extraArguments": {"arguments": format!("--tweakClass {LITELOADER_TWEAKER} --tweakClass fixture.CustomTweaker")},
+            "libraries": [
+                {"file": "known.jar", "url": "known.jar", "download": "server", "md5": checksum},
+                {"file": "duplicate.jar", "url": "duplicate.jar", "download": "server", "md5": checksum},
+                {"file": "other.jar", "url": "other.jar", "download": "server"},
+            ],
+        }))?;
+        let metadata = json!({
+            "formatVersion": 1, "uid": LITELOADER_UID, "version": version, "name": "LiteLoader",
+            "requires": [{"uid": "net.minecraft", "equals": "1.7.10"}],
+            "mainClass": LITELOADER_MAIN, "+tweakers": [LITELOADER_TWEAKER],
+            "libraries": [
+                {"name": "net.minecraft:launchwrapper:1.11"},
+                {"name": "org.ow2.asm:asm-all:5.0.3", "url": "http://repo.liteloader.com/"},
+                {"name": format!("com.mumfrey:liteloader:{version}"), "url": "http://dl.liteloader.com/versions/"},
+            ],
+        });
+        let bytes = serde_json::to_vec(&metadata)?;
+        assert!(localize_liteloader_profile(&bytes, "1.6.4", version, "known.jar").is_err());
+        let base = http::download_servers().metadata_base();
+        let cache = crate::system::download_servers::metadata_cache(&store.root.join("meta"), &base).join(LITELOADER_UID);
+        fs::create_dir_all(&cache)?;
+        fs::write(cache.join(format!("{version}.json")), &bytes)?;
+        let index = cache.join("index.json");
+        fs::write(&index, serde_json::to_vec(&json!({
+            "formatVersion": 1, "uid": LITELOADER_UID, "name": "LiteLoader",
+            "versions": [{"version": version, "sha256": format!("{:x}", sha2::Sha256::digest(&bytes))}],
+        }))?)?;
+        let manual_files = BTreeMap::new();
+        let options = || AtlInstallOptions {
+            name: None, group: "", icon: "default", enabled_optional: &[],
+            loader_version: None, manual_files: &manual_files, skipped_browser: &[],
+            cancelled: None, on_progress: None,
+        };
+        let check_plan = |manifest: &AtlManifest, with_component, expected_main: Option<&str>| -> Result<()> {
+            let error = store.install_atlauncher_pack_inner(
+                &pack, release, manifest, &options(), None,
+                &mut |_, resources, game| {
+                    assert_eq!(resources.iter().map(|(item, _, _)| item.file.as_str()).collect::<Vec<_>>(), ["known.jar", "other.jar"]);
+                    assert_eq!(resources[0].0.md5, checksum);
+                    assert!(matches!(&resources[0].1, Placement::Copy(path) if path == &Path::new("libraries").join("known.jar")));
+                    let stage = game.parent().unwrap();
+                    let components: serde_json::Value = serde_json::from_slice(&fs::read(stage.join("mmc-pack.json"))?)?;
+                    let uids = components["components"].as_array().unwrap().iter()
+                        .map(|entry| entry["uid"].as_str().unwrap()).collect::<Vec<_>>();
+                    let patches = stage.join("patches");
+                    let pack_patch: serde_json::Value = serde_json::from_slice(&fs::read(patches.join(format!("{ATL_PROFILE_UID}.json")))?)?;
+                    let lite_path = patches.join(format!("{LITELOADER_UID}.json"));
+                    if with_component {
+                        assert_eq!(uids, ["net.minecraft", FORGE_UID, LITELOADER_UID, ATL_PROFILE_UID]);
+                        assert_eq!(components["components"][2]["version"], version);
+                        let lite_patch: serde_json::Value = serde_json::from_slice(&fs::read(lite_path)?)?;
+                        assert_eq!(lite_patch["requires"], metadata["requires"]);
+                        assert_eq!(lite_patch["mainClass"], LITELOADER_MAIN);
+                        assert_eq!(lite_patch["+tweakers"], json!([LITELOADER_TWEAKER]));
+                        assert_eq!(lite_patch["libraries"][0], metadata["libraries"][0]);
+                        assert_eq!(lite_patch["libraries"][1]["url"], "https://repo.maven.apache.org/maven2/");
+                        assert_eq!(lite_patch["libraries"][2], json!({
+                            "name": format!("com.mumfrey:liteloader:{version}"), "MMC-hint": "local", "MMC-filename": "known.jar",
+                        }));
+                        assert_eq!(pack_patch["+tweakers"], json!(["fixture.CustomTweaker"]));
+                    } else {
+                        assert_eq!(uids, ["net.minecraft", FORGE_UID, ATL_PROFILE_UID]);
+                        assert!(!lite_path.exists());
+                        assert_eq!(pack_patch["libraries"][0]["MMC-filename"], "known.jar");
+                        assert_eq!(pack_patch["+tweakers"], json!([LITELOADER_TWEAKER, "fixture.CustomTweaker"]));
+                    }
+                    assert_eq!(pack_patch["mainClass"].as_str(), expected_main);
+                    assert_eq!(pack_patch["libraries"].as_array().unwrap().last().unwrap()["MMC-filename"], "other.jar");
+                    bail!("Stop after checking the staged installation plan")
+                },
+            ).err().context("Expected the fixture to abort before the instance is committed")?;
+            assert!(error.to_string().contains("Stop after checking"), "{error:#}");
+            Ok(())
+        };
+        check_plan(&manifest, true, None)?;
+        let mut custom_main = manifest.clone();
+        custom_main.main_class.as_mut().unwrap().main_class = "fixture.CustomMain".into();
+        check_plan(&custom_main, true, Some("fixture.CustomMain"))?;
+        let error = store.install_atlauncher_pack(&pack, release, &manifest, options(), |_| {
+            Ok(Cursor::new(b"substituted jar".as_slice()))
+        }).err().context("Expected bad LiteLoader JAR checksum")?;
+        assert!(format!("{error:#}").contains("MD5 does not match"), "{error:#}");
+
+        fs::write(&index, serde_json::to_vec(&json!({
+            "formatVersion": 1, "uid": LITELOADER_UID, "name": "LiteLoader", "versions": [],
+        }))?)?;
+        check_plan(&manifest, false, Some(LITELOADER_MAIN))?;
+        assert!(store.list()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "downloads the published Resonant Rise LiteLoader JAR and the Minecraft and Forge dependencies"]
+    fn live_resonant_rise_stages_verified_liteloader() -> Result<()> {
+        let pack = crate::atlauncher::fetch_catalog()?.into_iter()
+            .find(|pack| pack.safe_name() == "ResonantRise").context("Resonant Rise is missing from the ATLauncher catalog")?;
+        let release = pack.versions.iter().find(|release| release.version == "3.4.0.3")
+            .context("Resonant Rise 3.4.0.3 is missing from the ATLauncher catalog")?;
+        let mut manifest = crate::atlauncher::fetch_manifest(&pack, release)?;
+        manifest.no_configs = true;
+        manifest.mods.retain(|item| item.kind == "forge");
+        manifest.libraries.retain(|library| legacy_liteloader_version(&library.md5).is_some());
+        let [library] = manifest.libraries.as_slice() else {
+            bail!("Expected one LiteLoader JAR in Resonant Rise 3.4.0.3")
+        };
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let source = AtlContentSource::from_config_or_default()?;
+        let asset_url = |asset: AtlAsset<'_>| -> Result<Url> {
+            match asset {
+                AtlAsset::ConfigArchive => bail!("Fixture excludes pack configs"),
+                AtlAsset::ServerFile(path) => source.file_url(path),
+                AtlAsset::DirectFile(url) => source.direct_url(url),
+            }
+        };
+        let instance = store.install_atlauncher_pack_with_progress(
+            &pack, release, &manifest,
+            AtlInstallOptions {
+                name: None, group: "", icon: "default", enabled_optional: &[],
+                loader_version: None, manual_files: &BTreeMap::new(), skipped_browser: &[],
+                cancelled: None, on_progress: None,
+            },
+            None,
+            |asset| asset_url(asset).ok(),
+            |asset, stage, size, hash, step, cancel| {
+                let url = asset_url(asset).map_err(|err| TransferError::from_anyhow(None, err))?;
+                download_atlauncher_asset_for_job(url, &source, stage, size, hash, cancel, Some(step))
+            },
+        )?;
+        let installed = fs::read(instance.path.join("libraries").join(&library.file))?;
+        assert_eq!(format!("{:x}", Md5::digest(installed)), library.md5.to_ascii_lowercase());
+        let patch = super::super::components::read_component_patch(&instance.path.join("patches"), LITELOADER_UID)
+            .context("Expected installed LiteLoader component patch")?;
+        assert_eq!(patch["version"], "1.7.10_04");
+        assert!(super::super::components::load_instance_components(&instance)?
+            .iter().any(|component| component.uid == FORGE_UID && component.version == "10.13.4.1614"));
+        crate::minecraft::validate_launch_profile(&instance)?;
+        crate::minecraft::download_instance_files_with_progress(
+            &store.root, &instance, &AtomicBool::new(false), 8, |phase| eprintln!("{phase}"), None,
+        )?;
         Ok(())
     }
 

@@ -1409,6 +1409,7 @@ impl Launcher {
     fn load_loaders(&mut self, ctx: &Context, form: &mut NewForm) {
         form.available_loaders.clear();
         form.loader_version.clear();
+        form.loader_error = None;
         let Some(uid) = form.mod_loader.uid() else {
             form.loaders_loading = false;
             return;
@@ -2021,6 +2022,7 @@ impl Launcher {
                         && form.loaders_loading
                         && form.loader_request_id == id
                     {
+                        crate::system::launcher_log::job_result("Mod loader version listing", &result);
                         form.loaders_loading = false;
                         match result {
                             Ok(versions) => {
@@ -2032,7 +2034,7 @@ impl Launcher {
                                     .unwrap_or_default();
                                 form.available_loaders = versions;
                             }
-                            Err(error) => self.show_error(error),
+                            Err(error) => form.loader_error = Some(format!("{error:#}")),
                         }
                     } else if matches!(self.dialog, Some(Dialog::Edit(..)))
                         && self.editor_page_state.version_page.has_loader_request(id)

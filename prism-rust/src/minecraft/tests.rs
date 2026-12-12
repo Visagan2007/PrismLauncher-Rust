@@ -441,6 +441,57 @@ fn main() -> std::io::Result<()> {
             assert_eq!(path.canonicalize()?, local_libs.join("selected-glfw.jar").canonicalize()?);
         }
     }
+
+    let pack_library = local_libs.join("atlauncher-pack.jar");
+    fs::write(&pack_library, b"ATLauncher custom library")?;
+    let pack_uid = "org.multimc.atlauncher.pack";
+    fs::write(patch_dir.join(format!("{pack_uid}.json")), serde_json::to_vec(&serde_json::json!({
+        "formatVersion": 1, "uid": pack_uid, "version": "1", "mainClass": "fixture.PackMain",
+        "+tweakers": ["fixture.PackTweaker"],
+        "libraries": [{
+            "name": "org.multimc.atlauncher:pack:1", "MMC-hint": "local", "MMC-filename": "atlauncher-pack.jar"
+        }]
+    }))?)?;
+    let mut patched_pack = pack.clone();
+    patched_pack["components"].as_array_mut().unwrap().push(serde_json::json!({
+        "uid": pack_uid, "version": "1"
+    }));
+    fs::write(&pack_path, serde_json::to_vec(&patched_pack)?)?;
+    run(&settings)?;
+    let invocation = fs::read_to_string(instance.game_dir().join("fixture.argv"))?;
+    let args: Vec<_> = invocation.split_terminator('\0').collect();
+    let classpath = args.windows(2).find(|pair| pair[0] == "-cp").unwrap()[1];
+    let pack_library = pack_library.canonicalize()?;
+    assert!(std::env::split_paths(classpath).any(|path| path.canonicalize().ok().as_ref() == Some(&pack_library)));
+    assert!(args.contains(&"fixture.PackMain"));
+    assert!(!args.contains(&"fixture.Minecraft"));
+    assert!(args.windows(2).any(|pair| pair == ["--tweakClass", "fixture.PackTweaker"]));
+
+    let lite_uid = MinecraftLoader::LiteLoader.uid();
+    let lite_tweaker = "com.mumfrey.liteloader.launch.LiteLoaderTweaker";
+    fs::write(patch_dir.join(format!("{lite_uid}.json")), serde_json::to_vec(&serde_json::json!({
+        "formatVersion": 1, "uid": lite_uid, "version": "1.12.2-SNAPSHOT", "mainClass": "fixture.LiteLoaderMain",
+        "+tweakers": [lite_tweaker],
+        "requires": [{"uid": "net.minecraft", "equals": game_version}],
+        "libraries": [{
+            "name": "com.mumfrey:liteloader:1.12.2-SNAPSHOT", "MMC-hint": "local", "MMC-filename": "atlauncher-pack.jar"
+        }]
+    }))?)?;
+    let mut local_lite_pack = pack.clone();
+    let components = local_lite_pack["components"].as_array_mut().unwrap();
+    components.retain(|component| component["uid"] == "net.minecraft");
+    components.push(serde_json::json!({"uid": lite_uid, "version": "1.12.2-SNAPSHOT"}));
+    fs::create_dir_all(fixture_paths[1].parent().unwrap())?;
+    fs::write(&fixture_paths[1], coordinates[1])?;
+    fs::write(&pack_path, serde_json::to_vec(&local_lite_pack)?)?;
+    super::launch::download_instance_files_with_progress(&store.root, &instance, &AtomicBool::new(false), 2, |_| {}, None)?;
+    run(&settings)?;
+    let invocation = fs::read_to_string(instance.game_dir().join("fixture.argv"))?;
+    let args: Vec<_> = invocation.split_terminator('\0').collect();
+    let classpath = args.windows(2).find(|pair| pair[0] == "-cp").unwrap()[1];
+    assert!(std::env::split_paths(classpath).any(|path| path.canonicalize().ok().as_ref() == Some(&pack_library)));
+    assert!(args.contains(&"fixture.LiteLoaderMain"));
+    assert!(args.windows(2).any(|pair| pair == ["--tweakClass", lite_tweaker]));
     fs::write(&pack_path, original_pack)?;
 
     // Launch with a configured skin passes -Dminecraft.api.discovery.host before the main class
@@ -595,6 +646,101 @@ fn launch_manifest_reuses_fresh_and_offline_version_lists() -> Result<()> {
 
     file.set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))?;
     assert_eq!(launch_manifest(&client, &url, root.path(), "fixture", &cancelled)?.versions[0].id, "fixture");
+    Ok(())
+}
+
+#[test]
+fn prism_profile_supplies_legacy_runtime_and_game_paths() -> Result<()> {
+    let template = serde_json::json!({
+        "formatVersion": 1, "uid": "net.minecraft", "version": "13w12~", "type": "old_snapshot",
+        "mainJar": {"downloads": {"artifact": {
+            "url": "https://example.invalid/client.jar", "sha1": "a".repeat(40), "size": 1
+        }}},
+        "assetIndex": {
+            "id": "pre-1.6", "url": "https://example.invalid/assets.json", "sha1": "b".repeat(40), "size": 1
+        },
+        "libraries": [{"name": "fixture:helper:1", "downloads": {"artifact": {
+            "url": "https://example.invalid/helper.jar", "sha1": "c".repeat(40), "size": 1
+        }}}],
+        "requires": [{"uid": "org.lwjgl", "suggests": "2.9.4-nightly-20150209"}],
+        "compatibleJavaMajors": [8], "+traits": ["legacyLaunch", "legacyServices"],
+        "+jvmArgs": ["-Dfixture=true"], "minecraftArguments": "${auth_player_name} ${auth_session}"
+    });
+    let bytes = serde_json::to_vec(&template)?;
+    assert!(super::loaders::parse_prism_version(&bytes, "another-version").is_err());
+    let mut profile = super::loaders::parse_prism_version(&bytes, "13w12~")?;
+    let root = tempfile::tempdir()?;
+    let store = crate::instances::Store::new(root.path().to_owned())?;
+    let instance = store.create("Old Snapshot", "", "13w12~", "grass")?;
+    let mut components = super::launch::launch_components(&instance)?;
+    super::launch::apply_prism_launch_metadata(&mut profile, &mut components);
+    assert!(super::launch::is_legacy_applet(&profile, &components));
+    assert_eq!(profile.downloads.client.url, "https://example.invalid/client.jar");
+    assert_eq!(profile.libraries[0].downloads.artifact.as_ref().unwrap().path, "fixture/helper/1/helper-1.jar");
+    assert_eq!(components.runtime_libraries[0].version.as_deref(), Some("2.9.4-nightly-20150209"));
+    assert_eq!(components.patch_overrides.compatible_java_majors, [8]);
+    assert_eq!(components.extra_jvm_args, ["-Dfixture=true"]);
+    Ok(())
+}
+
+#[test]
+fn forge_and_liteloader_can_share_one_launch_profile() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = crate::instances::Store::new(root.path().to_owned())?;
+    let instance = store.create_with_loader(
+        "Legacy loader pair", "", "1.7.10", "default", Some(("net.minecraftforge", "10.13.4.1614")), None,
+    )?;
+    let lite_uid = MinecraftLoader::LiteLoader.uid();
+    let pack_path = instance.path.join("mmc-pack.json");
+    let mut pack: serde_json::Value = serde_json::from_slice(&fs::read(&pack_path)?)?;
+    pack["components"].as_array_mut().unwrap()
+        .push(serde_json::json!({"uid": lite_uid, "version": "1.7.10_04"}));
+    fs::write(&pack_path, serde_json::to_vec(&pack)?)?;
+    let components = super::launch::launch_components(&instance)?;
+    assert!(matches!(components.loader, Some((MinecraftLoader::Forge, ref version)) if version == "10.13.4.1614"));
+    assert_eq!(components.lite_loader.as_ref().map(|lite| lite.version.as_str()), Some("1.7.10_04"));
+    assert!(crate::instances::components::load_instance_components(&instance)?
+        .iter().all(|component| component.problems.is_empty()));
+
+    let patches = instance.path.join("patches");
+    fs::create_dir(&patches)?;
+    let local_patch = patches.join(format!("{lite_uid}.json"));
+    fs::write(&local_patch, serde_json::to_vec(&serde_json::json!({
+        "formatVersion": 1, "uid": lite_uid, "version": "1.7.10_04",
+        "requires": [{"uid": "net.minecraft", "equals": "1.6.4"}],
+        "libraries": [{"name": "com.mumfrey:liteloader:1.7.10_04", "MMC-hint": "local", "MMC-filename": "fixture.jar"}]
+    }))?)?;
+    let error = super::launch::validate_launch_profile(&instance).unwrap_err();
+    assert!(error.to_string().contains("The local LiteLoader patch does not support Minecraft 1.7.10"));
+    fs::remove_file(local_patch)?;
+
+    let primary = pack["components"].as_array_mut().unwrap().iter_mut()
+        .find(|component| component["uid"] == "net.minecraftforge").unwrap();
+    *primary = serde_json::json!({"uid": "net.fabricmc.fabric-loader", "version": "0.16.10"});
+    fs::write(&pack_path, serde_json::to_vec(&pack)?)?;
+    let error = super::launch::validate_launch_profile(&instance).unwrap_err();
+    assert!(error.to_string().contains("LiteLoader can only be combined with Forge"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "downloads public Minecraft and Prism metadata and game files for two snapshot versions"]
+fn prism_only_versions_resolve_live_metadata_and_download_game_files() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = crate::instances::Store::new(root.path().to_owned())?;
+    let catalogue = super::loaders::versions()?;
+    let cancelled = AtomicBool::new(false);
+    let client = download_client()?;
+    for (id, kind) in [("13w12~", "old_snapshot"), ("1.18_experimental-snapshot-1", "experiment")] {
+        assert!(catalogue.iter().any(|version| version.id == id && version.kind == kind));
+        let version = version_details(&client, &store.root, id, &cancelled)?;
+        assert_eq!(version.kind, kind);
+        assert!(version.prism.lwjgl.is_some());
+        assert_eq!(version.downloads.client.sha1.len(), 40);
+        let instance = store.create(id, "", id, "grass")?;
+        super::launch::download_instance_files_with_progress(&store.root, &instance, &cancelled, 8, |_| {}, None)?;
+        assert!(store.root.join("versions").join(id).join(format!("{id}.jar")).is_file());
+    }
     Ok(())
 }
 
@@ -1970,10 +2116,12 @@ fn detects_pre_1_6_applets_and_parses_liteloader_and_patch_overrides() -> Result
             arguments: None,
             minecraft_arguments: mc_args.map(str::to_owned),
             logging: None,
+            prism: Default::default(),
         }
     };
-    let empty_components = super::models::LaunchComponents {
+    let mut empty_components = super::models::LaunchComponents {
         loader: None,
+        lite_loader: None,
         runtime_libraries: Vec::new(),
         main_jar: None,
         jar_mods: Vec::new(),
@@ -1992,8 +2140,14 @@ fn detects_pre_1_6_applets_and_parses_liteloader_and_patch_overrides() -> Result
         &make_details("1.6.4", "legacy", Some("--username ${auth_player_name}")),
         &empty_components
     ));
+    empty_components.patch_overrides.main_class = Some("org.example.CustomMain".into());
+    assert!(!super::launch::is_legacy_applet(
+        &make_details("1.5.2", "pre-1.6", None),
+        &empty_components
+    ));
+    empty_components.patch_overrides.main_class = None;
     let liteloader_components = super::models::LaunchComponents {
-        loader: Some((MinecraftLoader::LiteLoader, "1.12.2-SNAPSHOT".into())),
+        lite_loader: Some(super::models::LiteLoaderSelection { version: "1.12.2-SNAPSHOT".into(), local: false }),
         ..empty_components
     };
     assert!(!super::launch::is_legacy_applet(

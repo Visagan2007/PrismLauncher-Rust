@@ -1,4 +1,4 @@
-name: Release standalone launcher
+name: Release launcher
 
 on:
   push:
@@ -74,7 +74,7 @@ jobs:
           - runner: macos-latest
             target: aarch64-apple-darwin
             asset: PrismLauncher-Rust-macos-aarch64
-          - runner: macos-latest
+          - runner: macos-15-intel
             target: x86_64-apple-darwin
             asset: PrismLauncher-Rust-macos-x86_64
     env:
@@ -82,6 +82,18 @@ jobs:
       RELEASE_ASSET: ${{ matrix.asset }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/prism-rust/target
     steps:
+      - name: Verify Windows runner architecture
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $expected = switch ($env:BUILD_TARGET) {
+            'x86_64-pc-windows-msvc' { 'X64' }
+            'aarch64-pc-windows-msvc' { 'ARM64' }
+            default { throw "Unsupported Windows release target $env:BUILD_TARGET." }
+          }
+          if ($env:RUNNER_ARCH -cne $expected) {
+            throw "Windows release target $env:BUILD_TARGET requires a $expected runner. This runner reports $env:RUNNER_ARCH."
+          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.commit }}
@@ -109,6 +121,60 @@ jobs:
         run: |
           codesign --force --sign - "release-assets/$RELEASE_ASSET"
           codesign --verify --strict "release-assets/$RELEASE_ASSET"
+      - name: Package Windows installer and portable ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe") -and
+              -not (Test-Path "$env:ProgramFiles\NSIS\makensis.exe")) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $arch = $env:BUILD_TARGET.Split('-')[0]
+          ./prism-rust/scripts/package-windows.ps1 -Executable "release-assets/$env:RELEASE_ASSET" -OutputDirectory release-assets -Architecture $arch -Version $env:TAG.Substring(1)
+      - name: Smoke-test Windows packages
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $base = "release-assets/" + [IO.Path]::GetFileNameWithoutExtension($env:RELEASE_ASSET)
+          $arch = $env:BUILD_TARGET.Split('-')[0]
+          ./prism-rust/scripts/smoke-windows-package.ps1 -Executable "$base.exe" -Installer "$base-setup.exe" -PortableZip "$base-portable.zip" -Architecture $arch -Version $env:TAG.Substring(1)
+      - name: Package macOS app ZIP and disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PRISM_MACOS_CERTIFICATE_BASE64: ${{ secrets.PRISM_MACOS_CERTIFICATE_BASE64 }}
+          PRISM_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.PRISM_MACOS_CERTIFICATE_PASSWORD }}
+          PRISM_MACOS_SIGN_IDENTITY: ${{ secrets.PRISM_MACOS_SIGN_IDENTITY }}
+          PRISM_MACOS_NOTARY_APPLE_ID: ${{ secrets.PRISM_MACOS_NOTARY_APPLE_ID }}
+          PRISM_MACOS_NOTARY_TEAM_ID: ${{ secrets.PRISM_MACOS_NOTARY_TEAM_ID }}
+          PRISM_MACOS_NOTARY_PASSWORD: ${{ secrets.PRISM_MACOS_NOTARY_PASSWORD }}
+        run: |
+          sh prism-rust/scripts/package-macos.sh \
+            "release-assets/$RELEASE_ASSET" "${TAG#v}" "release-assets/$RELEASE_ASSET-bundle"
+      - name: Smoke-test macOS packages
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          base="release-assets/$RELEASE_ASSET-bundle"
+          ditto -x -k "$base.zip" "$scratch"
+          bundle="$scratch/Prism Launcher (Rust).app"
+          codesign --verify --strict "$bundle"
+          hdiutil verify "$base.dmg"
+          arch="${BUILD_TARGET%%-*}"
+          if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
+          lipo -verify_arch "$arch" "$bundle/Contents/MacOS/prism-rust"
+          version=$("$bundle/Contents/MacOS/prism-rust" --version)
+          test "$(awk 'NR == 1 {print $NF}' <<< "$version")" = "${TAG#v}"
+      - name: Smoke-test the Linux executable
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          version=$("./release-assets/$RELEASE_ASSET" --version)
+          test "$(awk 'NR == 1 {print $NF}' <<< "$version")" = "${TAG#v}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
@@ -135,18 +201,31 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Verify all six standalone executables
+      - name: Verify release executables and packages
         shell: bash
         working-directory: release-assets
         run: |
-          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 6
+          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 14
+          verify_asset() {
+            local size
+            test -f "$1"
+            size=$(wc -c < "$1")
+            (( size > 0 && size <= 256 * 1024 * 1024 ))
+          }
           for os in windows linux macos; do
             for arch in x86_64 aarch64; do
               asset="PrismLauncher-Rust-$os-$arch"
-              if [[ "$os" == windows ]]; then asset+=.exe; fi
-              test -f "$asset"
-              size=$(wc -c < "$asset")
-              (( size > 0 && size <= 256 * 1024 * 1024 ))
+              if [[ "$os" == windows ]]; then
+                verify_asset "$asset.exe"
+                verify_asset "$asset-setup.exe"
+                verify_asset "$asset-portable.zip"
+              elif [[ "$os" == macos ]]; then
+                verify_asset "$asset"
+                verify_asset "$asset-bundle.zip"
+                verify_asset "$asset-bundle.dmg"
+              else
+                verify_asset "$asset"
+              fi
             done
           done
       - name: Upload and publish draft release

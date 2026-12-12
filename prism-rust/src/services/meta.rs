@@ -272,7 +272,7 @@ fn validate_segment(segment: &str, label: &str) -> Result<()> {
             && !segment.ends_with('.')
             && segment
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.+".contains(&byte)),
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.+~".contains(&byte)),
         "Invalid {label} path segment"
     );
     Ok(())

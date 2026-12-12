@@ -19,6 +19,17 @@ pub(super) fn artifact_url_allowed(url: &Url) -> bool {
             || MAVEN_CENTRAL_REPOS.contains(&url.host_str().unwrap_or_default()))
 }
 
+fn maven_download_path(name: &str, path: &std::path::Path) -> String {
+    let relative = path.to_string_lossy().replace('\\', "/");
+    if matches!(name.split(':').nth(1), Some(
+        "scala-parser-combinators_2.11" | "scala-swing_2.11" | "scala-xml_2.11"
+    )) && let Some(module) = relative.strip_prefix("org/scala-lang/") {
+        // These legacy Forge coordinates predate Scala's published module group.
+        return format!("org/scala-lang/modules/{module}");
+    }
+    relative
+}
+
 pub(super) fn plan(version: &str, minecraft: &str, profile: Profile) -> Result<ForgePlan> {
     let tweaker = profile
         .extra
@@ -63,19 +74,20 @@ pub(super) fn plan(version: &str, minecraft: &str, profile: Profile) -> Result<F
             "Legacy Forge profile contains an unsupported library: {}",
             library.name
         );
-        let (artifact, has_explicit_artifact) = match &library.downloads {
+        let (artifact, source_relative) = match &library.downloads {
             Some(downloads) => {
                 ensure!(
-                    downloads.extra.is_empty(),
+                    downloads.extra.is_empty() && downloads.artifact.path.is_some(),
                     "Legacy Forge profile contains an unsupported library: {}",
                     library.name
                 );
                 let artifact = Artifact::from_library(&library)?;
-                (artifact, downloads.artifact.path.is_some())
+                let relative = artifact.path.to_string_lossy().replace('\\', "/");
+                (artifact, relative)
             }
             None => {
                 let path = coordinate_path(&library.name)?;
-                let relative = path.to_string_lossy().replace('\\', "/");
+                let relative = maven_download_path(&library.name, &path);
                 let base = library
                     .url
                     .as_deref()
@@ -106,19 +118,18 @@ pub(super) fn plan(version: &str, minecraft: &str, profile: Profile) -> Result<F
                         sha256: None,
                         size: 0,
                     },
-                    true,
+                    relative,
                 )
             }
         };
         let path = artifact.path.to_string_lossy().replace('\\', "/");
         ensure!(
-            has_explicit_artifact
-                && artifact_url_allowed(&artifact.url)
+            artifact_url_allowed(&artifact.url)
                 && artifact
                     .url
                     .path()
                     .trim_start_matches('/')
-                    .ends_with(&path),
+                    .ends_with(&source_relative),
             "Legacy Forge artifact source disagrees with its Maven coordinate: {}",
             library.name
         );
@@ -328,7 +339,7 @@ mod tests {
                 "cpw.mods.fml.common.launcher.FMLTweaker",
             ),
         ] {
-            let value = json!({
+            let mut value = json!({
                 "formatVersion": 1,
                 "uid": "net.minecraftforge",
                 "name": "Forge",
@@ -344,6 +355,16 @@ mod tests {
                     {"name": LAUNCHWRAPPER},
                 ],
             });
+            if mc == "1.7.10" {
+                let libraries = value["libraries"].as_array_mut().unwrap();
+                for name in [
+                    "org.scala-lang:scala-parser-combinators_2.11:1.0.1",
+                    "org.scala-lang:scala-swing_2.11:1.0.1",
+                    "org.scala-lang:scala-xml_2.11:1.0.2",
+                ] {
+                    libraries.push(json!({"name": name, "url": format!("https://{FORGE_MAVEN}/")}));
+                }
+            }
             let bytes = serde_json::to_vec(&value)?;
             let index = serde_json::to_vec(&json!({
                 "formatVersion": 1,
@@ -373,13 +394,17 @@ mod tests {
                         artifact_url.as_str().ends_with(".jar"),
                         "unexpected artifact url for sidecar lookup: {artifact_url}"
                     );
+                    if artifact_url.path().starts_with("/org/scala-lang/") {
+                        assert!(artifact_url.path().starts_with("/org/scala-lang/modules/"));
+                    }
                     Ok(sha1_hex.clone())
                 },
             )?;
             assert_eq!(prepared.main_class, MAIN_CLASS);
             assert_eq!(prepared.game_arguments, ["--tweakClass", tweaker]);
-            assert_eq!(prepared.classpath.len(), 2);
-            for (_, path) in &prepared.classpath {
+            assert_eq!(prepared.classpath.len(), if mc == "1.7.10" { 5 } else { 2 });
+            for (name, path) in &prepared.classpath {
+                assert!(path.ends_with(coordinate_path(name)?));
                 assert_eq!(fs::read(path)?, CONTENT);
             }
             let cached = ForgePlan::parse(ForgeLoader::Forge, version, mc, &index, &bytes)?
