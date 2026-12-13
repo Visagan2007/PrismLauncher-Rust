@@ -14,8 +14,8 @@ use std::{
 };
 
 use super::{
-    CONFIG, Instance, Store, initialize_instance, is_loader_version, read_config,
-    validate_flame_file, validate_label,
+    CONFIG, Instance, Store, add_jar_mod, initialize_instance, is_directory, is_loader_version,
+    read_config, validate_flame_file, validate_label,
 };
 use crate::{
     curseforge::{self, FlameFileRef, FlameResolvedFile},
@@ -578,6 +578,21 @@ impl Store {
         record_pack_settings(stage.path(), pack, manifest)?;
 
         acquire(files, &game)?;
+        let jar_mods = game.join("jarmods");
+        if is_directory(&jar_mods) {
+            let mut entries = fs::read_dir(&jar_mods)?.collect::<io::Result<Vec<_>>>()?;
+            entries.sort_by_cached_key(|entry| {
+                let name = entry.file_name();
+                (name.to_string_lossy().to_lowercase(), name)
+            });
+            for entry in entries {
+                check_cancelled_with_progress(options.cancelled, progress)?;
+                if entry.file_type()?.is_file() {
+                    add_jar_mod(stage.path(), &entry.path())
+                        .context("Register FTB legacy JAR mod")?;
+                }
+            }
+        }
         check_cancelled_with_progress(options.cancelled, progress)?;
         let _lock = self.lock()?;
         check_cancelled_with_progress(options.cancelled, progress)?;
@@ -677,10 +692,6 @@ fn plan_files<'a>(
     let mut plan = Vec::new();
     for file in manifest.files.iter().filter(|file| !file.server_only) {
         let path = relative_path(&file.path, true)?.join(relative_path(&file.name, false)?);
-        ensure!(
-            !path.starts_with("jarmods"),
-            "This FTB pack requires legacy JAR mods"
-        );
         ensure!(
             file.sha1.is_empty()
                 || file.sha1.len() == 40 && file.sha1.bytes().all(|byte| byte.is_ascii_hexdigit()),
@@ -922,6 +933,60 @@ mod tests {
             profile["components"][1],
             json!({"uid":"org.quiltmc.quilt-loader","version":"0.28.1"})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn registers_verified_ftb_legacy_jar_mods_in_filename_order() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().join("launcher"))?;
+        let (pack, mut manifest) = fixture()?;
+        manifest.targets[0].version = "1.4.7".into();
+        manifest.targets[1].name = "forge".into();
+        manifest.targets[1].version = "6.6.2.534".into();
+        let first_url = "https://fixture.invalid/first";
+        let last_url = "https://fixture.invalid/last";
+        manifest.files = vec![
+            file("./jarmods", "Z-last.zip", Some(last_url), b"last"),
+            file("./jarmods", "a-first.zip", Some(first_url), b"first"),
+        ];
+        let installed = store.install_ftb_pack(
+            &pack,
+            &pack.versions[0],
+            &manifest,
+            &[],
+            FtbInstallOptions {
+                name: None,
+                group: "Fixtures",
+                icon: "default",
+                manual_files: &BTreeMap::new(),
+                skipped_blocked: &[],
+                cancelled: None,
+                on_progress: None,
+            },
+            |asset| match asset {
+                FtbAsset::Direct(url) if url == first_url => Ok(Cursor::new(b"first".as_slice())),
+                FtbAsset::Direct(url) if url == last_url => Ok(Cursor::new(b"last".as_slice())),
+                _ => panic!("Unexpected transfer from fixture"),
+            },
+        )?;
+        let profile: Value =
+            serde_json::from_reader(File::open(installed.path.join(super::super::PACK))?)?;
+        let components = profile["components"].as_array().unwrap();
+        assert_eq!(components.len(), 4);
+        assert_eq!(
+            components[1],
+            json!({"uid":"net.minecraftforge","version":"6.6.2.534"})
+        );
+        assert_eq!(components[2]["cachedName"], "a-first (jar mod)");
+        assert_eq!(components[3]["cachedName"], "Z-last (jar mod)");
+        let uids = components[2..]
+            .iter()
+            .map(|component| component["uid"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let paths = super::super::jarmods::jar_mod_paths(&installed.path, &uids)?;
+        assert_eq!(fs::read(&paths[0])?, b"first");
+        assert_eq!(fs::read(&paths[1])?, b"last");
         Ok(())
     }
 

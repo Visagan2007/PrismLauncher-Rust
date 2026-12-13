@@ -1747,8 +1747,13 @@ impl Launcher {
         let configured_size = (window.width.clamp(1, 16_384), window.height.clamp(1, 16_384));
         settings.window_size = Some(if window.maximized {
             #[cfg(windows)]
-            let display_size = crate::system::display::maximized_game_content_size()
-                .or_else(|| Self::egui_monitor_pixels(ctx));
+            let display_size = ctx.input(|input| {
+                crate::system::display::maximized_game_content_size(
+                    input.viewport(),
+                    input.pixels_per_point(),
+                )
+            })
+            .or_else(|| Self::egui_monitor_pixels(ctx));
             #[cfg(not(windows))]
             let display_size = ctx.input(|input| input.viewport().monitor_size)
                 .filter(|size| size.is_finite() && size.x > 0.0 && size.y > 0.0)
@@ -2528,7 +2533,7 @@ impl Launcher {
                         };
                     } else if !errors.is_empty() {
                         let ctx_label = match kind {
-                            WorldTaskKind::Import => "Import world zip",
+                            WorldTaskKind::Import => "Import world",
                             WorldTaskKind::Copy => "Copy world",
                         };
                         self.show_error(anyhow::anyhow!(errors.join("\n")).context(ctx_label));

@@ -1,5 +1,5 @@
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use anyhow::{Context, Result, ensure};
 use windows::Win32::System::Com::{IBindCtx, IDataObject};
@@ -8,7 +8,7 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, Common::ITEMIDLIST, ILCreateFromPathW, ILFree,
+    BHID_DataObject, Common::ITEMIDLIST, ILCreateFromPathW, ILFree, PathCchStripPrefix,
     SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
 };
 use windows::core::PCWSTR;
@@ -23,9 +23,32 @@ impl Drop for OleApartment {
 
 struct ShellPath(*const ITEMIDLIST);
 
+fn shell_path_wide(path: &Path) -> Result<Vec<u16>> {
+    let mut wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    if matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..))
+    ) {
+        // Windows can trim these characters after the prefix is removed.
+        ensure!(
+            !path.components().any(|component| matches!(
+                component,
+                Component::Normal(name) if matches!(name.encode_wide().last(), Some(0x20 | 0x2e))
+            )),
+            "Windows Shell cannot drag a path with a folder name ending in a dot or space: {}",
+            path.display()
+        );
+        unsafe { PathCchStripPrefix(&mut wide) }
+            .ok()
+            .with_context(|| format!("Convert {} to a Windows Shell path", path.display()))?;
+    }
+    Ok(wide)
+}
+
 impl ShellPath {
     fn from_path(path: &Path) -> Result<Self> {
-        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let wide = shell_path_wide(path)?;
         let item = unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) };
         ensure!(!item.is_null(), "Windows could not open {}", path.display());
         Ok(Self(item))
@@ -83,6 +106,19 @@ mod tests {
     }
 
     #[test]
+    fn shell_path_converts_verbatim_unc_and_rejects_ambiguous_names() -> Result<()> {
+        let wide = shell_path_wide(Path::new(r"\\?\UNC\server\share\世界"))?;
+        let end = wide.iter().position(|&unit| unit == 0).unwrap();
+        assert_eq!(
+            OsString::from_wide(&wide[..end]),
+            OsString::from(r"\\server\share\世界")
+        );
+        assert!(shell_path_wide(Path::new(r"\\?\C:\World.")).is_err());
+        assert!(shell_path_wide(Path::new(r"\\?\C:\Saves \World")).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn windows_file_drag_offers_native_file_drop_data_for_multiple_folders() -> Result<()> {
         unsafe { OleInitialize(None) }?;
         let _apartment = OleApartment;
@@ -91,7 +127,11 @@ mod tests {
         for path in &paths {
             fs::create_dir(path)?;
         }
-        let data = file_drag_data(&paths)?;
+        let canonical = paths
+            .iter()
+            .map(|path| path.canonicalize())
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let data = file_drag_data(&canonical)?;
         let format = FORMATETC {
             cfFormat: CF_HDROP.0,
             ptd: std::ptr::null_mut(),
@@ -137,7 +177,11 @@ mod tests {
         let target_id = ShellPath::from_path(&target_path)?;
         let target_item = unsafe { SHCreateItemFromIDList::<IShellItem>(target_id.0) }?;
         let target = unsafe { target_item.BindToHandler::<_, IDropTarget>(None::<&IBindCtx>, &BHID_SFUIObject) }?;
-        let data = file_drag_data(&paths)?;
+        let canonical = paths
+            .iter()
+            .map(|path| path.canonicalize())
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let data = file_drag_data(&canonical)?;
         let position = POINTL::default();
         let mut effect = DROPEFFECT_MOVE;
         unsafe { target.DragEnter(&data, MK_LBUTTON | MK_SHIFT, position, &mut effect) }?;

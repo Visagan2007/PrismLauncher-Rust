@@ -835,6 +835,23 @@ mod tests {
             qr_rects[0],
             code_rect
         );
+
+        for code in ["ABCD-EFGH", "JKLM-NPQR"] {
+            dialog.on_progress(
+                &ctx,
+                2,
+                MsaProgress::DeviceCodeReady {
+                    verification_uri: "https://www.microsoft.com/link".into(),
+                    user_code: code.into(),
+                    expires_in: 900,
+                },
+            );
+            let (result, output) = click_button(&ctx, &mut dialog, "Copy");
+            assert_eq!(result, MsaLoginResult::Active);
+            assert!(output.platform_output.commands.iter().any(|command| {
+                matches!(command, egui::OutputCommand::CopyText(value) if value == code)
+            }));
+        }
     }
 
     #[test]

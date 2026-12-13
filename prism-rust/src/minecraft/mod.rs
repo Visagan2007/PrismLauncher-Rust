@@ -27,7 +27,6 @@ mod server_ping;
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 pub(crate) use assets_libs::copy_hash;
 pub(crate) use custom_commands::LaunchCommands;
 #[cfg(test)]

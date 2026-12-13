@@ -603,6 +603,38 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_runs_the_installed_update_binary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("Prism update fixture.exe");
+        let previous = b"previous launcher";
+        fs::write(&exe, previous)?;
+
+        let mut payload = File::open(std::env::current_exe()?)?;
+        let mut install = UpdateInstall::prepare(exe.clone())?;
+        install.stage(|file| {
+            io::copy(&mut payload, file)?;
+            Ok(())
+        })?;
+        install.swap()?;
+        let backup = install.backup_path().to_owned();
+        assert_eq!(fs::read(&backup)?, previous);
+
+        let test = "system::self_update::tests::checks_executable_magic_and_macos_bundle_layout";
+        let launched = std::process::Command::new(&exe)
+            .args(["--list", "--exact", test])
+            .output()?;
+        assert!(launched.status.success());
+        assert!(String::from_utf8_lossy(&launched.stdout).contains(test));
+
+        drop(install);
+        cleanup_on_startup(&exe)?;
+        assert!(exe.is_file());
+        assert!(!backup.exists());
+        Ok(())
+    }
+
     #[test]
     fn startup_cleanup_only_removes_this_executables_staging_files() -> Result<()> {
         let dir = tempfile::tempdir()?;

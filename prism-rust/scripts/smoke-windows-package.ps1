@@ -94,6 +94,35 @@ try {
     foreach ($key in @($protocolKey, $archiveKey, $linkKey)) {
         Assert-RegistryValue "$key\shell\open\command" '' $command
     }
+    $protocolError = Join-Path $scratch 'protocol-errors.txt'
+    $incompleteLink = 'prism-rust://import'
+    $previousDataDir = $env:PRISM_RUST_DIR
+    try {
+        $env:PRISM_RUST_DIR = Join-Path $scratch 'protocol-profile'
+        $run = Start-Process -FilePath $installedExe -ArgumentList "--open-archive `"$incompleteLink`"" -PassThru -WindowStyle Hidden -RedirectStandardError $protocolError
+        if (-not $run.WaitForExit(10000)) {
+            Stop-Process -InputObject $run -ErrorAction SilentlyContinue
+            throw 'The launcher did not reject the incomplete Prism import link.'
+        }
+        if ($run.ExitCode -ne 1 -or
+            -not (Select-String -LiteralPath $protocolError -SimpleMatch "Invalid import link: missing 'url' parameter." -Quiet)) {
+            throw 'The installed launcher did not return the expected Prism protocol error.'
+        }
+
+        $dispatch = Start-Process -FilePath $incompleteLink -PassThru -WindowStyle Hidden
+        if ($null -eq $dispatch) {
+            throw 'Windows Shell did not start the registered Prism protocol handler.'
+        }
+        if (-not $dispatch.WaitForExit(10000)) {
+            Stop-Process -InputObject $dispatch -ErrorAction SilentlyContinue
+            throw 'The Prism protocol handler did not reject the incomplete link.'
+        }
+        if ($dispatch.ExitCode -ne 1) {
+            throw "The Prism protocol handler returned unexpected exit code $($dispatch.ExitCode)."
+        }
+    } finally {
+        $env:PRISM_RUST_DIR = $previousDataDir
+    }
     foreach ($extension in @('.mrpack', '.zip')) {
         Assert-RegistryValue "HKCU:\Software\Classes\$extension\OpenWithProgids" $archiveId ''
         Assert-RegistryValue "$appKey\Capabilities\FileAssociations" $extension $archiveId

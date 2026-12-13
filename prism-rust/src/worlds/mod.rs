@@ -625,6 +625,7 @@ pub fn install_world_inputs_with_progress(
         return Ok(WorldImportBatchResult::default());
     }
     if let [single] = inputs {
+        let input_name = single.file_name().unwrap_or(single.as_os_str()).to_string_lossy();
         return match install_world_input(saves_dir, single, progress, None) {
             Ok(dest) => Ok(WorldImportBatchResult {
                 imported: dest.into_iter().collect(),
@@ -640,7 +641,7 @@ pub fn install_world_inputs_with_progress(
                 } else {
                     Ok(WorldImportBatchResult {
                         imported: Vec::new(),
-                        errors: vec![format!("{err:#}")],
+                        errors: vec![format!("{input_name}: {err:#}")],
                         aborted: false,
                     })
                 }
@@ -1543,7 +1544,13 @@ mod tests {
         let duplicate = install_world_inputs_with_progress(&saves, &[world.clone()], None)?;
         assert!(duplicate.errors.is_empty());
         assert!(duplicate.imported.is_empty());
-        assert_eq!(fs::read_dir(saves)?.count(), 1);
+        assert_eq!(fs::read_dir(&saves)?.count(), 1);
+
+        let invalid = fixture.path().join("Not a world");
+        fs::create_dir(&invalid)?;
+        let rejected = install_world_inputs_with_progress(&saves, &[invalid], None)?;
+        assert!(rejected.imported.is_empty());
+        assert!(rejected.errors[0].starts_with("Not a world: World folder is missing level.dat"));
 
         let nested = source.join("minecraft").join("saves");
         let result = install_world_inputs_with_progress(&nested, &[source], None)?;

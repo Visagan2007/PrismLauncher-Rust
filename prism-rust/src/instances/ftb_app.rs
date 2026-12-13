@@ -26,6 +26,7 @@ pub(crate) struct FtbAppPack {
     loader: Option<(&'static str, String)>,
     uuid: String,
     version_id: i64,
+    install_complete: bool,
     jvm_args: Option<String>,
     playtime_ms: u64,
 }
@@ -40,6 +41,7 @@ struct InstanceMetadata {
     version: String,
     mc_version: String,
     jvm_args: Option<serde_json::Value>,
+    install_complete: Option<bool>,
     total_play_time: u64,
     mod_loader: String,
 }
@@ -87,11 +89,27 @@ impl FtbAppPack {
             loader,
             uuid: metadata.uuid,
             version_id: metadata.version_id,
+            install_complete: metadata.install_complete.unwrap_or(true),
             jvm_args: metadata
                 .jvm_args
                 .and_then(|value| value.as_str().map(str::to_owned)),
             playtime_ms: metadata.total_play_time,
         })
+    }
+
+    fn read_for_import(&self, source: &Path) -> Result<Self> {
+        let current = Self::read(source.to_path_buf())?;
+        ensure!(
+            current.install_complete,
+            "Finish installing this instance in the FTB App before importing it."
+        );
+        ensure!(
+            current.uuid == self.uuid
+                && current.id == self.id
+                && current.version_id == self.version_id,
+            "The FTB App instance changed. Refresh the list and select it again."
+        );
+        Ok(current)
     }
 
     pub(crate) fn artwork(&self) -> Result<Option<RgbaImage>> {
@@ -167,15 +185,25 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
 
 pub(crate) fn scan_ftb_app(preferred: Option<PathBuf>) -> Result<FtbAppScan> {
     let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    let fallback = home.map(PathBuf::from).and_then(|home| {
-        let root = if cfg!(target_os = "macos") {
-            home.join("Library/Application Support/.ftba")
-        } else {
-            home.join(".ftba")
-        };
-        detect_root(&root)
-    });
-    scan_roots(preferred, fallback)
+    let detected = home
+        .filter(|path| !path.is_empty())
+        .map(|path| find_app_instance_dirs(Path::new(&path)))
+        .unwrap_or_default();
+    scan_roots(preferred, detected)
+}
+
+fn find_app_instance_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    if cfg!(windows) {
+        directories.extend(detect_root(&home.join("AppData/Local/.ftba")));
+    }
+    let home_data = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/.ftba")
+    } else {
+        home.join(".ftba")
+    };
+    directories.extend(detect_root(&home_data));
+    directories
 }
 
 fn detect_root(root: &Path) -> Option<PathBuf> {
@@ -184,11 +212,16 @@ fn detect_root(root: &Path) -> Option<PathBuf> {
         settings = root.join("bin/settings.json");
     }
     let config: AppSettings = read_json(&settings).ok()?;
-    (!config.instance_location.as_os_str().is_empty()).then_some(config.instance_location)
+    let location = config.instance_location;
+    if location.as_os_str().is_empty() {
+        return None;
+    }
+    // FTB launches its backend from the data directory.
+    Some(root.join(location))
 }
 
-fn scan_roots(preferred: Option<PathBuf>, detected: Option<PathBuf>) -> Result<FtbAppScan> {
-    let default_root = preferred.clone().or_else(|| detected.clone());
+fn scan_roots(preferred: Option<PathBuf>, detected: Vec<PathBuf>) -> Result<FtbAppScan> {
+    let default_root = preferred.clone().or_else(|| detected.first().cloned());
     let mut packs = Vec::new();
     let mut unreadable = 0;
     let mut seen = BTreeSet::new();
@@ -200,13 +233,17 @@ fn scan_roots(preferred: Option<PathBuf>, detected: Option<PathBuf>) -> Result<F
             unreadable += 1;
             continue;
         };
-        for path in entries {
-            let Ok(path) = path.path().canonicalize() else {
+        for entry in entries {
+            if entry.file_name() == ".localCache" {
+                continue;
+            }
+            let Ok(path) = entry.path().canonicalize() else {
                 continue;
             };
             if is_directory(&path) && seen.insert(path.clone()) {
                 match FtbAppPack::read(path) {
-                    Ok(pack) => packs.push(pack),
+                    Ok(pack) if pack.install_complete => packs.push(pack),
+                    Ok(_) => {}
                     Err(_) => unreadable += 1,
                 }
             }
@@ -234,13 +271,7 @@ impl Store {
             !self.instances_dir().starts_with(&source),
             "FTB App source contains this instance store"
         );
-        let current = FtbAppPack::read(source.clone())?;
-        ensure!(
-            current.uuid == chosen.uuid
-                && current.id == chosen.id
-                && current.version_id == chosen.version_id,
-            "The FTB App instance changed. Refresh the list and select it again."
-        );
+        let current = chosen.read_for_import(&source)?;
         let stage = self.stage()?;
         let loader = current
             .loader
@@ -256,6 +287,7 @@ impl Store {
         initialize_instance(stage.path(), name, &current.minecraft, &icon, loader)?;
         copy_directory(&source, &stage.path().join("minecraft"))
             .context("Copy FTB App instance files")?;
+        chosen.read_for_import(&source)?;
         write_config_value(
             stage.path(),
             "totalTimePlayed",
@@ -307,6 +339,52 @@ mod tests {
     use serde_json::json;
     use std::fs;
 
+    #[cfg(windows)]
+    #[test]
+    fn discovers_current_and_legacy_windows_ftb_app_instances() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let current = home.path().join("AppData/Local/.ftba");
+        let legacy = home.path().join(".ftba");
+        let current_instances = current.join("instances");
+        let legacy_instances = home.path().join("Custom Legacy Instances");
+        fs::create_dir_all(current.join("storage"))?;
+        fs::create_dir_all(legacy.join("bin"))?;
+        fs::write(
+            current.join("storage/settings.json"),
+            r#"{"instanceLocation":"instances"}"#,
+        )?;
+        fs::write(
+            legacy.join("bin/settings.json"),
+            serde_json::to_vec(&json!({ "instanceLocation": legacy_instances }))?,
+        )?;
+        fs::create_dir_all(current_instances.join(".localCache"))?;
+        for (root, name, install_complete) in [
+            (&current_instances, "Current", true),
+            (&current_instances, "Installing", false),
+            (&legacy_instances, "Legacy", true),
+        ] {
+            let instance = root.join(name);
+            fs::create_dir_all(&instance)?;
+            fs::write(
+                instance.join("instance.json"),
+                serde_json::to_vec(&json!({
+                    "uuid": name, "id": 10, "versionId": 20, "name": name, "version": "1.2",
+                    "mcVersion": "1.20.1", "totalPlayTime": 0, "modLoader": "forge-47.1.0",
+                    "installComplete": install_complete
+                }))?,
+            )?;
+        }
+
+        let directories = find_app_instance_dirs(home.path());
+        assert_eq!(directories, [current_instances.clone(), legacy_instances.clone()]);
+        let scan = scan_roots(Some(legacy_instances.clone()), directories)?;
+        assert_eq!(scan.default_root, Some(legacy_instances));
+        let names: Vec<_> = scan.packs.iter().map(|pack| pack.name.as_str()).collect();
+        assert_eq!(names, ["Legacy", "Current"]);
+        assert_eq!(scan.unreadable, 0);
+        Ok(())
+    }
+
     #[test]
     fn imports_an_app_instance_with_legacy_loader_and_playtime() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -328,7 +406,7 @@ mod tests {
             r#"{"targets":[{"name":"fabric","version":"0.16.10"}]}"#,
         )?;
         fs::write(source.join("config/sample.txt"), "client")?;
-        let scan = scan_roots(Some(sources.clone()), Some(sources))?;
+        let scan = scan_roots(Some(sources.clone()), vec![sources])?;
         assert_eq!(scan.unreadable, 1);
         assert_eq!(scan.packs.len(), 1);
         let store = Store::new(temp.path().join("data"))?;
@@ -353,6 +431,13 @@ mod tests {
             "client"
         );
         assert!(source.join("config/sample.txt").exists());
+
+        let metadata_path = source.join("instance.json");
+        let mut metadata: serde_json::Value = serde_json::from_slice(&fs::read(&metadata_path)?)?;
+        metadata["installComplete"] = json!(false);
+        fs::write(metadata_path, serde_json::to_vec(&metadata)?)?;
+        let result = store.import_ftb_app(&scan.packs[0], "Updating", "Test", None);
+        assert!(matches!(result, Err(error) if error.to_string().contains("Finish installing")));
         Ok(())
     }
 }

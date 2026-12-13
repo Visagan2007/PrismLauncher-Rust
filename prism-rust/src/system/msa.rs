@@ -151,20 +151,17 @@ fn now_unix_secs() -> i64 {
 }
 
 fn sleep_interruptible(cancelled: &AtomicBool, duration: Duration) -> Result<(), MsaStepError> {
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
+    let started = Instant::now();
+    loop {
         if cancelled.load(Ordering::Relaxed) {
             return Err(MsaStepError::canceled());
         }
-        let step = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(50));
-        if !step.is_zero() {
-            thread::sleep(step);
+        let remaining = duration.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Ok(());
         }
+        thread::sleep(remaining.min(Duration::from_millis(50)));
     }
-    if cancelled.load(Ordering::Relaxed) {
-        return Err(MsaStepError::canceled());
-    }
-    Ok(())
 }
 
 fn random_urlsafe_token(byte_len: usize) -> String {
@@ -472,6 +469,10 @@ pub(crate) fn acquire_msa_token_browser(
     stored_token_from_oauth(parsed)
 }
 
+fn device_retry_interval(interval_secs: u64, retry_after_secs: Option<u64>) -> u64 {
+    interval_secs.saturating_add(5).max(retry_after_secs.unwrap_or(0))
+}
+
 pub(crate) fn acquire_msa_token_device_code(
     client: &Client,
     client_id: &str,
@@ -522,6 +523,7 @@ pub(crate) fn acquire_msa_token_device_code(
         let expires_dur = Duration::from_secs(dc.expires_in);
         let wall_deadline = SystemTime::now().checked_add(expires_dur);
         let mut interval_secs = if dc.interval == 0 { 5 } else { dc.interval };
+        let mut rate_limited_at = None;
         notify(MsaProgress::DeviceCodeReady {
             verification_uri: dc.verification_uri.clone(),
             user_code: dc.user_code.clone(),
@@ -542,6 +544,7 @@ pub(crate) fn acquire_msa_token_device_code(
                 break;
             }
             sleep_interruptible(cancelled, Duration::from_secs(interval_secs))?;
+            rate_limited_at = None;
 
             let poll_form = [
                 ("client_id", client_id),
@@ -560,7 +563,7 @@ pub(crate) fn acquire_msa_token_device_code(
                         return Err(MsaStepError::canceled());
                     }
                     if err.is_timeout() {
-                        interval_secs = (interval_secs.saturating_mul(2)).min(60);
+                        interval_secs = interval_secs.saturating_mul(2);
                     }
                     continue;
                 }
@@ -571,6 +574,11 @@ pub(crate) fn acquire_msa_token_device_code(
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| parse_retry_after_secs(s, now_unix_secs()));
+            if poll_status == StatusCode::TOO_MANY_REQUESTS {
+                interval_secs = device_retry_interval(interval_secs, retry_after_secs);
+                rate_limited_at = Some(Instant::now());
+                continue;
+            }
             let Ok(poll_bytes) = read_limited_bytes(poll_resp, MAX_MSA_RESPONSE_BYTES, Some(cancelled)) else {
                 if cancelled.load(Ordering::Relaxed) {
                     return Err(MsaStepError::canceled());
@@ -580,11 +588,6 @@ pub(crate) fn acquire_msa_token_device_code(
             let parsed: OAuthTokenResponse = match serde_json::from_slice(&poll_bytes) {
                 Ok(v) => v,
                 Err(_) => {
-                    if poll_status == StatusCode::TOO_MANY_REQUESTS {
-                        let bump = retry_after_secs.unwrap_or(interval_secs.saturating_add(5));
-                        interval_secs = bump.clamp(interval_secs, 60);
-                        continue;
-                    }
                     if poll_status.is_server_error() || poll_status == StatusCode::REQUEST_TIMEOUT {
                         continue;
                     }
@@ -597,20 +600,10 @@ pub(crate) fn acquire_msa_token_device_code(
             match parsed.error.as_str() {
                 "authorization_pending" => continue,
                 "slow_down" => {
-                    interval_secs = retry_after_secs
-                        .unwrap_or_else(|| interval_secs.saturating_add(5))
-                        .clamp(interval_secs.saturating_add(5), 60);
+                    interval_secs = device_retry_interval(interval_secs, retry_after_secs);
                     continue;
                 }
-                "expired_token" if rotations < MAX_DEVICE_CODE_ROTATIONS => {
-                    rotations += 1;
-                    break;
-                }
-                "" if poll_status == StatusCode::TOO_MANY_REQUESTS => {
-                    let bump = retry_after_secs.unwrap_or(interval_secs.saturating_add(5));
-                    interval_secs = bump.clamp(interval_secs, 60);
-                    continue;
-                }
+                "expired_token" => break,
                 "" if poll_status.is_server_error() || poll_status == StatusCode::REQUEST_TIMEOUT => continue,
                 _ => {
                     let detail = if !parsed.error_description.trim().is_empty() {
@@ -624,6 +617,14 @@ pub(crate) fn acquire_msa_token_device_code(
                 }
             }
         }
+        if rotations == MAX_DEVICE_CODE_ROTATIONS {
+            return Err(MsaStepError::hard("The Microsoft device code expired. Start sign-in again."));
+        }
+        if let Some(since) = rate_limited_at {
+            let remaining = Duration::from_secs(interval_secs).saturating_sub(since.elapsed());
+            sleep_interruptible(cancelled, remaining)?;
+        }
+        rotations += 1;
     }
 }
 
@@ -1757,7 +1758,43 @@ mod tests {
     }
 
     #[test]
-    fn device_code_polls_slow_down_and_rotates_before_expiry() {
+    fn device_code_backoff_honors_long_delays() {
+        assert_eq!(device_retry_interval(60, None), 65);
+        assert_eq!(device_retry_interval(120, Some(1)), 125);
+        assert_eq!(device_retry_interval(60, Some(300)), 300);
+        assert_eq!(device_retry_interval(u64::MAX, None), u64::MAX);
+    }
+
+    #[test]
+    fn device_code_stops_after_repeated_expiry_without_a_poll() {
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/devicecode", srv.local_addr().unwrap());
+        let _env = EnvVarGuard::set_many(&[
+            ("PRISM_MSA_DEVICECODE_URL", Some(url.as_str())),
+            ("PRISM_MSA_TOKEN_URL", Some(url.as_str())),
+        ]);
+        let server = thread::spawn(move || {
+            for _ in 0..=MAX_DEVICE_CODE_ROTATIONS {
+                let (mut connection, _) = srv.accept().unwrap();
+                let (_, _, body) = read_http_request(&mut connection);
+                assert!(!body.contains("grant_type"));
+                write_http_response(
+                    &mut connection,
+                    "200 OK",
+                    r#"{"device_code":"dev","user_code":"CODE","verification_uri":"https://www.microsoft.com/link","expires_in":1,"interval":2}"#,
+                );
+            }
+        });
+        let client = direct_test_client(Duration::from_secs(3));
+        let error = acquire_msa_token_device_code(&client, "cid", &AtomicBool::new(false), &mut |_| {})
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.kind, MsaFailureKind::FailedHard);
+        assert!(error.message.contains("device code expired"));
+    }
+
+    #[test]
+    fn device_code_polls_back_off_and_rotate_before_expiry() {
         let srv = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = srv.local_addr().unwrap();
         let dc_url = format!("http://{addr}/devicecode");
@@ -1768,7 +1805,7 @@ mod tests {
         ]);
 
         let srv_handle = std::thread::spawn(move || {
-            // 1) Initial devicecode with expires_in == 2, interval == 1 (1 poll left -> rotate on 2nd!)
+            // An authorization-pending response followed by slow_down forces a new code.
             let (mut s1, _) = srv.accept().unwrap();
             let (_l, p, _b) = read_http_request(&mut s1);
             assert!(p.ends_with("/devicecode"));
@@ -1798,16 +1835,39 @@ mod tests {
             write_http_response(
                 &mut s4,
                 "200 OK",
-                r#"{"device_code":"dev-2","user_code":"CODE-2","verification_uri":"https://www.microsoft.com/link","expires_in":60,"interval":1}"#,
+                r#"{"device_code":"dev-2","user_code":"CODE-2","verification_uri":"https://www.microsoft.com/link","expires_in":4,"interval":1}"#,
             );
 
-            // 5) Token succeeds on dev-2
+            // A truncated rate-limit response still delays the next device code request.
             let (mut s5, _) = srv.accept().unwrap();
             let (_l, p, b) = read_http_request(&mut s5);
             assert!(p.ends_with("/token"));
             assert!(b.contains("dev-2"));
+            let rate_limit_sent = Instant::now();
+            write!(
+                s5,
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 32\r\nConnection: close\r\n\r\n{{"
+            )
+            .unwrap();
+            s5.flush().unwrap();
+            drop(s5);
+
+            let (mut s6, _) = srv.accept().unwrap();
+            assert!(rate_limit_sent.elapsed() >= Duration::from_secs(7));
+            let (_, path, _) = read_http_request(&mut s6);
+            assert!(path.ends_with("/devicecode"));
             write_http_response(
-                &mut s5,
+                &mut s6,
+                "200 OK",
+                r#"{"device_code":"dev-3","user_code":"CODE-3","verification_uri":"https://www.microsoft.com/link","expires_in":60,"interval":1}"#,
+            );
+
+            let (mut s7, _) = srv.accept().unwrap();
+            let (_, path, body) = read_http_request(&mut s7);
+            assert!(path.ends_with("/token"));
+            assert!(body.contains("dev-3"));
+            write_http_response(
+                &mut s7,
                 "200 OK",
                 r#"{"access_token":"dc-access","refresh_token":"dc-refresh","expires_in":3600}"#,
             );
@@ -1828,7 +1888,7 @@ mod tests {
         )
         .unwrap();
         srv_handle.join().unwrap();
-        assert_eq!(codes, vec!["CODE-1".to_owned(), "CODE-2".to_owned()]);
+        assert_eq!(codes, ["CODE-1", "CODE-2", "CODE-3"]);
         assert_eq!(token.token, "dc-access");
         assert_eq!(token.refresh_token, "dc-refresh");
     }

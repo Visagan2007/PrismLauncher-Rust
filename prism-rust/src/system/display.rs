@@ -134,30 +134,77 @@ pub(crate) fn window_position_visible(_position: [f32; 2]) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn maximized_game_content_size() -> Option<(u32, u32)> {
+pub(crate) fn maximized_game_content_size(
+    viewport: &eframe::egui::ViewportInfo,
+    pixels_per_point: f32,
+) -> Option<(u32, u32)> {
     use windows::Win32::{
-        Foundation::RECT,
+        Foundation::{POINT, RECT},
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+            MonitorFromPoint, MonitorFromRect,
+        },
         UI::{
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem},
-            WindowsAndMessaging::{SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SystemParametersInfoW, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW},
+            WindowsAndMessaging::{WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW},
         },
     };
-    let mut area = RECT::default();
-    let mut frame = RECT::default();
-    // SAFETY: Each API fills a writable RECT. Both are owned by this invocation.
-    unsafe {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut area as *mut RECT).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).ok()?;
-        let dpi = GetDpiForSystem();
-        if dpi == 0 {
-            return None;
-        }
-        AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi).ok()?;
+
+    // egui reports a viewport in points. MonitorFromRect takes physical desktop
+    // coordinates, including negative coordinates for some secondary monitors.
+    let viewport_monitor = viewport.outer_rect
+        .and_then(|bounds| physical_window_rect(bounds, pixels_per_point))
+        .map(|bounds| unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) })
+        .filter(|monitor| !monitor.is_invalid());
+    let monitor = viewport_monitor.unwrap_or_else(|| unsafe {
+        MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+    });
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: monitor is a Win32 monitor handle and info is sized for this API.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
     }
-    // The work area and frame are already in physical pixels. Minecraft's Windows
-    // window backends use that same unit for their requested content size.
-    game_content_pixels((area.right - area.left, area.bottom - area.top),
-        (frame.right - frame.left, frame.bottom - frame.top))
+    // Use the native scale for frame margins so a launcher zoom setting does
+    // not also change the dimensions of the Minecraft window frame.
+    let dpi = viewport_monitor
+        .and(viewport.native_pixels_per_point)
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .map(|scale| (96.0 * scale).round() as u32)
+        .filter(|dpi| *dpi != 0)
+        .unwrap_or_else(|| unsafe { GetDpiForSystem() });
+    if dpi == 0 {
+        return None;
+    }
+
+    let mut frame = RECT::default();
+    // SAFETY: frame is a writable RECT owned by this invocation.
+    unsafe { AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi) }.ok()?;
+    let area = info.rcWork;
+    game_content_pixels(
+        (area.right - area.left, area.bottom - area.top),
+        (frame.right - frame.left, frame.bottom - frame.top),
+    )
+}
+
+#[cfg(windows)]
+fn physical_window_rect(
+    bounds: eframe::egui::Rect,
+    pixels_per_point: f32,
+) -> Option<windows::Win32::Foundation::RECT> {
+    if !bounds.is_finite() || !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+        return None;
+    }
+    let pixels = |points: f32| (points * pixels_per_point).round() as i32;
+    let rect = windows::Win32::Foundation::RECT {
+        left: pixels(bounds.min.x),
+        top: pixels(bounds.min.y),
+        right: pixels(bounds.max.x),
+        bottom: pixels(bounds.max.y),
+    };
+    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
 }
 
 #[cfg(windows)]
@@ -187,6 +234,27 @@ mod tests {
         assert_eq!(game_content_pixels((2560, 1528), (22, 57)), Some((2538, 1471)));
         assert_eq!(game_content_pixels((1920, 1040), (16, 39)), Some((1904, 1001)));
         assert_eq!(game_content_pixels((12, 40), (12, 42)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maximized_game_uses_virtual_desktop_coordinates_and_primary_fallback() {
+        use eframe::egui::{Rect, ViewportInfo, pos2};
+
+        let secondary = Rect::from_min_max(pos2(-700.0, -200.0), pos2(-100.0, 200.0));
+        let rect = physical_window_rect(secondary, 1.75).unwrap();
+        assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (-1225, -350, -175, 350));
+        assert!(physical_window_rect(secondary, f32::NAN).is_none());
+
+        let disconnected = ViewportInfo {
+            outer_rect: Some(Rect::from_min_max(pos2(-1_000_000.0, 0.0), pos2(-999_000.0, 500.0))),
+            native_pixels_per_point: Some(1.75),
+            ..Default::default()
+        };
+        assert_eq!(
+            maximized_game_content_size(&disconnected, 1.75),
+            maximized_game_content_size(&ViewportInfo::default(), 1.0),
+        );
     }
 
     #[test]

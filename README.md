@@ -57,7 +57,7 @@ Built with [`egui`](https://github.com/emilk/egui) and [`eframe`](https://docs.r
 
 ### Download
 
-The release workflow packages standalone executables for Windows, macOS, and Linux on x86-64 and ARM64. Choose the executable for your platform. On macOS and Linux, use `chmod +x` on the downloaded file before running it. [GitHub Releases](https://github.com/Visagan2007/PrismLauncher-Rust/releases)
+The release workflow builds x86-64 and ARM64 standalone executables for Windows, macOS, and Linux. It also builds Windows installers and portable ZIPs, plus macOS app ZIPs and disk images. Use `chmod +x` before running a downloaded macOS or Linux standalone executable. [GitHub Releases](https://github.com/Visagan2007/PrismLauncher-Rust/releases)
 
 ### Prerequisites
 
@@ -334,11 +334,13 @@ Use `--dir <directory>` or set `PRISM_RUST_DIR` to choose where the launcher sto
 - **Display Protocols**: Native support for both **Wayland** and **X11** sessions via `eframe`/`glow`.
 - **Desktop Integration**: Creates FreeDesktop `.desktop` shortcuts and integrates Trash support via Freedesktop standards.
 
+The current release workflow targets glibc 2.39 on x86-64 and ARM64. The published v0.5.3 x86-64 binary requires glibc 2.43. On Ubuntu 24.04, X11 sessions need `libxkbcommon-x11-0` for keyboard input. [v0.5.3 release](https://github.com/Visagan2007/PrismLauncher-Rust/releases/tag/v0.5.3)
+
 On Ubuntu, install the system packages used by the release workflow before building from source.
 
 ```bash
-sudo apt-get install pkg-config libx11-dev libxi-dev libxcursor-dev \
-  libxrandr-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+sudo apt-get install binutils pkg-config libx11-dev libxi-dev libxcursor-dev \
+  libxrandr-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev
 ```
 
 ## <a id="architecture"></a>🏗️ Architecture
