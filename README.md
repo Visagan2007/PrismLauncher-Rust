@@ -57,7 +57,7 @@ Built with [`egui`](https://github.com/emilk/egui) and [`eframe`](https://docs.r
 
 ### Download
 
-The release workflow builds x86-64 and ARM64 standalone executables for Windows, macOS, and Linux. It also builds Windows installers and portable ZIPs, plus macOS app ZIPs and disk images. Use `chmod +x` before running a downloaded macOS or Linux standalone executable. [GitHub Releases](https://github.com/Visagan2007/PrismLauncher-Rust/releases)
+GitHub releases contain standalone executables for Windows, macOS, and Linux on x86-64 and ARM64. Use `chmod +x` before running a downloaded macOS or Linux executable. The verification-only workflow also builds and smoke-tests Windows installers and portable ZIPs, plus macOS app ZIPs and disk images. [GitHub Releases](https://github.com/Visagan2007/PrismLauncher-Rust/releases)
 
 ### Prerequisites
 

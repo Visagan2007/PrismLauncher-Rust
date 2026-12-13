@@ -132,7 +132,7 @@ jobs:
           codesign --force --sign - "release-assets/$RELEASE_ASSET"
           codesign --verify --strict "release-assets/$RELEASE_ASSET"
       - name: Package Windows installer and portable ZIP
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && inputs.verify_only
         shell: pwsh
         run: |
           if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and
@@ -144,7 +144,7 @@ jobs:
           $arch = $env:BUILD_TARGET.Split('-')[0]
           ./prism-rust/scripts/package-windows.ps1 -Executable "release-assets/$env:RELEASE_ASSET" -OutputDirectory release-assets -Architecture $arch -Version $env:PACKAGE_VERSION
       - name: Smoke-test Windows packages
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && inputs.verify_only
         shell: pwsh
         run: |
           $base = "release-assets/" + [IO.Path]::GetFileNameWithoutExtension($env:RELEASE_ASSET)
@@ -157,20 +157,13 @@ jobs:
             system::self_update system::commandline system::archive_input::tests::parses_provider_install_links \
             system::archive_input::tests::unwraps_prism_import_links_with_one_decoding_pass
       - name: Package macOS app ZIP and disk image
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && inputs.verify_only
         shell: bash
-        env:
-          PRISM_MACOS_CERTIFICATE_BASE64: ${{ !inputs.verify_only && secrets.PRISM_MACOS_CERTIFICATE_BASE64 || '' }}
-          PRISM_MACOS_CERTIFICATE_PASSWORD: ${{ !inputs.verify_only && secrets.PRISM_MACOS_CERTIFICATE_PASSWORD || '' }}
-          PRISM_MACOS_SIGN_IDENTITY: ${{ !inputs.verify_only && secrets.PRISM_MACOS_SIGN_IDENTITY || '' }}
-          PRISM_MACOS_NOTARY_APPLE_ID: ${{ !inputs.verify_only && secrets.PRISM_MACOS_NOTARY_APPLE_ID || '' }}
-          PRISM_MACOS_NOTARY_TEAM_ID: ${{ !inputs.verify_only && secrets.PRISM_MACOS_NOTARY_TEAM_ID || '' }}
-          PRISM_MACOS_NOTARY_PASSWORD: ${{ !inputs.verify_only && secrets.PRISM_MACOS_NOTARY_PASSWORD || '' }}
         run: |
           sh prism-rust/scripts/package-macos.sh \
             "release-assets/$RELEASE_ASSET" "$PACKAGE_VERSION" "release-assets/$RELEASE_ASSET-bundle"
       - name: Smoke-test macOS packages
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && inputs.verify_only
         shell: bash
         run: |
           scratch=$(mktemp -d)
@@ -248,31 +241,18 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Verify release executables and packages
+      - name: Verify the six standalone executables
         shell: bash
         working-directory: release-assets
         run: |
-          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 14
-          verify_asset() {
-            local size
-            test -f "$1"
-            size=$(wc -c < "$1")
-            (( size > 0 && size <= 256 * 1024 * 1024 ))
-          }
+          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 6
           for os in windows linux macos; do
             for arch in x86_64 aarch64; do
               asset="PrismLauncher-Rust-$os-$arch"
-              if [[ "$os" == windows ]]; then
-                verify_asset "$asset.exe"
-                verify_asset "$asset-setup.exe"
-                verify_asset "$asset-portable.zip"
-              elif [[ "$os" == macos ]]; then
-                verify_asset "$asset"
-                verify_asset "$asset-bundle.zip"
-                verify_asset "$asset-bundle.dmg"
-              else
-                verify_asset "$asset"
-              fi
+              if [[ "$os" == windows ]]; then asset+=.exe; fi
+              test -f "$asset"
+              size=$(wc -c < "$asset")
+              (( size > 0 && size <= 256 * 1024 * 1024 ))
             done
           done
       - name: Upload and publish draft release
