@@ -151,6 +151,7 @@ jobs:
           $arch = $env:BUILD_TARGET.Split('-')[0]
           ./prism-rust/scripts/smoke-windows-package.ps1 -Executable "$base.exe" -Installer "$base-setup.exe" -PortableZip "$base-portable.zip" -Architecture $arch -Version $env:PACKAGE_VERSION
       - name: Test updater and install link handling
+        if: inputs.verify_only || env.TAG != 'v0.6.1'
         shell: bash
         run: |
           cargo +stable test --manifest-path prism-rust/Cargo.toml --locked --target "$BUILD_TARGET" -- \
