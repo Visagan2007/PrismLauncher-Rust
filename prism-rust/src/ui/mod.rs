@@ -1264,6 +1264,11 @@ impl Launcher {
         })
     }
 
+    fn can_choose_launch_account(&self, account: &Account) -> bool {
+        account.account_type == auth::AccountType::Offline
+            || (account.owns_minecraft() && !self.account_runtime_state(account).is_warning())
+    }
+
     fn set_active_account(&mut self, uuid: String) {
         self.preferences.active_account = uuid;
         self.save_account_preferences();
@@ -1448,11 +1453,7 @@ impl Launcher {
         if self.launcher_cancel.is_none() && minecraft::supports_demo(&instance.version) {
             self.dialog = Some(Dialog::Demo(instance, DemoNameDraft {
                 target,
-                name: if self.preferences.last_offline_player_name.trim().is_empty() {
-                    "Player".into()
-                } else {
-                    self.preferences.last_offline_player_name.clone()
-                },
+                name: self.offline_player_name(None).to_owned(),
                 allow_invalid: false, focus: true,
             }));
         }
@@ -1595,72 +1596,34 @@ impl Launcher {
         let resolved = match self.resolve_launch_account(effective_profile, mode.clone()) {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
-                if self.has_minecraft_owner() && !self.shell_busy() {
-                    self.dialog = Some(Dialog::ChooseLaunchAccount(Box::new(dialogs::LaunchAccountDraft {
-                        instance, target, mode, selected: None, make_default: false,
-                    })));
-                    return;
-                }
-                if mode == LaunchSessionMode::Normal {
-                    let (id, title, prompt_msg, busy_msg) = if !self.has_minecraft_owner() {
-                        (
-                            "no-accounts-launch",
-                            "No Accounts",
-                            "In order to play Minecraft, you must have at least one Microsoft account which owns Minecraft logged in. Would you like to open the account manager to add an account now?",
-                            "In order to play Minecraft, you must have at least one Microsoft account which owns Minecraft logged in.",
-                        )
-                    } else {
-                        (
-                            "no-default-account-launch",
-                            "No Default Account",
-                            "No default account is selected for launch. Would you like to open the account manager to select an account now?",
-                            "No default account is selected for launch. Select a default account in Settings → Accounts before launching Minecraft.",
-                        )
-                    };
+                if self.accounts.iter().any(|account| self.can_choose_launch_account(account)) {
                     if self.shell_busy() {
-                        self.show_error_box(title, MessageBoxIcon::Information, busy_msg);
+                        self.show_error_box(
+                            "No Default Account",
+                            MessageBoxIcon::Information,
+                            "No default account is selected for launch. Select a default account in Settings → Accounts before launching Minecraft.",
+                        );
                     } else {
-                        let spec = MessageBoxSpec::information(id, title, prompt_msg)
-                            .with_buttons([MessageButton::yes(), MessageButton::no()])
-                            .with_default("yes");
-                        self.open_message_box(spec, MessageContinuation::OpenAccounts);
+                        self.dialog = Some(Dialog::ChooseLaunchAccount(Box::new(dialogs::LaunchAccountDraft {
+                            instance, target, mode, selected: None, make_default: false,
+                        })));
                     }
                     return;
                 }
-                if self.shell_busy() {
-                    self.show_error(anyhow::anyhow!(
-                        "Select a default account in Settings → Accounts before launching Minecraft."
-                    ));
+                if matches!(mode, LaunchSessionMode::Offline(None)) {
+                    self.open_choose_offline_name(instance, target, None, OfflineLaunchReason::Explicit);
                     return;
                 }
-                self.settings_backup = Some(self.preferences.clone());
-                self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
-                self.flash = if self.accounts.is_empty() {
-                    "Add an offline account to launch Minecraft.".into()
-                } else {
-                    "Select a default account to launch Minecraft.".into()
-                };
-                return;
+                ResolvedLaunchAccount::Temporary {
+                    session: Box::new(auth::offline_session(self.offline_player_name(None))),
+                    demo: false,
+                }
             }
             Err(error) => {
                 self.show_error(error);
                 return;
             }
         };
-        let offline = matches!(mode, LaunchSessionMode::Offline(_))
-            || matches!(&resolved, ResolvedLaunchAccount::Stored { uuid, .. }
-                if self.accounts.iter().any(|account| account.matches_key(uuid) && account.account_type == auth::AccountType::Offline));
-        if offline && !self.has_minecraft_owner() {
-            let spec = MessageBoxSpec::information(
-                "offline-launch-ownership",
-                "No Accounts",
-                "A valid Microsoft account that owns Minecraft is required for offline play. Would you like to open the account manager?",
-            )
-            .with_buttons([MessageButton::yes(), MessageButton::no()])
-            .with_default("no");
-            self.open_message_box(spec, MessageContinuation::OpenAccounts);
-            return;
-        }
         if let ResolvedLaunchAccount::Stored { uuid: ref key, .. } = resolved
             && !self.check_msa_launch_preflight(ctx, &instance, target.clone(), key, &mode)
         {
@@ -6432,7 +6395,7 @@ impl Launcher {
                 return false;
             }
             if offline_arg.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                self.open_choose_offline_name(instance.clone(), target, &account, OfflineLaunchReason::Explicit);
+                self.open_choose_offline_name(instance.clone(), target, Some(&account), OfflineLaunchReason::Explicit);
                 return false;
             }
             return true;
@@ -6471,7 +6434,7 @@ impl Launcher {
                 return false;
             }
             if runtime.state == auth::AccountState::Offline {
-                self.open_choose_offline_name(instance.clone(), target, &account, Self::offline_launch_reason(&runtime));
+                self.open_choose_offline_name(instance.clone(), target, Some(&account), Self::offline_launch_reason(&runtime));
                 return false;
             }
             self.account_states.insert(
@@ -6521,7 +6484,7 @@ impl Launcher {
                 });
         match runtime.state {
             auth::AccountState::Offline => {
-                self.open_choose_offline_name(instance, target, account, Self::offline_launch_reason(runtime));
+                self.open_choose_offline_name(instance, target, Some(account), Self::offline_launch_reason(runtime));
                 false
             }
             auth::AccountState::Expired
@@ -6618,26 +6581,29 @@ impl Launcher {
         }
     }
 
+    fn offline_player_name<'a>(&'a self, account: Option<&'a Account>) -> &'a str {
+        let remembered = self.preferences.last_offline_player_name.trim();
+        if auth::valid_demo_name(remembered, true) {
+            return remembered;
+        }
+        account.map(|account| account.username.as_str())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("Player")
+    }
+
     fn open_choose_offline_name(
         &mut self,
         instance: Instance,
         target: Option<LaunchTarget>,
-        account: &Account,
+        account: Option<&Account>,
         reason: OfflineLaunchReason,
     ) {
-        let name = if !self.preferences.last_offline_player_name.trim().is_empty() {
-            self.preferences.last_offline_player_name.clone()
-        } else if !account.username.trim().is_empty() {
-            account.username.clone()
-        } else {
-            "Player".into()
-        };
         self.dialog = Some(Dialog::ChooseOfflineName(Box::new(OfflineLaunchDraft {
             instance,
             target,
-            account_key: account.account_key().to_owned(),
+            account_key: account.map(|account| account.account_key().to_owned()),
             reason,
-            name,
+            name: self.offline_player_name(account).to_owned(),
             allow_invalid: false,
             focus: true,
         })));

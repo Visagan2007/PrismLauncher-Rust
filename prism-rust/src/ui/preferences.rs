@@ -308,7 +308,6 @@ pub(super) fn evaluate_setup_wizard(
     host: &str,
     java_downloader_enabled: bool,
     has_accounts: bool,
-    offer_microsoft_login: bool,
     appearance_is_valid: bool,
     java_resolvable: impl FnOnce(&str) -> bool,
 ) -> SetupWizardTrigger {
@@ -328,7 +327,7 @@ pub(super) fn evaluate_setup_wizard(
             && !prefs.autodownload_java && !prefs.autodetect_java && !prefs.asked_about_automatic_java,
         paste: !prefs.legacy_pastebin_url.trim().is_empty(),
         appearance: first_run || !appearance_is_valid,
-        account: !has_accounts && (first_run || offer_microsoft_login),
+        account: first_run && !has_accounts,
     }
 }
 
@@ -1069,7 +1068,7 @@ mod tests {
         let host = "WORKSTATION";
         let evaluate = |prefs: &Preferences, downloader, has_accounts| {
             let appearance_is_valid = is_valid_theme_name(&prefs.theme_name) && is_valid_icon_theme_name(&prefs.icon_theme);
-            evaluate_setup_wizard(prefs, host, downloader, has_accounts, false, appearance_is_valid, |_| false)
+            evaluate_setup_wizard(prefs, host, downloader, has_accounts, appearance_is_valid, |_| false)
         };
         let fresh = Preferences::default();
         let mut pages = SetupWizardTrigger { language: true, java: true, appearance: true, account: true, ..Default::default() };
@@ -1088,9 +1087,9 @@ mod tests {
         assert_eq!(evaluate(&prefs, true, false), SetupWizardTrigger { java: true, ..Default::default() });
         prefs.setup_accepted_missing_java = Some(prefs.java.clone());
         assert!(!evaluate(&prefs, true, false).any());
-        assert!(evaluate_setup_wizard(&prefs, "OTHER-PC", true, false, false, true, |_| true).java);
+        assert!(evaluate_setup_wizard(&prefs, "OTHER-PC", true, false, true, |_| true).java);
         prefs.skip_java_wizard = true;
-        assert!(!evaluate_setup_wizard(&prefs, "OTHER-PC", false, false, false, true, |_| false).any());
+        assert!(!evaluate_setup_wizard(&prefs, "OTHER-PC", false, false, true, |_| false).any());
 
         prefs.theme_name = String::new();
         prefs.icon_theme = "unknown_pack".into();

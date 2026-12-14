@@ -841,7 +841,7 @@ pub(super) struct InlineRename {
 pub(super) struct OfflineLaunchDraft {
     pub(super) instance: Instance,
     pub(super) target: Option<LaunchTarget>,
-    pub(super) account_key: String,
+    pub(super) account_key: Option<String>,
     pub(super) reason: OfflineLaunchReason,
     pub(super) name: String,
     pub(super) allow_invalid: bool,

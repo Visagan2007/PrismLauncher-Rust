@@ -53,7 +53,7 @@ impl WizardPage {
             Self::AutoJava => "Prism Launcher can download the Java version each Minecraft instance needs.",
             Self::Paste => "The default paste service is now mclo.gs. Choose which service to use for uploads.",
             Self::Appearance => "Select theme and icons to use",
-            Self::Account => "You can add a Microsoft or offline account here, or later in Settings.",
+            Self::Account => "You can play offline without an account. Add one here or later in Settings.",
         }
     }
 
@@ -229,6 +229,12 @@ struct OfflineAccountDraft {
     allow_invalid: bool,
 }
 
+impl OfflineAccountDraft {
+    fn valid_name(&self) -> bool {
+        auth::valid_demo_name(self.username.trim(), self.allow_invalid)
+    }
+}
+
 #[derive(Default)]
 struct MsaClientIdDraft {
     open: bool,
@@ -322,7 +328,7 @@ fn setup_migrations_persist_when_later_pages_are_dismissed() -> Result<()> {
         legacy_pastebin_url: "https://paste.example".to_owned(),
         ..Preferences::default()
     };
-    let trigger = evaluate_setup_wizard(&launcher.preferences, "fixture", true, true, false, false, |_| true);
+    let trigger = evaluate_setup_wizard(&launcher.preferences, "fixture", true, true, false, |_| true);
     assert!(!trigger.java && trigger.auto_java && trigger.paste);
     let mut wizard = SetupWizardState::from_trigger(trigger, &launcher.preferences).unwrap();
     assert_eq!(wizard.current_page(), WizardPage::AutoJava);
@@ -394,6 +400,7 @@ enum WizardAction {
     Refresh,
     Back,
     Next,
+    AddOffline,
 }
 
 impl Launcher {
@@ -435,7 +442,6 @@ impl Launcher {
             self.has_minecraft_owner() || self.accounts.iter().any(|account| {
                 account.account_type == auth::AccountType::Offline && !account.username.trim().is_empty()
             }),
-            crate::build_config::msa_client_id(Some(&self.preferences.msa_client_id_override)).is_some(),
             appearance_is_valid,
             is_resolvable_java_path,
         );
@@ -561,6 +567,8 @@ impl Launcher {
             && self.error.is_none()
             && self.msa_login.is_none()
             && self.active_progress.is_none();
+        let adding_offline = page == WizardPage::Account && wizard.account.open;
+        let can_advance = !adding_offline || wizard.account.valid_name();
         let mut action = WizardAction::None;
         egui::TopBottomPanel::bottom("setup_wizard_footer")
             .exact_height(42.0)
@@ -585,8 +593,12 @@ impl Launcher {
                                 } else {
                                     "Next >"
                                 };
-                                if ui.add(button(label)).clicked() {
-                                    action = WizardAction::Next;
+                                if ui.add_enabled(can_advance, button(label)).clicked() {
+                                    action = if adding_offline {
+                                        WizardAction::AddOffline
+                                    } else {
+                                        WizardAction::Next
+                                    };
                                 }
                                 if ui
                                     .add_enabled(wizard.current_index > 0, button("< Back"))
@@ -599,7 +611,6 @@ impl Launcher {
                     });
             });
 
-        let mut account_added = false;
         egui::CentralPanel::default()
             .frame(Frame::new().fill(ctx.style().visuals.panel_fill))
             .show(ctx, |ui| {
@@ -657,18 +668,33 @@ impl Launcher {
                                     self.render_wizard_appearance_preview(ui);
                                 }
                                 WizardPage::Account => {
-                                    account_added = self.render_wizard_account(
+                                    if self.render_wizard_account(
                                         ui,
                                         &mut wizard.account,
                                         &mut wizard.msa_client,
-                                    );
+                                    ) {
+                                        action = WizardAction::AddOffline;
+                                    }
                                 }
                             });
                     });
             });
 
         let outcome = match action {
-            _ if account_added => wizard.advance(),
+            WizardAction::AddOffline if wizard.account.valid_name() => {
+                match auth::add_offline(&self.store.root, &wizard.account.username) {
+                    Ok(account) => {
+                        self.load_accounts();
+                        self.set_active_account(account.uuid);
+                        wizard.account = OfflineAccountDraft::default();
+                        wizard.advance()
+                    }
+                    Err(error) => {
+                        self.show_error(error);
+                        WizardOutcome::Active
+                    }
+                }
+            }
             WizardAction::Next if matches!(page, WizardPage::AutoJava | WizardPage::Paste) => {
                 match self.save_setup_migration(&mut wizard, page) {
                     Ok(()) => wizard.advance(),
@@ -698,7 +724,7 @@ impl Launcher {
             }
             _ => WizardOutcome::Active,
         };
-        if !matches!(action, WizardAction::None) || account_added {
+        if !matches!(action, WizardAction::None) {
             ctx.request_repaint();
         }
         let outcome = if self.error.is_none()
@@ -772,9 +798,6 @@ impl Launcher {
         msa_client: &mut MsaClientIdDraft,
     ) -> bool {
         ui.label(RichText::new("Add Account").size(18.5).strong());
-        ui.label(
-            "In order to play Minecraft, you must have at least one account added. Do you want to add one now?",
-        );
         ui.separator();
 
         if ui
@@ -896,7 +919,7 @@ impl Launcher {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let cancel = ui.button("Cancel").clicked();
                 let add = ui
-                    .add_enabled(auth::valid_demo_name(draft.username.trim(), draft.allow_invalid), egui::Button::new("Add"))
+                    .add_enabled(draft.valid_name(), egui::Button::new("Add"))
                     .clicked();
                 (add || by_enter, cancel)
             })
@@ -904,18 +927,8 @@ impl Launcher {
         });
         if cancel {
             *draft = OfflineAccountDraft::default();
-        } else if add && auth::valid_demo_name(draft.username.trim(), draft.allow_invalid) {
-            match auth::add_offline(&self.store.root, &draft.username) {
-                Ok(account) => {
-                    self.load_accounts();
-                    self.set_active_account(account.uuid);
-                    *draft = OfflineAccountDraft::default();
-                    return true;
-                }
-                Err(error) => self.show_error(error),
-            }
         }
-        false
+        add && !cancel
     }
 
     fn render_wizard_java_page(&mut self, ui: &mut Ui, wizard: &mut SetupWizardState, height: f32) {

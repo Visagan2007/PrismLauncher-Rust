@@ -21,7 +21,6 @@ pub(in crate::ui) struct VersionPageState {
     pub(super) add_empty: Option<NewComponentModal>,
     pub(super) confirm_remove: Option<(usize, String, MessageBoxState)>,
     pub(super) confirm_revert: Option<(usize, String, MessageBoxState)>,
-    pub(super) warning_popup: Option<(MessageBoxIcon, String, String, MessageBoxState)>,
 }
 
 impl VersionPageState {
@@ -31,7 +30,6 @@ impl VersionPageState {
             || self.add_empty.is_some()
             || self.confirm_remove.is_some()
             || self.confirm_revert.is_some()
-            || self.warning_popup.is_some()
     }
 
     pub(in crate::ui) fn invalidate(&mut self) {
@@ -1082,14 +1080,7 @@ impl Launcher {
                 self.flash = "Reloading instance components…".into();
             }
             Some(VersionAction::DownloadAll) => {
-                if !self.has_minecraft_owner() {
-                    self.editor_page_state.version_page.warning_popup = Some((
-                        MessageBoxIcon::Warning,
-                        "Error".into(),
-                        "Cannot download Minecraft or update instances without a Microsoft account that owns Minecraft.\nPlease add an eligible account.".into(),
-                        MessageBoxState::default(),
-                    ));
-                } else if can_download && self.instance_downloads.insert(instance.id.clone()) {
+                if can_download && self.instance_downloads.insert(instance.id.clone()) {
                     self.flash = "Downloading instance files…".into();
                     let progress = self.begin_active_progress(
                         ui.ctx(),
@@ -1283,26 +1274,6 @@ impl Launcher {
                     }
                 }
                 MessageBoxResult::Triggered(_) | MessageBoxResult::Closed => {}
-            }
-        }
-
-        if let Some((icon, title, body, mut msg_state)) =
-            self.editor_page_state.version_page.warning_popup.take()
-        {
-            let spec = MessageBoxSpec::new("version_download_no_account", &title, icon, &body)
-                .with_buttons([MessageButton::ok()])
-                .with_default("ok");
-            if show_embedded_message_modal_with_enabled(
-                ctx,
-                &mut self.artwork,
-                &self.store.root,
-                &spec,
-                &mut msg_state,
-                parent_enabled,
-            ) == MessageBoxResult::Pending
-            {
-                self.editor_page_state.version_page.warning_popup =
-                    Some((icon, title, body, msg_state));
             }
         }
 

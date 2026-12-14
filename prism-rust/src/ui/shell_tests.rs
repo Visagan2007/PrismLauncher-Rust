@@ -3494,90 +3494,6 @@ fn instance_downloads_survive_editor_changes_and_finish_independently() -> Resul
     Ok(())
 }
 
-#[test]
-fn download_all_with_only_an_offline_account_shows_an_error_message_box() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = Store::new(root.path().to_owned())?;
-    let instance = store.create("Dawn 1.21.1", "", "1.21.1", "default")?;
-    let ctx = Context::default();
-    let mut launcher = Launcher::new_with_context(&ctx, store);
-    ctx.all_styles_mut(|s| s.animation_time = 0.0);
-    auth::add_offline(&launcher.store.root, "Builder")?;
-    launcher.load_accounts();
-    assert_eq!(launcher.accounts.len(), 1);
-
-    let mut page = EditPage::Version;
-    let mut notes = NotesDraft::load(&launcher.store, &instance);
-    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0));
-    let mut render = |launcher: &mut Launcher, events: Vec<egui::Event>| {
-        ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE)
-                    .show(ctx, |ui| {
-                        assert!(launcher.edit(ui, &instance, &mut page, &mut notes, 746.0));
-                    });
-            },
-        )
-    };
-
-    let _ = render(&mut launcher, vec![]);
-    let out = render(&mut launcher, vec![]);
-    let download_all_pos = group_dialog_label(&out, "Download all")?;
-    let click = |pos, pressed| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    let _ = render(
-        &mut launcher,
-        vec![
-            egui::Event::PointerMoved(download_all_pos),
-            click(download_all_pos, true),
-        ],
-    );
-    let _ = render(&mut launcher, vec![click(download_all_pos, false)]);
-    let _ = render(&mut launcher, vec![]);
-    let warning_out = render(&mut launcher, vec![]);
-
-    assert!(
-        launcher.instance_downloads.is_empty(),
-        "DownloadAll must not launch background download for an offline-only account"
-    );
-    group_dialog_label(&warning_out, &message_viewport_title("Error"))?;
-    let body_pos = group_dialog_label(
-        &warning_out,
-        "Cannot download Minecraft or update instances without a Microsoft account that owns Minecraft.\nPlease add an eligible account.",
-    )?;
-    group_dialog_label(&warning_out, "OK")?;
-    let warning_fill = Color32::from_rgb(0xFF, 0xC8, 0x00);
-    let icon_rect = find_shape_recursive(&warning_out, &mut |shape| match shape {
-        egui::Shape::Path(path) if path.fill == warning_fill => {
-            Some(path.visual_bounding_rect())
-        }
-        _ => None,
-    })
-    .context("Missing warning triangle icon")?;
-    assert!(icon_rect.right() < body_pos.x);
-
-    let _ = render(&mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
-    let after_ok = render(&mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
-    assert!(
-        group_dialog_label(
-            &after_ok,
-            "Cannot download Minecraft or update instances unless you have at least one account added.\nPlease add a Microsoft account.",
-        )
-        .is_err()
-    );
-    Ok(())
-}
-
 fn find_label_recursive(output: &egui::FullOutput, label: &str) -> Result<Pos2> {
     find_shape_recursive(output, &mut |shape| match shape {
         egui::Shape::Text(text) if text.galley.job.text == label => {
@@ -5085,55 +5001,69 @@ fn kill_action_prompts_before_cancelling_launch() -> Result<()> {
 }
 
 #[test]
-fn launch_without_accounts_shows_no_accounts_prompt() -> Result<()> {
+fn launch_without_accounts_starts_in_offline_mode() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
     let instance = store.create("No Account Pack", "", "1.21.1", "default")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
-    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    launcher.preferences.warn_low_memory = false;
+    launcher.preferences.show_console_on_launch = false;
+    // Stop after the launch worker logs its mode, before metadata downloads.
+    launcher.preferences.custom_commands_enabled = true;
+    launcher.preferences.pre_load_cmd = "missing-test-hook".into();
     assert!(launcher.accounts.is_empty());
 
     launcher.launch(&ctx, instance.clone());
-    assert!(!launcher.test_launch_started());
+    assert!(launcher.test_launch_started());
+    assert!(launcher.dialog.is_none());
+    assert!(launcher.active_launch.as_ref().is_some_and(|launch| launch.account_key.is_none()));
+    loop {
+        if let Event::Exited(id, result) = launcher.rx.recv_timeout(Duration::from_secs(5))? {
+            assert_eq!(id, instance.id);
+            assert!(result.is_err());
+            break;
+        }
+    }
+    let launch_log = fs::read_to_string(instance.path.join("prism-rust-launch.log"))?;
+    assert!(launch_log.contains("Launched instance in offline mode"));
+    assert!(!root.path().join("accounts.json").exists());
+    Ok(())
+}
+
+#[test]
+fn launch_offline_without_accounts_accepts_and_remembers_a_player_name() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Offline Pack", "", "1.21.1", "default")?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.preferences.detach_dialogs = false;
+    launcher.preferences.warn_low_memory = false;
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+
+    launcher.launch_offline(&ctx, instance);
+    let Some(Dialog::ChooseOfflineName(draft)) = &mut launcher.dialog else {
+        anyhow::bail!("Missing offline player-name dialog");
+    };
+    assert!(draft.account_key.is_none());
+    assert_eq!(draft.name, "Player");
+    draft.name = "LocalPlayer".into();
 
     group_dialog_frame(&ctx, &mut launcher, vec![]);
     let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
-    find_label_recursive(&out, &message_viewport_title("No Accounts"))?;
-    find_label_recursive(
-        &out,
-        "In order to play Minecraft, you must have at least one Microsoft account which owns Minecraft logged in. Would you like to open the account manager to add an account now?",
-    )?;
-    let info_fill = Color32::from_rgb(0x00, 0x78, 0xD4);
-    assert!(
-        find_shape_recursive(&out, &mut |shape| match shape {
-            egui::Shape::Circle(c) if c.fill == info_fill => Some(()),
-            _ => None,
-        })
-        .is_some(),
-        "No Accounts prompt must display Information icon"
-    );
-    let no_pos = find_label_recursive(&out, "No")?;
-    let click = |pos, pressed| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(no_pos), click(no_pos, true)]);
-    group_dialog_frame(&ctx, &mut launcher, vec![click(no_pos, false)]);
-    assert!(launcher.dialog.is_none());
-    assert!(launcher.settings_backup.is_none());
-    assert!(!launcher.test_launch_started());
-
-    launcher.launch(&ctx, instance);
-    group_dialog_frame(&ctx, &mut launcher, vec![]);
-    group_dialog_frame(&ctx, &mut launcher, vec![]);
-    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
-    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
-    assert!(matches!(launcher.dialog, Some(Dialog::Settings(SettingPage::Accounts))));
-    assert!(launcher.settings_backup.is_some());
-    assert!(!launcher.test_launch_started());
+    let pos = find_label_recursive(&out, "OK")?;
+    for pressed in [true, false] {
+        group_dialog_frame(&ctx, &mut launcher, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+        ]);
+    }
+    let started = launcher.test_launch_started();
+    launcher.test_cancel_and_wait_launch();
+    assert!(started);
+    assert_eq!(Preferences::read(root.path())?.last_offline_player_name, "LocalPlayer");
+    assert!(!root.path().join("accounts.json").exists());
     Ok(())
 }
 
@@ -6005,7 +5935,6 @@ fn launch_without_a_default_prompts_for_an_account_and_persists_the_choice() -> 
     let mut launcher = Launcher::new_with_context(&ctx, store);
     launcher.preferences.detach_dialogs = false;
     launcher.preferences.warn_low_memory = false;
-    launcher.test_seed_minecraft_owner();
 
     launcher.launch(&ctx, instance.clone());
     assert!(matches!(&launcher.dialog, Some(Dialog::ChooseLaunchAccount(draft))
@@ -6393,6 +6322,33 @@ fn setup_wizard_runs_once_on_fresh_profile_and_skips_after_finish() -> Result<()
 }
 
 #[test]
+fn setup_wizard_finish_saves_a_fresh_offline_account() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    launcher.news_checked = true;
+    launcher.setup_wizard = SetupWizardState::from_trigger(
+        SetupWizardTrigger { account: true, ..Default::default() },
+        &launcher.preferences,
+    );
+
+    setup_click(&ctx, &mut launcher, "Add Offline account");
+    setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![egui::Event::Text("LocalPlayer".into())], false);
+    setup_click(&ctx, &mut launcher, "Finish");
+
+    assert!(launcher.setup_wizard.is_none());
+    let mut reopened = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    reopened.init_setup_wizard_for_startup(&ctx);
+    assert!(reopened.setup_wizard.is_none());
+    assert_eq!(reopened.accounts.len(), 1);
+    let account = &reopened.accounts[0];
+    assert_eq!(account.account_type, auth::AccountType::Offline);
+    assert_eq!(account.username, "LocalPlayer");
+    assert_eq!(reopened.preferences.active_account, account.uuid);
+    Ok(())
+}
+
+#[test]
 fn setup_wizard_close_button_transitions_to_main_window() -> Result<()> {
     let profile = tempfile::tempdir()?;
     let ctx = Context::default();
@@ -6431,7 +6387,7 @@ fn headless_cli_launch_bypasses_setup_wizard() -> Result<()> {
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
     assert!(!launcher.preferences.setup_completed);
-    launcher.test_seed_minecraft_owner();
+    launcher.preferences.warn_low_memory = false;
     let command = commandline::parse(["--launch", &instance.id, "--offline", "Player"].map(std::ffi::OsString::from))?;
     crate::apply_initial_startup(&mut launcher, &ctx, command, Vec::new(), Default::default());
     let started = launcher.test_launch_started();
@@ -6525,6 +6481,8 @@ fn setup_wizard_account_page_skips_and_keeps_footer_visible_at_minimum_size() ->
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
     launcher.news_checked = true;
+    launcher.preferences.msa_client_id_override = "11111111-2222-4333-8444-555555555555".into();
+    launcher.preferences.skip_java_wizard = true;
     launcher.setup_wizard = SetupWizardState::from_trigger(
         SetupWizardTrigger { account: true, ..Default::default() },
         &launcher.preferences,
@@ -6540,6 +6498,9 @@ fn setup_wizard_account_page_skips_and_keeps_footer_visible_at_minimum_size() ->
     assert!(Preferences::read(profile.path())?.setup_completed);
     assert!(auth::accounts(profile.path())?.is_empty());
     assert!(!profile.path().join("accounts.json").exists());
+    let mut reopened = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    reopened.init_setup_wizard_for_startup(&ctx);
+    assert!(reopened.setup_wizard.is_none());
     Ok(())
 }
 
@@ -7660,7 +7621,7 @@ fn launch_msa_preflight_handles_reauth_offline_fallback_and_demo_gating() -> Res
     assert!(
         matches!(&launcher.dialog, Some(Dialog::ChooseOfflineName(draft))
             if draft.name == "Remembered" && draft.reason == OfflineLaunchReason::ConnectionLost
-                && draft.account_key == account.account_key()
+                && draft.account_key.as_deref() == Some(account.account_key())
                 && matches!(&draft.target, Some(LaunchTarget::Server(address)) if address == "localhost:25565")),
         "Expected ChooseOfflineName dialog on Offline MSA normal launch"
     );
@@ -9822,7 +9783,7 @@ fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() 
 }
 
 #[test]
-fn version_download_all_opens_abortable_active_progress_disables_edit_and_clears_on_finish() -> Result<()> {
+fn version_download_all_without_accounts_opens_abortable_progress_and_clears_on_finish() -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
@@ -9883,19 +9844,7 @@ fn version_download_all_opens_abortable_active_progress_disables_edit_and_clears
     launcher.preferences.proxy_type = "None".into();
     launcher.apply_http_config();
 
-    let owner = Account {
-        id: "owner-dl".into(),
-        account_type: auth::AccountType::Msa,
-        uuid: "00112233445566778899aabbccddeeff".into(),
-        username: "Builder".into(),
-        entitlement: auth::MinecraftEntitlement {
-            owns_minecraft: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    auth::upsert_msa(&launcher.store.root, owner)?;
-    launcher.load_accounts();
+    assert!(launcher.accounts.is_empty());
 
     let notes = NotesDraft::load(&launcher.store, &instance);
     launcher.dialog = Some(Dialog::Edit(instance.clone(), EditPage::Version, notes));

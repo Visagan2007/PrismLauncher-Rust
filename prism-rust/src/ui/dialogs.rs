@@ -69,7 +69,6 @@ pub(super) enum MessageContinuation {
     PermanentlyDeleteInstance(Instance),
     DeleteGroup(String),
     KillMinecraft,
-    OpenAccounts,
     OpenServicesSettings,
     ProceedLaunch(Box<PendingLaunch>),
     ProfilerLaunch { instance_id: String, prompt: crate::minecraft::profiler::ProfilerPrompt },
@@ -459,10 +458,7 @@ impl Launcher {
                 ui.label("Which account would you like to use?");
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
-                    for account in self.accounts.iter().filter(|account| {
-                        !self.account_runtime_state(account).is_warning()
-                            && (account.owns_minecraft() || account.account_type == auth::AccountType::Offline)
-                    }) {
+                    for account in self.accounts.iter().filter(|account| self.can_choose_launch_account(account)) {
                         let key = account.account_key();
                         let selected = draft.selected.as_deref() == Some(key);
                         if ui.selectable_label(selected, account.display_name(self.account_runtime_state(account))).clicked() {
@@ -551,7 +547,7 @@ impl Launcher {
                         ui.ctx(),
                         draft.instance.clone(),
                         draft.target.clone(),
-                        Some(&draft.account_key),
+                        draft.account_key.as_deref(),
                         LaunchSessionMode::Offline(Some(chosen)),
                     );
                     false
@@ -1754,12 +1750,6 @@ impl Launcher {
             MessageContinuation::KillMinecraft => {
                 if result == MessageBoxResult::Triggered("yes") {
                     self.confirm_kill_minecraft();
-                }
-            }
-            MessageContinuation::OpenAccounts => {
-                if result == MessageBoxResult::Triggered("yes") {
-                    self.settings_backup = Some(self.preferences.clone());
-                    self.dialog = Some(Dialog::Settings(SettingPage::Accounts));
                 }
             }
             MessageContinuation::OpenServicesSettings => {

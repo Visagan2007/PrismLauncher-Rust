@@ -309,38 +309,31 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
-    fn startup_offline_flag_requires_an_owner_and_preserves_the_explicit_player() -> Result<()> {
+    fn startup_launch_accepts_an_empty_account_list_with_or_without_an_offline_name() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::new(dir.path().to_owned())?;
         let inst = store.create("Test Instance", "", "1.21.1", "grass")?;
         std::fs::write(
             dir.path().join("prism-rust.json"),
-            r#"{"pre_load_cmd":"missing-test-hook"}"#,
+            r#"{"warn_low_memory":false,"custom_commands_enabled":true,"pre_load_cmd":"missing-test-hook"}"#,
         )?;
 
-        let command = || commandline::parse(
-            ["--launch", &inst.id, "--offline", "Player"].map(OsString::from),
-        );
-        let ctx = egui::Context::default();
-        let mut launcher = ui::Launcher::new_with_context(&ctx, store);
-        apply_startup(&mut launcher, &ctx, command()?, Vec::new());
-        assert!(!launcher.test_launch_started());
-        assert!(launcher.test_has_dialog_or_error());
-        let mut launcher = ui::Launcher::new_with_context(&ctx, Store::new(dir.path().to_owned())?);
-        launcher.test_seed_minecraft_owner();
-        apply_startup(&mut launcher, &ctx, command()?, Vec::new());
+        for args in [
+            vec!["--launch", &inst.id, "--offline", "CliPlayer"],
+            vec!["--launch", &inst.id],
+        ] {
+            let command = commandline::parse(args.iter().copied().map(OsString::from))?;
+            let ctx = egui::Context::default();
+            let mut launcher = ui::Launcher::new_with_context(&ctx, store.clone());
+            apply_startup(&mut launcher, &ctx, command, Vec::new());
 
-        let started = launcher.test_launch_started();
-        let blocked = launcher.test_has_dialog_or_error();
-        launcher.test_cancel_and_wait_launch();
-        assert!(started, "expected --offline Player to start launch");
-        assert!(!blocked, "expected no missing-account dialog or error");
-
-        let no_offline = commandline::parse(["--launch", &inst.id].map(OsString::from))?;
-        let mut launcher2 = ui::Launcher::new_with_context(&ctx, Store::new(dir.path().to_owned())?);
-        apply_startup(&mut launcher2, &ctx, no_offline, Vec::new());
-        assert!(!launcher2.test_launch_started());
-        assert!(launcher2.test_has_dialog_or_error());
+            let started = launcher.test_launch_started();
+            let blocked = launcher.test_has_dialog_or_error();
+            launcher.test_cancel_and_wait_launch();
+            assert!(started, "expected {args:?} to start launch");
+            assert!(!blocked, "unexpected dialog or error for {args:?}");
+        }
+        assert!(!dir.path().join("accounts.json").exists());
         Ok(())
     }
 
