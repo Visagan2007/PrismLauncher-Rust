@@ -236,13 +236,15 @@ impl Launcher {
         if self.game_window_state == super::GameWindowState::Closing {
             return;
         }
-        if self.request_close_dialog(ctx) || self.has_unfinished_progress() {
+        let keep_editor_open = self.active_launch.is_some()
+            && self.prefer_detached_dialogs()
+            && matches!(self.dialog, Some(Dialog::Edit(..)))
+            && self.error.is_none();
+        if (!keep_editor_open && self.request_close_dialog(ctx)) || self.has_unfinished_progress() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else if self.active_launch.is_some() {
-            self.game_window_state = super::GameWindowState::MinimizedByClose;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            // A hidden root stops receiving worker and local peer repaint requests on Windows.
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            self.hide_main_window(ctx, super::GameWindowState::ClosedByUser);
         }
     }
 

@@ -1411,10 +1411,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the pinned upstream source export alongside prism-rust"]
+    #[ignore = "requires the pinned upstream source export in PrismLauncher/"]
     fn pinned_worldsaveparse_fixtures_are_empty_level_dat_placeholders() -> Result<()> {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../PrismLauncher/tests/testdata/WorldSaveParse");
+            .join("PrismLauncher/tests/testdata/WorldSaveParse");
         let target = tempfile::tempdir()?;
         for (zip, entry) in [
             ("minecraft_save_1.zip", "world_1/level.dat"),

@@ -1,7 +1,7 @@
 <a id="top"></a>
 <div align="center">
 
-<img src="prism-rust/assets/docs/banner.svg" alt="Prism Launcher (Rust): a Minecraft instance manager built in pure Rust" width="100%">
+<img src="assets/docs/banner.svg" alt="Prism Launcher (Rust): a Minecraft instance manager built in pure Rust" width="100%">
 
 <br>
 
@@ -19,9 +19,9 @@ This project has no affiliation with or endorsement from the upstream Prism Laun
 <br>
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-3b82f6?style=for-the-badge&labelColor=15172b" alt="GPLv3 license"></a>
 
-<p><img src="prism-rust/assets/docs/divider.svg" alt="" width="100%"></p>
+<p><img src="assets/docs/divider.svg" alt="" width="100%"></p>
 
-<p><a href="https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest"><img src="prism-rust/assets/docs/download-button.svg" alt="Download Prism Rust (Latest Release)"></a></p>
+<p><a href="https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest"><img src="assets/docs/download-button.svg" alt="Download Prism Rust (Latest Release)"></a></p>
 
 <b>
 <a href="#getting-started">Get started</a> &nbsp;•&nbsp;
@@ -40,7 +40,7 @@ This project has no affiliation with or endorsement from the upstream Prism Laun
 
 ## <a id="overview"></a>🌟 Overview
 
-<img align="right" src="prism-rust/assets/app-icon.svg" alt="Prism Launcher (Rust) icon" width="128" height="128">
+<img align="right" src="assets/app-icon.svg" alt="Prism Launcher (Rust) icon" width="128" height="128">
 
 Built with [`egui`](https://github.com/emilk/egui) and [`eframe`](https://docs.rs/eframe), the Rust launcher follows upstream Prism Launcher’s workflows, layout, and component metadata formats.
 
@@ -51,7 +51,7 @@ Built with [`egui`](https://github.com/emilk/egui) and [`eframe`](https://docs.r
 | Separate game files and settings for each instance | Vanilla, Fabric, Quilt, NeoForge, Forge & LiteLoader | Modrinth, CurseForge, ATLauncher, FTB & Technic | Microsoft sign-in, offline profiles, and skins |
 
 > [!NOTE]
-> The application lives in [`prism-rust/`](prism-rust/). Contributors can use a local `PrismLauncher/` checkout as the C++/Qt reference for parity. Cargo builds directly from the Rust project.
+> Run Cargo from the repository root. Contributors can use a local `PrismLauncher/` checkout as the C++/Qt reference for parity.
 
 ## <a id="getting-started"></a>🚀 Getting Started
 
@@ -70,13 +70,13 @@ GitHub releases contain standalone executables for Windows, macOS, and Linux on 
 
 ```bash
 # Run the launcher in debug mode
-cargo run --manifest-path prism-rust/Cargo.toml --locked
+cargo run --locked
 
 # Build an optimized release executable using the locked dependencies
-cargo build --manifest-path prism-rust/Cargo.toml --release --locked
+cargo build --release --locked
 ```
 
-The release executable is `prism-rust/target/release/PrismLauncher-Rust` with an `.exe` suffix on Windows. For Linux build dependencies and local bundle scripts, see [Platform Support](#platforms).
+The release executable is `target/release/PrismLauncher-Rust` with an `.exe` suffix on Windows. For Linux build dependencies and local bundle scripts, see [Platform Support](#platforms).
 
 ### Sign in
 
@@ -218,7 +218,7 @@ The launcher supports CurseForge-format import and export, along with in-place u
 The main window, Settings dialog, New Instance wizard, and 16-page Edit Instance window follow the hierarchy and layout of the upstream Qt Designer forms.
 
 <p align="center">
-  <img src="prism-rust/assets/docs/ui-layout.svg" alt="Screenshot of the Prism Launcher (Rust) main window with numbered callouts for the toolbar, account pill, instance grid, Instance Actions panel, and status bar" width="831">
+  <img src="assets/docs/ui-layout.svg" alt="Screenshot of the Prism Launcher (Rust) main window with numbered callouts for the toolbar, account pill, instance grid, Instance Actions panel, and status bar" width="831">
   <br>
   <sub>The main window. Callout numbers match the table below.</sub>
 </p>
@@ -316,7 +316,7 @@ Use `--dir <directory>` or set `PRISM_RUST_DIR` to choose where the launcher sto
 - **Automated Bundle**: Package a standalone release distribution with executable, legal notices, and assets:
 
   ```powershell
-  powershell -ExecutionPolicy Bypass -File .\prism-rust\scripts\bundle-windows.ps1
+  powershell -ExecutionPolicy Bypass -File .\scripts\bundle-windows.ps1
   ```
 
 ### 🍎 macOS
@@ -326,7 +326,7 @@ Use `--dir <directory>` or set `PRISM_RUST_DIR` to choose where the launcher sto
 - Use the bundle script to package a local `.app`. To update it, rebuild the bundle from the new release’s source.
 
   ```bash
-  bash ./prism-rust/scripts/bundle-macos.sh
+  bash ./scripts/bundle-macos.sh
   ```
 
 ### 🐧 Linux
@@ -399,17 +399,17 @@ flowchart TD
 
 | Directory | Responsibilities |
 | :--- | :--- |
-| [`src/`](prism-rust/src/) | Launcher entry point and shared build configuration. |
-| [`src/forge/`](prism-rust/src/forge/) | ForgeWrapper bootstrap, legacy FML staging, and LaunchWrapper tweaker assembly. |
-| [`src/instances/`](prism-rust/src/instances/) | Instance storage, settings overrides, components, resources, `servers.dat`, and modpack import and export. |
-| [`src/java/`](prism-rust/src/java/) | Java detection, version parsing, and Mojang runtime downloads. |
-| [`src/minecraft/`](prism-rust/src/minecraft/) | Game files, launch commands, process supervision, legacy launching, and server pings. |
-| [`src/platform/`](prism-rust/src/platform/) | Mod and modpack provider clients. |
-| [`src/services/`](prism-rust/src/services/) | Prism metadata, news, log and screenshot sharing, and update downloads. |
-| [`src/skins/`](prism-rust/src/skins/) | Minecraft profiles, skin imports, previews, and requests. |
-| [`src/system/`](prism-rust/src/system/) | CLI, Microsoft authentication, account storage, HTTP, single-instance IPC, shortcuts, and update installation. |
-| [`src/ui/`](prism-rust/src/ui/) | `egui` views, dialogs, themes, and the Markdown and HTML renderer. |
-| [`src/worlds/`](prism-rust/src/worlds/) | World NBT parsing, import, copy, rename, backup, and Trash integration. |
+| [`src/`](src/) | Launcher entry point and shared build configuration. |
+| [`src/forge/`](src/forge/) | ForgeWrapper bootstrap, legacy FML staging, and LaunchWrapper tweaker assembly. |
+| [`src/instances/`](src/instances/) | Instance storage, settings overrides, components, resources, `servers.dat`, and modpack import and export. |
+| [`src/java/`](src/java/) | Java detection, version parsing, and Mojang runtime downloads. |
+| [`src/minecraft/`](src/minecraft/) | Game files, launch commands, process supervision, legacy launching, and server pings. |
+| [`src/platform/`](src/platform/) | Mod and modpack provider clients. |
+| [`src/services/`](src/services/) | Prism metadata, news, log and screenshot sharing, and update downloads. |
+| [`src/skins/`](src/skins/) | Minecraft profiles, skin imports, previews, and requests. |
+| [`src/system/`](src/system/) | CLI, Microsoft authentication, account storage, HTTP, single-instance IPC, shortcuts, and update installation. |
+| [`src/ui/`](src/ui/) | `egui` views, dialogs, themes, and the Markdown and HTML renderer. |
+| [`src/worlds/`](src/worlds/) | World NBT parsing, import, copy, rename, backup, and Trash integration. |
 
 ### Built With
 
@@ -427,21 +427,21 @@ flowchart TD
 
 ```bash
 # Type-check the launcher and its tests
-cargo check --manifest-path prism-rust/Cargo.toml --all-targets --locked
+cargo check --all-targets --locked
 
 # Run the default test suite
-cargo test --manifest-path prism-rust/Cargo.toml --locked
+cargo test --locked
 
 # Run ignored tests, including live-network and fixture tests
-cargo test --manifest-path prism-rust/Cargo.toml --locked -- --ignored
+cargo test --locked -- --ignored
 ```
 
 ## <a id="license"></a>📜 License, Assets & Attribution
 
-- **Launcher code** is licensed under [GNU GPL v3.0 only](LICENSE). The [upstream notices](prism-rust/UPSTREAM-NOTICES.md) credit Prism Launcher, PolyMC, MultiMC, and other contributors whose material is included.
+- **Launcher code** is licensed under [GNU GPL v3.0 only](LICENSE). The [upstream notices](UPSTREAM-NOTICES.md) credit Prism Launcher, PolyMC, MultiMC, and other contributors whose material is included.
 - **Corresponding source** for each [GitHub Release](https://github.com/Visagan2007/PrismLauncher-Rust/releases) is linked in its release notes, together with the build configuration for that release.
-- **Launcher and About artwork** adapts the [Prism Launcher instance icon](https://github.com/PrismLauncher/PrismLauncher/blob/15125f168cb414384e540d6f6370f4868579145a/launcher/resources/multimc/scalable/instances/prismlauncher.svg) by adding a scaled Rust gear. The Prism artwork and this adaptation are distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). See the [artwork credits](prism-rust/UPSTREAM-NOTICES.md#launcher-artwork) for the Rust logo credit.
-- **Bundled icon themes and instance artwork** include resources from upstream Prism Launcher. The `flat` and `flat_white` SVGs and the instance PNGs under `prism-rust/assets/icons/multimc/` come from the Qt resource lists at commit `15125f168cb414384e540d6f6370f4868579145a`. See the [upstream notices](prism-rust/UPSTREAM-NOTICES.md) for theme credits.
+- **Launcher and About artwork** adapts the [Prism Launcher instance icon](https://github.com/PrismLauncher/PrismLauncher/blob/15125f168cb414384e540d6f6370f4868579145a/launcher/resources/multimc/scalable/instances/prismlauncher.svg) by adding a scaled Rust gear. The Prism artwork and this adaptation are distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). See the [artwork credits](UPSTREAM-NOTICES.md#launcher-artwork) for the Rust logo credit.
+- **Bundled icon themes and instance artwork** include resources from upstream Prism Launcher. The `flat` and `flat_white` SVGs and the instance PNGs under `assets/icons/multimc/` come from the Qt resource lists at commit `15125f168cb414384e540d6f6370f4868579145a`. See the [upstream notices](UPSTREAM-NOTICES.md) for theme credits.
 
 > [!IMPORTANT]
 > *Minecraft* is a trademark of Mojang Synergies AB / Microsoft Corporation. Prism Launcher (Rust) is an independent open-source project and is not affiliated with, endorsed by, or associated with Mojang Studios or Microsoft.
@@ -450,7 +450,7 @@ cargo test --manifest-path prism-rust/Cargo.toml --locked -- --ignored
 
 <br>
 
-<img src="prism-rust/assets/docs/divider.svg" alt="" width="100%">
+<img src="assets/docs/divider.svg" alt="" width="100%">
 
 <br>
 

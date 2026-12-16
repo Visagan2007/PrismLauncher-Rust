@@ -150,7 +150,6 @@ fn instance_listing_events_refresh_external_additions_renames_edits_and_removals
         show_console_on_error: false,
         auto_close_console: false,
         record_game_time: true,
-        minimized_by_launch: false,
     });
     launcher.instance_badges.insert(instance.id.clone(), TileBadge::Running);
 
@@ -3334,7 +3333,6 @@ fn instance_delete_while_running_shows_cannot_delete_running_instance_warning() 
         show_console_on_error: false,
         auto_close_console: false,
         record_game_time: false,
-        minimized_by_launch: false,
     });
 
     assert!(launcher.enabled(Action::Delete));
@@ -3648,7 +3646,6 @@ fn running_instance_prompts_before_mod_update_or_version_change() -> Result<()> 
         show_console_on_error: false,
         auto_close_console: false,
         record_game_time: false,
-        minimized_by_launch: false,
     });
 
     let mut page = EditPage::Mods;
@@ -5360,7 +5357,7 @@ fn native_open_reveals_the_root_and_queues_valid_requests_in_order() -> Result<(
     let mut launcher = Launcher::new_with_context(&ctx, store);
     let exit_status = Arc::new(std::sync::atomic::AtomicI32::new(1));
     launcher.standalone_exit = Some(Arc::clone(&exit_status));
-    launcher.game_window_state = GameWindowState::MinimizedByClose;
+    launcher.game_window_state = GameWindowState::ClosedByUser;
 
     let out = ctx.run(egui::RawInput::default(), |ctx| {
         launcher.handle_desktop_open(ctx, DesktopOpen::Reopen);
@@ -5560,7 +5557,6 @@ fn profiler_prompt_releases_launch_and_can_disable_the_saved_profiler() -> Resul
         instance_uuid: instance.persisted_uuid(), account_key: None, started_at: None,
         close_after_launch: false, quit_after_game_stop: false, show_console_on_launch: false,
         show_console_on_error: false, auto_close_console: false, record_game_time: false,
-        minimized_by_launch: false,
     });
     launcher.begin_active_progress(&ctx, "Please wait", "Starting Java");
     launcher.active_launch_progress_instance = Some(instance.id.clone());
@@ -5799,7 +5795,6 @@ fn rename_instance_folder_guards_conflict_and_running_and_remember_no() -> Resul
         show_console_on_error: false,
         auto_close_console: false,
         record_game_time: false,
-        minimized_by_launch: false,
     });
     assert!(launcher.apply_text(Action::Rename, &renamed_first, "Running Rename"));
     group_dialog_frame(&ctx, &mut launcher, vec![]);
@@ -5990,7 +5985,6 @@ fn kill_from_edit_dialog_persists_unsaved_settings_edits() -> Result<()> {
         show_console_on_error: false,
         auto_close_console: false,
         record_game_time: false,
-        minimized_by_launch: false,
     });
     launcher.selected_editor = Some(instance.id.clone());
     launcher.dialog = Some(Dialog::Edit(
@@ -8797,11 +8791,13 @@ fn main_window_close_keeps_the_game_supervised_and_reveals_failures() -> Result<
             .remove(&egui::ViewportId::ROOT).unwrap().commands
     };
 
-    for (failed, reactivate, quit_after_game_stop) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, true, true),
+    for (failed, reactivate, quit_after_game_stop, close_after_launch, detached_console) in [
+        (false, false, false, false, false),
+        (true, false, false, false, false),
+        (false, true, false, false, false),
+        (false, true, true, false, false),
+        (false, false, false, true, false),
+        (false, false, false, false, true),
     ] {
         launcher.game_window_state = GameWindowState::Visible;
         launcher.dialog = None;
@@ -8812,18 +8808,31 @@ fn main_window_close_keeps_the_game_supervised_and_reveals_failures() -> Result<
             instance_uuid: instance.persisted_uuid(),
             account_key: None,
             started_at: Some(Instant::now()),
-            close_after_launch: false,
+            close_after_launch,
             quit_after_game_stop,
             show_console_on_launch: false,
             show_console_on_error: true,
             auto_close_console: false,
             record_game_time: false,
-            minimized_by_launch: false,
         });
 
-        let commands = closed_frame(&mut launcher);
-        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
-        assert!(commands.contains(&egui::ViewportCommand::Minimized(true)));
+        launcher.preferences.detach_dialogs = detached_console;
+        if detached_console {
+            launcher.open_edit_log(instance.clone());
+        }
+        if close_after_launch {
+            launcher.tx.send(Event::GameProcess(instance.id.clone(), GameProcessState::Started))?;
+            let started = ctx.run(egui::RawInput::default(), |ctx| launcher.events(ctx));
+            let commands = &started.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert_eq!(commands.contains(&egui::ViewportCommand::Minimized(true)), !cfg!(windows));
+            assert!(launcher.game_window_state == GameWindowState::HiddenAfterLaunch);
+        } else {
+            let commands = closed_frame(&mut launcher);
+            assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+            assert_eq!(commands.contains(&egui::ViewportCommand::Minimized(true)), !cfg!(windows));
+            assert!(launcher.game_window_state == GameWindowState::ClosedByUser);
+            assert_eq!(launcher.dialog.is_some(), detached_console);
+        }
         assert!(!launcher.launcher_cancel.as_ref().unwrap().load(Ordering::Relaxed));
         if reactivate {
             let reopened = ctx.run(egui::RawInput::default(), |ctx| launcher.reveal_main_window(ctx));
@@ -8832,10 +8841,20 @@ fn main_window_close_keeps_the_game_supervised_and_reveals_failures() -> Result<
         }
         let result = if failed { Err(anyhow::anyhow!("Fixture game failed")) } else { Ok(()) };
         launcher.tx.send(Event::Exited(instance.id.clone(), result))?;
-        let exited = ctx.run(egui::RawInput::default(), |ctx| launcher.events(ctx));
+        let exited = ctx.run(egui::RawInput::default(), |ctx| launcher.update_shell(ctx));
         let commands = &exited.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(launcher.active_launch.is_none());
-        assert_eq!(commands.contains(&egui::ViewportCommand::Close), quit_after_game_stop || (!failed && !reactivate));
+        assert_eq!(commands.contains(&egui::ViewportCommand::Close), quit_after_game_stop
+            || (!failed && !reactivate && !close_after_launch && !detached_console));
+        if close_after_launch {
+            assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+        }
+        if detached_console {
+            assert!(matches!(&launcher.dialog, Some(Dialog::Edit(_, EditPage::Log, _))));
+            assert!(launcher.request_close_dialog(&ctx));
+            let closed = ctx.run(egui::RawInput::default(), |ctx| launcher.update_shell(ctx));
+            assert!(closed.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
+        }
         if failed {
             assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
             assert_eq!(launcher.error.as_deref(), Some("Fixture game failed"));

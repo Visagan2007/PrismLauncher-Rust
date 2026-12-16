@@ -57,8 +57,8 @@ UserData/
 portable.txt
 instances/
 # Keep the Rust module and bundled instance artwork visible to Git.
-!/prism-rust/src/instances/
-!/prism-rust/assets/icon-themes/**/instances/
+!/src/instances/
+!/assets/icon-themes/**/instances/
 backups/
 *.tmp
 .tmp*
@@ -85,7 +85,10 @@ prism-rust-archive-*/
 .http-validators/
 .msa_cache/
 live.check
-/assets/
+/assets/indexes/
+/assets/log_configs/
+/assets/objects/
+/assets/virtual/
 /cache/
 /icons/
 /iconthemes/

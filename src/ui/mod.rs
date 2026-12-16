@@ -236,14 +236,20 @@ struct ActiveLaunchSession {
     show_console_on_error: bool,
     auto_close_console: bool,
     record_game_time: bool,
-    minimized_by_launch: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GameWindowState {
     Visible,
-    MinimizedByClose,
+    HiddenAfterLaunch,
+    ClosedByUser,
     Closing,
+}
+
+impl GameWindowState {
+    fn is_hidden(self) -> bool {
+        matches!(self, Self::HiddenAfterLaunch | Self::ClosedByUser)
+    }
 }
 
 const BUG_REPORT_LINK: (&str, &str) = (
@@ -366,6 +372,8 @@ pub struct Launcher {
     setup_wizard: Option<SetupWizardState>,
     standalone_exit: Option<Arc<std::sync::atomic::AtomicI32>>,
     game_window_state: GameWindowState,
+    #[cfg(windows)]
+    main_window_cloaked: bool,
     pending_startup_launch: Option<commandline::LaunchIntent>,
     pending_instance_editor: Option<String>,
     version_error: Option<String>,
@@ -519,6 +527,8 @@ impl Launcher {
             setup_wizard: None,
             standalone_exit: None,
             game_window_state: GameWindowState::Visible,
+            #[cfg(windows)]
+            main_window_cloaked: false,
             pending_startup_launch: None,
             pending_instance_editor: None,
             version_error: None,
@@ -1821,7 +1831,6 @@ impl Launcher {
             show_console_on_error,
             auto_close_console,
             record_game_time,
-            minimized_by_launch: false,
         });
         self.instance_badges.remove(&instance.id);
         self.flash = format!("Preparing {}…", instance.name);
@@ -2617,7 +2626,7 @@ impl Launcher {
                         if same_profile {
                             self.instance_badges.insert(instance.clone(), TileBadge::Running);
                         }
-                        let mut should_minimize = false;
+                        let mut should_hide = false;
                         let mut record_started = false;
                         if let Some(session) = &mut self.active_launch
                             && session.instance_id == instance
@@ -2629,13 +2638,10 @@ impl Launcher {
                                 &self.dialog,
                                 Some(Dialog::Edit(inst, EditPage::Log, _)) if inst.id == instance
                             );
-                            if self.standalone_exit.is_none() && session.close_after_launch
+                            should_hide = self.standalone_exit.is_none()
+                                && session.close_after_launch
                                 && !session.show_console_on_launch
-                                && !console_open
-                            {
-                                session.minimized_by_launch = true;
-                                should_minimize = true;
-                            }
+                                && !console_open;
                         }
                         if record_started && same_profile
                             && let Some(inst) = self.instances.iter().find(|i| i.id == instance)
@@ -2648,8 +2654,8 @@ impl Launcher {
                         {
                             let _ = self.store.record_launch_started(inst, now_ms);
                         }
-                        if should_minimize {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        if should_hide && self.game_window_state == GameWindowState::Visible {
+                            self.hide_main_window(ctx, GameWindowState::HiddenAfterLaunch);
                         }
                     }
                     GameProcessState::Exited { .. } | GameProcessState::Aborted | GameProcessState::FailedToStart => {
@@ -2716,12 +2722,8 @@ impl Launcher {
                         && next_instance.id == instance
                         && same_profile
                     {
-                        if self.game_window_state == GameWindowState::MinimizedByClose {
+                        if self.game_window_state.is_hidden() {
                             self.reveal_main_window(ctx);
-                        }
-                        if active.as_ref().is_some_and(|s| s.minimized_by_launch) {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         }
                         self.launch(ctx, next_instance);
                         continue;
@@ -2730,12 +2732,10 @@ impl Launcher {
                     let should_quit = !failed
                         && !cancelled
                         && active.as_ref().is_some_and(|s| s.quit_after_game_stop);
-                    if failed && self.game_window_state == GameWindowState::MinimizedByClose {
+                    if !should_quit && (self.game_window_state == GameWindowState::HiddenAfterLaunch
+                        || failed && self.game_window_state == GameWindowState::ClosedByUser)
+                    {
                         self.reveal_main_window(ctx);
-                    }
-                    if !should_quit && active.as_ref().is_some_and(|s| s.minimized_by_launch) {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                     if failed && same_profile {
                         if active.as_ref().is_none_or(|s| s.show_console_on_error)
@@ -2765,7 +2765,7 @@ impl Launcher {
                     }
                     if let Some(status) = &self.standalone_exit {
                         status.store(i32::from(failed || cancelled), Ordering::Relaxed);
-                    } else if should_quit || self.game_window_state == GameWindowState::MinimizedByClose {
+                    } else if should_quit {
                         self.game_window_state = GameWindowState::Closing;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -5211,6 +5211,12 @@ impl Launcher {
         ctx.request_repaint();
     }
 
+    fn hide_main_window(&mut self, _ctx: &Context, state: GameWindowState) {
+        self.game_window_state = state;
+        #[cfg(not(windows))]
+        _ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+
     fn reveal_main_window(&mut self, ctx: &Context) {
         if let Some(status) = self.standalone_exit.take() {
             status.store(0, Ordering::Relaxed);
@@ -5228,7 +5234,7 @@ impl Launcher {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
         }
-        if self.game_window_state == GameWindowState::MinimizedByClose {
+        if self.game_window_state.is_hidden() {
             self.game_window_state = GameWindowState::Visible;
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         }
@@ -5714,7 +5720,23 @@ impl eframe::App for Launcher {
             let preparing_game = self.active_launch.as_ref().is_some_and(|launch| launch.started_at.is_none());
             self.background_efficiency.sync(!preparing_game && !self.updater.exiting);
         }
+        #[cfg(windows)]
+        let was_hidden = self.game_window_state.is_hidden();
         self.update_shell(ctx);
+        #[cfg(windows)]
+        if self.game_window_state != GameWindowState::Closing
+            && was_hidden != self.game_window_state.is_hidden()
+        {
+            let hide = self.game_window_state.is_hidden();
+            if let Err(error) = cloak_main_window(_frame, hide) {
+                log::warn!("Could not change launcher window visibility: {error:#}");
+                if hide {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            } else {
+                self.main_window_cloaked = hide;
+            }
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -5727,6 +5749,24 @@ impl eframe::App for Launcher {
             log::warn!(target: "launcher::startup", "Could not persist native window state: {error:#}");
         }
     }
+}
+
+#[cfg(windows)]
+fn cloak_main_window(frame: &eframe::Frame, cloak: bool) -> Result<()> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{
+        Foundation::{BOOL, HWND},
+        Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
+    };
+
+    let RawWindowHandle::Win32(handle) = frame.window_handle()?.as_raw() else {
+        anyhow::bail!("Launcher did not have a Win32 window handle");
+    };
+    let window = HWND(handle.hwnd.get() as _);
+    let cloak = BOOL::from(cloak);
+    // Keep the root drawable so game and IPC wakeups still reach eframe on Windows.
+    unsafe { DwmSetWindowAttribute(window, DWMWA_CLOAK, (&raw const cloak).cast(), size_of::<BOOL>() as u32)? };
+    Ok(())
 }
 
 const MAIN_WINDOW_MIN_SIZE: [f32; 2] = [620.0, 430.0];
@@ -5775,7 +5815,11 @@ impl Launcher {
         if self.updater.exiting {
             return;
         }
-        if self.game_window_state == GameWindowState::MinimizedByClose
+        #[cfg(windows)]
+        let can_restore_from_taskbar = !self.main_window_cloaked;
+        #[cfg(not(windows))]
+        let can_restore_from_taskbar = true;
+        if can_restore_from_taskbar && self.game_window_state.is_hidden()
             && ctx.input(|input| input.viewport().minimized == Some(false) && input.focused)
         {
             self.game_window_state = GameWindowState::Visible;
@@ -5845,6 +5889,16 @@ impl Launcher {
         self.protect_dialog_on_close(ctx);
         #[cfg(target_os = "macos")]
         self.native_menu_events(ctx);
+        if self.game_window_state.is_hidden() {
+            self.show_shell_dialogs(ctx);
+            if self.game_window_state == GameWindowState::ClosedByUser
+                && self.active_launch.is_none() && !self.shell_busy()
+            {
+                self.game_window_state = GameWindowState::Closing;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
         #[cfg(target_os = "macos")]
         let show_local_menu = self.native_menu.is_none() && self.preferences.show_menu_bar;
         #[cfg(not(target_os = "macos"))]
