@@ -257,7 +257,17 @@ fn exchange_linux(left: &Path, right: &Path) -> io::Result<bool> {
     }
 }
 
-fn lock_executable(exe: &Path) -> Result<File> {
+struct ExecutableLock(File);
+
+impl Drop for ExecutableLock {
+    fn drop(&mut self) {
+        // A concurrently spawned child can temporarily inherit the descriptor on
+        // Unix. Release the lock even if such a descriptor has not closed yet.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_executable(exe: &Path) -> Result<ExecutableLock> {
     // Keep the lock file in place so distinct data directories still coordinate on one executable.
     let lock = OpenOptions::new()
         .create(true)
@@ -267,7 +277,7 @@ fn lock_executable(exe: &Path) -> Result<File> {
         .open(sibling(exe, "update.lock"))
         .context("Open launcher update lock")?;
     match lock.try_lock() {
-        Ok(()) => Ok(lock),
+        Ok(()) => Ok(ExecutableLock(lock)),
         Err(TryLockError::WouldBlock) => Err(io::Error::from(io::ErrorKind::WouldBlock))
             .context("Another launcher is updating this executable"),
         Err(TryLockError::Error(error)) => {
@@ -286,7 +296,7 @@ pub(crate) struct UpdateInstall {
     staged: PathBuf,
     backup: PathBuf,
     owns_stage: AtomicBool,
-    _lock: File,
+    _lock: ExecutableLock,
 }
 
 impl UpdateInstall {
@@ -838,6 +848,24 @@ mod tests {
         assert!(error.to_string().contains("Install staged launcher"));
         assert_eq!(fs::read(&exe)?, b"previous launcher");
         assert!(!install.backup_path().exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn updater_releases_lock_even_with_an_inherited_descriptor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("launcher");
+        let lock = lock_executable(&exe)?;
+        let inherited = lock.0.try_clone()?;
+        assert!(lock_executable(&exe).is_err());
+
+        drop(lock);
+        let next = lock_executable(&exe)?;
+        assert!(lock_executable(&exe).is_err());
+        drop(inherited);
+        drop(next);
+        assert!(lock_executable(&exe).is_ok());
         Ok(())
     }
 
