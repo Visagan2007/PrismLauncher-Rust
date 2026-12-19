@@ -6,13 +6,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::EncodePublicKey;
-use rsa::rand_core::OsRng;
+use rand::rngs::SysRng;
 use rsa::signature::{SignatureEncoding, Signer};
 use serde_json::{Value, json};
-use sha1::Sha1;
+use sha1_signature::Sha1;
 
 use crate::minecraft::models::LaunchSkin;
 use crate::system::{auth, http};
@@ -33,9 +33,9 @@ struct EphemeralRsaSigner {
 
 impl EphemeralRsaSigner {
     fn generate() -> Result<Self> {
-        let mut rng = OsRng;
+        let mut rng = SysRng;
         let private_key =
-            RsaPrivateKey::new(&mut rng, RSA_KEY_BITS).context("Generate ephemeral RSA skin key")?;
+            PrivateKey::new(&mut rng, RSA_KEY_BITS).context("Generate ephemeral RSA skin key")?;
         let public_key_der = private_key
             .to_public_key()
             .to_public_key_der()
@@ -677,7 +677,7 @@ fn encode_base64(input: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::instances::servers_dat::decode_server_icon;
-    use rsa::RsaPublicKey;
+    use rsa::PublicKey;
     use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey};
     use rsa::pkcs8::DecodePublicKey;
     use rsa::signature::Verifier;
@@ -814,7 +814,7 @@ class LocalSkinFixture {
             .as_str()
             .context("spki public key")?;
         let spki_der = decode_server_icon(spki_b64).context("decode spki base64")?;
-        let pub_key = RsaPublicKey::from_public_key_der(&spki_der)?;
+        let pub_key = PublicKey::from_public_key_der(&spki_der)?;
         let verifying_key = VerifyingKey::<Sha1>::new(pub_key);
 
         // Both stored account UUID and offline v3 UUID return valid SHA1withRSA-signed properties

@@ -1124,7 +1124,7 @@ fn apply_overrides(
     for index in 0..archive.len() {
         check_cancelled_with_progress(cancelled, progress)?;
         let raw_entry = archive.by_index_raw(index)?;
-        let raw_name = raw_entry.name().replace('\\', "/");
+        let raw_name = raw_entry.name()?.replace('\\', "/");
         if raw_name.split('/').next() != Some(layer) {
             continue;
         }
@@ -1713,7 +1713,7 @@ mod tests {
             super::super::ArchiveKind::Modrinth
         );
         let mut archive = ZipArchive::new(File::open(&destination)?)?;
-        assert_eq!(archive.name_for_index(0), Some(INDEX_NAME));
+        assert_eq!(archive.name_for_index(0).transpose()?.as_deref(), Some(INDEX_NAME));
         let exported: Value = serde_json::from_reader(archive.by_name(INDEX_NAME)?)?;
         assert_eq!(exported["name"], "Editable fixture");
         assert_eq!(exported["versionId"], "v2");

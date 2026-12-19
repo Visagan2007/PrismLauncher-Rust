@@ -60,9 +60,28 @@ jobs:
           printf 'package_version=%s\n' "$version" >> "$GITHUB_OUTPUT"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+  security:
+    name: Audit locked release dependencies
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df
+        with:
+          tool: cargo-deny@0.22.3
+      - run: cargo deny --locked check advisories
+
   build:
     name: Build ${{ matrix.target }}
-    needs: version
+    needs: [version, security]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -236,8 +255,13 @@ jobs:
             echo "The Linux executable requires glibc $glibc. The release baseline is 2.39." >&2
             exit 1
           fi
-          version=$("./$executable" --version)
+          data_dir=$(mktemp -d)/launcher-data
+          trap 'rmdir "$(dirname "$data_dir")"' EXIT
+          version=$("./$executable" --dir "$data_dir" --version)
           test "$(awk 'NR == 1 {print $NF}' <<< "$version")" = "$PACKAGE_VERSION"
+          help=$("./$executable" --dir "$data_dir" --help)
+          grep -q '^Usage:' <<< "$help"
+          test ! -e "$data_dir"
       - name: Package and verify Linux desktop distributions
         if: runner.os == 'Linux' && (inputs.verify_only || env.TAG != 'v0.6.1')
         shell: bash
@@ -246,6 +270,11 @@ jobs:
           arch="${BUILD_TARGET%%-*}"
           bash scripts/package-linux.sh "release-assets/$RELEASE_ASSET" "$PACKAGE_VERSION" release-assets "$arch"
           bash scripts/smoke-linux-package.sh release-assets "$PACKAGE_VERSION" "$arch"
+      - name: Attest release artifacts
+        if: inputs.verify_only != true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-assets/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
@@ -335,6 +364,8 @@ jobs:
             $notices + "\n\n" + ((.body // "") |
               sub("(?s)^<!-- prism-rust-release-notices:start -->.*?<!-- prism-rust-release-notices:end -->\\s*"; ""))
           ' release.json > release-notes.md
+          (cd release-assets && LC_ALL=C sha256sum -- *) > SHA256SUMS.txt
+          mv SHA256SUMS.txt release-assets/
           gh release upload "$TAG" release-assets/* --clobber
           (cd release-assets && sha256sum --binary -- *) |
             awk '{print substr($2, 2) "\tuploaded\tsha256:" $1}' | LC_ALL=C sort > expected-assets.txt

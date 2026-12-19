@@ -9153,6 +9153,8 @@ fn main_window_close_keeps_the_game_supervised_and_reveals_failures() -> Result<
         (false, true, false, false, false),
         (false, true, true, false, false),
         (false, false, false, true, false),
+        (false, false, true, true, false),
+        (true, false, false, true, false),
         (false, false, false, false, true),
     ] {
         launcher.game_window_state = GameWindowState::Visible;
@@ -9181,13 +9183,24 @@ fn main_window_close_keeps_the_game_supervised_and_reveals_failures() -> Result<
             let started = ctx.run(egui::RawInput::default(), |ctx| launcher.events(ctx));
             let commands = &started.viewport_output[&egui::ViewportId::ROOT].commands;
             assert_eq!(commands.contains(&egui::ViewportCommand::Minimized(true)), !cfg!(windows));
+            assert_eq!(commands.contains(&egui::ViewportCommand::Visible(false)), cfg!(windows));
             assert!(launcher.game_window_state == GameWindowState::HiddenAfterLaunch);
         } else {
             let commands = closed_frame(&mut launcher);
             assert!(commands.contains(&egui::ViewportCommand::CancelClose));
             assert_eq!(commands.contains(&egui::ViewportCommand::Minimized(true)), !cfg!(windows));
+            assert_eq!(commands.contains(&egui::ViewportCommand::Visible(false)), cfg!(windows));
             assert!(launcher.game_window_state == GameWindowState::ClosedByUser);
             assert_eq!(launcher.dialog.is_some(), detached_console);
+        }
+        #[cfg(windows)]
+        {
+            // A focus event queued before the hide must not undo a closed window.
+            let hidden_state = launcher.game_window_state;
+            let mut input = egui::RawInput { focused: true, ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(false);
+            let _ = ctx.run(input, |ctx| launcher.update_shell(ctx));
+            assert!(launcher.game_window_state == hidden_state);
         }
         assert!(!launcher.launcher_cancel.as_ref().unwrap().load(Ordering::Relaxed));
         if reactivate {
@@ -9203,7 +9216,7 @@ fn main_window_close_keeps_the_game_supervised_and_reveals_failures() -> Result<
         assert_eq!(commands.contains(&egui::ViewportCommand::Close), quit_after_game_stop
             || (!failed && !reactivate && !close_after_launch && !detached_console));
         if close_after_launch {
-            assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+            assert_eq!(commands.contains(&egui::ViewportCommand::Visible(true)), !quit_after_game_stop);
         }
         if detached_console {
             assert!(matches!(&launcher.dialog, Some(Dialog::Edit(_, EditPage::Log, _))));

@@ -234,7 +234,7 @@ fn extract_portable(
                 !entry.is_symlink() && entry.enclosed_name().is_some() && !entry.is_dir(),
                 "Unexpected ZIP entry"
             );
-            let name = entry.name().to_owned();
+            let name = entry.name()?.into_owned();
             let size = entry.size();
             extract(&name, size, &mut entry)?;
         }

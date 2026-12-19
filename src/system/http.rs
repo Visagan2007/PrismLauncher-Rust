@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+use jiff::{Timestamp, civil::DateTime, fmt::rfc2822, tz::Offset};
 use md5::{Digest as _, Md5};
 use reqwest::Url;
 use reqwest::blocking::{Client, ClientBuilder, Response};
@@ -562,7 +562,7 @@ fn check_stream_cancelled(
 }
 
 /// Parses an HTTP `Retry-After` header value (delta-seconds or HTTP-date) relative to `now`.
-pub(crate) fn parse_retry_after_at(raw: &str, now: DateTime<FixedOffset>) -> Option<u64> {
+pub(crate) fn parse_retry_after_at(raw: &str, now: Timestamp) -> Option<u64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -570,18 +570,19 @@ pub(crate) fn parse_retry_after_at(raw: &str, now: DateTime<FixedOffset>) -> Opt
     if let Ok(secs) = trimmed.parse::<u64>() {
         return Some(secs);
     }
-    let target = DateTime::parse_from_rfc2822(trimmed)
-        .ok()
-        .or_else(|| parse_http_date_utc(trimmed))?;
-    Some(target.signed_duration_since(now).num_seconds().max(0) as u64)
+    let target = parse_http_date_utc(trimmed)?;
+    Some(target.duration_since(now).as_secs().max(0) as u64)
 }
 
 /// Parses an HTTP `Retry-After` header value relative to the current UTC timestamp.
 pub(crate) fn parse_retry_after(raw: &str) -> Option<u64> {
-    parse_retry_after_at(raw, Utc::now().fixed_offset())
+    parse_retry_after_at(raw, Timestamp::now())
 }
 
-pub(crate) fn parse_http_date_utc(raw: &str) -> Option<DateTime<FixedOffset>> {
+pub(crate) fn parse_http_date_utc(raw: &str) -> Option<Timestamp> {
+    if let Ok(date) = rfc2822::parse(raw) {
+        return Some(date.timestamp());
+    }
     const FORMATS: [&str; 4] = [
         "%a, %d %b %Y %H:%M:%S GMT",
         "%A, %d-%b-%y %H:%M:%S GMT",
@@ -589,8 +590,8 @@ pub(crate) fn parse_http_date_utc(raw: &str) -> Option<DateTime<FixedOffset>> {
         "%a %b %d %H:%M:%S %Y",
     ];
     for fmt in FORMATS {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(raw, fmt) {
-            return Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc).fixed_offset());
+        if let Ok(naive) = DateTime::strptime(fmt, raw) {
+            return Offset::UTC.to_timestamp(naive).ok();
         }
     }
     None
@@ -2052,7 +2053,7 @@ mod tests {
 
     #[test]
     fn parse_retry_after_at_handles_seconds_http_dates_and_past_clamping() {
-        let now = chrono::DateTime::parse_from_rfc3339("2015-10-21T07:28:00Z").unwrap();
+        let now: Timestamp = "2015-10-21T07:28:00Z".parse().unwrap();
 
         assert_eq!(parse_retry_after_at("0", now), Some(0));
         assert_eq!(parse_retry_after_at(" 42 ", now), Some(42));
@@ -2080,8 +2081,7 @@ mod tests {
             parse_retry_after_at("Wed Oct 21 07:28:09 2015", now),
             Some(9)
         );
-        let now_single_digit =
-            chrono::DateTime::parse_from_rfc3339("2015-10-06T07:28:00Z").unwrap();
+        let now_single_digit: Timestamp = "2015-10-06T07:28:00Z".parse().unwrap();
         assert_eq!(
             parse_retry_after_at("Tue Oct  6 07:28:07 2015", now_single_digit),
             Some(7)

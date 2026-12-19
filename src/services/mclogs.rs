@@ -94,7 +94,7 @@ pub(crate) fn upload_paste(service: &str, base_url: &str, log_text: &str) -> Res
         ),
         "hastebin" => request.header(reqwest::header::CONTENT_TYPE, "text/plain").body(log),
         "paste.gg" => request.json(&serde_json::json!({
-            "expires": (chrono::Utc::now() + chrono::Days::new(100)).to_rfc3339(),
+            "expires": jiff::Timestamp::now().checked_add(std::time::Duration::from_secs(100 * 86_400))?.to_string(),
             "files": [{"name": "log.txt", "content": {"format": "text", "value": log}}],
         })),
         _ => request.form(&[("content", log)]),

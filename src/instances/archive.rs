@@ -256,7 +256,8 @@ pub(super) fn archive_kind<R: Read + std::io::Seek>(archive: &ZipArchive<R>) -> 
     // Match the first recognized entry in ZIP order, like InstanceImportTask.
     (0..archive.len())
         .filter_map(|index| archive.name_for_index(index))
-        .find_map(|name| match name {
+        .filter_map(Result::ok)
+        .find_map(|name| match name.as_ref() {
             "modrinth.index.json" => Some(ArchiveKind::Modrinth),
             "bin/modpack.jar" | "bin/version.json" => Some(ArchiveKind::Technic),
             "manifest.json" => Some(ArchiveKind::Flame),
@@ -523,25 +524,26 @@ pub(super) fn plain_copy_entry(metadata: &fs::Metadata) -> bool {
 }
 
 pub(super) fn safe_zip_path<R: Read>(item: &zip::read::ZipFile<'_, R>) -> Result<PathBuf> {
+    let name = item.name()?;
     let mode = item.unix_mode().unwrap_or_default() & 0o170000;
     ensure!(
         matches!(mode, 0 | 0o040000 | 0o100000),
         "Unsupported ZIP entry {}",
-        item.name()
+        name
     );
     ensure!(
-        !(item.name().contains('\\') || cfg!(windows) && item.name().contains(':')),
+        !(name.contains('\\') || cfg!(windows) && name.contains(':')),
         "Unsafe ZIP entry {}",
-        item.name()
+        name
     );
     let path = item
         .enclosed_name()
-        .with_context(|| format!("Unsafe ZIP entry {}", item.name()))?;
+        .with_context(|| format!("Unsafe ZIP entry {name}"))?;
     ensure!(
         path.components()
             .all(|part| matches!(part, Component::Normal(_))),
         "Unsafe ZIP entry {}",
-        item.name(),
+        name,
     );
     Ok(path)
 }

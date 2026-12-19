@@ -727,9 +727,9 @@ impl Launcher {
                         }
                         if let Some(date) = option_env!("PRISM_BUILD_TIMESTAMP")
                             .and_then(|value| value.parse::<i64>().ok())
-                            .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0))
+                            .and_then(|timestamp| jiff::Timestamp::from_second(timestamp).ok())
                         {
-                            ui.label(tr_args("Build date  %1 UTC", &[&date.format("%Y-%m-%d").to_string()]));
+                            ui.label(tr_args("Build date  %1 UTC", &[&date.strftime("%Y-%m-%d").to_string()]));
                         }
                         if let Some(date) = option_env!("PRISM_SOURCE_DATE") {
                             ui.label(tr_args("Source date  %1", &[date]));

@@ -89,7 +89,8 @@ impl Log for LauncherLogger {
             return;
         }
         if let Ok(mut file) = self.file.lock() {
-            let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+            let now = jiff::ZonedDateTime::now();
+            let timestamp = now.strftime("%Y-%m-%d %H:%M:%S%.3f");
             let category = record
                 .target()
                 .strip_prefix(TARGET_PREFIX)

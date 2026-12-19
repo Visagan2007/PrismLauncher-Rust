@@ -861,7 +861,7 @@ fn resource_folder(metadata: &FlameResolvedFile, file: &mut File) -> Option<&'st
         // Both resources use pack.mcmeta. Keep a provider-classified data pack
         // in datapacks when it does not also have resource-pack assets.
         if metadata.project_class_id == Some(DATAPACK_CLASS_ID)
-            && !archive.file_names().any(|name| name.starts_with("assets/"))
+            && !archive.file_names().filter_map(Result::ok).any(|name| name.starts_with("assets/"))
         {
             return Some("datapacks");
         }
@@ -873,12 +873,14 @@ fn resource_folder(metadata: &FlameResolvedFile, file: &mut File) -> Option<&'st
     // World archives take precedence over shaders in Prism's classifier.
     if archive
         .file_names()
-        .any(|name| world_prefix(name).is_some())
+        .filter_map(Result::ok)
+        .any(|name| world_prefix(&name).is_some())
     {
         return Some("saves");
     }
     archive
         .file_names()
+        .filter_map(Result::ok)
         .any(|name| {
             name.rsplit_once('/').is_some_and(|(parent, _)| {
                 parent
@@ -916,22 +918,22 @@ fn expand_world_zip(file: &mut File, saves: &Path, cancelled: Option<&AtomicBool
         check_cancelled(cancelled)?;
         let entry = archive.by_index_raw(index)?;
         let path = safe_zip_path(&entry)?;
+        let name = entry.name()?;
         ensure!(
-            entry
-                .name()
+            name
                 .trim_end_matches('/')
                 .split('/')
                 .all(portable_world_component),
             "Unsafe world ZIP entry {}",
-            entry.name()
+            name
         );
         ensure!(
             paths.insert(path.to_string_lossy().to_lowercase()),
             "Duplicate world ZIP entry {}",
-            entry.name()
+            name
         );
         if entry.is_file()
-            && let Some(prefix) = world_prefix(entry.name())
+            && let Some(prefix) = world_prefix(&name)
         {
             ensure!(world.is_none(), "World ZIP contains multiple world folders");
             world = Some(PathBuf::from(prefix));

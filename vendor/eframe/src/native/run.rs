@@ -88,31 +88,34 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         event_loop: &ActiveEventLoop,
         event_result: Result<EventResult>,
     ) {
+        self.apply_event_result(event_loop, event_result);
+        self.check_redraw_requests(event_loop);
+    }
+
+    fn apply_event_result(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event_result: Result<EventResult>,
+    ) {
         let mut exit = false;
         let mut save = false;
 
         log::trace!("event_result: {event_result:?}");
 
+        let event_result = match event_result {
+            Ok(EventResult::RepaintNow(window_id)) if cfg!(target_os = "windows") => {
+                // Fix flickering on Windows, see https://github.com/emilk/egui/pull/2280
+                self.winit_app.run_ui_and_paint(event_loop, window_id)
+            }
+            other => other,
+        };
         let combined_result = event_result.and_then(|event_result| {
             match event_result {
                 EventResult::Wait => {
                     event_loop.set_control_flow(ControlFlow::Wait);
                     Ok(event_result)
                 }
-                EventResult::RepaintNow(window_id) => {
-                    log::trace!("RepaintNow of {window_id:?}",);
-
-                    if cfg!(target_os = "windows") {
-                        // Fix flickering on Windows, see https://github.com/emilk/egui/pull/2280
-                        self.winit_app.run_ui_and_paint(event_loop, window_id)
-                    } else {
-                        // Fix for https://github.com/emilk/egui/issues/2425
-                        self.windows_next_repaint_times
-                            .insert(window_id, Instant::now());
-                        Ok(event_result)
-                    }
-                }
-                EventResult::RepaintNext(window_id) => {
+                EventResult::RepaintNow(window_id) | EventResult::RepaintNext(window_id) => {
                     log::trace!("RepaintNext of {window_id:?}",);
                     self.windows_next_repaint_times
                         .insert(window_id, Instant::now());
@@ -163,12 +166,14 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 std::process::exit(0);
             }
         }
-
-        self.check_redraw_requests(event_loop);
     }
 
     fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
+        if event_loop.exiting() {
+            return;
+        }
         let now = Instant::now();
+        let mut hidden_windows = Vec::new();
 
         self.windows_next_repaint_times
             .retain(|window_id, repaint_time| {
@@ -179,13 +184,28 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 event_loop.set_control_flow(ControlFlow::Poll);
 
                 if let Some(window) = self.winit_app.window(*window_id) {
-                    log::trace!("request_redraw for {window_id:?}");
-                    window.request_redraw();
+                    if cfg!(target_os = "windows") && window.is_visible() == Some(false) {
+                        // Hidden Win32 windows cannot receive WM_PAINT. Process the
+                        // scheduled UI update directly so worker wakeups and child
+                        // viewport close events still reach the hidden root window.
+                        hidden_windows.push(*window_id);
+                    } else {
+                        log::trace!("request_redraw for {window_id:?}");
+                        window.request_redraw();
+                    }
                 } else {
                     log::trace!("No window found for {window_id:?}");
                 }
                 false
             });
+
+        for window_id in hidden_windows {
+            let result = self.winit_app.run_ui_and_paint(event_loop, window_id);
+            self.apply_event_result(event_loop, result);
+            if event_loop.exiting() {
+                return;
+            }
+        }
 
         let next_repaint_time = self.windows_next_repaint_times.values().min().copied();
         if let Some(next_repaint_time) = next_repaint_time {
@@ -286,7 +306,9 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
             log::trace!("Woke up to check next_repaint_time");
         }
 
-        self.check_redraw_requests(event_loop);
+        event_loop_context::with_event_loop_context(event_loop, || {
+            self.check_redraw_requests(event_loop);
+        });
     }
 
     fn window_event(

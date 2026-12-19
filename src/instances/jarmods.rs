@@ -271,16 +271,16 @@ pub(crate) fn merge_local_jar_mods(
             for index in 0..archive.len() {
                 check_merge_cancelled(cancelled)?;
                 let entry = archive.by_index_raw(index)?;
+                let raw = entry.name()?;
                 ensure!(
-                    entry.name().len() <= MAX_ENTRY_NAME_BYTES,
+                    raw.len() <= MAX_ENTRY_NAME_BYTES,
                     "Minecraft jar entry name is too long"
                 );
                 safe_zip_path(&entry)?;
-                let raw = entry.name();
-                if (base && raw.contains("META-INF")) || used.contains(raw) {
+                if (base && raw.contains("META-INF")) || used.contains(raw.as_ref()) {
                     continue;
                 }
-                let name = raw.to_owned();
+                let name = raw.into_owned();
                 used.insert(name.clone());
                 if entry.is_dir() {
                     out.add_directory(name, options)?;
@@ -380,7 +380,7 @@ mod tests {
             .read_to_string(&mut value)?;
         assert_eq!(value, "latest");
         assert_eq!(
-            result.file_names().collect::<Vec<_>>(),
+            result.file_names().collect::<zip::result::ZipResult<Vec<_>>>()?,
             [
                 "Override.class",
                 "META-INF/example.SF",
@@ -407,7 +407,7 @@ mod tests {
         write_jar(&base, &[("Test.class", "fixture data")])?;
         let mut archive = ZipArchive::new(File::open(&base)?)?;
         let central = archive.central_directory_start() as usize;
-        let data = archive.by_index(0)?.data_start() as usize;
+        let data = usize::try_from(archive.by_index(0)?.data_start().context("Missing ZIP data offset")?)?;
         drop(archive);
         let bytes = fs::read(&base)?;
         let mut large = bytes.clone();

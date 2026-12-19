@@ -663,7 +663,7 @@ impl Launcher {
                     .on_hover_text(tr("Upload the log to the paste service configured in preferences"))
                     .clicked()
                 {
-                    self.append_editor_log_line(format!("Log upload triggered at: {}", chrono::Local::now().to_rfc2822()));
+                    self.append_editor_log_line(format!("Log upload triggered at: {}", jiff::ZonedDateTime::now().strftime("%a, %d %b %Y %H:%M:%S %z")));
                     let text = join_log_lines(self.log.iter().map(String::as_str));
                     self.editor_page_state.confirm_log_upload = Some(PendingLogUpload {
                         title: "Minecraft Log".into(),
@@ -679,7 +679,7 @@ impl Launcher {
                     .on_hover_text(tr("Copy the whole log into the clipboard"))
                     .clicked()
                 {
-                    self.append_editor_log_line(format!("Clipboard copy at: {}", chrono::Local::now().to_rfc2822()));
+                    self.append_editor_log_line(format!("Clipboard copy at: {}", jiff::ZonedDateTime::now().strftime("%a, %d %b %Y %H:%M:%S %z")));
                     let text = join_log_lines(self.log.iter().map(String::as_str));
                     ui.ctx().copy_text(crate::services::mclogs::anonymize_log(&text));
                     self.flash = "Log copied to clipboard.".into();

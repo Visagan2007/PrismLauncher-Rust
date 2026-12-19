@@ -404,8 +404,6 @@ pub struct Launcher {
     setup_wizard: Option<SetupWizardState>,
     standalone_exit: Option<Arc<std::sync::atomic::AtomicI32>>,
     game_window_state: GameWindowState,
-    #[cfg(windows)]
-    main_window_cloaked: bool,
     pending_startup_launch: Option<commandline::LaunchIntent>,
     pending_instance_editor: Option<String>,
     version_error: Option<String>,
@@ -570,8 +568,6 @@ impl Launcher {
             setup_wizard: None,
             standalone_exit: None,
             game_window_state: GameWindowState::Visible,
-            #[cfg(windows)]
-            main_window_cloaked: false,
             pending_startup_launch: None,
             pending_instance_editor: None,
             version_error: None,
@@ -5636,10 +5632,12 @@ impl Launcher {
         ctx.request_repaint();
     }
 
-    fn hide_main_window(&mut self, _ctx: &Context, state: GameWindowState) {
+    fn hide_main_window(&mut self, ctx: &Context, state: GameWindowState) {
         self.game_window_state = state;
+        #[cfg(windows)]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         #[cfg(not(windows))]
-        _ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }
 
     fn reveal_main_window(&mut self, ctx: &Context) {
@@ -6154,25 +6152,9 @@ impl eframe::App for Launcher {
             let preparing_game = self.active_launch.as_ref().is_some_and(|launch| launch.started_at.is_none());
             self.background_efficiency.sync(!preparing_game && !self.updater.exiting);
         }
-        #[cfg(windows)]
-        let was_hidden = self.game_window_state.is_hidden();
         self.update_shell(ctx);
         #[cfg(target_os = "macos")]
         theme::sync_titlebars(self.active_theme.active.window);
-        #[cfg(windows)]
-        if self.game_window_state != GameWindowState::Closing
-            && was_hidden != self.game_window_state.is_hidden()
-        {
-            let hide = self.game_window_state.is_hidden();
-            if let Err(error) = cloak_main_window(_frame, hide) {
-                log::warn!("Could not change launcher window visibility: {error:#}");
-                if hide {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
-            } else {
-                self.main_window_cloaked = hide;
-            }
-        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -6185,24 +6167,6 @@ impl eframe::App for Launcher {
             log::warn!(target: "launcher::startup", "Could not persist native window state: {error:#}");
         }
     }
-}
-
-#[cfg(windows)]
-fn cloak_main_window(frame: &eframe::Frame, cloak: bool) -> Result<()> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::{
-        Foundation::{BOOL, HWND},
-        Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
-    };
-
-    let RawWindowHandle::Win32(handle) = frame.window_handle()?.as_raw() else {
-        anyhow::bail!("Launcher did not have a Win32 window handle");
-    };
-    let window = HWND(handle.hwnd.get() as _);
-    let cloak = BOOL::from(cloak);
-    // Keep the root drawable so game and IPC wakeups still reach eframe on Windows.
-    unsafe { DwmSetWindowAttribute(window, DWMWA_CLOAK, (&raw const cloak).cast(), size_of::<BOOL>() as u32)? };
-    Ok(())
 }
 
 const MAIN_WINDOW_MIN_SIZE: [f32; 2] = [620.0, 430.0];
@@ -6261,11 +6225,8 @@ impl Launcher {
             self.save_preferences();
         }
         let _locale = self.localization.activate(&self.preferences.language, self.preferences.use_system_locale);
-        #[cfg(windows)]
-        let can_restore_from_taskbar = !self.main_window_cloaked;
         #[cfg(not(windows))]
-        let can_restore_from_taskbar = true;
-        if can_restore_from_taskbar && self.game_window_state.is_hidden()
+        if self.game_window_state.is_hidden()
             && ctx.input(|input| input.viewport().minimized == Some(false) && input.focused)
         {
             self.game_window_state = GameWindowState::Visible;

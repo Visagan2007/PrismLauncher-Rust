@@ -1178,16 +1178,16 @@ pub(in crate::ui) fn date(year: i32, month: u8, day: u8) -> Option<String> {
 }
 
 pub(in crate::ui) fn datetime(millis: i64) -> Option<String> {
-    use chrono::{Datelike, Timelike};
     use icu_datetime::{
         DateTimeFormatter,
         fieldsets::YMD,
         input::{Date, DateTime, Time},
     };
     let locale = regional_locale()?;
-    let value = chrono::DateTime::from_timestamp_millis(millis)?.with_timezone(&chrono::Local);
+    let value = jiff::Timestamp::from_millisecond(millis).ok()?
+        .to_zoned_datetime(jiff::tz::TimeZone::system());
     let datetime = DateTime {
-        date: Date::try_new_iso(value.year(), value.month() as u8, value.day() as u8).ok()?,
+        date: Date::try_new_iso(i32::from(value.year()), value.month() as u8, value.day() as u8).ok()?,
         time: Time::try_new(
             value.hour() as u8,
             value.minute() as u8,

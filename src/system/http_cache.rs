@@ -450,10 +450,8 @@ fn seconds(time: SystemTime) -> u64 {
 }
 
 fn http_date(value: &str) -> Option<u64> {
-    let date = chrono::DateTime::parse_from_rfc2822(value)
-        .ok()
-        .or_else(|| super::http::parse_http_date_utc(value))?;
-    u64::try_from(date.timestamp()).ok()
+    let date = super::http::parse_http_date_utc(value)?;
+    u64::try_from(date.as_second()).ok()
 }
 
 fn response_policy(

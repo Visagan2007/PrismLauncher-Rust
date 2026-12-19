@@ -789,7 +789,7 @@ fn install_world_archive_with_step(
         if entry.is_dir() {
             continue;
         }
-        let rel = safe_zip_entry_path(entry.name())?;
+        let rel = safe_zip_entry_path(&entry.name()?)?;
         let components: Vec<String> = rel
             .components()
             .filter_map(|c| match c {
@@ -838,7 +838,7 @@ fn install_world_archive_with_step(
         if entry.is_symlink() || entry.is_dir() {
             continue;
         }
-        let rel = safe_zip_entry_path(entry.name())?;
+        let rel = safe_zip_entry_path(&entry.name()?)?;
         if normalized_zip_subpath(&rel, &prefix).is_some() {
             total_files += 1;
             total_bytes = total_bytes.saturating_add(entry.size());
@@ -871,7 +871,7 @@ fn install_world_archive_with_step(
         if entry.is_symlink() {
             continue;
         }
-        let rel = safe_zip_entry_path(entry.name())?;
+        let rel = safe_zip_entry_path(&entry.name()?)?;
         let Some(subpath) = normalized_zip_subpath(&rel, &prefix) else {
             continue;
         };

@@ -463,7 +463,7 @@ fn normalized_zip_icon_path<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> Optio
     if !matches!(mode, 0 | 0o100000) {
         return None;
     }
-    let raw = entry.name();
+    let raw = entry.name().ok()?;
     if raw.chars().any(char::is_control) || (cfg!(windows) && raw.contains(':')) {
         return None;
     }

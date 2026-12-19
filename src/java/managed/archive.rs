@@ -65,7 +65,7 @@ pub(super) fn unpack(
         for index in 0..archive.len() {
             check_cancelled(cancelled)?;
             let mut entry = archive.by_index(index)?;
-            let path = entry.name().to_owned();
+            let path = entry.name()?.into_owned();
             let mode = entry
                 .unix_mode()
                 .unwrap_or(if system == RuntimeSystem::Windows {

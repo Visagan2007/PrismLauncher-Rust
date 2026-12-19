@@ -82,8 +82,8 @@ pub(crate) fn identify_file(file: File, name: &OsStr) -> Result<Option<ImportKin
         .as_ref()
         .and_then(|value| value.get("pack"))
         .is_some_and(serde_json::Value::is_object);
-    let has_data = || zip.file_names().any(|name| name.starts_with("data/"));
-    let has_assets = || zip.file_names().any(|name| name.starts_with("assets/"));
+    let has_data = || zip.file_names().filter_map(Result::ok).any(|name| name.starts_with("data/"));
+    let has_assets = || zip.file_names().filter_map(Result::ok).any(|name| name.starts_with("assets/"));
     let result = if has_pack_meta && (has_assets() || !has_data()) {
         Some(ImportKind::Resource(ResourceKind::ResourcePacks))
     } else if has_entry(&zip, "pack.txt") {
@@ -92,10 +92,11 @@ pub(crate) fn identify_file(file: File, name: &OsStr) -> Result<Option<ImportKin
         Some(ImportKind::Resource(ResourceKind::DataPacks))
     } else if zip
         .file_names()
+        .filter_map(Result::ok)
         .any(|name| name.rsplit('/').next() == Some("level.dat"))
     {
         Some(ImportKind::World)
-    } else if zip.file_names().any(|name| {
+    } else if zip.file_names().filter_map(Result::ok).any(|name| {
         name.split('/')
             .any(|part| part.eq_ignore_ascii_case("shaders"))
     }) {

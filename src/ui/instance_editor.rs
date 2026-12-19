@@ -160,11 +160,11 @@ impl InstancePageTraits {
                     let release = patch
                         .as_ref()
                         .and_then(|patch| patch["releaseTime"].as_str())
-                        .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok());
+                        .and_then(|time| time.parse::<jiff::Timestamp>().ok());
                     // Upstream legacyCutoffDate: 2013-06-25 15:08:56 +02:00.
                     mc_pre_1_6 = release.map_or_else(
                         || is_legacy_pre_1_6_mc(version),
-                        |release| release.timestamp() < 1_372_165_736,
+                        |release| release.as_second() < 1_372_165_736,
                     );
                 }
                 for name in cached_traits.into_iter().flatten().filter_map(serde_json::Value::as_str) {

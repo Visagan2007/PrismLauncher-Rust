@@ -33,12 +33,15 @@ pub(super) fn inspect_bundle_archive(file: &mut std::fs::File) -> Result<String>
         (1..=MAX_FILES).contains(&archive.len()),
         "Invalid bundle ZIP entry count"
     );
+    archive
+        .validate_header_consistency()
+        .context("Inconsistent bundle ZIP headers")?;
     let mut paths = HashSet::new();
     let mut root = None::<String>;
     let mut total = 0_u64;
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
-        let raw = entry.name();
+        let raw = entry.name()?;
         let name = raw.trim_end_matches('/');
         ensure!(
             !name.is_empty()
@@ -254,7 +257,7 @@ pub(super) fn exchange(left: &Path, right: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
 
     fn archive(entries: &[(&str, &[u8])]) -> Result<tempfile::NamedTempFile> {
         let mut file = tempfile::NamedTempFile::new()?;
@@ -311,6 +314,20 @@ mod tests {
                 "{extra}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_bundle_with_mismatched_local_file_name() -> Result<()> {
+        let mut file = archive(&[
+            ("Launcher.app/Contents/Info.plist", b"plist"),
+            ("Launcher.app/Contents/MacOS/prism-rust", b"binary"),
+        ])?;
+        // Change the local entry name while leaving the central directory intact.
+        file.seek(SeekFrom::Start(30))?;
+        file.write_all(b"X")?;
+        let error = inspect_bundle_archive(file.as_file_mut()).unwrap_err();
+        assert!(error.to_string().contains("Inconsistent bundle ZIP headers"));
         Ok(())
     }
 }

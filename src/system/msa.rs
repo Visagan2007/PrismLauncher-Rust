@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use chrono::DateTime;
+use jiff::{Timestamp, fmt::rfc2822};
 use rand::Rng as _;
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
@@ -175,9 +175,9 @@ fn parse_retry_after_secs(header: &str, now_unix: i64) -> Option<u64> {
     if let Ok(secs) = trimmed.parse::<u64>() {
         return Some(secs);
     }
-    DateTime::parse_from_rfc2822(trimmed)
+    rfc2822::parse(trimmed)
         .ok()
-        .map(|dt| u64::try_from(dt.timestamp().saturating_sub(now_unix).max(0)).unwrap_or(0))
+        .map(|dt| u64::try_from(dt.timestamp().as_second().saturating_sub(now_unix).max(0)).unwrap_or(0))
 }
 
 pub(crate) fn request_with_retry(
@@ -1279,8 +1279,8 @@ fn is_offline_status(status: StatusCode) -> bool {
 }
 
 fn parse_rfc3339_unix(value: &str) -> i64 {
-    DateTime::parse_from_rfc3339(value.trim())
-        .map_or(0, |dt| dt.timestamp())
+    value.trim().parse::<Timestamp>()
+        .map_or(0, |dt| dt.as_second())
 }
 
 #[derive(Deserialize)]

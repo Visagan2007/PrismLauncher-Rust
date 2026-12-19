@@ -1748,13 +1748,14 @@ pub(super) fn extract_natives(
     for i in 0..archive.len() {
         check_cancelled(cancelled)?;
         let mut file = archive.by_index(i)?;
+        let name = file.name()?.into_owned();
         if file.is_dir()
-            || file.name().starts_with("META-INF/")
-            || excludes.iter().any(|p| file.name().starts_with(p))
+            || name.starts_with("META-INF/")
+            || excludes.iter().any(|p| name.starts_with(p))
         {
             continue;
         }
-        let mut path = destination.directory.join(relative(file.name())?);
+        let mut path = destination.directory.join(relative(&name)?);
         if destination.java_major >= 8 && path.extension().is_some_and(|extension| extension == "jnilib") {
             path.set_extension("dylib");
         }
@@ -1766,7 +1767,7 @@ pub(super) fn extract_natives(
         ensure!(
             file.size() <= NATIVE_FILE_LIMIT,
             "Native library archive entry {} is too large",
-            file.name()
+            name
         );
         fs::create_dir_all(path.parent().context("Native library path has no parent")?)?;
         // Enforce the cap during decompression and allow cancellation inside a large entry.
@@ -1780,7 +1781,7 @@ pub(super) fn extract_natives(
                 break;
             }
             written += count as u64;
-            ensure!(written <= NATIVE_FILE_LIMIT, "Native library archive entry {} is too large", file.name());
+            ensure!(written <= NATIVE_FILE_LIMIT, "Native library archive entry {name} is too large");
             writer.write_all(&buffer[..count])?;
         }
         writer.flush()?;

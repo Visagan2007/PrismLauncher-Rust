@@ -13,7 +13,7 @@ path = "src/main.rs"
 anyhow = "1"
 base64 = "0.22"
 cesu8 = "1.1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+jiff = "1.1.1"
 eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 flate2 = "1"
 hickory-resolver = { version = "0.26.3", default-features = false, features = ["system-config", "tokio"] }
@@ -28,19 +28,20 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 rfd = "0.15"
 roxmltree = "0.20"
-rsa = { version = "0.9", features = ["sha1"] }
+rsa = { version = "0.10", features = ["sha1", "pkcs1v15"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 sha1 = "0.10"
+sha1-signature = { package = "sha1", version = "0.11" }
 sha2 = "0.10"
 shlex = "1.3"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "time"] }
 trash = { version = "5.4", default-features = false, features = ["coinit_apartmentthreaded", "freedesktop"] }
 uuid = { version = "1", features = ["v4"] }
-zip = { version = "4", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
 jni = { version = "0.21.1", features = ["invocation"] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 tar = { version = "0.4.46", default-features = false }
@@ -96,4 +97,7 @@ strip = true
 eframe = { path = "vendor/eframe" }
 # AccessKit 0.26 can remove live controls when an accessibility node changes parents.
 accesskit_consumer = { path = "vendor/accesskit_consumer" }
+# The Linux AT-SPI dependencies require zbus_xml 4.x; use the same crate with
+# the maintained quick-xml parser to resolve RUSTSEC-2026-0194 and -0195.
+zbus_xml = { path = "vendor/zbus_xml" }
 
