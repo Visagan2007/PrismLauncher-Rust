@@ -6,6 +6,9 @@ use anyhow::{Context, Result, ensure};
 use super::models::{LaunchSettings, ResolvedLaunchTarget, Session};
 
 mod bridge;
+pub(super) use bridge::profiler_gate_class;
+#[cfg(test)]
+pub(super) use bridge::test_main_class;
 mod host;
 mod online;
 #[cfg(test)]

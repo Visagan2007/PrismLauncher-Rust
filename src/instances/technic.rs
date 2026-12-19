@@ -4,7 +4,7 @@ use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
 
@@ -188,8 +188,8 @@ impl Store {
             if let Some(prog) = progress {
                 prog.set_status("Downloading modpack");
             }
-            let completed = AtomicUsize::new(0);
-            let run_job = |tx: Option<std::sync::mpsc::Sender<usize>>| -> Result<()> {
+
+            let run_job = |tx: Option<std::sync::mpsc::Sender<()>>| -> Result<()> {
                 let _tx_guard = tx;
                 http::run_download_job(
                     &indices,
@@ -291,20 +291,20 @@ impl Store {
                             }
                             err
                         })?;
-                        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+
                         if let Some(sender) = _tx_guard.as_ref() {
-                            let _ = sender.send(done);
+                            let _ = sender.send(());
                         }
                         Ok(())
                     },
                 )
             };
             if let Some(cb) = options.on_progress {
-                let (tx, rx) = std::sync::mpsc::channel::<usize>();
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
                 std::thread::scope(|scope| {
                     let worker = scope.spawn(move || run_job(Some(tx)));
-                    for done in rx {
-                        cb(done, total);
+                    for (index, ()) in rx.into_iter().enumerate() {
+                        cb(index + 1, total);
                     }
                     worker
                         .join()
@@ -856,6 +856,8 @@ mod tests {
         let allow_loopback = |url: &Url| -> bool {
             url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
         };
+        let reported = std::cell::RefCell::new(Vec::new());
+        let report = |done, total| reported.borrow_mut().push((done, total));
         let installed = store.install_technic_mods_with_progress(
             &mods,
             allow_loopback,
@@ -865,10 +867,11 @@ mod tests {
                 icon: "",
                 minecraft: None,
                 cancelled: Some(progress.cancelled_flag()),
-                on_progress: None,
+                on_progress: Some(&report),
             },
             Some(&progress),
         )?;
+        assert_eq!(reported.into_inner(), [(0, 2), (1, 2), (2, 2)]);
         server.join().unwrap()?;
 
         assert_eq!(

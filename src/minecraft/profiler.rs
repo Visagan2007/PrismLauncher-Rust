@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 mod startup;
 pub(crate) use startup::ProfilerPrompt;
-pub(super) use startup::StartupGate;
+pub(super) use startup::{StartupGate, wait_in_embedded_host};
 
 #[derive(Clone, Debug)]
 pub(crate) enum Profiler {
@@ -75,6 +75,7 @@ impl Profiler {
                 return Ok(StartedProfiler {
                     message: format!("Started process: {pid}"),
                     process: None,
+                    visualvm: false,
                 });
             }
             Self::JProfilerAttach { program, port } => {
@@ -102,6 +103,7 @@ impl Profiler {
                 Self::JProfilerAttach { port, .. } => format!("Listening on port: {port}"),
                 _ => "VisualVM started".to_owned(),
             },
+            visualvm: matches!(self, Self::VisualVm(_)),
         })
     }
 }
@@ -109,6 +111,7 @@ impl Profiler {
 struct StartedProfiler {
     process: Option<Child>,
     message: String,
+    visualvm: bool,
 }
 
 impl StartedProfiler {
@@ -117,8 +120,12 @@ impl StartedProfiler {
             && let Some(status) = process.try_wait().context("Check profiler startup")?
         {
             self.process = None;
+            // On Windows, the NetBeans launcher used by VisualVM returns
+            // CLIHandler.Status.CONNECTED (-252) when it forwards arguments
+            // to an already-running application.
+            let forwarded = self.visualvm && cfg!(windows) && status.code() == Some(-252);
             ensure!(
-                status.success(),
+                status.success() || forwarded,
                 "The profiler exited during startup with {status}"
             );
         }

@@ -2759,7 +2759,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "downloads a public Modrinth pack and its resources into a temporary fixture"]
+    #[ignore = "downloads and updates a public Modrinth pack in a temporary fixture"]
     fn live_modrinth_installs_a_managed_pack_with_overrides() -> Result<()> {
         use crate::modrinth::{self, PackFilters};
 
@@ -2789,16 +2789,60 @@ mod tests {
         })?;
         assert_eq!(installed.version, "1.21.1");
         let managed = installed.managed_pack()?.context("Missing installed pack origin")?;
-        assert_eq!((managed.project_id, managed.version_id), (project.id, version.id));
+        assert_eq!((&managed.project_id, &managed.version_id), (&project.id, &version.id));
         let profile: serde_json::Value = serde_json::from_slice(&fs::read(installed.path.join(PACK))?)?;
         assert!(profile["components"].as_array().unwrap().iter().any(|component| {
             component["uid"] == "net.fabricmc.fabric-loader" && component["version"] == "0.18.4"
         }));
         let game = installed.game_dir();
         assert_eq!(fs::read_to_string(game.join(override_path))?, expected_override);
-        for (path, sha512) in files {
-            assert_eq!(super::super::resources::hash_file_sha512(&game.join(&path))?, sha512, "{path}");
+        for (path, sha512) in &files {
+            assert_eq!(super::super::resources::hash_file_sha512(&game.join(path))?, sha512.as_str(), "{path}");
         }
+
+        let update = modrinth::pack_versions(&project.id, &PackFilters {
+            loaders: vec!["fabric".into()],
+            minecraft_versions: vec!["1.21.4".into()],
+            ..Default::default()
+        })?.into_iter().find(|version| version.id == "GiRmW4rE")
+            .context("Missing Simply Optimized & Up to Date 1.21.4-1.0.0 fixture")?;
+        let archive = modrinth::download_pack_archive(&update.archive, &cancel, |_, _| {})?;
+        let prepared = Store::prepare_mrpack_file(archive)?;
+        assert!(prepared.untrusted_files().is_empty());
+        assert!(prepared.optional_files().is_empty());
+        let updated_files: BTreeMap<_, _> = prepared.downloads.iter()
+            .map(|file| (file.path.clone(), file.sha512.clone())).collect();
+        let saves = game.join("saves/parity-fixture");
+        fs::create_dir_all(&saves)?;
+        fs::write(saves.join("level.dat"), b"preserved test world")?;
+        let extra = game.join("config/parity-user-extra.txt");
+        fs::write(&extra, b"preserved user configuration")?;
+
+        let updated = store.update_mrpack(&installed, prepared, MrpackUpdateOptions {
+            name: None,
+            managed: Some(MrpackOrigin { project_id: &project.id, version_id: &update.id, version_name: &update.name }),
+            enabled_optional: &[],
+            allow_untrusted: false,
+            keep_saves: true,
+            allow_missing_index: false,
+            cancelled: Some(&cancel),
+            on_progress: None,
+        })?;
+        assert_eq!(updated.id, installed.id);
+        assert_eq!(updated.version, "1.21.4");
+        let managed = updated.managed_pack()?.context("Missing updated pack origin")?;
+        assert_eq!((managed.project_id, managed.version_id), (project.id, update.id));
+        assert_eq!(fs::read(saves.join("level.dat"))?, b"preserved test world");
+        assert_eq!(fs::read(extra)?, b"preserved user configuration");
+        for (path, sha512) in &updated_files {
+            assert_eq!(super::super::resources::hash_file_sha512(&game.join(path))?, sha512.as_str(), "{path}");
+        }
+        for (old_path, _) in files {
+            if !updated_files.contains_key(&old_path) {
+                assert!(!game.join(&old_path).exists(), "Obsolete file {old_path} survived the update");
+            }
+        }
+        println!("Verified the live 1.21.4 update and {} published SHA-512 hashes", updated_files.len());
         Ok(())
     }
 

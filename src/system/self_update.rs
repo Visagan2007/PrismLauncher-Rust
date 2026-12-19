@@ -515,7 +515,7 @@ impl UpdateInstall {
                 Ok(false) => self.owns_stage.store(true, Ordering::Relaxed),
                 Err(error) => {
                     self.owns_stage.store(true, Ordering::Relaxed);
-                    return Err(error).context("Exchange launcher update");
+                    return Err(error).context("Install staged launcher via atomic exchange");
                 }
             }
         }

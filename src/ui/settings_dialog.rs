@@ -81,7 +81,8 @@ impl Launcher {
         let (base_bg, _) = Self::prism_base_colors(ui.visuals());
         let frame_border = ui.visuals().widgets.noninteractive.bg_stroke;
         let container_height = body_height.max(364.0);
-        let footer_block_h = 36.0;
+        let footer_height = 24.0;
+        let footer_margin = 6.0;
         let mut footer_action = (false, false, false);
         let modal_open = self.pending_settings_modal.is_some();
 
@@ -221,61 +222,73 @@ impl Launcher {
                     widgets::page_heading_label(ui, page_title);
                     ui.add_space(6.0);
 
-                    let header_used = (ui.cursor().top() - right_top).max(28.0);
-                    let page_height = (container_height - header_used - footer_block_h).max(160.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(right_width, page_height),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_min_height(page_height);
-                            ui.set_max_height(page_height);
-                            ui.set_width(right_width);
-                            ui.set_max_width(right_width);
-                            ui.spacing_mut().item_spacing.y = 5.0;
-                            match page {
-                                SettingPage::General => {
-                                    settings_scroll_frame(ui, "settings_general_scroll", right_width, page_height, |ui| {
-                                        self.general_settings(ui);
-                                    });
-                                }
-                                SettingPage::Services => {
-                                    settings_scroll_frame(ui, "settings_services_scroll", right_width, page_height, |ui| {
-                                        self.services_settings(ui);
-                                    });
-                                }
-                                SettingPage::Tools => {
-                                    settings_scroll_frame(ui, "settings_tools_scroll", right_width, page_height, |ui| {
-                                        self.tools_settings(ui);
-                                    });
-                                }
-                                SettingPage::Language => self.language_settings(ui, right_width, page_height),
-                                SettingPage::Appearance => self.appearance_settings(ui),
-                                SettingPage::Minecraft => self.minecraft_settings(ui, right_width, page_height),
-                                SettingPage::Java => self.java_settings(ui, right_width, page_height),
-                                SettingPage::Accounts => self.account_settings(ui, right_width, page_height),
-                                SettingPage::Proxy => self.proxy_settings(ui),
-                            }
-                        },
+                    let footer_top = right_top + container_height - footer_height - footer_margin;
+                    let page_rect = egui::Rect::from_min_max(
+                        ui.cursor().min,
+                        pos2(ui.cursor().left() + right_width, footer_top - footer_margin),
                     );
+                    let page_height = page_rect.height();
+                    {
+                        let mut page_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(page_rect)
+                                .layout(Layout::top_down(Align::Min)),
+                        );
+                        page_ui.shrink_clip_rect(page_rect);
+                        let ui = &mut page_ui;
+                        ui.set_min_height(page_height);
+                        ui.set_max_height(page_height);
+                        ui.set_width(right_width);
+                        ui.set_max_width(right_width);
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        match page {
+                            SettingPage::General => {
+                                settings_scroll_frame(ui, "settings_general_scroll", right_width, page_height, |ui| {
+                                    self.general_settings(ui);
+                                });
+                            }
+                            SettingPage::Services => {
+                                settings_scroll_frame(ui, "settings_services_scroll", right_width, page_height, |ui| {
+                                    self.services_settings(ui);
+                                });
+                            }
+                            SettingPage::Tools => {
+                                settings_scroll_frame(ui, "settings_tools_scroll", right_width, page_height, |ui| {
+                                    self.tools_settings(ui);
+                                });
+                            }
+                            SettingPage::Language => self.language_settings(ui, right_width, page_height),
+                            SettingPage::Appearance => self.appearance_settings(ui),
+                            SettingPage::Minecraft => self.minecraft_settings(ui, right_width, page_height),
+                            SettingPage::Java => self.java_settings(ui, right_width, page_height),
+                            SettingPage::Accounts => self.account_settings(ui, right_width, page_height),
+                            SettingPage::Proxy => self.proxy_settings(ui),
+                        }
+                    }
                     if matches!(self.dialog, Some(Dialog::Skins(_))) {
                         return;
                     }
 
-                    ui.add_space(6.0);
-                    footer_action = ui.allocate_ui_with_layout(
-                        vec2(right_width, 24.0),
-                        Layout::right_to_left(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.spacing_mut().button_padding = vec2(8.0, 4.0);
-                            let btn_size = vec2(78.0, 24.0);
-                            let help = ui.add(egui::Button::new(tr("Help")).min_size(btn_size)).clicked();
-                            let cancel = ui.add(egui::Button::new(tr("Cancel")).min_size(btn_size)).clicked();
-                            let ok = ui.add(egui::Button::new(tr("OK")).min_size(btn_size)).clicked();
-                            (help, cancel, ok)
-                        },
-                    ).inner;
-                    ui.add_space(6.0);
+                    let footer_rect = egui::Rect::from_min_size(
+                        pos2(page_rect.left(), footer_top),
+                        vec2(right_width, footer_height),
+                    );
+                    footer_action = {
+                        let mut footer_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(footer_rect)
+                                .layout(Layout::right_to_left(Align::Center)),
+                        );
+                        let ui = &mut footer_ui;
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().button_padding = vec2(8.0, 4.0);
+                        let btn_size = vec2(78.0, footer_height);
+                        let help = ui.add(egui::Button::new(tr("Help")).min_size(btn_size)).clicked();
+                        let cancel = ui.add(egui::Button::new(tr("Cancel")).min_size(btn_size)).clicked();
+                        let ok = ui.add(egui::Button::new(tr("OK")).min_size(btn_size)).clicked();
+                        (help, cancel, ok)
+                    };
+                    ui.allocate_space(vec2(right_width, (right_top + container_height - ui.cursor().top()).max(0.0)));
                 });
             },
         );
@@ -744,7 +757,8 @@ impl Launcher {
     }
 
     pub(super) fn language_settings(&mut self, ui: &mut Ui, width: f32, height: f32) {
-        self.render_language_selector(ui, width, height, true);
+        // Leave room for the regional standards checkbox and its spacing above the footer.
+        self.render_language_selector(ui, width, height - 12.0, true);
     }
 
     pub(super) fn render_language_selector(&mut self, ui: &mut Ui, width: f32, height: f32, show_refresh: bool) {

@@ -211,7 +211,7 @@ jobs:
           if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
           for bundle in "$scratch/zip/$app" "$scratch/Applications/$app"; do
             codesign --verify --strict "$bundle"
-            lipo -verify_arch "$arch" "$bundle/Contents/MacOS/prism-rust"
+            lipo "$bundle/Contents/MacOS/prism-rust" -verify_arch "$arch"
             version=$("$bundle/Contents/MacOS/prism-rust" --version)
             test "$(awk 'NR == 1 {print $NF}' <<< "$version")" = "$PACKAGE_VERSION"
           done

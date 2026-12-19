@@ -1229,7 +1229,17 @@ pub(super) fn launch_with_java_discovery(
                 &instance.name, &title, settings, legacy_applet, &main_class, &game_args,
             ).into_iter().map(std::ffi::OsString::from));
             let profiled = settings.profiler.as_ref().map(|profiler| {
-                super::profiler::StartupGate::prepare(&mut jvm_arguments).map(|gate| (profiler, gate))
+                let class = (!(legacy_applet || online_fixes)).then_some(main_class.as_str());
+                let implicit_classpath = effective_env.iter().find_map(|(key, value)| {
+                    let matches = if cfg!(windows) {
+                        key.eq_ignore_ascii_case("CLASSPATH")
+                    } else {
+                        key == "CLASSPATH"
+                    };
+                    matches.then_some(value.as_str())
+                }).unwrap_or(".");
+                super::profiler::StartupGate::prepare(&mut jvm_arguments, class, implicit_classpath)
+                    .map(|gate| (profiler, gate))
             }).transpose()?;
             diagnostic(&format!("Main class: {main_class}\n"))?;
             let native_files = fs::read_dir(&natives_dir)
@@ -1263,8 +1273,11 @@ pub(super) fn launch_with_java_discovery(
                 let (program, arguments) = legacy_applet::host_command(&java, jvm_arguments, args, legacy_applet)?;
                 game_hook.prepare_game_with_program(&program, effective_wrapper, arguments)?
             } else {
+                let entry = profiled.as_ref().map_or(main_class.as_str(), |(_, gate)| {
+                    gate.entry_class(&main_class)
+                });
                 let arguments = jvm_arguments.into_iter()
-                    .chain([std::ffi::OsString::from(main_class)])
+                    .chain([std::ffi::OsString::from(entry)])
                     .chain(game_args.into_iter().map(std::ffi::OsString::from));
                 game_hook.prepare_game(effective_wrapper, arguments)?
             };
@@ -2314,11 +2327,11 @@ fn game_exit_state(status: std::process::ExitStatus) -> GameProcessState {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_game_with_redactor(
     mut command: Command,
-    mut log: File,
+    log: File,
     cancelled: &AtomicBool,
     notify: &impl Fn(String),
     game_state: &impl Fn(GameProcessState),
-    profiled: Option<(&super::profiler::Profiler, super::profiler::StartupGate)>,
+    mut profiled: Option<(&super::profiler::Profiler, super::profiler::StartupGate)>,
     feral_gamemode: bool,
     redactor: &SessionRedactor,
     java_major: u32,
@@ -2342,12 +2355,28 @@ pub(super) fn run_game_with_redactor(
     // Both threads end once their pipe closes or the receiver is dropped.
     thread::spawn(move || read_game_output(stdout, |line| tx.send((0, line)).is_ok()));
     thread::spawn(move || read_game_output(stderr, |line| err_tx.send((1, line)).is_ok()));
+    // Buffer log writes and drain JVM output during profiler startup as well as gameplay.
+    // A Java agent can otherwise fill the bounded output channel before the
+    // JVM reaches the application entry point and prevent the gate from firing.
+    let mut log = BufWriter::new(log);
+    let mut log_error = None;
+    let mut parsers = [LogParser::default(), LogParser::default()];
     #[cfg(target_os = "linux")]
     let mut game_mode = None;
     #[cfg(not(target_os = "linux"))]
     let _ = feral_gamemode;
-    let pid = if let Some((profiler, gate)) = profiled {
-        let startup = gate.wait_for_launch(&mut child.0, profiler, cancelled, |prompt| {
+    let pid = if let Some((profiler, gate)) = profiled.as_mut() {
+        let startup = gate.wait_for_launch(&mut child.0, profiler, cancelled, || {
+            for (stream, bytes) in rx.try_iter().take(256) {
+                let line = decode_game_output(&bytes, java_major);
+                for item in parsers[stream].push_line(&line) {
+                    publish_game_output(item, &mut log, &mut log_error, notify, redactor);
+                }
+            }
+            if let Err(error) = log.flush() {
+                log_error.get_or_insert(error);
+            }
+        }, |prompt| {
             log::info!(target: "launcher::launch", "Minecraft JVM {} is waiting for the profiler", prompt.pid);
             #[cfg(target_os = "linux")]
             if feral_gamemode {
@@ -2363,11 +2392,16 @@ pub(super) fn run_game_with_redactor(
                 drop(child);
                 let deadline = Instant::now() + OUTPUT_DRAIN_GRACE;
                 while Instant::now() < deadline {
-                    let Ok((_, bytes)) = rx.recv_timeout(POLL) else { break };
-                    let line = redactor.redact(&decode_game_output(&bytes, java_major));
-                    let _ = writeln!(log, "{line}");
-                    notify(line);
+                    let Ok((stream, bytes)) = rx.recv_timeout(POLL) else { break };
+                    let line = decode_game_output(&bytes, java_major);
+                    for item in parsers[stream].push_line(&line) {
+                        publish_game_output(item, &mut log, &mut log_error, notify, redactor);
+                    }
                 }
+                for item in parsers.iter_mut().filter_map(LogParser::finish) {
+                    publish_game_output(item, &mut log, &mut log_error, notify, redactor);
+                }
+                let _ = log.flush();
                 let is_cancelled = cancelled.load(std::sync::atomic::Ordering::Acquire)
                     || error.to_string() == "Profiler launch cancelled";
                 game_state(if is_cancelled { GameProcessState::Aborted } else { GameProcessState::FailedToStart });
@@ -2386,11 +2420,6 @@ pub(super) fn run_game_with_redactor(
     notify(pid);
     game_state(GameProcessState::Started);
 
-    // One write syscall per line is wasteful for a chatty game, so lines are
-    // buffered and flushed whenever output pauses and when the game ends.
-    let mut log = BufWriter::new(log);
-    let mut log_error = None;
-    let mut parsers = [LogParser::default(), LogParser::default()];
     let mut streams_open = true;
     let mut exited_at: Option<Instant> = None;
     let mut last_poll = Instant::now();

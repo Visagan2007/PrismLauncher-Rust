@@ -13,7 +13,8 @@ use sha1::{Digest, Sha1};
 use crate::instances::Instance;
 use crate::java_detector::JavaRuntime;
 use crate::minecraft::launch::{
-    LaunchRequest, launch, launch_with_java_discovery, select_launch_java,
+    GameProcessState, LaunchRequest, launch, launch_with_game_state,
+    launch_with_java_discovery, select_launch_java,
 };
 use crate::minecraft::{LaunchSettings, LaunchTarget};
 
@@ -81,9 +82,11 @@ fn launches_a_noapplet_profile_with_its_alternate_main_class() -> Result<()> {
         java, min_mb: 128, max_mb: 512, cache_only: true, ignore_java_compatibility: true,
         ..Default::default()
     };
-    for (traits, online_fixes) in [
-        (vec!["legacyLaunch", "noapplet"], false),
-        (vec!["legacyServices"], true),
+    for (traits, online_fixes, profiled) in [
+        (vec!["legacyLaunch", "noapplet"], false, false),
+        (vec!["legacyServices"], true, false),
+        (vec![], false, true),
+        (vec!["legacyServices"], true, true),
     ] {
         fs::write(patches.join("net.minecraft.json"), serde_json::to_vec(&json!({
             "uid":"net.minecraft", "version":"1.5.2", "+traits":traits,
@@ -91,14 +94,128 @@ fn launches_a_noapplet_profile_with_its_alternate_main_class() -> Result<()> {
         }))?)?;
         settings.online_fixes = online_fixes;
         settings.cache_only = !online_fixes;
+        settings.profiler = profiled.then_some(crate::minecraft::profiler::Profiler::Generic);
         let output = std::cell::RefCell::new(Vec::new());
-        launch(
+        let prompted = std::cell::Cell::new(false);
+        launch_with_game_state(
             root.path(), &instance, &settings, &crate::auth::offline_session("LocalFixturePlayer"),
             &AtomicBool::new(false), |line| output.borrow_mut().push(line),
+            |state| {
+                if let GameProcessState::ProfilerReady(prompt) = state {
+                    assert!(!output.borrow().iter().any(|line| line == "Legacy direct main fixture"));
+                    prompted.set(true);
+                    prompt.resolve(true);
+                }
+            },
         )?;
+        assert_eq!(prompted.get(), profiled);
         let output = output.borrow();
         assert!(output.iter().any(|line| line == "Legacy direct main fixture"));
         assert!(!output.iter().any(|line| line.contains("Could not enable legacy Online Fixes")), "{output:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Rust launcher, graphical Windows Java 8 and optionally a managed Java download"]
+fn launches_a_custom_legacy_applet_class() -> Result<()> {
+    let _catalog = crate::build_config::EnvVarGuard::set(
+        "PRISM_MOJANG_MANIFEST_URL",
+        "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json?fixture=custom-applet",
+    );
+    ensure!(
+        std::env::var_os("PRISM_TEST_LEGACY_APPLET_HOST").is_some(),
+        "Set the path to the built Rust launcher"
+    );
+    let root = tempfile::tempdir()?;
+    let store = crate::instances::Store::new(root.path().to_owned())?;
+    let instance = store.create("Custom legacy applet fixture", "", "1.5.2", "grass")?;
+    let mut jar = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    jar.start_file(
+        "fixture/LegacyMain.class",
+        zip::write::SimpleFileOptions::default(),
+    )?;
+    jar.write_all(&super::bridge::test_main_class("fixture/LegacyMain"))?;
+    jar.start_file(
+        "fixture/CustomApplet.class",
+        zip::write::SimpleFileOptions::default(),
+    )?;
+    jar.write_all(&super::bridge::test_applet_class("fixture/CustomApplet"))?;
+    seed_cache(root.path(), jar.finish()?.get_ref())?;
+    fs::write(
+        instance.path.join("mmc-pack.json"),
+        serde_json::to_vec(&json!({
+            "components": [
+                {"uid":"net.minecraft","version":"1.5.2"},
+                {"uid":"org.lwjgl","disabled":true}
+            ]
+        }))?,
+    )?;
+    let patches = instance.path.join("patches");
+    fs::create_dir_all(&patches)?;
+    fs::write(
+        patches.join("net.minecraft.json"),
+        serde_json::to_vec(&json!({
+            "uid":"net.minecraft", "version":"1.5.2",
+            "appletClass":"fixture.CustomApplet", "mainClass":"fixture.LegacyMain",
+            "+traits":["legacyLaunch"], "minecraftArguments":"${profile_name}"
+        }))?,
+    )?;
+    let java = std::env::var("PRISM_TEST_LEGACY_APPLET_JAVA8").ok();
+    let mut settings = LaunchSettings {
+        java: java.clone().unwrap_or_else(|| {
+            root.path()
+                .join("Missing Java")
+                .to_string_lossy()
+                .into_owned()
+        }),
+        java_search_root: Some(root.path().join("Managed Java")),
+        autodownload_java: java.is_none(),
+        min_mb: 128,
+        max_mb: 512,
+        demo: true,
+        window_size: Some((480, 270)),
+        ..Default::default()
+    };
+    for profiled in [false, true] {
+        settings.profiler = profiled.then_some(crate::minecraft::profiler::Profiler::Generic);
+        let initialized = std::cell::Cell::new(false);
+        let prompted = std::cell::Cell::new(false);
+        let cancelled = AtomicBool::new(false);
+        let (finished, monitor) = mpsc::channel();
+        thread::scope(|scope| {
+            let watch = &cancelled;
+            scope.spawn(move || {
+                if monitor.recv_timeout(Duration::from_secs(150)).is_err() {
+                    watch.store(true, Ordering::Relaxed);
+                }
+            });
+            let result = launch_with_game_state(
+                root.path(),
+                &instance,
+                &settings,
+                &crate::auth::demo_session("Fixture"),
+                &cancelled,
+                |line| {
+                    if line == "Custom legacy applet initialized" {
+                        initialized.set(true);
+                    }
+                },
+                |state| {
+                    if let GameProcessState::ProfilerReady(prompt) = state {
+                        assert!(!initialized.get(), "The applet initialized before approval");
+                        prompted.set(true);
+                        prompt.resolve(true);
+                    }
+                },
+            );
+            let _ = finished.send(());
+            result
+        })?;
+        assert_eq!(prompted.get(), profiled);
+        assert!(initialized.get());
+        let log = fs::read_to_string(instance.path.join("prism-rust-launch.log"))?;
+        assert!(!log.contains("Legacy applet failed"), "{log}");
     }
     Ok(())
 }

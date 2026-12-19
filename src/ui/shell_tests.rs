@@ -2940,6 +2940,31 @@ fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
             &mut consumer,
             output.platform_output.accesskit_update.clone().expect("Settings accessibility tree"),
         );
+        for label in ["OK", "Cancel", "Help"] {
+            let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                _ => None,
+            }).expect("Settings footer label");
+            let button = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect.contains(text.center())
+                    && rect.rect.width() >= 78.0 && rect.rect.width() < 120.0
+                    && rect.rect.height() < 40.0 => Some(rect.rect),
+                _ => None,
+            }).expect("Settings footer button");
+            assert!(button.bottom() <= screen.bottom() - 5.0, "{label}: {button:?}");
+            assert!(button.right() <= screen.right() - 5.0, "{label}: {button:?}");
+        }
+        if page == SettingPage::Language {
+            let regional = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Use system regional standards" => {
+                    Some((egui::Rect::from_min_size(text.pos, text.galley.size()), shape.clip_rect))
+                }
+                _ => None,
+            }).expect("Regional standards checkbox");
+            assert!(regional.1.contains_rect(regional.0), "Regional standards text clipped: {regional:?}");
+        }
         let mut texts = Vec::new();
         let mut has_blue = false;
         for shape in &output.shapes {

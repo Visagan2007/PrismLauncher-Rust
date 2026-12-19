@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -325,8 +325,7 @@ impl Store {
                         prog.set_status("Downloading mods...");
                     }
                     let base = completed_count;
-                    let atomic_done = AtomicUsize::new(0);
-                    let run_job = |tx: Option<std::sync::mpsc::Sender<usize>>| -> Result<()> {
+                    let run_job = |tx: Option<std::sync::mpsc::Sender<()>>| -> Result<()> {
                         let _tx_guard = tx;
                         http::run_download_job(
                             &remote_indices,
@@ -369,20 +368,20 @@ impl Store {
                                 )?;
                                 *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) =
                                     Some(StagedAtlSource::Downloaded(staged_path));
-                                let done = base + atomic_done.fetch_add(1, Ordering::Relaxed) + 1;
+
                                 if let Some(sender) = _tx_guard.as_ref() {
-                                    let _ = sender.send(done);
+                                    let _ = sender.send(());
                                 }
                                 Ok(())
                             },
                         )
                     };
                     if let Some(cb) = options.on_progress {
-                        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+                        let (tx, rx) = std::sync::mpsc::channel::<()>();
                         std::thread::scope(|scope| {
                             let worker = scope.spawn(move || run_job(Some(tx)));
-                            for done in rx {
-                                cb(done, total);
+                            for (index, ()) in rx.into_iter().enumerate() {
+                                cb(base + index + 1, total);
                             }
                             worker
                                 .join()
@@ -2099,6 +2098,8 @@ mod tests {
                 AtlAsset::DirectFile(url) => source.direct_url(url).ok(),
             }
         };
+        let reported = std::cell::RefCell::new(Vec::new());
+        let report = |done, total| reported.borrow_mut().push((done, total));
         let installed = store.install_atlauncher_pack_with_progress(
             &pack,
             release,
@@ -2112,7 +2113,7 @@ mod tests {
                 manual_files: &BTreeMap::new(),
                 skipped_browser: &[],
                 cancelled: Some(progress.cancelled_flag()),
-                on_progress: None,
+                on_progress: Some(&report),
             },
             Some(&progress),
             resolve_url,
@@ -2134,6 +2135,7 @@ mod tests {
                 )
             },
         )?;
+        assert_eq!(reported.into_inner(), [(0, 3), (1, 3), (2, 3), (3, 3)]);
         server.join().unwrap()?;
 
         assert_eq!(

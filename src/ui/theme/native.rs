@@ -216,7 +216,7 @@ mod tests {
     }
 }
 #[cfg(target_os = "macos")]
-pub(in crate::ui) fn sync_titlebars(color: Color32) {
+pub(in crate::ui) fn sync_titlebars(color: eframe::egui::Color32) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSColor, NSWindowStyleMask};
 

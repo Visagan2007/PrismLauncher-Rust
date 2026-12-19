@@ -330,10 +330,28 @@ fn extract_installer(installer: &Path, destination: &Path) -> Result<Vec<String>
 }
 
 fn digest_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
+    let mut file = finish_staging(|| File::open(path))
+        .with_context(|| format!("Open package file {}", path.display()))?;
     let mut digest = Sha256::new();
     io::copy(&mut file, &mut digest)?;
     Ok(format!("{:x}", digest.finalize()))
+}
+
+fn finish_staging<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match operation() {
+            Err(error) if cfg!(windows)
+                && (error.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(error.raw_os_error(), Some(32 | 33)))
+                && std::time::Instant::now() < deadline =>
+            {
+                // Antivirus and the installer process may still hold staging files briefly.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -406,8 +424,9 @@ impl PackageUpdate {
             }
             _ => return Err(anyhow::anyhow!("Unsupported package archive")),
         };
-        fs::remove_file(&archive)?;
-        let binary = checked_path(&payload, primary(artifact))?;
+        finish_staging(|| fs::remove_file(&archive)).context("Remove downloaded package archive")?;
+        let binary = checked_path(&payload, primary(artifact))
+            .context("Locate extracted launcher executable")?;
         update.expected_binary = digest_file(&binary)?;
         update.files = files
             .into_iter()
@@ -417,7 +436,7 @@ impl PackageUpdate {
             !binary_stage.try_exists()?,
             "Update binary staging path already exists"
         );
-        fs::rename(binary, binary_stage)?;
+        finish_staging(|| fs::rename(&binary, binary_stage)).context("Stage extracted launcher executable")?;
         Ok(update)
     }
 
@@ -801,4 +820,210 @@ mod tests {
         drop(update);
         Ok(())
     }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a locally built Windows installer fixture and runs with a private process registry mapping"]
+    fn native_installer_updates_private_registration_and_recovers() -> Result<()> {
+        // RegOverridePredefKey is process-wide. Run the registry portion in a
+        // dedicated test subprocess even when all ignored tests are selected.
+        const CHILD_MARKER: &str = "PRISM_TEST_PRIVATE_REGISTRY_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--ignored", "--exact",
+                    "system::package_update::tests::native_installer_updates_private_registration_and_recovers",
+                    "--nocapture", "--test-threads=1",
+                ])
+                .env(CHILD_MARKER, "1")
+                .status()?;
+            ensure!(status.success(), "Isolated registry test failed: {status}");
+            return Ok(());
+        }
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{
+            Win32::System::Registry::{
+                HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_CREATE_KEY_DISPOSITION,
+                REG_CREATED_NEW_KEY, REG_OPTION_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+                RegDeleteTreeW, RegOpenKeyExW, RegOverridePredefKey, RegSetValueExW,
+            },
+            core::{PCWSTR, w},
+        };
+
+        // Only this explicitly selected test process uses the temporary mapping.
+        // The installer child runs its existing extraction-only mode.
+        struct PrivateRegistry {
+            name: Vec<u16>,
+            key: HKEY,
+            overridden: bool,
+        }
+        impl Drop for PrivateRegistry {
+            fn drop(&mut self) {
+                unsafe {
+                    if self.overridden
+                        && RegOverridePredefKey(HKEY_CURRENT_USER, HKEY::default()).0 != 0
+                    {
+                        let _ = RegCloseKey(self.key);
+                        return;
+                    }
+                    let _ = RegCloseKey(self.key);
+                    let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(self.name.as_ptr()));
+                }
+            }
+        }
+        let before = registered_windows_install();
+        let installer =
+            PathBuf::from(std::env::var_os("PRISM_TEST_INSTALLER").context("Missing test installer")?);
+        let expected = PathBuf::from(
+            std::env::var_os("PRISM_TEST_INSTALLER_BINARY").context("Missing expected binary")?,
+        );
+        let version =
+            std::env::var("PRISM_TEST_INSTALLER_VERSION").context("Missing fixture version")?;
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join(WINDOWS_EXE);
+        let stage = dir.path().join("binary.new");
+        let package = dir.path().join(format!(".{WINDOWS_EXE}.123.package"));
+        fs::write(&exe, b"old binary")?;
+        fs::write(dir.path().join("LICENSE"), b"old license")?;
+        fs::write(dir.path().join("prism-rust.json"), b"user configuration")?;
+
+        let name: Vec<_> = format!("PrismRustPackageTest-{}", uuid::Uuid::new_v4())
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut key = HKEY::default();
+        let mut disposition = REG_CREATE_KEY_DISPOSITION::default();
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(name.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_VOLATILE,
+                KEY_ALL_ACCESS,
+                None,
+                &mut key,
+                Some(&mut disposition),
+            )
+            .ok()?;
+        }
+        if disposition != REG_CREATED_NEW_KEY {
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+            anyhow::bail!("The temporary registry key already existed");
+        }
+        let mut registry = PrivateRegistry {
+            name,
+            key,
+            overridden: false,
+        };
+        unsafe {
+            RegOverridePredefKey(HKEY_CURRENT_USER, registry.key).ok()?;
+        }
+        registry.overridden = true;
+        assert_eq!(registered_windows_install(), None);
+        for (path, name, value) in [
+            (
+                w!("Software\\PrismLauncherRust"),
+                w!("InstallLocation"),
+                dir.path()
+                    .as_os_str()
+                    .encode_wide()
+                    .chain([0])
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PrismLauncherRust"),
+                w!("DisplayVersion"),
+                "0.0.1".encode_utf16().chain([0]).collect(),
+            ),
+        ] {
+            let mut child = HKEY::default();
+            unsafe {
+                RegCreateKeyExW(
+                    registry.key,
+                    path,
+                    0,
+                    PCWSTR::null(),
+                    REG_OPTION_VOLATILE,
+                    KEY_ALL_ACCESS,
+                    None,
+                    &mut child,
+                    None,
+                )
+                .ok()?;
+                let bytes = std::slice::from_raw_parts(value.as_ptr().cast(), value.len() * 2);
+                let status = RegSetValueExW(child, name, 0, REG_SZ, Some(bytes));
+                let _ = RegCloseKey(child);
+                status.ok()?;
+            }
+        }
+        let artifact = UpdateArtifact::WindowsInstaller;
+        assert_eq!(classify(&exe), artifact);
+        assert_eq!(
+            registry_version(artifact, dir.path())?.as_deref(),
+            Some("0.0.1")
+        );
+        for publish in [false, true] {
+            let update =
+                PackageUpdate::stage(&exe, package.clone(), &stage, artifact, &version, |file| {
+                    io::copy(&mut File::open(&installer)?, file)?;
+                    Ok(())
+                })?;
+            update.apply()?;
+            update.register_version()?;
+            assert_eq!(
+                registry_version(artifact, dir.path())?.as_deref(),
+                Some(version.as_str())
+            );
+            if publish {
+                replace_file(&stage, &exe)?;
+            }
+            drop(update);
+            recover(&exe)?;
+            assert!(!package.exists());
+            assert_eq!(
+                registry_version(artifact, dir.path())?.as_deref(),
+                Some(if publish { version.as_str() } else { "0.0.1" })
+            );
+            assert_eq!(
+                fs::read(dir.path().join("prism-rust.json"))?,
+                b"user configuration"
+            );
+            if publish {
+                assert_eq!(fs::read(&exe)?, fs::read(&expected)?);
+                assert!(dir.path().join(UNINSTALLER).is_file());
+                let output = std::process::Command::new(&exe).arg("--version").output()?;
+                assert!(output.status.success());
+                assert!(String::from_utf8_lossy(&output.stdout).contains(&version));
+            } else {
+                assert_eq!(fs::read(&exe)?, b"old binary");
+                assert_eq!(fs::read(dir.path().join("LICENSE"))?, b"old license");
+                assert!(!dir.path().join(UNINSTALLER).exists());
+            }
+            fs::remove_file(&stage)?;
+        }
+        let private_name = registry.name.clone();
+        drop(registry);
+        assert_eq!(registered_windows_install(), before);
+        let mut remaining = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(private_name.as_ptr()),
+                0,
+                KEY_ALL_ACCESS,
+                &mut remaining,
+            )
+        };
+        if status.0 == 0 {
+            unsafe {
+                let _ = RegCloseKey(remaining);
+            }
+        }
+        assert_eq!(status, windows::Win32::Foundation::ERROR_FILE_NOT_FOUND);
+        Ok(())
+    }
+
 }

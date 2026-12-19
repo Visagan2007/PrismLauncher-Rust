@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 use tempfile::{NamedTempFile, TempDir, TempPath};
@@ -1144,8 +1144,8 @@ fn acquire_flame_files_concurrent(
         if let Some(prog) = progress {
             prog.set_status("Downloading mods...");
         }
-        let completed = AtomicUsize::new(0);
-        let run_job = |tx: Option<std::sync::mpsc::Sender<usize>>| -> Result<()> {
+
+        let run_job = |tx: Option<std::sync::mpsc::Sender<()>>| -> Result<()> {
             let _tx_guard = tx;
             http::run_download_job(
                 &remote_indices,
@@ -1173,20 +1173,20 @@ fn acquire_flame_files_concurrent(
                     )?;
                     *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(StagedFlameSource::Downloaded(temp_path));
-                    let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
+
                     if let Some(sender) = _tx_guard.as_ref() {
-                        let _ = sender.send(count);
+                        let _ = sender.send(());
                     }
                     Ok(())
                 },
             )
         };
         if let Some(cb) = on_progress {
-            let (tx, rx) = std::sync::mpsc::channel::<usize>();
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
             std::thread::scope(|scope| {
                 let worker = scope.spawn(move || run_job(Some(tx)));
-                for done in rx {
-                    cb(done, total);
+                for (index, ()) in rx.into_iter().enumerate() {
+                    cb(index + 1, total);
                 }
                 worker
                     .join()
@@ -1438,6 +1438,185 @@ mod tests {
     use sha1::{Digest, Sha1};
     use std::cell::RefCell;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    #[ignore = "downloads and updates a public CurseForge modpack in a temporary fixture"]
+    fn live_curseforge_installs_and_updates_managed_pack() -> Result<()> {
+        use crate::curseforge::{CurseForgeClient, download_file, download_file_for_job};
+
+        let client = CurseForgeClient::from_config()?;
+        let cancelled = AtomicBool::new(false);
+        let prepare = |version: &FlameResolvedFile| -> Result<_> {
+            let archive = download_file(version, &cancelled, |_, _| {})?;
+            let pack = Store::prepare_flame_pack_file(archive)?;
+            ensure!(
+                pack.untrusted_files().is_empty(),
+                "Bundle requires approval"
+            );
+            ensure!(!pack.manifest.files.is_empty(), "Empty pack manifest");
+            let references: Vec<_> = pack.manifest.files.values().cloned().collect();
+            let files = client.resolve_pack_files(&references)?;
+            let blocked: Vec<_> = files
+                .iter()
+                .filter(|file| file.download_url.is_none())
+                .map(|file| file.file_name.as_str())
+                .collect();
+            ensure!(
+                blocked.is_empty(),
+                "Public fixture requires manual downloads: {blocked:?}"
+            );
+            ensure!(
+                files
+                    .iter()
+                    .all(|file| file.sha1.is_some() || file.md5.is_some()),
+                "Missing published checksums"
+            );
+            ensure!(
+                files
+                    .iter()
+                    .all(|file| file.project_class_id != Some(WORLD_CLASS_ID)),
+                "Fixture has world archives"
+            );
+            Ok((pack, files))
+        };
+        // Extremo ModPack 1.0.3, from the optimized Mac release to the base release.
+        let project_id = 1772661;
+        let initial = client.pack_archive(project_id, 9364059)?;
+        let next = client.pack_archive(project_id, 9364060)?;
+        let (initial_pack, initial_files) = prepare(&initial)?;
+        let (updated_pack, updated_files) = prepare(&next)?;
+        let initial_mc = initial_pack.manifest.minecraft.version.clone();
+        let updated_mc = updated_pack.manifest.minecraft.version.clone();
+        let verify_installed = |instance: &Instance, files: &[FlameResolvedFile]| -> Result<()> {
+            for file in files {
+                let mut candidates = [
+                    "mods",
+                    "resourcepacks",
+                    "texturepacks",
+                    "shaderpacks",
+                    "datapacks",
+                ]
+                .into_iter()
+                .flat_map(|folder| {
+                    let base = instance.game_dir().join(folder);
+                    [
+                        base.join(&file.file_name),
+                        base.join(format!("{}.disabled", file.file_name)),
+                    ]
+                })
+                .filter(|path| path.is_file());
+                let candidate = candidates
+                    .next()
+                    .with_context(|| format!("Missing installed {}", file.file_name))?;
+                assert!(
+                    candidates.next().is_none(),
+                    "Duplicate installed {}",
+                    file.file_name
+                );
+                validate_flame_file(file, &candidate, Some(&cancelled))?;
+            }
+            Ok(())
+        };
+        let temporary = tempfile::tempdir()?;
+        let store = Store::new(temporary.path().join("launcher"))?;
+        let manual = BTreeMap::new();
+        let progress = TaskProgress::noop();
+        let reported = RefCell::new(Vec::new());
+        let callback = |done, total| reported.borrow_mut().push((done, total));
+        let fetch =
+            |file: &FlameResolvedFile, stage: &Path, step: &TaskStepHandle, cancel: &AtomicBool| {
+                download_file_for_job(file, stage, cancel, Some(step))
+            };
+        let installed = store.install_flame_pack_with_progress(
+            initial_pack,
+            &initial_files,
+            FlameInstallOptions {
+                name: None,
+                group: "",
+                icon: "default",
+                managed: Some(FlameOrigin {
+                    project_id,
+                    version_id: initial.file_id,
+                }),
+                enabled_optional: &[],
+                manual_files: &manual,
+                skipped_blocked: &[],
+                allow_untrusted: false,
+                cancelled: Some(&cancelled),
+                on_progress: Some(&callback),
+            },
+            Some(&progress),
+            fetch,
+        )?;
+        let managed = installed
+            .managed_pack()?
+            .context("Missing managed CurseForge origin")?;
+        assert_eq!(managed.project_id, project_id.to_string());
+        assert_eq!(managed.version_id, initial.file_id.to_string());
+        assert_eq!(installed.version, initial_mc);
+        verify_installed(&installed, &initial_files)?;
+        assert_eq!(
+            *reported.borrow(),
+            (0..=initial_files.len())
+                .map(|done| (done, initial_files.len()))
+                .collect::<Vec<_>>()
+        );
+
+        let game = installed.game_dir();
+        let save = game.join("saves/parity-fixture");
+        fs::create_dir_all(&save)?;
+        fs::write(save.join("level.dat"), b"preserved test world")?;
+        let extra = game.join("config/parity-extra.txt");
+        fs::create_dir_all(extra.parent().unwrap())?;
+        fs::write(&extra, b"preserved user configuration")?;
+        reported.borrow_mut().clear();
+        let updated = store.update_flame_pack_with_progress(
+            &installed,
+            updated_pack,
+            &updated_files,
+            FlameUpdateOptions {
+                managed: Some(FlameOrigin {
+                    project_id,
+                    version_id: next.file_id,
+                }),
+                enabled_optional: &[],
+                manual_files: &manual,
+                skipped_blocked: &[],
+                allow_untrusted: false,
+                keep_saves: true,
+                cancelled: Some(&cancelled),
+                on_progress: Some(&callback),
+            },
+            Some(&TaskProgress::noop()),
+            fetch,
+        )?;
+        assert_eq!(updated.id, installed.id);
+        assert_eq!(updated.version, updated_mc);
+        let managed = updated
+            .managed_pack()?
+            .context("Missing updated CurseForge origin")?;
+        assert_eq!(managed.project_id, project_id.to_string());
+        assert_eq!(managed.version_id, next.file_id.to_string());
+        assert_eq!(fs::read(save.join("level.dat"))?, b"preserved test world");
+        assert_eq!(fs::read(extra)?, b"preserved user configuration");
+        verify_installed(&updated, &updated_files)?;
+        assert_eq!(
+            *reported.borrow(),
+            (0..=updated_files.len())
+                .map(|done| (done, updated_files.len()))
+                .collect::<Vec<_>>()
+        );
+        println!(
+            "Verified {} ({}) -> {} ({}), {} -> {} public file checksums",
+            initial.file_name,
+            initial.file_id,
+            next.file_name,
+            next.file_id,
+            initial_files.len(),
+            updated_files.len()
+        );
+        Ok(())
+    }
 
     #[test]
     fn preserves_file_ids_defaults_and_original_manifest_in_staging() -> Result<()> {
@@ -2444,6 +2623,8 @@ mod tests {
         let f1 = resolved_file(1, "1.jar", Some(&format!("http://{addr}/1.jar")), bytes_1);
         let f2 = resolved_file(2, "2.jar", Some(&format!("http://{addr}/2.jar")), bytes_2);
         let prog_a = TaskProgress::noop();
+        let reported = std::cell::RefCell::new(Vec::new());
+        let report = |done, total| reported.borrow_mut().push((done, total));
         let installed = store.install_flame_pack_with_progress(
             PreparedFlamePack::open(pack_archive(&m1, &[])?)?,
             &[f1, f2],
@@ -2457,11 +2638,12 @@ mod tests {
                 skipped_blocked: &[],
                 allow_untrusted: false,
                 cancelled: Some(prog_a.cancelled_flag()),
-                on_progress: None,
+                on_progress: Some(&report),
             },
             Some(&prog_a),
             fetch_http,
         )?;
+        assert_eq!(reported.into_inner(), [(0, 2), (1, 2), (2, 2)]);
         let snap_a = prog_a.snapshot();
         assert!(snap_a.is_multi_step);
         assert_eq!(snap_a.details, "2 out of 2 complete");

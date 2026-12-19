@@ -60,6 +60,11 @@ pub(super) fn run(vm_library: &Path, options: &[OsString], args: &[OsString]) ->
     let vm = start_vm(vm_library, options)?;
     {
         let mut env = vm.attach_current_thread()?;
+        if !crate::minecraft::profiler::wait_in_embedded_host(options)? {
+            drop(env);
+            unsafe { vm.destroy()? };
+            return Ok(());
+        }
         install_online_fixes(&mut env, options);
         let no_applet = options.iter().any(|option| option == "-Dprismrust.legacy.noapplet=true");
         let started = (|| {
@@ -115,6 +120,11 @@ pub(super) fn run_main(vm_library: &Path, options: &[OsString], args: &[OsString
     let vm = start_vm(vm_library, options)?;
     {
         let mut env = vm.attach_current_thread()?;
+        if !crate::minecraft::profiler::wait_in_embedded_host(options)? {
+            drop(env);
+            unsafe { vm.destroy()? };
+            return Ok(());
+        }
         install_online_fixes(&mut env, options);
         let result = invoke_main(&mut env, &class.to_string_lossy().replace('.', "/"), args);
         report_exception(&mut env);
