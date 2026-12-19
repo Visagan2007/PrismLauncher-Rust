@@ -153,13 +153,14 @@ impl Store {
                 None
             })
             .unwrap_or_default();
-        let trash = self.trash_dir()?;
+        let scoped = self.for_instance(instance)?;
+        let trash = scoped.trash_dir()?;
         let slot = Builder::new().prefix("deleted-").tempdir_in(&trash)?;
         let mut deletion = Deletion {
             id: instance.id.clone(),
             group: self.read_groups()?.group_for(&instance.id),
             removed_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-            native: native && mode == DeleteMode::Trash,
+            native: native && mode == DeleteMode::Trash && plain_copy_entry(&source.symlink_metadata()?),
             native_id: None,
             shortcuts: Vec::new(),
         };
@@ -193,7 +194,7 @@ impl Store {
                 }
             }
         } else if mode == DeleteMode::Permanent {
-            fs::remove_dir_all(&stored).context("Permanently delete the instance files")?;
+            remove_instance_path(&stored).context("Permanently delete the instance files")?;
         }
 
         for shortcut in shortcuts {
@@ -223,43 +224,46 @@ impl Store {
 
     pub(crate) fn restore_last_deleted(&self) -> Result<RestoredInstance> {
         let _lock = self.lock()?;
-        let trash = self.trash_dir()?;
         let mut history = Vec::new();
-        for entry in sorted_entries(&trash)? {
-            let slot = entry.path();
-            if !entry.file_type()?.is_dir() || !is_directory(&slot) {
+        for root in self.available_roots() {
+            let trash = root.join(TRASH);
+            if !is_directory(&trash) {
                 continue;
             }
-            let Ok(Some(data)) = read_optional(&slot.join(RECORD)) else {
-                continue;
-            };
-            let Ok(record) = serde_json::from_str::<Deletion>(&data) else {
-                continue;
-            };
-            if is_instance_id(&record.id) {
-                history.push((record, slot));
+            for entry in sorted_entries(&trash)? {
+                let slot = entry.path();
+                if !entry.file_type()?.is_dir() || !is_directory(&slot) {
+                    continue;
+                }
+                let Ok(Some(data)) = read_optional(&slot.join(RECORD)) else {
+                    continue;
+                };
+                let Ok(record) = serde_json::from_str::<Deletion>(&data) else {
+                    continue;
+                };
+                if is_instance_id(&record.id) {
+                    history.push((record, slot, root.clone()));
+                }
             }
         }
-        history.sort_unstable_by_key(|(record, _)| std::cmp::Reverse(record.removed_at));
-        for (deletion, slot) in history {
+        history.sort_unstable_by_key(|(record, _, _)| std::cmp::Reverse(record.removed_at));
+        for (deletion, slot, root) in history {
+            let scoped = self.for_location(&root)?;
             let stored = deletion.stored_instance(&slot);
-            if !is_directory(&stored) {
+            if stored.symlink_metadata().is_err() {
                 if !deletion.native || !restore_recycled(&stored, deletion.native_id.as_ref())? {
                     continue;
                 }
                 ensure!(
-                    is_directory(&stored),
+                    stored.symlink_metadata().is_ok(),
                     "Could not restore {}",
                     stored.display()
                 );
             }
-            let destination = self.instances.join(&deletion.id);
-            let id = match fs::symlink_metadata(&destination) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => deletion.id,
-                Err(error) => return Err(error.into()),
-                Ok(_) => next_id(&self.instances, &deletion.id)?,
+            let id = if self.id_available(&deletion.id)? { deletion.id } else {
+                self.next_instance_id(&deletion.id)?
             };
-            let instance = self.commit_at(&stored, id, &deletion.group)?;
+            let instance = scoped.commit_at(&stored, id, &deletion.group)?;
             let mut shortcut_errors = Vec::new();
             for removed in deletion.shortcuts {
                 let path = &removed.shortcut.path;
@@ -279,6 +283,19 @@ impl Store {
         }
         bail!(EMPTY_HISTORY)
     }
+}
+
+fn remove_instance_path(path: &Path) -> Result<()> {
+    let meta = path.symlink_metadata()?;
+    if super::plain_copy_entry(&meta) {
+        fs::remove_dir_all(path)?;
+    } else {
+        #[cfg(windows)]
+        fs::remove_dir(path)?;
+        #[cfg(unix)]
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 fn fingerprint_shortcut(path: &Path) -> Result<[u8; 32]> {

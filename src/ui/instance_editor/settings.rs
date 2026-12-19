@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -10,13 +11,12 @@ use super::widgets::{
 };
 use super::{
     Dialog, EditPage, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState, MessageButton,
-    SettingPage, show_embedded_message_modal_with_enabled, spawn_request,
+    SettingPage, show_embedded_message_modal_with_enabled,
 };
 use crate::instances::Instance;
 use crate::instances::config_overrides::{
     InstanceAllSettings, MOD_LOADER_OPTIONS, instance_default_loaders, instance_world_folders,
 };
-use crate::minecraft;
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -208,24 +208,7 @@ impl Launcher {
         width: f32,
         height: f32,
     ) {
-        // Ensure Quick Play check runs for Auto-join singleplayer world radio
-        let request = self
-            .world_join_support
-            .entry(instance.version.clone())
-            .or_default();
-        if matches!(request, super::Request::Idle) && !ui.is_sizing_pass() {
-            let (root, version) = (self.store.root.clone(), instance.version.clone());
-            *request = spawn_request(ui.ctx(), &self.tx, move |id| {
-                let result = minecraft::supports_world_join(&root, &version);
-                super::Event::WorldJoinSupport(version, id, result)
-            });
-        }
-        let supports_quick_play = self
-            .world_join_support
-            .get(&instance.version)
-            .and_then(|req| req.ready())
-            .copied()
-            .unwrap_or(false);
+        let (supports_quick_play, _) = self.world_join_capability(ui, instance);
 
         let prefs_snapshot = self
             .settings_backup
@@ -350,7 +333,7 @@ impl Launcher {
                                 }
                                 ui.add_space(2.0);
                                 ui.horizontal(|ui| {
-                                    ui.label("Window Size:");
+                                    ui.label(tr("Window Size:"));
                                     c |= settings_spinbox(
                                         ui,
                                         &mut state.draft.win_width,
@@ -361,7 +344,7 @@ impl Launcher {
                                             ..Default::default()
                                         },
                                     );
-                                    ui.label("x");
+                                    ui.label(tr("x"));
                                     c |= settings_spinbox(
                                         ui,
                                         &mut state.draft.win_height,
@@ -372,7 +355,7 @@ impl Launcher {
                                             ..Default::default()
                                         },
                                     );
-                                    ui.label("pixels");
+                                    ui.label(tr("pixels"));
                                 });
                                 ui.add_space(2.0);
                                 c |= prism_checkbox(
@@ -440,9 +423,9 @@ impl Launcher {
                             "Global Data Packs",
                             &mut state.draft.global_datapacks_enabled,
                             |ui| {
-                                ui.label("Allows installing data packs across all worlds if an applicable mod is installed.\nIt is most likely you will need to change the path - please refer to the mod's website.");
+                                ui.label(tr("Allows installing data packs across all worlds if an applicable mod is installed.\nIt is most likely you will need to change the path - please refer to the mod's website."));
                                 ui.add_space(4.0);
-                                ui.label("Folder Path");
+                                ui.label(tr("Folder Path"));
                                 let mut edited = false;
                                 let mut browsed = false;
                                 ui.horizontal(|ui| {
@@ -452,11 +435,11 @@ impl Launcher {
                                         .add_sized(
                                             [field_w, 22.0],
                                             egui::TextEdit::singleline(&mut state.draft.global_datapacks_path)
-                                                .hint_text("datapacks"),
+                                                .hint_text(tr("datapacks")),
                                         )
                                         .changed();
                                     if ui
-                                        .add_sized([btn_w, 22.0], egui::Button::new("Browse"))
+                                        .add_sized([btn_w, 22.0], egui::Button::new(tr("Browse")))
                                         .clicked()
                                         && let Some(picked) = rfd::FileDialog::new()
                                             .set_title("Select Global Data Packs Folder")
@@ -538,7 +521,7 @@ impl Launcher {
                                     })
                                     .unwrap_or("No account selected");
                                 ui.horizontal(|ui| {
-                                    ui.label("Account:");
+                                    ui.label(tr("Account:"));
                                     egui::ComboBox::from_id_salt("inst_account_combo")
                                         .selected_text(current_label)
                                         .width(200.0)
@@ -736,7 +719,7 @@ impl Launcher {
                                 let mut deb = false;
                                 let mut test_clicked = false;
                                 let mut detect_clicked = false;
-                                ui.label("Java Executable");
+                                ui.label(tr("Java Executable"));
                                 let mut path = state.draft.java.java_path.clone().unwrap_or_default();
                                 if ui
                                     .add(egui::TextEdit::singleline(&mut path).desired_width(ui.available_width()))
@@ -750,13 +733,13 @@ impl Launcher {
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .add(egui::Button::new("Detect").min_size(vec2(75.0, 22.0)))
+                                        .add(egui::Button::new(tr("Detect")).min_size(vec2(75.0, 22.0)))
                                         .clicked()
                                     {
                                         detect_clicked = true;
                                     }
                                     if ui
-                                        .add(egui::Button::new("Browse").min_size(vec2(75.0, 22.0)))
+                                        .add(egui::Button::new(tr("Browse")).min_size(vec2(75.0, 22.0)))
                                         .clicked()
                                         && let Some(picked) = rfd::FileDialog::new()
                                             .set_title("Find Java executable")
@@ -782,20 +765,20 @@ impl Launcher {
                                     if ui
                                         .add_enabled(
                                             state.java_test_request.is_none(),
-                                            egui::Button::new("Test Settings").min_size(vec2(105.0, 22.0)),
+                                            egui::Button::new(tr("Test Settings")).min_size(vec2(105.0, 22.0)),
                                         )
                                         .clicked()
                                     {
                                         test_clicked = true;
                                     }
-                                    if crate::managed_java::platform_name().is_some() && ui.button("Open Java Downloader").clicked() {
+                                    if ui.button(tr("Open Java Downloader")).clicked() {
                                         open_java_downloader = true;
                                     }
                                 });
                                 if state.java_test_request.is_some() {
                                     ui.horizontal(|ui| {
                                         ui.spinner();
-                                        ui.label("Testing Java...");
+                                        ui.label(tr("Testing Java..."));
                                     });
                                 } else if let Some((ok, msg)) = &state.java_test_result {
                                     let col = if *ok {
@@ -829,7 +812,7 @@ impl Launcher {
                                 let mut max = state.draft.java.max_mb.unwrap_or(4096).clamp(8, 1_048_576);
                                 let label_w = 175.0_f32;
                                 ui.horizontal(|ui| {
-                                    ui.add_sized([label_w, 22.0], egui::Label::new("Minimum Memory Usage:"));
+                                    ui.add_sized([label_w, 22.0], egui::Label::new(tr("Minimum Memory Usage:")));
                                     if settings_spinbox(
                                         ui,
                                         &mut min,
@@ -847,10 +830,10 @@ impl Launcher {
                                         state.java_test_result = None;
                                         c = true;
                                     }
-                                    ui.label("(-Xms)");
+                                    ui.label(tr("(-Xms)"));
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.add_sized([label_w, 22.0], egui::Label::new("Maximum Memory Usage:"));
+                                    ui.add_sized([label_w, 22.0], egui::Label::new(tr("Maximum Memory Usage:")));
                                     if settings_spinbox(
                                         ui,
                                         &mut max,
@@ -868,7 +851,7 @@ impl Launcher {
                                         state.java_test_result = None;
                                         c = true;
                                     }
-                                    ui.label("(-Xmx)");
+                                    ui.label(tr("(-Xmx)"));
                                 });
                                 ui.add_space(4.0);
                                 c |= prism_checkbox(
@@ -945,7 +928,7 @@ impl Launcher {
                                     &mut state.draft.online_fixes,
                                     "Enable online fixes (experimental)",
                                 )
-                                .on_hover_text("Emulates usages of old online services which are no longer operating.\nCurrent fixes include: skin and online mode support.")
+                                .on_hover_text(tr("Emulates usages of old online services which are no longer operating.\nCurrent fixes include: skin and online mode support."))
                                 .changed()
                             },
                         );
@@ -986,7 +969,7 @@ impl Launcher {
                                                 deb = true;
                                             }
                                             if ui
-                                                .add_sized([btn_w, 22.0], egui::Button::new("Browse"))
+                                                .add_sized([btn_w, 22.0], egui::Button::new(tr("Browse")))
                                                 .clicked()
                                                 && let Some(picked) = rfd::FileDialog::new().pick_file()
                                             {
@@ -1058,14 +1041,14 @@ impl Launcher {
                                                 &mut state.draft.use_discrete_gpu,
                                                 "Use discrete GPU",
                                             )
-                                            .on_hover_text("Use the discrete GPU instead of the primary GPU.")
+                                            .on_hover_text(tr("Use the discrete GPU instead of the primary GPU."))
                                             .changed()
                                         })
                                         .inner;
                                     let zink = ui
                                         .add_enabled_ui(!state.draft.use_discrete_gpu, |ui| {
                                             prism_checkbox(ui, &mut state.draft.use_zink, "Use Zink")
-                                                .on_hover_text("Use Zink, a Mesa OpenGL driver that implements OpenGL on top of Vulkan.")
+                                                .on_hover_text(tr("Use Zink, a Mesa OpenGL driver that implements OpenGL on top of Vulkan."))
                                                 .changed()
                                         })
                                         .inner;
@@ -1120,7 +1103,7 @@ impl Launcher {
                                 runs before the instance launches and post-exit command runs after it exits.",
                             );
                             ui.add_space(4.0);
-                            ui.label("All will be run in the launcher's working folder with extra environment variables:");
+                            ui.label(tr("All will be run in the launcher's working folder with extra environment variables:"));
                             for (var, desc) in [
                                 ("$INST_NAME", "Name of the instance"),
                                 ("$INST_ID", "ID of the instance (its folder name)"),
@@ -1132,7 +1115,7 @@ impl Launcher {
                                     "command-line parameters used for launch (warning: will not work correctly if arguments contain spaces)",
                                 ),
                             ] {
-                                ui.label(format!("  - {var} - {desc}"));
+                                ui.label(format!("  - {var} - {}", tr(desc)));
                             }
                         });
                 }
@@ -1151,7 +1134,7 @@ impl Launcher {
                     ui.add_enabled_ui(state.draft.override_env, |ui| {
                         ui.horizontal(|ui| {
                             let btn_size = vec2(74.0, 22.0);
-                            if ui.add(egui::Button::new("Add").min_size(btn_size)).clicked() {
+                            if ui.add(egui::Button::new(tr("Add")).min_size(btn_size)).clicked() {
                                 state.draft.env_vars.push(("ENV_VAR".into(), "value".into()));
                                 state.env_selected = Some(state.draft.env_vars.len() - 1);
                                 immediate_save = true;
@@ -1160,7 +1143,7 @@ impl Launcher {
                                 .env_selected
                                 .is_some_and(|i| i < state.draft.env_vars.len());
                             if ui
-                                .add_enabled(can_remove, egui::Button::new("Remove").min_size(btn_size))
+                                .add_enabled(can_remove, egui::Button::new(tr("Remove")).min_size(btn_size))
                                 .clicked()
                                 && let Some(idx) = state.env_selected.take()
                                 && idx < state.draft.env_vars.len()
@@ -1172,7 +1155,7 @@ impl Launcher {
                                 if ui
                                     .add_enabled(
                                         !state.draft.env_vars.is_empty(),
-                                        egui::Button::new("Clear").min_size(btn_size),
+                                        egui::Button::new(tr("Clear")).min_size(btn_size),
                                     )
                                     .clicked()
                                 {
@@ -1330,12 +1313,12 @@ impl Launcher {
                     ui.disable();
                 }
                 ui.set_width(530.0);
-                ui.heading("Select a Java version");
+                ui.heading(tr("Select a Java version"));
                 ui.separator();
                 let mut selected = None;
                 match &self.java_discovery {
                     super::JavaDiscovery::Finished(Ok(runtimes)) if runtimes.is_empty() => {
-                        ui.label("No Java installations were detected on this system.");
+                        ui.label(tr("No Java installations were detected on this system."));
                     }
                     super::JavaDiscovery::Finished(Ok(runtimes)) => {
                         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
@@ -1352,10 +1335,10 @@ impl Launcher {
                     }
                     _ => {
                         ui.spinner();
-                        ui.label("Detecting Java installations…");
+                        ui.label(tr("Detecting Java installations…"));
                     }
                 }
-                let cancel = super::widgets::dialog_buttons(ui, |ui| ui.button("Cancel").clicked());
+                let cancel = super::widgets::dialog_buttons(ui, |ui| ui.button(tr("Cancel")).clicked());
                 (selected, cancel)
             });
             if let Some(runtime) = modal.inner.0 {

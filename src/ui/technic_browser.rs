@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use crate::ui::localization::{tr, tr_args};
 use std::time::Instant;
 
 use reqwest::Url;
@@ -188,10 +188,10 @@ impl TechnicBrowser {
                     Request::Idle | Request::Loading(_) => {}
                     Request::Failed(error) => {
                         ui.colored_label(ui.visuals().error_fg_color, error);
-                        retry_search = ui.button("Retry").clicked();
+                        retry_search = ui.button(tr("Retry")).clicked();
                     }
                     Request::Ready(packs) if packs.is_empty() => {
-                        ui.label("No modpacks found.");
+                        ui.label(tr("No modpacks found."));
                     }
                     Request::Ready(packs) => {
                         show_pack_rows(
@@ -323,7 +323,6 @@ impl TechnicBrowser {
                 spawn_request(ctx, tx, move |id| {
                     let result = TechnicClient::new()
                         .and_then(|client| client.image(&url))
-                        .and_then(decode_artwork)
                         .map(|rgba| (slug, rgba));
                     Event::TechnicBrowser(TechnicBrowserEvent::Artwork(url, id, result))
                 })
@@ -340,56 +339,59 @@ fn show_pack_rows(
     picked: &mut Option<String>,
     artwork: &mut Vec<(String, Url)>,
 ) {
-    for (row_idx, pack) in packs.iter().enumerate() {
-        let selected = current_selection.is_some_and(|selected| selected.slug == pack.slug);
-        let logo = pack.logo.as_ref().or_else(|| {
-            current_selection
+    super::browser_ui::show_project_rows(ui, packs.len(), |ui, rows| {
+        for row_idx in rows {
+            let pack = &packs[row_idx];
+            let selected = current_selection.is_some_and(|selected| selected.slug == pack.slug);
+            let logo = pack.logo.as_ref().or_else(|| {
+                current_selection
+                    .filter(|choice| choice.slug == pack.slug)
+                    .and_then(|choice| choice.details.ready())
+                    .and_then(|details| details.logo.as_ref())
+            });
+            let icon = logo
+                .and_then(|url| icons.peek(url))
+                .and_then(Request::ready)
+                .map(|cached| &cached.texture);
+            let desc = current_selection
                 .filter(|choice| choice.slug == pack.slug)
                 .and_then(|choice| choice.details.ready())
-                .and_then(|details| details.logo.as_ref())
-        });
-        let icon = logo
-            .and_then(|url| icons.peek(url))
-            .and_then(Request::ready)
-            .map(|cached| &cached.texture);
-        let desc = current_selection
-            .filter(|choice| choice.slug == pack.slug)
-            .and_then(|choice| choice.details.ready())
-            .map(|details| details.description.as_str())
-            .unwrap_or("");
-        let item = super::ProjectItem::new(
-            &pack.name,
-            desc,
-            icon,
-            egui::vec2(48.0, 48.0),
-            selected,
-        )
-        .with_alternate_row(row_idx % 2 == 1)
-        .with_sharp_selection(true);
-        let row = item.show(ui);
-        if row.clicked() && !selected {
-            *picked = Some(pack.slug.clone());
-        }
-        if ui.is_rect_visible(row.rect)
-            && let Some(url) = logo
-        {
-            if !icons.contains_key(url) {
-                artwork.push((pack.slug.clone(), url.clone()));
-            } else {
-                let _ = icons.get(url);
+                .map(|details| details.description.as_str())
+                .unwrap_or("");
+            let item = super::ProjectItem::new(
+                &pack.name,
+                desc,
+                icon,
+                egui::vec2(48.0, 48.0),
+                selected,
+            )
+            .with_alternate_row(row_idx % 2 == 1)
+            .with_sharp_selection(true);
+            let row = item.show(ui);
+            if row.clicked() && !selected {
+                *picked = Some(pack.slug.clone());
+            }
+            if ui.is_rect_visible(row.rect)
+                && let Some(url) = logo
+            {
+                if !icons.contains_key(url) {
+                    artwork.push((pack.slug.clone(), url.clone()));
+                } else {
+                    let _ = icons.get(url);
+                }
             }
         }
-    }
+    });
 }
 
 fn show_details(ui: &mut Ui, request: &Request<TechnicPackDetails>) -> bool {
     match request {
         Request::Failed(error) => {
             ui.colored_label(ui.visuals().error_fg_color, error);
-            ui.button("Retry details").clicked()
+            ui.button(tr("Retry details")).clicked()
         }
         Request::Loading(_) => {
-            ui.spinner().on_hover_text("Loading pack details…");
+            ui.spinner().on_hover_text(tr("Loading pack details…"));
             false
         }
         Request::Ready(details) => {
@@ -399,7 +401,7 @@ fn show_details(ui: &mut Ui, request: &Request<TechnicPackDetails>) -> bool {
                 ui.strong(&details.name);
             }
             if !details.author.is_empty() {
-                ui.label(format!("by {}", details.author));
+                ui.label(tr_args("by %1", &[&details.author]));
             }
             if !details.description.is_empty() {
                 ui.separator();
@@ -427,17 +429,17 @@ fn show_versions(ui: &mut Ui, selected: &mut Selection) -> bool {
     match &selected.versions {
         Request::Failed(error) => {
             ui.colored_label(ui.visuals().error_fg_color, error);
-            ui.button("Retry versions").clicked()
+            ui.button(tr("Retry versions")).clicked()
         }
         Request::Idle | Request::Loading(_) => {
             if !details.current_version.is_empty() {
                 ui.label(&details.current_version);
             }
-            ui.spinner().on_hover_text("Loading Solder versions…");
+            ui.spinner().on_hover_text(tr("Loading Solder versions…"));
             false
         }
         Request::Ready(versions) if versions.builds.is_empty() => {
-            ui.label("No versions are available.");
+            ui.label(tr("No versions are available."));
             false
         }
         Request::Ready(versions) => {
@@ -459,16 +461,6 @@ fn show_versions(ui: &mut Ui, selected: &mut Selection) -> bool {
             false
         }
     }
-}
-
-fn decode_artwork(bytes: Vec<u8>) -> Result<image::RgbaImage> {
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
-    Ok(image::imageops::thumbnail(&reader.decode()?, 128, 128))
 }
 
 #[cfg(test)]

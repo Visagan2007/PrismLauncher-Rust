@@ -1,13 +1,18 @@
 pub(in crate::ui) mod custom;
 pub(in crate::ui) mod rainbow;
+pub(in crate::ui) mod stylesheet;
+mod native;
+#[cfg(target_os = "macos")]
+pub(in crate::ui) use native::sync_titlebars;
 
 use std::path::Path;
 
-use eframe::egui::{self, Color32, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Stroke};
 
 use crate::minecraft::LogLevel;
 
 use self::custom::CustomThemeEntry;
+use self::stylesheet::{StyleSheet, WidgetAncestor, WidgetState, WidgetStyle};
 
 pub(in crate::ui) const LOG_LEVEL_COUNT: usize = 9;
 
@@ -89,6 +94,8 @@ pub(in crate::ui) struct ResolvedTheme {
     pub(in crate::ui) disabled: PaletteRoles,
     pub(in crate::ui) mid: Color32,
     pub(in crate::ui) log_colors: LogColors,
+    pub(in crate::ui) widget_style: String,
+    sheet: Option<std::sync::Arc<StyleSheet>>,
 }
 
 pub(in crate::ui) fn fade_inactive(roles: &PaletteRoles, bias: f64, fade_color: Color32) -> PaletteRoles {
@@ -138,6 +145,8 @@ fn build_with_bevels(spec: ThemeBuildSpec<'_>) -> ResolvedTheme {
         disabled: spec.disabled,
         mid,
         log_colors: spec.log_colors,
+        widget_style: if matches!(spec.id, "dark" | "bright") { "fusion" } else { spec.id }.to_owned(),
+        sheet: None,
     }
 }
 
@@ -278,6 +287,8 @@ impl ResolvedTheme {
             disabled,
             mid,
             log_colors,
+            widget_style: "fusion".into(),
+            sheet: None,
         }
     }
 
@@ -405,12 +416,14 @@ impl ResolvedTheme {
             disabled,
             mid: Color32::from_rgb(160, 160, 160),
             log_colors,
+            widget_style: "windows".into(),
+            sheet: None,
         }
     }
 
     pub(in crate::ui) fn system(os_dark: bool) -> Self {
         #[cfg(target_os = "windows")]
-        let mut theme = Self::windows11(os_dark);
+        let mut theme = native::windows_system(os_dark);
 
         #[cfg(target_os = "macos")]
         let mut theme = {
@@ -469,7 +482,10 @@ impl ResolvedTheme {
             })
         };
 
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        let mut theme = if native::kde_desktop() { Self::breeze(os_dark) } else { Self::fusion(os_dark) };
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let mut theme = Self::fusion(os_dark);
 
         theme.id = "system".to_owned();
@@ -477,16 +493,54 @@ impl ResolvedTheme {
         theme
     }
 
+    #[cfg(target_os = "linux")]
+    fn breeze(os_dark: bool) -> Self {
+        let mut result = Self::fusion(os_dark);
+        result.id = "breeze".into();
+        result.name = "Breeze".into();
+        result.widget_style = "breeze".into();
+        if let Some(colors) = native::kde_colors() {
+            result.active = colors;
+            result.color_scheme = if rainbow::luma(result.active.window) < 0.5 { ThemeColorScheme::Dark } else { ThemeColorScheme::Light };
+            result.disabled = fade_inactive(&result.active, 0.55, result.active.window);
+            result.log_colors = rainbow::default_log_colors(result.active.base, result.active.text);
+        }
+        result
+    }
+
     pub(in crate::ui) fn from_custom(entry: &CustomThemeEntry) -> Self {
-        let disabled = fade_inactive(&entry.active, entry.fade_amount, entry.fade_color);
-        build_with_bevels(ThemeBuildSpec {
+        let mut disabled = fade_inactive(&entry.active, entry.fade_amount, entry.fade_color);
+        let disabled_style = entry.sheet.style(&["QWidget", "QLabel"], None, WidgetState::DISABLED);
+        if let Some(color) = disabled_style.foreground {
+            disabled.window_text = color;
+            disabled.text = color;
+        }
+        let button_disabled = entry.sheet.style(&["QWidget", "QAbstractButton", "QPushButton"], None, WidgetState::DISABLED);
+        if let Some(color) = button_disabled.foreground { disabled.button_text = color; }
+        if let Some(color) = button_disabled.background { disabled.button = color; }
+        let mut theme = build_with_bevels(ThemeBuildSpec {
             id: &entry.id,
             name: &entry.name,
             color_scheme: entry.color_scheme,
             active: entry.active.clone(),
             disabled,
             log_colors: entry.log_colors.clone(),
-        })
+        });
+        theme.widget_style = entry.widget_style.clone();
+        theme.sheet = Some(std::sync::Arc::new(entry.sheet.clone()));
+        theme
+    }
+
+    pub(in crate::ui) fn widget(&self, classes: &[&str], subcontrol: Option<&str>, state: WidgetState) -> WidgetStyle {
+        self.sheet.as_ref().map_or_else(WidgetStyle::default, |sheet| sheet.style(classes, subcontrol, state))
+    }
+
+    pub(in crate::ui) fn scoped_widget(&self, classes: &[&str], ancestors: &[WidgetAncestor], subcontrol: Option<&str>, name: Option<&str>, state: WidgetState) -> WidgetStyle {
+        self.sheet.as_ref().map_or_else(WidgetStyle::default, |sheet| sheet.scoped_style(classes, ancestors, subcontrol, name, state))
+    }
+
+    pub(in crate::ui) fn button_style(&self, state: WidgetState) -> WidgetStyle {
+        self.widget(&["QWidget", "QAbstractButton", "QPushButton"], None, state)
     }
 
     pub(in crate::ui) fn base_colors(&self) -> (Color32, Color32) {
@@ -498,10 +552,13 @@ impl ResolvedTheme {
     }
 
     pub(in crate::ui) fn uses_windows11_controls(&self) -> bool {
-        self.id == "windows11" || (self.id == "system" && cfg!(target_os = "windows"))
+        self.widget_style == "windows11"
     }
 
     pub(in crate::ui) fn hover_fill(&self) -> Color32 {
+        if let Some(fill) = self.widget(&["QAbstractItemView", "QTreeView", "QListView", "QTableView"], Some("item"), WidgetState::HOVER).background {
+            return fill;
+        }
         let amount = if self.color_scheme == ThemeColorScheme::Dark {
             0.14
         } else {
@@ -511,6 +568,7 @@ impl ResolvedTheme {
     }
 
     pub(in crate::ui) fn button_hover_fill(&self) -> Color32 {
+        if let Some(fill) = self.button_style(WidgetState::HOVER).background { return fill; }
         let amount = if self.color_scheme == ThemeColorScheme::Dark {
             0.22
         } else {
@@ -520,6 +578,7 @@ impl ResolvedTheme {
     }
 
     pub(in crate::ui) fn border_color(&self) -> Color32 {
+        if let Some(color) = self.widget(&["QWidget", "QDialog", "QMainWindow"], None, WidgetState::default()).border_color { return color; }
         let amount = if self.color_scheme == ThemeColorScheme::Dark {
             0.16
         } else {
@@ -529,6 +588,7 @@ impl ResolvedTheme {
     }
 
     pub(in crate::ui) fn control_border_color(&self) -> Color32 {
+        if let Some(color) = self.button_style(WidgetState::default()).border_color { return color; }
         let amount = if self.color_scheme == ThemeColorScheme::Dark {
             0.24
         } else {
@@ -553,6 +613,7 @@ impl ResolvedTheme {
     }
 
     pub(in crate::ui) fn table_header_fill(&self) -> Color32 {
+        if let Some(fill) = self.widget(&["QHeaderView"], Some("section"), WidgetState::default()).background { return fill; }
         let amount = if self.color_scheme == ThemeColorScheme::Dark {
             0.04
         } else {
@@ -650,6 +711,33 @@ impl ResolvedTheme {
         visuals.widgets.open.weak_bg_fill = self.active.alternate_base;
         visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, self.active.highlight);
         visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, self.active.text);
+
+        if self.sheet.is_some() {
+            visuals.override_text_color = None;
+            let window = self.widget(&["QWidget", "QMainWindow", "QDialog"], None, WidgetState::default());
+            if let Some(fill) = window.background {
+                visuals.window_fill = fill;
+                visuals.panel_fill = fill;
+            }
+            visuals.window_stroke = window.stroke(visuals.window_stroke);
+            if let Some(radius) = window.radius {
+                visuals.window_corner_radius = CornerRadius::same(radius);
+            }
+            if let Some(text) = window.foreground {
+                visuals.widgets.noninteractive.fg_stroke.color = text;
+            }
+            self.button_style(WidgetState::default()).apply(&mut visuals.widgets.inactive);
+            self.button_style(WidgetState::HOVER).apply(&mut visuals.widgets.hovered);
+            self.button_style(WidgetState::HOVER.with(WidgetState::PRESSED, true)).apply(&mut visuals.widgets.active);
+            self.button_style(WidgetState::OPEN).apply(&mut visuals.widgets.open);
+            let menu = self.widget(&["QWidget", "QMenu"], None, WidgetState::default());
+            if let Some(radius) = menu.radius { visuals.menu_corner_radius = CornerRadius::same(radius); }
+            let input = self.widget(&["QWidget", "QLineEdit", "QTextEdit"], None, WidgetState::default());
+            if let Some(fill) = input.background { visuals.extreme_bg_color = fill; }
+            let selected = self.widget(&["QAbstractItemView", "QTreeView", "QListView", "QTableView"], Some("item"), WidgetState::SELECTED);
+            if let Some(fill) = selected.background { visuals.selection.bg_fill = fill; }
+            if let Some(text) = selected.foreground { visuals.selection.stroke.color = text; }
+        }
     }
 
     pub(in crate::ui) fn store_in_ctx(&self, ctx: &egui::Context) {
@@ -688,7 +776,7 @@ impl Default for ThemeRegistry {
 
 impl ThemeRegistry {
     pub(in crate::ui) fn builtin_descriptors() -> Vec<ThemeDescriptor> {
-        vec![
+        let themes = vec![
             ThemeDescriptor {
                 id: "system".to_owned(),
                 name: "System".to_owned(),
@@ -724,7 +812,22 @@ impl ThemeRegistry {
                 name: "Fusion".to_owned(),
                 tooltip: "The default Qt widget style".to_owned(),
             },
-        ]
+        ];
+        let mut themes: Vec<_> = themes.into_iter().filter(|theme| {
+            match theme.id.as_str() {
+                "windows11" => cfg!(windows) && native::windows_11(),
+                "windowsvista" => cfg!(windows),
+                _ => true,
+            }
+        }).collect();
+        #[cfg(target_os = "macos")]
+        themes.push(ThemeDescriptor { id: "macos".into(), name: "macOS".into(), tooltip: "macOS native widget style".into() });
+        #[cfg(target_os = "linux")]
+        if native::kde_desktop() {
+            themes.push(ThemeDescriptor { id: "breeze".into(), name: "Breeze".into(), tooltip: "KDE desktop palette".into() });
+        }
+        themes.shrink_to_fit();
+        themes
     }
 
     pub(in crate::ui) fn reload(&mut self, themes_dir: Option<&Path>) {
@@ -733,6 +836,7 @@ impl ThemeRegistry {
         self.custom = themes_dir
             .map(|dir| custom::load_custom_themes(dir, &dark.active))
             .unwrap_or_default();
+        self.custom.retain(|entry| !self.descriptors.iter().any(|descriptor| descriptor.id.eq_ignore_ascii_case(&entry.id)));
 
         for entry in &self.custom {
             self.descriptors.push(ThemeDescriptor {
@@ -745,6 +849,14 @@ impl ThemeRegistry {
 
     pub(in crate::ui) fn descriptors(&self) -> &[ThemeDescriptor] {
         &self.descriptors
+    }
+
+    pub(in crate::ui) fn display_name<'a>(&self, descriptor: &'a ThemeDescriptor) -> std::borrow::Cow<'a, str> {
+        if self.custom.iter().any(|entry| entry.id == descriptor.id) {
+            std::borrow::Cow::Borrowed(&descriptor.name)
+        } else {
+            crate::ui::localization::tr(&descriptor.name)
+        }
     }
 
     pub(in crate::ui) fn canonical_id(&self, id_or_name: &str) -> Option<String> {
@@ -772,6 +884,16 @@ impl ThemeRegistry {
             "windowsvista" => ResolvedTheme::windows_vista(),
             "windows" => ResolvedTheme::windows_9x(),
             "fusion" => ResolvedTheme::fusion(os_dark),
+            #[cfg(target_os = "macos")]
+            "macos" => {
+                let mut theme = ResolvedTheme::system(os_dark);
+                theme.id = "macos".into();
+                theme.name = "macOS".into();
+                theme.widget_style = "macos".into();
+                theme
+            }
+            #[cfg(target_os = "linux")]
+            "breeze" => ResolvedTheme::breeze(os_dark),
             custom_id => self
                 .custom
                 .iter()

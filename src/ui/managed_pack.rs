@@ -1,3 +1,4 @@
+use crate::ui::localization::{tr, tr_args};
 use super::modpack_browser::{Request, spawn_request};
 use super::modpack_install::{FlameUpdate, FlameUpdateSource, ModrinthUpdate, ModrinthUpdateSource};
 use super::widgets;
@@ -118,18 +119,18 @@ impl ManagedPackEditor {
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label("Pack Name:");
+                ui.label(tr("Pack Name:"));
                 ui.add(egui::Label::new(RichText::new(pack_name).strong()).truncate());
             });
             if !is_local {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label("Current version:");
+                    ui.label(tr("Current version:"));
                     ui.add(egui::Label::new(&self.pack.version_name).truncate());
                 });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label("Provider information:");
+                    ui.label(tr("Provider information:"));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let link = if is_modrinth
@@ -148,16 +149,16 @@ impl ManagedPackEditor {
                         } else {
                             None
                         };
-                        ui.label("Website:");
+                        ui.label(tr("Website:"));
                         if let Some(link) = link {
                             ui.hyperlink_to(provider_label, link);
                         } else {
                             ui.label(provider_label);
                         }
                         ui.label("|");
-                        ui.label(format!("Pack ID: {}", self.pack.project_id));
+                        ui.label(tr_args("Pack ID: %1", &[&self.pack.project_id]));
                         ui.label("|");
-                        ui.label(format!("Version ID: {}", self.pack.version_id));
+                        ui.label(tr_args("Version ID: %1", &[&self.pack.version_id]));
                     });
                 });
             }
@@ -174,7 +175,7 @@ impl ManagedPackEditor {
             ui.set_width(width);
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(if is_local { "URL:" } else { "Update to version:" });
+            let control_label = ui.label(tr(if is_local { "URL:" } else { "Update to version:" }));
 
             let file_btn_w = 112.0;
             let url_btn_w = if is_local { 0.0 } else { 112.0 };
@@ -188,7 +189,7 @@ impl ManagedPackEditor {
                     egui::TextEdit::singleline(&mut self.url)
                         .hint_text("https://…")
                         .desired_width(control_w),
-                );
+                ).labelled_by(control_label.id);
                 if (edit.lost_focus()
                     || (edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
                     && self.url != self.pack.local_url
@@ -203,7 +204,7 @@ impl ManagedPackEditor {
                 if ui
                     .add_enabled(
                         ready_to_update && !self.url.trim().is_empty(),
-                        egui::Button::new("Update Pack").min_size(vec2(update_btn_w, 24.0)),
+                        egui::Button::new(tr("Update Pack")).min_size(vec2(update_btn_w, 24.0)),
                     )
                     .clicked()
                 {
@@ -232,7 +233,7 @@ impl ManagedPackEditor {
                         ui.add_enabled_ui(false, |ui| {
                             egui::ComboBox::from_id_salt("managed_pack_versions_combo")
                                 .width(control_w)
-                                .selected_text("Fetching versions...")
+                                .selected_text(tr("Fetching versions..."))
                                 .show_ui(ui, |_| {});
                         });
                     }
@@ -240,7 +241,7 @@ impl ManagedPackEditor {
                         ui.add_enabled_ui(false, |ui| {
                             egui::ComboBox::from_id_salt("managed_pack_versions_combo")
                                 .width(control_w)
-                                .selected_text("Failed to load versions")
+                                .selected_text(tr("Failed to load versions"))
                                 .show_ui(ui, |_| {});
                         });
                     }
@@ -248,7 +249,7 @@ impl ManagedPackEditor {
                         ui.add_enabled_ui(false, |ui| {
                             egui::ComboBox::from_id_salt("managed_pack_versions_combo")
                                 .width(control_w)
-                                .selected_text("No versions available")
+                                .selected_text(tr("No versions available"))
                                 .show_ui(ui, |_| {});
                         });
                     }
@@ -289,7 +290,7 @@ impl ManagedPackEditor {
                 if ui
                     .add_enabled(
                         ready_to_update && release_ready,
-                        egui::Button::new("Update Pack").min_size(vec2(update_btn_w, 24.0)),
+                        egui::Button::new(tr("Update Pack")).min_size(vec2(update_btn_w, 24.0)),
                     )
                     .clicked()
                     && let Some(release) = self.versions.ready().and_then(|v| v.get(self.selected))
@@ -316,7 +317,7 @@ impl ManagedPackEditor {
             if ui
                 .add_enabled(
                     ready_to_update,
-                    egui::Button::new("Update From File").min_size(vec2(file_btn_w, 24.0)),
+                    egui::Button::new(tr("Update From File")).min_size(vec2(file_btn_w, 24.0)),
                 )
                 .clicked()
             {
@@ -339,7 +340,7 @@ impl ManagedPackEditor {
                 && ui
                     .add_enabled(
                         ready_to_update,
-                        egui::Button::new("Update From URL").min_size(vec2(url_btn_w, 24.0)),
+                        egui::Button::new(tr("Update From URL")).min_size(vec2(url_btn_w, 24.0)),
                     )
                     .clicked()
             {
@@ -359,7 +360,7 @@ impl ManagedPackEditor {
             ui.add_space(4.0);
             let mut close_draft = false;
             ui.horizontal(|ui| {
-                ui.label("Package URL:");
+                ui.label(tr("Package URL:"));
                 let url_w = (ui.available_width() - 165.0).max(120.0);
                 ui.add(
                     egui::TextEdit::singleline(draft)
@@ -368,7 +369,7 @@ impl ManagedPackEditor {
                 );
                 let parsed = update_url(draft);
                 if ui
-                    .add_enabled(ready_to_update && !draft.trim().is_empty(), egui::Button::new("Continue"))
+                    .add_enabled(ready_to_update && !draft.trim().is_empty(), egui::Button::new(tr("Continue")))
                     .clicked()
                 {
                     if let Some(u) = parsed {
@@ -382,7 +383,7 @@ impl ManagedPackEditor {
                         invalid_url = true;
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr("Cancel")).clicked() {
                     close_draft = true;
                 }
             });
@@ -408,11 +409,11 @@ impl ManagedPackEditor {
                 ui.horizontal_top(|ui| {
                     super::message_box::paint_status_icon(ui, super::MessageBoxIcon::Warning, 24.0);
                     ui.vertical(|ui| {
-                        ui.checkbox(&mut review.keep_saves, "Keep existing saves");
+                        ui.checkbox(&mut review.keep_saves, tr("Keep existing saves"));
                         let missing_index = is_modrinth
                             && !instance.path.join("mrpack/modrinth.index.json").is_file();
                         if missing_index {
-                            ui.label("No index file: we couldn't find a suitable index file for the older version. This may cause some of the files to be duplicated.");
+                            ui.label(tr("No index file: we couldn't find a suitable index file for the older version. This may cause some of the files to be duplicated."));
                             ui.checkbox(
                                 &mut review.allow_missing_index,
                                 "Continue without the previous Modrinth index",
@@ -422,13 +423,13 @@ impl ManagedPackEditor {
                             if ui
                                 .add_enabled(
                                     ready_to_update && (!missing_index || review.allow_missing_index),
-                                    egui::Button::new("Apply Update"),
+                                    egui::Button::new(tr("Apply Update")),
                                 )
                                 .clicked()
                             {
                                 confirm_action = Some(true);
                             }
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(tr("Cancel")).clicked() {
                                 confirm_action = Some(false);
                             }
                         });
@@ -493,14 +494,17 @@ impl ManagedPackEditor {
                             ui.set_width(content_w);
                             ui.set_max_width(content_w);
                             if is_local {
-                                ui.label(format!("This is a local {provider_label} modpack."));
+                                ui.label(tr_args(
+                                    "This is a local modpack.\nThis can be updated either using a file in %1 format or an URL.\nDo not use a different format than the one mentioned as it may break the instance.\nMake sure you also trust the URL.",
+                                    &[provider_label],
+                                ));
                                 return;
                             }
                             match &self.versions {
                                 Request::Idle | Request::Loading(_) => {
                                     ui.horizontal(|ui| {
                                         ui.spinner();
-                                        ui.label("Fetching changelogs…");
+                                        ui.label(tr("Fetching changelogs…"));
                                     });
                                 }
                                 Request::Failed(error) => {
@@ -510,7 +514,7 @@ impl ManagedPackEditor {
                                     );
                                 }
                                 Request::Ready(versions) if versions.is_empty() => {
-                                    ui.label("No changelog available for this version!");
+                                    ui.label(tr("No changelog available for this version!"));
                                 }
                                 Request::Ready(versions) => {
                                     let sel_idx = self.selected.min(versions.len() - 1);
@@ -522,7 +526,7 @@ impl ManagedPackEditor {
                                         {
                                             super::rich_text::render(ui, changelog);
                                         } else {
-                                            ui.label("No changelog available for this version!");
+                                            ui.label(tr("No changelog available for this version!"));
                                         }
                                     } else {
                                         let cur_id = versions[sel_idx].id.clone();
@@ -543,16 +547,16 @@ impl ManagedPackEditor {
                                                 super::rich_text::render(ui, changelog);
                                             }
                                             Request::Ready(_) => {
-                                                ui.label("No changelog available for this version!");
+                                                ui.label(tr("No changelog available for this version!"));
                                             }
                                             Request::Failed(err) => {
-                                                ui.label("Failed to request changelog data for this modpack.")
+                                                ui.label(tr("Failed to request changelog data for this modpack."))
                                                     .on_hover_text(err);
                                             }
                                             _ => {
                                                 ui.horizontal(|ui| {
                                                     ui.spinner();
-                                                    ui.label("Loading changelog…");
+                                                    ui.label(tr("Loading changelog…"));
                                                 });
                                             }
                                         }
@@ -591,7 +595,7 @@ impl ManagedPackEditor {
         if reload_failed {
             ui.add_space(4.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Reload page").clicked() {
+                if ui.button(tr("Reload page")).clicked() {
                     trigger_reload = true;
                 }
             });
@@ -663,7 +667,7 @@ impl Launcher {
             return;
         };
         let playing = self.is_instance_running(instance)
-            || (self.launcher_cancel.is_some() && self.log_instance.as_deref() == Some(&instance.id));
+            || self.is_instance_running(instance);
         let ready = self.modpack_install.is_none() && !playing;
         let result = editor.show_page_1_to_1(
             ui,

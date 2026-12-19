@@ -64,6 +64,7 @@ struct CachedImage {
 pub(crate) struct LruImageCache {
     inner: IconCache<String, CachedImage>,
     bytes: usize,
+    generation: u64,
 }
 
 impl Default for LruImageCache {
@@ -78,6 +79,7 @@ impl LruImageCache {
         Self {
             inner: IconCache::new(capacity),
             bytes: 0,
+            generation: 0,
         }
     }
 
@@ -182,6 +184,13 @@ fn image_cache() -> &'static Mutex<LruImageCache> {
     IMAGE_CACHE.get_or_init(|| Mutex::new(LruImageCache::default()))
 }
 
+pub(super) fn clear_image_cache() {
+    let mut cache = image_cache().lock().unwrap_or_else(|error| error.into_inner());
+    cache.inner = IconCache::new(MAX_RICH_TEXT_IMAGES);
+    cache.bytes = 0;
+    cache.generation = cache.generation.wrapping_add(1);
+}
+
 fn get_or_load_image(ctx: &egui::Context, url: &str, visible: bool) -> ImageStatus {
     let mut cache = image_cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if !visible {
@@ -197,6 +206,7 @@ fn get_or_load_image(ctx: &egui::Context, url: &str, visible: bool) -> ImageStat
     };
 
     cache.insert(url.to_owned(), ImageStatus::Loading);
+    let generation = cache.generation;
     let ctx_worker = ctx.clone();
     let url_owned = url.to_owned();
 
@@ -210,7 +220,7 @@ fn get_or_load_image(ctx: &egui::Context, url: &str, visible: bool) -> ImageStat
                 None => ImageStatus::Failed,
             };
             let mut cache = image_cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if matches!(cache.get(&url_owned), Some(ImageStatus::Loading)) {
+            if cache.generation == generation && matches!(cache.get(&url_owned), Some(ImageStatus::Loading)) {
                 cache.insert(url_owned, status);
             }
             ctx_worker.request_repaint();
@@ -231,32 +241,24 @@ fn fetch_and_decode_image(ctx: &egui::Context, url: &str) -> Option<egui::Textur
 
     let client = crate::system::http::asset_client().ok()?;
 
-    let response = client
+    let request = client
         .get(url)
         .header(
             reqwest::header::ACCEPT,
             "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-        )
-        .send()
-        .ok()?;
-
-    if !response.status().is_success() {
-        return None;
-    }
-
-    let bytes = crate::system::http::read_limited_bytes(response, 16 * 1024 * 1024, None).ok()?;
+        );
     let max_side = ctx.input(|input| input.max_texture_side.min(MAX_IMAGE_SIDE as usize)) as u32;
     if max_side == 0 {
         return None;
     }
 
-    let color_image = decode_raster_image(&bytes, max_side).or_else(|| {
-        if bytes.windows(4).any(|window| window == b"<svg") {
-            rasterize_svg_image(&bytes, max_side)
-        } else {
-            None
-        }
-    })?;
+    use crate::system::http_cache::{self, Family, ARTWORK_MODE};
+    let color_image = http_cache::request(Family::Artwork, request, 16 * 1024 * 1024, ARTWORK_MODE, None,
+        http_cache::success, |bytes| {
+            decode_raster_image(bytes, max_side).or_else(|| {
+                bytes.windows(4).any(|window| window == b"<svg").then(|| rasterize_svg_image(bytes, max_side)).flatten()
+            }).ok_or_else(|| anyhow::anyhow!("Unsupported remote image"))
+        }).ok()?;
     Some(ctx.load_texture(url, color_image, egui::TextureOptions::LINEAR))
 }
 

@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 use tempfile::{NamedTempFile, TempPath};
@@ -1454,11 +1454,10 @@ fn download_mrpack_items_concurrently(
         .zip(staged.iter())
         .map(|((item, _), slot)| (*item, slot))
         .collect();
-    let completed = AtomicUsize::new(0);
     progress.set_multi_step(true);
     progress.set_status("Downloading mods...");
 
-    let run_job = |tx: Option<std::sync::mpsc::Sender<usize>>| -> Result<()> {
+    let run_job = |tx: Option<std::sync::mpsc::Sender<()>>| -> Result<()> {
         let _tx_guard = tx;
         http::run_download_job(
             &slots,
@@ -1476,9 +1475,8 @@ fn download_mrpack_items_concurrently(
                     progress,
                 )?;
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(temp);
-                let done = base_done + completed.fetch_add(1, Ordering::Relaxed) + 1;
                 if let Some(sender) = _tx_guard.as_ref() {
-                    let _ = sender.send(done);
+                    let _ = sender.send(());
                 }
                 Ok(())
             },
@@ -1486,11 +1484,13 @@ fn download_mrpack_items_concurrently(
     };
 
     if let Some(cb) = on_progress {
-        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
         let job_result = std::thread::scope(|scope| {
             let worker = scope.spawn(move || run_job(Some(tx)));
-            for done in rx {
-                cb(done, total_count);
+            // Only this receiving thread assigns sequence numbers. Workers can
+            // finish and enqueue their notifications in either order.
+            for (index, ()) in rx.into_iter().enumerate() {
+                cb(base_done + index + 1, total_count);
             }
             worker
                 .join()

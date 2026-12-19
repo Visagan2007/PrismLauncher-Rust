@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use super::browser_ui::{CachedIcon, IconCache, insert_icon_request};
 use super::modpack_browser::{Request, spawn_request};
 use super::{Arc, AtomicBool, Context, Event, Ordering, Result, Ui, egui, mpsc};
@@ -104,7 +105,7 @@ impl FtbBrowser {
         _height: f32,
     ) {
         ui.add(
-            egui::Label::new("Note: Many recent FTB modpacks are also available from CurseForge!")
+            egui::Label::new(tr("Note: Many recent FTB modpacks are also available from CurseForge!"))
                 .wrap(),
         );
         ui.add_space(4.0);
@@ -134,41 +135,44 @@ impl FtbBrowser {
                     match &self.catalog {
                         Request::Failed(error) => {
                             ui.colored_label(ui.visuals().error_fg_color, error);
-                            refresh = ui.button("Retry").clicked();
+                            refresh = ui.button(tr("Retry")).clicked();
                         }
                         Request::Ready(()) if visible.is_empty() => {
-                            ui.label("No modpacks found.");
+                            ui.label(tr("No modpacks found."));
                         }
                         _ => {}
                     }
-                    for (row_idx, pack) in visible.into_iter().enumerate() {
-                        let icon = self
-                            .icons
-                            .get(&pack.id)
-                            .and_then(Request::ready)
-                            .map(|cached| &cached.texture);
-                        let is_selected = selected.is_some_and(|(id, _)| id == pack.id);
-                        let item = super::ProjectItem::new(
-                            &pack.name,
-                            &pack.synopsis,
-                            icon,
-                            egui::vec2(48.0, 48.0),
-                            is_selected,
-                        )
-                        .with_alternate_row(row_idx % 2 == 1)
-                        .with_sharp_selection(true);
-                        let row = item.show(ui);
-                        if row.clicked() && !is_selected {
-                            selected = pack
-                                .versions
-                                .len()
-                                .checked_sub(1)
-                                .map(|index| (pack.id, index));
+                    super::browser_ui::show_project_rows(ui, visible.len(), |ui, rows| {
+                        for row_idx in rows {
+                            let pack = visible[row_idx];
+                            let icon = self
+                                .icons
+                                .get(&pack.id)
+                                .and_then(Request::ready)
+                                .map(|cached| &cached.texture);
+                            let is_selected = selected.is_some_and(|(id, _)| id == pack.id);
+                            let item = super::ProjectItem::new(
+                                &pack.name,
+                                &pack.synopsis,
+                                icon,
+                                egui::vec2(48.0, 48.0),
+                                is_selected,
+                            )
+                            .with_alternate_row(row_idx % 2 == 1)
+                            .with_sharp_selection(true);
+                            let row = item.show(ui);
+                            if row.clicked() && !is_selected {
+                                selected = pack
+                                    .versions
+                                    .len()
+                                    .checked_sub(1)
+                                    .map(|index| (pack.id, index));
+                            }
+                            if ui.is_rect_visible(row.rect) && !self.icons.contains_key(&pack.id) {
+                                artwork.push(pack.clone());
+                            }
                         }
-                        if ui.is_rect_visible(row.rect) && !self.icons.contains_key(&pack.id) {
-                            artwork.push(pack.clone());
-                        }
-                    }
+                    });
                 },
             );
             super::browser_ui::single_pane_frame(
@@ -196,13 +200,13 @@ impl FtbBrowser {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
             egui::ComboBox::from_id_salt("ftb_sort")
-                .selected_text(self.sort.label())
+                .selected_text(tr(self.sort.label()))
                 .width(bar.sort_w)
                 .truncate()
                 .icon(super::browser_ui::combo_chevron_icon)
                 .show_ui(ui, |ui| {
                     for sort in FtbSort::ALL {
-                        ui.selectable_value(&mut self.sort, sort, sort.label());
+                        ui.selectable_value(&mut self.sort, sort, tr(sort.label()));
                     }
                 });
             super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {

@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -63,8 +64,9 @@ impl UpdaterState {
         exe: &Path,
         version: &str,
     ) -> Result<bool> {
+        let target = installation_target(exe);
         let matches_exe = self.pending_result.as_ref().is_some_and(|result| {
-            is_staging_sibling(exe, &result.old_exe_path)
+            is_staging_sibling(&target, &result.old_exe_path)
                 && result
                     .old_exe_path
                     .extension()
@@ -119,19 +121,69 @@ pub(crate) fn epoch_seconds() -> i64 {
         .as_secs() as i64
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn inside_app_bundle(exe: &Path) -> bool {
-    let mut ancestors = exe.ancestors().skip(1);
-    ancestors.any(|path| {
-        path.file_name().is_some_and(|name| name == "MacOS")
-            && path.parent().is_some_and(|contents| {
-                contents.file_name().is_some_and(|name| name == "Contents")
-                    && contents
-                        .parent()
-                        .and_then(Path::extension)
-                        .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
-            })
-    })
+    super::bundle_update::bundle_root(exe).is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum UpdateArtifact {
+    Executable,
+    MacBundle,
+    AppImage,
+    WindowsPortable,
+    WindowsInstaller,
+    LinuxPortable,
+}
+
+#[cfg(target_os = "linux")]
+fn current_appimage() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("APPIMAGE")?);
+    if !path.is_absolute() || !path.is_file() { return None; }
+    let mut magic = [0; 12];
+    File::open(&path).ok()?.read_exact(&mut magic).ok()?;
+    (magic.starts_with(b"\x7fELF") && &magic[8..11] == b"AI\x02").then_some(path)
+}
+
+pub(crate) fn appimage_seed() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    { current_appimage() }
+    #[cfg(not(target_os = "linux"))]
+    { None }
+}
+
+fn installation_target(exe: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(image) = current_appimage() {
+        return image;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bundle) = super::bundle_update::bundle_root(exe) {
+            return bundle.to_path_buf();
+        }
+        if let Ok(canonical) = exe.canonicalize()
+            && let Some(bundle) = super::bundle_update::bundle_root(&canonical)
+        {
+            return bundle.to_path_buf();
+        }
+    }
+    exe.to_path_buf()
+}
+
+pub(crate) fn current_artifact() -> UpdateArtifact {
+    #[cfg(target_os = "macos")]
+    if std::env::current_exe().is_ok_and(|exe| installation_target(&exe) != exe) {
+        return UpdateArtifact::MacBundle;
+    }
+    #[cfg(target_os = "linux")]
+    if current_appimage().is_some() {
+        return UpdateArtifact::AppImage;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        return super::package_update::classify(&exe);
+    }
+    UpdateArtifact::Executable
 }
 
 fn valid_magic(os: &str, header: [u8; 4]) -> bool {
@@ -190,6 +242,21 @@ fn is_staging_sibling(exe: &Path, path: &Path) -> bool {
         })
 }
 
+#[cfg(target_os = "linux")]
+fn exchange_linux(left: &Path, right: &Path) -> io::Result<bool> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let left = CString::new(left.as_os_str().as_bytes())?;
+    let right = CString::new(right.as_os_str().as_bytes())?;
+    let result = unsafe { libc::renameat2(libc::AT_FDCWD, left.as_ptr(), libc::AT_FDCWD, right.as_ptr(), libc::RENAME_EXCHANGE) };
+    if result == 0 { return Ok(true); }
+    let error = io::Error::last_os_error();
+    if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
 fn lock_executable(exe: &Path) -> Result<File> {
     // Keep the lock file in place so distinct data directories still coordinate on one executable.
     let lock = OpenOptions::new()
@@ -211,31 +278,40 @@ fn lock_executable(exe: &Path) -> Result<File> {
 
 pub(crate) struct UpdateInstall {
     exe: PathBuf,
+    target: PathBuf,
+    artifact: UpdateArtifact,
+    package: Option<super::package_update::PackageUpdate>,
+    #[cfg(target_os = "macos")]
+    bundle_trust: Option<super::bundle_update::BundleTrust>,
     staged: PathBuf,
     backup: PathBuf,
-    owns_stage: bool,
+    owns_stage: AtomicBool,
     _lock: File,
 }
 
 impl UpdateInstall {
-    pub(crate) fn preflight() -> Result<Self> {
+    pub(crate) fn preflight(artifact: UpdateArtifact) -> Result<Self> {
         let exe = std::env::current_exe().context("Locate launcher executable")?;
-        #[cfg(target_os = "macos")]
-        ensure!(
-            !inside_app_bundle(&exe)
-                && !exe
-                    .canonicalize()
-                    .is_ok_and(|path| inside_app_bundle(&path)),
-            "The launcher is inside a macOS application bundle. Download an update from the releases page."
-        );
-        Self::prepare(exe)
+        ensure!(artifact == current_artifact(), "The release artifact does not match this installation");
+        #[cfg(target_os = "linux")]
+        if artifact == UpdateArtifact::Executable {
+            ensure!(!exe.starts_with("/usr/bin") && !exe.starts_with("/nix/store") && !super::desktop_services::is_flatpak() && std::env::var_os("SNAP").is_none(),
+                "This launcher is managed by a system package manager. Update it using that package manager.");
+        }
+        let target = installation_target(&exe);
+        Self::prepare_target(exe, target, artifact)
     }
 
+    #[cfg(test)]
     fn prepare(exe: PathBuf) -> Result<Self> {
-        let dir = exe
+        Self::prepare_target(exe.clone(), exe, UpdateArtifact::Executable)
+    }
+
+    fn prepare_target(exe: PathBuf, target: PathBuf, artifact: UpdateArtifact) -> Result<Self> {
+        let dir = target
             .parent()
             .context("Locate launcher executable directory")?;
-        let name = exe
+        let name = target
             .file_name()
             .context("Locate launcher executable filename")?;
         ensure!(
@@ -249,32 +325,51 @@ impl UpdateInstall {
             )?
             .close()
             .context("Remove launcher folder write probe")?;
-        let lock = lock_executable(&exe)?;
+        let lock = lock_executable(&target)?;
+        if artifact != UpdateArtifact::MacBundle {
+            super::package_update::recover(&target)?;
+        }
+        #[cfg(target_os = "macos")]
+        let bundle_trust = if artifact == UpdateArtifact::MacBundle {
+            Some(super::bundle_update::BundleTrust::from_installed(&target)?)
+        } else {
+            None
+        };
         let pid = std::process::id();
-        let staged = sibling(&exe, &format!("{pid}.new"));
-        let backup = sibling(&exe, &format!("{pid}.old"));
+        let staged = sibling(&target, &format!("{pid}.new"));
+        let backup = sibling(&target, &format!("{pid}.old"));
         ensure!(
             !staged.try_exists()? && !backup.try_exists()?,
             "Launcher update staging files already exist"
         );
         Ok(Self {
             exe,
+            target,
+            artifact,
+            package: None,
+            #[cfg(target_os = "macos")]
+            bundle_trust,
             staged,
             backup,
-            owns_stage: false,
+            owns_stage: AtomicBool::new(false),
             _lock: lock,
         })
     }
 
     pub(crate) fn stage(&mut self, download: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+        ensure!(matches!(self.artifact, UpdateArtifact::Executable | UpdateArtifact::AppImage), "Expected an executable update");
         let mut file = OpenOptions::new()
             .create_new(true)
             .read(true)
             .write(true)
             .open(&self.staged)
             .context("Create staged update binary")?;
-        self.owns_stage = true;
+        self.owns_stage.store(true, Ordering::Relaxed);
         download(&mut file)?;
+        self.validate_binary(&mut file)
+    }
+
+    fn validate_binary(&self, file: &mut File) -> Result<()> {
         file.rewind()?;
         let mut header = [0; 4];
         file.read_exact(&mut header)
@@ -283,6 +378,12 @@ impl UpdateInstall {
             valid_magic(std::env::consts::OS, header),
             "Update is not an executable for this platform"
         );
+        if self.artifact == UpdateArtifact::AppImage {
+            file.rewind()?;
+            let mut appimage = [0; 12];
+            file.read_exact(&mut appimage)?;
+            ensure!(&appimage[8..11] == b"AI\x02", "Update is not an AppImage");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -292,12 +393,46 @@ impl UpdateInstall {
         Ok(())
     }
 
+    pub(crate) fn stage_update(&mut self, version: &str, download: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(trust) = &self.bundle_trust {
+            trust.stage(self.target.parent().context("Locate bundle directory")?, version, &self.staged, download)?;
+            self.owns_stage.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        if matches!(self.artifact, UpdateArtifact::WindowsPortable | UpdateArtifact::WindowsInstaller | UpdateArtifact::LinuxPortable) {
+            let directory = sibling(&self.target, &format!("{}.package", std::process::id()));
+            self.package = Some(super::package_update::PackageUpdate::stage(
+                &self.target, directory, &self.staged, self.artifact, version, download,
+            )?);
+            self.owns_stage.store(true, Ordering::Relaxed);
+            let mut file = OpenOptions::new().read(true).write(true).open(&self.staged)?;
+            return self.validate_binary(&mut file);
+        }
+        self.stage(download)
+    }
+
     pub(crate) fn backup_path(&self) -> &Path {
         &self.backup
     }
 
-    #[cfg(windows)]
     pub(crate) fn swap(&self) -> Result<()> {
+        if let Some(package) = &self.package { package.apply()?; }
+        if let Err(error) = self.swap_primary() {
+            if let Some(package) = &self.package {
+                package.rollback().with_context(|| format!("Recover package after {error:#}"))?;
+            }
+            return Err(error);
+        }
+        if let Some(package) = &self.package && let Err(error) = package.register_version() {
+            self.rollback().with_context(|| format!("Recover package after registration error: {error:#}"))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn swap_primary(&self) -> Result<()> {
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
         use windows::core::PCWSTR;
@@ -347,10 +482,45 @@ impl UpdateInstall {
     }
 
     #[cfg(not(windows))]
-    pub(crate) fn swap(&self) -> Result<()> {
+    fn swap_primary(&self) -> Result<()> {
         ensure!(!self.backup.try_exists()?, "Launcher backup already exists");
-        fs::rename(&self.exe, &self.backup).context("Move the running launcher to its backup")?;
-        if let Err(error) = fs::rename(&self.staged, &self.exe) {
+        #[cfg(target_os = "macos")]
+        if let Some(trust) = &self.bundle_trust {
+            trust.verify_signature(&self.staged)?;
+            self.owns_stage.store(false, Ordering::Relaxed);
+            if let Err(error) = super::bundle_update::exchange(&self.target, &self.staged) {
+                self.owns_stage.store(true, Ordering::Relaxed);
+                return Err(error);
+            }
+            if let Err(error) = fs::rename(&self.staged, &self.backup) {
+                super::bundle_update::exchange(&self.target, &self.staged)
+                    .context("Recover original bundle after backup failure")?;
+                self.owns_stage.store(true, Ordering::Relaxed);
+                return Err(error).context("Preserve original bundle");
+            }
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.owns_stage.store(false, Ordering::Relaxed);
+            match exchange_linux(&self.target, &self.staged) {
+                Ok(true) => {
+                    if let Err(error) = fs::rename(&self.staged, &self.backup) {
+                        ensure!(exchange_linux(&self.target, &self.staged)?, "Could not restore original executable after backup failure");
+                        self.owns_stage.store(true, Ordering::Relaxed);
+                        return Err(error).context("Preserve original launcher");
+                    }
+                    return Ok(());
+                }
+                Ok(false) => self.owns_stage.store(true, Ordering::Relaxed),
+                Err(error) => {
+                    self.owns_stage.store(true, Ordering::Relaxed);
+                    return Err(error).context("Exchange launcher update");
+                }
+            }
+        }
+        fs::rename(&self.target, &self.backup).context("Move the running launcher to its backup")?;
+        if let Err(error) = fs::rename(&self.staged, &self.target) {
             self.restore_backup()
                 .with_context(|| format!("Install staged launcher: {error}"))?;
             return Err(error).context("Install staged launcher");
@@ -359,7 +529,26 @@ impl UpdateInstall {
     }
 
     pub(crate) fn rollback(&self) -> Result<()> {
-        fs::rename(&self.exe, &self.staged).with_context(|| {
+        self.rollback_primary()?;
+        if let Some(package) = &self.package { package.rollback()?; }
+        Ok(())
+    }
+
+    fn rollback_primary(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.artifact == UpdateArtifact::MacBundle {
+            super::bundle_update::exchange(&self.target, &self.backup)?;
+            fs::rename(&self.backup, &self.staged).context("Move failed bundle aside")?;
+            self.owns_stage.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if exchange_linux(&self.target, &self.backup)? {
+            fs::rename(&self.backup, &self.staged).context("Move failed launcher aside")?;
+            self.owns_stage.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        fs::rename(&self.target, &self.staged).with_context(|| {
             format!(
                 "Move failed update aside. Original launcher is at {}",
                 self.backup.display()
@@ -369,7 +558,7 @@ impl UpdateInstall {
     }
 
     fn restore_backup(&self) -> Result<()> {
-        fs::rename(&self.backup, &self.exe).with_context(|| {
+        fs::rename(&self.backup, &self.target).with_context(|| {
             format!(
                 "Restore the original launcher from {}",
                 self.backup.display()
@@ -378,7 +567,13 @@ impl UpdateInstall {
     }
 
     pub(crate) fn relaunch(&self, root: &Path) -> Result<()> {
-        let mut command = std::process::Command::new(&self.exe);
+        let executable = if self.artifact == UpdateArtifact::AppImage { &self.target } else { &self.exe };
+        let mut command = std::process::Command::new(executable);
+        if self.artifact == UpdateArtifact::AppImage {
+            for variable in ["APPIMAGE", "APPDIR", "ARGV0", "OWD"] {
+                command.env_remove(variable);
+            }
+        }
         if root != crate::instances::default_root() {
             command.arg("--dir").arg(root);
         }
@@ -389,21 +584,23 @@ impl UpdateInstall {
 
 impl Drop for UpdateInstall {
     fn drop(&mut self) {
-        if self.owns_stage {
+        if self.owns_stage.load(Ordering::Relaxed) {
+            #[cfg(target_os = "macos")]
+            if self.artifact == UpdateArtifact::MacBundle {
+                if let Ok(meta) = fs::symlink_metadata(&self.staged) && meta.is_dir() && !meta.file_type().is_symlink() {
+                    let _ = fs::remove_dir_all(&self.staged);
+                }
+                return;
+            }
             let _ = fs::remove_file(&self.staged);
         }
     }
 }
 
 pub(crate) fn cleanup_on_startup(exe: &Path) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    if inside_app_bundle(exe)
-        || exe
-            .canonicalize()
-            .is_ok_and(|path| inside_app_bundle(&path))
-    {
-        return Ok(());
-    }
+    let target = installation_target(exe);
+    let exe = target.as_path();
+    let is_bundle = cfg!(target_os = "macos") && exe.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
     let dir = exe
         .parent()
         .context("Locate launcher executable directory")?;
@@ -415,8 +612,8 @@ pub(crate) fn cleanup_on_startup(exe: &Path) -> Result<()> {
     };
     if exe.file_name().is_some_and(|name| {
         name.as_encoded_bytes().starts_with(b".") && staging_pid(name.as_encoded_bytes()).is_some()
-    }) || !exe.is_file()
-        || list()?.is_empty()
+    }) || !(if is_bundle { exe.is_dir() } else { exe.is_file() })
+        || (list()?.is_empty() && super::package_update::pending_directories(exe)?.is_empty())
     {
         return Ok(());
     }
@@ -435,12 +632,21 @@ pub(crate) fn cleanup_on_startup(exe: &Path) -> Result<()> {
             Err(error) => return Err(error),
         }
     };
-    if !exe.is_file() {
+    if !(if is_bundle { exe.is_dir() } else { exe.is_file() }) {
         bail!("The launcher executable is unavailable; keeping the update backup");
     }
+    if !is_bundle { super::package_update::recover(exe)?; }
     for path in list()? {
         loop {
-            match fs::remove_file(&path) {
+            #[cfg(target_os = "macos")]
+            let removal = if is_bundle && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink()) {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let removal = fs::remove_file(&path);
+            match removal {
                 Ok(()) => break,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => break,
                 Err(error)
@@ -463,6 +669,38 @@ pub(crate) fn cleanup_on_startup(exe: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a native package built and signed by the macOS release workflow"]
+    fn native_bundle_update_roundtrip() -> Result<()> {
+        let fixture = PathBuf::from(std::env::var_os("PRISM_TEST_BUNDLE").context("Missing test bundle")?);
+        let archive = PathBuf::from(std::env::var_os("PRISM_TEST_BUNDLE_ZIP").context("Missing test bundle ZIP")?);
+        let version = std::env::var("PRISM_TEST_BUNDLE_VERSION")?;
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("Prism Launcher (Rust).app");
+        let copy = std::process::Command::new("/usr/bin/ditto").arg(&fixture).arg(&target).status()?;
+        ensure!(copy.success(), "Copy bundle fixture");
+        let exe = target.join("Contents/MacOS/prism-rust");
+        let expected = fs::read(&exe)?;
+        let install = UpdateInstall::prepare_target(exe.clone(), target.clone(), UpdateArtifact::MacBundle);
+        if std::env::var("PRISM_TEST_EXPECT_SIGNED").as_deref() != Ok("true") {
+            ensure!(install.is_err(), "Ad-hoc app must not authorize a signed update");
+            return Ok(());
+        }
+        let mut install = install?;
+        install.stage_update(&version, |destination| {
+            io::copy(&mut File::open(&archive)?, destination)?;
+            Ok(())
+        })?;
+        install.swap()?;
+        assert!(install.backup_path().is_dir());
+        assert_eq!(fs::read(&exe)?, expected);
+        install.rollback()?;
+        assert_eq!(fs::read(&exe)?, expected);
+        assert!(!install.backup_path().exists());
+        Ok(())
+    }
 
     #[test]
     fn updater_state_is_separate_and_recomputes_the_schedule() -> Result<()> {

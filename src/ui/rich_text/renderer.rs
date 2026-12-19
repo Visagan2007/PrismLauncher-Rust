@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Ui};
@@ -291,7 +292,7 @@ pub fn render_image(
                     } else if !alt.is_empty() {
                         resp.on_hover_text(alt);
                     } else {
-                        resp.on_hover_text("Click to view full image ↗");
+                        resp.on_hover_text(tr("Click to view full image ↗"));
                     }
                 }
             };

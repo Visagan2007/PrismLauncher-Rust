@@ -9,6 +9,10 @@ const META_RESPONSE_LIMIT: u64 = 32 * 1024 * 1024;
 const META_FRESHNESS: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) fn clear_download_cache(root: &Path) -> Result<()> {
+    http_cache::reset(|| clear_download_cache_files(root))
+}
+
+fn clear_download_cache_files(root: &Path) -> Result<()> {
     let root = root.canonicalize().context("Open launcher data folder")?;
     let mut failures = Vec::new();
     for (relative, filename) in [
@@ -67,10 +71,20 @@ pub(crate) fn clear_download_cache(root: &Path) -> Result<()> {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MetaRequirement {
     pub uid: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equals: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggests: Option<String>,
+}
+
+impl MetaRequirement {
+    pub(crate) fn exact(&self) -> Option<&str> {
+        self.equals.as_deref().filter(|version| !version.is_empty())
+    }
+
+    pub(crate) fn suggestion(&self) -> Option<&str> {
+        self.suggests.as_deref().filter(|version| !version.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -108,6 +122,30 @@ pub struct MetaIndex {
     pub versions: Vec<MetaVersionEntry>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MetaCatalog {
+    format_version: u32,
+    packages: Vec<MetaPackage>,
+}
+
+#[derive(Deserialize)]
+struct MetaPackage {
+    uid: String,
+    sha256: String,
+}
+
+#[derive(Debug)]
+struct CatalogMismatch(String);
+
+impl std::fmt::Display for CatalogMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for CatalogMismatch {}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MetaLibrary {
     pub name: String,
@@ -138,6 +176,10 @@ pub struct MetaComponent {
     pub libraries: Vec<MetaLibrary>,
     #[serde(default)]
     pub requires: Vec<MetaRequirement>,
+    #[serde(default)]
+    pub conflicts: Vec<MetaRequirement>,
+    #[serde(default)]
+    pub volatile: bool,
 }
 
 pub struct MetaClient {
@@ -148,9 +190,10 @@ pub struct MetaClient {
 
 impl Default for MetaClient {
     fn default() -> Self {
+        let base_url = http::download_servers().metadata_base();
         Self {
-            base_url: http::download_servers().metadata_base(),
-            cache: None,
+            cache: http_cache::root().map(|root| download_servers::metadata_cache(&root.join("meta"), &base_url)),
+            base_url,
             mode: CacheMode::Reuse(META_FRESHNESS),
         }
     }
@@ -164,6 +207,19 @@ impl MetaClient {
             client.mode = CacheMode::Reload;
         }
         client
+    }
+
+    pub(crate) fn cached_only(root: &Path) -> Self {
+        let mut client = Self::with_cache(root, false);
+        client.mode = CacheMode::Offline;
+        client
+    }
+
+    pub(crate) fn has_legacy_component_cache(&self) -> bool {
+        self.cache.as_ref().is_some_and(|cache| {
+            fs::symlink_metadata(cache.join("index.json"))
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
     }
 
     /// Fetches the loader index (e.g. net.minecraftforge, net.neoforged, net.fabricmc.fabric-loader)
@@ -239,6 +295,76 @@ impl MetaClient {
         })
     }
 
+    /// Resolves a component with the SHA-256 from its package and the package hash from the catalog.
+    pub(crate) fn fetch_catalog_component<T>(
+        &self,
+        uid: &str,
+        version: &str,
+        cancelled: Option<&AtomicBool>,
+        decode: impl Fn(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        validate_segment(uid, "meta uid")?;
+        validate_segment(version, "meta version")?;
+        let result = self.read_catalog_component(uid, version, cancelled, self.mode, &decode);
+        if matches!(self.mode, CacheMode::Reuse(_))
+            && result.as_ref().is_err_and(|error| error.is::<CatalogMismatch>())
+        {
+            self.read_catalog_component(uid, version, cancelled, CacheMode::Reload, decode)
+        } else {
+            result
+        }
+    }
+
+    fn read_catalog_component<T>(
+        &self,
+        uid: &str,
+        version: &str,
+        cancelled: Option<&AtomicBool>,
+        mode: CacheMode,
+        decode: impl Fn(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let (index, _) = self.read_catalog_package(uid, mode, cancelled)?;
+        let mut entries = index.versions.iter().filter(|entry| entry.version == version);
+        let entry = entries.next().ok_or_else(|| CatalogMismatch(format!("Prism metadata has no {uid} release {version}")))?;
+        ensure!(entries.next().is_none(), "Prism metadata lists {uid} {version} more than once");
+        let expected = entry.sha256.as_deref().context("Missing component hash in Prism package index")?;
+        self.read_relative(&format!("{uid}/{version}.json"), mode, cancelled, |body| {
+            verify_catalog_hash(body, expected, &format!("{uid} {version} component"))?;
+            decode(body)
+        })
+    }
+
+    pub(crate) fn fetch_verified_package_index(&self, uid: &str, cancelled: Option<&AtomicBool>) -> Result<Vec<u8>> {
+        validate_segment(uid, "meta uid")?;
+        let result = self.read_catalog_package(uid, self.mode, cancelled);
+        if matches!(self.mode, CacheMode::Reuse(_))
+            && result.as_ref().is_err_and(|error| error.is::<CatalogMismatch>())
+        {
+            self.read_catalog_package(uid, CacheMode::Reload, cancelled).map(|(_, bytes)| bytes)
+        } else {
+            result.map(|(_, bytes)| bytes)
+        }
+    }
+
+    fn read_catalog_package(
+        &self, uid: &str, mode: CacheMode, cancelled: Option<&AtomicBool>,
+    ) -> Result<(MetaIndex, Vec<u8>)> {
+        let catalog: MetaCatalog = self.read_relative("index.json", mode, cancelled, |body| {
+            let catalog: MetaCatalog = serde_json::from_slice(body).context("Parse Prism metadata catalog")?;
+            ensure!(catalog.format_version == 1, "Unexpected Prism metadata catalog format");
+            Ok(catalog)
+        })?;
+        let mut packages = catalog.packages.iter().filter(|package| package.uid == uid);
+        let package = packages.next().ok_or_else(|| CatalogMismatch(format!("Prism metadata has no package {uid}")))?;
+        ensure!(packages.next().is_none(), "Prism metadata has multiple packages for {uid}");
+        self.read_relative(&format!("{uid}/index.json"), mode, cancelled, |body| {
+            verify_catalog_hash(body, &package.sha256, &format!("{uid} package index"))?;
+            let index: MetaIndex = serde_json::from_slice(body).context("Parse Prism package index")?;
+            ensure!(index.format_version == 1 && index.uid == uid, "Unexpected {uid} metadata index identity");
+            Ok((index, body.to_vec()))
+        })
+    }
+
     fn read_package_file<T>(
         &self,
         uid: &str,
@@ -246,11 +372,21 @@ impl MetaClient {
         cancelled: Option<&AtomicBool>,
         decode: impl Fn(&[u8]) -> Result<T>,
     ) -> Result<T> {
-        let url = self.base_url.join(&format!("{uid}/{file}"))?;
+        self.read_relative(&format!("{uid}/{file}"), self.mode, cancelled, decode)
+    }
+
+    fn read_relative<T>(
+        &self,
+        relative: &str,
+        mode: CacheMode,
+        cancelled: Option<&AtomicBool>,
+        decode: impl Fn(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let url = self.base_url.join(relative)?;
         let client = download_servers::metadata_client(&self.base_url)?;
         if let Some(cache) = &self.cache {
-            let path = cache.join(uid).join(file);
-            return http_cache::get(&client, &url, &path, META_RESPONSE_LIMIT, self.mode, cancelled, decode);
+            let path = cache.join(relative);
+            return http_cache::get(&client, &url, &path, META_RESPONSE_LIMIT, mode, cancelled, decode);
         }
         let response = client
             .get(url.clone())
@@ -263,6 +399,15 @@ impl MetaClient {
             .with_context(|| format!("Failed to read metadata response from {url}"))?;
         decode(&bytes).with_context(|| format!("Failed to validate metadata from {url}"))
     }
+}
+
+fn verify_catalog_hash(body: &[u8], expected: &str, name: &str) -> Result<()> {
+    ensure!(expected.len() == 64 && expected.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Invalid SHA-256 in Prism metadata for {name}");
+    if !format!("{:x}", Sha256::digest(body)).eq_ignore_ascii_case(expected) {
+        return Err(CatalogMismatch(format!("{name} failed its SHA-256 integrity check")).into());
+    }
+    Ok(())
 }
 
 fn validate_segment(segment: &str, label: &str) -> Result<()> {
@@ -313,6 +458,86 @@ fn compatible_versions(index: MetaIndex, uid: &str, minecraft: &str) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshes_a_stale_prism_catalog_and_rejects_mismatched_cached_components() -> Result<()> {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let base_url = reqwest::Url::parse(&format!("http://{}/v1/", listener.local_addr()?))?;
+        let temp = tempfile::tempdir()?;
+        let cache = temp.path().join("meta");
+        let uid = "net.minecraft";
+        fs::create_dir_all(cache.join(uid))?;
+        let version = "fixture";
+        let component = br#"{"uid":"net.minecraft","version":"fixture"}"#;
+        let malformed_component = b"this is not valid JSON";
+        let package = serde_json::to_vec(&serde_json::json!({
+            "formatVersion":1,"uid":uid,"name":"Minecraft",
+            "versions":[
+                {"version":version,"sha256":format!("{:x}",Sha256::digest(component))},
+                {"version":"malformed","sha256":format!("{:x}",Sha256::digest(malformed_component))}
+            ]
+        }))?;
+        let catalog = serde_json::to_vec(&serde_json::json!({
+            "formatVersion":1,"packages":[{"uid":uid,"sha256":format!("{:x}",Sha256::digest(&package))}]
+        }))?;
+        let old_package = br#"{"formatVersion":1,"uid":"net.minecraft","name":"Minecraft","versions":[]}"#;
+        let old_catalog = serde_json::to_vec(&serde_json::json!({
+            "formatVersion":1,"packages":[{"uid":uid,"sha256":format!("{:x}",Sha256::digest(old_package))}]
+        }))?;
+        fs::write(cache.join("index.json"), old_catalog)?;
+        fs::write(cache.join("net.minecraft/index.json"), old_package)?;
+        let server = std::thread::spawn(move || -> Result<()> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(12);
+            for (path, body) in [
+                ("/v1/index.json", catalog.as_slice()),
+                ("/v1/net.minecraft/index.json", package.as_slice()),
+                ("/v1/net.minecraft/fixture.json", component.as_slice()),
+                ("/v1/net.minecraft/malformed.json", malformed_component.as_slice()),
+            ] {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                let mut reader = BufReader::new(&mut stream);
+                let mut request = String::new();
+                reader.read_line(&mut request)?;
+                assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line)? == 0 || line == "\r\n" { break; }
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+                stream.write_all(body)?;
+            }
+            Ok(())
+        });
+        let mut client = MetaClient { base_url, cache: Some(cache.clone()), mode: CacheMode::Reuse(META_FRESHNESS) };
+        let parse = |body: &[u8]| -> Result<serde_json::Value> { serde_json::from_slice(body).context("Parse test component") };
+        assert_eq!(client.fetch_catalog_component(uid, version, None, parse)?["version"], version);
+        assert!(format!("{:#}", client.fetch_catalog_component(uid, "malformed", None, parse).unwrap_err()).contains("Parse test component"));
+        server.join().expect("catalog fixture")?;
+
+        client.mode = CacheMode::Offline;
+        assert_eq!(client.fetch_catalog_component(uid, version, None, parse)?["version"], version);
+        fs::remove_file(cache.join("net.minecraft/.http-validators/fixture.json"))?;
+        fs::write(cache.join("net.minecraft/fixture.json"), b"{}")?;
+        assert!(format!("{:#}", client.fetch_catalog_component(uid, version, None, parse).unwrap_err()).contains("SHA-256 integrity"));
+        fs::remove_file(cache.join("net.minecraft/.http-validators/index.json"))?;
+        fs::write(cache.join("net.minecraft/index.json"), old_package)?;
+        assert!(format!("{:#}", client.fetch_verified_package_index(uid, None).unwrap_err()).contains("SHA-256 integrity"));
+        Ok(())
+    }
 
     #[test]
     fn parses_meta_index_and_filters_mc_version() {

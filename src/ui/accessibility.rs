@@ -56,6 +56,13 @@ pub(super) fn popup_trigger(response: &Response, label: &str, expanded: bool) {
     });
 }
 
+pub(super) fn combo_value(response: &Response, label: &str, value: &str) {
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_label(label);
+        node.set_value(value);
+    });
+}
+
 pub(super) fn menu_item(
     ui: &mut Ui,
     width: f32,
@@ -89,4 +96,99 @@ pub(super) fn has_action(response: &Response, action: Action) -> bool {
         && response
             .ctx
             .input(|input| input.has_accesskit_action_request(response.id, action))
+}
+
+#[cfg(test)]
+pub(super) fn verify_tree_update(
+    consumer: &mut Option<accesskit_consumer::Tree>,
+    update: egui::accesskit::TreeUpdate,
+) {
+    use accesskit_consumer::{Node, Tree, TreeChangeHandler};
+
+    struct Changes;
+    impl TreeChangeHandler for Changes {
+        fn node_added(&mut self, _: &Node<'_>) {}
+        fn node_updated(&mut self, _: &Node<'_>, _: &Node<'_>) {}
+        fn focus_moved(&mut self, _: Option<&Node<'_>>, _: Option<&Node<'_>>) {}
+        fn node_removed(&mut self, _: &Node<'_>) {}
+    }
+
+    // egui emits a complete tree each frame. Run the same change processing as
+    // native adapters and verify the consumer retained every reachable node.
+    let expected: std::collections::HashSet<_> =
+        update.nodes.iter().map(|(id, _)| *id).collect();
+    if let Some(tree) = consumer.as_mut() {
+        tree.update_and_process_changes(update, &mut Changes);
+    } else {
+        *consumer = Some(Tree::new(update, true));
+    }
+    let tree = consumer.as_ref().unwrap();
+    let mut pending = vec![tree.state().root()];
+    let mut actual = std::collections::HashSet::new();
+    while let Some(node) = pending.pop() {
+        assert!(actual.insert(node.id()), "Node {:?} appears more than once", node.id());
+        pending.extend(node.children());
+    }
+    assert_eq!(actual, expected);
+}
+
+#[cfg(test)]
+#[test]
+fn accesskit_preserves_nodes_moved_between_parents() {
+    use egui::accesskit::{Node, NodeId, Role, Tree, TreeUpdate};
+
+    let root = NodeId(1);
+    let old_parent = NodeId(2);
+    let new_parent = NodeId(3);
+    let button = NodeId(4);
+    let removed = NodeId(5);
+    let group = |children: Vec<NodeId>| {
+        let mut node = Node::new(Role::Group);
+        node.set_children(children);
+        node
+    };
+    let mut window = Node::new(Role::Window);
+    window.set_children(vec![old_parent, new_parent]);
+    let initial = TreeUpdate {
+        nodes: vec![
+            (root, window.clone()),
+            (old_parent, group(vec![button, removed])),
+            (new_parent, group(vec![])),
+            (button, Node::new(Role::Button)),
+            (removed, Node::new(Role::Button)),
+        ],
+        tree: Some(Tree::new(root)),
+        focus: button,
+    };
+
+    for remove_old_parent in [false, true] {
+        for reverse_order in [false, true] {
+            let mut consumer = None;
+            verify_tree_update(&mut consumer, initial.clone());
+            let mut updated_window = window.clone();
+            let mut updated_button = Node::new(Role::Button);
+            updated_button.set_label("Moved");
+            let mut nodes = vec![
+                (new_parent, group(vec![button])),
+                (button, updated_button),
+            ];
+            if remove_old_parent {
+                updated_window.set_children(vec![new_parent]);
+            } else {
+                nodes.push((old_parent, group(vec![])));
+            }
+            nodes.push((root, updated_window));
+            if reverse_order {
+                nodes.reverse();
+            }
+            verify_tree_update(
+                &mut consumer,
+                TreeUpdate { nodes, tree: Some(Tree::new(root)), focus: button },
+            );
+            let state = consumer.as_ref().unwrap().state();
+            let moved = state.node_by_id(button).unwrap();
+            assert_eq!(moved.parent().unwrap().id(), new_parent);
+            assert!(!state.has_node(removed));
+        }
+    }
 }

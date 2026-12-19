@@ -31,6 +31,7 @@ mod groups;
 pub(crate) mod icon;
 pub(crate) mod ini;
 mod jarmods;
+mod linked_copy;
 mod managed;
 mod mrpack;
 pub mod resources;
@@ -42,8 +43,11 @@ mod trash;
 mod tests;
 
 pub(crate) use archive::ArchiveKind;
+pub(crate) use linked_copy::{CopyCapabilities, InstanceCopyMode};
+#[cfg(windows)]
+pub(crate) use linked_copy::run_internal_link_helper;
 pub(crate) use flame_export::FlameExportOptions;
-use archive::{copy_directory, copy_directory_filtered_with_progress, plain_copy_entry, safe_zip_path};
+use archive::{copy_directory, plain_copy_entry, safe_zip_path};
 pub(crate) use atlauncher::{
     AtlAsset, AtlInstallOptions, atlauncher_loader_choices, atlauncher_selected_mods,
     download_atlauncher_asset_for_job, validate_atlauncher_manual_file,
@@ -94,6 +98,7 @@ pub struct Instance {
     pub total_time_played: i64,
     pub last_time_played: i64,
     pub last_launch_time: i64,
+    pub(crate) instance_roots: Arc<[PathBuf]>,
 }
 
 pub(crate) struct InstanceListing {
@@ -104,6 +109,7 @@ pub(crate) struct InstanceListing {
 }
 
 pub(crate) struct InstanceCopyOptions<'a> {
+    pub mode: InstanceCopyMode,
     pub group: &'a str,
     pub icon: &'a str,
     pub keep_playtime: bool,
@@ -173,7 +179,9 @@ impl Instance {
     pub fn game_dir(&self) -> PathBuf {
         let directory = self.path.join("minecraft");
         let legacy = self.path.join(".minecraft");
-        if fs::symlink_metadata(&directory).is_err() && is_directory(&legacy) {
+        if fs::symlink_metadata(&directory).is_err()
+            && (is_directory(&legacy) || legacy.symlink_metadata().is_ok_and(|meta| meta.is_symlink()))
+        {
             return legacy;
         }
         directory
@@ -182,11 +190,18 @@ impl Instance {
     pub fn checked_game_dir(&self) -> Result<PathBuf> {
         let path = self.game_dir();
         match fs::symlink_metadata(&path) {
+            Ok(metadata) if !plain_copy_entry(&metadata) => {
+                linked_copy::validate_linked_game_root(self, &path)?;
+            }
             Ok(metadata) => ensure!(metadata.is_dir(), "Invalid game folder {}", path.display()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         Ok(path)
+    }
+
+    pub(crate) fn reload_for_launch(&self, path: PathBuf) -> Result<Self> {
+        load_instance_profile(self.id.clone(), path, self.group.clone(), false, self.instance_roots.clone())
     }
 
     #[cfg(test)]
@@ -522,13 +537,28 @@ fn copy_template_link(source: &Path, destination: &Path, _metadata: &fs::Metadat
 pub struct Store {
     pub root: PathBuf,
     instances: PathBuf,
+    primary_instances: PathBuf,
+    additional_instances: Vec<InstanceRoot>,
     icons: PathBuf,
     template: Option<InstanceTemplate>,
+}
+
+#[derive(Clone, Debug)]
+struct InstanceRoot {
+    configured: PathBuf,
+    canonical: Option<PathBuf>,
 }
 
 pub fn default_root() -> PathBuf {
     if let Some(path) = env::var_os("PRISM_RUST_DIR").filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(image) = env::var_os("APPIMAGE").map(PathBuf::from)
+        && image.is_absolute() && image.is_file()
+        && let Some(root) = portable_data_root(&image, "linux")
+    {
+        return root;
     }
     if let Ok(executable) = env::current_exe()
         && let Some(root) = portable_data_root(&executable, env::consts::OS)
@@ -746,8 +776,9 @@ impl Store {
         fs::create_dir_all(&root)
             .with_context(|| format!("Create data folder {}", root.display()))?;
         let root = root.canonicalize()?;
-        let rust_instances = read_optional(&root.join("prism-rust.json"))?
-            .and_then(|source| serde_json::from_str::<Value>(&source).ok())
+        let rust_settings = read_optional(&root.join("prism-rust.json"))?
+            .and_then(|source| serde_json::from_str::<Value>(&source).ok());
+        let rust_instances = rust_settings.as_ref()
             .and_then(|source| source.get("instances_folder").and_then(Value::as_str).map(str::to_owned));
         let legacy_instances = if rust_instances.is_none() {
             ini::read_launcher_config(&root)?.and_then(|settings| settings.get("InstanceDir"))
@@ -759,10 +790,16 @@ impl Store {
             .filter(|path| !path.is_empty())
             .unwrap_or("instances");
         let instances = root.join(instances_relative);
-        Self::with_instances_dir(root, instances)
+        let additional = rust_settings.as_ref().and_then(|settings| settings.get("additional_instance_dirs").cloned())
+            .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+            .or_else(|| ini::read_launcher_config(&root).ok().flatten()
+                .and_then(|config| config.get("AdditionalInstanceDirs"))
+                .and_then(|value| serde_json::from_str(&value).ok()))
+            .unwrap_or_default();
+        Self::with_instance_dirs(root, instances, &additional)
     }
 
-    pub(crate) fn with_instances_dir(root: PathBuf, instances: PathBuf) -> Result<Self> {
+    pub(crate) fn with_instance_dirs(root: PathBuf, instances: PathBuf, additional: &[String]) -> Result<Self> {
         fs::create_dir_all(&root)
             .with_context(|| format!("Create data folder {}", root.display()))?;
         let root = root.canonicalize()?;
@@ -780,14 +817,170 @@ impl Store {
             "The instances folder cannot contain the launcher data folder",
         );
         let icons = root.join("icons");
-        let store = Self {
+        let mut store = Self {
             root,
-            instances,
+            instances: instances.clone(),
+            primary_instances: instances,
+            additional_instances: Vec::new(),
             icons,
             template: None,
         };
+        for directory in additional.iter().map(|value| value.trim()).filter(|value| !value.is_empty()) {
+            let configured = store.root.join(directory);
+            let canonical = configured.canonicalize().ok();
+            store.additional_instances.push(InstanceRoot { configured, canonical });
+        }
         store.recover_interrupted_pack_updates()?;
+        let roots = store.available_roots();
+        for directory in roots.iter().skip(1) {
+            let mut scoped = store.clone();
+            scoped.instances = directory.clone();
+            if let Err(error) = scoped.recover_interrupted_pack_updates() {
+                log::warn!("Recover additional instance directory: {error:#}");
+            }
+        }
+        // An instance symlink can point outside all configured instance roots. An update
+        // there stages beside its actual directory, even if a crash temporarily broke the link.
+        for directory in &roots {
+            let Ok(entries) = sorted_entries(directory) else { continue };
+            for entry in entries {
+                if !entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                    continue;
+                }
+                let Ok(target) = fs::read_link(entry.path()) else { continue };
+                let target = directory.join(target);
+                let Some(id) = target.file_name().and_then(|name| name.to_str()).filter(|id| is_instance_id(id)) else { continue };
+                let Some(parent) = target.parent().and_then(|path| path.canonicalize().ok()) else { continue };
+                if roots.iter().any(|root| parent.join(id).starts_with(root)) { continue; }
+                let mut scoped = store.clone();
+                scoped.instances = parent;
+                if let Err(error) = scoped.recover_interrupted_pack_updates_for(Some(id)) {
+                    log::warn!("Recover linked instance update: {error:#}");
+                }
+            }
+        }
         Ok(store)
+    }
+
+    fn available_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.primary_instances.clone()];
+        for entry in &self.additional_instances {
+            let Ok(canonical) = entry.configured.canonicalize() else { continue };
+            if entry.canonical.as_ref().is_some_and(|previous| previous != &canonical)
+                || self.root.starts_with(&canonical)
+                || !is_directory(&canonical)
+                || roots.contains(&canonical)
+            {
+                continue;
+            }
+            roots.push(canonical);
+        }
+        roots
+    }
+
+    pub(crate) fn for_location(&self, location: &Path) -> Result<Self> {
+        let directory = self.root.join(location).canonicalize()
+            .with_context(|| format!("Instance directory {} is unavailable", location.display()))?;
+        ensure!(self.available_roots().contains(&directory), "Instance directory is no longer configured");
+        let mut scoped = self.clone();
+        scoped.instances = directory;
+        scoped.check_instances_dir()?;
+        Ok(scoped)
+    }
+
+    pub(crate) fn matches_locations(&self, primary: &Path, additional: &[String]) -> bool {
+        primary.canonicalize().is_ok_and(|path| path == self.primary_instances)
+            && self.additional_instances.iter().map(|entry| entry.configured.clone())
+                .eq(additional.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| self.root.join(s)))
+    }
+
+    pub(crate) fn conflicting_instance_folder(&self, id: &str) -> Option<PathBuf> {
+        self.available_roots().into_iter().map(|root| root.join(id))
+            .find(|path| path.symlink_metadata().is_ok())
+    }
+
+    pub(crate) fn for_instance(&self, instance: &Instance) -> Result<Self> {
+        let directory = self.checked_instance(instance)?;
+        self.for_location(directory.parent().context("Missing instance directory")?)
+    }
+
+    fn for_instance_update(&self, instance: &Instance) -> Result<(Self, PathBuf)> {
+        let source = self.checked_instance(instance)?.canonicalize()?;
+        ensure!(!self.root.starts_with(&source)
+            && !self.available_roots().iter().any(|root| root.starts_with(&source)),
+            "Cannot replace an instance directory containing launcher data or another instance root");
+        let mut scoped = self.clone();
+        scoped.instances = source.parent().context("Missing physical instance directory")?.to_owned();
+        scoped.check_instances_dir()?;
+        ensure!(source.file_name().and_then(|name| name.to_str()).is_some_and(is_instance_id),
+            "Invalid physical instance folder name");
+        Ok((scoped, source))
+    }
+
+    fn valid_instance_path(path: &Path, roots: &[PathBuf]) -> bool {
+        let Ok(metadata) = path.symlink_metadata() else { return false };
+        let valid = if plain_copy_entry(&metadata) {
+            metadata.is_dir()
+        } else {
+            path.canonicalize().is_ok_and(|target| {
+                is_directory(&target) && !roots.iter().any(|root| target.starts_with(root))
+            })
+        };
+        valid && is_file(&path.join(CONFIG))
+    }
+
+    fn discover_instance_paths(&self) -> Result<Vec<(String, PathBuf)>> {
+        self.check_primary_instances_dir()?;
+        let roots = self.available_roots();
+        let mut seen = HashSet::new();
+        let mut discovered = Vec::new();
+        for root in &roots {
+            let entries = match sorted_entries(root) {
+                Ok(entries) => entries,
+                Err(error) if root != &self.primary_instances => {
+                    log::warn!("Skip unavailable instance directory {}: {error:#}", root.display());
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let Ok(id) = entry.file_name().into_string() else { continue };
+                let path = entry.path();
+                if is_instance_id(&id) && Self::valid_instance_path(&path, &roots)
+                    && seen.insert(if cfg!(windows) { id.to_lowercase() } else { id.clone() })
+                {
+                    discovered.push((id, path));
+                }
+            }
+        }
+        Ok(discovered)
+    }
+
+    fn instance_path(&self, id: &str) -> Option<PathBuf> {
+        if !is_instance_id(id) { return None; }
+        let roots = self.available_roots();
+        roots.iter().map(|root| root.join(id))
+            .find(|path| Self::valid_instance_path(path, &roots))
+    }
+
+    fn id_available(&self, id: &str) -> Result<bool> {
+        for root in self.available_roots() {
+            match root.join(id).symlink_metadata() {
+                Ok(_) => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(true)
+    }
+
+    fn next_instance_id(&self, name: &str) -> Result<String> {
+        let base = sanitize_folder_id(name);
+        for ordinal in 0..=9000 {
+            let id = if ordinal == 0 { base.clone() } else { format!("{base}({ordinal})") };
+            if self.id_available(&id)? { return Ok(id); }
+        }
+        bail!("No free folder name for {base}")
     }
 
     pub(crate) fn with_icons_dir(mut self, icons: PathBuf) -> Self {
@@ -839,7 +1032,6 @@ impl Store {
 
     pub(crate) fn listing_stamp(&self) -> Result<u64> {
         use std::hash::{DefaultHasher, Hash, Hasher};
-        self.check_instances_dir()?;
         let mut hash = DefaultHasher::new();
         let stamp = |path: &Path| {
             fs::symlink_metadata(path).ok().filter(|metadata| metadata.is_file()).map(|metadata| {
@@ -848,14 +1040,9 @@ impl Store {
         };
         stamp(&self.root.join(groups::GROUPS)).hash(&mut hash);
         let mut profiles = Vec::new();
-        for entry in fs::read_dir(&self.instances)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let path = entry.path();
+        for (id, path) in self.discover_instance_paths()? {
             if let Some(config) = stamp(&path.join(CONFIG)) {
-                profiles.push((entry.file_name(), config, stamp(&path.join(PACK))));
+                profiles.push((id, path.clone(), config, stamp(&path.join(PACK))));
             }
         }
         profiles.sort_unstable_by(|left, right| left.0.cmp(&right.0));
@@ -870,31 +1057,20 @@ impl Store {
     }
 
     pub(crate) fn list_with_group_visibility(&self) -> Result<InstanceListing> {
-        self.check_instances_dir()?;
         let groups = self.read_groups()?;
         let membership = groups.membership();
         let mut instances = Vec::new();
         let mut instance_uuids = HashMap::new();
+        let roots: Arc<[PathBuf]> = self.available_roots().into();
         // Unsorted on purpose: the final sort key ends with the unique id.
-        for entry in fs::read_dir(&self.instances)? {
-            let entry = entry?;
-            let Ok(id) = entry.file_name().into_string() else {
-                continue;
-            };
-            if !entry.file_type()?.is_dir() || !is_instance_id(&id) {
-                continue;
-            }
-            let path = entry.path();
-            if !is_file(&path.join(CONFIG)) {
-                continue;
-            }
+        for (id, path) in self.discover_instance_paths()? {
             let group = membership
                 .get(id.as_str())
                 .copied()
                 .unwrap_or_default()
                 .to_owned();
             // Keep a broken component file visible so the user can repair, export or remove the instance.
-            if let Ok(instance) = load_instance_profile(id, path, group, true) {
+            if let Ok(instance) = load_instance_profile(id, path, group, true, roots.clone()) {
                 let mut uuid = instance.persisted_uuid();
                 if uuid.is_none() {
                     // Listing remains usable on a read-only installation.
@@ -970,7 +1146,8 @@ impl Store {
         ensure!(target_id != instance.id, "Target folder ID matches current folder");
         let _lock = self.lock()?;
         let source = self.checked_instance(instance)?;
-        let target_path = self.instances.join(target_id);
+        ensure!(self.id_available(target_id)?, "Instance folder {target_id} already exists");
+        let target_path = source.parent().context("Missing instance directory")?.join(target_id);
         match fs::symlink_metadata(&target_path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Ok(_) => bail!("Instance folder {} already exists", target_path.display()),
@@ -988,7 +1165,7 @@ impl Store {
             }
             return Err(error);
         }
-        load_instance(target_id.to_owned(), target_path, group)
+        load_instance_profile(target_id.to_owned(), target_path, group, false, self.available_roots().into())
     }
 
     pub(crate) fn can_edit_instance(&self, instance: &Instance) -> bool {
@@ -1000,7 +1177,7 @@ impl Store {
 
     pub(crate) fn refresh_for_launch(&self, instance: &Instance) -> Result<Instance> {
         let directory = self.checked_instance(instance)?;
-        load_instance(instance.id.clone(), directory, instance.group.clone())
+        load_instance_profile(instance.id.clone(), directory, instance.group.clone(), false, self.available_roots().into())
     }
 
     pub(crate) fn set_instance_profiler(&self, instance: &Instance, profiler: &str) -> Result<()> {
@@ -1118,13 +1295,20 @@ impl Store {
             Some(options) => (options.group.to_owned(), options.excluded_paths()?),
             None => (self.read_groups()?.group_for(&instance.id), None),
         };
-        let staging = self.stage()?;
-        copy_directory_filtered_with_progress(
+        let scoped = self.for_instance(instance)?;
+        ensure!(!scoped.instances.starts_with(source.canonicalize()?),
+            "Cannot stage a copy inside its source instance");
+        let staging = scoped.stage()?;
+        let policy = linked_copy::CopyPolicy::new(
+            self, instance, options.as_ref().map_or(InstanceCopyMode::Copy, |options| options.mode),
+        )?;
+        let symbolic = archive::copy_with_policy(
             &source,
             staging.path(),
             excluded.as_ref(),
             progress,
             cancelled,
+            Some(&policy),
         )?;
         check_cancelled()?;
         if let Some(options) = options {
@@ -1143,6 +1327,7 @@ impl Store {
                 config.remove("totalTimePlayed");
                 config.remove("lastTimePlayed");
             }
+            policy.finish(staging.path(), &mut config, symbolic)?;
             write_atomic(
                 &staging.path().join(CONFIG),
                 (config.lines.join("\n") + "\n").as_bytes(),
@@ -1151,13 +1336,14 @@ impl Store {
             let mut config = read_config(staging.path())?;
             config.set("name", name);
             config.set("uuid", &uuid::Uuid::new_v4().simple().to_string());
+            policy.finish(staging.path(), &mut config, symbolic)?;
             write_atomic(
                 &staging.path().join(CONFIG),
                 (config.lines.join("\n") + "\n").as_bytes(),
             )?;
         }
         check_cancelled()?;
-        self.commit(staging.path(), name, &group)
+        scoped.commit(staging.path(), name, &group)
     }
 
     fn check_instances_dir(&self) -> Result<()> {
@@ -1168,21 +1354,25 @@ impl Store {
         Ok(())
     }
 
+    fn check_primary_instances_dir(&self) -> Result<()> {
+        ensure!(is_directory(&self.primary_instances)
+            && self.primary_instances.canonicalize()? == self.primary_instances,
+            "The primary instances folder is no longer available");
+        Ok(())
+    }
+
     pub(crate) fn checked_instance(&self, instance: &Instance) -> Result<PathBuf> {
-        self.check_instances_dir()?;
+        self.check_primary_instances_dir()?;
         ensure!(is_instance_id(&instance.id), "Invalid instance ID");
-        let path = self.instances.join(&instance.id);
-        ensure!(
-            instance.path == path && is_directory(&path) && is_file(&path.join(CONFIG)),
-            "Instance {} is no longer in this store",
-            instance.id,
-        );
+        let path = self.instance_path(&instance.id)
+            .filter(|path| *path == instance.path)
+            .with_context(|| format!("Instance {} is no longer in this store", instance.id))?;
         Ok(path)
     }
 
     fn lock(&self) -> Result<File> {
-        self.check_instances_dir()?;
-        let path = self.instances.join(".prism-rust-lock");
+        self.check_primary_instances_dir()?;
+        let path = self.primary_instances.join(".prism-rust-lock");
         if let Ok(metadata) = fs::symlink_metadata(&path) {
             ensure!(metadata.is_file(), "Invalid instance store lock file");
         }
@@ -1206,6 +1396,10 @@ impl Store {
     }
 
     fn recover_interrupted_pack_updates(&self) -> Result<()> {
+        self.recover_interrupted_pack_updates_for(None)
+    }
+
+    fn recover_interrupted_pack_updates_for(&self, target_id: Option<&str>) -> Result<()> {
         let backups = sorted_entries(&self.instances)?
             .into_iter()
             .filter(|entry| {
@@ -1236,7 +1430,7 @@ impl Store {
             }
             let id = fs::read_to_string(&marker)?;
             let id = id.trim();
-            if !is_instance_id(id) {
+            if !is_instance_id(id) || target_id.is_some_and(|target| target != id) {
                 continue;
             }
             let destination = self.instances.join(id);
@@ -1274,7 +1468,7 @@ impl Store {
         group: &str,
         template: Option<&InstanceTemplate>,
     ) -> Result<Instance> {
-        let id = next_id(&self.instances, preferred_id)?;
+        let id = self.next_instance_id(preferred_id)?;
         if let Some(template) = template {
             let staged = load_instance(id.clone(), staging.to_owned(), group.trim().to_owned())?;
             if let Err(error) = template.apply(self, &staged) {
@@ -1285,12 +1479,24 @@ impl Store {
     }
 
     fn commit_at(&self, staging: &Path, id: String, group: &str) -> Result<Instance> {
+        ensure!(self.available_roots().contains(&self.instances), "Instance directory is no longer configured");
+        self.check_instances_dir()?;
         let destination = self.instances.join(&id);
-        ensure_instance_uuid(staging)?;
-        let instance = load_instance(id, staging.to_owned(), group.trim().to_owned())?;
+        ensure!(self.id_available(&id)?, "Instance folder {id} already exists");
+        let regular = plain_copy_entry(&staging.symlink_metadata()?);
+        if regular {
+            ensure_instance_uuid(staging)?;
+        }
         rename_for_publish(staging, &destination)
             .with_context(|| format!("Save instance to {}", destination.display()))?;
-        if let Err(error) = self.update_group(&instance.id, group) {
+        let result: Result<Instance> = (|| {
+            ensure!(Self::valid_instance_path(&destination, &self.available_roots()), "Invalid published instance");
+            ensure_instance_uuid(&destination)?;
+            let instance = load_instance_profile(id, destination.clone(), group.trim().to_owned(), false, self.available_roots().into())?;
+            self.update_group(&instance.id, group)?;
+            Ok(instance)
+        })();
+        if let Err(error) = result {
             if let Err(rollback) = fs::rename(&destination, staging) {
                 return Err(error.context(format!(
                     "Could not roll back the instance at {} ({rollback})",
@@ -1299,10 +1505,7 @@ impl Store {
             }
             return Err(error);
         }
-        Ok(Instance {
-            path: destination,
-            ..instance
-        })
+        result
     }
 
     pub(in crate::instances) fn replace_instance_stage(
@@ -1361,10 +1564,10 @@ fn ensure_instance_uuid(directory: &Path) -> Result<()> {
 }
 
 fn load_instance(id: String, path: PathBuf, group: String) -> Result<Instance> {
-    load_instance_profile(id, path, group, false)
+    load_instance_profile(id, path, group, false, Arc::from([]))
 }
 
-fn load_instance_profile(id: String, path: PathBuf, group: String, keep_broken: bool) -> Result<Instance> {
+fn load_instance_profile(id: String, path: PathBuf, group: String, keep_broken: bool, instance_roots: Arc<[PathBuf]>) -> Result<Instance> {
     let config = read_config(&path)?;
     ensure!(config.get("InstanceType").is_none_or(|kind| kind.is_empty() || kind == "OneSix"),
         "Unsupported instance type for {id}");
@@ -1427,6 +1630,7 @@ fn load_instance_profile(id: String, path: PathBuf, group: String, keep_broken: 
         total_time_played,
         last_time_played,
         last_launch_time,
+        instance_roots,
     };
     instance.checked_game_dir()?;
     Ok(instance)

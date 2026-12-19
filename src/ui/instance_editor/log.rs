@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use super::*;
 
 pub(super) const MAX_MCLOGS_LINES: usize = 25_000;
@@ -515,7 +516,7 @@ pub(super) fn render_search_footer(
             }
 
             let find_resp = ui
-                .add_sized([56.0, 24.0], egui::Button::new("Find"))
+                .add_sized([56.0, 24.0], egui::Button::new(tr("Find")))
                 .on_hover_text(if !search_text.is_empty() && match_count > 0 {
                     format!("{match_count} matches (Shift+Click for previous)")
                 } else {
@@ -530,8 +531,8 @@ pub(super) fn render_search_footer(
             }
             widgets::vertical_separator(ui, 18.0);
             if ui
-                .add_enabled(has_log, egui::Button::new("Bottom").min_size(vec2(64.0, 24.0)))
-                .on_hover_text("Scroll all the way to bottom")
+                .add_enabled(has_log, egui::Button::new(tr("Bottom")).min_size(vec2(64.0, 24.0)))
+                .on_hover_text(tr("Scroll all the way to bottom"))
                 .clicked()
             {
                 scroll_bottom = true;
@@ -559,6 +560,15 @@ impl Launcher {
         self.drain_log();
     }
 
+    pub(in crate::ui) fn append_instance_log_line(&mut self, instance_id: &str, line: String) {
+        if self.log_instance.as_deref() == Some(instance_id) {
+            self.append_editor_log_line(line);
+        } else if let Some(console) = self.instance_consoles.get(instance_id) {
+            console.sink.push_launcher_line(line);
+            self.drain_log();
+        }
+    }
+
     pub(super) fn start_log_upload(&mut self, ctx: &Context, pending: PendingLogUpload) {
         if self.log_upload_in_flight {
             return;
@@ -581,6 +591,23 @@ impl Launcher {
     }
 
     pub(super) fn editor_log_tab(&mut self, ui: &mut Ui, instance: &Instance, width: f32, height: f32) {
+        if let Some(mut console) = self.instance_consoles.remove(&instance.id) {
+            let active_instance = self.log_instance.replace(instance.id.clone());
+            std::mem::swap(&mut self.log, &mut console.lines);
+            std::mem::swap(&mut self.log_sink, &mut console.sink);
+            std::mem::swap(&mut self.log_revision, &mut console.revision);
+            self.render_current_console(ui, instance, width, height);
+            std::mem::swap(&mut self.log, &mut console.lines);
+            std::mem::swap(&mut self.log_sink, &mut console.sink);
+            std::mem::swap(&mut self.log_revision, &mut console.revision);
+            self.log_instance = active_instance;
+            self.instance_consoles.insert(instance.id.clone(), console);
+        } else {
+            self.render_current_console(ui, instance, width, height);
+        }
+    }
+
+    fn render_current_console(&mut self, ui: &mut Ui, instance: &Instance, width: f32, height: f32) {
         let page_top = ui.cursor().top();
         let owns_log = self.log_instance.as_ref() == Some(&instance.id);
         let has_log_lines = owns_log && !self.log.is_empty();
@@ -618,8 +645,8 @@ impl Launcher {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if ui
-                    .add_enabled(has_log_lines, egui::Button::new("Clear").min_size(vec2(70.0, 24.0)))
-                    .on_hover_text("Clear the log")
+                    .add_enabled(has_log_lines, egui::Button::new(tr("Clear")).min_size(vec2(70.0, 24.0)))
+                    .on_hover_text(tr("Clear the log"))
                     .clicked()
                 {
                     self.log_sink.clear();
@@ -631,9 +658,9 @@ impl Launcher {
                 if ui
                     .add_enabled(
                         has_log_lines && !self.log_upload_in_flight,
-                        egui::Button::new("Upload").min_size(vec2(70.0, 24.0)),
+                        egui::Button::new(tr("Upload")).min_size(vec2(70.0, 24.0)),
                     )
-                    .on_hover_text("Upload the log to the paste service configured in preferences")
+                    .on_hover_text(tr("Upload the log to the paste service configured in preferences"))
                     .clicked()
                 {
                     self.append_editor_log_line(format!("Log upload triggered at: {}", chrono::Local::now().to_rfc2822()));
@@ -648,8 +675,8 @@ impl Launcher {
                     });
                 }
                 if ui
-                    .add_enabled(has_log_lines, egui::Button::new("Copy").min_size(vec2(70.0, 24.0)))
-                    .on_hover_text("Copy the whole log into the clipboard")
+                    .add_enabled(has_log_lines, egui::Button::new(tr("Copy")).min_size(vec2(70.0, 24.0)))
+                    .on_hover_text(tr("Copy the whole log into the clipboard"))
                     .clicked()
                 {
                     self.append_editor_log_line(format!("Clipboard copy at: {}", chrono::Local::now().to_rfc2822()));
@@ -676,7 +703,7 @@ impl Launcher {
             if !has_log_lines {
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        RichText::new("Launch an instance to see its console output here.")
+                        RichText::new(tr("Launch an instance to see its console output here."))
                             .color(ui.visuals().weak_text_color()),
                     );
                 });

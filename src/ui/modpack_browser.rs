@@ -1,3 +1,4 @@
+use crate::ui::localization::{tr, tr_args};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -345,10 +346,10 @@ impl ModpackBrowser {
                     match &self.search {
                         Request::Failed(error) => {
                             ui.label(error);
-                            fetch_next = ui.button("Retry").clicked();
+                            fetch_next = ui.button(tr("Retry")).clicked();
                         }
                         Request::Ready(()) if self.packs.is_empty() => {
-                            ui.label("No modpacks found.");
+                            ui.label(tr("No modpacks found."));
                         }
                         Request::Ready(()) if !query_changed && self.next_offset.is_some() => {
                             fetch_next = end_of_results_visible(ui);
@@ -377,13 +378,13 @@ impl ModpackBrowser {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
             egui::ComboBox::from_id_salt("modrinth_pack_sort")
-                .selected_text(self.sort.label())
+                .selected_text(tr(self.sort.label()))
                 .width(bar.sort_w)
                 .truncate()
                 .icon(super::browser_ui::combo_chevron_icon)
                 .show_ui(ui, |ui| {
                     for sort in PackSort::ALL {
-                        ui.selectable_value(&mut self.sort, sort, sort.label());
+                        ui.selectable_value(&mut self.sort, sort, tr(sort.label()));
                     }
                 });
             super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
@@ -559,18 +560,18 @@ impl ModpackBrowser {
         ui.hyperlink_to(&pack.title, format!("https://modrinth.com/mod/{slug}"));
         let author = pack.author.as_ref().or(hit.author.as_ref());
         if let Some(author) = author {
-            ui.label(format!("by {author}"));
+            ui.label(tr_args("by %1", &[author]));
         }
         if pack.status.as_deref() == Some("archived") {
             ui.label(RichText::new(
-                "This project has been archived. It will not receive any further updates unless the author decides to unarchive the project."
+                tr("This project has been archived. It will not receive any further updates unless the author decides to unarchive the project.")
             ).strong());
         }
         if !pack.donation_urls.is_empty() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label("Donate information:");
+                ui.label(tr("Donate information:"));
                 let mut first = true;
                 for donation in &pack.donation_urls {
                     if let Some(url) = super::browser_ui::safe_http_url(Some(&donation.url)) {
@@ -594,11 +595,11 @@ impl ModpackBrowser {
         .collect();
         if !links.is_empty() {
             ui.add_space(4.0);
-            ui.label("External links:");
+            ui.label(tr("External links:"));
             for (label, url) in links {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(format!("- {label}:"));
+                    ui.label(format!("- {}:", tr(label)));
                     ui.hyperlink_to(url, url);
                 });
             }
@@ -631,7 +632,7 @@ impl ModpackBrowser {
                 .unwrap_or_else(|| "No matching versions".into()),
             Request::Loading(_) => "Loading versions…".into(),
             Request::Failed(error) => {
-                ui.label("Unable to load versions").on_hover_text(error);
+                ui.label(tr("Unable to load versions")).on_hover_text(error);
                 return;
             }
             Request::Idle => {
@@ -660,10 +661,10 @@ impl ModpackBrowser {
     }
 
     fn filter_panel(&mut self, ui: &mut Ui, _height: f32) {
-        ui.label("Minecraft version");
+        ui.label(tr("Minecraft version"));
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.minecraft_filter)
-                        .hint_text("Any version")
+                        .hint_text(tr("Any version"))
                         .desired_width(ui.available_width()),
                 );
                 if response.lost_focus() {
@@ -674,7 +675,7 @@ impl ModpackBrowser {
                         .collect();
                 }
                 ui.separator();
-                ui.label("Mod loaders");
+                ui.label(tr("Mod loaders"));
                 for (label, key) in [
                     ("Fabric", "fabric"),
                     ("Forge", "forge"),
@@ -684,7 +685,7 @@ impl ModpackBrowser {
                     toggle_filter(ui, &mut self.filters.loaders, label, key);
                 }
                 ui.separator();
-                ui.label("Release type");
+                ui.label(tr("Release type"));
                 for (label, key) in [
                     ("Release", "release"),
                     ("Beta", "beta"),
@@ -693,9 +694,9 @@ impl ModpackBrowser {
                 ] {
                     toggle_filter(ui, &mut self.filters.release_types, label, key);
                 }
-                ui.checkbox(&mut self.filters.open_source, "Open source only");
+                ui.checkbox(&mut self.filters.open_source, tr("Open source only"));
                 ui.separator();
-                ui.label("Categories");
+                ui.label(tr("Categories"));
                 match &self.categories {
                     Request::Ready(categories) => {
                         for category in categories {
@@ -704,7 +705,7 @@ impl ModpackBrowser {
                     }
                     Request::Failed(error) => {
                         ui.label(error);
-                        if ui.button("Retry").clicked() {
+                        if ui.button(tr("Retry")).clicked() {
                             self.categories = Request::Idle;
                         }
                     }

@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use super::*;
 use super::instance_path_warning::{self, FolderChoice};
 use crate::curseforge::{FlameFilters, FlameSort};
@@ -92,7 +93,9 @@ impl Launcher {
                     ui.disable();
                 }
                 ui.spacing_mut().item_spacing.x = 6.0;
-                const PAGE_LIST_WIDTH: f32 = 118.0;
+                let page_list_width = ["General", "Language", "Appearance", "Minecraft", "Java", "Accounts", "Services", "Tools", "Proxy"]
+                    .iter().map(|label| ui.painter().layout_no_wrap(tr(label).into_owned(), FontId::proportional(12.5), Color32::WHITE).size().x + 39.0)
+                    .fold(118.0_f32, f32::max).min((ui.available_width() * 0.45).max(118.0));
                 const PAGE_ROW_HEIGHT: f32 = 32.0;
                 egui::Frame::new()
                     .fill(base_bg)
@@ -105,12 +108,12 @@ impl Launcher {
                             let navigation = ui.make_persistent_id("settings_pages_accessibility");
                             accessibility::container(&ctx, navigation, egui::accesskit::Role::TabList, "Settings pages");
                             ctx.with_accessibility_parent(navigation, || {
-                                let inner_w = PAGE_LIST_WIDTH - 4.0;
+                                let inner_w = page_list_width - 4.0;
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 ui.set_width(inner_w);
                                 ui.set_max_width(inner_w);
                                 ui.set_min_height((container_height - 4.0).max(360.0));
-                                for (section, label, icon) in [
+                                let pages = [
                                     (SettingPage::General, "General", "settings"),
                                     (SettingPage::Language, "Language", "language"),
                                     (SettingPage::Appearance, "Appearance", "appearance"),
@@ -120,12 +123,15 @@ impl Launcher {
                                     (SettingPage::Services, "Services", "worlds"),
                                     (SettingPage::Tools, "Tools", "externaltools"),
                                     (SettingPage::Proxy, "Proxy", "proxy"),
-                                ] {
+                                ];
+                                let mut requested = None;
+                                for (index, (section, label, icon)) in pages.iter().copied().enumerate() {
+                                    let label = tr(label);
+                                    let label = label.as_ref();
                                     let is_selected = *page == section;
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        vec2(inner_w, PAGE_ROW_HEIGHT),
-                                        Sense::click(),
-                                    );
+                                    let (_, rect) = ui.allocate_space(vec2(inner_w, PAGE_ROW_HEIGHT));
+                                    let id = ui.make_persistent_id(("settings-page", index));
+                                    let resp = ui.interact(rect, id, Sense::click());
                                     let painter = ui.painter().with_clip_rect(rect);
                                     if is_selected {
                                         painter.rect_filled(rect, 0.0, highlight_bg);
@@ -159,8 +165,36 @@ impl Launcher {
                                     accessibility::selectable(&resp, egui::accesskit::Role::Tab, label, is_selected);
                                     accessibility::paint_focus(ui, &resp);
                                     if resp.clicked() {
-                                        *page = section;
+                                        resp.request_focus();
+                                        requested = Some(index);
                                     }
+                                    if resp.has_focus() && !ctx.memory(|memory| memory.any_popup_open()) {
+                                        ui.memory_mut(|memory| memory.set_focus_lock_filter(id, egui::EventFilter {
+                                            vertical_arrows: true,
+                                            ..Default::default()
+                                        }));
+                                        let next = ui.input_mut(|input| {
+                                            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                                Some(index.saturating_sub(1))
+                                            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                                Some((index + 1).min(pages.len() - 1))
+                                            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                                                Some(0)
+                                            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                                                Some(pages.len() - 1)
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                        if next.is_some() {
+                                            requested = next;
+                                        }
+                                    }
+                                }
+                                if let Some(index) = requested {
+                                    *page = pages[index].0;
+                                    let id = ui.make_persistent_id(("settings-page", index));
+                                    ui.memory_mut(|memory| memory.request_focus(id));
                                 }
                             });
                         });
@@ -235,9 +269,9 @@ impl Launcher {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.spacing_mut().button_padding = vec2(8.0, 4.0);
                             let btn_size = vec2(78.0, 24.0);
-                            let help = ui.add(egui::Button::new("Help").min_size(btn_size)).clicked();
-                            let cancel = ui.add(egui::Button::new("Cancel").min_size(btn_size)).clicked();
-                            let ok = ui.add(egui::Button::new("OK").min_size(btn_size)).clicked();
+                            let help = ui.add(egui::Button::new(tr("Help")).min_size(btn_size)).clicked();
+                            let cancel = ui.add(egui::Button::new(tr("Cancel")).min_size(btn_size)).clicked();
+                            let ok = ui.add(egui::Button::new(tr("OK")).min_size(btn_size)).clicked();
                             (help, cancel, ok)
                         },
                     ).inner;
@@ -279,14 +313,17 @@ impl Launcher {
         #[cfg(target_os = "macos")]
         let folder_access = self.folder_access.prepare(&self.store.root, &self.preferences);
         let requested = self.configured_folder(&self.preferences.instances_folder, "instances");
-        let replacement_store = if paths_match(&requested, self.store.instances_dir()) {
+        let replacement_store = if self.store.matches_locations(&requested, &self.preferences.additional_instance_dirs) {
             None
         } else {
-            if self.launcher_cancel.is_some() || !self.instance_downloads.is_empty() || self.modpack_install.is_some() {
+            if self.any_launch_active() || !self.instance_downloads.is_empty() || self.modpack_install.is_some() {
                 self.show_error(anyhow::anyhow!("Wait for the running instance or download before switching the instances folder"));
                 return false;
             }
-            match Store::with_instances_dir(self.store.root.clone(), requested) {
+            if !self.flush_all_native_editors() {
+                return false;
+            }
+            match Store::with_instance_dirs(self.store.root.clone(), requested, &self.preferences.additional_instance_dirs) {
                 Ok(store) => Some(store),
                 Err(error) => {
                     self.show_error(error.context("Open the configured instances folder"));
@@ -371,7 +408,7 @@ impl Launcher {
 
     pub(super) fn general_settings(&mut self, ui: &mut Ui) {
         settings_group_box(ui, "User Interface", |ui| {
-            ui.label("Instance Sorting");
+            ui.label(tr("Instance Sorting"));
             for (val, label) in [
                 ("By name", "By name"),
                 ("By last launched", "By last launched"),
@@ -383,7 +420,7 @@ impl Launcher {
                 }
             }
             ui.add_space(4.0);
-            ui.label("Instance Renaming");
+            ui.label(tr("Instance Renaming"));
             for (val, label) in [
                 ("Ask what to do", "Ask what to do"),
                 ("Always rename the folder", "Always rename the folder"),
@@ -396,13 +433,13 @@ impl Launcher {
             }
             ui.add_space(4.0);
             prism_checkbox(ui, &mut self.preferences.show_menu_bar, "Replace toolbar with menubar")
-                .on_hover_text("The menubar is more friendly for keyboard-driven interaction.");
+                .on_hover_text(tr("The menubar is more friendly for keyboard-driven interaction."));
             prism_checkbox(
                 ui,
                 &mut self.preferences.edit_instance_on_double_click,
                 "Open Edit window on instance double-click",
             )
-            .on_hover_text("Opens the edit instance window on double-clicking an instance instead of running the instance.");
+            .on_hover_text(tr("Opens the edit instance window on double-clicking an instance instead of running the instance."));
             prism_checkbox(
                 ui,
                 &mut self.preferences.detach_dialogs,
@@ -419,7 +456,7 @@ impl Launcher {
             ui.add_space(2.0);
             ui.add_enabled_ui(self.preferences.check_updates, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("How Often?");
+                    ui.label(tr("How Often?"));
                     let mut hours = self.preferences.effective_update_interval_hours();
                     if settings_spinbox(
                         ui,
@@ -438,7 +475,7 @@ impl Launcher {
                     }
                 })
                 .response
-                .on_hover_text("Checks on every launch. Set to 0 to turn off repeat checks while the launcher is open.");
+                .on_hover_text(tr("Checks on every launch. Set to 0 to turn off repeat checks while the launcher is open."));
             });
         });
         ui.add_space(8.0);
@@ -450,12 +487,13 @@ impl Launcher {
             let mut folder_row = |label: &str, tooltip: Option<&str>, path: &mut String, primary: bool| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let lbl = ui.add_sized([label_w, 22.0], egui::Label::new(label));
+                    let lbl = ui.add_sized([label_w, 22.0], egui::Label::new(tr(label)));
+                    let label_id = lbl.id;
                     if let Some(tip) = tooltip {
-                        lbl.on_hover_text(tip);
+                        lbl.on_hover_text(tr(tip));
                     }
-                    ui.add_sized([field_w, 22.0], egui::TextEdit::singleline(path));
-                    if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
+                    ui.add_sized([field_w, 22.0], egui::TextEdit::singleline(path)).labelled_by(label_id);
+                    if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Browse"))).clicked()
                         && let Some(picked) = rfd::FileDialog::new().pick_folder()
                     {
                         if primary {
@@ -512,7 +550,7 @@ impl Launcher {
                                     vec2(ui.available_width(), 88.0),
                                     Layout::centered_and_justified(egui::Direction::TopDown),
                                     |ui| {
-                                        ui.label(RichText::new("No additional instance folders.").weak());
+                                        ui.label(RichText::new(tr("No additional instance folders.")).weak());
                                     },
                                 );
                             } else {
@@ -554,14 +592,14 @@ impl Launcher {
                         .selected_additional_inst_dir
                         .is_some_and(|i| i < self.preferences.additional_instance_dirs.len());
                     if ui
-                        .add_enabled(can_remove, egui::Button::new("Remove").min_size(vec2(75.0, 22.0)))
+                        .add_enabled(can_remove, egui::Button::new(tr("Remove")).min_size(vec2(75.0, 22.0)))
                         .clicked()
                         && let Some(idx) = self.selected_additional_inst_dir.take()
                         && idx < self.preferences.additional_instance_dirs.len()
                     {
                         self.preferences.additional_instance_dirs.remove(idx);
                     }
-                    if ui.add(egui::Button::new("Add").min_size(vec2(75.0, 22.0))).clicked()
+                    if ui.add(egui::Button::new(tr("Add")).min_size(vec2(75.0, 22.0))).clicked()
                         && let Some(picked) = rfd::FileDialog::new().pick_folder()
                     {
                         self.try_add_additional_instance_dir(&picked);
@@ -576,16 +614,16 @@ impl Launcher {
                 &mut self.preferences.downloads_dir_watch_recursive,
                 "Check subfolders for blocked mods",
             )
-            .on_hover_text("When enabled, in addition to the downloads folder, its sub folders will also be searched when looking for resources (e.g. when looking for blocked mods on CurseForge).");
+            .on_hover_text(tr("When enabled, in addition to the downloads folder, its sub folders will also be searched when looking for resources (e.g. when looking for blocked mods on CurseForge)."));
             prism_checkbox(
                 ui,
                 &mut self.preferences.downloads_dir_move,
                 "Move blocked mods instead of copying them",
             )
-            .on_hover_text("When enabled, it will move blocked resources instead of copying them.");
+            .on_hover_text(tr("When enabled, it will move blocked resources instead of copying them."));
             let mut keep_meta = !self.preferences.mod_metadata_disabled;
             if prism_checkbox(ui, &mut keep_meta, "Keep track of mod metadata")
-                .on_hover_text("Store version information provided by mod providers (like Modrinth or CurseForge) for mods.")
+                .on_hover_text(tr("Store version information provided by mod providers (like Modrinth or CurseForge) for mods."))
                 .changed()
             {
                 self.preferences.mod_metadata_disabled = !keep_meta;
@@ -598,7 +636,7 @@ impl Launcher {
             }
             let mut auto_deps = !self.preferences.mod_dependencies_disabled;
             if prism_checkbox(ui, &mut auto_deps, "Install dependencies automatically")
-                .on_hover_text("Automatically detect, install, and update mod dependencies.")
+                .on_hover_text(tr("Automatically detect, install, and update mod dependencies."))
                 .changed()
             {
                 self.preferences.mod_dependencies_disabled = !auto_deps;
@@ -608,21 +646,21 @@ impl Launcher {
                 &mut self.preferences.show_mod_incompat,
                 "Detect and show mod incompatibilities (experimental)",
             )
-            .on_hover_text("Currently this just shows mods which are not marked as compatible with the current Minecraft version.");
+            .on_hover_text(tr("Currently this just shows mods which are not marked as compatible with the current Minecraft version."));
             let mut prompt_update = !self.preferences.skip_modpack_update_prompt;
             if prism_checkbox(
                 ui,
                 &mut prompt_update,
                 "Suggest to update an existing instance during modpack installation",
             )
-            .on_hover_text("When creating a new modpack instance, suggest updating an existing instance instead.")
+            .on_hover_text(tr("When creating a new modpack instance, suggest updating an existing instance instead."))
             .changed()
             {
                 self.preferences.skip_modpack_update_prompt = !prompt_update;
             }
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.label("Mod Update Channel:");
+                ui.label(tr("Mod Update Channel:"));
                 egui::ComboBox::from_id_salt("mod_update_channel")
                     .selected_text(&self.preferences.mod_update_channel)
                     .width(210.0)
@@ -644,12 +682,12 @@ impl Launcher {
                 &mut self.preferences.download_game_files,
                 "Download game files during instance creation",
             )
-            .on_hover_text("Downloads required game files while creating the instance. Disable this to skip the initial download and fetch files when the instance is launched instead.");
+            .on_hover_text(tr("Downloads required game files while creating the instance. Disable this to skip the initial download and fetch files when the instance is launched instead."));
         });
         ui.add_space(8.0);
         settings_group_box(ui, "Console", |ui| {
             ui.horizontal(|ui| {
-                ui.label("Log History Limit:");
+                ui.label(tr("Log History Limit:"));
                 settings_spinbox(
                     ui,
                     &mut self.preferences.console_max_lines,
@@ -706,11 +744,13 @@ impl Launcher {
     }
 
     pub(super) fn language_settings(&mut self, ui: &mut Ui, width: f32, height: f32) {
-        self.render_language_selector(ui, width, height);
+        self.render_language_selector(ui, width, height, true);
     }
 
-    pub(super) fn render_language_selector(&mut self, ui: &mut Ui, width: f32, height: f32) {
-        let table_h = (height - 54.0).max(140.0);
+    pub(super) fn render_language_selector(&mut self, ui: &mut Ui, width: f32, height: f32, show_refresh: bool) {
+        let show_status = self.localization.loading || self.localization.error.is_some()
+            || self.localization.languages.iter().any(|lang| lang.id == self.preferences.language && !lang.local);
+        let table_h = (height - if show_refresh || show_status { 90.0 } else { 66.0 }).max(140.0);
         let col_comp = 108.0_f32;
         let col_lang = (width - col_comp - 8.0).max(120.0);
         let (highlight_bg, highlight_fg) = Self::prism_highlight_colors(ui.visuals());
@@ -718,7 +758,8 @@ impl Launcher {
 
         let ctx = ui.ctx().clone();
         let list = ui.make_persistent_id("language_accessibility_list");
-        accessibility::container(&ctx, list, egui::accesskit::Role::ListBox, "Languages");
+        accessibility::container(&ctx, list, egui::accesskit::Role::ListBox, &tr("Languages"));
+        let languages = self.localization.languages.clone();
         ctx.with_accessibility_parent(list, || settings_table_frame(
             ui,
             TableFrameSpec {
@@ -727,12 +768,15 @@ impl Launcher {
                 height: table_h,
                 headers: &[("Language", col_lang), ("Completeness", col_comp)],
                 empty_hint: None,
-                row_count: LANGUAGES.len(),
+                row_count: languages.len(),
             },
             |ui, idx, row_w| {
-                let (name, pct) = LANGUAGES[idx];
-                let is_selected = self.preferences.language == name;
-                let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 22.0), Sense::click());
+                let language = &languages[idx];
+                let name = &language.name;
+                let pct = language.completeness.map_or_else(|| tr("Local").into_owned(), |pct| format!("{}%", localization::number(&format!("{pct:.1}"))));
+                let is_selected = self.preferences.language == language.id;
+                let (_, rect) = ui.allocate_space(vec2(row_w, 18.0));
+                let resp = ui.interact(rect, list.with(&language.id), Sense::click());
                 let bg = if is_selected {
                     highlight_bg
                 } else if resp.hovered() {
@@ -754,26 +798,71 @@ impl Launcher {
                 ui.painter().text(
                     pos2(rect.left() + col_lang + 6.0, rect.center().y),
                     Align2::LEFT_CENTER,
-                    pct,
+                    &pct,
                     FontId::proportional(12.0),
                     fg,
                 );
                 accessibility::selectable(&resp, egui::accesskit::Role::ListBoxOption, name, is_selected);
                 ctx.accesskit_node_builder(resp.id, |node| {
-                    node.set_description(format!("Translation completeness {pct}"));
+                    node.set_description(localization::tr_args("Translation completeness %1", &[&pct]));
                 });
                 accessibility::paint_focus(ui, &resp);
+                if resp.gained_focus() {
+                    resp.scroll_to_me(None);
+                }
                 if resp.clicked() {
-                    self.preferences.language = name.into();
+                    resp.request_focus();
+                    self.localization.select(&mut self.preferences.language, &language.id);
+                    ctx.request_repaint();
+                }
+                if resp.has_focus() {
+                    ctx.memory_mut(|memory| memory.set_focus_lock_filter(resp.id, egui::EventFilter {
+                        vertical_arrows: true,
+                        ..Default::default()
+                    }));
+                    let target = ui.input_mut(|input| {
+                        let key = |input: &mut egui::InputState, key| input.consume_key(egui::Modifiers::NONE, key);
+                        if key(input, egui::Key::ArrowUp) {
+                            Some(idx.saturating_sub(1))
+                        } else if key(input, egui::Key::ArrowDown) {
+                            Some((idx + 1).min(languages.len() - 1))
+                        } else if key(input, egui::Key::Home) {
+                            Some(0)
+                        } else if key(input, egui::Key::End) {
+                            Some(languages.len() - 1)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(target) = target {
+                        let id = &languages[target].id;
+                        ctx.memory_mut(|memory| memory.request_focus(list.with(id)));
+                        self.localization.select(&mut self.preferences.language, id);
+                        ctx.request_repaint();
+                    }
                 }
             },
         ));
+        if show_refresh || show_status {
+            ui.horizontal(|ui| {
+                if show_refresh && ui.add_enabled(!self.localization.loading, egui::Button::new(tr("Refresh"))).clicked() {
+                    self.localization.refresh();
+                }
+                if self.localization.loading {
+                    ui.spinner();
+                    ui.label(tr("Downloading translations..."));
+                } else if let Some(error) = &self.localization.error {
+                    ui.label(tr("Translation download failed")).on_hover_text(error);
+                } else if languages.iter().find(|lang| lang.id == self.preferences.language).is_some_and(|lang| !lang.local) {
+                    ui.label(tr("Translation is not downloaded."));
+                }
+            });
+        }
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label("Don't see your language or the quality is poor?");
-            let _ = ui.hyperlink_to("Help us with translations!", "https://hosted.weblate.org/projects/prismlauncher/launcher/");
-        });
+        rich_text::render(ui, &localization::tr_args(
+            "Don't see your language or the quality is poor?<br/><a href=\"%1\">Help us with translations!</a>",
+            &["https://hosted.weblate.org/projects/prismlauncher/launcher/"],
+        ));
         ui.add_space(4.0);
         prism_checkbox(
             ui,
@@ -791,7 +880,7 @@ impl Launcher {
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.add_sized([label_w, 22.0], egui::Label::new("Theme:"));
+                ui.add_sized([label_w, 22.0], egui::Label::new(tr("Theme:")));
                 let selected_id = self
                     .theme_registry
                     .canonical_id(&self.preferences.theme_name)
@@ -801,19 +890,19 @@ impl Launcher {
                     .descriptors()
                     .iter()
                     .find(|d| d.id == selected_id)
-                    .map(|d| d.name.clone())
+                    .map(|d| self.theme_registry.display_name(d).into_owned())
                     .unwrap_or_else(|| self.preferences.theme_name.clone());
                 let os_dark = self.os_dark_mode(ui.ctx());
                 let descriptors = self.theme_registry.descriptors().to_vec();
-                egui::ComboBox::from_id_salt("app_theme")
-                    .selected_text(selected_label)
+                let response = egui::ComboBox::from_id_salt("app_theme")
+                    .selected_text(selected_label.clone())
                     .width(combo_w)
                     .show_ui(ui, |ui| {
                         for desc in descriptors {
                             let selected = desc.id == selected_id;
-                            let mut resp = ui.selectable_label(selected, &desc.name);
+                            let mut resp = ui.selectable_label(selected, self.theme_registry.display_name(&desc));
                             if !desc.tooltip.is_empty() {
-                                resp = resp.on_hover_text(&desc.tooltip);
+                                resp = resp.on_hover_text(tr(&desc.tooltip));
                             }
                             if resp.clicked() {
                                 let resolved = self.theme_registry.resolve(&desc.id, os_dark);
@@ -824,13 +913,14 @@ impl Launcher {
                             }
                         }
                     });
-                if ui.add_sized([btn_w, 22.0], egui::Button::new("Open Folder")).clicked() {
+                super::accessibility::combo_value(&response.response, &tr("Theme:"), &selected_label);
+                if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Open Folder"))).clicked() {
                     self.open_subfolder("themes");
                 }
             });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.add_sized([label_w, 22.0], egui::Label::new("Icons:"));
+                ui.add_sized([label_w, 22.0], egui::Label::new(tr("Icons:")));
                 let selected_icon_id = self
                     .artwork
                     .icon_registry
@@ -842,19 +932,19 @@ impl Launcher {
                     .descriptors()
                     .iter()
                     .find(|d| d.id == selected_icon_id)
-                    .map(|d| d.name.clone())
+                    .map(|d| if d.is_custom { d.name.clone() } else { tr(&d.name).into_owned() })
                     .unwrap_or_else(|| self.preferences.icon_theme.clone());
                 let descriptors = self.artwork.icon_registry.descriptors().to_vec();
                 let mut icons_changed = false;
-                egui::ComboBox::from_id_salt("app_icons")
-                    .selected_text(selected_icon_label)
+                let response = egui::ComboBox::from_id_salt("app_icons")
+                    .selected_text(selected_icon_label.clone())
                     .width(combo_w)
                     .show_ui(ui, |ui| {
                         for desc in descriptors {
                             let selected = desc.id == selected_icon_id;
-                            let mut resp = ui.selectable_label(selected, &desc.name);
+                            let mut resp = ui.selectable_label(selected, if desc.is_custom { std::borrow::Cow::Borrowed(desc.name.as_str()) } else { tr(&desc.name) });
                             if !desc.comment.is_empty() {
-                                resp = resp.on_hover_text(&desc.comment);
+                                resp = resp.on_hover_text(if desc.is_custom { std::borrow::Cow::Borrowed(desc.comment.as_str()) } else { tr(&desc.comment) });
                             }
                             if resp.clicked() {
                                 self.preferences.icon_theme = desc.name.clone();
@@ -862,16 +952,17 @@ impl Launcher {
                             }
                         }
                     });
+                super::accessibility::combo_value(&response.response, &tr("Icons:"), &selected_icon_label);
                 if icons_changed {
                     self.artwork.set_icon_theme(ui.ctx(), &self.preferences.icon_theme);
                 }
-                if ui.add_sized([btn_w, 22.0], egui::Button::new("Open Folder")).clicked() {
+                if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Open Folder"))).clicked() {
                     self.open_subfolder("iconthemes");
                 }
             });
             ui.horizontal(|ui| {
                 ui.add_space(label_w + 6.0);
-                if ui.add_sized([btn_w, 22.0], egui::Button::new("Reload All")).clicked() {
+                if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Reload All"))).clicked() {
                     self.reload_theme_registry();
                     self.artwork.clear_custom_cache();
                     self.apply_theme(ui.ctx());
@@ -887,7 +978,7 @@ impl Launcher {
         ui.add_space(8.0);
         settings_group_box(ui, "", |ui| {
             ui.horizontal(|ui| {
-                ui.label("Console Font:");
+                ui.label(tr("Console Font:"));
                 egui::ComboBox::from_id_salt("console_font")
                     .selected_text(&self.preferences.console_font)
                     .width(190.0)
@@ -925,7 +1016,6 @@ impl Launcher {
                     "delete",
                     "about",
                     "settings",
-                    "cat",
                 ] {
                     self.artwork.glyph(ui, icon, 18.0);
                 }
@@ -976,7 +1066,7 @@ impl Launcher {
                             }
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
-                                ui.label("Window Size:");
+                                ui.label(tr("Window Size:"));
                                 if settings_spinbox(
                                     ui,
                                     &mut self.preferences.window_width,
@@ -1002,7 +1092,7 @@ impl Launcher {
                                 ) {
                                     self.preferences.default_window_size_applied = true;
                                 }
-                                ui.label("pixels");
+                                ui.label(tr("pixels"));
                             });
                             ui.add_space(4.0);
                             prism_checkbox(
@@ -1067,7 +1157,7 @@ impl Launcher {
                                 &mut self.preferences.online_fixes,
                                 "Enable online fixes (experimental)",
                             )
-                            .on_hover_text("Emulates usages of old online services which are no longer operating. Current fixes include: skin and online mode support.");
+                            .on_hover_text(tr("Emulates usages of old online services which are no longer operating. Current fixes include: skin and online mode support."));
                         });
                         ui.add_space(8.0);
                         settings_group_box(ui, "Native Libraries", |ui| {
@@ -1088,7 +1178,7 @@ impl Launcher {
                                             [field_w, 22.0],
                                             egui::TextEdit::singleline(path).hint_text(hint),
                                         );
-                                        if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
+                                        if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Browse"))).clicked()
                                             && let Some(picked) = rfd::FileDialog::new().pick_file()
                                         {
                                             *path = picked.to_string_lossy().into_owned();
@@ -1135,9 +1225,9 @@ impl Launcher {
                                 &mut self.preferences.use_discrete_gpu,
                                 "Use discrete GPU",
                             )
-                            .on_hover_text("Use the discrete GPU instead of the primary GPU.");
+                            .on_hover_text(tr("Use the discrete GPU instead of the primary GPU."));
                             prism_checkbox(ui, &mut self.preferences.use_zink, "Use Zink")
-                                .on_hover_text("Use Zink, a Mesa OpenGL driver that implements OpenGL on top of Vulkan. Performance may vary depending on the situation.");
+                                .on_hover_text(tr("Use Zink, a Mesa OpenGL driver that implements OpenGL on top of Vulkan. Performance may vary depending on the situation."));
                         });
                     });
                 }
@@ -1151,7 +1241,7 @@ impl Launcher {
                 MinecraftSubTab::EnvironmentVariables => {
                     ui.horizontal(|ui| {
                         let btn_size = vec2(74.0, 22.0);
-                        if ui.add(egui::Button::new("Add").min_size(btn_size)).clicked() {
+                        if ui.add(egui::Button::new(tr("Add")).min_size(btn_size)).clicked() {
                             self.preferences.env_vars.push(("ENV_VAR".into(), "value".into()));
                             self.selected_env_var_idx = Some(self.preferences.env_vars.len() - 1);
                         }
@@ -1159,7 +1249,7 @@ impl Launcher {
                             .selected_env_var_idx
                             .is_some_and(|i| i < self.preferences.env_vars.len());
                         if ui
-                            .add_enabled(can_remove, egui::Button::new("Remove").min_size(btn_size))
+                            .add_enabled(can_remove, egui::Button::new(tr("Remove")).min_size(btn_size))
                             .clicked()
                             && let Some(idx) = self.selected_env_var_idx.take()
                             && idx < self.preferences.env_vars.len()
@@ -1170,7 +1260,7 @@ impl Launcher {
                             if ui
                                 .add_enabled(
                                     !self.preferences.env_vars.is_empty(),
-                                    egui::Button::new("Clear").min_size(btn_size),
+                                    egui::Button::new(tr("Clear")).min_size(btn_size),
                                 )
                                 .clicked()
                             {
@@ -1244,7 +1334,7 @@ impl Launcher {
                 JavaSubTab::General => {
                     settings_scroll_frame(ui, "java_general_scroll", inner_w, inner_h, |ui| {
                         settings_group_box(ui, "Java Installation", |ui| {
-                            ui.label("Java Executable");
+                            ui.label(tr("Java Executable"));
                             if ui
                                 .add(egui::TextEdit::singleline(&mut self.preferences.java).desired_width(ui.available_width()))
                                 .changed()
@@ -1254,11 +1344,11 @@ impl Launcher {
                             }
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                if ui.add(egui::Button::new("Detect").min_size(vec2(75.0, 22.0))).clicked() {
+                                if ui.add(egui::Button::new(tr("Detect")).min_size(vec2(75.0, 22.0))).clicked() {
                                     self.start_java_discovery(ui.ctx());
                                     self.java_subtab = JavaSubTab::Installations;
                                 }
-                                if ui.add(egui::Button::new("Browse").min_size(vec2(75.0, 22.0))).clicked()
+                                if ui.add(egui::Button::new(tr("Browse")).min_size(vec2(75.0, 22.0))).clicked()
                                     && let Some(picked) = rfd::FileDialog::new().pick_file()
                                 {
                                     self.preferences.java = picked.to_string_lossy().into_owned();
@@ -1291,7 +1381,7 @@ impl Launcher {
                                     &mut self.preferences.autodownload_java,
                                     "Auto-download Mojang Java",
                                 )
-                                .on_hover_text("Automatically downloads and selects the Java build recommended by Mojang.");
+                                .on_hover_text(tr("Automatically downloads and selects the Java build recommended by Mojang."));
                             });
                             ui.add_space(4.0);
                             ui.add_enabled_ui(self.preferences.autodetect_java, |ui| {
@@ -1309,7 +1399,7 @@ impl Launcher {
                                             .unwrap_or_default();
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 5.0;
-                                            ui.add_sized([label_w, 22.0], egui::Label::new(format!("Java {major}:")));
+                                            ui.add_sized([label_w, 22.0], egui::Label::new(localization::tr_args("Java %1:", &[&major.to_string()])));
                                             if ui.add_sized([field_w, 22.0], egui::TextEdit::singleline(&mut path)).changed() {
                                                 if path.trim().is_empty() {
                                                     self.preferences.pinned_java_paths.remove(&key);
@@ -1317,7 +1407,7 @@ impl Launcher {
                                                     self.preferences.pinned_java_paths.insert(key.clone(), path.clone());
                                                 }
                                             }
-                                            if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
+                                            if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Browse"))).clicked()
                                                 && let Some(picked) = rfd::FileDialog::new().pick_file()
                                             {
                                                 self.preferences.pinned_java_paths.insert(
@@ -1325,7 +1415,7 @@ impl Launcher {
                                                     picked.to_string_lossy().into_owned(),
                                                 );
                                             }
-                                            if ui.add_sized([btn_w, 22.0], egui::Button::new("Detect")).clicked() {
+                                            if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Detect"))).clicked() {
                                                 self.start_java_discovery(ui.ctx());
                                                 self.java_subtab = JavaSubTab::Installations;
                                             }
@@ -1338,7 +1428,7 @@ impl Launcher {
                                 if ui
                                     .add_enabled(
                                         self.java_test_request.is_none(),
-                                        egui::Button::new("Test Settings").min_size(vec2(105.0, 22.0)),
+                                        egui::Button::new(tr("Test Settings")).min_size(vec2(105.0, 22.0)),
                                     )
                                     .clicked()
                                 {
@@ -1366,7 +1456,7 @@ impl Launcher {
                             if self.java_test_request.is_some() {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label("Testing Java…");
+                                    ui.label(tr("Testing Java…"));
                                 });
                             } else if let Some(status) = &self.java_test_status {
                                 ui.add_space(2.0);
@@ -1386,7 +1476,7 @@ impl Launcher {
                             let mut permgen = self.preferences.permgen_mb.unwrap_or(128).clamp(4, 1_048_576);
                             let label_w = 175.0_f32;
                             ui.horizontal(|ui| {
-                                ui.add_sized([label_w, 22.0], egui::Label::new("Minimum Memory Usage:"));
+                                ui.add_sized([label_w, 22.0], egui::Label::new(tr("Minimum Memory Usage:")));
                                 if settings_spinbox(
                                     ui,
                                     &mut min,
@@ -1403,10 +1493,10 @@ impl Launcher {
                                     self.java_test_request = None;
                                     self.java_test_status = None;
                                 }
-                                ui.label("(-Xms)");
+                                ui.label(tr("(-Xms)"));
                             });
                             ui.horizontal(|ui| {
-                                ui.add_sized([label_w, 22.0], egui::Label::new("Maximum Memory Usage:"));
+                                ui.add_sized([label_w, 22.0], egui::Label::new(tr("Maximum Memory Usage:")));
                                 if settings_spinbox(
                                     ui,
                                     &mut max,
@@ -1423,10 +1513,10 @@ impl Launcher {
                                     self.java_test_request = None;
                                     self.java_test_status = None;
                                 }
-                                ui.label("(-Xmx)");
+                                ui.label(tr("(-Xmx)"));
                             });
                             ui.horizontal(|ui| {
-                                ui.add_sized([label_w, 22.0], egui::Label::new("PermGen Size:"));
+                                ui.add_sized([label_w, 22.0], egui::Label::new(tr("PermGen Size:")));
                                 if settings_spinbox(
                                     ui,
                                     &mut permgen,
@@ -1441,7 +1531,7 @@ impl Launcher {
                                 ) {
                                     self.preferences.permgen_mb = Some(permgen);
                                 }
-                                ui.label("(-XX:PermSize)");
+                                ui.label(tr("(-XX:PermSize)"));
                             });
                             ui.add_space(4.0);
                             prism_checkbox(
@@ -1757,7 +1847,7 @@ impl Launcher {
                     ui.add_space(6.0);
                     settings_group_box(ui, "Add Offline Account", |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Username:");
+                            ui.label(tr("Username:"));
                             let field_w = (ui.available_width() - 190.0).max(110.0);
                             let edit = ui.add(
                                 egui::TextEdit::singleline(&mut self.offline_name_input).desired_width(field_w),
@@ -1767,7 +1857,7 @@ impl Launcher {
                                 self.offline_name_input.trim(),
                                 self.offline_name_allow_invalid,
                             );
-                            if (ui.add_enabled(valid, egui::Button::new("Add").min_size(vec2(56.0, 22.0))).clicked() || enter)
+                            if (ui.add_enabled(valid, egui::Button::new(tr("Add")).min_size(vec2(56.0, 22.0))).clicked() || enter)
                                 && valid
                             {
                                 match auth::add_offline(&self.store.root, &self.offline_name_input) {
@@ -1787,12 +1877,12 @@ impl Launcher {
                                     Err(err) => self.show_error(err),
                                 }
                             }
-                            if ui.add(egui::Button::new("Cancel").min_size(vec2(58.0, 22.0))).clicked() {
+                            if ui.add(egui::Button::new(tr("Cancel")).min_size(vec2(58.0, 22.0))).clicked() {
                                 self.show_offline_account_input = false;
                                 self.offline_name_allow_invalid = false;
                             }
                         });
-                        ui.checkbox(&mut self.offline_name_allow_invalid, "Allow invalid usernames");
+                        ui.checkbox(&mut self.offline_name_allow_invalid, tr("Allow invalid usernames"));
                     });
                 }
             });
@@ -1846,7 +1936,7 @@ impl Launcher {
 
     pub(super) fn services_settings(&mut self, ui: &mut Ui) {
         settings_group_box(ui, "Pastebin Service", |ui| {
-            ui.label("Paste Service Type");
+            ui.label(tr("Paste Service Type"));
             let paste_changed_from_initial = self
                 .settings_initial_pastebin
                 .as_deref()
@@ -1872,7 +1962,7 @@ impl Launcher {
                     }
                 });
             ui.add_space(4.0);
-            ui.label("Base URL");
+            ui.label(tr("Base URL"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.pastebin_base_url)
                     .hint_text(default_base)
@@ -1881,7 +1971,7 @@ impl Launcher {
             if paste_changed_from_initial && !self.preferences.pastebin_base_url.trim().is_empty() {
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Note: you probably want to change or clear the Base URL after changing the paste service type.")
+                    RichText::new(tr("Note: you probably want to change or clear the Base URL after changing the paste service type."))
                         .size(11.5)
                         .color(ui.visuals().weak_text_color()),
                 );
@@ -1889,7 +1979,7 @@ impl Launcher {
         });
         ui.add_space(8.0);
         settings_group_box(ui, "Metadata Server", |ui| {
-            ui.label("You can set this to a third-party metadata server to use patched libraries or other hacks.");
+            ui.label(tr("You can set this to a third-party metadata server to use patched libraries or other hacks."));
             ui.add_space(2.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.metadata_server_url)
@@ -1899,7 +1989,7 @@ impl Launcher {
         });
         ui.add_space(8.0);
         settings_group_box(ui, "Assets Server", |ui| {
-            ui.label("You can set this to another server if you have problems with downloading assets.");
+            ui.label(tr("You can set this to another server if you have problems with downloading assets."));
             ui.add_space(2.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.assets_server_url)
@@ -1909,7 +1999,7 @@ impl Launcher {
         });
         ui.add_space(8.0);
         settings_group_box(ui, "Legacy FML Libraries Server", |ui| {
-            ui.label("You can set this to another server if you have problems with downloading legacy FML libraries (Minecraft 1.5.2 and earlier).");
+            ui.label(tr("You can set this to another server if you have problems with downloading legacy FML libraries (Minecraft 1.5.2 and earlier)."));
             ui.add_space(2.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.legacy_fml_libs_url)
@@ -1921,38 +2011,38 @@ impl Launcher {
         settings_group_box(ui, "User Agent", |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.user_agent)
-                    .hint_text("Use Default")
+                    .hint_text(tr("Use Default"))
                     .desired_width(ui.available_width()),
             );
             ui.add_space(2.0);
-            ui.label("Enter a custom User Agent here. The special string $LAUNCHER_VER will be replaced with the version of the launcher.");
+            ui.label(tr("Enter a custom User Agent here. The special string $LAUNCHER_VER will be replaced with the version of the launcher."));
         });
         ui.add_space(8.0);
         settings_group_box(ui, "API Keys", |ui| {
-            ui.label("Modrinth");
+            ui.label(tr("Modrinth"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.modrinth_token)
                     .password(true)
-                    .hint_text("Use None")
+                    .hint_text(tr("Use None"))
                     .desired_width(ui.available_width()),
             );
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(
-                    RichText::new("Note: you only need to set this to access private data. Read the")
+                    RichText::new(tr("Note: you only need to set this to access private data. Read the"))
                         .color(ui.visuals().weak_text_color()),
                 );
-                let _ = ui.hyperlink_to("documentation", "https://docs.modrinth.com/api/#authentication");
-                ui.label(RichText::new("for more information.").color(ui.visuals().weak_text_color()));
+                let _ = ui.hyperlink_to(tr("documentation"), "https://docs.modrinth.com/api/#authentication");
+                ui.label(RichText::new(tr("for more information.")).color(ui.visuals().weak_text_color()));
             });
             ui.add_space(6.0);
 
-            ui.label("CurseForge");
+            ui.label(tr("CurseForge"));
             let has_default_cf_key = crate::build_config::curseforge_api_key().is_some();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let test = ui.add_enabled(
                     !matches!(self.curseforge_key_check, Request::Loading(_)),
-                    egui::Button::new("Test CurseForge Key"),
+                    egui::Button::new(tr("Test CurseForge Key")),
                 );
                 if ui
                     .add(
@@ -1975,26 +2065,26 @@ impl Launcher {
             });
             if has_default_cf_key {
                 ui.label(
-                    RichText::new("Note: you probably don't need to set this if CurseForge already works.")
+                    RichText::new(tr("Note: you probably don't need to set this if CurseForge already works."))
                         .color(ui.visuals().weak_text_color()),
                 );
             } else {
                 ui.label(
-                    RichText::new("CurseForge browsing and downloads require an approved API key.")
+                    RichText::new(tr("CurseForge browsing and downloads require an approved API key."))
                         .color(ui.visuals().weak_text_color()),
                 );
                 ui.hyperlink_to(
-                    "How to apply for a CurseForge API key",
+                    tr("How to apply for a CurseForge API key"),
                     "https://support.curseforge.com/support/solutions/articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key",
                 );
             }
             match &self.curseforge_key_check {
                 Request::Idle => {}
                 Request::Loading(_) => {
-                    ui.label("Checking CurseForge…");
+                    ui.label(tr("Checking CurseForge…"));
                 }
                 Request::Ready(()) => {
-                    ui.label("CurseForge modpack search works with this key.");
+                    ui.label(tr("CurseForge modpack search works with this key."));
                 }
                 Request::Failed(error) => {
                     ui.colored_label(ui.visuals().error_fg_color, error);
@@ -2007,25 +2097,25 @@ impl Launcher {
             );
             ui.add_space(6.0);
 
-            ui.label("Technic");
+            ui.label(tr("Technic"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.technic_client_id)
-                    .hint_text("Use Default")
+                    .hint_text(tr("Use Default"))
                     .desired_width(ui.available_width()),
             );
             ui.label(
-                RichText::new("Note: you only need to set this to access private data.")
+                RichText::new(tr("Note: you only need to set this to access private data."))
                     .color(ui.visuals().weak_text_color()),
             );
             ui.add_space(6.0);
-            ui.label("Microsoft Authentication");
+            ui.label(tr("Microsoft Authentication"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.preferences.msa_client_id_override)
-                    .hint_text("Use Default")
+                    .hint_text(tr("Use Default"))
                     .desired_width(ui.available_width()),
             );
             ui.label(
-                RichText::new("Client ID override for Microsoft Authentication (Azure App Registration UUID).")
+                RichText::new(tr("Client ID override for Microsoft Authentication (Azure App Registration UUID)."))
                     .color(ui.visuals().weak_text_color()),
             );
             let msa_trimmed = self.preferences.msa_client_id_override.trim();
@@ -2066,7 +2156,7 @@ impl Launcher {
 
     pub(super) fn tools_settings(&mut self, ui: &mut Ui) {
         settings_group_box(ui, "Editors", |ui| {
-            ui.label("Text Editor");
+            ui.label(tr("Text Editor"));
             let inner_w = ui.available_width();
             let btn_w = 75.0_f32;
             let field_w = (inner_w - btn_w - 8.0).max(120.0);
@@ -2075,7 +2165,7 @@ impl Launcher {
                     [field_w, 22.0],
                     egui::TextEdit::singleline(&mut self.preferences.text_editor_path),
                 );
-                if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
+                if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Browse"))).clicked()
                     && let Some(picked) = rfd::FileDialog::new().pick_file()
                 {
                     if is_executable_file(&picked) {
@@ -2092,25 +2182,25 @@ impl Launcher {
                 }
             });
             ui.label(
-                RichText::new("Used to edit component JSON files.")
+                RichText::new(tr("Used to edit component JSON files."))
                     .color(ui.visuals().weak_text_color()),
             );
         });
         ui.add_space(8.0);
         settings_group_box(ui, "Profilers", |ui| {
-            ui.label("Profilers are accessible through the Launch dropdown menu.");
+            ui.label(tr("Profilers are accessible through the Launch dropdown menu."));
             ui.add_space(4.0);
             let label_w = 68.0_f32;
             let btn_w = 75.0_f32;
             let field_w = (ui.available_width() - label_w - btn_w - 14.0).max(110.0);
 
             ui.horizontal(|ui| {
-                ui.add_sized([label_w, 22.0], egui::Label::new("JProfiler"));
+                ui.add_sized([label_w, 22.0], egui::Label::new(tr("JProfiler")));
                 ui.add_sized(
                     [field_w, 22.0],
                     egui::TextEdit::singleline(&mut self.preferences.jprofiler_path),
                 );
-                if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
+                if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Browse"))).clicked()
                     && let Some(picked) = rfd::FileDialog::new().pick_folder()
                 {
                     self.preferences.jprofiler_path = picked.to_string_lossy().into_owned();
@@ -2118,24 +2208,24 @@ impl Launcher {
             });
             ui.horizontal(|ui| {
                 ui.add_space(label_w + 6.0);
-                if ui.add_sized([btn_w, 22.0], egui::Button::new("Check")).clicked() {
+                if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Check"))).clicked() {
                     self.check_profiler_setup("JProfiler");
                 }
                 ui.add_space(6.0);
                 let _ = ui.hyperlink_to(
-                    "JProfiler Website",
+                    tr("JProfiler Website"),
                     "https://www.ej-technologies.com/products/jprofiler/overview.html",
                 );
             });
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
-                ui.add_sized([label_w, 22.0], egui::Label::new("VisualVM"));
+                ui.add_sized([label_w, 22.0], egui::Label::new(tr("VisualVM")));
                 ui.add_sized(
                     [field_w, 22.0],
                     egui::TextEdit::singleline(&mut self.preferences.visualvm_path),
                 );
-                if ui.add_sized([btn_w, 22.0], egui::Button::new("Browse")).clicked()
+                if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Browse"))).clicked()
                     && let Some(picked) = rfd::FileDialog::new().pick_file()
                 {
                     self.preferences.visualvm_path = picked.to_string_lossy().into_owned();
@@ -2143,11 +2233,11 @@ impl Launcher {
             });
             ui.horizontal(|ui| {
                 ui.add_space(label_w + 6.0);
-                if ui.add_sized([btn_w, 22.0], egui::Button::new("Check")).clicked() {
+                if ui.add_sized([btn_w, 22.0], egui::Button::new(tr("Check"))).clicked() {
                     self.check_profiler_setup("VisualVM");
                 }
                 ui.add_space(6.0);
-                let _ = ui.hyperlink_to("VisualVM Website", "https://visualvm.github.io/");
+                let _ = ui.hyperlink_to(tr("VisualVM Website"), "https://visualvm.github.io/");
             });
         });
         ui.add_space(8.0);
@@ -2158,7 +2248,7 @@ impl Launcher {
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new("Add").min_size(vec2(75.0, 22.0))).clicked() {
+                if ui.add(egui::Button::new(tr("Add")).min_size(vec2(75.0, 22.0))).clicked() {
                     self.preferences.world_tools.push((String::new(), String::new()));
                     self.selected_world_tool_idx = Some(self.preferences.world_tools.len() - 1);
                 }
@@ -2166,7 +2256,7 @@ impl Launcher {
                     .selected_world_tool_idx
                     .is_some_and(|i| i < self.preferences.world_tools.len());
                 if ui
-                    .add_enabled(can_remove, egui::Button::new("Remove").min_size(vec2(75.0, 22.0)))
+                    .add_enabled(can_remove, egui::Button::new(tr("Remove")).min_size(vec2(75.0, 22.0)))
                     .clicked()
                     && let Some(idx) = self.selected_world_tool_idx.take()
                     && idx < self.preferences.world_tools.len()
@@ -2248,7 +2338,7 @@ impl Launcher {
     }
 
     pub(super) fn proxy_settings(&mut self, ui: &mut Ui) {
-        ui.label("This only applies to the launcher. Minecraft does not accept proxy settings.");
+        ui.label(tr("This only applies to the launcher. Minecraft does not accept proxy settings."));
         ui.add_space(4.0);
         settings_group_box(ui, "Type", |ui| {
             for (val, label, tip) in [
@@ -2303,18 +2393,18 @@ impl Launcher {
                 let label_w = 82.0_f32;
                 let field_w = (ui.available_width() - label_w - 8.0).max(140.0);
                 ui.horizontal(|ui| {
-                    ui.add_sized([label_w, 22.0], egui::Label::new("Username:"));
+                    ui.add_sized([label_w, 22.0], egui::Label::new(tr("Username:")));
                     ui.add_sized([field_w, 22.0], egui::TextEdit::singleline(&mut self.preferences.proxy_user));
                 });
                 ui.horizontal(|ui| {
-                    ui.add_sized([label_w, 22.0], egui::Label::new("Password:"));
+                    ui.add_sized([label_w, 22.0], egui::Label::new(tr("Password:")));
                     ui.add_sized(
                         [field_w, 22.0],
                         egui::TextEdit::singleline(&mut self.preferences.proxy_pass).password(true),
                     );
                 });
                 ui.add_space(2.0);
-                ui.label("Note: Proxy username and password are stored in plain text inside the launcher's configuration file!");
+                ui.label(tr("Note: Proxy username and password are stored in plain text inside the launcher's configuration file!"));
             });
         });
     }

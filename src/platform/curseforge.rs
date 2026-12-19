@@ -951,17 +951,13 @@ impl CurseForgeClient {
     }
 
     fn request<T: DeserializeOwned>(&self, request: RequestBuilder, action: &str) -> Result<T> {
-        let response = request
+        use crate::system::http_cache::{self, Family, CATALOG_MODE};
+        let request = request
             .header("x-api-key", self.api_key.clone())
-            .header(header::ACCEPT, "application/json")
-            .send()
-            .map_err(reqwest::Error::without_url)
-            .with_context(|| action.to_owned())?;
-        check_response(&response).with_context(|| action.to_owned())?;
-        let body =
-            crate::system::http::read_limited_bytes(response, MAX_API_BODY_BYTES, None)
-                .with_context(|| format!("Read response for {action}"))?;
-        serde_json::from_slice(&body).with_context(|| format!("Parse response for {action}"))
+            .header(header::ACCEPT, "application/json");
+        http_cache::request(Family::CurseForge, request, MAX_API_BODY_BYTES, CATALOG_MODE, None,
+            check_response, |body| serde_json::from_slice(body).with_context(|| format!("Parse response for {action}")),
+        ).with_context(|| action.to_owned())
     }
 }
 
@@ -1344,24 +1340,13 @@ pub fn pack_icon(url: &str) -> Result<image::RgbaImage> {
         is_https_origin(&url, FORGECDN_ORIGINS),
         "CurseForge pack icon URL is outside the download origin"
     );
-    let response = cdn_client(Cdn::Artwork)?
+    let request = cdn_client(Cdn::Artwork)?
         .get(url)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .map_err(reqwest::Error::without_url)
-        .context("Download CurseForge pack icon")?;
-    ensure!(
-        response.status().is_success(),
-        "CurseForge CDN returned HTTP {} while downloading artwork",
-        response.status()
-    );
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|size| size <= MAX_ICON_BYTES),
-        "CurseForge pack icon exceeds the download size limit"
-    );
-    decode_icon(response)
+        .timeout(Duration::from_secs(15));
+    use crate::system::http_cache::{self, Family, ARTWORK_MODE};
+    http_cache::request(Family::CurseForge, request, MAX_ICON_BYTES, ARTWORK_MODE, None,
+        http_cache::success, |bytes| decode_icon(bytes),
+    ).context("Download CurseForge pack icon")
 }
 
 fn decode_icon(source: impl Read) -> Result<image::RgbaImage> {

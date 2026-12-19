@@ -1,3 +1,4 @@
+use crate::ui::localization::{tr, tr_args};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -260,44 +261,47 @@ impl LegacyFtbBrowser {
                         && self.active != LegacyFtbKind::Private
                     {
                         ui.colored_label(ui.visuals().error_fg_color, error);
-                        retry_catalog = ui.button("Retry").clicked();
+                        retry_catalog = ui.button(tr("Retry")).clicked();
                     }
                     if visible.is_empty() && show_empty {
-                        ui.label("No modpacks found.");
+                        ui.label(tr("No modpacks found."));
                     }
-                    for (row_idx, pack) in visible.iter().enumerate() {
-                        let icon = self
-                            .icons
-                            .peek(&pack.logo)
-                            .and_then(Request::ready)
-                            .map(|cached| &cached.texture);
-                        let active = selected
-                            .as_ref()
-                            .is_some_and(|selected| selected.matches(pack));
-                        let description = plain_html(&pack.description);
-                        let short: String = description.chars().take(100).collect();
-                        let row = super::ProjectItem::new(
-                            &pack.name,
-                            &short,
-                            icon,
-                            egui::vec2(48.0, 48.0),
-                            active,
-                        )
-                        .with_alternate_row(row_idx % 2 == 1)
-                        .with_sharp_selection(true)
-                        .show(ui);
-                        if row.clicked() && !active {
-                            *selected = Some(SelectedPack::new(pack));
-                            *release = 0;
-                        }
-                        if ui.is_rect_visible(row.rect) && !pack.logo.is_empty() {
-                            if !self.icons.contains_key(&pack.logo) {
-                                pending_icons.push((*pack).clone());
-                            } else {
-                                let _ = self.icons.get(&pack.logo);
+                    super::browser_ui::show_project_rows(ui, visible.len(), |ui, rows| {
+                        for row_idx in rows {
+                            let pack = &visible[row_idx];
+                            let icon = self
+                                .icons
+                                .peek(&pack.logo)
+                                .and_then(Request::ready)
+                                .map(|cached| &cached.texture);
+                            let active = selected
+                                .as_ref()
+                                .is_some_and(|selected| selected.matches(pack));
+                            let description = plain_html(&pack.description);
+                            let short: String = description.chars().take(100).collect();
+                            let row = super::ProjectItem::new(
+                                &pack.name,
+                                &short,
+                                icon,
+                                egui::vec2(48.0, 48.0),
+                                active,
+                            )
+                            .with_alternate_row(row_idx % 2 == 1)
+                            .with_sharp_selection(true)
+                            .show(ui);
+                            if row.clicked() && !active {
+                                *selected = Some(SelectedPack::new(pack));
+                                *release = 0;
+                            }
+                            if ui.is_rect_visible(row.rect) && !pack.logo.is_empty() {
+                                if !self.icons.contains_key(&pack.logo) {
+                                    pending_icons.push((*pack).clone());
+                                } else {
+                                    let _ = self.icons.get(&pack.logo);
+                                }
                             }
                         }
-                    }
+                    });
                 },
             );
             super::browser_ui::single_pane_frame(
@@ -322,13 +326,13 @@ impl LegacyFtbBrowser {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
             egui::ComboBox::from_id_salt("legacy_ftb_sort")
-                .selected_text(self.sort.label())
+                .selected_text(tr(self.sort.label()))
                 .width(bar.sort_w)
                 .truncate()
                 .icon(super::browser_ui::combo_chevron_icon)
                 .show_ui(ui, |ui| {
                     for sort in LegacyFtbSort::ALL {
-                        ui.selectable_value(&mut self.sort, sort, sort.label());
+                        ui.selectable_value(&mut self.sort, sort, tr(sort.label()));
                     }
                 });
             super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
@@ -432,7 +436,7 @@ impl LegacyFtbBrowser {
     fn private_controls(&mut self, ui: &mut Ui, tx: &mpsc::Sender<Event>, root: &Path) {
         if let Some(error) = &self.saved_codes_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
-            if ui.button("Retry reading saved codes").clicked() {
+            if ui.button(tr("Retry reading saved codes")).clicked() {
                 self.load_saved_codes(ui.ctx(), tx, root);
             }
         }
@@ -456,14 +460,14 @@ impl LegacyFtbBrowser {
             });
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(self.saved_codes_loaded, egui::Button::new("Add Pack"))
+                .add_enabled(self.saved_codes_loaded, egui::Button::new(tr("Add Pack")))
                 .clicked()
             {
                 self.private_action_error = None;
                 self.private_dialog = Some(PrivateDialog::Add(String::new()));
             }
             if ui
-                .add_enabled(removable.is_some(), egui::Button::new("Remove Pack"))
+                .add_enabled(removable.is_some(), egui::Button::new(tr("Remove Pack")))
                 .clicked()
                 && let Some((code, pack_name)) = removable
             {
@@ -489,10 +493,10 @@ impl LegacyFtbBrowser {
                         ui.visuals().error_fg_color,
                         "Failed to download private pack information.",
                     );
-                    if ui.button("Retry").clicked() {
+                    if ui.button(tr("Retry")).clicked() {
                         retry_code = Some(code.clone());
                     }
-                    if ui.button("Remove code").clicked() {
+                    if ui.button(tr("Remove code")).clicked() {
                         remove_code = Some(code.clone());
                     }
                 })
@@ -575,8 +579,8 @@ impl LegacyFtbBrowser {
                         if !parent_enabled {
                             ui.disable();
                         }
-                        ui.heading("Add FTB pack");
-                        ui.label("Enter pack code:");
+                        ui.heading(tr("Add FTB pack"));
+                        ui.label(tr("Enter pack code:"));
                         let response = ui.add(egui::TextEdit::singleline(code).password(true));
                         let can_accept = !code.trim().is_empty();
                         let enter = parent_enabled
@@ -587,10 +591,10 @@ impl LegacyFtbBrowser {
                         }
                         super::dialog_buttons(ui, |ui| {
                             (
-                                ui.add_enabled(can_accept, egui::Button::new("OK"))
+                                ui.add_enabled(can_accept, egui::Button::new(tr("OK")))
                                     .clicked()
                                     || (can_accept && enter),
-                                ui.button("Cancel").clicked(),
+                                ui.button(tr("Cancel")).clicked(),
                             )
                         })
                     },
@@ -684,10 +688,10 @@ fn active_packs<'a>(
 fn show_description(ui: &mut Ui, pack: &LegacyFtbPack) {
     ui.strong(&pack.name);
     if !pack.author.is_empty() {
-        ui.label(format!("Pack by {}", pack.author));
+        ui.label(tr_args("Pack by %1", &[&pack.author]));
     }
     if !pack.minecraft.is_empty() {
-        ui.label(format!("Minecraft {}", pack.minecraft));
+        ui.label(tr_args("Minecraft %1", &[&pack.minecraft]));
     }
     if pack.broken {
         ui.colored_label(

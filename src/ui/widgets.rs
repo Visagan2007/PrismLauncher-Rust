@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use super::*;
 
 pub(super) fn vertical_separator(ui: &mut Ui, height: f32) {
@@ -56,7 +57,7 @@ pub(super) fn toolbar_drag_handle(
     };
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, resp.enabled(), "Toolbar options"));
     super::accessibility::paint_focus(ui, &resp);
-    resp.on_hover_cursor(cursor).on_hover_text("Drag to move toolbar")
+    resp.on_hover_cursor(cursor).on_hover_text(tr("Drag to move toolbar"))
 }
 
 pub(super) fn dialog_body<R>(ui: &mut Ui, max_height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -131,7 +132,7 @@ pub(super) fn group_dialog_buttons(ui: &mut Ui, confirm: &str, cancel: &str) -> 
         let mut accept = None;
         let mut reject = None;
         for &(label, group) in platform_button_order(&pair, |(_, group)| *group) {
-            let response = ui.button(label);
+            let response = ui.button(tr(label));
             match group {
                 DialogButtonGroup::Accept => accept = Some(response),
                 DialogButtonGroup::Destructive | DialogButtonGroup::Reject => reject = Some(response),
@@ -167,13 +168,15 @@ pub(super) fn format_date(iso: &str) -> String {
         && day.bytes().all(|digit| digit.is_ascii_digit())
         && day.parse::<u8>().is_ok_and(|day| (1..=31).contains(&day))
     {
-        return format!("{day}-{month}-{year}");
+        return super::localization::date(year.parse().unwrap_or_default(), month.parse().unwrap_or_default(), day.parse().unwrap_or_default())
+            .unwrap_or_else(|| format!("{day}-{month}-{year}"));
     }
     iso.to_string()
 }
 
 pub(super) struct VersionSelectSpec<'a> {
     pub(super) id_salt: &'a str,
+    pub(super) accessible_name: &'a str,
     pub(super) width: f32,
     pub(super) section_height: f32,
     pub(super) loading: bool,
@@ -224,7 +227,7 @@ pub(super) fn paint_info_label(ui: &Ui, rect: egui::Rect, fill: Color32, message
         egui::FontFamily::Proportional
     };
     let mut layout = egui::text::LayoutJob::simple(
-        message.to_owned(),
+        tr(message).into_owned(),
         FontId::new(font_size, font_family),
         text_color,
         (rect.width() - 2.0 * padding).max(1.0),
@@ -310,7 +313,7 @@ pub(super) fn ui_bold_font(ui: &Ui, size: f32) -> FontId {
 
 pub(super) fn page_heading_label(ui: &mut Ui, title: &str) -> Response {
     ui.label(
-        RichText::new(title)
+        RichText::new(tr(title))
             .font(ui_bold_font(ui, 15.0))
             .strong()
             .color(ui.visuals().strong_text_color()),
@@ -448,6 +451,8 @@ pub(super) fn show_modal_with_enabled<T>(
 }
 
 pub(super) fn group_box<R>(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let title = tr(title);
+    let title = title.as_ref();
     let margin = egui::Margin {
         left: 12,
         right: 12,
@@ -497,6 +502,7 @@ pub(super) fn is_dropped_archive(path: &Path) -> bool {
 }
 
 pub(super) fn page_tab<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, value: T, label: &str) {
+    let label = tr(label);
     let is_selected = *current == value;
     let (rect, resp) = ui.allocate_exact_size(vec2(80.0, 26.0), Sense::click());
     if is_selected {
@@ -512,7 +518,7 @@ pub(super) fn page_tab<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, value:
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
-        label,
+        label.as_ref(),
         FontId::proportional(13.0),
         text_color,
     );
@@ -578,12 +584,19 @@ pub(super) fn fusion_group_box_impl<R>(
     align_left: bool,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
+    let title = tr(title);
+    let title = title.as_ref();
     let title_font = FontId::proportional(12.5);
-    let text_color = if ui.is_enabled() {
+    use super::theme::stylesheet::WidgetState;
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+    let state = WidgetState::default().with(WidgetState::DISABLED, !ui.is_enabled());
+    let group = theme.widget(&["QWidget", "QGroupBox"], None, state);
+    let title_style = theme.widget(&["QGroupBox"], Some("title"), state);
+    let text_color = title_style.foreground.or(group.foreground).unwrap_or_else(|| if ui.is_enabled() {
         ui.visuals().text_color()
     } else {
         ui.visuals().weak_text_color()
-    };
+    });
     let title_galley = (!title.is_empty())
         .then(|| ui.painter().layout_no_wrap(title.to_owned(), title_font, text_color));
     let title_size = title_galley.as_ref().map_or(Vec2::ZERO, |g| g.size());
@@ -599,33 +612,47 @@ pub(super) fn fusion_group_box_impl<R>(
     } else {
         top_y + 2.0
     };
-    let border = ui.visuals().widgets.noninteractive.bg_stroke;
-    let pad_x = if align_left { 9.0 } else { 6.0 };
+    let border = group.stroke(ui.visuals().widgets.noninteractive.bg_stroke);
+    let pad_x = group.padding.map_or(if align_left { 9.0 } else { 6.0 }, |padding| padding.x);
+    let background_shape = group.background.map(|_| ui.painter().add(egui::Shape::Noop));
 
     ui.add_space(if title_galley.is_some() {
         title_h + 2.0
     } else {
         9.0
     });
-    let inner = ui
+    let group_id = ui.next_auto_id().with("group_accessibility");
+    let ctx = ui.ctx().clone();
+    if !title.is_empty() {
+        super::accessibility::container(&ctx, group_id, egui::accesskit::Role::Group, title);
+    }
+    let draw_body = |ui: &mut Ui| ui
         .horizontal(|ui| {
             ui.add_space(pad_x);
             ui.vertical(|ui| {
                 let inner_w = (width - pad_x * 2.0).max(40.0);
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
-                ui.spacing_mut().item_spacing.y = item_gap;
+                ui.spacing_mut().item_spacing.y = group.spacing.unwrap_or(item_gap);
                 body(ui)
             })
             .inner
         })
         .inner;
-    let bottom_pad = if align_left { 8.0 } else { 5.0 };
+    let inner = if title.is_empty() {
+        draw_body(ui)
+    } else {
+        ctx.with_accessibility_parent(group_id, || draw_body(ui))
+    };
+    let bottom_pad = group.padding.map_or(if align_left { 8.0 } else { 5.0 }, |padding| padding.y);
     let box_bottom = ui.cursor().top() + bottom_pad;
     ui.add_space(bottom_pad);
 
     let right_x = left_x + width;
     let p = ui.painter();
+    if let Some((index, fill)) = background_shape.zip(group.background) {
+        p.set(index, egui::Shape::rect_filled(egui::Rect::from_min_max(pos2(left_x, border_top_y), pos2(right_x, box_bottom)), group.radius.unwrap_or(0), fill));
+    }
     if let Some(galley) = title_galley {
         let title_x = if align_left {
             left_x + 8.0
@@ -693,19 +720,27 @@ pub(super) fn prism_checkbox_with_icon(
 fn paint_prism_checkbox(
     ui: &mut Ui, checked: &mut bool, label: &str, accent: Color32, icon: Option<egui::TextureId>,
 ) -> Response {
+    let label = tr(label);
+    let label = label.as_ref();
+    use super::theme::stylesheet::{WidgetState, image_texture};
     let enabled = ui.is_enabled();
     let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
-    let base_bg = theme.active.base;
-    let row_h = 16.5_f32;
+    let initial = WidgetState::default().with(WidgetState::DISABLED, !enabled).with(WidgetState::CHECKED, *checked);
+    let indicator_style = theme.widget(&["QCheckBox"], Some("indicator"), initial);
+    let indicator_size = indicator_style.minimum.map_or(vec2(14.0, 14.0), |size| vec2(
+        if size.x > 0.0 { size.x } else { 14.0 }, if size.y > 0.0 { size.y } else { 14.0 }));
+    let row_h = 16.5_f32.max(indicator_size.y);
     let font = FontId::proportional(12.5);
-    let text_color = if enabled {
+    let checkbox_style = theme.widget(&["QWidget", "QAbstractButton", "QCheckBox"], None, initial);
+    let text_color = checkbox_style.foreground.unwrap_or(if enabled {
         theme.active.text
     } else {
         theme.disabled.text
-    };
+    });
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
     let icon_space = if icon.is_some() { 20.0 } else { 0.0 };
-    let desired_w = (14.0 + 6.0 + icon_space + galley.size().x + 2.0).max(20.0);
+    let label_spacing = checkbox_style.spacing.unwrap_or(6.0);
+    let desired_w = (indicator_size.x + label_spacing + icon_space + galley.size().x + 2.0).max(20.0);
     let (rect, mut resp) = ui.allocate_exact_size(vec2(desired_w, row_h), Sense::click());
     if resp.clicked() && enabled {
         *checked = !*checked;
@@ -713,34 +748,40 @@ fn paint_prism_checkbox(
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *checked, label));
     let indicator = egui::Rect::from_min_size(
-        pos2(rect.left(), rect.center().y - 7.0),
-        vec2(14.0, 14.0),
+        pos2(rect.left(), rect.center().y - indicator_size.y * 0.5),
+        indicator_size,
     );
     let outline = theme.checkbox_border_color(enabled, resp.hovered(), accent);
     let p = ui.painter();
+    let state = initial.with(WidgetState::CHECKED, *checked).with(WidgetState::HOVER, resp.hovered())
+        .with(WidgetState::PRESSED, resp.is_pointer_button_down_on()).with(WidgetState::FOCUS, resp.has_focus());
+    let indicator_style = theme.widget(&["QCheckBox"], Some("indicator"), state);
+    let radius = f32::from(indicator_style.radius.unwrap_or(3));
     if *checked {
-        let fill = if enabled { accent } else { accent.gamma_multiply(0.45) };
-        p.rect_filled(indicator, 3.0, fill);
-        p.rect_stroke(indicator, 3.0, Stroke::new(1.0_f32, fill), egui::StrokeKind::Inside);
-        let check_fg = theme.checkbox_checkmark_color(fill, enabled);
-        p.line_segment(
-            [indicator.left_top() + vec2(3.2, 7.2), indicator.left_top() + vec2(5.9, 10.1)],
-            Stroke::new(1.8_f32, check_fg),
-        );
-        p.line_segment(
-            [indicator.left_top() + vec2(5.9, 10.1), indicator.left_top() + vec2(10.8, 3.9)],
-            Stroke::new(1.8_f32, check_fg),
-        );
+        let fill = indicator_style.background.unwrap_or(if enabled { accent } else { accent.gamma_multiply(0.45) });
+        indicator_style.paint_background(p, indicator, radius, fill);
+        p.rect_stroke(indicator, radius, indicator_style.stroke(Stroke::new(1.0_f32, fill)), egui::StrokeKind::Inside);
+        if let Some(texture) = indicator_style.image.as_deref().and_then(|path| image_texture(ui.ctx(), path)) {
+            p.image(texture.id(), indicator, egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        } else {
+            let fg = indicator_style.foreground.unwrap_or_else(|| theme.checkbox_checkmark_color(fill, enabled));
+            let point = |x, y| indicator.min + vec2(x * indicator.width(), y * indicator.height());
+            p.line_segment([point(3.2 / 14.0, 7.2 / 14.0), point(5.9 / 14.0, 10.1 / 14.0)], Stroke::new(1.8_f32, fg));
+            p.line_segment([point(5.9 / 14.0, 10.1 / 14.0), point(10.8 / 14.0, 3.9 / 14.0)], Stroke::new(1.8_f32, fg));
+        }
     } else {
-        p.rect_filled(indicator, 3.0, base_bg);
-        p.rect_stroke(indicator, 3.0, Stroke::new(1.0_f32, outline), egui::StrokeKind::Inside);
+        indicator_style.paint_background(p, indicator, radius, theme.active.base);
+        p.rect_stroke(indicator, radius, indicator_style.stroke(Stroke::new(1.0_f32, outline)), egui::StrokeKind::Inside);
+        if let Some(texture) = indicator_style.image.as_deref().and_then(|path| image_texture(ui.ctx(), path)) {
+            p.image(texture.id(), indicator, egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        }
     }
     if let Some(icon) = icon {
-        let image = egui::Rect::from_min_size(pos2(indicator.right() + 6.0, rect.center().y - 8.0), vec2(16.0, 16.0));
+        let image = egui::Rect::from_min_size(pos2(indicator.right() + label_spacing, rect.center().y - 8.0), vec2(16.0, 16.0));
         p.image(icon, image, egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
     }
     p.galley(
-        pos2(indicator.right() + 6.0 + icon_space, rect.center().y - galley.size().y * 0.5),
+        pos2(indicator.right() + label_spacing + icon_space, rect.center().y - galley.size().y * 0.5),
         galley,
         text_color,
     );
@@ -748,41 +789,66 @@ fn paint_prism_checkbox(
 }
 
 pub(super) fn prism_radio<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, value: T, label: &str) -> Response {
+    let label = tr(label);
+    let label = label.as_ref();
+    use super::theme::stylesheet::{WidgetState, image_texture};
     let enabled = ui.is_enabled();
     let selected = *current == value;
     let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     let (highlight_bg, _) = theme.highlight_colors();
-    let base_bg = theme.active.base;
-    let row_h = 16.5_f32;
+    let initial = WidgetState::default().with(WidgetState::DISABLED, !enabled).with(WidgetState::CHECKED, selected);
+    let radio_style = theme.widget(&["QWidget", "QAbstractButton", "QRadioButton"], None, initial);
+    let indicator_style = theme.widget(&["QRadioButton"], Some("indicator"), initial);
+    let indicator_size = indicator_style.minimum.map_or(vec2(13.0, 13.0), |size| vec2(
+        if size.x > 0.0 { size.x } else { 13.0 }, if size.y > 0.0 { size.y } else { 13.0 }));
+    let row_h = 16.5_f32.max(indicator_size.y);
     let font = FontId::proportional(12.5);
-    let text_color = if enabled {
+    let text_color = radio_style.foreground.unwrap_or(if enabled {
         theme.active.text
     } else {
         theme.disabled.text
-    };
+    });
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
-    let desired_w = (13.0 + 6.0 + galley.size().x + 2.0).max(20.0);
+    let spacing = radio_style.spacing.unwrap_or(6.0);
+    let desired_w = (indicator_size.x + spacing + galley.size().x + 2.0).max(20.0);
     let (rect, mut resp) = ui.allocate_exact_size(vec2(desired_w, row_h), Sense::click());
     if resp.clicked() && enabled && !selected {
         *current = value;
         resp.mark_changed();
     }
+    let selected = *current == value;
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, selected, label));
-    let center = pos2(rect.left() + 6.5, rect.center().y);
+    let center = pos2(rect.left() + indicator_size.x * 0.5, rect.center().y);
+    let indicator = egui::Rect::from_center_size(center, indicator_size);
+    let state = initial.with(WidgetState::CHECKED, selected).with(WidgetState::HOVER, resp.hovered())
+        .with(WidgetState::FOCUS, resp.has_focus()).with(WidgetState::PRESSED, resp.is_pointer_button_down_on());
+    let indicator_style = theme.widget(&["QRadioButton"], Some("indicator"), state);
     let ring = theme.checkbox_border_color(enabled, selected || resp.hovered(), highlight_bg);
     let p = ui.painter();
-    p.circle_filled(center, 6.5, base_bg);
-    p.circle_stroke(center, 6.5, Stroke::new(1.2_f32, ring));
-    if selected {
-        let dot_fill = if enabled {
+    let radius = indicator_size.min_elem() * 0.5;
+    if indicator_style.has_gradient() {
+        indicator_style.paint_background(
+            p,
+            egui::Rect::from_center_size(center, Vec2::splat(radius * 2.0)),
+            radius,
+            theme.active.base,
+        );
+    } else {
+        p.circle_filled(center, radius, indicator_style.background.unwrap_or(theme.active.base));
+    }
+    p.circle_stroke(center, radius, indicator_style.stroke(Stroke::new(1.2_f32, ring)));
+    if let Some(texture) = indicator_style.image.as_deref().and_then(|path| image_texture(ui.ctx(), path)) {
+        p.image(texture.id(), indicator, egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    } else if selected {
+        let dot_fill = indicator_style.foreground.unwrap_or(if enabled {
             highlight_bg
         } else {
             highlight_bg.gamma_multiply(0.45)
-        };
-        p.circle_filled(center, 3.2, dot_fill);
+        });
+        p.circle_filled(center, radius * (3.2 / 6.5), dot_fill);
     }
     p.galley(
-        pos2(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5),
+        pos2(indicator.right() + spacing, rect.center().y - galley.size().y * 0.5),
         galley,
         text_color,
     );
@@ -985,24 +1051,29 @@ pub(super) fn settings_tab_bar<T: Copy + PartialEq>(
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
     let active_bg = theme.active.window;
     let inactive_bg = theme.active.alternate_base;
-    let bar_h = 25.0_f32;
+    use super::theme::stylesheet::WidgetState;
+    let classes = &["QTabBar"];
+    let tab_style = |state| theme.widget(classes, Some("tab"), state);
+    let normal = tab_style(WidgetState::default());
+    let active = tab_style(WidgetState::SELECTED);
+    let bar_h = normal.minimum.into_iter().chain(active.minimum).fold(25.0_f32, |height, size| height.max(size.y));
     let (bar_rect, bar) = ui.allocate_exact_size(vec2(width, bar_h), Sense::hover());
     let ctx = ui.ctx().clone();
     super::accessibility::container(&ctx, bar.id, egui::accesskit::Role::TabList, "Settings tabs");
     let mut x = bar_rect.left();
     ctx.with_accessibility_parent(bar.id, || {
-        for (tab, label) in tabs {
+        for (tab, source_label) in tabs {
+            let label = tr(source_label);
             let selected = *current == *tab;
+            let state = WidgetState::default().with(WidgetState::SELECTED, selected).with(WidgetState::DISABLED, !ui.is_enabled());
+            let initial_style = tab_style(state);
             let galley = ui.painter().layout_no_wrap(
-                (*label).to_owned(),
+                label.to_string(),
                 FontId::proportional(12.5),
-                if selected {
-                    ui.visuals().strong_text_color()
-                } else {
-                    ui.visuals().text_color()
-                },
+                Color32::PLACEHOLDER,
             );
-            let tab_w = galley.size().x + 18.0;
+            let tab_w = (galley.size().x + initial_style.padding.map_or(18.0, |padding| 2.0 * padding.x))
+                .max(initial_style.minimum.map_or(0.0, |size| size.x));
             let top_offset = if selected { 0.0 } else { 2.0 };
             let tab_rect = egui::Rect::from_min_max(
                 pos2(x, bar_rect.top() + top_offset),
@@ -1010,7 +1081,7 @@ pub(super) fn settings_tab_bar<T: Copy + PartialEq>(
             );
             let tab_hit = tab_rect.intersect(bar_rect);
             let resp = if tab_hit.is_positive() {
-                Some(ui.interact(tab_hit, ui.make_persistent_id(("tab", *label)), Sense::click()))
+                Some(ui.interact(tab_hit, ui.make_persistent_id(("tab", *source_label)), Sense::click()))
             } else {
                 None
             };
@@ -1025,7 +1096,10 @@ pub(super) fn settings_tab_bar<T: Copy + PartialEq>(
                 inactive_bg
             };
             let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(bar_rect));
-            p.rect_filled(tab_rect, 0.0, bg);
+            let styled = tab_style(state.with(WidgetState::HOVER, resp.as_ref().is_some_and(egui::Response::hovered))
+                .with(WidgetState::FOCUS, resp.as_ref().is_some_and(egui::Response::has_focus)));
+            let border = styled.stroke(border);
+            styled.paint_background(&p, tab_rect, styled.radius.unwrap_or(0), bg);
             p.hline(tab_rect.x_range(), tab_rect.top(), border);
             p.vline(tab_rect.left(), tab_rect.y_range(), border);
             p.vline(tab_rect.right(), tab_rect.y_range(), border);
@@ -1035,14 +1109,14 @@ pub(super) fn settings_tab_bar<T: Copy + PartialEq>(
             p.galley(
                 pos2(tab_rect.center().x - galley.size().x * 0.5, tab_rect.center().y - galley.size().y * 0.5),
                 galley,
-                if selected {
+                styled.foreground.unwrap_or_else(|| if selected {
                     ui.visuals().strong_text_color()
                 } else {
                     ui.visuals().text_color()
-                },
+                }),
             );
             if let Some(response) = resp {
-                super::accessibility::selectable(&response, egui::accesskit::Role::Tab, label, selected);
+                super::accessibility::selectable(&response, egui::accesskit::Role::Tab, &label, selected);
                 super::accessibility::paint_focus(ui, &response);
             }
             x += tab_w;
@@ -1107,10 +1181,12 @@ pub(super) fn settings_table_frame(
     let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     let base_bg = theme.active.base;
     let header_bg = theme.table_header_fill();
-    let border = ui.visuals().widgets.noninteractive.bg_stroke;
+    let header_style = theme.widget(&["QHeaderView"], Some("section"), super::theme::stylesheet::WidgetState::default());
+    let table_style = theme.widget(&["QWidget", "QAbstractItemView", "QTableView"], None, super::theme::stylesheet::WidgetState::default());
+    let border = table_style.stroke(ui.visuals().widgets.noninteractive.bg_stroke);
     let inner_w = (width - 4.0).max(80.0);
     let total_h = height.max(60.0);
-    let header_h = 22.0_f32;
+    let header_h = header_style.minimum.map_or(22.0_f32, |minimum| 22.0_f32.max(minimum.y));
     let inner_total_h = (total_h - 4.0).max(56.0);
     let body_h = (inner_total_h - header_h - 1.0).max(32.0);
 
@@ -1140,7 +1216,7 @@ pub(super) fn settings_table_frame(
                     p.text(
                         pos2(x + 6.0, hdr_rect.center().y),
                         Align2::LEFT_CENTER,
-                        *title,
+                        tr(title),
                         FontId::proportional(12.0),
                         ui.visuals().text_color(),
                     );
@@ -1211,7 +1287,7 @@ pub(super) fn new_instance_group_field(
                         .frame(false)
                         .margin(Margin::ZERO)
                         .desired_width((inner_w - menu_width - 2.0).max(40.0))
-                        .hint_text("No group"),
+                        .hint_text(tr("No group")),
                 );
                 edit_response = Some(edit);
 
@@ -1230,7 +1306,7 @@ pub(super) fn new_instance_group_field(
                         .width(menu_width)
                         .show_ui(ui, |ui| {
                             ui.set_min_width(width);
-                            if ui.selectable_label(group.is_empty(), "No group").clicked() {
+                            if ui.selectable_label(group.is_empty(), tr("No group")).clicked() {
                                 group.clear();
                             }
                             let groups: BTreeSet<&str> = instances
@@ -1245,7 +1321,7 @@ pub(super) fn new_instance_group_field(
                             }
                         })
                         .response
-                        .on_hover_text("Choose an existing group");
+                        .on_hover_text(tr("Choose an existing group"));
                 });
             });
         });
@@ -1260,7 +1336,7 @@ pub(super) fn compact_menu_width(ui: &Ui, labels: &[&str]) -> f32 {
     let font = FontId::proportional(12.5);
     let max_label = labels
         .iter()
-        .map(|label| ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), Color32::WHITE).size().x)
+        .map(|label| ui.painter().layout_no_wrap(tr(label).into_owned(), font.clone(), Color32::WHITE).size().x)
         .fold(0.0_f32, f32::max);
     (29.0 + max_label + 13.0).ceil()
 }
@@ -1305,6 +1381,8 @@ pub(super) fn close_menu_or_popup(ui: &mut Ui) {
 }
 
 pub(super) fn menu_item_button(ui: &mut Ui, enabled: bool, label: &str) -> Response {
+    let label = tr(label);
+    let label = label.as_ref();
     if enabled {
         ui.add(egui::Button::new(label).wrap_mode(egui::TextWrapMode::Extend))
     } else {
@@ -1498,6 +1576,8 @@ pub(super) fn toolbar_button_width(
     icon_gap: f32,
     arrow: DropdownArrow,
 ) -> f32 {
+    let label = tr(label);
+    let label = label.as_ref();
     if label.is_empty() {
         return icon_size + icon_inset * 2.0 + 2.0;
     }
@@ -1529,6 +1609,7 @@ pub(super) fn top_small_button_with_icon(
         key,
         icon_override,
         label,
+        "instanceToolBar",
         IconButtonSpec {
             size: vec2(width.min(ui.available_width().max(0.0)), 24.0),
             icon_size: 16.0,
@@ -1557,6 +1638,7 @@ fn top_button_full_with_override(
         key,
         icon_override,
         label,
+        "mainToolBar",
         IconButtonSpec {
             size: vec2(width.min(ui.available_width().max(0.0)), TOOLBAR_ROW_HEIGHT),
             icon_size: 24.0,
@@ -1610,6 +1692,7 @@ pub(super) fn sidebar_button_full(
         artwork,
         key,
         label,
+        "instanceToolBar",
         IconButtonSpec {
             size: vec2(ui.available_width(), ACTION_ROW_HEIGHT),
             icon_size: 16.0,
@@ -1643,6 +1726,7 @@ pub(super) fn icon_button(
         artwork,
         key,
         label,
+        "newsToolBar",
         IconButtonSpec {
             size,
             icon_size,
@@ -1654,14 +1738,15 @@ pub(super) fn icon_button(
     )
 }
 
-pub(super) fn icon_button_impl(
+fn icon_button_impl(
     ui: &mut Ui,
     artwork: &Artwork,
     key: &str,
     label: &str,
+    toolbar: &'static str,
     spec: IconButtonSpec,
 ) -> Response {
-    icon_button_impl_with_override(ui, artwork, key, None, label, spec)
+    icon_button_impl_with_override(ui, artwork, key, None, label, toolbar, spec)
 }
 
 fn icon_button_impl_with_override(
@@ -1670,8 +1755,12 @@ fn icon_button_impl_with_override(
     key: &str,
     icon_override: Option<egui::TextureId>,
     label: &str,
+    toolbar: &'static str,
     spec: IconButtonSpec,
 ) -> Response {
+    let label = tr(label);
+    let label = label.as_ref();
+    use super::theme::stylesheet::{WidgetAncestor, WidgetState};
     let IconButtonSpec {
         size,
         icon_size,
@@ -1680,15 +1769,47 @@ fn icon_button_impl_with_override(
         selected,
         arrow,
     } = spec;
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+    let enabled = ui.is_enabled();
+    let state = WidgetState::default().with(WidgetState::DISABLED, !enabled).with(WidgetState::CHECKED, selected);
+    let toolbar_classes: &[&str] = if toolbar == "instanceToolBar" {
+        &["QWidget", "QToolBar", "WideBar"]
+    } else {
+        &["QWidget", "QToolBar"]
+    };
+    let classes: &[&str] = if toolbar == "instanceToolBar" {
+        &["QWidget", "QAbstractButton", "QToolButton", "ActionButton"]
+    } else {
+        &["QWidget", "QAbstractButton", "QToolButton"]
+    };
+    let ancestors = [
+        WidgetAncestor { classes: &["QWidget", "QMainWindow"], name: Some("MainWindow"), state: WidgetState::default() },
+        WidgetAncestor { classes: toolbar_classes, name: Some(toolbar), state: WidgetState::default() },
+    ];
+    let style_for = |state| theme.scoped_widget(classes, &ancestors, None, None, state);
+    let base_style = style_for(state);
+    let size = base_style.minimum.map_or(size, |minimum| size.max(minimum));
+    let icon_inset = base_style.padding.map_or(icon_inset, |padding| padding.x);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter().with_clip_rect(rect);
     let visuals = ui.style().interact(&response);
-    if selected {
-        painter.rect_filled(rect, 3.0, ui.visuals().selection.bg_fill);
+    let state = state.with(WidgetState::HOVER, response.hovered()).with(WidgetState::FOCUS, response.has_focus())
+        .with(WidgetState::PRESSED, response.is_pointer_button_down_on());
+    let styled = style_for(state);
+    let radius = f32::from(styled.radius.unwrap_or(3));
+    if let Some(fill) = styled.background {
+        styled.paint_background(&painter, rect, radius, fill);
+    } else if selected {
+        painter.rect_filled(rect, radius, ui.visuals().selection.bg_fill);
     } else if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
-        painter.rect_filled(rect, 3.0, visuals.bg_fill);
+        painter.rect_filled(rect, radius, visuals.bg_fill);
     }
-    let enabled = ui.is_enabled();
+    if styled.border_width.is_some() || styled.border_color.is_some() {
+        painter.rect_stroke(rect, radius, styled.stroke(visuals.bg_stroke), egui::StrokeKind::Inside);
+    }
+    if let Some(texture) = styled.image.as_deref().and_then(|path| super::theme::stylesheet::image_texture(ui.ctx(), path)) {
+        painter.image(texture.id(), rect, egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    }
     super::accessibility::paint_focus(ui, &response);
     let mut label_x = rect.left() + icon_inset;
     if let Some(tex_id) = icon_override {
@@ -1758,11 +1879,11 @@ fn icon_button_impl_with_override(
         let elided = galley.elided;
         let galley_pos = pos2(label_x, rect.center().y - galley.size().y / 2.0);
         let galley_rect = egui::Rect::from_min_size(galley_pos, galley.size());
-        let text_color = if enabled {
+        let text_color = styled.foreground.unwrap_or(if enabled {
             visuals.text_color()
         } else {
-            super::theme::ResolvedTheme::from_ctx(ui.ctx()).disabled.text
-        };
+            theme.disabled.text
+        });
         painter.galley(
             galley_pos,
             galley,
@@ -1865,13 +1986,19 @@ pub(super) fn menu_split_button(
     popup_above: bool,
     menu_contents: impl FnOnce(&mut Ui),
 ) -> bool {
+    let label = tr(label);
+    let label = label.as_ref();
+    use super::theme::stylesheet::WidgetState;
     let popup_id = ui.make_persistent_id(id_salt);
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+    let base = theme.button_style(WidgetState::default().with(WidgetState::DISABLED, !enabled));
+    let size = base.minimum.map_or(size, |minimum| size.max(minimum));
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let text_color = if enabled {
+    let text_color = base.foreground.unwrap_or(if enabled {
         ui.visuals().text_color()
     } else {
         ui.visuals().weak_text_color()
-    };
+    });
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
     let arrow_w = 18.0_f32;
     let actual_w = size.x.max(galley.size().x + arrow_w + 20.0);
@@ -1891,16 +2018,22 @@ pub(super) fn menu_split_button(
     } else {
         &ui.visuals().widgets.inactive
     };
-    let bg = if !enabled {
+    let state = WidgetState::default().with(WidgetState::DISABLED, !enabled)
+        .with(WidgetState::HOVER, resp.hovered()).with(WidgetState::PRESSED, resp.is_pointer_button_down_on())
+        .with(WidgetState::FOCUS, resp.has_focus()).with(WidgetState::OPEN, popup_open);
+    let styled = theme.button_style(state);
+    let bg = styled.background.unwrap_or(if !enabled {
         widget_visuals.weak_bg_fill
     } else {
         widget_visuals.bg_fill
-    };
-    let stroke = widget_visuals.bg_stroke;
-    let corner_radius = widget_visuals.corner_radius;
+    });
+    let stroke = styled.stroke(widget_visuals.bg_stroke);
+    let corner_radius = styled.radius.map(egui::CornerRadius::same).unwrap_or(widget_visuals.corner_radius);
+    let text_color = styled.foreground.unwrap_or(text_color);
 
     let p = ui.painter();
-    p.rect(rect, corner_radius, bg, stroke, egui::StrokeKind::Inside);
+    styled.paint_background(p, rect, corner_radius, bg);
+    p.rect_stroke(rect, corner_radius, stroke, egui::StrokeKind::Inside);
     p.vline(
         sep_x,
         (rect.top() + 4.0)..=(rect.bottom() - 4.0),
@@ -1912,7 +2045,11 @@ pub(super) fn menu_split_button(
         galley,
         text_color,
     );
-    if super::theme::ResolvedTheme::from_ctx(ui.ctx()).uses_windows11_controls() {
+    let arrow_style = theme.widget(&["QPushButton", "QToolButton"], Some("menu-indicator"), state);
+    if let Some(texture) = arrow_style.image.as_deref().and_then(|path| super::theme::stylesheet::image_texture(ui.ctx(), path)) {
+        let area = egui::Rect::from_center_size(pos2(sep_x + arrow_w * 0.5, rect.center().y), vec2(12.0,12.0));
+        p.image(texture.id(), area, egui::Rect::from_min_max(Pos2::ZERO, pos2(1.0,1.0)), Color32::WHITE);
+    } else if theme.uses_windows11_controls() {
         paint_vector_chevron(p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 3.0, 1.7, text_color, true);
     } else {
         paint_vector_triangle(p, pos2(sep_x + arrow_w * 0.5, rect.center().y + 0.5), 3.2, 2.2, text_color, true);
@@ -1935,7 +2072,6 @@ pub(super) fn menu_split_button(
     } else {
         egui::AboveOrBelow::Below
     };
-    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     ui.scope(|ui| {
         let style = ui.style_mut();
         style.spacing.menu_margin = Margin::symmetric(4, 3);
@@ -1972,13 +2108,13 @@ pub(super) fn widebar_width(ui: &Ui, buttons: &[&str], menus: &[&str], min_w: f3
     };
     let mut width = min_w;
     for label in buttons {
-        let w = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), fg).size().x
+        let w = ui.painter().layout_no_wrap(tr(label).into_owned(), font.clone(), fg).size().x
             + 22.0
             + win11_inset;
         width = width.max(w);
     }
     for label in menus {
-        let w = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), fg).size().x
+        let w = ui.painter().layout_no_wrap(tr(label).into_owned(), font.clone(), fg).size().x
             + 30.0
             + win11_inset;
         width = width.max(w);
@@ -2066,6 +2202,8 @@ pub(super) fn widebar_split_panel(
 }
 
 fn widebar_button_layout(ui: &Ui, label: &str, max_text_w: f32, fg: Color32) -> (std::sync::Arc<egui::Galley>, f32) {
+    let label = tr(label);
+    let label = label.as_ref();
     let font = FontId::proportional(12.0);
     let single = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), fg);
     if single.size().x <= max_text_w {
@@ -2230,6 +2368,8 @@ pub(super) fn checkable_settings_group_box<R>(
     checked: &mut bool,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> (bool, R) {
+    let title = tr(title);
+    let title = title.as_ref();
     let width = ui.available_width().max(80.0);
     let parent_enabled = ui.is_enabled();
     let title_font = FontId::proportional(12.5);
@@ -2468,7 +2608,7 @@ pub(super) const EDITOR_SEARCH_MARGIN: Margin = Margin::symmetric(6, 2);
 /// Returns a full-width single-line search input matching Edit Instance footer/button heights.
 pub(super) fn editor_search_edit(text: &mut String, width: f32) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text)
-        .hint_text("Search")
+        .hint_text(tr("Search"))
         .margin(EDITOR_SEARCH_MARGIN)
         .desired_width((width - EDITOR_SEARCH_MARGIN.sum().x).max(24.0))
         .min_size(vec2(width, EDITOR_SEARCH_HEIGHT))
@@ -2497,7 +2637,7 @@ fn draw_info_frame_sections(
                 render_mc_spans(ui, &parse_mc_color_codes(&content.name));
             }
             if !content.authors.is_empty() {
-                ui.label(format!("by {}", content.authors.join(", ")));
+                ui.label(localization::tr_args("by %1", &[&content.authors.join(", ")]));
             }
         });
     }
@@ -2514,7 +2654,7 @@ fn draw_info_frame_sections(
     if !content.issue_tracker.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            ui.label("Report issues to:");
+            ui.label(tr("Report issues to:"));
             ui.hyperlink_to(&content.issue_tracker, &content.issue_tracker);
         });
     }
@@ -2534,7 +2674,7 @@ fn draw_info_frame_sections(
             .join("\n");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label("License:");
+            ui.label(tr("License:"));
             if joined_full.chars().count() > 290 {
                 let (short, _) = collapse_double_newlines_and_elide(&joined_full, 290);
                 ui.label(short);
@@ -2723,6 +2863,8 @@ pub(super) struct DataTableColumn<'a> {
 
 pub(super) struct DataTableSpec<'a> {
     pub(super) id_salt: &'a str,
+    pub(super) accessible_name: &'a str,
+    pub(super) multiselect: bool,
     pub(super) size: Vec2,
     pub(super) columns: &'a [DataTableColumn<'a>],
     pub(super) empty_hint: Option<&'a str>,
@@ -2760,7 +2902,7 @@ pub(super) fn data_table_frame(
     mut header_menu: Option<&mut dyn FnMut(&mut Ui)>,
     mut draw_row: impl FnMut(&mut Ui, usize, &[f32], f32),
 ) -> Option<(usize, f32)> {
-    let DataTableSpec { id_salt, size, columns, empty_hint, row_count, row_height } = spec;
+    let DataTableSpec { id_salt, accessible_name, multiselect, size, columns, empty_hint, row_count, row_height } = spec;
     let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     let base_bg = theme.active.base;
     let header_bg = theme.table_header_fill();
@@ -2810,7 +2952,15 @@ pub(super) fn data_table_frame(
     let body_h = (inner_total_h - header_h - scroll_h - 1.0).max(32.0);
     let mut resized = None;
 
-    egui::Frame::new()
+    let ctx = ui.ctx().clone();
+    let grid = ui.make_persistent_id((id_salt, "data_table_accessibility"));
+    super::accessibility::container(&ctx, grid, egui::accesskit::Role::Grid, &tr(accessible_name));
+    ctx.accesskit_node_builder(grid, |node| {
+        node.set_row_count(row_count);
+        node.set_column_count(columns.len());
+        if multiselect { node.set_multiselectable(); }
+    });
+    ctx.with_accessibility_parent(grid, || egui::Frame::new()
         .fill(base_bg)
         .stroke(border)
         .corner_radius(frame_corner)
@@ -2854,6 +3004,15 @@ pub(super) fn data_table_frame(
                 for (idx, (col, &col_w)) in columns.iter().zip(col_widths.iter()).enumerate() {
                     let cell_rect = egui::Rect::from_min_size(pos2(x, hdr_rect.top()), vec2(col_w, header_h));
                     let cell_resp = ui.interact(cell_rect, ui.make_persistent_id((id_salt, "hdr", idx, col.id)), Sense::click());
+                    let column_title = if col.title.is_empty() { tr("Enabled") } else { tr(col.title) };
+                    cell_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, cell_resp.enabled(), &column_title));
+                    ctx.accesskit_node_builder(cell_resp.id, |node| {
+                        node.set_role(egui::accesskit::Role::ColumnHeader);
+                        node.set_column_index(idx);
+                        if let Some((column, ascending)) = *sort_col && column == idx {
+                            node.set_sort_direction(if ascending { egui::accesskit::SortDirection::Ascending } else { egui::accesskit::SortDirection::Descending });
+                        }
+                    });
                     let cell_clip = hdr_clip.intersect(cell_rect);
                     if cell_resp.hovered() && col.sortable && cell_clip.is_positive() {
                         ui.painter().with_clip_rect(cell_clip).rect_filled(cell_rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
@@ -2862,7 +3021,7 @@ pub(super) fn data_table_frame(
                         ui.painter().with_clip_rect(cell_clip).text(
                             pos2(x + 6.0, title_y),
                             Align2::LEFT_CENTER,
-                            col.title,
+                            tr(col.title),
                             FontId::proportional(12.0),
                             ui.visuals().text_color(),
                         );
@@ -2961,7 +3120,7 @@ pub(super) fn data_table_frame(
                                     egui::UiBuilder::new().max_rect(visible).layout(
                                         Layout::centered_and_justified(egui::Direction::TopDown),
                                     ),
-                                    |ui| ui.label(RichText::new(hint).weak().size(12.5)),
+                                    |ui| ui.label(RichText::new(tr(hint)).weak().size(12.5)),
                                 );
                             }
                         } else {
@@ -2982,7 +3141,7 @@ pub(super) fn data_table_frame(
             } else {
                 render_table(ui);
             }
-        });
+        }));
     resized
 }
 
@@ -2995,21 +3154,43 @@ pub(in crate::ui) fn prism_progress_bar(
     animate: bool,
 ) -> egui::Response {
     use super::theme::{ResolvedTheme, ThemeColorScheme};
+    use super::theme::stylesheet::WidgetState;
 
     let theme = ResolvedTheme::from_ctx(ctx);
     let determinate = progress.filter(|&(_, total)| total > 0);
+    let state = WidgetState::default().with(WidgetState::DISABLED, !ui.is_enabled());
+    let track_style = theme.widget(&["QWidget", "QProgressBar"], None, state);
+    let chunk_style = theme.widget(&["QProgressBar"], Some("chunk"), state);
+    let custom_track = track_style.background.is_some() || track_style.border_width.is_some()
+        || track_style.border_color.is_some() || track_style.radius.is_some() || track_style.foreground.is_some();
+    let custom_chunk = chunk_style.background.is_some() || chunk_style.radius.is_some()
+        || chunk_style.foreground.is_some() || chunk_style.border_color.is_some() || chunk_style.border_width.is_some();
     let width = ui.available_width().max(1.0);
+    let height = track_style.minimum.map_or(height, |minimum| height.max(minimum.y));
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, ui.is_enabled(), tr("Progress"));
+        info.value = determinate.map(|(current, total)| (current.min(total) as f64 * 100.0 / total as f64).floor());
+        info
+    });
+    ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_role(egui::accesskit::Role::ProgressIndicator);
+        if let Some((current, total)) = determinate {
+            node.set_min_numeric_value(0.0);
+            node.set_max_numeric_value(100.0);
+            node.set_numeric_value((current.min(total) as f64 * 100.0 / total as f64).floor());
+        }
+    });
     if !ui.is_rect_visible(rect) {
         return resp;
     }
 
     let painter = ui.painter();
-    if theme.uses_windows11_controls() {
+    if theme.uses_windows11_controls() && !custom_track && !custom_chunk {
         let font_id = FontId::proportional(font_size);
         let track_right = if let Some((current, total)) = determinate {
             let pct = ((current.min(total) as u128 * 100) / (total as u128)) as u32;
-            let pct_text = format!("{pct}%");
+            let pct_text = format!("{}%", localization::number(&pct.to_string()));
             let max_label_w = painter
                 .layout_no_wrap("100%".to_owned(), font_id.clone(), theme.active.text)
                 .size()
@@ -3072,28 +3253,31 @@ pub(in crate::ui) fn prism_progress_bar(
             }
         }
     } else {
-        let radius = if matches!(theme.id.as_str(), "windows" | "windows9x") {
+        let radius = if let Some(radius) = track_style.radius {
+            f32::from(radius)
+        } else if matches!(theme.id.as_str(), "windows" | "windows9x") {
             1.0
         } else if theme.id == "windowsvista" {
             2.0
         } else {
             3.0
         };
-        painter.rect(
-            rect,
-            radius,
-            theme.active.base,
-            Stroke::new(1.0_f32, theme.control_border_color()),
-            egui::StrokeKind::Inside,
-        );
+        let border = track_style.stroke(Stroke::new(1.0_f32, theme.control_border_color()));
+        if track_style.has_gradient() {
+            track_style.paint_background(painter, rect, radius, theme.active.base);
+            painter.rect_stroke(rect, radius, border, egui::StrokeKind::Inside);
+        } else {
+            painter.rect(rect, radius, track_style.background.unwrap_or(theme.active.base), border, egui::StrokeKind::Inside);
+        }
 
-        let inner_rect = rect.shrink(1.0);
-        let inner_radius = (radius - 1.0).max(0.0);
+        let inset = border.width.min(rect.width().min(rect.height()) * 0.5);
+        let inner_rect = rect.shrink(inset);
+        let inner_radius = chunk_style.radius.map(f32::from).unwrap_or((radius - inset).max(0.0));
 
         if let Some((current, total)) = determinate {
             let frac = (current as f64 / total as f64).clamp(0.0, 1.0) as f32;
             let pct = ((current.min(total) as u128 * 100) / (total as u128)) as u32;
-            let pct_text = format!("{pct}%");
+            let pct_text = format!("{}%", localization::number(&pct.to_string()));
 
             let fill_w = (inner_rect.width() * frac).clamp(0.0, inner_rect.width());
             let fill_rect =
@@ -3104,11 +3288,14 @@ pub(in crate::ui) fn prism_progress_bar(
             );
 
             if fill_rect.width() > 0.0 {
-                painter.with_clip_rect(fill_rect).rect_filled(
+                chunk_style.paint_background(&painter.with_clip_rect(fill_rect),
                     inner_rect,
                     inner_radius,
                     theme.active.highlight,
                 );
+                if chunk_style.border_width.is_some() || chunk_style.border_color.is_some() {
+                    painter.with_clip_rect(fill_rect).rect_stroke(fill_rect, inner_radius, chunk_style.stroke(Stroke::NONE), egui::StrokeKind::Inside);
+                }
             }
 
             let font_id = FontId::proportional(font_size);
@@ -3118,7 +3305,7 @@ pub(in crate::ui) fn prism_progress_bar(
                     Align2::CENTER_CENTER,
                     &pct_text,
                     font_id.clone(),
-                    theme.active.text,
+                    track_style.foreground.unwrap_or(theme.active.text),
                 );
             }
             if fill_rect.width() > 0.0 {
@@ -3127,7 +3314,7 @@ pub(in crate::ui) fn prism_progress_bar(
                     Align2::CENTER_CENTER,
                     &pct_text,
                     font_id,
-                    theme.active.highlighted_text,
+                    chunk_style.foreground.or(track_style.foreground).unwrap_or(theme.active.highlighted_text),
                 );
             }
         } else {
@@ -3144,11 +3331,14 @@ pub(in crate::ui) fn prism_progress_bar(
                     pos2(x, inner_rect.top()),
                     vec2(block_w, inner_rect.height()),
                 );
-                painter.with_clip_rect(inner_rect).rect_filled(
+                chunk_style.paint_background(&painter.with_clip_rect(inner_rect),
                     block_rect,
                     inner_radius,
                     theme.active.highlight,
                 );
+                if chunk_style.border_width.is_some() || chunk_style.border_color.is_some() {
+                    painter.with_clip_rect(inner_rect).rect_stroke(block_rect, inner_radius, chunk_style.stroke(Stroke::NONE), egui::StrokeKind::Inside);
+                }
             }
         }
     }
@@ -3203,6 +3393,8 @@ mod widget_parity_tests {
                         ui,
                         DataTableSpec {
                             id_salt: "virtual_rows_test",
+                            accessible_name: "Test entries",
+                            multiselect: false,
                             size: vec2(380.0, 200.0),
                             columns: &cols,
                             empty_hint: None,
@@ -3261,6 +3453,8 @@ mod widget_parity_tests {
                         ui,
                         DataTableSpec {
                             id_salt: "narrow_empty_table",
+                            accessible_name: "Empty table",
+                            multiselect: false,
                             size: vec2(240.0, 180.0),
                             columns: &cols,
                             empty_hint: Some("No items found."),

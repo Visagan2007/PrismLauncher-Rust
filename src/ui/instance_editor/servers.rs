@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -357,8 +358,8 @@ impl Launcher {
                     ui.colored_label(ui.visuals().error_fg_color, err);
                 }
                 if self.editor_page_state.servers_page.write_conflict {
-                    reload_conflicting_file = ui.button("Reload from Disk")
-                        .on_hover_text("Discard unsaved changes and load the server list from disk")
+                    reload_conflicting_file = ui.button(tr("Reload from Disk"))
+                        .on_hover_text(tr("Discard unsaved changes and load the server list from disk"))
                         .clicked();
                 }
                 let row_h = 70.0_f32;
@@ -367,6 +368,8 @@ impl Launcher {
                     ui,
                     widgets::DataTableSpec {
                         id_salt: "servers_table",
+                        accessible_name: "Servers",
+                        multiselect: true,
                         size: vec2(left_w, table_h),
                         columns: &cols,
                         empty_hint: Some("No servers added."),
@@ -382,6 +385,11 @@ impl Launcher {
                             vec2(row_w.max(left_w - 8.0), row_h),
                             Sense::click(),
                         );
+                        crate::ui::accessibility::selectable(&row_resp, egui::accesskit::Role::Row, &server.name, is_sel);
+                        ui.ctx().accesskit_node_builder(row_resp.id, |node| {
+                            node.set_row_index(idx);
+                            node.set_description(server.ip.clone());
+                        });
                         let overlay = if is_sel {
                             Some(hi_bg)
                         } else if row_resp.hovered() {
@@ -396,9 +404,11 @@ impl Launcher {
                             idx % 2 == 1,
                             overlay,
                         );
+                        crate::ui::accessibility::paint_focus(ui, &row_resp);
                         if row_resp.double_clicked() && can_edit_row && selected_row == Some(idx) {
                             action = Some(ServerAction::Join);
                         } else if row_resp.clicked() {
+                            row_resp.request_focus();
                             clicked_row = Some((idx, ui.input(|input| input.modifiers)));
                         } else if row_resp.secondary_clicked() && !is_sel {
                             clicked_row = Some((idx, egui::Modifiers::NONE));
@@ -498,7 +508,7 @@ impl Launcher {
                         .num_columns(2)
                         .spacing([8.0, 4.0])
                         .show(ui, |ui| {
-                            ui.label("Name:");
+                            ui.label(tr("Name:"));
                             let r1 = ui.add(
                                 egui::TextEdit::singleline(&mut entry.name).desired_width(field_w),
                             );
@@ -507,7 +517,7 @@ impl Launcher {
                             }
                             ui.end_row();
 
-                            ui.label("Address:");
+                            ui.label(tr("Address:"));
                             let r2 = ui.add(
                                 egui::TextEdit::singleline(&mut entry.ip).desired_width(field_w),
                             );
@@ -517,10 +527,10 @@ impl Launcher {
                             }
                             ui.end_row();
 
-                            ui.label("Resources:");
+                            ui.label(tr("Resources:"));
                             egui::ComboBox::from_id_salt("servers_resources_combo")
                                 .width(150.0)
-                                .selected_text(entry.accept_textures.label())
+                                .selected_text(tr(entry.accept_textures.label()))
                                 .show_ui(ui, |ui| {
                                     for choice in [
                                         AcceptTextures::Ask,

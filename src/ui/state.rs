@@ -392,49 +392,7 @@ pub(super) const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 #[cfg(test)]
 pub(super) const DISABLED_SUFFIX: &str = ".disabled";
 
-pub(super) const LANGUAGES: &[(&str, &str)] = &[
-    ("Afrikaans", "8.5%"),
-    ("American English", "100.0%"),
-    ("Australian English", "95.3%"),
-    ("azb", "0.4%"),
-    ("azərbaycan", "89.9%"),
-    ("British English", "99.5%"),
-    ("Canadian English", "99.8%"),
-    ("català", "58.9%"),
-    ("català (Valencian)", "4.7%"),
-    ("Cebuano", "62.1%"),
-    ("Cute Engwish", "47.1%"),
-    ("Cymraeg", "7.7%"),
-    ("dansk", "84.5%"),
-    ("Deutsch", "99.1%"),
-    ("eesti", "63.1%"),
-    ("efi", "0.0%"),
-    ("español", "34.7%"),
-    ("español de España", "98.8%"),
-    ("Español de Latinoamérica", "79.8%"),
-    ("Esperanto", "29.2%"),
-    ("euskara", "14.0%"),
-    ("Filipino", "47.8%"),
-    ("français", "99.7%"),
-    ("français canadien", "58.4%"),
-    ("Frysk", "0.2%"),
-    ("furlan", "73.1%"),
-    ("Gaeilge", "99.8%"),
-    ("Gaelg", "0.6%"),
-    ("galego", "99.7%"),
-    ("Italiano", "99.7%"),
-    ("Nederlands", "99.8%"),
-    ("Norsk bokmål", "98.6%"),
-    ("Polski", "99.8%"),
-    ("Português", "99.8%"),
-    ("Português brasileiro", "99.9%"),
-    ("Русский", "99.8%"),
-    ("Українська", "99.7%"),
-    ("日本語", "99.9%"),
-    ("한국어", "99.5%"),
-    ("简体中文", "100.0%"),
-    ("繁體中文", "99.7%"),
-];
+
 
 /// Bounded hand-off buffer for game output.
 ///
@@ -443,6 +401,13 @@ pub(super) const LANGUAGES: &[(&str, &str)] = &[
 /// repainting, can therefore never queue more than the history limits.
 #[derive(Clone, Default)]
 pub(super) struct LogSink(Arc<Mutex<LogSinkState>>);
+
+#[derive(Default)]
+pub(super) struct InstanceConsole {
+    pub(super) lines: VecDeque<String>,
+    pub(super) revision: u64,
+    pub(super) sink: LogSink,
+}
 
 #[derive(Default)]
 pub(super) struct LogSinkState {
@@ -674,6 +639,7 @@ pub(super) enum InstanceTrashOutcome {
 }
 
 pub(super) enum Event {
+    EditorScoped(uuid::Uuid, Box<Event>),
     InstanceListingStamp { directory: PathBuf, result: Result<u64> },
     InstanceTrashFinished {
         restoring: bool,
@@ -733,6 +699,7 @@ pub(super) enum Event {
         bool,
     ),
     JavaDiscovered(u64, DiscoveryResult),
+    ManagedJavaCatalog(u64, Result<Vec<crate::managed_java::RuntimeRelease>>),
     ManagedJavaFinished(u64, Result<crate::java_detector::JavaRuntime>),
     LogUploaded {
         instance_id: String,
@@ -800,6 +767,8 @@ pub(super) enum Event {
         result: std::result::Result<crate::auth::Account, String>,
     },
     GameProcess(String, GameProcessState),
+    ClaimLaunchAccount { worker_id: String, key: String, reply: mpsc::Sender<bool> },
+    LaunchMemoryWarning { worker_id: String, pressure: MemoryPressureKind, reply: mpsc::Sender<bool> },
     Exited(String, Result<()>),
 }
 
@@ -870,6 +839,7 @@ pub(super) enum LaunchSessionMode {
     Demo(String),
 }
 
+#[derive(Clone)]
 pub(super) enum ResolvedLaunchAccount {
     Stored { uuid: String, offline_name: Option<String> },
     Temporary { session: Box<crate::minecraft::Session>, demo: bool },

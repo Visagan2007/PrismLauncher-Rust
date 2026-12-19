@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use super::{Instance, Launcher, Preferences, Result, Ui, egui};
 use crate::minecraft::LaunchCommands;
 
@@ -47,7 +48,7 @@ impl Launcher {
             runs before the instance launches and post-exit command runs after it exits.",
         );
         ui.add_space(4.0);
-        ui.label("All will be run in the launcher's working folder with extra environment variables:");
+        ui.label(tr("All will be run in the launcher's working folder with extra environment variables:"));
         for (var, desc) in [
             ("$INST_NAME", "Name of the instance"),
             ("$INST_ID", "ID of the instance (its folder name)"),
@@ -59,10 +60,10 @@ impl Launcher {
                 "command-line parameters used for launch (warning: will not work correctly if arguments contain spaces)",
             ),
         ] {
-            ui.label(format!("  • {var} - {desc}"));
+            ui.label(format!("  • {var} - {}", tr(desc)));
         }
         ui.add_space(4.0);
-        ui.label("Wrapper command allows launching using an extra wrapper program (like 'optirun' on Linux)");
+        ui.label(tr("Wrapper command allows launching using an extra wrapper program (like 'optirun' on Linux)"));
     }
 
     pub(super) fn save_instance_commands(
@@ -96,7 +97,7 @@ pub(super) fn command_fields(ui: &mut Ui, values: [&mut String; 4]) -> bool {
     .into_iter()
     .zip(values)
     {
-        ui.label(label);
+        ui.label(tr(label));
         changed |= ui
             .add(egui::TextEdit::singleline(value).desired_width(ui.available_width()))
             .changed();

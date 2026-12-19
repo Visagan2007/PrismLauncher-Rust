@@ -1,3 +1,4 @@
+use crate::ui::localization::{tr, tr_args};
 use super::state::{
     CachedVersionComponentsEntry, EditorTabCaches, file_stamp_parts, patches_dir_stamp,
 };
@@ -15,6 +16,7 @@ pub(in crate::ui) struct VersionPageState {
     pub(super) cache_error: Option<String>,
     dirty: bool,
     pub(super) deps_sync_attempted: Option<PathBuf>,
+    deps_sync_error: Option<String>,
     pub(super) deps_sync_in_flight: Option<PathBuf>,
     pub(super) change_version: Option<ChangeVersionModal>,
     pub(super) install_loader: Option<InstallLoaderModal>,
@@ -41,13 +43,15 @@ impl VersionPageState {
         self.cached_at = None;
         self.dirty = true;
         self.deps_sync_attempted = None;
+        self.deps_sync_error = None;
     }
 
-    pub(in crate::ui) fn finish_deps_sync(&mut self, instance_path: &Path) {
+    pub(in crate::ui) fn finish_deps_sync(&mut self, instance_path: &Path, error: Option<String>) {
         if self.deps_sync_in_flight.as_deref() == Some(instance_path) {
             self.deps_sync_in_flight = None;
         }
         self.deps_sync_attempted = Some(instance_path.to_path_buf());
+        self.deps_sync_error = error;
     }
 
     pub(super) fn refresh_with_caches(&mut self, instance: &Instance, caches: &mut EditorTabCaches) {
@@ -445,38 +449,17 @@ impl Launcher {
         });
     }
 
-    fn needs_dependency_resolution(comps: &[ProfileComponent]) -> bool {
-        let has_mc = comps.iter().any(|c| c.uid == "net.minecraft" && c.enabled);
-        let has_lwjgl = comps
-            .iter()
-            .any(|c| matches!(c.uid.as_str(), "org.lwjgl3" | "org.lwjgl") && c.enabled);
-        let has_fabric = comps
-            .iter()
-            .any(|c| c.uid == "net.fabricmc.fabric-loader" && c.enabled);
-        let has_intermediary = comps
-            .iter()
-            .any(|c| c.uid == "net.fabricmc.intermediary" && c.enabled);
-        let has_quilt = comps
-            .iter()
-            .any(|c| c.uid == "org.quiltmc.quilt-loader" && c.enabled);
-        let has_hashed = comps
-            .iter()
-            .any(|c| c.uid == "org.quiltmc.hashed" && c.enabled);
-        (has_mc && !has_lwjgl)
-            || (has_fabric && !has_intermediary)
-            || (has_quilt && !has_hashed)
-    }
-
     pub(super) fn spawn_deps_sync(&mut self, ctx: &Context, instance: &Instance, explicit_reload: bool) {
         if self.editor_page_state.version_page.deps_sync_in_flight.is_some() {
             return;
         }
         self.editor_page_state.version_page.deps_sync_in_flight = Some(instance.path.clone());
-        let root = self.store.root.clone();
+        let store = self.store.clone();
+        let instance = instance.clone();
         let (path, tx, ctx) = (instance.path.clone(), self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                crate::instances::components::resolve_instance_dependencies(&root, &path, explicit_reload)
+                crate::instances::components::resolve_instance_dependencies(&store, &instance, explicit_reload)
             });
             let _ = tx.send(Event::VersionDepsResolved {
                 instance_path: path,
@@ -498,15 +481,12 @@ impl Launcher {
             .version_page
             .refresh_with_caches(instance, &mut self.editor_tab_caches);
         let comps = self.editor_page_state.version_page.cached.clone();
-        let cache_error = self.editor_page_state.version_page.cache_error.clone();
-        if self
-            .editor_page_state
-            .version_page
-            .deps_sync_attempted
-            .as_deref()
-            != Some(instance.path.as_path())
-            && Self::needs_dependency_resolution(&comps)
-        {
+        let page = &self.editor_page_state.version_page;
+        let attempted = page.deps_sync_attempted.as_deref() == Some(instance.path.as_path());
+        let cache_error = page.cache_error.clone().or_else(|| {
+            attempted.then(|| page.deps_sync_error.clone()).flatten()
+        });
+        if !attempted && comps.iter().any(|component| component.enabled) {
             self.spawn_deps_sync(ui.ctx(), instance, false);
         }
 
@@ -646,6 +626,7 @@ impl Launcher {
         };
 
         let mut pending_action: Option<VersionAction> = None;
+        let mut table_has_focus = false;
 
         let widebar_w = widgets::widebar_width(
             ui,
@@ -700,7 +681,8 @@ impl Launcher {
                     let table_h = (height - error_h - bottom_reserved).max(110.0);
 
                     if let Some(err) = &cache_error {
-                        ui.colored_label(ui.visuals().error_fg_color, err);
+                        ui.add(egui::Label::new(RichText::new(err).color(ui.visuals().error_fg_color)).truncate())
+                            .on_hover_text(err);
                     }
 
                     let columns = [
@@ -736,6 +718,8 @@ impl Launcher {
                         ui,
                         widgets::DataTableSpec {
                             id_salt: "version_components_table",
+                            accessible_name: "Components",
+                            multiselect: false,
                             size: vec2(left_w, table_h),
                             columns: &columns,
                             empty_hint,
@@ -750,6 +734,11 @@ impl Launcher {
                             let is_sel = self.editor_selected_component == Some(comp_idx);
                             let (row_rect, row_resp) =
                                 ui.allocate_exact_size(vec2(row_w, 22.0), Sense::click());
+                            crate::ui::accessibility::selectable(&row_resp, egui::accesskit::Role::Row, &comp.name, is_sel);
+                            ui.ctx().accesskit_node_builder(row_resp.id, |node| {
+                                node.set_row_index(vis_idx);
+                                node.set_description(format!("{}: {}; {}", tr("Version"), comp.version_display(), tr(if comp.enabled { "Enabled" } else { "Disabled" })));
+                            });
                             let painter = ui.painter().with_clip_rect(row_rect);
                             let overlay = if is_sel {
                                 Some(highlight_bg)
@@ -765,20 +754,30 @@ impl Launcher {
                                 vis_idx % 2 == 1,
                                 overlay,
                             );
+                            crate::ui::accessibility::paint_focus(ui, &row_resp);
 
                             let cb_rect = egui::Rect::from_center_size(
                                 pos2(row_rect.left() + 14.0, row_rect.center().y),
                                 vec2(13.0, 13.0),
                             );
-                            let cb_clicked = row_resp.clicked()
-                                && row_resp
-                                    .interact_pointer_pos()
-                                    .is_some_and(|p| cb_rect.expand(4.0).contains(p));
-                            if row_resp.clicked() || row_resp.secondary_clicked() {
+                            let can_toggle = idle && comp.can_toggle_enabled();
+                            let ctx = ui.ctx().clone();
+                            let cb_resp = ctx.with_accessibility_parent(row_resp.id, || {
+                                let response = ui.interact(cb_rect.expand(4.0), row_resp.id.with("enabled"),
+                                    if can_toggle { Sense::click() } else { Sense::hover() });
+                                response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, can_toggle, comp.enabled,
+                                    tr_args("Enabled: %1", &[&comp.name])));
+                                response
+                            });
+                            let cb_clicked = cb_resp.clicked() && !cb_resp.double_clicked();
+                            if row_resp.clicked() || row_resp.secondary_clicked() || cb_resp.clicked() {
                                 self.editor_selected_component = Some(comp_idx);
                             }
-                            let toggle = if cb_clicked { !row_resp.double_clicked() } else { row_resp.double_clicked() };
-                            if idle && toggle && comp.can_toggle_enabled() {
+                            if row_resp.clicked() { row_resp.request_focus(); }
+                            if cb_resp.clicked() { cb_resp.request_focus(); }
+                            table_has_focus |= row_resp.has_focus() || cb_resp.has_focus();
+                            let keyboard_toggle = row_resp.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+                            if can_toggle && (cb_clicked || row_resp.double_clicked() || keyboard_toggle) {
                                 pending_action = Some(VersionAction::Toggle(comp_idx));
                             }
                             row_resp.context_menu(|ui| {
@@ -829,6 +828,7 @@ impl Launcher {
                                 painter.line_segment([p1, p2], Stroke::new(1.6_f32, tick_col));
                                 painter.line_segment([p2, p3], Stroke::new(1.6_f32, tick_col));
                             }
+                            crate::ui::accessibility::paint_focus(ui, &cb_resp);
 
                             let mut name_x = row_rect.left() + 28.0;
                             let status_key = match comp.severity {
@@ -921,7 +921,7 @@ impl Launcher {
         if ui.is_enabled()
             && !self.editor_page_state.version_page.has_modal()
             && pending_action.is_none()
-            && !ui.ctx().wants_keyboard_input()
+            && (table_has_focus || !ui.ctx().wants_keyboard_input())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
             && let Some(idx) = self.editor_selected_component
             && comps.get(idx).is_some_and(|c| c.is_removable())
@@ -1296,11 +1296,11 @@ impl Launcher {
                     ui.disable();
                 }
                 ui.set_width(360.0);
-                ui.heading("Add Empty Component");
+                ui.heading(tr("Add Empty Component"));
                 ui.separator();
                 let name_resp = ui.add(
                     egui::TextEdit::singleline(&mut modal_state.name)
-                        .hint_text("Name")
+                        .hint_text(tr("Name"))
                         .desired_width(340.0),
                 );
                 if parent_enabled && modal_state.focus && !ui.is_sizing_pass() {
@@ -1310,7 +1310,7 @@ impl Launcher {
                 ui.add_space(4.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut modal_state.uid)
-                        .hint_text("uid")
+                        .hint_text(tr("uid"))
                         .desired_width(340.0),
                 );
                 if !modal_state.uid.trim().is_empty() && !valid {
@@ -1320,8 +1320,8 @@ impl Launcher {
                     );
                 }
                 widgets::dialog_buttons(ui, |ui| {
-                    let ok = ui.add_enabled(valid, egui::Button::new("OK")).clicked();
-                    let cancel = ui.button("Cancel").clicked();
+                    let ok = ui.add_enabled(valid, egui::Button::new(tr("OK"))).clicked();
+                    let cancel = ui.button(tr("Cancel")).clicked();
                     (ok, cancel)
                 })
             });
@@ -1359,7 +1359,7 @@ impl Launcher {
                 const MODAL_W: f32 = 420.0;
                 const SECTION_H: f32 = 278.0;
                 ui.set_width(MODAL_W);
-                ui.heading(format!("Change {} version", modal_state.component_name));
+                ui.heading(tr_args("Change %1 version", &[&modal_state.component_name]));
                 ui.separator();
                 ui.add_space(4.0);
 
@@ -1386,6 +1386,7 @@ impl Launcher {
                     ui,
                     widgets::VersionSelectSpec {
                         id_salt: "change_component_version_table",
+                        accessible_name: "Component versions",
                         width: MODAL_W,
                         section_height: SECTION_H,
                         loading: modal_state.loading,
@@ -1437,9 +1438,9 @@ impl Launcher {
                         if ui
                             .add_enabled(
                                 !modal_state.loading,
-                                egui::Button::new("Refresh").min_size(vec2(75.0, 24.0)),
+                                egui::Button::new(tr("Refresh")).min_size(vec2(75.0, 24.0)),
                             )
-                            .on_hover_text("Reloads the version list.")
+                            .on_hover_text(tr("Reloads the version list."))
                             .clicked()
                         {
                             reload_requested = true;
@@ -1544,7 +1545,7 @@ impl Launcher {
                     ui.disable();
                 }
                 ui.set_width(480.0);
-                ui.heading("Install Mod Loader");
+                ui.heading(tr("Install Mod Loader"));
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     for choice in ModLoaderChoice::INSTALLABLE {
@@ -1560,14 +1561,14 @@ impl Launcher {
                 ui.add_space(4.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut modal_state.filter)
-                        .hint_text("Search loader versions")
+                        .hint_text(tr("Search loader versions"))
                         .desired_width(460.0),
                 );
                 ui.add_space(4.0);
                 if modal_state.loading {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Loading compatible versions…");
+                        ui.label(tr("Loading compatible versions…"));
                     });
                 } else if let Some(err) = &modal_state.error {
                     ui.colored_label(ui.visuals().error_fg_color, err);
@@ -1625,8 +1626,8 @@ impl Launcher {
                 }
                 let can_ok = !modal_state.loading && !modal_state.selected_version.is_empty();
                 widgets::dialog_buttons(ui, |ui| {
-                    let ok = ui.add_enabled(can_ok, egui::Button::new("OK")).clicked();
-                    let cancel = ui.button("Cancel").clicked();
+                    let ok = ui.add_enabled(can_ok, egui::Button::new(tr("OK"))).clicked();
+                    let cancel = ui.button(tr("Cancel")).clicked();
                     (ok, cancel)
                 })
             });

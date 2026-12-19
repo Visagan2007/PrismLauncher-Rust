@@ -17,6 +17,7 @@ use super::{
     CONFIG, Instance, PACK, Store, is_file, load_instance, sorted_entries, validate_label,
     write_config_value,
 };
+use super::linked_copy::{CopyPolicy, InstanceCopyMode, SymbolicLink, clone_file, create_symbolic_links};
 
 /// Chunk size used when extracting ZIP entries.
 const ZIP_BUFFER: usize = 64 * 1024;
@@ -334,18 +335,23 @@ pub(super) fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
 
 enum CopyEntry {
     Dir(PathBuf),
-    File(PathBuf),
+    File { source: PathBuf, relative: PathBuf, mode: InstanceCopyMode },
+    SymbolicDirectory { source: PathBuf, relative: PathBuf },
 }
 
 fn collect_copy_entries(
-    source: &Path,
+    directory: &Path,
     relative: &Path,
     excluded: Option<&regex::Regex>,
+    policy: Option<&CopyPolicy>,
     entries: &mut Vec<CopyEntry>,
-    total_files: &mut u64,
+    ancestors: &mut Vec<PathBuf>,
     check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<()> {
-    for child in sorted_entries(&source.join(relative))? {
+    let canonical = directory.canonicalize()?;
+    ensure!(!ancestors.contains(&canonical), "Circular directory link at {}", directory.display());
+    ancestors.push(canonical);
+    for child in sorted_entries(directory)? {
         check_cancelled()?;
         let name = child.file_name();
         let relative = relative.join(&name);
@@ -357,33 +363,42 @@ fn collect_copy_entries(
                 continue;
             }
         }
-        let source_path = child.path();
-        let metadata = child.metadata()?;
-        ensure!(
-            plain_copy_entry(&metadata),
-            "Cannot copy linked file or directory {}",
-            source_path.display()
-        );
+        let mut source_path = child.path();
+        let mut metadata = child.metadata()?;
+        if !plain_copy_entry(&metadata) {
+            let policy = policy.with_context(|| format!("Cannot copy linked file or directory {}", source_path.display()))?;
+            source_path = policy.resolve(&source_path, &relative)?;
+            metadata = fs::symlink_metadata(&source_path)?;
+            ensure!(plain_copy_entry(&metadata), "Invalid resolved link {}", source_path.display());
+        }
+        let mode = policy.map_or(InstanceCopyMode::Copy, |p| p.entry_mode(&relative));
         if metadata.is_dir() {
+            let link_directory = matches!(mode, InstanceCopyMode::SymbolicLinks { recursive: false, .. });
+            let start = entries.len();
             entries.push(CopyEntry::Dir(relative.clone()));
             collect_copy_entries(
-                source,
+                &source_path,
                 &relative,
-                excluded,
+                if link_directory { None } else { excluded },
+                policy,
                 entries,
-                total_files,
+                ancestors,
                 check_cancelled,
             )?;
+            if link_directory {
+                entries.truncate(start);
+                entries.push(CopyEntry::SymbolicDirectory { source: source_path, relative });
+            }
         } else {
             ensure!(
                 metadata.is_file(),
                 "Cannot copy non-regular file {}",
                 source_path.display()
             );
-            entries.push(CopyEntry::File(relative));
-            *total_files += 1;
+            entries.push(CopyEntry::File { source: source_path, relative, mode });
         }
     }
+    ancestors.pop();
     Ok(())
 }
 
@@ -394,6 +409,17 @@ pub(super) fn copy_directory_filtered_with_progress(
     progress: Option<&Arc<TaskProgress>>,
     cancelled: &AtomicBool,
 ) -> Result<()> {
+    copy_with_policy(source, destination, excluded, progress, cancelled, None).map(|_| ())
+}
+
+pub(super) fn copy_with_policy(
+    source: &Path,
+    destination: &Path,
+    excluded: Option<&regex::Regex>,
+    progress: Option<&Arc<TaskProgress>>,
+    cancelled: &AtomicBool,
+    policy: Option<&CopyPolicy>,
+) -> Result<bool> {
     let check_cancelled = || -> Result<()> {
         ensure!(
             !cancelled.load(Ordering::Relaxed) && !progress.is_some_and(|p| p.is_cancelled()),
@@ -403,15 +429,16 @@ pub(super) fn copy_directory_filtered_with_progress(
     };
     check_cancelled()?;
     let mut entries = Vec::new();
-    let mut total_files = 0_u64;
     collect_copy_entries(
         source,
         Path::new(""),
         excluded,
+        policy,
         &mut entries,
-        &mut total_files,
+        &mut Vec::new(),
         &check_cancelled,
     )?;
+    let total_files = entries.iter().filter(|entry| !matches!(entry, CopyEntry::Dir(_))).count() as u64;
     if let Some(p) = progress {
         p.set_progress(0, Some(total_files));
         p.set_details(format!("0 out of {total_files} complete"));
@@ -419,47 +446,68 @@ pub(super) fn copy_directory_filtered_with_progress(
     let mut done_files = 0_u64;
     let mut throttle = BatchProgressThrottle::new(total_files, 0);
     let mut buffer = vec![0_u8; ZIP_BUFFER];
+    let mut links = Vec::new();
+    let mut advanced = || {
+        done_files += 1;
+        if let Some(p) = progress
+            && throttle.should_emit_done(done_files, total_files, false)
+        {
+            p.set_progress(done_files, Some(total_files));
+            p.set_details(format!("{done_files} out of {total_files} complete"));
+        }
+    };
     for entry in entries {
         check_cancelled()?;
         match entry {
             CopyEntry::Dir(rel) => {
                 fs::create_dir(destination.join(rel))?;
+                continue;
             }
-            CopyEntry::File(rel) => {
-                let src_path = source.join(&rel);
-                let dst_path = destination.join(&rel);
-                let mut src = File::open(&src_path)?;
-                let mut dst = File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(&dst_path)?;
-                loop {
-                    check_cancelled()?;
-                    let count = match src.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) => return Err(err.into()),
-                    };
-                    dst.write_all(&buffer[..count])?;
-                }
-                #[cfg(unix)]
-                {
-                    let perms = src.metadata()?.permissions();
-                    fs::set_permissions(&dst_path, perms)?;
-                }
-                done_files += 1;
-                if let Some(p) = progress
-                    && throttle.should_emit_done(done_files, total_files, false)
-                {
-                    p.set_progress(done_files, Some(total_files));
-                    p.set_details(format!("{done_files} out of {total_files} complete"));
+            CopyEntry::SymbolicDirectory { source, relative } => {
+                links.push(SymbolicLink { source, relative, directory: true });
+                continue;
+            }
+            CopyEntry::File { source: src_path, relative, mode } => {
+                let dst_path = destination.join(&relative);
+                match mode {
+                    InstanceCopyMode::SymbolicLinks { .. } => {
+                        links.push(SymbolicLink { source: src_path, relative, directory: false });
+                        continue;
+                    }
+                    InstanceCopyMode::HardLinks { .. } => fs::hard_link(&src_path, &dst_path)
+                        .with_context(|| format!("Create hard link to {}", src_path.display()))?,
+                    InstanceCopyMode::Clone => clone_file(&src_path, &dst_path)
+                        .with_context(|| format!("Clone {}", src_path.display()))?,
+                    InstanceCopyMode::Copy => {
+                        let mut src = File::open(&src_path)?;
+                        let mut dst = File::options()
+                            .write(true)
+                            .create_new(true)
+                            .open(&dst_path)?;
+                        loop {
+                            check_cancelled()?;
+                            let count = match src.read(&mut buffer) {
+                                Ok(0) => break,
+                                Ok(n) => n,
+                                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(err) => return Err(err.into()),
+                            };
+                            dst.write_all(&buffer[..count])?;
+                        }
+                        #[cfg(unix)]
+                        {
+                            let perms = src.metadata()?.permissions();
+                            fs::set_permissions(&dst_path, perms)?;
+                        }
+                    }
                 }
             }
         }
+        advanced();
     }
+    create_symbolic_links(destination, &links, &check_cancelled, advanced)?;
     check_cancelled()?;
-    Ok(())
+    Ok(!links.is_empty())
 }
 
 pub(super) fn plain_copy_entry(metadata: &fs::Metadata) -> bool {

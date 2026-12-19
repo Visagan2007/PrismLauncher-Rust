@@ -43,7 +43,7 @@ impl RuntimeKind {
         matches!(self, Self::Lwjgl2 | Self::Lwjgl3)
     }
 
-    fn matches(self, name: &str) -> bool {
+    pub(super) fn matches(self, name: &str) -> bool {
         match self {
             Self::Lwjgl2 => {
                 name.starts_with("org.lwjgl.lwjgl:")
@@ -56,7 +56,7 @@ impl RuntimeKind {
         }
     }
 
-    fn mapping(self, version: &str) -> Result<MavenLibrary> {
+    pub(super) fn mapping(self, version: &str) -> Result<MavenLibrary> {
         let (coordinate, repository) = match self {
             Self::Intermediary => ("net.fabricmc:intermediary", "https://maven.fabricmc.net/"),
             Self::Hashed => (
@@ -70,6 +70,8 @@ impl RuntimeKind {
         Ok(MavenLibrary {
             name,
             url: repository.into(),
+            absolute_url: None,
+            hint: None,
             sha1: None,
             size: None,
             rules: None,
@@ -94,6 +96,7 @@ pub(super) fn apply_runtime_libraries(
     mut loader: Option<&mut LoaderProfile>,
     mut forge: Option<&mut PreparedForge>,
     cancelled: &AtomicBool,
+    cache_only: bool,
 ) -> Result<()> {
     let mut lwjgl = selections
         .iter()
@@ -122,6 +125,7 @@ pub(super) fn apply_runtime_libraries(
                 legacy_lwjgl::VERSION,
                 platform,
                 cancelled,
+                cache_only,
             )?;
         }
     }
@@ -181,7 +185,7 @@ pub(super) fn apply_runtime_libraries(
         }
         if enabled && !has_local_libraries && kind.is_lwjgl() {
             let version = version.context("Select an LWJGL component version")?;
-            let libraries = lwjgl_libraries(root, *kind, version, platform, cancelled)?;
+            let libraries = lwjgl_libraries(root, *kind, version, platform, cancelled, cache_only)?;
             game_libraries.splice(slot..slot, libraries);
         }
     }
@@ -203,6 +207,7 @@ fn lwjgl_libraries(
     version: &str,
     platform: &Platform,
     cancelled: &AtomicBool,
+    cache_only: bool,
 ) -> Result<Vec<Library>> {
     check_cancelled(cancelled)?;
     if kind == RuntimeKind::Lwjgl2
@@ -211,11 +216,16 @@ fn lwjgl_libraries(
     {
         return Ok(libraries);
     }
-    MetaClient::with_cache(root, false).fetch_verified_component(
+    let meta = if cache_only { MetaClient::cached_only(root) } else { MetaClient::with_cache(root, false) };
+    let fetch = |body: &[u8]| read_manifest(body, kind, version);
+    if cache_only && meta.has_legacy_component_cache() {
+        return meta.fetch_verified_component(kind.uid(), version, Some(cancelled), fetch);
+    }
+    meta.fetch_catalog_component(
         kind.uid(),
         version,
         Some(cancelled),
-        |body| read_manifest(body, kind, version),
+        fetch,
     )
 }
 
@@ -245,7 +255,7 @@ fn read_manifest(body: &[u8], kind: RuntimeKind, version: &str) -> Result<Vec<Li
 mod tests {
     use super::*;
     use crate::minecraft::assets_libs::{
-        NativeDestination, download_client, install_libraries_with_progress, select_libraries,
+        NativeDestination, download_client, extract_natives, install_libraries_with_progress, select_libraries,
     };
 
     #[test]
@@ -295,19 +305,19 @@ mod tests {
                 Some(&mut loader),
                 None,
                 &cancelled,
+                false,
             )?;
             let selected = select_libraries(&game, Some(&loader), None, &platform)?;
+            let native_destination = NativeDestination { directory: native_dir.path(), java_major: 8 };
             let paths = install_libraries_with_progress(
                 &client,
                 selected,
                 &platform,
                 &libraries,
-                Some(NativeDestination {
-                    directory: native_dir.path(),
-                    java_major: 8,
-                }),
+                Some(&mut |path, excludes| extract_natives(path, native_destination, excludes, &cancelled)),
                 &cancelled,
                 4,
+                None,
                 None,
             )?;
             let has_jar = |filename: &str| paths.iter().any(|path| path.ends_with(filename));

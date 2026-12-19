@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::BufReader;
@@ -13,7 +14,7 @@ use super::state::{CachedWorldsTab, EditorTabCaches, RESOURCE_BG_REVALIDATE_AGE,
 use super::widgets;
 use super::{
     Dialog, EditPage, Event, Launcher, MessageBoxResult, MessageBoxSpec, MessageBoxState,
-    MessageButton, SettingPage, show_embedded_message_modal_with_enabled, spawn_request,
+    MessageButton, SettingPage, show_embedded_message_modal_with_enabled,
 };
 use crate::instances::{Instance, resources::ResourceKind};
 use crate::minecraft::{self, LaunchTarget};
@@ -430,24 +431,7 @@ impl Launcher {
         };
         let saves_dir = game_dir.join("saves");
 
-        // Trigger Quick Play check once asynchronously without blocking the table.
-        let request = self
-            .world_join_support
-            .entry(instance.version.clone())
-            .or_default();
-        if matches!(request, super::Request::Idle) && !ui.is_sizing_pass() {
-            let (root, version) = (self.store.root.clone(), instance.version.clone());
-            *request = spawn_request(ui.ctx(), &self.tx, move |id| {
-                let result = minecraft::supports_world_join(&root, &version);
-                super::Event::WorldJoinSupport(version, id, result)
-            });
-        }
-        let supports_join = self
-            .world_join_support
-            .get(&instance.version)
-            .and_then(|req| req.ready())
-            .copied()
-            .unwrap_or(false);
+        let (supports_join, _) = self.world_join_capability(ui, instance);
         let is_running = self.is_instance_running(instance);
 
         let req_id = self.next_request_id();
@@ -516,28 +500,7 @@ impl Launcher {
             && self.active_progress.is_none()
             && !self.editor_page_state.worlds_page.has_modal();
 
-        if ui.is_enabled()
-            && !self.editor_page_state.worlds_page.has_modal()
-            && !ui.ctx().wants_keyboard_input()
-        {
-            if ui
-                .ctx()
-                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
-                && any_sel
-            {
-                triggered_action = Some(PendingWorldAction::Delete(
-                    selected_indices
-                        .iter()
-                        .map(|&idx| worlds_snapshot[idx].clone())
-                        .collect(),
-                ));
-            } else if ui
-                .ctx()
-                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5))
-            {
-                triggered_refresh = true;
-            }
-        }
+        let mut table_has_focus = false;
 
         let widebar_w = widgets::widebar_width(
             ui,
@@ -605,6 +568,8 @@ impl Launcher {
                     ui,
                     widgets::DataTableSpec {
                         id_salt: "worlds_table",
+                        accessible_name: "Worlds",
+                        multiselect: true,
                         size: vec2(left_w, table_h),
                         columns: &cols,
                         empty_hint: Some("No worlds found."),
@@ -620,6 +585,8 @@ impl Launcher {
                             vec2(row_w.max(left_w - 8.0), row_h),
                             if can_drag { Sense::click_and_drag() } else { Sense::click() },
                         );
+                        crate::ui::accessibility::selectable(&row_resp, egui::accesskit::Role::Row, world.display_name(), is_sel);
+                        ui.ctx().accesskit_node_builder(row_resp.id, |node| node.set_row_index(idx));
                         let overlay = if is_sel {
                             Some(hi_bg)
                         } else if row_resp.hovered() {
@@ -634,13 +601,16 @@ impl Launcher {
                             idx % 2 == 1,
                             overlay,
                         );
+                        crate::ui::accessibility::paint_focus(ui, &row_resp);
                         if row_resp.double_clicked() {
                             if supports_join && !is_running {
                                 double_clicked_world = Some(world.clone());
                             }
                         } else if row_resp.clicked() || (row_resp.secondary_clicked() && !is_sel) {
+                            if row_resp.clicked() { row_resp.request_focus(); }
                             clicked_row = Some((idx, world.folder_name.clone()));
                         }
+                        table_has_focus |= row_resp.has_focus();
                         #[cfg(windows)]
                         if can_drag && row_resp.drag_started_by(egui::PointerButton::Primary) {
                             if is_sel {
@@ -746,13 +716,18 @@ impl Launcher {
 
                         // Col 2: Last Played
                         let w2 = col_widths[2];
-                        let last_played = world.formatted_last_played();
+                        let last_played = world.last_played
+                            .and_then(|millis| i64::try_from(millis).ok())
+                            .and_then(super::super::localization::datetime)
+                            .unwrap_or_else(|| tr(&world.formatted_last_played()).into_owned());
                         paint_world_cell(ui, pos2(x, row_rect.top()), w2, row_h, &last_played, fg);
                         x += w2;
 
                         // Col 3: Size
                         let w3 = col_widths[3];
                         let size_str = world.formatted_size();
+                        let size_str = size_str.split_once(' ').map_or_else(|| size_str.clone(), |(value, unit)|
+                            format!("{} {}", super::super::localization::number(value), tr(unit)));
                         paint_world_cell(ui, pos2(x, row_rect.top()), w3, row_h, &size_str, fg);
 
                         // Tooltip & context menu
@@ -891,7 +866,7 @@ impl Launcher {
                 2,
                 |ui, w| {
                     if widgets::widebar_button(ui, w, "Add", true)
-                        .on_hover_text("Add a new world from a zip file.")
+                        .on_hover_text(tr("Add a new world from a zip file."))
                         .clicked()
                     {
                         triggered_add = true;
@@ -904,13 +879,13 @@ impl Launcher {
                             "Join",
                             single_sel_idx.is_some() && !is_running,
                         )
-                        .on_hover_text("Join the selected world.")
+                        .on_hover_text(tr("Join the selected world."))
                         .clicked()
                     {
                         triggered_join = single_sel_idx.map(|i| worlds_snapshot[i].clone());
                     }
                     if widgets::widebar_button(ui, w, "Rename", single_sel_idx.is_some())
-                        .on_hover_text("Rename the selected world.")
+                        .on_hover_text(tr("Rename the selected world."))
                         .clicked()
                         && let Some(i) = single_sel_idx
                     {
@@ -918,7 +893,7 @@ impl Launcher {
                             Some(PendingWorldAction::Rename(worlds_snapshot[i].clone()));
                     }
                     if widgets::widebar_button(ui, w, "Copy", single_sel_idx.is_some())
-                        .on_hover_text("Copy the selected world.")
+                        .on_hover_text(tr("Copy the selected world."))
                         .clicked()
                         && let Some(i) = single_sel_idx
                     {
@@ -926,7 +901,7 @@ impl Launcher {
                             Some(PendingWorldAction::Copy(worlds_snapshot[i].clone()));
                     }
                     if widgets::widebar_button(ui, w, "Delete", any_sel)
-                        .on_hover_text("Delete the selected world(s).")
+                        .on_hover_text(tr("Delete the selected world(s)."))
                         .clicked()
                     {
                         triggered_action = Some(PendingWorldAction::Delete(
@@ -937,7 +912,7 @@ impl Launcher {
                         ));
                     }
                     if widgets::widebar_button(ui, w, "Data Packs", single_sel_idx.is_some())
-                        .on_hover_text("Manage data packs for this world.")
+                        .on_hover_text(tr("Manage data packs for this world."))
                         .clicked()
                         && let Some(i) = single_sel_idx
                     {
@@ -978,14 +953,14 @@ impl Launcher {
                         });
                     }
                     if widgets::widebar_button(ui, w, "Reset Icon", any_has_icon)
-                        .on_hover_text("Remove the custom icon of the selected world(s).")
+                        .on_hover_text(tr("Remove the custom icon of the selected world(s)."))
                         .clicked()
                     {
                         triggered_reset_icon = true;
                     }
                     widgets::widebar_separator(ui);
                     if widgets::widebar_button(ui, w, "Copy Seed", single_sel_idx.is_some())
-                        .on_hover_text("Copy the selected world's seed to the clipboard.")
+                        .on_hover_text(tr("Copy the selected world's seed to the clipboard."))
                         .clicked()
                     {
                         triggered_copy_seed = true;
@@ -1019,6 +994,30 @@ impl Launcher {
         }
 
         // Apply row selection updates
+        if ui.is_enabled()
+            && !self.editor_page_state.worlds_page.has_modal()
+            && triggered_action.is_none()
+            && (table_has_focus || !ui.ctx().wants_keyboard_input())
+        {
+            if ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+                && any_sel
+            {
+                triggered_action = Some(PendingWorldAction::Delete(
+                    selected_indices
+                        .iter()
+                        .map(|&idx| worlds_snapshot[idx].clone())
+                        .collect(),
+                ));
+            } else if ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5))
+            {
+                triggered_refresh = true;
+            }
+        }
+
         if let Some((vis_pos, folder)) = clicked_row {
             let modifiers = ui.ctx().input(|i| i.modifiers);
             let state = &mut self.editor_page_state.worlds_page;
@@ -1252,7 +1251,7 @@ impl Launcher {
                         ui.add_space(10.0);
                         let valid = !buffer.trim().is_empty();
                         ui.horizontal(|ui| {
-                            if (ui.add_enabled(valid, egui::Button::new("OK")).clicked() || submit)
+                            if (ui.add_enabled(valid, egui::Button::new(tr("OK"))).clicked() || submit)
                                 && valid
                             {
                                 if *is_copy {
@@ -1267,7 +1266,7 @@ impl Launcher {
                                 }
                                 keep = false;
                             }
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(tr("Cancel")).clicked() {
                                 keep = false;
                             }
                         });
@@ -1374,14 +1373,14 @@ impl Launcher {
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new("Help").min_size(vec2(74.0, 24.0))).clicked() {
+                if ui.add(egui::Button::new(tr("Help")).min_size(vec2(74.0, 24.0))).clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(
                         "https://prismlauncher.org/wiki/help-pages/Data-packs/",
                     ));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add(egui::Button::new("Close").min_size(vec2(74.0, 24.0)))
+                        .add(egui::Button::new(tr("Close")).min_size(vec2(74.0, 24.0)))
                         .clicked()
                     {
                         keep = false;
@@ -1596,7 +1595,7 @@ mod tests {
         }
         let ctx = Context::default();
         let mut launcher = Launcher::new_with_context(&ctx, store);
-        launcher.world_join_support.insert(fixture.version.clone(), super::super::Request::Ready(false));
+        launcher.world_join_support.insert(fixture.id.clone(), super::super::Request::Ready(false));
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 430.0));
         let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {

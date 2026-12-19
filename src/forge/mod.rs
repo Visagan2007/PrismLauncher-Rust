@@ -22,18 +22,17 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-use crate::meta::{MetaIndex, MetaRequirement};
+use crate::meta::{MetaClient, MetaIndex, MetaRequirement};
 use crate::system::download_servers;
 use crate::system::http::{
     self, DigestKind, DownloadJobOptions, DynamicClientCache, ExpectedHash, TransferError,
 };
-use crate::system::http_cache::{self, CacheMode};
 use crate::system::progress::{TaskProgress, TaskStepHandle};
 
 mod fml;
 mod legacy;
 
-pub(crate) use fml::prepare_legacy_fml_with_progress;
+pub(crate) use fml::{prepare_legacy_fml_with_progress, supports_legacy_fml};
 
 const METADATA_LIMIT: u64 = 32 * 1024 * 1024;
 const WRAPPER_CLASS: &str = "io.github.zekerzhayard.forgewrapper.installer.Main";
@@ -213,10 +212,6 @@ pub(crate) fn prepare_forge_with_progress(
         p.set_progress(0, None);
     }
     let metadata_base = http::download_servers().metadata_base();
-    let base = metadata_base.join(&format!("{}/", loader.uid()))?;
-    let metadata_client = download_servers::metadata_client(&metadata_base)?;
-    let index_url = base.join("index.json")?;
-    let component_url = base.join(&format!("{loader_version}.json"))?;
     let cache = metadata_cache_path(library_root, &metadata_base, loader, loader_version)?;
     let (plan, metadata) = load_plan(
         loader,
@@ -226,33 +221,9 @@ pub(crate) fn prepare_forge_with_progress(
         cancelled,
         |is_index| {
             if !is_index {
-                return read_metadata(&metadata_client, &metadata_base, component_url.clone(), cancelled);
+                return fetch_catalog_component(library_root, loader, loader_version, cancelled);
             }
-            let result = http_cache::get(
-                &metadata_client,
-                &index_url,
-                &cache.with_file_name("index.json"),
-                METADATA_LIMIT,
-                CacheMode::Reuse(Duration::ZERO),
-                Some(cancelled),
-                |bytes| {
-                    release_digest(loader, loader_version, minecraft_version, bytes)?;
-                    Ok(bytes.to_vec())
-                },
-            );
-            result.map_err(|error| {
-                if error.chain().any(|cause| {
-                    cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
-                        !error.is_redirect() && (error.is_connect() || error.is_timeout()
-                            || error.is_request() || error.is_body())
-                    })
-                })
-                {
-                    MetadataError::Transport(error)
-                } else {
-                    MetadataError::Rejected(error)
-                }
-            })
+            fetch_catalog_index(library_root, loader, loader_version, minecraft_version, cancelled)
         },
     )?;
     let downloads = match plan.launch {
@@ -289,6 +260,78 @@ pub(crate) fn prepare_forge_with_progress(
         eprintln!("Could not cache verified Forge metadata for offline use: {error:#}");
     }
     Ok(prepared)
+}
+
+fn fetch_catalog_index(
+    libraries: &Path, loader: ForgeLoader, version: &str, minecraft: &str, cancelled: &AtomicBool,
+) -> std::result::Result<Vec<u8>, MetadataError> {
+    let root = catalog_root(libraries);
+    let fetch = |reload| MetaClient::with_cache(root, reload)
+        .fetch_verified_package_index(loader.uid(), Some(cancelled));
+    let result = fetch(false).and_then(|index| {
+        if release_digest(loader, version, minecraft, &index).is_ok() {
+            Ok(index)
+        } else {
+            check_cancelled(cancelled)?;
+            fetch(true)
+        }
+    });
+    result.map_err(metadata_error)
+}
+
+fn catalog_root(libraries: &Path) -> &Path {
+    libraries.parent().filter(|_| libraries.ends_with("libraries")).unwrap_or(libraries)
+}
+
+fn fetch_catalog_component(libraries: &Path, loader: ForgeLoader, version: &str, cancelled: &AtomicBool)
+    -> std::result::Result<Vec<u8>, MetadataError> {
+    MetaClient::with_cache(catalog_root(libraries), false)
+        .fetch_catalog_component(loader.uid(), version, Some(cancelled), |body| {
+            let profile: Value = serde_json::from_slice(body)?;
+            ensure!(profile["formatVersion"].as_u64() == Some(1) && profile["uid"].as_str() == Some(loader.uid())
+                && profile["version"].as_str() == Some(version), "Unexpected Forge component identity");
+            Ok(body.to_vec())
+        })
+        .map_err(metadata_error)
+}
+
+fn metadata_error(error: anyhow::Error) -> MetadataError {
+    if error.chain().any(|cause| {
+        cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+            !error.is_redirect() && (error.is_connect() || error.is_timeout() || error.is_request() || error.is_body())
+        })
+    }) {
+        MetadataError::Transport(error)
+    } else {
+        MetadataError::Rejected(error)
+    }
+}
+
+pub(crate) fn prepare_forge_from_cache(
+    loader: ForgeLoader,
+    loader_version: &str,
+    minecraft_version: &str,
+    library_root: &Path,
+    client_jar: &Path,
+    cancelled: &AtomicBool,
+    offline: &crate::minecraft::offline::OfflineFiles,
+) -> Result<PreparedForge> {
+    check_cancelled(cancelled)?;
+    validate_segment(loader_version)?;
+    validate_segment(minecraft_version)?;
+    let cache = metadata_cache_path(
+        library_root, &http::download_servers().metadata_base(), loader, loader_version,
+    )?;
+    let metadata = ForgeMetadata::read(&cache)
+        .with_context(|| format!("Cached Forge metadata is missing or invalid at {}", cache.display()))?;
+    let plan = ForgePlan::parse(loader, loader_version, minecraft_version, &metadata.index, &metadata.component)?;
+    let libraries = library_root.canonicalize()?;
+    for artifact in &plan.artifacts {
+        check_cancelled(cancelled)?;
+        let path = checked_destination(&libraries, &artifact.path)?;
+        offline.check(&path, artifact_is_cached(artifact, &path, cancelled)?);
+    }
+    build_prepared_forge(&libraries, client_jar, plan.classpath, plan.launch, plan.game_arguments)
 }
 
 fn load_plan(
@@ -938,85 +981,29 @@ fn request_artifact(client: &Client, artifact: &Artifact) -> Result<Response> {
 fn read_maven_sha1_transfer(
     client: &Client,
     artifact_url: &Url,
+    cancelled: &AtomicBool,
 ) -> std::result::Result<String, TransferError> {
     let checksum_url = Url::parse(&format!("{artifact_url}.sha1"))
         .map_err(|_| TransferError::new(Some(artifact_url), "Invalid Forge checksum URL"))?;
-    let response = client
-        .get(checksum_url.clone())
-        .send()
-        .map_err(|err| TransferError::from_reqwest(Some(&checksum_url), err))?;
-    let status = response.status();
-    if !status.is_success() {
-        let retry_after = (status.as_u16() == 429)
-            .then(|| {
-                response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(http::parse_retry_after)
-            })
-            .flatten();
-        return Err(TransferError::from_http_status(
-            Some(&checksum_url),
-            status,
-            retry_after,
-        ));
-    }
-    if let Some(len) = response.content_length()
-        && len > 1024
-    {
-        return Err(TransferError::new(
-            Some(&checksum_url),
-            "Forge Maven checksum is too large",
-        ));
-    }
-    let mut body = String::new();
-    response
-        .take(1025)
-        .read_to_string(&mut body)
-        .map_err(|err| TransferError::from_anyhow(Some(&checksum_url), err.into()))?;
-    if body.len() > 1024 {
-        return Err(TransferError::new(
-            Some(&checksum_url),
-            "Forge Maven checksum is too large",
-        ));
-    }
-    let hash = body
-        .split_ascii_whitespace()
-        .next()
-        .filter(|hash| valid_digest(hash, 40))
-        .ok_or_else(|| {
-            TransferError::new(
-                Some(&checksum_url),
-                "Forge Maven checksum is missing or invalid",
-            )
-        })?;
-    Ok(hash.to_ascii_lowercase())
+    crate::minecraft::request_maven_sha1(client, &checksum_url, Some(cancelled))
+        .map(|hash| hash.to_ascii_lowercase())
+        .map_err(|error| {
+            if cancelled.load(Ordering::Relaxed) {
+                TransferError::cancelled(Some(&checksum_url))
+            } else {
+                TransferError::from_anyhow(Some(&checksum_url), error)
+            }
+        })
 }
 
 fn read_maven_sha1(client: &Client, artifact_url: &Url) -> Result<String> {
-    let checksum_url = Url::parse(&format!("{artifact_url}.sha1"))
-        .map_err(|_| anyhow::anyhow!("Invalid Forge checksum URL"))?;
-    let response = client
-        .get(checksum_url)
-        .send()
-        .and_then(Response::error_for_status)
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| format!("Request Forge Maven checksum for {}", artifact_url.path()))?;
-    if let Some(len) = response.content_length() {
-        ensure!(len <= 1024, "Forge Maven checksum is too large");
-    }
-    let mut body = String::new();
-    response.take(1025).read_to_string(&mut body)?;
-    ensure!(body.len() <= 1024, "Forge Maven checksum is too large");
-    let hash = body
-        .split_ascii_whitespace()
-        .next()
-        .filter(|hash| valid_digest(hash, 40))
-        .context("Forge Maven checksum is missing or invalid")?;
-    Ok(hash.to_ascii_lowercase())
+    let checksum_url = Url::parse(&format!("{artifact_url}.sha1"))?;
+    crate::minecraft::request_maven_sha1(client, &checksum_url, None)
+        .map(|hash| hash.to_ascii_lowercase())
+        .with_context(|| format!("Request Forge Maven checksum for {}", artifact_url.path()))
 }
 
+#[cfg(test)]
 fn read_metadata(
     client: &Client,
     base: &Url,
@@ -1240,7 +1227,7 @@ fn stream_cached_artifact_with_step(
     let resolved_sha1 = if !artifact.sha1.is_empty() {
         artifact.sha1.clone()
     } else {
-        let fetched = read_maven_sha1_transfer(client, &artifact.url)?;
+        let fetched = read_maven_sha1_transfer(client, &artifact.url, cancelled)?;
         let normalized = fetched.trim().to_ascii_lowercase();
         if !valid_digest(&normalized, 40) {
             return Err(TransferError::new(
@@ -1830,6 +1817,20 @@ mod tests {
                 &AtomicBool::new(false),
                 |_| -> Result<Cursor<&[u8]>> { panic!("Verified cached artifacts must be reused") },
             )?;
+
+            let offline = crate::minecraft::offline::OfflineFiles::default();
+            let path = metadata_cache_path(&libraries, &http::download_servers().metadata_base(), loader, version)?;
+            ForgeMetadata { index, component: bytes }.save(&path)?;
+            let cached = prepare_forge_from_cache(
+                loader, version, minecraft, &libraries, &client, &AtomicBool::new(false), &offline,
+            )?;
+            assert!(offline.is_complete());
+            assert_eq!(cached.classpath, prepared.classpath);
+            fs::remove_file(installer)?;
+            prepare_forge_from_cache(
+                loader, version, minecraft, &libraries, &client, &AtomicBool::new(false), &offline,
+            )?;
+            assert!(!offline.is_complete());
         }
         Ok(())
     }

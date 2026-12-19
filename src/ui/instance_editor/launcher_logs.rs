@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use super::log::{
     LogLines, LogViewLayout, LogViewOptions, compute_log_frame_height, join_log_lines,
     render_log_view_frame, render_search_footer,
@@ -86,12 +87,12 @@ impl Launcher {
                         ui.selectable_value(&mut draft.selected, index, name(path));
                     }
                 });
-            reload = ui.button("Reload").clicked();
-            if ui.button("Open Folder").clicked() {
+            reload = ui.button(tr("Reload")).clicked();
+            if ui.button(tr("Open Folder")).clicked() {
                 self.open_subfolder("logs");
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                close = ui.button("Close").clicked();
+                close = ui.button(tr("Close")).clicked();
             });
         });
         if reload || previous != draft.selected {
@@ -106,10 +107,10 @@ impl Launcher {
         };
         let has_lines = !lines.first.is_empty();
         ui.horizontal(|ui| {
-            ui.checkbox(&mut draft.wrap, "Wrap lines");
-            ui.checkbox(&mut draft.color, "Color lines");
+            ui.checkbox(&mut draft.wrap, tr("Wrap lines"));
+            ui.checkbox(&mut draft.color, tr("Color lines"));
             if ui
-                .add_enabled(has_lines, egui::Button::new("Copy"))
+                .add_enabled(has_lines, egui::Button::new(tr("Copy")))
                 .clicked()
             {
                 let text = join_log_lines(lines.first.iter().map(String::as_str));
@@ -138,10 +139,10 @@ impl Launcher {
                     );
                 }
                 Ok((_, true)) => {
-                    ui.label("The log is too large to display.");
+                    ui.label(tr("The log is too large to display."));
                 }
                 Ok((lines, false)) if lines.is_empty() => {
-                    ui.label("No log entries to display.");
+                    ui.label(tr("No log entries to display."));
                 }
                 Ok(_) => {
                     draft.layout.show(

@@ -178,7 +178,6 @@ impl Artwork {
             ),
             ("technic", include_bytes!("../../assets/icon-themes/multimc/scalable/technic.svg")),
             ("star", include_bytes!("../../assets/icon-themes/pe_colored/scalable/star.svg")),
-            ("cat", include_bytes!("../../assets/icon-themes/flat/scalable/cat.svg")),
             (
                 "language",
                 include_bytes!("../../assets/icon-themes/pe_colored/scalable/language.svg"),
@@ -255,7 +254,6 @@ impl Artwork {
             glyphs.insert("grass-disabled", disabled);
         }
         const PIXEL_GLYPHS: &[(&str, &[u8])] = &[
-            ("cat", include_bytes!("../../assets/icons/cat.png")),
             ("noaccount", include_bytes!("../../assets/icon-themes/noaccount.png")),
             (
                 "status-running",
@@ -397,6 +395,31 @@ impl Artwork {
                     continue;
                 };
                 match payload {
+                    #[cfg(target_os = "macos")]
+                    icon_theme::IconPayload::MacStock(bytes) => {
+                        if let Some(texture) = Self::load_png_toned(ctx, &format!("{resolved_id}:{key}:native"), &bytes, SvgTone::Normal, egui::TextureOptions::LINEAR) {
+                            self.glyphs.insert(key, texture);
+                        }
+                        if let Some(texture) = Self::load_png_toned(ctx, &format!("{resolved_id}:{key}:native-disabled"), &bytes, SvgTone::Disabled, egui::TextureOptions::LINEAR) {
+                            self.disabled_glyphs.insert(key, texture);
+                        }
+                    }
+                    #[cfg(windows)]
+                    icon_theme::IconPayload::WindowsStock(mut pixels) => {
+                        let image = egui::ColorImage::from_rgba_premultiplied([16, 16], &pixels);
+                        self.glyphs.insert(key, ctx.load_texture(
+                            format!("{resolved_id}:{key}:native"), image, egui::TextureOptions::LINEAR,
+                        ));
+                        for pixel in pixels.chunks_exact_mut(4) {
+                            let lum = (11 * u16::from(pixel[0]) + 16 * u16::from(pixel[1]) + 5 * u16::from(pixel[2])) / 32;
+                            let gray = ((lum * 173 + 45 * u16::from(pixel[3])) / 255) as u8;
+                            pixel[..3].fill(gray);
+                        }
+                        let disabled = egui::ColorImage::from_rgba_premultiplied([16, 16], &pixels);
+                        self.disabled_glyphs.insert(key, ctx.load_texture(
+                            format!("{resolved_id}:{key}:native-disabled"), disabled, egui::TextureOptions::LINEAR,
+                        ));
+                    }
                     icon_theme::IconPayload::Static { format, bytes } => {
                         let tex_name = format!("{resolved_id}:{key}");
                         let dis_name = format!("{resolved_id}:{key}-disabled");

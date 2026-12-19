@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -54,8 +55,60 @@ fn seed_cache(root: &Path, client: &[u8]) -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires a built Rust launcher and an installed matching-architecture JVM"]
+fn launches_a_noapplet_profile_with_its_alternate_main_class() -> Result<()> {
+    let _catalog = crate::build_config::EnvVarGuard::set(
+        "PRISM_MOJANG_MANIFEST_URL", "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json?fixture=legacy-main",
+    );
+    let java = std::env::var("PRISM_TEST_LEGACY_JAVA")?;
+    ensure!(std::env::var_os("PRISM_TEST_LEGACY_APPLET_HOST").is_some(), "Set the path to the built Rust launcher");
+    let root = tempfile::tempdir()?;
+    let store = crate::instances::Store::new(root.path().to_owned())?;
+    let instance = store.create("Legacy direct main fixture", "", "1.5.2", "grass")?;
+    let mut jar = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    jar.start_file("fixture/LegacyMain.class", zip::write::SimpleFileOptions::default())?;
+    jar.write_all(&super::bridge::test_main_class("fixture/LegacyMain"))?;
+    seed_cache(root.path(), jar.finish()?.get_ref())?;
+    fs::write(instance.path.join("mmc-pack.json"), serde_json::to_vec(&json!({
+        "components": [
+            {"uid":"net.minecraft","version":"1.5.2"},
+            {"uid":"org.lwjgl","disabled":true}
+        ]
+    }))?)?;
+    let patches = instance.path.join("patches");
+    fs::create_dir_all(&patches)?;
+    let mut settings = LaunchSettings {
+        java, min_mb: 128, max_mb: 512, cache_only: true, ignore_java_compatibility: true,
+        ..Default::default()
+    };
+    for (traits, online_fixes) in [
+        (vec!["legacyLaunch", "noapplet"], false),
+        (vec!["legacyServices"], true),
+    ] {
+        fs::write(patches.join("net.minecraft.json"), serde_json::to_vec(&json!({
+            "uid":"net.minecraft", "version":"1.5.2", "+traits":traits,
+            "mainClass":"fixture.LegacyMain", "minecraftArguments":"${profile_name}",
+        }))?)?;
+        settings.online_fixes = online_fixes;
+        settings.cache_only = !online_fixes;
+        let output = std::cell::RefCell::new(Vec::new());
+        launch(
+            root.path(), &instance, &settings, &crate::auth::offline_session("LocalFixturePlayer"),
+            &AtomicBool::new(false), |line| output.borrow_mut().push(line),
+        )?;
+        let output = output.borrow();
+        assert!(output.iter().any(|line| line == "Legacy direct main fixture"));
+        assert!(!output.iter().any(|line| line.contains("Could not enable legacy Online Fixes")), "{output:?}");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a built Rust launcher, the recorded synthetic client, graphical Java 8 and public library downloads"]
 fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
+    let _catalog = crate::build_config::EnvVarGuard::set(
+        "PRISM_MOJANG_MANIFEST_URL", "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json?fixture=legacy-applet",
+    );
     let executable = std::env::var_os("PRISM_TEST_LEGACY_APPLET_HOST")
         .context("Set PRISM_TEST_LEGACY_APPLET_HOST to the built Prism Launcher executable")?;
     ensure!(Path::new(&executable).is_absolute() && Path::new(&executable).is_file(), "Provide an absolute path to the built Prism Launcher executable");
@@ -88,6 +141,7 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
             total_time_played: 0,
             last_time_played: 0,
             last_launch_time: 0,
+            instance_roots: Default::default(),
         };
         fs::create_dir(&instance.path)?;
         let mut components = vec![json!({"uid": "net.minecraft", "version": "1.5.2"})];
@@ -219,6 +273,10 @@ fn launches_the_legacy_applet_with_vanilla_and_fml_preparation() -> Result<()> {
                         instance: &instance,
                         settings: &settings,
                         session: &session,
+                        checks: super::super::launch::LaunchChecks {
+                            claim: &|_| Ok(()),
+                            memory: &|| Ok(None),
+                        },
                         progress: None,
                     },
                     &cancelled,

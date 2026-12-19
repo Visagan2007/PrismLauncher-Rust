@@ -217,16 +217,12 @@ fn catalog_ids_from(client: &Client, api: &Url) -> Result<Vec<u32>> {
 }
 
 fn pack_from(client: &Client, api: &Url, pack_id: u32) -> Result<FtbPack> {
-    let pack: FtbPack = get_json(
-        client,
-        api.join(&format!("modpack/{pack_id}"))?,
-        "Load FTB modpack",
-    )?;
-    ensure!(
-        pack.id == pack_id,
-        "FTB returned a different modpack than requested"
-    );
-    Ok(pack)
+    read_cached(client, api.join(&format!("modpack/{pack_id}"))?, "Load FTB modpack", MAX_METADATA_BYTES,
+        crate::system::http_cache::CATALOG_MODE, |bytes| {
+            let pack: FtbPack = serde_json::from_slice(bytes)?;
+            ensure!(pack.id == pack_id, "FTB returned a different modpack than requested");
+            Ok(pack)
+        })
 }
 
 pub(crate) fn fetch_manifest(pack_id: u32, version_id: u32) -> Result<FtbManifest> {
@@ -235,24 +231,29 @@ pub(crate) fn fetch_manifest(pack_id: u32, version_id: u32) -> Result<FtbManifes
 
 fn manifest_from(client: &Client, api: &Url, pack_id: u32, version_id: u32) -> Result<FtbManifest> {
     let url = api.join(&format!("modpack/{pack_id}/{version_id}"))?;
-    let manifest: FtbManifest = get_json(client, url, "Load FTB version manifest")?;
-    ensure!(
-        manifest.parent == pack_id && manifest.id == version_id,
-        "FTB returned a different modpack version than requested"
-    );
-    Ok(manifest)
+    read_cached(client, url, "Load FTB version manifest", MAX_METADATA_BYTES,
+        crate::system::http_cache::CATALOG_MODE, |bytes| {
+            let manifest: FtbManifest = serde_json::from_slice(bytes)?;
+            ensure!(manifest.parent == pack_id && manifest.id == version_id,
+                "FTB returned a different modpack version than requested");
+            Ok(manifest)
+        })
 }
 
 pub(crate) fn pack_icon(pack: &FtbPack) -> Result<image::RgbaImage> {
-    pack_icon_from(pack, |url| {
-        read_bytes(&client()?, url, "Load FTB pack artwork", MAX_ART_BYTES, None)
-    })
+    read_cached(&client()?, pack_art_url(pack)?, "Load FTB pack artwork", MAX_ART_BYTES,
+        crate::system::http_cache::ARTWORK_MODE, decode_ftb_icon)
 }
 
+#[cfg(test)]
 fn pack_icon_from(
     pack: &FtbPack,
     fetch: impl FnOnce(Url) -> Result<Vec<u8>>,
 ) -> Result<image::RgbaImage> {
+    decode_ftb_icon(&fetch(pack_art_url(pack)?)?)
+}
+
+fn pack_art_url(pack: &FtbPack) -> Result<Url> {
     let art = pack
         .art
         .iter()
@@ -263,10 +264,12 @@ fn pack_icon_from(
         is_art_url(&url),
         "FTB artwork URL is outside a supported origin"
     );
-    // The upstream icon cache uses the catalog URL. Pack installation files have separate hashes.
-    let bytes = fetch(url)?;
+    Ok(url)
+}
+
+fn decode_ftb_icon(bytes: &[u8]) -> Result<image::RgbaImage> {
     super::decode_icon(
-        &bytes,
+        bytes,
         &[
             image::ImageFormat::Png,
             image::ImageFormat::Jpeg,
@@ -311,8 +314,8 @@ fn client() -> Result<Client> {
 }
 
 fn get_json<T: DeserializeOwned>(client: &Client, url: Url, action: &str) -> Result<T> {
-    let bytes = read_bytes(client, url, action, MAX_METADATA_BYTES, None)?;
-    serde_json::from_slice(&bytes).with_context(|| format!("Read response for {action}"))
+    read_cached(client, url, action, MAX_METADATA_BYTES, crate::system::http_cache::CATALOG_MODE,
+        |bytes| serde_json::from_slice(bytes).with_context(|| format!("Read response for {action}")))
 }
 
 #[derive(Debug)]
@@ -333,30 +336,23 @@ impl fmt::Display for FtbRateLimit {
 
 impl std::error::Error for FtbRateLimit {}
 
-fn read_bytes(
+fn read_cached<T>(
     client: &Client,
     url: Url,
     action: &str,
     limit: u64,
-    cancelled: Option<&AtomicBool>,
-) -> Result<Vec<u8>> {
-    let response = client
-        .get(url)
-        .send()
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| action.to_owned())?;
-    let status = response.status();
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        let retry_after = super::parse_retry_after(response.headers());
-        return Err(FtbRateLimit {
-            action: action.to_owned(),
-            retry_after,
+    mode: crate::system::http_cache::CacheMode,
+    decode: impl Fn(&[u8]) -> Result<T>,
+) -> Result<T> {
+    use crate::system::http_cache::{self, Family};
+    http_cache::request(Family::Ftb, client.get(url), limit, mode, None, |response| {
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(FtbRateLimit { action: action.to_owned(), retry_after: super::parse_retry_after(response.headers()) }.into());
         }
-        .into());
-    }
-    ensure!(status.is_success(), "{action} failed (HTTP {status})");
-    crate::system::http::read_limited_bytes(response, limit, cancelled)
-        .context("Could not read the FTB response")
+        ensure!(status.is_success(), "{action} failed (HTTP {status})");
+        Ok(())
+    }, decode)
 }
 
 #[cfg(test)]

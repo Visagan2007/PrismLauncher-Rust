@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,9 +59,16 @@ fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
     fs::create_dir_all(&version_dir)?;
     fs::create_dir_all(&indexes)?;
 
-    let asset_index = br#"{"objects":{}}"#;
+    let asset_data = b"Locally cached Minecraft asset";
+    let asset_hash = format!("{:x}", Sha1::digest(asset_data));
+    let asset_index = serde_json::to_vec(&serde_json::json!({
+        "objects": {"fixture/sound": {"hash": asset_hash, "size": asset_data.len()}}
+    }))?;
+    let asset_path = store.root.join("assets/objects").join(&asset_hash[..2]).join(&asset_hash);
+    fs::create_dir_all(asset_path.parent().unwrap())?;
+    fs::write(&asset_path, asset_data)?;
     let client = b"Disposable client fixture";
-    fs::write(indexes.join("fixture-assets.json"), asset_index)?;
+    fs::write(indexes.join("fixture-assets.json"), &asset_index)?;
     let client_path = version_dir.join(format!("{game_version}.jar"));
     fs::write(&client_path, client)?;
     let artifact = |content: &[u8], name: &str| {
@@ -116,7 +123,7 @@ fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
         .join(format!("{fabric_version}.json"));
     fs::create_dir_all(profile.parent().unwrap())?;
     fs::write(
-        profile,
+        &profile,
         serde_json::to_vec(&serde_json::json!({
             "inheritsFrom":game_version, "mainClass":"fixture.Minecraft", "libraries":overlay
         }))?,
@@ -126,8 +133,23 @@ fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
         MinecraftLoader::Fabric.uid(),
         fabric_version,
     )?;
-    let mut index_download = artifact(asset_index, "fixture-index.json");
+    let mut index_download = artifact(&asset_index, "fixture-index.json");
     index_download["id"] = "fixture-assets".into();
+    let mut native_zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    native_zip.start_file("fixture-native.bin", zip::write::SimpleFileOptions::default())?;
+    native_zip.write_all(b"A local native archive fixture")?;
+    let native_zip = native_zip.finish()?.into_inner();
+    let native_path = "org/prismfixture/native/1/native-1.jar";
+    let native_cache = store.root.join("libraries").join(native_path);
+    fs::create_dir_all(native_cache.parent().unwrap())?;
+    fs::write(&native_cache, &native_zip)?;
+    let mut native = artifact(&native_zip, "native-1.jar");
+    native["path"] = native_path.into();
+    vanilla.push(serde_json::json!({
+        "name": "org.prismfixture:native:1",
+        "natives": {"windows": "fixture", "linux": "fixture", "osx": "fixture"},
+        "downloads": {"classifiers": {"fixture": native}}
+    }));
     let metadata = serde_json::to_vec(&serde_json::json!({
         "id": game_version,
         "type":"release",
@@ -140,6 +162,7 @@ fn offline_launch_passes_exact_classpath_and_quick_play_argv() -> Result<()> {
             "jvm":["-cp", "${classpath}"],
             "game":[
                 "--username", "${auth_player_name}", "--accessToken", "${auth_access_token}",
+                {"rules":[{"action":"allow","features":{"is_demo_user":true}}], "value":["--demo", "--fixture-demo"]},
                 {"rules":[{"action":"allow","features":{"is_quick_play_singleplayer":true}}], "value":["--quickPlaySingleplayer","${quickPlaySingleplayer}"]},
                 {"rules":[{"action":"allow","features":{"is_quick_play_multiplayer":true}}], "value":["--quickPlayMultiplayer","${quickPlayMultiplayer}"]}
             ]
@@ -278,6 +301,7 @@ fn main() -> std::io::Result<()> {
         demo: false,
         window_size: Some((864, 486)),
         window_maximized: false,
+        window_icon: Some(image::RgbaImage::from_pixel(16, 16, image::Rgba([55, 89, 21, 255]))),
         ..Default::default()
     };
     let session = Session {
@@ -303,6 +327,11 @@ fn main() -> std::io::Result<()> {
     fs::create_dir_all(&mods)?;
     fs::write(mods.join("enabled.jar"), b"fixture")?;
     fs::write(mods.join("disabled.jar.disabled"), b"fixture")?;
+    for (folder, file) in [("coremods", "core.jar"), ("nilmods", "nil.nilmod")] {
+        let folder = instance.game_dir().join(folder);
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join(file), b"fixture")?;
+    }
     let live_output = std::cell::RefCell::new(Vec::new());
     let run = |settings: &LaunchSettings| {
         live_output.borrow_mut().clear();
@@ -342,21 +371,40 @@ fn main() -> std::io::Result<()> {
         let mut expected = vec![
             "-Dfixture=yes",
             "-Dfixture.password=secret-fixture-value",
-            "-Xms512m",
-            "-Xmx2048m",
             "-cp",
             classpath.to_str().unwrap(),
         ];
         #[cfg(windows)]
         expected.push("-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump");
-        expected.extend([
-            DISCORD_DETECTION_ARG, "fixture.Minecraft", "--username", "Fixture", "--accessToken", "0",
-        ]);
+        let mut game_args = vec!["--username", "Fixture", "--accessToken", "0"];
         if settings.demo {
-            expected.push("--demo");
+            game_args.extend(["--demo", "--fixture-demo"]);
         }
-        expected.extend(["--width", "864", "--height", "486", flag, value]);
+        game_args.extend(["--width", "864", "--height", "486", flag, value]);
+        let version_property = format!("-Dminecraft.launcher.version={}", crate::build_config::APP_VERSION);
+        let args_property = format!("-Dorg.prismlauncher.launch.gameargs={}", game_args.join("\u{1f}"));
+        #[cfg(target_os = "macos")]
+        expected.extend(["-Xdock:icon=icon.png", "-Xdock:name=Prism Launcher (Rust): Launch Fixture"]);
+        expected.extend([
+            DISCORD_DETECTION_ARG,
+            "-Xms512m",
+            "-Xmx2048m",
+            "-Dminecraft.launcher.brand=PrismLauncher",
+            &version_property,
+            "-Dorg.prismlauncher.instance.name=Launch Fixture",
+            "-Dorg.prismlauncher.instance.icon.id=Launch Fixture",
+            "-Dorg.prismlauncher.instance.icon.path=icon.png",
+            "-Dorg.prismlauncher.window.title=Prism Launcher (Rust): Launch Fixture",
+            "-Dmultimc.instance.title=Launch Fixture",
+            "-Dmultimc.instance.icon=Launch Fixture",
+            "-Dorg.prismlauncher.window.dimensions=864x486",
+            "-Dorg.prismlauncher.launch.mainclass=fixture.Minecraft",
+            &args_property,
+            "fixture.Minecraft",
+        ]);
+        expected.extend(game_args);
         assert_eq!(actual, expected);
+        assert_eq!(image::open(legacy_game_dir.join("icon.png"))?.into_rgba8(), *settings.window_icon.as_ref().unwrap());
         let log = fs::read_to_string(instance.path.join("prism-rust-launch.log"))?;
         assert!(log.starts_with("Prism Launcher (Rust) version: "));
         let mode = if settings.demo { "demo" } else { "offline" };
@@ -374,6 +422,10 @@ fn main() -> std::io::Result<()> {
             "Mods:".into(),
             "  [✔] enabled".into(),
             "  [✘] disabled (disabled)".into(),
+            "Core Mods:".into(),
+            "  [✔] core".into(),
+            "Nilmods:".into(),
+            "  [✔] nil".into(),
             "Window size: 864 x 486".into(),
         ] {
             assert!(log.lines().any(|line| line == diagnostic), "Missing from disk: {diagnostic}");
@@ -384,13 +436,115 @@ fn main() -> std::io::Result<()> {
         assert!(!log.contains("--username Fixture"));
         assert!(!log.contains("secret-fixture-value"));
         assert!(log.contains("-Dfixture.password=<redacted>"));
+        assert!(log.contains("-Dorg.prismlauncher.launch.gameargs=<redacted>"));
         assert!(!live_output.borrow().iter().any(|line| line.contains("secret-fixture-value")));
         assert!(log.lines().any(|line| line == "plain stderr"));
+        assert!(log.contains("fixture-native.bin"));
         assert!(
             log.lines()
                 .any(|line| line == "[01:01:01] [main/WARN] [fixture]: decoded & intact")
         );
     }
+    // Cancellation at any of these boundaries must skip later stages
+    // and remove the native staging and extraction directories.
+    settings.demo = false;
+    settings.target = None;
+    let cancel_stages = [
+        ("Running Pre-Load command…", ""),
+        ("Reading Minecraft parity-fixture metadata…", "pre-load\n"),
+        ("Checking Java…", "pre-load\n"),
+        ("Running Pre-Launch command…", "pre-load\n"),
+        ("Checking Minecraft client and libraries…", "pre-load\npre-launch\n"),
+        ("Scanning mod folders…", "pre-load\npre-launch\n"),
+        ("Checking available memory…", "pre-load\npre-launch\n"),
+        ("Extracting native libraries…", "pre-load\npre-launch\n"),
+        ("Preparing legacy assets…", "pre-load\npre-launch\n"),
+        ("Launching Minecraft parity-fixture…", "pre-load\npre-launch\n"),
+        ("Running Post-Launch command…", "pre-load\npre-launch\nwrapper\njava\nwrapper-exit\n"),
+    ];
+    let list_instance_files = || -> Result<Vec<PathBuf>> {
+        let mut paths = fs::read_dir(&instance.path)?.map(|entry| entry.map(|e| e.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        paths.sort();
+        Ok(paths)
+    };
+    let original_files = list_instance_files()?;
+    for (stage, expected_phases) in cancel_stages {
+        fs::write(&phases, [])?;
+        let progress = crate::system::progress::TaskProgress::noop();
+        let error = super::launch_with_progress(
+            &store.root,
+            &instance,
+            &settings,
+            &session,
+            super::LaunchChecks { claim: &|_| Ok(()), memory: &|| Ok(None) },
+            progress.cancelled_flag(),
+            |_| {},
+            |state| {
+                if state == GameProcessState::Preparing(stage.into()) {
+                    progress.abort();
+                }
+            },
+            Some(progress.clone()),
+        ).unwrap_err();
+        assert_eq!(error.to_string(), "Launch was canceled", "{stage}");
+        assert_eq!(fs::read_to_string(&phases)?, expected_phases, "{stage}");
+        assert_eq!(list_instance_files()?, original_files, "{stage}");
+    }
+
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let url = format!("http://{}/manifest.json", listener.local_addr()?);
+        let _manifest_url = crate::build_config::EnvVarGuard::set("PRISM_MOJANG_MANIFEST_URL", &url);
+        let manifest_path = store.root.join("versions/version_manifest_v2.json");
+        let saved_manifest = fs::read(&manifest_path)?;
+        settings.cache_only = true;
+        run(&settings)?;
+        File::options().write(true).open(&manifest_path)?.set_modified(
+            std::time::SystemTime::now() - MANIFEST_FRESHNESS - Duration::from_secs(60),
+        )?;
+        run(&settings)?;
+
+        fs::remove_file(&fixture_paths[0])?;
+        fs::write(&fixture_paths[3], b"corrupt loader library")?;
+        fs::remove_file(&asset_path)?;
+        fs::write(&phases, [])?;
+        let missing = run(&settings).unwrap_err().to_string();
+        for path in [&fixture_paths[0], &fixture_paths[3], &asset_path] {
+            assert!(missing.contains(&path.file_name().unwrap().to_string_lossy().into_owned()), "{missing}");
+        }
+        assert!(missing.contains("Launch online to download the required files"));
+        assert_eq!(fs::read_to_string(&phases)?, "pre-load\npre-launch\n");
+        assert_eq!(list_instance_files()?, original_files);
+        fs::write(&fixture_paths[0], coordinates[0])?;
+        fs::write(&fixture_paths[3], coordinates[3])?;
+        fs::write(&asset_path, asset_data)?;
+
+        fs::remove_file(&manifest_path)?;
+        let cold = run(&settings).unwrap_err().to_string();
+        assert!(cold.contains("Launch online to cache the required Minecraft metadata"), "{cold}");
+        fs::write(&manifest_path, saved_manifest)?;
+        assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        settings.cache_only = false;
+    }
+
+    let trait_instance = store.create("Instance with Quick Play trait", "", game_version, "grass")?;
+    fs::create_dir_all(trait_instance.path.join("patches"))?;
+    fs::write(
+        trait_instance.path.join("patches/net.minecraft.json"),
+        br#"{"uid":"net.minecraft","version":"parity-fixture","+traits":["feature:is_quick_play_singleplayer"]}"#,
+    )?;
+    let mut legacy_args: serde_json::Value = serde_json::from_slice(&metadata)?;
+    legacy_args["arguments"]["game"] = serde_json::json!(["--username", "${auth_player_name}"]);
+    let legacy_args = serde_json::to_vec(&legacy_args)?;
+    fs::write(version_dir.join(format!("{game_version}.json")), &legacy_args)?;
+    fs::write(store.root.join("versions/version_manifest_v2.json"), serde_json::to_vec(&serde_json::json!({
+        "versions": [{"id": game_version, "type": "release", "url": "https://piston-meta.mojang.com/fixture-version.json",
+            "sha1": format!("{:x}", Sha1::digest(&legacy_args))}]
+    }))?)?;
+    assert!(!super::supports_world_join(&store.root, &instance)?);
+    assert!(super::supports_world_join(&store.root, &trait_instance)?);
 
     let stock_glfw = "org/lwjgl/lwjgl-glfw/3.4.3/lwjgl-glfw-3.4.3.jar";
     let mut fixture_metadata: serde_json::Value = serde_json::from_slice(&metadata)?;
@@ -444,28 +598,96 @@ fn main() -> std::io::Result<()> {
 
     let pack_library = local_libs.join("atlauncher-pack.jar");
     fs::write(&pack_library, b"ATLauncher custom library")?;
+    let fixture_jar = |name: &str, entries: &[(&str, &str)]| -> Result<PathBuf> {
+        let path = root.path().join(name);
+        let mut archive = zip::ZipWriter::new(File::create(&path)?);
+        for (name, body) in entries {
+            archive.start_file(*name, zip::write::SimpleFileOptions::default())?;
+            archive.write_all(body.as_bytes())?;
+        }
+        archive.finish()?;
+        Ok(path)
+    };
+    fs::copy(fixture_jar("patch-main.jar", &[("fixture.txt", "original")])?, local_libs.join("patch-main.jar"))?;
+    fs::create_dir_all(instance.path.join("jarmods"))?;
+    fs::copy(
+        fixture_jar("deprecated.jar", &[("fixture.txt", "overlay")])?,
+        instance.path.join("jarmods/deprecated.jar"),
+    )?;
+    fs::write(local_libs.join("first-local.jar"), b"higher local library version")?;
+    let auxiliary = b"Auxiliary Maven fixture";
+    let agent = b"Maven agent fixture";
+    for (path, content) in [
+        ("org/prismfixture/auxiliary/1/auxiliary-1.jar", auxiliary.as_slice()),
+        ("org/prismfixture/agent/1/agent-1.jar", agent.as_slice()),
+    ] {
+        let path = store.root.join("libraries").join(path);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, content)?;
+    }
+    let mut patch_index = artifact(br#"{"objects":{}}"#, "patch-assets.json");
+    patch_index["id"] = "patch-assets".into();
+    fs::write(indexes.join("patch-assets.json"), br#"{"objects":{}}"#)?;
+    let minecraft_patch = patch_dir.join("net.minecraft.json");
+    fs::write(&minecraft_patch, serde_json::to_vec(&serde_json::json!({
+        "formatVersion": 1, "uid": "net.minecraft", "version": game_version,
+        "type": "fixture-snapshot", "assetIndex": patch_index,
+    }))?)?;
     let pack_uid = "org.multimc.atlauncher.pack";
     fs::write(patch_dir.join(format!("{pack_uid}.json")), serde_json::to_vec(&serde_json::json!({
         "formatVersion": 1, "uid": pack_uid, "version": "1", "mainClass": "fixture.PackMain",
         "+tweakers": ["fixture.PackTweaker"],
+        "+jvmArgs": ["-Dfixture.profile=${profile_name}", "-Dfixture.game=${game_directory}", "-Dfixture.unknown=${not_defined}", "-Xmx999m"],
+        "minecraftArguments":"--fixture-player ${auth_player_name} --fixture-profile ${profile_name} --fixture-assets ${assets_index_name} --fixture-type ${version_type}",
+        "minimumLauncherVersion": 19,
+        "mainJar": {"name": "org.prismfixture:main:1", "MMC-hint": "local", "MMC-filename": "patch-main.jar"},
+        "+jarMods": [{"name":"deprecated.jar"}],
+        "mavenFiles": [{"name":"org.prismfixture:auxiliary:1", "sha1":format!("{:x}", Sha1::digest(auxiliary)), "size": auxiliary.len()}],
+        "+agents": [{"name":"org.prismfixture:agent:1", "sha1":format!("{:x}", Sha1::digest(agent)), "size": agent.len(), "argument":"two words"}],
         "libraries": [{
             "name": "org.multimc.atlauncher:pack:1", "MMC-hint": "local", "MMC-filename": "atlauncher-pack.jar"
-        }]
+        }],
+        "+libraries": [{
+            "name": "org.prismfixture:first:2", "MMC-hint": "local", "MMC-filename": "first-local.jar"
+        }],
     }))?)?;
     let mut patched_pack = pack.clone();
     patched_pack["components"].as_array_mut().unwrap().push(serde_json::json!({
         "uid": pack_uid, "version": "1"
     }));
     fs::write(&pack_path, serde_json::to_vec(&patched_pack)?)?;
+    super::launch::download_instance_files_with_progress(&store.root, &instance, &AtomicBool::new(false), 2, |_| {}, None)?;
+    settings.environment.insert("PRISM_FIXTURE_RECORD_PATCHED_JAR".into(), "1".into());
     run(&settings)?;
+    settings.environment.remove("PRISM_FIXTURE_RECORD_PATCHED_JAR");
+    fs::remove_file(minecraft_patch)?;
     let invocation = fs::read_to_string(instance.game_dir().join("fixture.argv"))?;
     let args: Vec<_> = invocation.split_terminator('\0').collect();
     let classpath = args.windows(2).find(|pair| pair[0] == "-cp").unwrap()[1];
     let pack_library = pack_library.canonicalize()?;
     assert!(std::env::split_paths(classpath).any(|path| path.canonicalize().ok().as_ref() == Some(&pack_library)));
+    let entries: Vec<_> = std::env::split_paths(classpath).collect();
+    assert!(entries[0].ends_with("first-local.jar"));
+    assert!(!entries.iter().any(|entry| entry.ends_with("auxiliary-1.jar") || entry.ends_with("agent-1.jar")));
+    assert!(args.iter().any(|arg| arg.starts_with("-javaagent:") && arg.ends_with("agent-1.jar=two words")));
+    let mut patched = ZipArchive::new(File::open(legacy_game_dir.join("fixture.patched.jar"))?)?;
+    assert_eq!(io::read_to_string(patched.by_name("fixture.txt")?)?, "overlay");
+    drop(patched);
+    assert!(live_output.borrow().iter().any(|line| line.contains("uses both libraries and +libraries")));
+    assert!(live_output.borrow().iter().any(|line| line.contains("requires launcher format 19")));
+    assert!(args.windows(2).any(|pair| pair == ["--fixture-assets", "patch-assets"]));
+    assert!(args.windows(2).any(|pair| pair == ["--fixture-type", "fixture-snapshot"]));
     assert!(args.contains(&"fixture.PackMain"));
     assert!(!args.contains(&"fixture.Minecraft"));
     assert!(args.windows(2).any(|pair| pair == ["--tweakClass", "fixture.PackTweaker"]));
+    assert!(args.windows(2).any(|pair| pair == ["--fixture-player", "Fixture"]));
+    assert!(args.windows(2).any(|pair| pair == ["--fixture-profile", "Launch Fixture"]));
+    assert!(!args.contains(&"--username"));
+    assert!(args.contains(&"-Dfixture.profile=Launch Fixture"));
+    assert!(args.contains(&"-Dfixture.unknown="));
+    assert_eq!(args.iter().rfind(|arg| arg.starts_with("-Xmx")), Some(&"-Xmx2048m"));
+    let game_dir = crate::instances::components::strip_windows_verbatim(legacy_game_dir.canonicalize()?);
+    assert!(args.iter().any(|arg| *arg == format!("-Dfixture.game={}", game_dir.display())));
 
     let lite_uid = MinecraftLoader::LiteLoader.uid();
     let lite_tweaker = "com.mumfrey.liteloader.launch.LiteLoaderTweaker";
@@ -561,17 +783,6 @@ fn main() -> std::io::Result<()> {
     );
     check_skin_server_closed()?;
 
-    let fixture_jar = |name: &str, entries: &[(&str, &str)]| -> Result<PathBuf> {
-        use std::io::Write as _;
-        let path = root.path().join(name);
-        let mut archive = zip::ZipWriter::new(File::create(&path)?);
-        for (name, body) in entries {
-            archive.start_file(*name, zip::write::SimpleFileOptions::default())?;
-            archive.write_all(body.as_bytes())?;
-        }
-        archive.finish()?;
-        Ok(path)
-    };
     let replacement = fixture_jar("custom-main.jar", &[("base.txt", "replacement"), ("shared.txt", "base")])?;
     let overlay = fixture_jar("overlay.jar", &[("shared.txt", "overlay")])?;
     let agent = fixture_jar("agent.jar", &[("agent.txt", "fixture")])?;
@@ -593,7 +804,11 @@ fn main() -> std::io::Result<()> {
         assert_eq!(text, expected);
     }
 
-    let replacement_path = super::launch::launch_components(&instance)?.main_jar.unwrap();
+    let Some(crate::instances::components::PatchJar::Local(replacement_path)) =
+        super::launch::launch_components(&instance)?.patch_overrides.main_jar
+    else {
+        bail!("Expected the installed local replacement Minecraft jar");
+    };
     let missing_path = replacement_path.with_extension("missing");
     fs::rename(&replacement_path, &missing_path)?;
     fs::write(&phases, [])?;
@@ -619,6 +834,55 @@ fn main() -> std::io::Result<()> {
     fs::write(&phases, [])?;
     assert!(format!("{:#}", run(&settings).unwrap_err()).contains("Read instance components"));
     assert_eq!(fs::read_to_string(&phases)?, "pre-load\n");
+
+    let meta_url = "http://127.0.0.1:1/v1/";
+    let _providers = crate::build_config::EnvVarGuard::set_many(&[
+        ("PRISM_META_URL", Some(meta_url)), ("PRISM_MOJANG_MANIFEST_URL", None),
+    ]);
+    let curated = store.create_with_loader(
+        "Shared Prism profile", "", game_version, "grass", Some((MinecraftLoader::Fabric.uid(), fabric_version)), None,
+    )?;
+    let curated_client = b"Disposable Prism client fixture";
+    fs::write(&client_path, curated_client)?;
+    let mojang: serde_json::Value = serde_json::from_slice(&metadata)?;
+    let fabric: serde_json::Value = read_json_file(&profile, super::METADATA_LIMIT)?;
+    let cache = crate::system::download_servers::metadata_cache(&store.root.join("meta"), &reqwest::Url::parse(meta_url)?);
+    let mut packages = Vec::new();
+    for (uid, version, component) in [
+        ("net.minecraft", game_version, serde_json::json!({
+            "formatVersion":1, "uid":"net.minecraft", "version":game_version, "type":"release",
+            "mainClass":"fixture.PrismMain", "compatibleJavaMajors":[21],
+            "mainJar":{"downloads":{"artifact":artifact(curated_client, "prism-client.jar")}},
+            "assetIndex":mojang["assetIndex"], "libraries":mojang["libraries"],
+            "minecraftArguments":"--username ${auth_player_name} --fixture-prism",
+        })),
+        (MinecraftLoader::Fabric.uid(), fabric_version, serde_json::json!({
+            "formatVersion":1, "uid":MinecraftLoader::Fabric.uid(), "version":fabric_version,
+            "mainClass":"fixture.PrismLoader", "libraries":fabric["libraries"],
+        })),
+    ] {
+        let directory = cache.join(uid);
+        fs::create_dir_all(&directory)?;
+        let component = serde_json::to_vec(&component)?;
+        fs::write(directory.join(format!("{version}.json")), &component)?;
+        let package = serde_json::to_vec(&serde_json::json!({"formatVersion":1, "name":uid, "uid":uid,
+            "versions":[{"version":version, "sha256":format!("{:x}", sha2::Sha256::digest(&component))}]}))?;
+        fs::write(directory.join("index.json"), &package)?;
+        packages.push(serde_json::json!({"uid":uid, "sha256":format!("{:x}", sha2::Sha256::digest(&package))}));
+    }
+    fs::write(cache.join("index.json"), serde_json::to_vec(&serde_json::json!({"formatVersion":1, "packages":packages}))?)?;
+    let cancelled = AtomicBool::new(false);
+    super::download_instance_files_with_progress(&store.root, &curated, &cancelled, 1, |_| {}, None)?;
+    settings.cache_only = true;
+    settings.commands = LaunchCommands::default();
+    settings.target = None;
+    settings.demo = false;
+    launch(&store.root, &curated, &settings, &session, &cancelled, |_| {})?;
+    let invocation = fs::read(curated.game_dir().join("fixture.argv"))?;
+    let arguments: Vec<_> = std::str::from_utf8(&invocation)?.split_terminator('\0').collect();
+    assert!(arguments.iter().any(|arg| *arg == "fixture.PrismLoader"));
+    assert!(arguments.iter().any(|arg| *arg == "--fixture-prism"));
+    assert_eq!(fs::read(&client_path)?, curated_client);
     Ok(())
 }
 
@@ -633,19 +897,19 @@ fn launch_manifest_reuses_fresh_and_offline_version_lists() -> Result<()> {
     let path = root.path().join("versions/version_manifest_v2.json");
     fs::create_dir_all(path.parent().unwrap())?;
     fs::write(&path, document)?;
-    let fresh = launch_manifest(&client, &url, root.path(), "fixture", &cancelled)?;
+    let fresh = launch_manifest(&client, &url, root.path(), "fixture", &cancelled, false)?;
     assert_eq!(fresh.versions[0].id, "fixture");
     drop(listener);
     let file = File::options().write(true).open(&path)?;
     file.set_times(fs::FileTimes::new().set_modified(
         std::time::SystemTime::now() - MANIFEST_FRESHNESS - Duration::from_secs(10),
     ))?;
-    let offline = launch_manifest(&client, &url, root.path(), "fixture", &cancelled)?;
+    let offline = launch_manifest(&client, &url, root.path(), "fixture", &cancelled, true)?;
     assert_eq!(offline.versions[0].sha1, fresh.versions[0].sha1);
-    assert!(launch_manifest(&client, &url, root.path(), "missing", &cancelled).is_err());
+    assert!(launch_manifest(&client, &url, root.path(), "missing", &cancelled, true).is_err());
 
     file.set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))?;
-    assert_eq!(launch_manifest(&client, &url, root.path(), "fixture", &cancelled)?.versions[0].id, "fixture");
+    assert_eq!(launch_manifest(&client, &url, root.path(), "fixture", &cancelled, true)?.versions[0].id, "fixture");
     Ok(())
 }
 
@@ -763,6 +1027,7 @@ fn quick_play_uses_version_features_and_preserves_target_arguments() -> Result<(
     append_target_arguments(
         &mut args,
         None,
+        &[],
         &platform,
         &ResolvedLaunchTarget::World("One World"),
     )?;
@@ -770,6 +1035,7 @@ fn quick_play_uses_version_features_and_preserves_target_arguments() -> Result<(
     append_target_arguments(
         &mut args,
         Some(&arguments),
+        &[],
         &platform,
         &ResolvedLaunchTarget::World("One World"),
     )?;
@@ -779,6 +1045,7 @@ fn quick_play_uses_version_features_and_preserves_target_arguments() -> Result<(
     append_target_arguments(
         &mut args,
         None,
+        &[],
         &platform,
         &ResolvedLaunchTarget::Server {
             address: "localhost".into(),
@@ -791,6 +1058,7 @@ fn quick_play_uses_version_features_and_preserves_target_arguments() -> Result<(
     append_target_arguments(
         &mut args,
         Some(&arguments),
+        &[],
         &platform,
         &ResolvedLaunchTarget::Server {
             address: "::1".into(),
@@ -798,6 +1066,16 @@ fn quick_play_uses_version_features_and_preserves_target_arguments() -> Result<(
         },
     )?;
     assert_eq!(args, ["--quickPlayMultiplayer", "[::1]:25566"]);
+
+    args.clear();
+    append_target_arguments(
+        &mut args,
+        None,
+        &["feature:is_quick_play_singleplayer".into()],
+        &platform,
+        &ResolvedLaunchTarget::World("Local trait world"),
+    )?;
+    assert_eq!(args, ["--quickPlaySingleplayer", "Local trait world"]);
 
     assert_eq!(server_address("server.test"), ("server.test", 25565));
     assert_eq!(
@@ -818,7 +1096,7 @@ fn resolves_default_port_server_targets_and_preserves_fallback() -> Result<()> {
     ] {
         let target = LaunchTarget::Server(input.into());
         let log = std::cell::RefCell::new(Vec::new());
-        let resolved = resolve_launch_target(&target, &cancelled, &|line| {
+        let resolved = resolve_launch_target(&target, &cancelled, true, &|line| {
             log.borrow_mut().push(line.to_owned());
             Ok(())
         }, |query, _| {
@@ -840,7 +1118,7 @@ fn resolves_default_port_server_targets_and_preserves_fallback() -> Result<()> {
         (Err(anyhow::anyhow!("fixture resolver failure")), "fixture resolver failure"),
     ] {
         let log = std::cell::RefCell::new(Vec::new());
-        let resolved = resolve_launch_target(&target, &cancelled, &|line| {
+        let resolved = resolve_launch_target(&target, &cancelled, true, &|line| {
             log.borrow_mut().push(line.to_owned());
             Ok(())
         }, |_, _| outcome)?;
@@ -857,6 +1135,7 @@ fn resolves_default_port_server_targets_and_preserves_fallback() -> Result<()> {
         resolve_launch_target(
             &target,
             &cancelled,
+            true,
             &|_| Ok(()),
             |_, cancel| {
                 cancel.store(true, Ordering::Relaxed);
@@ -876,10 +1155,17 @@ fn world_ip_and_nondefault_port_targets_skip_dns() -> Result<()> {
         LaunchTarget::Server("play.fixture.invalid:25566".into()),
         LaunchTarget::Server("[::1]:25565".into()),
     ] {
-        resolve_launch_target(&target, &cancelled, &|_| Ok(()), |_, _| {
+        resolve_launch_target(&target, &cancelled, true, &|_| Ok(()), |_, _| {
             panic!("unexpected DNS lookup")
         })?;
     }
+    let target = LaunchTarget::Server("play.fixture.invalid".into());
+    let result = resolve_launch_target(&target, &cancelled, false, &|_| Ok(()), |_, _| {
+        panic!("offline launch must not query DNS for a default-port server")
+    })?;
+    assert_eq!(result, ResolvedLaunchTarget::Server {
+        address: "play.fixture.invalid".into(), port: DEFAULT_MINECRAFT_PORT,
+    });
     Ok(())
 }
 
@@ -961,6 +1247,7 @@ fn launch_accepts_offline_identity_without_online_credentials() {
         total_time_played: 0,
         last_time_played: 0,
         last_launch_time: 0,
+        instance_roots: Default::default(),
     };
     let settings = LaunchSettings {
         java: String::new(),
@@ -1110,7 +1397,7 @@ fn relays_both_child_streams_without_redacting_offline_tokens() {
 }
 
 #[test]
-#[ignore = "requires access to Mojang's public CDN"]
+#[ignore = "requires access to Mojang's public CDN and Prism metadata"]
 fn decodes_official_release_and_legacy_version_metadata() {
     let client = download_client().unwrap();
     let manifest = fetch_manifest(&client).unwrap();
@@ -1121,10 +1408,20 @@ fn decodes_official_release_and_legacy_version_metadata() {
         .unwrap();
     let cache = TempDir::new().unwrap();
     let cancelled = AtomicBool::new(false);
+    let manifest_url = reqwest::Url::parse(&crate::build_config::endpoints::mojang_version_manifest()).unwrap();
     for id in [release.id.as_str(), "1.20.1", "1.12.2", "b1.7.3"] {
+        let official = super::loaders::mojang_version_details(
+            &client, &manifest_url, cache.path(), id, &cancelled, false,
+        ).unwrap();
+        assert_eq!(official.id, id);
+        assert!(!official.libraries.is_empty(), "Missing Mojang libraries for {id}");
         let details = version_details(&client, cache.path(), id, &cancelled).unwrap();
         assert_eq!(details.id, id);
-        assert!(!details.libraries.is_empty());
+        assert!(
+            !details.libraries.is_empty() || details.prism.lwjgl.is_some(),
+            "Missing libraries and LWJGL dependency for {id}"
+        );
+        assert_eq!(details.downloads.client.sha1, official.downloads.client.sha1);
     }
 }
 
@@ -1152,6 +1449,7 @@ fn installs_verified_libraries_from_fabric_and_quilt_profiles() {
             game,
             &available[0].version,
             &cancelled,
+            false,
         )
         .unwrap();
         let libraries = select_libraries(&[], Some(&profile), None, &platform).unwrap();
@@ -2123,9 +2421,8 @@ fn detects_pre_1_6_applets_and_parses_liteloader_and_patch_overrides() -> Result
         loader: None,
         lite_loader: None,
         runtime_libraries: Vec::new(),
-        main_jar: None,
-        jar_mods: Vec::new(),
         extra_jvm_args: Vec::new(),
+        agents: Vec::new(),
         patch_overrides: Default::default(),
     };
     assert!(super::launch::is_legacy_applet(
@@ -2146,6 +2443,15 @@ fn detects_pre_1_6_applets_and_parses_liteloader_and_patch_overrides() -> Result
         &empty_components
     ));
     empty_components.patch_overrides.main_class = None;
+    empty_components.loader = Some((MinecraftLoader::Forge, "fixture".into()));
+    for version in ["1.3.2", "1.4.7", "1.5.1", "1.5.2"] {
+        assert!(super::launch::is_legacy_applet(
+            &make_details(version, "legacy", Some("--tweakClass net.minecraft.launchwrapper.VanillaTweaker")),
+            &empty_components
+        ), "{version}");
+    }
+    assert!(!super::launch::is_legacy_applet(&make_details("1.6.4", "legacy", None), &empty_components));
+    empty_components.loader = None;
     let liteloader_components = super::models::LaunchComponents {
         lite_loader: Some(super::models::LiteLoaderSelection { version: "1.12.2-SNAPSHOT".into(), local: false }),
         ..empty_components
@@ -2355,14 +2661,33 @@ fn main() {
             cape_sha256: None,
         }),
     };
-    let notified = std::sync::Mutex::new(Vec::new());
-    launch(
+    let notified = std::sync::Mutex::new(Vec::<String>::new());
+    let claimed = AtomicBool::new(false);
+    super::launch_with_progress(
         &store.root,
         &instance,
         &settings,
         &session,
+        super::LaunchChecks {
+            claim: &|claimed_session| {
+                assert_eq!(claimed_session, &session);
+                let lines = notified.lock().unwrap();
+                assert!(lines.iter().any(|line| line.starts_with("Java is version ")));
+                assert!(lines.iter().any(|line| line.starts_with("Hook <PROFILE NAME>")));
+                assert!(!lines.iter().any(|line| line.contains("Checking Minecraft client")));
+                claimed.store(true, Ordering::Release);
+                Ok(())
+            },
+            memory: &|| {
+                assert!(claimed.load(Ordering::Acquire));
+                assert!(notified.lock().unwrap().iter().any(|line| line == "Scanning mod folders…"));
+                Ok(None)
+            },
+        },
         &AtomicBool::new(false),
         |line| notified.lock().unwrap().push(line),
+        |_| {},
+        Some(crate::system::progress::TaskProgress::noop()),
     )?;
 
     let raw_argv = fs::read(instance.game_dir().join("msa.argv"))?;

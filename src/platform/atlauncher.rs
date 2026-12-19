@@ -84,13 +84,14 @@ pub(crate) fn fetch_catalog() -> Result<Vec<AtlPack>> {
 
 fn fetch_public_catalog(client: &Client, api: &Url) -> Result<Vec<AtlPack>> {
     let url = api.join("packs/full/public")?;
-    let bytes = read_bytes(
+    let packs = cached_response(
         client,
         url,
         "Load ATLauncher public catalog",
         MAX_METADATA_BYTES,
+        crate::system::http_cache::CATALOG_MODE,
+        |bytes| parse_api_response::<Vec<AtlPack>>(bytes, "Load ATLauncher public catalog"),
     )?;
-    let packs = parse_api_response::<Vec<AtlPack>>(&bytes, "Load ATLauncher public catalog")?;
     Ok(visible_catalog(packs, true))
 }
 
@@ -300,13 +301,14 @@ fn required_source() -> Result<AtlContentSource> {
 pub(crate) fn fetch_manifest(pack: &AtlPack, release: &AtlRelease) -> Result<AtlManifest> {
     let source = required_source()?;
     let url = source.version_file(pack, release, "Configs.json")?;
-    let bytes = read_bytes(
+    cached_response(
         &client()?,
         url,
         "Load ATLauncher pack manifest",
         MAX_METADATA_BYTES,
-    )?;
-    parse_manifest(&bytes, release)
+        crate::system::http_cache::CATALOG_MODE,
+        |bytes| parse_manifest(bytes, release),
+    )
 }
 
 pub(crate) fn pack_icon(pack: &AtlPack) -> Result<image::RgbaImage> {
@@ -314,13 +316,14 @@ pub(crate) fn pack_icon(pack: &AtlPack) -> Result<image::RgbaImage> {
     let name = pack.safe_name().to_ascii_lowercase();
     ensure!(!name.is_empty(), "Invalid ATLauncher pack name");
     let url = source.file_url(&format!("launcher/images/{name}.png"))?;
-    let bytes = read_bytes(
+    cached_response(
         &client()?,
         url,
         "Load ATLauncher pack artwork",
         MAX_ICON_BYTES,
-    )?;
-    super::decode_icon(&bytes, &[image::ImageFormat::Png], "ATLauncher pack artwork")
+        crate::system::http_cache::ARTWORK_MODE,
+        |bytes| super::decode_icon(bytes, &[image::ImageFormat::Png], "ATLauncher pack artwork"),
+    )
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -575,13 +578,14 @@ fn fetch_share_at(client: &Client, api: &Url, code: &str) -> Result<AtlShareCode
         "Enter an eight-character ATLauncher share code"
     );
     let url = api.join(&format!("share-codes/{code}"))?;
-    let bytes = read_bytes(
+    cached_response(
         client,
         url,
         "Look up ATLauncher share code",
         MAX_METADATA_BYTES,
-    )?;
-    parse_api_response(&bytes, "Look up ATLauncher share code")
+        crate::system::http_cache::CacheMode::Bypass,
+        |bytes| parse_api_response(bytes, "Look up ATLauncher share code"),
+    )
 }
 
 #[derive(Deserialize)]
@@ -621,25 +625,22 @@ fn client() -> Result<Client> {
 }
 
 fn get_json<T: DeserializeOwned>(client: &Client, url: Url, action: &str) -> Result<T> {
-    let bytes = read_bytes(client, url, action, MAX_METADATA_BYTES)?;
-    serde_json::from_slice(&bytes).with_context(|| format!("Read response for {action}"))
+    cached_response(client, url, action, MAX_METADATA_BYTES, crate::system::http_cache::CATALOG_MODE,
+        |bytes| serde_json::from_slice(bytes).with_context(|| format!("Read response for {action}")))
 }
 
-fn read_bytes(client: &Client, url: Url, action: &str, limit: u64) -> Result<Vec<u8>> {
-    let response = client
-        .get(url)
-        .send()
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| action.to_owned())?;
-    let status = response.status();
-    if status == StatusCode::TOO_MANY_REQUESTS
-        && let Some(seconds) = super::parse_retry_after(response.headers())
-    {
-        bail!("{action} was rate limited. Retry after {seconds} seconds.");
-    }
-    ensure!(status.is_success(), "{action} failed (HTTP {status})");
-    crate::system::http::read_limited_bytes(response, limit, None)
-        .context("Could not read the ATLauncher response")
+fn cached_response<T>(client: &Client, url: Url, action: &str, limit: u64,
+    mode: crate::system::http_cache::CacheMode, decode: impl Fn(&[u8]) -> Result<T>,
+) -> Result<T> {
+    use crate::system::http_cache::{self, Family};
+    http_cache::request(Family::AtLauncher, client.get(url), limit, mode, None, |response| {
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS && let Some(seconds) = super::parse_retry_after(response.headers()) {
+            bail!("{action} was rate limited. Retry after {seconds} seconds.");
+        }
+        ensure!(status.is_success(), "{action} failed (HTTP {status})");
+        Ok(())
+    }, decode)
 }
 
 #[cfg(test)]

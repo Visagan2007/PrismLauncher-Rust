@@ -1,3 +1,4 @@
+use crate::ui::localization::{number, tr, tr_args};
 use super::browser_ui::{IconCache, insert_icon_request};
 use super::modpack_browser::{Request, spawn_request};
 use super::{Context, Event, PathBuf, Result, Ui, egui, mpsc};
@@ -120,9 +121,9 @@ impl FtbAppBrowser {
                         .and_then(|scan| scan.default_root.as_deref())
                 }) {
                     Some(folder) => {
-                        format!("Select FTBApp instances directory\n{}", folder.display())
+                        format!("{}\n{}", tr("Select FTBApp instances directory"), folder.display())
                     }
-                    None => "Select FTBApp instances directory".to_owned(),
+                    None => tr("Select FTBApp instances directory").into_owned(),
                 };
                 if btn.on_hover_text(tooltip).clicked() {
                     let folder = configured.as_deref().or_else(|| {
@@ -131,7 +132,7 @@ impl FtbAppBrowser {
                             .and_then(|scan| scan.default_root.as_deref())
                     });
                     let dialog =
-                        rfd::FileDialog::new().set_title("Select FTB App instances directory");
+                        rfd::FileDialog::new().set_title(tr("Select FTB App instances directory"));
                     let dialog = match folder {
                         Some(folder) => dialog.set_directory(folder),
                         None => dialog,
@@ -163,10 +164,12 @@ impl FtbAppBrowser {
                 }
                 Request::Ready(scan) => {
                     if scan.unreadable > 0 {
-                        ui.label(format!(
-                            "{} folders could not be read as FTB App instances.",
-                            scan.unreadable
-                        ));
+                        let count = number(&scan.unreadable.to_string());
+                        ui.label(tr_args(if scan.unreadable == 1 {
+                            "%1 folder could not be read as an FTB App instance."
+                        } else {
+                            "%1 folders could not be read as FTB App instances."
+                        }, &[&count]));
                     }
                     let mut packs = scan
                         .packs
@@ -190,50 +193,67 @@ impl FtbAppBrowser {
                         self.selected = None;
                     }
                     if packs.is_empty() {
-                        ui.weak("No FTB App instances found.");
+                        ui.weak(tr("No FTB App instances found."));
                     }
-                    for pack in packs {
-                        let icon = self
-                            .icons
-                            .get(&pack.path)
-                            .and_then(Request::ready)
-                            .and_then(Option::as_ref)
-                            .map(|texture| {
-                                egui::Image::new((texture.id(), egui::vec2(42.0, 42.0)))
+                    super::browser_ui::show_project_rows(ui, packs.len(), |ui, rows| {
+                        for row_idx in rows {
+                            let pack = packs[row_idx];
+                            let icon = self
+                                .icons
+                                .get(&pack.path)
+                                .and_then(Request::ready)
+                                .and_then(Option::as_ref)
+                                .map(|texture| {
+                                    egui::Image::new((texture.id(), egui::vec2(42.0, 42.0)))
+                                });
+                            let text = format!(
+                                "{}\n{} · {}",
+                                pack.name, tr_args("Minecraft %1", &[&pack.minecraft]), pack.version
+                            );
+                            let row = ui
+                                .push_id(&pack.path, |ui| {
+                                    ui.add_sized(
+                                        [ui.available_width(), 58.0],
+                                        egui::Button::opt_image_and_text(icon, Some(text.into()))
+                                            .selected(self.selected.as_deref() == Some(&pack.path))
+                                            .truncate(),
+                                    )
+                                })
+                                .inner;
+                            super::accessibility::selectable(
+                                &row,
+                                egui::accesskit::Role::ListBoxOption,
+                                &pack.name,
+                                self.selected.as_deref() == Some(&pack.path),
+                            );
+                            row.ctx.accesskit_node_builder(row.id, |node| {
+                                node.set_description(format!(
+                                    "{} · {}",
+                                    tr_args("Minecraft %1", &[&pack.minecraft]),
+                                    pack.version,
+                                ));
                             });
-                        let text = format!(
-                            "{}\nMinecraft {} · {}",
-                            pack.name, pack.minecraft, pack.version
-                        );
-                        let row = ui
-                            .push_id(&pack.path, |ui| {
-                                ui.add_sized(
-                                    [ui.available_width(), 58.0],
-                                    egui::Button::opt_image_and_text(icon, Some(text.into()))
-                                        .selected(self.selected.as_deref() == Some(&pack.path))
-                                        .truncate(),
-                                )
-                            })
-                            .inner;
-                        if row.clicked() {
-                            self.selected = Some(pack.path.clone());
+                            if row.clicked() {
+                                row.request_focus();
+                                self.selected = Some(pack.path.clone());
+                            }
+                            if ui.is_rect_visible(row.rect) && !self.icons.contains_key(&pack.path) {
+                                visible.push(pack.clone());
+                            }
                         }
-                        if ui.is_rect_visible(row.rect) && !self.icons.contains_key(&pack.path) {
-                            visible.push(pack.clone());
-                        }
-                    }
+                    });
                 }
             },
         );
         ui.add_space(4.0);
         egui::ComboBox::from_id_salt("ftb_app_sort")
-            .selected_text(self.sort.label())
+            .selected_text(tr(self.sort.label()))
             .width(265.0)
             .truncate()
             .icon(super::browser_ui::combo_chevron_icon)
             .show_ui(ui, |ui| {
                 for sort in [Sort::GameVersion, Sort::Name] {
-                    ui.selectable_value(&mut self.sort, sort, sort.label());
+                    ui.selectable_value(&mut self.sort, sort, tr(sort.label()));
                 }
             });
 

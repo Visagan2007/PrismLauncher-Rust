@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use super::*;
 use crate::instances::InstanceTemplate;
 
@@ -436,11 +437,11 @@ impl Launcher {
             ui.disable();
         }
         let dialog_top = ui.cursor().top();
-        let show_location = !self.preferences.additional_instance_dirs.is_empty();
 
         // Top Section: 80x80 icon button + Name + Group (+ Location when additional dirs configured)
         ui.horizontal(|ui| {
             let (rect, icon_resp) = ui.allocate_exact_size(vec2(86.0, 86.0), Sense::click());
+            icon_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, icon_resp.enabled(), tr("Choose instance icon")));
             let bg = if icon_resp.hovered() {
                 ui.visuals().widgets.hovered.bg_fill
             } else {
@@ -476,66 +477,65 @@ impl Launcher {
             if icon_resp.clicked() {
                 form.icon_picker = self.open_icon_picker(&form.icon);
             }
-            icon_resp.on_hover_text("Click to choose icon");
+            icon_resp.on_hover_text(tr("Click to choose icon"));
 
             ui.add_space(2.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
-                // Center 2 rows (52px) or 3 rows (81px) vertically beside the 86x86 icon
-                let top_pad = if show_location { 2.0 } else { 15.0 };
-                ui.add_space(top_pad);
-                let label_w = if show_location { 54.0 } else { 42.0 };
+                // Center three header rows beside the instance icon.
+                ui.add_space(2.0);
+                let label_w = 54.0;
                 let field_width = (ui.available_width() - label_w - 6.0).max(90.0);
                 // Name row
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add_sized([label_w, 23.0], egui::Label::new("Name:"));
-                    let name_edit = form.name_input(ui, field_width);
+                    let label = ui.add_sized([label_w, 23.0], egui::Label::new(tr("Name:")));
+                    let name_edit = form.name_input(ui, field_width).labelled_by(label.id);
                     enter |= pressed_enter(ui, &name_edit);
                 });
                 // Group row
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add_sized([label_w, 23.0], egui::Label::new("Group:"));
-                    let edit = new_instance_group_field(ui, &mut form.group, &self.instances, field_width);
+                    let label = ui.add_sized([label_w, 23.0], egui::Label::new(tr("Group:")));
+                    let edit = new_instance_group_field(ui, &mut form.group, &self.instances, field_width).labelled_by(label.id);
                     enter |= pressed_enter(ui, &edit);
                 });
-                // Location row (NewInstanceDialog.cpp: hidden unless AdditionalInstanceDirs is non-empty)
-                if show_location {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.spacing_mut().interact_size.y = 23.0;
-                        ui.add_sized([label_w, 23.0], egui::Label::new("Location:"));
-                        let directory = self.store.instances_dir();
-                        let location = directory.strip_prefix(&self.store.root).unwrap_or(directory);
-                        let default_label = format!("Default ({})", location.display());
-                        let selected_label = if form.selected_inst_dir.is_empty() {
-                            default_label.clone()
+                // Upstream displays the default location even with no additional folders.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().interact_size.y = 23.0;
+                    let label = ui.add_sized([label_w, 23.0], egui::Label::new(tr("Location:")));
+                    let directory = self.store.instances_dir();
+                    let location = directory.strip_prefix(&self.store.root).unwrap_or(directory);
+                    let default_label = localization::tr_args("Default (%1)", &[&location.to_string_lossy()]);
+                    let selected_label = if form.selected_inst_dir.is_empty() {
+                        default_label.clone()
+                    } else {
+                        form.selected_inst_dir.clone()
+                    };
+                    let response = egui::ComboBox::from_id_salt("new_instance_location")
+                        .icon(crate::ui::browser_ui::combo_chevron_icon)
+                        .width(field_width)
+                        .selected_text(selected_label.clone())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut form.selected_inst_dir,
+                                String::new(),
+                                &default_label,
+                            );
+                            for dir in &self.preferences.additional_instance_dirs {
+                                ui.selectable_value(&mut form.selected_inst_dir, dir.clone(), dir);
+                            }
+                        })
+                        .response
+                        .labelled_by(label.id)
+                        .on_hover_text(if form.selected_inst_dir.is_empty() {
+                            directory.display().to_string()
                         } else {
                             form.selected_inst_dir.clone()
-                        };
-                        egui::ComboBox::from_id_salt("new_instance_location")
-                            .icon(crate::ui::browser_ui::combo_chevron_icon)
-                            .width(field_width)
-                            .selected_text(selected_label)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut form.selected_inst_dir,
-                                    String::new(),
-                                    &default_label,
-                                );
-                                for dir in &self.preferences.additional_instance_dirs {
-                                    ui.selectable_value(&mut form.selected_inst_dir, dir.clone(), dir);
-                                }
-                            })
-                            .response
-                            .on_hover_text(if form.selected_inst_dir.is_empty() {
-                                directory.display().to_string()
-                            } else {
-                                form.selected_inst_dir.clone()
-                            });
-                    });
-                }
+                        });
+                    accessibility::combo_value(&response, &tr("Location:"), &selected_label);
+                });
             });
         });
 
@@ -571,7 +571,7 @@ impl Launcher {
                             ui.set_width(inner_w);
                             ui.set_max_width(inner_w);
                             ui.set_min_height((container_height - 4.0).max(360.0));
-                            for (tab, name, icon_key) in [
+                            let pages = [
                                 (NewInstanceTab::Custom, "Custom", "minecraft"),
                                 (NewInstanceTab::Import, "Import", "viewfolder"),
                                 (NewInstanceTab::AtLauncher, "ATLauncher", "atlauncher"),
@@ -581,12 +581,36 @@ impl Launcher {
                                 (NewInstanceTab::FtbAppImport, "FTB App Import", "ftb_logo"),
                                 (NewInstanceTab::Modrinth, "Modrinth", "modrinth"),
                                 (NewInstanceTab::Technic, "Technic", "technic"),
-                            ] {
+                            ];
+                            let ctx = ui.ctx().clone();
+                            let list = ui.make_persistent_id("new_instance_pages");
+                            accessibility::container(&ctx, list, egui::accesskit::Role::TabList, &tr("New instance pages"));
+                            let mut requested = None;
+                            ctx.with_accessibility_parent(list, || {
+                            for (index, (tab, name, icon_key)) in pages.iter().copied().enumerate() {
                                 let is_selected = form.tab == tab;
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    vec2(inner_w, PAGE_ROW_HEIGHT),
-                                    Sense::click(),
-                                );
+                                let (_, rect) = ui.allocate_space(vec2(inner_w, PAGE_ROW_HEIGHT));
+                                let resp = ui.interact(rect, list.with(index), Sense::click());
+                                let label = tr(name);
+                                accessibility::selectable(&resp, egui::accesskit::Role::Tab, &label, is_selected);
+                                if resp.clicked() {
+                                    resp.request_focus();
+                                    requested = Some(index);
+                                }
+                                if resp.has_focus() {
+                                    ctx.memory_mut(|memory| memory.set_focus_lock_filter(resp.id, egui::EventFilter {
+                                        vertical_arrows: true, ..Default::default()
+                                    }));
+                                    let target = ui.input_mut(|input| {
+                                        let key = |input: &mut egui::InputState, key| input.consume_key(egui::Modifiers::NONE, key);
+                                        if key(input, egui::Key::ArrowUp) { Some(index.saturating_sub(1)) }
+                                        else if key(input, egui::Key::ArrowDown) { Some((index + 1).min(pages.len() - 1)) }
+                                        else if key(input, egui::Key::Home) { Some(0) }
+                                        else if key(input, egui::Key::End) { Some(pages.len() - 1) }
+                                        else { None }
+                                    });
+                                    if let Some(target) = target { requested = Some(target); }
+                                }
                                 let painter = ui.painter().with_clip_rect(rect);
                                 if is_selected {
                                     painter.rect_filled(rect, 0.0, highlight_bg);
@@ -613,11 +637,17 @@ impl Launcher {
                                 painter.text(
                                     pos2(rect.left() + 36.0, rect.center().y),
                                     Align2::LEFT_CENTER,
-                                    name,
+                                    &label,
                                     FontId::proportional(12.5),
                                     text_color,
                                 );
-                                if resp.clicked() {
+                                accessibility::paint_focus(ui, &resp);
+                            }
+                            });
+                            if let Some(target) = requested {
+                                let tab = pages[target].0;
+                                ctx.memory_mut(|memory| memory.request_focus(list.with(target)));
+                                if form.tab != tab {
                                     if form.tab == NewInstanceTab::Ftb && tab != NewInstanceTab::Ftb {
                                         form.ftb.close_page();
                                     }
@@ -693,7 +723,7 @@ impl Launcher {
                                         ui.add_space(6.0);
                                         ui.label(error.as_str());
                                         ui.add_space(6.0);
-                                        configure_curseforge = ui.button("Open Services Settings").clicked();
+                                        configure_curseforge = ui.button(tr("Open Services Settings")).clicked();
                                     }
                                 },
                                 NewInstanceTab::FtbAppImport => {
@@ -789,9 +819,9 @@ impl Launcher {
                                 form.use_instance_template = selected;
                             }
                             if directory.is_none() {
-                                response.on_disabled_hover_text("Template directory does not exist.");
+                                response.on_disabled_hover_text(tr("Template directory does not exist."));
                             } else if symlink_warning {
-                                response.on_hover_text("On Windows, symbolic links may require permission to create.");
+                                response.on_hover_text(tr("On Windows, symbolic links may require permission to create."));
                             }
                             selected_template = directory;
                             if let Some(status) = footer_loading.as_deref() {
@@ -805,7 +835,7 @@ impl Launcher {
                                         ui.shrink_clip_rect(ui.max_rect());
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         ui.add(egui::Spinner::new().size(15.0));
-                                        ui.add(egui::Label::new(status).truncate());
+                                        ui.add(egui::Label::new(tr(&status)).truncate());
                                     },
                                 );
                             }
@@ -813,10 +843,10 @@ impl Launcher {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.spacing_mut().button_padding = vec2(8.0, 4.0);
                                 let btn_size = vec2(78.0, 24.0);
-                                let help = ui.add(egui::Button::new("Help").min_size(btn_size)).clicked();
-                                let cancel = ui.add(egui::Button::new("Cancel").min_size(btn_size)).clicked();
+                                let help = ui.add(egui::Button::new(tr("Help")).min_size(btn_size)).clicked();
+                                let cancel = ui.add(egui::Button::new(tr("Cancel")).min_size(btn_size)).clicked();
                                 let ok = ui
-                                    .add_enabled(ready, egui::Button::new("OK").min_size(btn_size))
+                                    .add_enabled(ready, egui::Button::new(tr("OK")).min_size(btn_size))
                                     .clicked();
                                 (help, cancel, ok && ready)
                             })
@@ -866,10 +896,17 @@ impl Launcher {
         let mut keep_open = true;
         if parent_enabled && !modal_open && (ok || ready && enter) && !ui.is_sizing_pass() {
             let custom_dir = form.selected_inst_dir.trim();
-            if !custom_dir.is_empty() && !Path::new(custom_dir).is_dir() {
+            let target_store = if custom_dir.is_empty() {
+                self.store.for_location(self.store.instances_dir())
+            } else {
+                self.store.for_location(Path::new(custom_dir))
+            };
+            if target_store.is_err() {
                 form.dir_unavailable_modal =
                     Some((custom_dir.to_owned(), MessageBoxState::default()));
             } else {
+                let target_store = target_store.expect("checked instance directory");
+                let target_dir = Some(target_store.instances_dir().to_owned());
                 let group_changed = self.preferences.last_new_instance_group != form.group;
                 if group_changed {
                     self.preferences.last_new_instance_group.clone_from(&form.group);
@@ -890,11 +927,11 @@ impl Launcher {
                     let group = form.group.clone();
                     let icon = if form.icon_customized { form.icon.clone() } else { Default::default() };
                     match input {
-                        ArchiveInput::Local(path) => self.start_local_import(ui.ctx(), path, name, group, icon, template),
-                        ArchiveInput::Remote(url) => self.confirm_remote_import(url, name, group, icon, template),
+                        ArchiveInput::Local(path) => self.start_local_import(ui.ctx(), path, name, group, icon, template, target_dir),
+                        ArchiveInput::Remote(url) => self.confirm_remote_import(url, name, group, icon, template, target_dir),
                         ArchiveInput::CurseForge { project_id, file_id } => {
                             let name = if form.name_customized { name } else { String::new() };
-                            self.import_curseforge_link(ui.ctx(), project_id, file_id, name, group, icon, template);
+                            self.import_curseforge_link(ui.ctx(), project_id, file_id, name, group, icon, template, target_dir);
                         }
                         ArchiveInput::Modrinth(_) => {
                             form.set_archive_input(input);
@@ -915,7 +952,7 @@ impl Launcher {
                     let cached_icon = form.suggested_icon_image();
                     self.start_modrinth_install(
                         ui.ctx(),
-                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template },
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template, target_dir },
                         project,
                         version,
                     );
@@ -934,7 +971,7 @@ impl Launcher {
                     let cached_icon = form.suggested_icon_image();
                     self.start_curseforge_install(
                         ui.ctx(),
-                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template },
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template, target_dir },
                         project,
                         version,
                     );
@@ -956,6 +993,7 @@ impl Launcher {
                             source: source.clone(),
                             suggested_icon,
                             template,
+                            target_dir,
                         },
                     );
                     return false;
@@ -964,7 +1002,7 @@ impl Launcher {
                     let Some(pack) = form.ftb_app.selection() else { return true };
                     let name = if form.name.trim().is_empty() { pack.name.clone() } else { form.name.trim().to_owned() };
                     let icon = form.icon_customized.then(|| form.icon.clone());
-                    self.start_ftb_app_import(ui.ctx(), pack.clone(), name, form.group.clone(), icon, template);
+                    self.start_ftb_app_import(ui.ctx(), pack.clone(), name, form.group.clone(), icon, template, target_dir);
                     return false;
                 }
                 if form.tab == NewInstanceTab::Ftb {
@@ -974,7 +1012,7 @@ impl Launcher {
                     let cached_icon = form.suggested_icon_image();
                     self.start_ftb_install(
                         ui.ctx(),
-                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template },
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template, target_dir },
                         pack.clone(),
                         release.clone(),
                     );
@@ -991,7 +1029,7 @@ impl Launcher {
                     let cached_icon = form.suggested_icon_image();
                     self.start_legacy_ftb_install(
                         ui.ctx(),
-                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template },
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template, target_dir },
                         pack.clone(),
                         version.to_owned(),
                     );
@@ -1004,7 +1042,7 @@ impl Launcher {
                     let cached_icon = form.suggested_icon_image();
                     self.start_technic_install(
                         ui.ctx(),
-                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template },
+                        modpack_install::PackInstallSelection { name, group: form.group.clone(), icon, cached_icon, template, target_dir },
                         pack.clone(),
                         version.to_owned(),
                     );
@@ -1016,16 +1054,9 @@ impl Launcher {
                     .uid()
                     .filter(|_| !form.loader_version.trim().is_empty())
                     .map(|uid| (uid, form.loader_version.trim()));
-                let target_store = if custom_dir.is_empty() {
-                    Ok(self.store.clone())
-                } else {
-                    Store::with_instances_dir(self.store.root.clone(), PathBuf::from(custom_dir))
-                };
-                let result = target_store.and_then(|store| {
-                    store.with_instance_template(template.clone()).create_with_loader(
+                let result = target_store.with_instance_template(template.clone()).create_with_loader(
                         form.name.trim(), &form.group, form.version.trim(), &form.icon, loader, None,
-                    )
-                });
+                    );
                 match result {
                     Ok(instance) => {
                         self.reload();
@@ -1123,6 +1154,7 @@ impl Launcher {
                 ui,
                 VersionSelectSpec {
                     id_salt: "custom_versions_table",
+                    accessible_name: "Minecraft versions",
                     width: table_width,
                     section_height,
                     loading: self.versions_loading,
@@ -1166,7 +1198,7 @@ impl Launcher {
                 let spacer = (col_top + section_height - ui.cursor().top() - 23.0).max(5.0);
                 ui.add_space(spacer);
                 if ui
-                    .add_sized([PANEL_WIDTH, 23.0], egui::Button::new("Refresh"))
+                    .add_sized([PANEL_WIDTH, 23.0], egui::Button::new(tr("Refresh")))
                     .clicked()
                 {
                     self.load_versions(ui.ctx());
@@ -1217,6 +1249,7 @@ impl Launcher {
                 ui,
                 VersionSelectSpec {
                     id_salt: "custom_loader_versions_table",
+                    accessible_name: "Mod loader versions",
                     width: table_width,
                     section_height,
                     loading: form.loaders_loading,
@@ -1274,7 +1307,7 @@ impl Launcher {
                 let mut refresh_clicked = false;
                 ui.add_enabled_ui(can_refresh, |ui| {
                     refresh_clicked = ui
-                        .add_sized([PANEL_WIDTH, 23.0], egui::Button::new("Refresh"))
+                        .add_sized([PANEL_WIDTH, 23.0], egui::Button::new(tr("Refresh")))
                         .clicked();
                 });
                 if refresh_clicked {
@@ -1299,6 +1332,7 @@ impl Launcher {
     ) -> VersionSelectOutcome {
         let VersionSelectSpec {
             id_salt,
+            accessible_name,
             width,
             section_height,
             loading,
@@ -1315,6 +1349,7 @@ impl Launcher {
 
         let mut outcome = VersionSelectOutcome::default();
         let search_id = Id::new(format!("{id_salt}_search"));
+        let list_id = ui.make_persistent_id((id_salt, "accessible_versions"));
         let scroll_reset_id = Id::new((id_salt, "scroll_reset"));
         let reset_scroll = ui
             .ctx()
@@ -1324,7 +1359,9 @@ impl Launcher {
         }
 
         let mut key_selected: Option<String> = None;
-        if ui.is_enabled() && row_count > 0 && ui.ctx().memory(|m| m.has_focus(search_id)) {
+        let mut key_target_idx = None;
+        let row_focused = ui.ctx().memory(|memory| memory.has_focus(list_id.with(selected_version.as_str())));
+        if ui.is_enabled() && row_count > 0 && (row_focused || ui.ctx().memory(|m| m.has_focus(search_id))) {
             let mut arrow_delta: isize = 0;
             ui.ctx().input_mut(|i| {
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
@@ -1343,6 +1380,7 @@ impl Launcher {
                 if *selected_version != next_ver {
                     *selected_version = next_ver.clone();
                     key_selected = Some(next_ver);
+                    key_target_idx = Some(next_idx);
                 }
             }
         }
@@ -1407,7 +1445,7 @@ impl Launcher {
                             ui.painter().with_clip_rect(clip).text(
                                 pos2(x + 6.0, header_rect.center().y),
                                 Align2::LEFT_CENTER,
-                                title,
+                                tr(title),
                                 font.clone(),
                                 header_fg,
                             );
@@ -1439,10 +1477,10 @@ impl Launcher {
                             if allow_manual_entry {
                                 err_ui.add_space(4.0);
                                 err_ui.horizontal(|ui| {
-                                    ui.label("Version:");
+                                    ui.label(tr("Version:"));
                                     let edit = ui.add(
                                         egui::TextEdit::singleline(selected_version)
-                                            .hint_text("e.g. 1.21.4"),
+                                            .hint_text(tr("e.g. 1.21.4")),
                                     );
                                     outcome.manual_enter |= pressed_enter(ui, &edit);
                                 });
@@ -1459,13 +1497,30 @@ impl Launcher {
                         if reset_scroll {
                             scroll = scroll.vertical_scroll_offset(0.0);
                         }
-                        scroll.show_rows(ui, ROW_H, row_count, |ui, range| {
+                        if let Some(index) = key_target_idx {
+                            scroll = scroll.vertical_scroll_offset((index as f32 * ROW_H - body_h * 0.5).max(0.0));
+                        }
+                        let ctx = ui.ctx().clone();
+                        accessibility::container(&ctx, list_id, egui::accesskit::Role::ListBox, &tr(accessible_name));
+                        ctx.with_accessibility_parent(list_id, || scroll.show_rows(ui, ROW_H, row_count, |ui, range| {
                             ui.set_width(inner_w);
                             for idx in range {
                                 let cell = row_at(idx);
                                 let is_selected = *selected_version == cell.version;
-                                let (row_rect, resp) =
-                                    ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+                                let (_, row_rect) = ui.allocate_space(vec2(ui.available_width(), ROW_H));
+                                let resp = ui.interact(row_rect, list_id.with(cell.version), Sense::click());
+                                accessibility::selectable(&resp, egui::accesskit::Role::ListBoxOption, cell.version, is_selected);
+                                ctx.accesskit_node_builder(resp.id, |node| {
+                                    node.set_description(format!("{}: {}; {}: {}", tr("Released"), format_date(cell.release_time), tr("Type"), tr(cell.kind)));
+                                });
+                                if row_focused && key_selected.as_deref() == Some(cell.version) {
+                                    resp.request_focus();
+                                }
+                                if resp.has_focus() {
+                                    ctx.memory_mut(|memory| memory.set_focus_lock_filter(resp.id, egui::EventFilter {
+                                        vertical_arrows: true, ..Default::default()
+                                    }));
+                                }
                                 if key_selected.as_deref() == Some(cell.version)
                                     || (scroll_to_selection && is_selected)
                                 {
@@ -1515,7 +1570,7 @@ impl Launcher {
                                     pos2((col1_x - 4.0).max(col0_x + 1.0), row_rect.bottom()),
                                 );
                                 let version_text: std::borrow::Cow<'_, str> = if cell.installed {
-                                    std::borrow::Cow::Owned(format!("{} (installed)", cell.version))
+                                    std::borrow::Cow::Owned(localization::tr_args("%1 (installed)", &[cell.version]))
                                 } else {
                                     std::borrow::Cow::Borrowed(cell.version)
                                 };
@@ -1550,26 +1605,28 @@ impl Launcher {
                                 ui.painter().with_clip_rect(c2_clip).text(
                                     pos2(col2_x + 6.0, row_rect.center().y),
                                     Align2::LEFT_CENTER,
-                                    cell.kind,
+                                    tr(cell.kind),
                                     row_font,
                                     fg,
                                 );
 
+                                accessibility::paint_focus(ui, &resp);
                                 let resp = if cell.recommended {
-                                    resp.on_hover_text("Recommended")
+                                    resp.on_hover_text(tr("Recommended"))
                                 } else if !cell.version.is_empty() {
                                     resp.on_hover_text(cell.version)
                                 } else {
                                     resp
                                 };
                                 if resp.clicked() {
+                                    resp.request_focus();
                                     clicked = Some(cell.version.to_owned());
                                 }
                                 if resp.double_clicked() {
                                     outcome.double_clicked = Some(cell.version.to_owned());
                                 }
                             }
-                        });
+                        }));
                     }
 
                     if let Some(new_ver) = clicked {
@@ -1600,7 +1657,7 @@ impl Launcher {
                                 .id(search_id)
                                 .frame(false)
                                 .margin(Margin::ZERO)
-                                .hint_text("Search")
+                                .hint_text(tr("Search"))
                                 .desired_width((width - clear_w - 16.0).max(40.0)),
                         );
                         if edit.changed() {
@@ -1662,19 +1719,19 @@ impl Launcher {
     }
 
     pub(super) fn render_import_tab(&mut self, ui: &mut Ui, form: &mut NewForm) -> bool {
-        ui.label("Local file or link to a direct download:");
+        ui.label(tr("Local file or link to a direct download:"));
         ui.add_space(6.0);
-        ui.label("Import an exported instance or a Modrinth, CurseForge, or Technic modpack.");
+        ui.label(tr("Import an exported instance or a Modrinth, CurseForge, or Technic modpack."));
         ui.add_space(8.0);
         let mut enter = false;
         let changed = ui.horizontal(|ui| {
             let location = ui.add(
                 egui::TextEdit::singleline(&mut form.import_location)
-                    .hint_text("Archive path or URL")
+                    .hint_text(tr("Archive path or URL"))
                     .desired_width((ui.available_width() - 90.0).max(100.0)),
             );
             enter = pressed_enter(ui, &location);
-            if ui.button("Browse...").clicked()
+            if ui.button(tr("Browse...")).clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Instance archives", &["zip", "mrpack"])
                     .pick_file()

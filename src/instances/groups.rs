@@ -87,7 +87,7 @@ impl Store {
     ) -> Result<Option<String>> {
         let _lock = self.lock()?;
         self.checked_instance(instance)?;
-        if self.instances_dir().join(previous_id).try_exists()? || instance.persisted_uuid() != Some(uuid) {
+        if self.instance_path(previous_id).is_some() || instance.persisted_uuid() != Some(uuid) {
             return Ok(None);
         }
         let mut groups = self.read_groups()?;
@@ -112,7 +112,7 @@ impl Store {
     pub(super) fn read_groups(&self) -> Result<Groups> {
         let data = match read_optional(&self.root.join(GROUPS))? {
             Some(current) => Some(current),
-            None => read_optional(&self.instances.join(GROUPS))?,
+            None => read_optional(&self.primary_instances.join(GROUPS))?,
         };
         let Some(data) = data else {
             return Ok(Groups::default());

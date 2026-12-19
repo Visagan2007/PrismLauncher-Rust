@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -23,7 +24,12 @@ pub(super) fn show_project_rows(
     count: usize,
     draw: impl FnOnce(&mut Ui, Range<usize>),
 ) {
-    show_fixed_rows(ui, super::project_item::PROJECT_ROW_HEIGHT, count, draw);
+    let list = ui.make_persistent_id("project_results");
+    let ctx = ui.ctx().clone();
+    super::accessibility::container(&ctx, list, egui::accesskit::Role::ListBox, &tr("Search results"));
+    ctx.with_accessibility_parent(list, || {
+        show_fixed_rows(ui, super::project_item::PROJECT_ROW_HEIGHT, count, draw);
+    });
 }
 
 pub(super) fn show_fixed_rows(
@@ -259,10 +265,22 @@ pub(super) fn combo_chevron_icon(
     ui: &Ui,
     rect: Rect,
     visuals: &egui::style::WidgetVisuals,
-    _is_open: bool,
+    is_open: bool,
     _above_or_below: AboveOrBelow,
 ) {
-    let color = visuals.fg_stroke.color;
+    use super::theme::stylesheet::{WidgetState, image_texture};
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+    let state = WidgetState::default().with(WidgetState::DISABLED, !ui.is_enabled())
+        .with(WidgetState::OPEN, is_open);
+    let arrow = theme.widget(&["QComboBox"], Some("down-arrow"), state);
+    if let Some(texture) = arrow.image.as_deref().and_then(|path| image_texture(ui.ctx(), path)) {
+        let size = arrow.minimum.map_or(rect.size(), |size| vec2(
+            if size.x > 0.0 { size.x } else { rect.width() }, if size.y > 0.0 { size.y } else { rect.height() })).min(rect.size());
+        ui.painter().image(texture.id(), Rect::from_center_size(rect.center(), size),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+        return;
+    }
+    let color = arrow.foreground.unwrap_or(visuals.fg_stroke.color);
     let cx = rect.center().x;
     let cy = rect.center().y;
     let stroke = Stroke::new(1.3_f32, color);
@@ -275,22 +293,22 @@ pub(super) fn combo_chevron_icon(
 
 /// Renders a sunken bordered single-line search box matching upstream `QLineEdit`.
 pub(super) fn search_input(ui: &mut Ui, search: &mut String, width: f32, hint: &str) -> Response {
+    use super::theme::stylesheet::WidgetState;
+    let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
+    let style = theme.widget(&["QWidget", "QLineEdit"], None, WidgetState::default().with(WidgetState::DISABLED, !ui.is_enabled()));
     let (base_bg, _) = super::Launcher::prism_base_colors(ui.visuals());
-    let border = ui.visuals().widgets.noninteractive.bg_stroke;
-    let inner_w = (width - 14.0).clamp(1.0, width.max(1.0));
+    let border = style.stroke(ui.visuals().widgets.noninteractive.bg_stroke);
+    let padding = style.padding.unwrap_or(vec2(6.0, 2.0));
+    let inner_w = (width - 2.0 * padding.x - 2.0).clamp(1.0, width.max(1.0));
     let mut response = None;
     egui::Frame::new()
-        .fill(base_bg)
+        .fill(style.background.unwrap_or(base_bg))
         .stroke(border)
-        .corner_radius(2.0)
-        .inner_margin(Margin {
-            left: 6,
-            right: 6,
-            top: 2,
-            bottom: 2,
-        })
+        .corner_radius(style.radius.unwrap_or(2))
+        .inner_margin(Margin::symmetric(padding.x.clamp(0.0, 127.0) as i8, padding.y.clamp(0.0, 127.0) as i8))
         .show(ui, |ui| {
             ui.spacing_mut().interact_size.y = 17.0;
+            if let Some(color) = style.foreground { ui.visuals_mut().override_text_color = Some(color); }
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
             ui.set_height(17.0);
@@ -339,7 +357,7 @@ pub(super) fn filter_search_row(
             ui.set_height(24.0);
             ui.spacing_mut().item_spacing.x = 6.0;
             if ui
-                .add_sized([filter_btn_w, 22.0], egui::Button::new("Filter options"))
+                .add_sized([filter_btn_w, 22.0], egui::Button::new(tr("Filter options")))
                 .clicked()
             {
                 *filters_open = !*filters_open;
@@ -357,7 +375,7 @@ pub(super) fn centered_italic_note(ui: &mut Ui, text: &str) {
     ui.vertical_centered(|ui| {
         ui.add(
             egui::Label::new(
-                RichText::new(text)
+                RichText::new(tr(text))
                     .italics()
                     .color(ui.visuals().weak_text_color()),
             )
@@ -510,7 +528,7 @@ pub(super) fn right_version_slot(
                     version_fn(ui, combo_w);
                 },
             );
-            ui.label("Version selected:");
+            ui.label(tr("Version selected:"));
         },
     );
 }

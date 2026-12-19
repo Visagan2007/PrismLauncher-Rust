@@ -8,7 +8,7 @@ use jni::objects::{JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jint, jobject, jstring};
 use jni::{InitArgsBuilder, JNIEnv, JNIVersion, JavaVM, NativeMethod};
 
-use super::bridge;
+use super::{bridge, online};
 
 const LAUNCHER: &str = "net/minecraft/Launcher";
 const LISTENER: &str = "prismrust/legacy/WindowListener";
@@ -57,23 +57,20 @@ pub(super) fn run(vm_library: &Path, options: &[OsString], args: &[OsString]) ->
         parameters.extend([("server", server.as_os_str()), ("port", port.as_os_str())]);
     }
 
-    #[cfg(target_os = "macos")]
-    super::configure_macos_awt(options);
-    let mut builder = InitArgsBuilder::new().version(JNIVersion::V8);
-    for option in super::invocation_options(options)? {
-        builder = builder.option(option);
-    }
-    #[cfg(windows)]
-    super::configure_windows_loader(vm_library)?;
-    let vm = JavaVM::with_libjvm(builder.build()?, || Ok(vm_library))
-        .with_context(|| format!("Start the JVM at {}", vm_library.display()))?;
+    let vm = start_vm(vm_library, options)?;
     {
         let mut env = vm.attach_current_thread()?;
+        install_online_fixes(&mut env, options);
+        let no_applet = options.iter().any(|option| option == "-Dprismrust.legacy.noapplet=true");
         let started = (|| {
-            let classes =
-                register_bridges(&mut env).context("Register the legacy applet interfaces")?;
-            let game = env.find_class(GAME)?;
+            let classes = (!no_applet).then(|| register_bridges(&mut env))
+                .transpose().context("Register the legacy applet interfaces")?;
+            let class = configured_class(&mut env, "prismrust.legacy.mainClass", GAME)?;
+            let game = env.find_class(&class)?;
             configure_directory(&mut env, &game).context("Configure the legacy game directory")?;
+            let Some(classes) = classes else {
+                return invoke_main(&mut env, &class, fallback);
+            };
             let title = env.new_string(&*title)?;
             let frame = env.new_object(FRAME, "(Ljava/lang/String;)V", &[(&title).into()])?;
             if let Err(error) = show(
@@ -93,6 +90,9 @@ pub(super) fn run(vm_library: &Path, options: &[OsString], args: &[OsString]) ->
         })();
         if let Err(error) = started {
             report_exception(&mut env);
+            if no_applet {
+                return Err(error).context("Start the legacy Minecraft main class");
+            }
             if demo {
                 return Err(error).context("Start the legacy Minecraft demo applet");
             }
@@ -106,6 +106,45 @@ pub(super) fn run(vm_library: &Path, options: &[OsString], args: &[OsString]) ->
     // applet, AWT and game threads, just as the java executable does.
     unsafe { vm.destroy()? };
     Ok(())
+}
+
+pub(super) fn run_main(vm_library: &Path, options: &[OsString], args: &[OsString]) -> Result<()> {
+    let [class, args @ ..] = args else {
+        bail!("Missing the Minecraft main class");
+    };
+    let vm = start_vm(vm_library, options)?;
+    {
+        let mut env = vm.attach_current_thread()?;
+        install_online_fixes(&mut env, options);
+        let result = invoke_main(&mut env, &class.to_string_lossy().replace('.', "/"), args);
+        report_exception(&mut env);
+        result.context("Start the Minecraft main class")?;
+    }
+    // No Rust thread retains a JNI reference past this point.
+    unsafe { vm.destroy()? };
+    Ok(())
+}
+
+fn start_vm(vm_library: &Path, options: &[OsString]) -> Result<JavaVM> {
+    #[cfg(target_os = "macos")]
+    super::configure_macos_awt(options);
+    let mut builder = InitArgsBuilder::new().version(JNIVersion::V8);
+    for option in super::invocation_options(options)? {
+        builder = builder.option(option);
+    }
+    #[cfg(windows)]
+    super::configure_windows_loader(vm_library)?;
+    JavaVM::with_libjvm(builder.build()?, || Ok(vm_library))
+        .with_context(|| format!("Start the JVM at {}", vm_library.display()))
+}
+
+fn install_online_fixes(env: &mut JNIEnv<'_>, options: &[OsString]) {
+    if options.iter().any(|option| option == super::ONLINE_FIXES_OPTION)
+        && let Err(error) = online::install(env)
+    {
+        let _ = env.exception_clear();
+        eprintln!("[WARN] Could not enable legacy Online Fixes: {error}");
+    }
 }
 
 fn configure_directory(env: &mut JNIEnv<'_>, game: &JClass<'_>) -> Result<()> {
@@ -203,6 +242,7 @@ fn register_bridges<'local>(env: &mut JNIEnv<'local>) -> Result<Classes<'local>>
             ),
             ("getCodeBase", "()Ljava/net/URL;", code_base as *mut c_void),
         ],
+        false,
     )?;
     let listener = define(
         env,
@@ -216,11 +256,12 @@ fn register_bridges<'local>(env: &mut JNIEnv<'local>) -> Result<Classes<'local>>
             "(Ljava/awt/event/WindowEvent;)V",
             close_window as *mut c_void,
         )],
+        false,
     )?;
     Ok(Classes { launcher, listener })
 }
 
-fn define<'local>(
+pub(super) fn define<'local>(
     env: &mut JNIEnv<'local>,
     loader: &JObject<'_>,
     name: &str,
@@ -228,13 +269,15 @@ fn define<'local>(
     interfaces: &[&str],
     fields: &[(&str, &str)],
     natives: &[Native],
+    url_constructor: bool,
 ) -> Result<JClass<'local>> {
     let methods: Vec<_> = natives.iter().map(|&(name, sig, _)| (name, sig)).collect();
-    let class = env.define_class(
-        name,
-        loader,
-        &bridge::declarations(name, superclass, interfaces, fields, &methods),
-    )?;
+    let bytes = if url_constructor {
+        bridge::declarations_with_constructor(name, superclass, interfaces, fields, &methods, true)
+    } else {
+        bridge::declarations(name, superclass, interfaces, fields, &methods)
+    };
+    let class = env.define_class(name, loader, &bytes)?;
     let methods: Vec<_> = natives
         .iter()
         .map(|&(name, sig, fn_ptr)| NativeMethod {
@@ -271,7 +314,8 @@ fn show(
         put_parameter(env, &params, &key, &value)?;
     }
     env.set_field(&launcher, "params", MAP, (&params).into())?;
-    let applet = env.new_object("net/minecraft/client/MinecraftApplet", "()V", &[])?;
+    let applet_class = configured_class(env, "prismrust.legacy.appletClass", "net/minecraft/client/MinecraftApplet")?;
+    let applet = env.new_object(&applet_class, "()V", &[])?;
     attach(env, &launcher, &applet)?;
     let size = env.new_object(
         "java/awt/Dimension",
@@ -324,16 +368,30 @@ fn show(
     Ok(())
 }
 
-fn set_icon(env: &mut JNIEnv<'_>, frame: &JObject<'_>) -> Result<()> {
-    let key = env.new_string("prismrust.legacy.windowIcon")?;
-    let path = env
+fn system_property<'local>(env: &mut JNIEnv<'local>, property: &str) -> Result<JObject<'local>> {
+    let key = env.new_string(property)?;
+    Ok(env
         .call_static_method(
             "java/lang/System",
             "getProperty",
             "(Ljava/lang/String;)Ljava/lang/String;",
             &[(&key).into()],
         )?
-        .l()?;
+        .l()?)
+}
+
+fn configured_class(env: &mut JNIEnv<'_>, property: &str, default: &str) -> Result<String> {
+    let value = system_property(env, property)?;
+    if value.is_null() {
+        return Ok(default.to_owned());
+    }
+    let value = JString::from(value);
+    let name = String::from(env.get_string(&value)?);
+    Ok(name.replace('.', "/"))
+}
+
+fn set_icon(env: &mut JNIEnv<'_>, frame: &JObject<'_>) -> Result<()> {
+    let path = system_property(env, "prismrust.legacy.windowIcon")?;
     if !path.is_null() {
         let file = env.new_object("java/io/File", "(Ljava/lang/String;)V", &[(&path).into()])?;
         let icon = env
@@ -357,6 +415,11 @@ fn set_icon(env: &mut JNIEnv<'_>, frame: &JObject<'_>) -> Result<()> {
 }
 
 fn fallback_main(env: &mut JNIEnv<'_>, args: &[OsString]) -> Result<()> {
+    let class = configured_class(env, "prismrust.legacy.mainClass", GAME)?;
+    invoke_main(env, &class, args)
+}
+
+fn invoke_main(env: &mut JNIEnv<'_>, class: &str, args: &[OsString]) -> Result<()> {
     let array = env.new_object_array(
         i32::try_from(args.len())?,
         "java/lang/String",
@@ -367,7 +430,7 @@ fn fallback_main(env: &mut JNIEnv<'_>, args: &[OsString]) -> Result<()> {
         env.set_object_array_element(&array, index as i32, &value)?;
         env.delete_local_ref(value)?;
     }
-    env.call_static_method(GAME, "main", "([Ljava/lang/String;)V", &[(&array).into()])?;
+    env.call_static_method(class, "main", "([Ljava/lang/String;)V", &[(&array).into()])?;
     Ok(())
 }
 

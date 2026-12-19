@@ -3,12 +3,15 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{Instance, PACK, Store, is_file, is_instance_id, read_config, read_optional, write_atomic};
 use crate::services::meta::MetaClient;
+mod dependencies;
+pub(crate) use dependencies::resolve_instance_dependencies;
+use dependencies::{DependencyMetadata, blocked_by_cycle, component_version};
 
 const MAX_PATCH_BYTES: u64 = 8 * 1024 * 1024;
 const AGENT_PREFIX: &str = "custom.agent.";
@@ -56,7 +59,7 @@ pub(crate) fn loader_components_conflict(first: &str, second: &str) -> bool {
                 | ("com.mumfrey.liteloader", "net.minecraftforge"))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ComponentSeverity {
     Good,
     Yellow,
@@ -202,252 +205,6 @@ pub(in crate::instances) fn update_profile_version_and_loader(
     write_atomic(&path, &serde_json::to_vec_pretty(&profile)?)
 }
 
-pub(crate) fn resolve_instance_dependencies(root: &Path, instance_dir: &Path, reload: bool) -> Result<bool> {
-    let client = MetaClient::with_cache(root, reload);
-    resolve_instance_dependencies_with_fetch(instance_dir, |uid, ver| {
-        client.fetch_component(uid, ver)
-    })
-}
-
-pub(crate) fn resolve_instance_dependencies_with_fetch<F>(
-    instance_dir: &Path,
-    mut fetch_meta: F,
-) -> Result<bool>
-where
-    F: FnMut(&str, &str) -> Result<crate::services::meta::MetaComponent>,
-{
-    let mut pack = read_pack_json(instance_dir)?;
-    let original = pack.clone();
-    let patches_dir = instance_dir.join("patches");
-    let mut fetched_cache: BTreeMap<(String, String), crate::services::meta::MetaComponent> =
-        BTreeMap::new();
-    let mut any_fetch_succeeded = false;
-    let mut first_fetch_err: Option<anyhow::Error> = None;
-
-    for _pass in 0..8 {
-        let Some(arr) = pack["components"].as_array_mut() else {
-            bail!("mmc-pack.json components missing");
-        };
-        let mc_version = arr
-            .iter()
-            .find(|c| c["uid"].as_str() == Some("net.minecraft") && c["disabled"].as_bool() != Some(true))
-            .and_then(|c| c["version"].as_str().or_else(|| c["cachedVersion"].as_str()))
-            .unwrap_or_default()
-            .to_owned();
-
-        // Collect requirements in component order, remembering which component UID first required each target.
-        struct PendingReq {
-            uid: String,
-            equals: Option<String>,
-            suggests: Option<String>,
-            dependee_uid: String,
-        }
-        let mut reqs: Vec<PendingReq> = Vec::new();
-
-        for entry in arr.iter_mut() {
-            let uid = entry["uid"].as_str().unwrap_or_default().to_owned();
-            if uid.is_empty() || entry["disabled"].as_bool() == Some(true) {
-                continue;
-            }
-            let ver = entry["version"]
-                .as_str()
-                .or_else(|| entry["cachedVersion"].as_str())
-                .unwrap_or_default()
-                .to_owned();
-            let patch = read_component_patch(&patches_dir, &uid);
-            let is_local = super::is_local_jar_mod(&uid) || is_local_agent_uid(&uid);
-
-            let meta_opt = if let Some(patch_val) = &patch {
-                let mut req_list = Vec::new();
-                if let Some(req_arr) = patch_val["requires"].as_array() {
-                    for r in req_arr {
-                        if let Some(req_uid) = r["uid"].as_str() {
-                            req_list.push(crate::services::meta::MetaRequirement {
-                                uid: req_uid.to_owned(),
-                                equals: r["equals"].as_str().map(ToOwned::to_owned),
-                                suggests: r["suggests"].as_str().map(ToOwned::to_owned),
-                            });
-                        }
-                    }
-                }
-                Some(crate::services::meta::MetaComponent {
-                    format_version: 1,
-                    name: patch_val["name"].as_str().unwrap_or_default().to_owned(),
-                    uid: uid.clone(),
-                    version: ver.clone(),
-                    release_time: None,
-                    main_class: None,
-                    minecraft_arguments: None,
-                    order: None,
-                    libraries: Vec::new(),
-                    traits: Vec::new(),
-                    requires: req_list,
-                })
-            } else if !is_local && !ver.is_empty() {
-                let key = (uid.clone(), ver.clone());
-                if let Some(cached) = fetched_cache.get(&key) {
-                    Some(cached.clone())
-                } else {
-                    match fetch_meta(&uid, &ver) {
-                        Ok(comp) => {
-                            any_fetch_succeeded = true;
-                            fetched_cache.insert(key, comp.clone());
-                            Some(comp)
-                        }
-                        Err(err) => {
-                            if first_fetch_err.is_none() {
-                                first_fetch_err = Some(err);
-                            }
-                            None
-                        }
-                    }
-                }
-            } else {
-                None
-            };
-
-            if let Some(meta) = meta_opt {
-                if patch.is_none() {
-                    entry["cachedTraits"] = json!({ "version": ver, "values": meta.traits });
-                }
-                if !meta.name.is_empty() && entry.get("cachedName").and_then(Value::as_str).is_none_or(str::is_empty) {
-                    entry["cachedName"] = json!(meta.name);
-                }
-                if entry.get("cachedVersion").and_then(Value::as_str).is_none_or(str::is_empty) && !ver.is_empty() {
-                    entry["cachedVersion"] = json!(ver);
-                }
-                if !meta.requires.is_empty() {
-                    let cached_reqs: Vec<Value> = meta
-                        .requires
-                        .iter()
-                        .map(|r| {
-                            let mut obj = serde_json::Map::new();
-                            obj.insert("uid".into(), json!(r.uid));
-                            if let Some(eq) = &r.equals {
-                                obj.insert("equals".into(), json!(eq));
-                            }
-                            if let Some(sug) = &r.suggests {
-                                obj.insert("suggests".into(), json!(sug));
-                            }
-                            Value::Object(obj)
-                        })
-                        .collect();
-                    entry["cachedRequires"] = Value::Array(cached_reqs);
-                }
-                for r in meta.requires {
-                    if let Some(existing) = reqs.iter_mut().find(|x| x.uid == r.uid) {
-                        if existing.equals.is_none() {
-                            existing.equals = r.equals;
-                        }
-                        if existing.suggests.is_none() {
-                            existing.suggests = r.suggests;
-                        }
-                    } else {
-                        reqs.push(PendingReq {
-                            uid: r.uid,
-                            equals: r.equals,
-                            suggests: r.suggests,
-                            dependee_uid: uid.clone(),
-                        });
-                    }
-                }
-            } else if let Some(req_arr) = entry["cachedRequires"].as_array() {
-                for r in req_arr {
-                    if let Some(req_uid) = r["uid"].as_str() {
-                        let equals = r["equals"].as_str().map(ToOwned::to_owned);
-                        let suggests = r["suggests"].as_str().map(ToOwned::to_owned);
-                        if !reqs.iter().any(|x| x.uid == req_uid) {
-                            reqs.push(PendingReq {
-                                uid: req_uid.to_owned(),
-                                equals,
-                                suggests,
-                                dependee_uid: uid.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut pass_changed = false;
-        if let Some(req_err) = &first_fetch_err
-            && !any_fetch_succeeded
-            && reqs.is_empty()
-        {
-            return Err(anyhow::anyhow!("{req_err:#}"));
-        }
-
-        let req_uids: HashSet<String> = reqs.iter().map(|r| r.uid.clone()).collect();
-        let before_len = arr.len();
-        arr.retain(|c| {
-            c["dependencyOnly"].as_bool() != Some(true)
-                || c["uid"].as_str().is_some_and(|u| req_uids.contains(u))
-        });
-        if arr.len() != before_len {
-            pass_changed = true;
-        }
-
-        for req in reqs {
-            if let Some(existing) = arr.iter_mut().find(|c| c["uid"].as_str() == Some(req.uid.as_str())) {
-                if let Some(eq) = req.equals
-                    && existing["dependencyOnly"].as_bool() == Some(true)
-                    && existing["version"].as_str() != Some(eq.as_str())
-                {
-                    existing["version"] = json!(eq);
-                    existing["cachedVersion"] = json!(eq);
-                    pass_changed = true;
-                }
-                continue;
-            }
-            let chosen_ver = req
-                .equals
-                .filter(|v| !v.is_empty())
-                .or_else(|| req.suggests.filter(|v| !v.is_empty()))
-                .or_else(|| match req.uid.as_str() {
-                    "net.fabricmc.intermediary" | "org.quiltmc.hashed" if !mc_version.is_empty() => {
-                        Some(mc_version.clone())
-                    }
-                    "org.lwjgl3" => Some("3.1.2".to_owned()),
-                    "org.lwjgl" => Some("2.9.1".to_owned()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            if chosen_ver.is_empty() {
-                continue;
-            }
-            let insert_idx = arr
-                .iter()
-                .position(|c| c["uid"].as_str() == Some(req.dependee_uid.as_str()))
-                .unwrap_or(arr.len());
-            arr.insert(
-                insert_idx,
-                json!({
-                    "uid": req.uid,
-                    "version": chosen_ver,
-                    "cachedName": friendly_component_name(&req.uid),
-                    "cachedVersion": chosen_ver,
-                    "dependencyOnly": true
-                }),
-            );
-            pass_changed = true;
-        }
-
-        if !pass_changed {
-            break;
-        }
-    }
-
-    if pack == original {
-        return Ok(false);
-    }
-    // Metadata lookups may finish after someone has edited the profile.
-    if read_pack_json(instance_dir)? != original {
-        return Ok(false);
-    }
-    write_pack_json(instance_dir, &pack)?;
-    Ok(true)
-}
-
 fn read_patch_value(path: &Path) -> Option<Value> {
     if !is_file(path) {
         return None;
@@ -479,23 +236,38 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
     let patches_dir = instance.path.join("patches");
 
     let mut mc_version = String::new();
-    let mut active_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut active_versions = BTreeMap::new();
+    let mut patches = BTreeMap::new();
+    let mut graph_metadata = BTreeMap::new();
+    let mut duplicate_uids = HashSet::new();
     let mut enabled_loaders = Vec::new();
 
     for entry in arr {
         let uid = entry["uid"].as_str().unwrap_or_default();
-        let ver = entry["version"]
-            .as_str()
-            .or_else(|| entry["cachedVersion"].as_str())
-            .unwrap_or_default();
+        let patch = read_component_patch(&patches_dir, uid);
+        graph_metadata.insert(uid, DependencyMetadata::from_entry(entry, patch.as_ref()));
         let enabled = entry["disabled"].as_bool() != Some(true);
         if enabled && !uid.is_empty() {
-            active_versions.insert(uid.to_owned(), ver.to_owned());
+            let version = component_version(entry, patch.as_ref());
+            if active_versions.insert(uid, (version.to_owned(), patch.is_some())).is_some() {
+                duplicate_uids.insert(uid);
+            }
             if ALL_LOADER_UIDS.contains(&uid) {
                 enabled_loaders.push(uid);
             }
             if uid == "net.minecraft" {
-                mc_version = ver.to_owned();
+                mc_version = version.to_owned();
+            }
+        }
+        patches.insert(uid, patch);
+    }
+    let active_graph = active_versions.keys().map(|&uid| (uid, graph_metadata[uid].requires.as_slice())).collect();
+    let cycles = blocked_by_cycle(&active_graph);
+    let mut exact_versions = BTreeMap::<&str, HashSet<&str>>::new();
+    for uid in active_versions.keys() {
+        for req in &graph_metadata[uid].requires {
+            if let Some(version) = req.exact() {
+                exact_versions.entry(&req.uid).or_default().insert(version);
             }
         }
     }
@@ -512,17 +284,12 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
             continue;
         }
         let patch_candidate = component_patch_path(&patches_dir, &uid);
-        let patch_value = patch_candidate.as_deref().and_then(read_patch_value);
+        let patch_value = patches[uid.as_str()].as_ref();
+        let patch_exists = patch_candidate.as_ref().is_some_and(|path| path.exists());
         let patch_path = patch_candidate.filter(|_| patch_value.is_some());
         let is_custom = patch_path.is_some();
 
-        let version = patch_value
-            .as_ref()
-            .and_then(|v| v["version"].as_str())
-            .or_else(|| entry["version"].as_str())
-            .or_else(|| entry["cachedVersion"].as_str())
-            .unwrap_or_default()
-            .to_owned();
+        let version = component_version(entry, patch_value).to_owned();
         let name = patch_value
             .as_ref()
             .and_then(|v| v["name"].as_str())
@@ -545,28 +312,32 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
             .unwrap_or_default()
             .to_owned();
 
-        let mut requires = Vec::new();
-        let req_src = patch_value
-            .as_ref()
-            .and_then(|v| v["requires"].as_array())
-            .or_else(|| entry["cachedRequires"].as_array());
-        if let Some(req_arr) = req_src {
-            for r in req_arr {
-                if let Some(req_uid) = r["uid"].as_str() {
-                    let eq = r["equals"]
-                        .as_str()
-                        .filter(|version| !version.is_empty())
-                        .or_else(|| r["suggests"].as_str())
-                        .map(ToOwned::to_owned);
-                    requires.push((req_uid.to_owned(), eq));
-                }
-            }
-        }
+        let dependencies = &graph_metadata[uid.as_str()];
+        let requires = dependencies.requires.iter().map(|req| {
+            (req.uid.clone(), req.exact().or(req.suggestion()).map(ToOwned::to_owned))
+        }).collect();
 
         let mut problems = Vec::new();
         let mut severity = ComponentSeverity::Good;
 
         if enabled {
+            if duplicate_uids.contains(uid.as_str()) {
+                severity = ComponentSeverity::Bad;
+                problems.push("Multiple copies of this component are enabled.".into());
+            }
+            if let Some(patch) = patch_value {
+                let (errors, warnings) = patch_problems(&uid, patch);
+                if !errors.is_empty() {
+                    severity = ComponentSeverity::Bad;
+                } else if !warnings.is_empty() {
+                    severity = severity.max(ComponentSeverity::Yellow);
+                }
+                problems.extend(errors);
+                problems.extend(warnings);
+            } else if patch_exists {
+                severity = ComponentSeverity::Bad;
+                problems.push(format!("Could not read component patch patches/{uid}.json."));
+            }
             if is_local_jarmod && !is_custom {
                 severity = ComponentSeverity::Bad;
                 problems.push(format!("Missing jar mod patch file patches/{uid}.json."));
@@ -579,24 +350,39 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
                 severity = ComponentSeverity::Bad;
                 problems.push("Conflicting mod loaders are enabled.".into());
             }
-            for (req_uid, req_eq) in &requires {
-                match active_versions.get(req_uid) {
+            if cycles.contains(uid.as_str()) {
+                severity = ComponentSeverity::Bad;
+                problems.push("A dependency cycle prevents resolution of this component.".into());
+            }
+            for req in &dependencies.requires {
+                let name = friendly_component_name(&req.uid);
+                if req.exact().is_some() && exact_versions.get(req.uid.as_str()).is_some_and(|versions| versions.len() > 1) {
+                    severity = ComponentSeverity::Bad;
+                    problems.push(format!("Enabled components require conflicting versions of {name}."));
+                }
+                match active_versions.get(req.uid.as_str()) {
                     None => {
                         severity = ComponentSeverity::Bad;
                         problems.push(format!(
                             "Requires component {} which is missing or disabled.",
-                            friendly_component_name(req_uid)
+                            name
                         ));
                     }
-                    Some(actual_ver) if req_eq.as_deref().is_some_and(|e| e != actual_ver) => {
-                        severity = ComponentSeverity::Yellow;
-                        problems.push(format!(
-                            "Expects {} {}, found {actual_ver}.",
-                            friendly_component_name(req_uid),
-                            req_eq.as_deref().unwrap_or_default()
-                        ));
+                    Some((actual, _)) => {
+                        if let Some(required) = req.exact().filter(|required| *required != actual) {
+                            severity = ComponentSeverity::Bad;
+                            problems.push(format!("Requires {name} {required}, found {actual}."));
+                        } else if let Some(suggested) = req.suggestion().filter(|suggested| *suggested != actual) {
+                            severity = severity.max(ComponentSeverity::Yellow);
+                            problems.push(format!("Suggests {name} {suggested}, found {actual}."));
+                        }
                     }
-                    _ => {}
+                }
+            }
+            for conflict in &dependencies.conflicts {
+                if active_versions.get(conflict.uid.as_str()).is_some_and(|(_, custom)| !custom) {
+                    severity = severity.max(ComponentSeverity::Yellow);
+                    problems.push(format!("{} and {} are known to conflict.", name, friendly_component_name(&conflict.uid)));
                 }
             }
             if uid == "net.fabricmc.intermediary" && !mc_version.is_empty() && version != mc_version {
@@ -628,7 +414,43 @@ pub fn load_instance_components(instance: &Instance) -> Result<Vec<ProfileCompon
             is_local_agent,
         });
     }
+    propagate_dependency_problems(&mut result);
     Ok(result)
+}
+
+fn propagate_dependency_problems(components: &mut [ProfileComponent]) {
+    let indexes: BTreeMap<_, _> = components.iter().enumerate()
+        .filter(|(_, component)| component.enabled)
+        .map(|(index, component)| (component.uid.clone(), index)).collect();
+    let mut dependents = vec![Vec::new(); components.len()];
+    for &index in indexes.values() {
+        for (uid, _) in &components[index].requires {
+            if let Some(&dependency) = indexes.get(uid) {
+                dependents[dependency].push(index);
+            }
+        }
+    }
+    let mut pending: Vec<_> = indexes.values().copied().filter(|&index| {
+        components[index].severity != ComponentSeverity::Good
+    }).collect();
+    while let Some(index) = pending.pop() {
+        for &owner in &dependents[index] {
+            if components[owner].severity < components[index].severity {
+                components[owner].severity = components[index].severity;
+                pending.push(owner);
+            }
+        }
+    }
+    for (index, owners) in dependents.into_iter().enumerate() {
+        if components[index].severity != ComponentSeverity::Good {
+            let message = format!("Dependency {} has reported issues.", components[index].name);
+            for owner in owners {
+                if owner != index && !components[owner].problems.contains(&message) {
+                    components[owner].problems.push(message.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Strips the Windows verbatim (`\\?\` / `\\?\UNC\`) prefix after canonicalization
@@ -657,6 +479,76 @@ pub(crate) struct ComponentPatchOverrides {
     pub compatible_java_majors: Vec<u32>,
     pub compatible_java_name: Option<String>,
     pub libraries: Vec<Value>,
+    pub maven_files: Vec<Value>,
+    pub mods: Vec<Value>,
+    pub minecraft_version: Option<String>,
+    pub minecraft_type: Option<String>,
+    pub assets: Option<Value>,
+    pub warnings: Vec<String>,
+    pub main_jar: Option<PatchJar>,
+    pub jar_mods: Vec<PatchJar>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PatchJar {
+    Local(PathBuf),
+    Library { definition: Value, local_root: PathBuf },
+}
+
+fn patch_problems(uid: &str, patch: &Value) -> (Vec<String>, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    if !patch.is_object() {
+        errors.push(format!("Component {uid} must be a JSON object."));
+        return (errors, warnings);
+    }
+    if let Some(version) = patch.get("formatVersion")
+        && !matches!(version.as_i64(), Some(0 | 1))
+    {
+        errors.push(format!("Component {uid} has an unsupported formatVersion."));
+    }
+    if let Some(identity) = patch.get("uid").or_else(|| patch.get("fileId"))
+        && identity.as_str() != Some(uid)
+    {
+        errors.push(format!("Component {uid} does not match the UID in its patch file."));
+    }
+    if let Some(version) = patch.get("minimumLauncherVersion") {
+        match version.as_i64() {
+            Some(version) if version > 18 => warnings.push(format!(
+                "Component {uid} requires launcher format {version}. This launcher supports format 18."
+            )),
+            Some(_) => {}
+            None => errors.push(format!("Component {uid} has an invalid minimumLauncherVersion.")),
+        }
+    }
+    for key in ["tweakers", "-libraries", "-tweakers", "-minecraftArguments", "+minecraftArguments"] {
+        if patch.get(key).is_some() {
+            errors.push(format!("Component {uid} uses the unsupported field {key}."));
+        }
+    }
+    if patch.get("libraries").is_some() && patch.get("+libraries").is_some() {
+        warnings.push(format!("Component {uid} uses both libraries and +libraries."));
+    }
+    for key in ["libraries", "+libraries", "mavenFiles", "mods", "+mods", "jarMods", "+jarMods", "+agents", "agents"] {
+        if let Some(value) = patch.get(key)
+            && !value.as_array().is_some_and(|entries| entries.iter().all(Value::is_object))
+        {
+            errors.push(format!("Component {uid} requires an array of objects for {key}."));
+        }
+    }
+    for key in ["+tweakers", "+traits", "+jvmArgs"] {
+        if let Some(value) = patch.get(key)
+            && !value.as_array().is_some_and(|entries| entries.iter().all(Value::is_string))
+        {
+            errors.push(format!("Component {uid} requires an array of strings for {key}."));
+        }
+    }
+    if let Some(main_jar) = patch.get("mainJar")
+        && !main_jar.is_object()
+    {
+        errors.push(format!("Component {uid} requires an object for mainJar."));
+    }
+    (errors, warnings)
 }
 
 /// Collects enabled component overrides from `patches/<uid>.json` in component order.
@@ -677,8 +569,23 @@ pub(crate) fn resolve_component_patch_overrides(
             continue;
         };
         let Some(patch) = read_component_patch(&patches_dir, uid) else {
+            ensure!(!super::is_local_jar_mod(uid), "Read jar mod component {uid}: the patch file is missing or invalid");
+            if let Some(path) = component_patch_path(&patches_dir, uid)
+                && path.exists()
+            {
+                anyhow::bail!("Read component patch at {}", path.display());
+            }
             continue;
         };
+        let (errors, warnings) = patch_problems(uid, &patch);
+        ensure!(errors.is_empty(), "{}", errors.join("\n"));
+        out.warnings.extend(warnings);
+        collect_component_jars(instance, uid, &patch, &mut out)?;
+        if uid == "net.minecraft" {
+            out.minecraft_version = patch["version"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
+            out.minecraft_type = patch["type"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
+            out.assets = patch.get("assetIndex").cloned();
+        }
         if let Some(main_class) = patch["mainClass"].as_str().filter(|s| !s.trim().is_empty()) {
             out.main_class = Some(main_class.trim().to_owned());
         }
@@ -734,19 +641,89 @@ pub(crate) fn resolve_component_patch_overrides(
                 out.libraries.extend(libs.iter().cloned());
             }
         }
+        if let Some(files) = patch["mavenFiles"].as_array() {
+            out.maven_files.extend(files.iter().cloned());
+        }
+        for key in ["mods", "+mods"] {
+            if let Some(mods) = patch[key].as_array() {
+                out.mods.extend(mods.iter().cloned());
+            }
+        }
     }
     Ok(out)
 }
 
-/// Resolves enabled agent `-javaagent:...` arguments and any custom `+jvmArgs` from component patches.
-pub fn patch_jvm_agent_args(instance: &Instance) -> Result<Vec<String>> {
+fn collect_component_jars(
+    instance: &Instance, uid: &str, patch: &Value, out: &mut ComponentPatchOverrides,
+) -> Result<()> {
+    let main = patch.get("mainJar");
+    let jars = patch.get("jarMods").and_then(Value::as_array);
+    let local_mods = instance.path.join("jarmods");
+    let legacy = patch["+jarMods"].as_array();
+    if super::is_local_jar_mod(uid) && legacy.is_none()
+        && main.into_iter().chain(jars.into_iter().flatten()).all(|jar| jar["MMC-hint"] == "local")
+    {
+        let resolved = super::resolve_jar_mods(&instance.path, &[uid.to_owned()])?;
+        if let Some(path) = resolved.main_jar {
+            out.main_jar = Some(PatchJar::Local(path));
+        }
+        out.jar_mods.extend(resolved.jar_mods.into_iter().map(PatchJar::Local));
+        return Ok(());
+    }
+    if let Some(main) = main {
+        let local_root = if super::is_local_jar_mod(uid) { local_mods.clone() } else { instance.path.join("libraries") };
+        out.main_jar = Some(PatchJar::Library { definition: main.clone(), local_root });
+    }
+    if let Some(jars) = jars {
+        for jar in jars {
+            if jar["MMC-hint"] == "local"
+                && let Some(name) = jar["MMC-filename"].as_str()
+                && is_instance_id(name)
+                && (name.ends_with(".disabled")
+                    || !is_file(&local_mods.join(name)) && is_file(&local_mods.join(format!("{name}.disabled"))))
+            {
+                continue;
+            }
+            out.jar_mods.push(PatchJar::Library { definition: jar.clone(), local_root: local_mods.clone() });
+        }
+    } else if let Some(legacy) = legacy {
+        for jar in legacy {
+            let name = jar["name"].as_str().filter(|name| is_instance_id(name))
+                .with_context(|| format!("Component {uid} has an invalid legacy jar mod filename"))?;
+            if name.ends_with(".disabled")
+                || !is_file(&local_mods.join(name)) && is_file(&local_mods.join(format!("{name}.disabled")))
+            {
+                continue;
+            }
+            out.jar_mods.push(PatchJar::Library {
+                definition: serde_json::json!({"MMC-hint": "local", "MMC-filename": name}),
+                local_root: local_mods.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct PatchJvmArguments {
+    pub(crate) extra: Vec<String>,
+    pub(crate) agents: Vec<PatchAgent>,
+}
+
+pub(crate) struct PatchAgent {
+    pub(crate) library: Value,
+    pub(crate) argument: Option<String>,
+    pub(crate) local_root: PathBuf,
+}
+
+pub(crate) fn patch_jvm_arguments(instance: &Instance) -> Result<PatchJvmArguments> {
     let pack = read_pack_json(&instance.path)?;
     let Some(arr) = pack["components"].as_array() else {
-        return Ok(Vec::new());
+        return Ok(PatchJvmArguments::default());
     };
     let patches_dir = instance.path.join("patches");
     let agents_dir = instance.path.join("agents");
-    let mut args = Vec::new();
+    let mut args = PatchJvmArguments::default();
     for entry in arr {
         if entry["disabled"].as_bool() == Some(true) {
             continue;
@@ -765,25 +742,23 @@ pub fn patch_jvm_agent_args(instance: &Instance) -> Result<Vec<String>> {
             if let Some(agent_list) = patch.get(key).and_then(Value::as_array) {
                 for agent in agent_list {
                     let lib = agent.get("library").unwrap_or(agent);
+                    let mut library = lib.clone();
                     let filename = lib["MMC-filename"]
                         .as_str()
                         .or_else(|| lib["filename"].as_str());
-                    if let Some(filename) = filename
-                        && is_instance_id(filename)
-                    {
-                        let agent_file = agents_dir.join(filename);
-                        if is_file(&agent_file) {
-                            let canonical = strip_windows_verbatim(
-                                agent_file.canonicalize().unwrap_or(agent_file),
-                            );
-                            let mut flag = format!("-javaagent:{}", canonical.display());
-                            if let Some(agent_arg) = agent["argument"].as_str().filter(|s| !s.is_empty()) {
-                                flag.push('=');
-                                flag.push_str(agent_arg);
-                            }
-                            args.push(flag);
+                    let in_agents_dir = is_local_agent_uid(uid)
+                        || filename.is_some_and(|name| is_instance_id(name) && is_file(&agents_dir.join(name)));
+                    let local_root = if in_agents_dir {
+                        if let Some(filename) = filename {
+                            library["MMC-filename"] = filename.into();
+                            library["MMC-hint"] = "local".into();
                         }
-                    }
+                        agents_dir.clone()
+                    } else {
+                        instance.path.join("libraries")
+                    };
+                    let argument = agent["argument"].as_str().filter(|arg| !arg.is_empty()).map(str::to_owned);
+                    args.agents.push(PatchAgent { library, argument, local_root });
                 }
             }
         }
@@ -792,7 +767,7 @@ pub fn patch_jvm_agent_args(instance: &Instance) -> Result<Vec<String>> {
                 if let Some(s) = arg.as_str()
                     && !s.is_empty()
                 {
-                    args.push(s.to_owned());
+                    args.extra.push(s.to_owned());
                 }
             }
         }
@@ -981,6 +956,7 @@ impl Store {
                     "cachedRequires",
                     "cachedConflicts",
                     "cachedVolatile",
+                    "cachedRecommendation",
                 ] {
                     obj.remove(field);
                 }
@@ -1033,6 +1009,7 @@ impl Store {
                 "cachedRequires",
                 "cachedConflicts",
                 "cachedVolatile",
+                "cachedRecommendation",
             ] {
                 entry.remove(field);
             }
@@ -1232,6 +1209,7 @@ impl Store {
 #[cfg(test)]
 mod component_tests {
     use super::*;
+    use super::dependencies::resolve_instance_dependencies_with_fetch;
     use std::io::Write;
     use tempfile::tempdir;
 
@@ -1393,10 +1371,10 @@ mod component_tests {
         f.write_all(b"PK\x03\x04agent")?;
 
         assert_eq!(store.add_java_agents(&instance, &[agent_jar])?, 1);
-        let args = patch_jvm_agent_args(&instance)?;
+        let args = patch_jvm_arguments(&instance)?.agents;
         assert_eq!(args.len(), 1);
-        assert!(args[0].starts_with("-javaagent:"));
-        assert!(args[0].contains(".jar"));
+        assert_eq!(args[0].local_root, instance.path.join("agents"));
+        assert!(args[0].local_root.join(args[0].library["MMC-filename"].as_str().unwrap()).is_file());
         Ok(())
     }
 
@@ -1437,9 +1415,12 @@ mod component_tests {
                 libraries: Vec::new(),
                 traits: if uid == "net.minecraft" { vec!["no-texturepacks".into()] } else { Vec::new() },
                 requires,
+                conflicts: Vec::new(),
+                volatile: false,
             })
         };
-        let comps = resolve_instance_dependencies_with_fetch(&instance.path, mock_fetch)?;
+        let recommend = |_: &str, _: &str| anyhow::bail!("Unexpected recommendation lookup");
+        let comps = resolve_instance_dependencies_with_fetch(&store, &instance, mock_fetch, recommend)?;
         assert!(comps);
         let pack = read_pack_json(&instance.path)?;
         let minecraft = pack["components"].as_array().unwrap().iter()
@@ -1462,8 +1443,7 @@ mod component_tests {
         );
         // Second pass with identical metadata should be a no-op
         assert!(!resolve_instance_dependencies_with_fetch(
-            &instance.path,
-            mock_fetch
+            &store, &instance, mock_fetch, recommend,
         )?);
         Ok(())
     }

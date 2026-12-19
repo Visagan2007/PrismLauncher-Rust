@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Prism Launcher (Rust)
+Comment=Manage and launch Minecraft instances
+Exec=prism-rust %U
+Icon=io.github.visagan2007.prismlauncherrust
+Terminal=false
+StartupNotify=true
+StartupWMClass=io.github.visagan2007.prismlauncherrust
+Categories=Game;AdventureGame;Simulation;
+Keywords=Minecraft;Modpacks;Launcher;
+MimeType=application/zip;application/x-modrinth-modpack+zip;x-scheme-handler/curseforge;x-scheme-handler/modrinth;x-scheme-handler/prismlauncher;x-scheme-handler/prism-rust;

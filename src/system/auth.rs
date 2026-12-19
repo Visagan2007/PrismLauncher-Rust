@@ -268,6 +268,49 @@ pub(crate) fn load_account_store(root: &Path) -> Result<AccountStore> {
     }
 }
 
+/// Rewrite a copied account store using the current schema. The source profile is
+/// never opened for writing, and unsupported stores are retained for recovery.
+pub(crate) fn migrate_copied_accounts(
+    root: &Path,
+    preferred_active: &str,
+    map_path: impl Fn(&str) -> String,
+) -> Result<(Vec<String>, Option<String>, bool)> {
+    if !root.join(ACCOUNTS_FILE).is_file() {
+        return Ok((Vec::new(), None, false));
+    }
+    let original: serde_json::Value = match fs::read(root.join(ACCOUNTS_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(error) => return Err(error.into()),
+    };
+    let count = original.as_array().or_else(|| original.get("accounts").and_then(|value| value.as_array())).map(Vec::len);
+    let mut store = match read_accounts(root) {
+        Ok(store) => store,
+        Err(error) => {
+            log::warn!("The migrated account file needs recovery: {error:#}");
+            fs::rename(root.join(ACCOUNTS_FILE), root.join("accounts-old.json"))?;
+            return Ok((Vec::new(), None, true));
+        }
+    };
+    let incomplete = count.is_some_and(|count| count > store.entries.len());
+    if incomplete {
+        fs::copy(root.join(ACCOUNTS_FILE), root.join("accounts-old.json"))?;
+    }
+    for account in &mut store.entries {
+        if let Some(skin) = &mut account.skin
+            && let Some(path) = &mut skin.path {
+            *path = map_path(path);
+        }
+        for cape in &mut account.capes {
+            cape.path = map_path(&cape.path);
+        }
+    }
+    let active = store.active.or_else(|| store.entries.iter()
+        .find(|account| account.matches_key(preferred_active))
+        .map(|account| account.account_key().to_owned()));
+    write_accounts(root, &store.entries, active.as_deref())?;
+    Ok((store.entries.iter().map(|account| account.account_key().to_owned()).collect(), active, incomplete))
+}
+
 pub(crate) fn save_account_selection(root: &Path, active: &str, order: &[String]) -> Result<()> {
     let _lock = lock_accounts(root)?;
     let mut store = read_accounts_for_update(root)?;

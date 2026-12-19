@@ -1,0 +1,63 @@
+.TH PRISM-RUST 1
+.SH NAME
+prism-rust \- manage and launch Minecraft instances
+.SH SYNOPSIS
+.B prism-rust
+.RI [ OPTIONS ]
+.RI [ PATH_OR_URL ...]
+.SH DESCRIPTION
+Prism Launcher (Rust) is an independent Minecraft instance manager.
+It keeps the files, mods, worlds, and settings of each instance in separate directories.
+.SH OPTIONS
+.TP
+.BR "-d, --dir " DIRECTORY
+Use the specified launcher data directory.
+.TP
+.BR "-l, --launch " INSTANCE_ID
+Launch an existing instance.
+.TP
+.BR "-s, --server " ADDRESS
+Join a server after launch.
+.TP
+.BR "-w, --world " WORLD
+Open a world after launch when Minecraft supports Quick Play.
+.TP
+.BR "-a, --profile " PLAYER
+Select a saved account by player name.
+.TP
+.BR "-o, --offline " PLAYER
+Request an offline launch.
+.TP
+.B --show-window
+Show the main launcher window.
+.TP
+.BR "--show " INSTANCE_ID
+Open the specified instance editor.
+.TP
+.B --alive
+Write live.check after startup.
+.TP
+.BR "-I, --import " PATH_OR_URL
+Import an archive or supported modpack link. This option may be repeated.
+.TP
+.B --list-versions
+List Minecraft versions.
+.TP
+.BR "-v, --version"
+Print the launcher version.
+.TP
+.BR "-h, --help"
+Print usage information.
+.SH FILES
+.I $XDG_DATA_HOME/PrismRust
+is the default data directory on Linux, or
+.I ~/.local/share/PrismRust
+if XDG_DATA_HOME is unset. Portable installations use the directory with
+.I portable.txt
+or a sibling UserData directory.
+.SH ENVIRONMENT
+.TP
+.B PRISM_RUST_DIR
+Override the default launcher data directory.
+.SH HOMEPAGE
+https://github.com/Visagan2007/PrismLauncher-Rust

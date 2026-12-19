@@ -581,7 +581,7 @@ pub(crate) fn parse_retry_after(raw: &str) -> Option<u64> {
     parse_retry_after_at(raw, Utc::now().fixed_offset())
 }
 
-fn parse_http_date_utc(raw: &str) -> Option<DateTime<FixedOffset>> {
+pub(crate) fn parse_http_date_utc(raw: &str) -> Option<DateTime<FixedOffset>> {
     const FORMATS: [&str; 4] = [
         "%a, %d %b %Y %H:%M:%S GMT",
         "%A, %d-%b-%y %H:%M:%S GMT",

@@ -39,7 +39,7 @@ impl Store {
             "The Modrinth pack contains files that require approval"
         );
         let _lock = self.lock()?;
-        let source = self.checked_instance(instance)?;
+        let (scoped, source) = self.for_instance_update(instance)?;
         let group = self.read_groups()?.group_for(&instance.id);
         let original = load_instance(instance.id.clone(), source.clone(), group)?;
         let config = read_config(&source)?;
@@ -63,7 +63,7 @@ impl Store {
         let paths = download_paths(&pack.downloads, options.enabled_optional)?;
 
         let initial = snapshot_directory(&source, options.cancelled, progress)?;
-        let replacement = self.stage()?;
+        let replacement = scoped.stage()?;
         copy_directory(&source, replacement.path())?;
         check_cancelled_with_progress(options.cancelled, progress)?;
         let game_name = original
@@ -79,7 +79,7 @@ impl Store {
             None => (BTreeSet::new(), BTreeMap::new()),
         };
 
-        let overlay = self.stage()?;
+        let overlay = scoped.stage()?;
         let overlay_game = overlay.path().join("minecraft");
         fs::create_dir(&overlay_game)?;
         let mut inventories = Vec::new();
@@ -143,7 +143,7 @@ impl Store {
 
         if !pending_downloads.is_empty() {
             if let Some(prog) = progress {
-                let download_stage = self.stage()?;
+                let download_stage = scoped.stage()?;
                 let staged = download_mrpack_items_concurrently(
                     download_stage.path(),
                     &pending_downloads,
@@ -240,9 +240,11 @@ impl Store {
             "The instance changed during the Modrinth update. Try again."
         );
         check_cancelled_with_progress(options.cancelled, progress)?;
-        self.replace_mrpack_instance(replacement.path(), &source)?;
+        ensure!(self.checked_instance(instance)?.canonicalize()? == source, "The instance directory changed during the update");
+        scoped.replace_mrpack_instance(replacement.path(), &source)?;
         Ok(Instance {
-            path: source,
+            path: instance.path.clone(),
+            instance_roots: instance.instance_roots.clone(),
             ..updated
         })
     }
@@ -469,9 +471,12 @@ mod tests {
     #[test]
     fn updates_in_place_and_preserves_saves_settings_and_untracked_content() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let store = Store::new(root.path().to_owned())?;
+        let extra = root.path().join("Extra");
+        fs::create_dir(&extra)?;
+        let data = root.path().join("Launcher");
+        let store = Store::with_instance_dirs(data.clone(), data.join("instances"), &[extra.to_string_lossy().into_owned()])?;
         let previous = manifest("preview", "1.20.1", json!([]));
-        let original = store.install_mrpack(
+        let original = store.for_location(&extra)?.install_mrpack(
             pack(
                 &previous,
                 &[
@@ -538,6 +543,8 @@ mod tests {
             update_options(),
         )?;
         assert_eq!(updated.id, original.id);
+        assert_eq!(updated.path, original.path);
+        assert_eq!(updated.path.parent(), Some(extra.canonicalize()?.as_path()));
         assert_eq!(updated.group, original.group);
         assert_eq!(updated.icon, original.icon);
         assert_eq!(updated.name, original.name);

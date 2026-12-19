@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::path::PathBuf;
 
 use eframe::egui::{
@@ -132,10 +133,10 @@ impl IconPicker {
         let height = max_height.min(ui.available_height());
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("icon-picker-category")
-                .selected_text(self.category.label())
+                .selected_text(tr(self.category.label()))
                 .width(104.0)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.category, Category::All, "All");
+                    ui.selectable_value(&mut self.category, Category::All, tr("All"));
                     ui.separator();
                     for category in [
                         Category::Modern,
@@ -143,21 +144,21 @@ impl IconPicker {
                         Category::Modpacks,
                         Category::Custom,
                     ] {
-                        ui.selectable_value(&mut self.category, category, category.label());
+                        ui.selectable_value(&mut self.category, category, tr(category.label()));
                     }
                 })
                 .response
                 .widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, true, "Icon category"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !self.search.is_empty()
-                    && ui.small_button("×").on_hover_text("Clear search").clicked()
+                    && ui.small_button("×").on_hover_text(tr("Clear search")).clicked()
                 {
                     self.search.clear();
                 }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search)
                         .desired_width(200.0)
-                        .hint_text("Search Icons..."),
+                        .hint_text(tr("Search Icons...")),
                 );
             });
         });
@@ -300,23 +301,23 @@ impl IconPicker {
         }
 
         ui.horizontal(|ui| {
-            if ui.button("Add Icon").clicked() {
+            if ui.button(tr("Add Icon")).clicked() {
                 action = Some(IconPickerAction::Add);
             }
             if ui
-                .add_enabled(removable, egui::Button::new("Remove Icon"))
+                .add_enabled(removable, egui::Button::new(tr("Remove Icon")))
                 .clicked()
             {
                 action = Some(IconPickerAction::Remove);
             }
-            if ui.button("Open Folder").clicked() {
+            if ui.button(tr("Open Folder")).clicked() {
                 action = Some(IconPickerAction::OpenFolder);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr("Cancel")).clicked() {
                     action = Some(IconPickerAction::Cancel);
                 }
-                if ui.button("OK").clicked() {
+                if ui.button(tr("OK")).clicked() {
                     action = Some(IconPickerAction::Accept);
                 }
             });

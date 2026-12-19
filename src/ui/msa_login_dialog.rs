@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -283,7 +284,7 @@ impl MsaLoginDialog {
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .add(egui::Button::new("Cancel").min_size(vec2(78.0, 26.0)))
+                .add(egui::Button::new(tr("Cancel")).min_size(vec2(78.0, 26.0)))
                 .clicked()
             {
                 self.cancel();
@@ -315,7 +316,7 @@ impl MsaLoginDialog {
                             let accent = ui.visuals().selection.bg_fill;
                             let fg = contrast_text_on(accent);
                             let btn = egui::Button::new(
-                                RichText::new("Sign in with Microsoft")
+                                RichText::new(tr("Sign in with Microsoft"))
                                     .size(14.0)
                                     .strong()
                                     .color(fg),
@@ -330,10 +331,10 @@ impl MsaLoginDialog {
                             ui.add_space(4.0);
                             if *copied_backup {
                                 ui.label(
-                                    RichText::new("Opened browser and copied link.").small().weak(),
+                                    RichText::new(tr("Opened browser and copied link.")).small().weak(),
                                 );
                             } else if ui
-                                .small_button("Copy sign-in link")
+                                .small_button(tr("Copy sign-in link"))
                                 .on_hover_text(url.as_str())
                                 .clicked()
                             {
@@ -501,12 +502,12 @@ fn render_centered_code_row(ui: &mut Ui, user_code: &str, copied: &mut bool) {
                 .strong(),
         );
         ui.add_space(4.0);
-        if ui.button("Copy").clicked() {
+        if ui.button(tr("Copy")).clicked() {
             ui.ctx().copy_text(user_code.to_owned());
             *copied = true;
         }
         if *copied {
-            ui.label(RichText::new("Copied").small().weak());
+            ui.label(RichText::new(tr("Copied")).small().weak());
         }
     });
 }

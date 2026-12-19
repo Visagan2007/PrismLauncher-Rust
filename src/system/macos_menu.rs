@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, ensure};
 use eframe::egui::{Context, ViewportCommand, ViewportId};
 use muda::accelerator::{Accelerator, CMD_OR_CTRL, Code};
-use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::process::Command;
@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 
 pub struct NativeMenu {
     _menu: Menu,
+    labels: Vec<(MenuItemKind, String)>,
     events: Receiver<String>,
     launch: Submenu,
     launch_demo: MenuItem,
@@ -18,6 +19,7 @@ pub struct NativeMenu {
     kill: MenuItem,
     delete: MenuItem,
     check_update: MenuItem,
+    choose_version: MenuItem,
     support_links: [MenuItem; 4],
     templates: MenuItem,
     toolbar_items: [CheckMenuItem; 4],
@@ -30,6 +32,21 @@ pub struct NativeMenu {
 struct NativeChoices {
     menu: Submenu,
     items: RefCell<Vec<(String, String, CheckMenuItem)>>,
+}
+
+fn collect_labels(items: Vec<MenuItemKind>, labels: &mut Vec<(MenuItemKind, String)>) {
+    for item in items {
+        let text = match &item {
+            MenuItemKind::MenuItem(item) => item.text(),
+            MenuItemKind::Check(item) => item.text(),
+            MenuItemKind::Submenu(item) => {
+                collect_labels(item.items(), labels);
+                item.text()
+            }
+            _ => continue,
+        };
+        labels.push((item, text));
+    }
 }
 
 impl NativeChoices {
@@ -215,6 +232,7 @@ impl NativeMenu {
             ],
         )?;
         let check_update = action("check-launcher-update", "Check for Updates…", true, None);
+        let choose_version = action("choose-launcher-version", "Choose Launcher Version…", true, None);
         let support_links = [
             action(
                 "report-bug",
@@ -233,6 +251,7 @@ impl NativeMenu {
                 &action("add-to-path", "Add to PATH", true, None),
                 &PredefinedMenuItem::separator(),
                 &check_update,
+                &choose_version,
                 &action("clear-metadata", "Clear Metadata Cache", true, None),
                 &support_links[0],
                 &action("view-launcher-log", "View Log", true, None),
@@ -246,6 +265,8 @@ impl NativeMenu {
             ],
         )?;
         let menu = Menu::with_items(&[&app, &file, &edit_menu, &view, &folders, &accounts, &help])?;
+        let mut labels = Vec::new();
+        collect_labels(menu.items(), &mut labels);
 
         let (sender, events) = mpsc::channel();
         let ctx = ctx.clone();
@@ -267,6 +288,7 @@ impl NativeMenu {
         help.set_as_help_menu_for_nsapp();
         Ok(Self {
             _menu: menu,
+            labels,
             events,
             launch,
             launch_demo,
@@ -276,6 +298,7 @@ impl NativeMenu {
             kill,
             delete,
             check_update,
+            choose_version,
             support_links,
             templates,
             themes: NativeChoices::new(themes),
@@ -290,9 +313,24 @@ impl NativeMenu {
         self.events.try_iter().collect()
     }
 
+    pub(crate) fn sync_language(&self, translate: impl Fn(&str) -> String) {
+        for (item, source) in &self.labels {
+            let text = translate(source);
+            match item {
+                MenuItemKind::MenuItem(item) if item.text() != text => item.set_text(text.replace('&', "&&")),
+                MenuItemKind::Check(item) if item.text() != text => item.set_text(text.replace('&', "&&")),
+                MenuItemKind::Submenu(item) if item.text() != text => item.set_text(text.replace('&', "&&")),
+                _ => {}
+            }
+        }
+    }
+
     pub fn set_update_check_enabled(&self, enabled: bool) {
         if self.check_update.is_enabled() != enabled {
             self.check_update.set_enabled(enabled);
+        }
+        if self.choose_version.is_enabled() != enabled {
+            self.choose_version.set_enabled(enabled);
         }
     }
 

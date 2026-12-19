@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use crate::java_detector::{
     JavaProbeFailure, JavaProbeResult, JavaRuntime, probe_java_runtime_with_cancellation,
 };
@@ -61,9 +62,6 @@ impl WizardPage {
         matches!(self, Self::Language | Self::Java)
     }
 
-    fn compact(self) -> bool {
-        matches!(self, Self::AutoJava | Self::Paste)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -249,8 +247,7 @@ pub(super) struct SetupWizardState {
     initial_preferences: Preferences,
     hostname: String,
     downloader_enabled: bool,
-    viewport_page: Option<WizardPage>,
-    language_refreshed: bool,
+    viewport_size: Option<[f32; 2]>,
     enable_automatic_java: bool,
     keep_legacy_paste: bool,
     original_legacy_paste: String,
@@ -283,8 +280,7 @@ impl SetupWizardState {
             initial_preferences: prefs.clone(),
             hostname: String::new(),
             downloader_enabled,
-            viewport_page: None,
-            language_refreshed: false,
+            viewport_size: None,
             enable_automatic_java: true,
             keep_legacy_paste: false,
             original_legacy_paste: prefs.legacy_pastebin_url.trim().to_owned(),
@@ -435,7 +431,7 @@ impl Launcher {
         let hostname = current_hostname();
         let appearance_is_valid = self.theme_registry.canonical_id(&self.preferences.theme_name).is_some()
             && self.artwork.icon_registry.canonical_id(&self.preferences.icon_theme).is_some();
-        let trigger = evaluate_setup_wizard(
+        let mut trigger = evaluate_setup_wizard(
             &self.preferences,
             &hostname,
             supports_managed_java_downloader(),
@@ -445,6 +441,7 @@ impl Launcher {
             appearance_is_valid,
             is_resolvable_java_path,
         );
+        trigger.language |= self.localization.take_initial_selection_required();
         let Some(mut wizard) = SetupWizardState::from_trigger(trigger, &self.preferences) else {
             return;
         };
@@ -547,21 +544,23 @@ impl Launcher {
             return WizardOutcome::Dismissed;
         };
         let page = wizard.current_page();
-        if wizard.viewport_page.is_none() {
+        if wizard.viewport_size.is_none() {
             self.apply_wizard_appearance_defaults(ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(WIZARD_TITLE.into()));
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         }
-        if wizard.viewport_page.is_none_or(|previous| previous.compact() != page.compact()) {
-            let (size, min_size) = if page.compact() {
-                (MIGRATION_SIZE, MIGRATION_MIN_SIZE)
-            } else {
-                (WIZARD_SIZE, WIZARD_MIN_SIZE)
-            };
+        let (size, min_size) = match page {
+            WizardPage::AutoJava | WizardPage::Paste => (MIGRATION_SIZE, MIGRATION_MIN_SIZE),
+            WizardPage::Java if wizard.java.autodownload => ([620.0, 340.0], [300.0, 300.0]),
+            WizardPage::Appearance => ([620.0, 400.0], [300.0, 340.0]),
+            WizardPage::Account => ([620.0, 420.0], [300.0, 340.0]),
+            _ => (WIZARD_SIZE, WIZARD_MIN_SIZE),
+        };
+        if wizard.viewport_size != Some(size) {
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(min_size)));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(size)));
         }
-        wizard.viewport_page = Some(page);
+        wizard.viewport_size = Some(size);
 
         let enabled = wizard.modal.is_none()
             && self.error.is_none()
@@ -570,7 +569,7 @@ impl Launcher {
         let adding_offline = page == WizardPage::Account && wizard.account.open;
         let can_advance = !adding_offline || wizard.account.valid_name();
         let mut action = WizardAction::None;
-        egui::TopBottomPanel::bottom("setup_wizard_footer")
+        egui::TopBottomPanel::bottom(egui::Id::new(("setup_wizard_footer", page.title())))
             .exact_height(42.0)
             .frame(Frame::new().fill(ctx.style().visuals.panel_fill))
             .show(ctx, |ui| {
@@ -583,7 +582,7 @@ impl Launcher {
                     .inner_margin(Margin::symmetric(14, 7))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let button = |text| egui::Button::new(text).min_size(vec2(78.0, 24.0));
+                            let button = |text| egui::Button::new(tr(text)).min_size(vec2(78.0, 24.0));
                             if page.wants_refresh_button() && ui.add(button("Refresh")).clicked() {
                                 action = WizardAction::Refresh;
                             }
@@ -623,9 +622,14 @@ impl Launcher {
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.label(RichText::new(page.title()).size(15.5).strong());
+                        ui.label(RichText::new(tr(page.title())).size(15.5).strong());
                         ui.add_space(2.0);
-                        ui.label(RichText::new(page.subtitle()).size(12.5));
+                        let subtitle = if page == WizardPage::Language {
+                            localization::tr_args("Select the language to use in %1", &["Prism Launcher"])
+                        } else {
+                            tr(page.subtitle()).into_owned()
+                        };
+                        ui.label(RichText::new(subtitle).size(12.5));
                     });
                 ui.separator();
                 Frame::new()
@@ -637,45 +641,45 @@ impl Launcher {
                             .id_salt(("setup_wizard_body", page.title()))
                             .max_height(height)
                             .auto_shrink([false, false])
-                            .show(ui, |ui| match page {
-                                WizardPage::Language => {
-                                    let note_height =
-                                        if wizard.language_refreshed { 24.0 } else { 0.0 };
-                                    let width = ui.available_width();
-                                    let spacing = if width < 420.0 { 32.0 } else { 16.0 };
-                                    self.render_language_selector(
-                                        ui,
-                                        width,
-                                        height - note_height - spacing,
-                                    );
-                                    if wizard.language_refreshed {
-                                        ui.label("Language list is up to date.");
+                            .show(ui, |ui| {
+                                // Each page has different accessibility groups and controls.
+                                // Distinct widget IDs prevent reparenting old nodes when a page changes.
+                                ui.push_id(("setup_wizard_page", page.title()), |ui| match page {
+                                    WizardPage::Language => {
+                                        let width = ui.available_width();
+                                        let spacing = if width < 420.0 { 32.0 } else { 16.0 };
+                                        self.render_language_selector(
+                                            ui,
+                                            width,
+                                            height - spacing,
+                                            false,
+                                        );
                                     }
-                                }
-                                WizardPage::Java => {
-                                    self.render_wizard_java_page(ui, &mut wizard, height)
-                                }
-                                WizardPage::AutoJava => {
-                                    ui.radio_value(&mut wizard.enable_automatic_java, true, "Enable Auto-Download");
-                                    ui.radio_value(&mut wizard.enable_automatic_java, false, "Disable Auto-Download");
-                                }
-                                WizardPage::Paste => {
-                                    ui.radio_value(&mut wizard.keep_legacy_paste, false, "Use new default service");
-                                    ui.radio_value(&mut wizard.keep_legacy_paste, true, "Keep previous settings");
-                                }
-                                WizardPage::Appearance => {
-                                    self.render_theme_and_icon_selectors(ui);
-                                    self.render_wizard_appearance_preview(ui);
-                                }
-                                WizardPage::Account => {
-                                    if self.render_wizard_account(
-                                        ui,
-                                        &mut wizard.account,
-                                        &mut wizard.msa_client,
-                                    ) {
-                                        action = WizardAction::AddOffline;
+                                    WizardPage::Java => {
+                                        self.render_wizard_java_page(ui, &mut wizard, height)
                                     }
-                                }
+                                    WizardPage::AutoJava => {
+                                        ui.radio_value(&mut wizard.enable_automatic_java, true, tr("Enable Auto-Download"));
+                                        ui.radio_value(&mut wizard.enable_automatic_java, false, tr("Disable Auto-Download"));
+                                    }
+                                    WizardPage::Paste => {
+                                        ui.radio_value(&mut wizard.keep_legacy_paste, false, tr("Use new default service"));
+                                        ui.radio_value(&mut wizard.keep_legacy_paste, true, tr("Keep previous settings"));
+                                    }
+                                    WizardPage::Appearance => {
+                                        self.render_theme_and_icon_selectors(ui);
+                                        self.render_wizard_appearance_preview(ui);
+                                    }
+                                    WizardPage::Account => {
+                                        if self.render_wizard_account(
+                                            ui,
+                                            &mut wizard.account,
+                                            &mut wizard.msa_client,
+                                        ) {
+                                            action = WizardAction::AddOffline;
+                                        }
+                                    }
+                                });
                             });
                     });
             });
@@ -716,7 +720,7 @@ impl Launcher {
             }
             WizardAction::Refresh => {
                 match page {
-                    WizardPage::Language => wizard.language_refreshed = true,
+                    WizardPage::Language => self.localization.refresh(),
                     WizardPage::Java if !wizard.java.autodownload => self.start_java_discovery(ctx),
                     _ => {}
                 }
@@ -782,7 +786,7 @@ impl Launcher {
                                 ui.horizontal(|ui| {
                                     self.artwork.glyph(ui, "grass", 22.0);
                                     ui.label(
-                                        RichText::new("Example instance").color(selected_text),
+                                        RichText::new(tr("Example instance")).color(selected_text),
                                     );
                                 });
                             });
@@ -797,13 +801,13 @@ impl Launcher {
         draft: &mut OfflineAccountDraft,
         msa_client: &mut MsaClientIdDraft,
     ) -> bool {
-        ui.label(RichText::new("Add Account").size(18.5).strong());
+        ui.label(RichText::new(tr("Add Account")).size(18.5).strong());
         ui.separator();
 
         if ui
             .add_sized(
                 [ui.available_width(), 24.0],
-                egui::Button::new("Add Microsoft account"),
+                egui::Button::new(tr("Add Microsoft account")),
             )
             .clicked()
         {
@@ -832,16 +836,16 @@ impl Launcher {
             settings_group_box(ui, "Microsoft Authentication Client ID", |ui| {
                 ui.label(
                     RichText::new(
-                        "No Microsoft Client ID is configured. Enter an Azure App Registration UUID or use Offline below.",
+                        tr("No Microsoft Client ID is configured. Enter an Azure App Registration UUID or use Offline below."),
                     )
                     .color(ui.visuals().weak_text_color()),
                 );
                 let by_enter = ui
                     .horizontal(|ui| {
-                        ui.label("Client ID:");
+                        ui.label(tr("Client ID:"));
                         let input = ui.add(
                             egui::TextEdit::singleline(&mut msa_client.input)
-                                .hint_text("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+                                .hint_text(tr("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"))
                                 .desired_width(ui.available_width()),
                         );
                         if std::mem::take(&mut msa_client.focus_input) {
@@ -856,11 +860,11 @@ impl Launcher {
                 let mut sign_in = false;
                 let mut cancel_msa = false;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    cancel_msa = ui.button("Cancel").clicked();
+                    cancel_msa = ui.button(tr("Cancel")).clicked();
                     sign_in = ui
                         .add_enabled(
                             !msa_client.input.trim().is_empty(),
-                            egui::Button::new("Sign In"),
+                            egui::Button::new(tr("Sign In")),
                         )
                         .clicked();
                 });
@@ -890,7 +894,7 @@ impl Launcher {
             if ui
                 .add_sized(
                     [ui.available_width(), 24.0],
-                    egui::Button::new("Add Offline account"),
+                    egui::Button::new(tr("Add Offline account")),
                 )
                 .clicked()
             {
@@ -902,10 +906,10 @@ impl Launcher {
         }
 
         let (add, cancel) = settings_group_box(ui, "Add Offline Account", |ui| {
-            ui.checkbox(&mut draft.allow_invalid, "Allow invalid usernames");
+            ui.checkbox(&mut draft.allow_invalid, tr("Allow invalid usernames"));
             let by_enter = ui
                 .horizontal(|ui| {
-                    ui.label("Username:");
+                    ui.label(tr("Username:"));
                     let input = ui.add(
                         egui::TextEdit::singleline(&mut draft.username)
                             .desired_width(ui.available_width()),
@@ -917,9 +921,9 @@ impl Launcher {
                 })
                 .inner;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let cancel = ui.button("Cancel").clicked();
+                let cancel = ui.button(tr("Cancel")).clicked();
                 let add = ui
-                    .add_enabled(draft.valid_name(), egui::Button::new("Add"))
+                    .add_enabled(draft.valid_name(), egui::Button::new(tr("Add")))
                     .clicked();
                 (add || by_enter, cancel)
             })
@@ -1045,12 +1049,8 @@ impl Launcher {
             }
         }
 
-        if ui.button("Download Java").clicked() {
-            if supports_managed_java_downloader() {
-                self.managed_java_install.open = true;
-            } else {
-                ui.ctx().open_url(egui::OpenUrl::new_tab("https://adoptium.net/"));
-            }
+        if ui.button(tr("Download Java")).clicked() {
+            self.managed_java_install.open = true;
         }
         self.managed_java_controls(ui);
 
@@ -1061,7 +1061,7 @@ impl Launcher {
         }
         ui.add(
             egui::TextEdit::singleline(&mut java.search)
-                .hint_text("Search")
+                .hint_text(tr("Search"))
                 .desired_width(ui.available_width()),
         );
         let mut show_status = false;
@@ -1076,7 +1076,7 @@ impl Launcher {
                     java.clear_probe();
                 }
             }
-            if ui.button("Browse").clicked()
+            if ui.button(tr("Browse")).clicked()
                 && let Some(file) = rfd::FileDialog::new()
                     .set_title("Find Java executable")
                     .pick_file()

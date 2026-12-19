@@ -1,15 +1,16 @@
+use crate::ui::localization::tr;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
 use crate::java_detector::{JavaRuntime, discover_java_runtimes};
-use crate::managed_java;
+use crate::managed_java::{self, JavaProvider, RuntimeRelease};
 
 use super::run_guarded;
 use super::{
     Align, Align2, Context, Event, FontId, JavaSubTab, Launcher, Preferences, Sense,
-    TableFrameSpec, Ui, egui, pos2, prism_radio, settings_table_frame, thread, vec2,
+    TableFrameSpec, Ui, egui, pos2, settings_table_frame, thread, vec2,
 };
 use std::path::{Path, PathBuf};
 
@@ -47,7 +48,22 @@ pub(super) struct ManagedJavaInstall {
     pub(super) open: bool,
     major: u32,
     job: Option<InstallJob>,
+    catalog: ManagedJavaCatalog,
+    provider: JavaProvider,
+    recommended: bool,
+    search: String,
+    release: Option<usize>,
+    reload_catalog: bool,
     message: Option<Result<String, String>>,
+}
+
+#[derive(Default)]
+enum ManagedJavaCatalog {
+    #[default]
+    Idle,
+    Loading(InstallJob),
+    Ready(Vec<RuntimeRelease>),
+    Failed(String),
 }
 
 struct InstallJob {
@@ -67,6 +83,12 @@ impl Default for ManagedJavaInstall {
             open: false,
             major: 21,
             job: None,
+            catalog: ManagedJavaCatalog::Idle,
+            provider: JavaProvider::default(),
+            recommended: true,
+            search: String::new(),
+            release: None,
+            reload_catalog: false,
             message: None,
         }
     }
@@ -77,6 +99,10 @@ impl ManagedJavaInstall {
         self.open = false;
         self.major = 21;
         self.message = None;
+        self.catalog = ManagedJavaCatalog::Idle;
+        self.search.clear();
+        self.release = None;
+        self.reload_catalog = false;
         if let Some(job) = &self.job {
             job.cancelled.store(true, Ordering::Relaxed);
         }
@@ -84,6 +110,16 @@ impl ManagedJavaInstall {
 
     pub(super) fn is_active_job(&self, id: u64) -> bool {
         self.job.as_ref().is_some_and(|job| job.id == id)
+    }
+
+    pub(super) fn finish_catalog(&mut self, id: u64, result: anyhow::Result<Vec<RuntimeRelease>>) {
+        if !self.open || !matches!(&self.catalog, ManagedJavaCatalog::Loading(job) if job.id == id) {
+            return;
+        }
+        self.catalog = match result {
+            Ok(releases) => ManagedJavaCatalog::Ready(releases),
+            Err(error) => ManagedJavaCatalog::Failed(format!("Could not load Java versions. {error:#}")),
+        };
     }
 
     pub(super) fn is_job_cancelled(&self) -> bool {
@@ -151,25 +187,21 @@ impl Launcher {
             self.start_java_discovery(ui.ctx());
         }
         ui.horizontal(|ui| {
-            if managed_java::platform_name().is_some() && ui
+            if ui
                 .add_enabled(
                     !self.managed_java_install.open && !installing,
-                    egui::Button::new("Download"),
+                    egui::Button::new(tr("Download")),
                 )
                 .clicked()
             {
                 self.managed_java_install.open = true;
             }
-            if managed_java::platform_name().is_none() && ui.button("Download").clicked() {
-                ui.ctx()
-                    .open_url(egui::OpenUrl::new_tab("https://adoptium.net/"));
-            }
             let selected_managed = self.preferences.java.trim().to_owned();
             let managed_root = self.preferences.java_managed_directory(&self.store.root);
             let runtime_dir = managed_runtime_dir(Path::new(&selected_managed), &managed_root);
             if ui
-                .add_enabled(!installing && runtime_dir.is_some(), egui::Button::new("Remove"))
-                .on_disabled_hover_text("Select a managed Java installation to remove.")
+                .add_enabled(!installing && runtime_dir.is_some(), egui::Button::new(tr("Remove")))
+                .on_disabled_hover_text(tr("Select a managed Java installation to remove."))
                 .clicked()
                 && let Some(runtime_dir) = runtime_dir
             {
@@ -181,11 +213,11 @@ impl Launcher {
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if matches!(self.java_discovery, JavaDiscovery::Searching { .. }) {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("Cancel")).clicked() {
                         self.java_discovery = JavaDiscovery::Cancelled;
                     }
                 } else if ui
-                    .add_enabled(!installing, egui::Button::new("Refresh"))
+                    .add_enabled(!installing, egui::Button::new(tr("Refresh")))
                     .clicked()
                 {
                     self.start_java_discovery(ui.ctx());
@@ -200,7 +232,7 @@ impl Launcher {
             JavaDiscovery::Searching { .. } => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Checking installed Java runtimes…");
+                    ui.label(tr("Checking installed Java runtimes…"));
                 });
                 return;
             }
@@ -227,7 +259,7 @@ impl Launcher {
                 return;
             }
             JavaDiscovery::Cancelled => {
-                ui.label("Java detection was cancelled.");
+                ui.label(tr("Java detection was cancelled."));
                 return;
             }
         };
@@ -330,24 +362,110 @@ impl Launcher {
     }
 
     pub(super) fn managed_java_controls(&mut self, ui: &mut Ui) {
+        let platform = managed_java::platform_name();
+        if self.managed_java_install.open && platform.is_some()
+            && matches!(self.managed_java_install.catalog, ManagedJavaCatalog::Idle)
+            && !ui.is_sizing_pass()
+        {
+            self.load_managed_java_catalog(ui.ctx());
+        }
         let panel = &mut self.managed_java_install;
         if !panel.open && panel.job.is_none() {
             return;
         }
         let installing = panel.job.is_some();
-        let mut start = false;
+        let mut start = None;
         ui.group(|ui| {
-            ui.strong("Install Java");
-            if managed_java::platform_name() == Some("windows-x64") {
-                ui.label("Mojang · Windows x64");
-            }
-            ui.add_enabled_ui(!installing, |ui| {
-                ui.horizontal(|ui| {
-                    for major in managed_java::SUPPORTED_MAJORS {
-                        prism_radio(ui, &mut panel.major, major, &format!("Java {major}"));
+            ui.strong(tr("Install Java"));
+            if platform.is_some() {
+                ui.add_enabled_ui(!installing, |ui| {
+                    let previous = panel.provider;
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("java-provider")
+                            .selected_text(panel.provider.label())
+                            .show_ui(ui, |ui| for provider in JavaProvider::ALL {
+                                ui.selectable_value(&mut panel.provider, provider, provider.label());
+                            });
+                        ui.checkbox(&mut panel.recommended, tr("Recommended"));
+                        if ui.button(tr("Refresh")).clicked() {
+                            panel.catalog = ManagedJavaCatalog::Idle;
+                            panel.reload_catalog = true;
+                            panel.release = None;
+                            ui.ctx().request_repaint();
+                        }
+                    });
+                    if panel.provider != previous {
+                        panel.catalog = ManagedJavaCatalog::Idle;
+                        panel.reload_catalog = false;
+                        panel.release = None;
+                        panel.message = None;
+                        ui.ctx().request_repaint();
                     }
+                    ui.add(egui::TextEdit::singleline(&mut panel.search).hint_text(tr("Search Java releases")));
                 });
-            });
+            }
+            let chosen = match &panel.catalog {
+                ManagedJavaCatalog::Ready(releases) => {
+                    let query = panel.search.trim().to_ascii_lowercase();
+                    let matching: Vec<_> = releases.iter().enumerate().filter(|(_, release)| {
+                        (!panel.recommended || release.recommended)
+                            && (query.is_empty() || release.version.to_ascii_lowercase().contains(&query)
+                                || release.name.to_ascii_lowercase().contains(&query)
+                                || format!("java {}", release.major).contains(&query))
+                    }).collect();
+                    let mut majors: Vec<_> = matching.iter().map(|(_, release)| release.major).collect();
+                    majors.dedup();
+                    if !majors.contains(&panel.major) && let Some(&major) = majors.first() {
+                        panel.major = major;
+                    }
+                    if !majors.is_empty() {
+                        ui.add_enabled_ui(!installing, |ui| {
+                            egui::ComboBox::from_id_salt("java-major").selected_text(format!("Java {}", panel.major))
+                                .show_ui(ui, |ui| for major in majors {
+                                    ui.selectable_value(&mut panel.major, major, format!("Java {major}"));
+                                });
+                        });
+                    }
+                    let choices: Vec<_> = matching.into_iter().filter(|(_, release)| release.major == panel.major).collect();
+                    if !choices.iter().any(|(index, _)| Some(*index) == panel.release) {
+                        panel.release = choices.first().map(|(index, _)| *index);
+                    }
+                    if choices.is_empty() {
+                        ui.label(tr("No Java releases match your selection."));
+                    } else {
+                        let selected = panel.release.and_then(|index| releases.get(index));
+                        ui.add_enabled_ui(!installing, |ui| {
+                            egui::ComboBox::from_id_salt("java-release")
+                                .selected_text(selected.map_or("Select a release", |release| release.name.as_str()))
+                                .show_ui(ui, |ui| for (index, release) in choices {
+                                    ui.selectable_value(&mut panel.release, Some(index), &release.name)
+                                        .on_hover_text(&release.version);
+                                });
+                        });
+                    }
+                    panel.release.and_then(|index| releases.get(index))
+                }
+                ManagedJavaCatalog::Failed(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    if ui.button(tr("Retry")).clicked() {
+                        panel.catalog = ManagedJavaCatalog::Idle;
+                        ui.ctx().request_repaint();
+                    }
+                    None
+                }
+                ManagedJavaCatalog::Idle | ManagedJavaCatalog::Loading(_) if platform.is_some() => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(tr("Checking available Java versions…"));
+                    });
+                    None
+                }
+                _ => {
+                    ui.label(tr("Managed Java downloads are unavailable for this operating system and architecture."));
+                    ui.hyperlink_to(tr("Download Java manually"), "https://adoptium.net/");
+                    None
+                }
+            };
             if let Some(message) = &panel.message {
                 match message {
                     Ok(text) => {
@@ -358,21 +476,41 @@ impl Launcher {
                     }
                 }
             }
+            let mut close = false;
             ui.horizontal(|ui| {
-                start = ui.add_enabled(!installing, egui::Button::new("Install")).clicked();
-                if ui.add_enabled(!installing, egui::Button::new("Close")).clicked() {
-                    panel.close();
+                if ui.add_enabled(!installing && chosen.is_some(), egui::Button::new(tr("Install"))).clicked() {
+                    start = chosen.cloned();
+                }
+                if ui.add_enabled(!installing, egui::Button::new(tr("Close"))).clicked() {
+                    close = true;
                 }
             });
+            if close {
+                panel.close();
+            }
         });
-        if start && !ui.is_sizing_pass() {
-            self.start_managed_java_install(ui.ctx());
+        if let Some(release) = start && !ui.is_sizing_pass() {
+            self.start_managed_java_install(ui.ctx(), release);
         }
     }
 
-    fn start_managed_java_install(&mut self, ctx: &Context) {
+    fn load_managed_java_catalog(&mut self, ctx: &Context) {
         let id = self.next_request_id();
-        let major = self.managed_java_install.major;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.managed_java_install.catalog = ManagedJavaCatalog::Loading(InstallJob { id, cancelled: cancelled.clone() });
+        let root = self.store.root.clone();
+        let provider = self.managed_java_install.provider;
+        let reload = std::mem::take(&mut self.managed_java_install.reload_catalog);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        thread::spawn(move || {
+            let result = run_guarded(|| managed_java::provider_releases(&root, provider, reload, &cancelled));
+            let _ = tx.send(Event::ManagedJavaCatalog(id, result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_managed_java_install(&mut self, ctx: &Context, release: RuntimeRelease) {
+        let id = self.next_request_id();
         let workers = self.preferences.concurrent_downloads as usize;
         let directory = self.preferences.java_managed_directory(&self.store.root);
         if matches!(self.java_discovery, JavaDiscovery::Searching { .. }) {
@@ -394,12 +532,11 @@ impl Launcher {
             .name("managed-java-install".into())
             .spawn(move || {
                 let result = run_guarded(|| {
-                    managed_java::install_with_progress(
+                    managed_java::install_catalog_release(
                         &directory,
-                        major,
+                        release,
                         &worker_cancelled,
                         workers,
-                        |_| {},
                         Some(&worker_progress),
                     )
                 });
@@ -447,6 +584,21 @@ fn remove_managed_runtime(selected: &Path, managed_root: &Path) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_java_catalog_shows_available_versions_and_discards_closed_results() {
+        let mut install = ManagedJavaInstall { open: true, ..Default::default() };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        install.catalog = ManagedJavaCatalog::Loading(InstallJob { id: 1, cancelled: cancelled.clone() });
+        install.finish_catalog(2, Ok(Vec::new()));
+        assert!(matches!(install.catalog, ManagedJavaCatalog::Loading(_)));
+        install.finish_catalog(1, Ok(Vec::new()));
+        assert!(matches!(&install.catalog, ManagedJavaCatalog::Ready(releases) if releases.is_empty()));
+        install.close();
+        install.finish_catalog(1, Ok(Vec::new()));
+        assert!(matches!(install.catalog, ManagedJavaCatalog::Idle));
+        assert!(cancelled.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn stale_discovery_results_leave_the_active_request_intact() {

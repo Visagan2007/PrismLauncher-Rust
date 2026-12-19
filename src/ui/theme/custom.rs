@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,6 +6,7 @@ use eframe::egui::Color32;
 use crate::minecraft::LogLevel;
 
 use super::{LogColors, PaletteRoles, ThemeColorScheme, rainbow};
+use super::stylesheet::{StyleSheet, WidgetState};
 
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct CustomThemeEntry {
@@ -18,6 +18,8 @@ pub(in crate::ui) struct CustomThemeEntry {
     pub(in crate::ui) fade_amount: f64,
     pub(in crate::ui) log_colors: LogColors,
     pub(in crate::ui) color_scheme: ThemeColorScheme,
+    pub(in crate::ui) widget_style: String,
+    pub(in crate::ui) sheet: StyleSheet,
 }
 
 pub(in crate::ui) fn parse_qcolor(value: &str) -> Option<Color32> {
@@ -274,6 +276,7 @@ fn load_manifest_theme(
         .get("qssFilePath")
         .and_then(|v| v.as_str())
         .unwrap_or("themeStyle.css");
+    let widget_style = obj.get("widgets").and_then(|value| value.as_str()).unwrap_or("Fusion").to_ascii_lowercase();
 
     let mut active = dark_base.clone();
     let mut overridden = OverriddenRoles::default();
@@ -318,12 +321,13 @@ fn load_manifest_theme(
         }
     }
 
-    let qss_path = theme_dir.join(qss_rel);
-    if qss_path.is_file()
-        && let Ok(qss_src) = fs::read_to_string(&qss_path)
-    {
-        apply_qss_color_hints(&qss_src, &mut active, &overridden);
-    }
+    let sheet = theme_dir.canonicalize().ok().and_then(|root| {
+        let path = root.join(qss_rel).canonicalize().ok()?;
+        if !path.starts_with(&root) || path.metadata().ok()?.len() > 4 * 1024 * 1024 { return None; }
+        let source = fs::read_to_string(path).ok()?;
+        Some(StyleSheet::parse(&source, &root))
+    }).unwrap_or_default();
+    apply_qss_color_hints(&sheet, &mut active, &overridden);
 
     let log_colors = if let Some(log_obj) = obj.get("logColors").and_then(|v| v.as_object()) {
         let mut custom_logs = LogColors::default();
@@ -372,17 +376,21 @@ fn load_manifest_theme(
         fade_amount,
         log_colors,
         color_scheme,
+        widget_style,
+        sheet,
     })
 }
 
 fn load_qss_theme(path: &Path, dark_base: &PaletteRoles) -> Option<CustomThemeEntry> {
     let id = path.file_name()?.to_str()?.to_owned();
     let name = path.file_stem()?.to_str()?.to_owned();
+    if path.metadata().ok()?.len() > 4 * 1024 * 1024 { return None; }
     let qss_src = fs::read_to_string(path).ok()?;
+    let sheet = StyleSheet::parse(&qss_src, path.parent()?);
 
     let mut active = dark_base.clone();
     let overridden = OverriddenRoles::default();
-    apply_qss_color_hints(&qss_src, &mut active, &overridden);
+    apply_qss_color_hints(&sheet, &mut active, &overridden);
 
     let fade_color = active.window;
     let fade_amount = 0.5;
@@ -402,10 +410,12 @@ fn load_qss_theme(path: &Path, dark_base: &PaletteRoles) -> Option<CustomThemeEn
         fade_amount,
         log_colors,
         color_scheme,
+        widget_style: "fusion".to_owned(),
+        sheet,
     })
 }
 
-fn strip_css_comments(src: &str) -> String {
+pub(super) fn strip_css_comments(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut rest = src;
     while let Some(start) = rest.find("/*") {
@@ -421,58 +431,10 @@ fn strip_css_comments(src: &str) -> String {
     out
 }
 
-fn apply_qss_color_hints(src: &str, roles: &mut PaletteRoles, locked: &OverriddenRoles) {
-    let clean = strip_css_comments(src);
-    let mut rules: Vec<(String, HashMap<String, String>)> = Vec::new();
-    let mut rest = clean.as_str();
-
-    while let Some(open) = rest.find('{') {
-        let selector = rest[..open].trim().to_owned();
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find('}') else {
-            break;
-        };
-        let body = &after_open[..close];
-        let mut props = HashMap::new();
-        for decl in body.split(';') {
-            if let Some((prop, val)) = decl.split_once(':') {
-                let prop = prop.trim().to_ascii_lowercase();
-                let val = val.trim().to_owned();
-                if !prop.is_empty() && !val.is_empty() {
-                    props.insert(prop, val);
-                }
-            }
-        }
-        if !selector.is_empty() && !props.is_empty() {
-            rules.push((selector, props));
-        }
-        rest = &after_open[close + 1..];
-    }
-
+fn apply_qss_color_hints(sheet: &StyleSheet, roles: &mut PaletteRoles, locked: &OverriddenRoles) {
     let lookup = |targets: &[&str], prop_keys: &[&str]| -> Option<Color32> {
-        let mut found = None;
-        for (selector, props) in &rules {
-            let matches = selector
-                .split(',')
-                .map(str::trim)
-                .any(|part| {
-                    let head = part.split([':', '#', '.', ' ', '>']).next().unwrap_or(part).trim();
-                    !part.contains(":disabled")
-                        && !part.contains(":pressed")
-                        && !part.contains(":hover")
-                        && targets.iter().any(|t| head.eq_ignore_ascii_case(t))
-                });
-            if matches {
-                for key in prop_keys {
-                    if let Some(raw) = props.get(*key)
-                        && let Some(c) = parse_qcolor(raw)
-                    {
-                        found = Some(c);
-                    }
-                }
-            }
-        }
-        found
+        let props = sheet.properties(targets, None, None, WidgetState::default());
+        prop_keys.iter().find_map(|key| props.get(*key).and_then(|raw| parse_qcolor(raw)))
     };
 
     if !locked.window
@@ -664,18 +626,106 @@ mod tests {
         let mut registry = ThemeRegistry::default();
         registry.reload(Some(dir.path()));
         let ids: Vec<&str> = registry.descriptors().iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec![
-                "system",
-                "dark",
-                "bright",
-                "windows11",
-                "windowsvista",
-                "windows",
-                "fusion",
-                "custom_one",
-            ]
-        );
+        let builtins = ThemeRegistry::builtin_descriptors();
+        let mut expected: Vec<_> = builtins.iter().map(|descriptor| descriptor.id.as_str()).collect();
+        expected.push("custom_one");
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn custom_widget_styles_drive_visuals_layout_and_disabled_palette() -> anyhow::Result<()> {
+        use eframe::egui;
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("stateful");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("theme.json"), r#"{"name":"Stateful","widgets":"Windows","qssFilePath":"style.qss"}"#)?;
+        fs::write(directory.join("style.qss"), r#"
+            QMainWindow { background-color: #202830; border: 2px solid #808080; border-radius: 10px; }
+            QPushButton { background-color: #334455; color: #ddeeff; border: 2px solid #556677; border-radius: 7px; min-height: 32px; padding: 4px 8px; }
+            QPushButton:hover { background-color: #44aa66; }
+            QPushButton:pressed { background-color: #aa4422; }
+            QPushButton:disabled { color: #777788; background-color: #222233; }
+            QHeaderView::section { background-color: #455566; }
+            QGroupBox { background-color: #123456; border: 2px solid #556677; padding: 8px; }
+            QGroupBox::title { color: #abcdef; }
+            QTabBar::tab:selected { background-color: #456789; min-width: 90px; }
+            QProgressBar { background-color: #112233; border: 2px solid #778899; min-height: 30px; }
+            QProgressBar::chunk { background-color: #669944; }
+        "#)?;
+        let mut registry = ThemeRegistry::default();
+        registry.reload(Some(root.path()));
+        let theme = registry.resolve("stateful", true);
+        assert_eq!(theme.widget_style, "windows");
+        assert!(!theme.uses_windows11_controls());
+        assert_eq!(theme.disabled.button_text, parse_qcolor("#777788").unwrap());
+        assert_eq!(theme.table_header_fill(), parse_qcolor("#455566").unwrap());
+        let mut style = egui::Style::default();
+        theme.apply_to_egui_visuals(&mut style.visuals);
+        crate::ui::Launcher::apply_layout_style(&theme, &mut style);
+        assert_eq!(style.visuals.window_fill, parse_qcolor("#202830").unwrap());
+        assert_eq!(style.visuals.widgets.inactive.bg_fill, parse_qcolor("#334455").unwrap());
+        assert_eq!(style.visuals.widgets.hovered.bg_fill, parse_qcolor("#44aa66").unwrap());
+        assert_eq!(style.visuals.widgets.active.bg_fill, parse_qcolor("#aa4422").unwrap());
+        assert_eq!(style.visuals.widgets.inactive.bg_stroke.width, 2.0);
+        assert_eq!(style.visuals.widgets.inactive.corner_radius, egui::CornerRadius::same(7));
+        assert_eq!(style.spacing.button_padding, egui::vec2(8.0,4.0));
+        assert!(style.spacing.interact_size.y >= 32.0);
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        context.set_style(style.clone());
+        theme.store_in_ctx(&context);
+        let mut selected = 0;
+        let output = context.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::widgets::settings_tab_bar(ui, &mut selected, &[(0, "General"), (1, "Java")], 300.0);
+                crate::ui::widgets::settings_group_box(ui, "Memory", |ui| {
+                    let progress = crate::ui::widgets::prism_progress_bar(ui, ctx, Some((1, 4)), 20.0, 12.0, false);
+                    assert!(progress.rect.height() >= 30.0);
+                });
+            });
+        });
+        for color in ["#123456", "#456789", "#112233", "#669944"] {
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(rect) if rect.fill == parse_qcolor(color).unwrap())), "Missing widget background {color}");
+        }
+        let tree = output.platform_output.accesskit_update.expect("AccessKit tree");
+        assert!(tree.nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::ProgressIndicator
+            && node.numeric_value() == Some(25.0) && node.max_numeric_value() == Some(100.0)));
+        let dark = ResolvedTheme::dark();
+        dark.apply_to_egui_visuals(&mut style.visuals);
+        crate::ui::Launcher::apply_layout_style(&dark, &mut style);
+        assert_ne!(style.spacing.button_padding, egui::vec2(8.0,4.0));
+        Ok(())
+    }
+
+    #[test]
+    fn themed_checkbox_uses_indicator_geometry_and_local_resource() -> anyhow::Result<()> {
+        use eframe::egui;
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("checks");
+        fs::create_dir_all(directory.join("resources"))?;
+        fs::write(directory.join("theme.json"), r#"{"name":"Checks","widgets":"Fusion"}"#)?;
+        fs::write(directory.join("themeStyle.css"),
+            "QCheckBox::indicator { width: 24px; height: 22px; border: 1px solid #ff00ff; } QCheckBox::indicator:checked { background-color: #22aa44; image: url(theme:/check.svg); }")?;
+        let asset = directory.join("resources/check.svg");
+        fs::write(&asset, br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path stroke="#ffffff" d="M 2 10 L 7 15 L 18 3"/></svg>"##)?;
+        let mut registry = ThemeRegistry::default();
+        registry.reload(Some(root.path()));
+        let theme = registry.resolve("checks", true);
+        let context = egui::Context::default();
+        theme.store_in_ctx(&context);
+        let texture = crate::ui::theme::stylesheet::image_texture(&context, &asset.canonicalize()?).unwrap();
+        let mut checked = true;
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let response = crate::ui::widgets::prism_checkbox(ui, &mut checked, "Example");
+                assert!(response.rect.height() >= 22.0);
+            });
+        });
+        assert!(output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Mesh(mesh) => mesh.texture_id == texture.id(),
+            _ => false,
+        }));
+        Ok(())
     }
 }

@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -18,7 +19,7 @@ pub(super) struct FlameReview {
 impl FlameReview {
     pub fn show(&mut self, ui: &mut Ui) -> (bool, bool) {
         if !self.untrusted.is_empty() {
-            ui.label("This pack contains files bundled in its overrides. Review these files before installing.");
+            ui.label(tr("This pack contains files bundled in its overrides. Review these files before installing."));
         }
         egui::ScrollArea::vertical()
             .max_height(240.0)
@@ -51,7 +52,7 @@ impl FlameReview {
             "Trust and continue"
         };
         dialog_buttons(ui, |ui| {
-            (ui.button(label).clicked(), ui.button("Cancel").clicked())
+            (ui.button(label).clicked(), ui.button(tr("Cancel")).clicked())
         })
     }
 
@@ -102,11 +103,11 @@ impl FlameManual {
         tx: &mpsc::Sender<Event>,
         cancelled: &Arc<AtomicBool>,
     ) -> (bool, bool) {
-        ui.strong("Blocked mods found");
-        ui.label("The following files are not available for download in third-party launchers. Download them in your browser and add them here.");
+        ui.strong(tr("Blocked mods found"));
+        ui.label(tr("The following files are not available for download in third-party launchers. Download them in your browser and add them here."));
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.show_folders, false, "Blocked Mods");
-            ui.selectable_value(&mut self.show_folders, true, "Watched Folders");
+            ui.selectable_value(&mut self.show_folders, false, tr("Blocked Mods"));
+            ui.selectable_value(&mut self.show_folders, true, tr("Watched Folders"));
         });
         egui::ScrollArea::vertical()
             .max_height(235.0)
@@ -128,22 +129,22 @@ impl FlameManual {
                                 ui.label(&file.file_name);
                             }
                             if self.found.contains_key(&file.file_id) {
-                                ui.label("Found");
+                                ui.label(tr("Found"));
                             } else {
-                                ui.label("Not found");
+                                ui.label(tr("Not found"));
                             }
                         });
                     }
                 }
             });
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Add Download Folder").clicked()
+            if ui.button(tr("Add Download Folder")).clicked()
                 && let Some(path) = rfd::FileDialog::new().pick_folder()
             {
                 self.roots.entry(path).or_insert(false);
                 self.next_scan = Instant::now();
             }
-            if ui.button("Select Files…").clicked()
+            if ui.button(tr("Select Files…")).clicked()
                 && let Some(paths) = rfd::FileDialog::new().pick_files()
             {
                 self.supplied.extend(paths);
@@ -181,7 +182,7 @@ impl FlameManual {
         if scanning {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Checking downloaded files…");
+                ui.label(tr("Checking downloaded files…"));
             });
         } else if Instant::now() >= self.next_scan && !ui.is_sizing_pass() {
             self.start_scan(ui.ctx(), tx, cancelled);
@@ -194,10 +195,10 @@ impl FlameManual {
             let skip = ui
                 .add_enabled(
                     !matches!(self.scan, Request::Loading(_)),
-                    egui::Button::new("Skip missing files"),
+                    egui::Button::new(tr("Skip missing files")),
                 )
                 .clicked();
-            (skip, ui.button("Cancel").clicked())
+            (skip, ui.button(tr("Cancel")).clicked())
         })
     }
 

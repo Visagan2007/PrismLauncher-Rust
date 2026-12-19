@@ -32,6 +32,7 @@ use super::models::{
     AssetIndex, AssetIndexDownload, AssetObject, Download, Library, LibraryDownload, LoaderProfile,
     Logging, MavenCoordinate, MavenLibrary, Platform, Rule, RuleAction,
 };
+use super::offline::OfflineFiles;
 use super::{DOWNLOAD_ATTEMPTS, MAVEN_LIBRARY_LIMIT, METADATA_LIMIT, NATIVE_FILE_LIMIT};
 
 pub(super) fn download_client() -> Result<Client> {
@@ -76,7 +77,10 @@ pub(super) fn trusted_download(url: &Url) -> bool {
         return true;
     }
     public_https(url)
-        && (archive_snapshot_path(url).is_some() || lwjgl_github_path(url).is_some() || matches!(
+        && (archive_snapshot_path(url).is_some()
+            || lwjgl_github_path(url).is_some()
+            || url.host_str() == Some("files.prismlauncher.org") && url.path().starts_with("/maven/")
+            || matches!(
             url.host_str(),
             Some(
                 "piston-meta.mojang.com"
@@ -154,10 +158,6 @@ fn lwjgl_download_redirect(origin: &Url, destination: &Url) -> bool {
         }
 }
 
-pub(super) fn get(client: &Client, url: &str) -> Result<Response> {
-    get_response(client, &parse_download_url(url)?)
-}
-
 pub(super) fn parse_download_url(url: &str) -> Result<Url> {
     let url = Url::parse(url).context("Parse Minecraft download URL")?;
     ensure!(
@@ -196,8 +196,9 @@ pub(super) fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path, limit:
 }
 
 pub(super) fn fetch_json<T: serde::de::DeserializeOwned>(client: &Client, url: &str) -> Result<T> {
-    let body = crate::system::http::read_limited_bytes(get(client, url)?, METADATA_LIMIT, None)?;
-    serde_json::from_slice(&body).with_context(|| format!("Parse metadata {url}"))
+    use crate::system::http_cache::{self, Family, CATALOG_MODE};
+    http_cache::request(Family::General, client.get(parse_download_url(url)?), METADATA_LIMIT, CATALOG_MODE, None,
+        http_cache::success, |body| serde_json::from_slice(body).with_context(|| format!("Parse metadata {url}")))
 }
 
 pub(super) fn extend_url<'a>(
@@ -217,8 +218,8 @@ pub(super) fn extend_url<'a>(
 }
 
 fn get_maven_sha1(client: &Client, url: &Url) -> Result<String> {
-    let checksum_url = format!("{url}.sha1");
-    read_maven_sha1(get(client, &checksum_url)?)
+    let checksum_url = parse_download_url(&format!("{url}.sha1"))?;
+    request_maven_sha1(client, &checksum_url, None)
 }
 
 fn read_maven_sha1(reader: impl Read) -> Result<String> {
@@ -257,8 +258,7 @@ fn trusted_loader_repo(url: &Url) -> bool {
     if is_test_loopback(url) {
         return true;
     }
-    matches!(
-        url.host_str(),
+    match url.host_str() {
         Some(
             "maven.fabricmc.net"
                 | "maven.quiltmc.org"
@@ -266,8 +266,12 @@ fn trusted_loader_repo(url: &Url) -> bool {
                 | "repo1.maven.org"
                 | "libraries.minecraft.net"
                 | "dl.liteloader.com"
-        )
-    )
+                | "maven.minecraftforge.net"
+        ) => true,
+        Some("maven.neoforged.net") => url.path().starts_with("/releases/"),
+        Some("files.minecraftforge.net" | "files.prismlauncher.org") => url.path().starts_with("/maven/"),
+        _ => false,
+    }
 }
 
 fn fetch_maven_sha1_transfer(
@@ -280,48 +284,42 @@ fn fetch_maven_sha1_transfer(
     }
     let checksum_url = parse_download_url(&format!("{url}.sha1"))
         .map_err(|err| TransferError::from_anyhow(Some(url), err))?;
-    let response = client
-        .get(checksum_url.clone())
-        .send()
-        .map_err(|err| TransferError::from_reqwest(Some(&checksum_url), err))?;
-    let status = response.status();
-    if !status.is_success() {
-        let retry_after = (status.as_u16() == 429)
-            .then(|| {
-                response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(http::parse_retry_after)
-            })
-            .flatten();
-        return Err(TransferError::from_http_status(
-            Some(&checksum_url),
-            status,
-            retry_after,
-        ));
-    }
-    read_maven_sha1(response).map_err(|err| TransferError::from_anyhow(Some(&checksum_url), err))
+    request_maven_sha1(client, &checksum_url, Some(cancelled)).map_err(|error| {
+        if cancelled.load(Ordering::Relaxed) { TransferError::cancelled(Some(&checksum_url)) }
+        else { TransferError::from_anyhow(Some(&checksum_url), error) }
+    })
+}
+
+pub(crate) fn request_maven_sha1(client: &Client, checksum_url: &Url, cancelled: Option<&AtomicBool>) -> Result<String> {
+    use crate::system::http_cache::{self, Family, CacheMode};
+    http_cache::request(Family::General, client.get(checksum_url.clone()), 1024, CacheMode::Revalidate, cancelled,
+        |response| {
+            let status = response.status();
+            if status.is_success() { return Ok(()); }
+            let retry_after = (status.as_u16() == 429).then(|| response.headers()
+                .get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(http::parse_retry_after)).flatten();
+            Err(TransferError::from_http_status(Some(checksum_url), status, retry_after).into())
+        }, |body| read_maven_sha1(body))
 }
 
 fn resolve_loader_url(lib: &MavenLibrary, coordinate: &MavenCoordinate<'_>) -> Result<Url> {
-    let file = coordinate.file_name();
-    let raw_url = lib.url.trim();
-    let normalized_base = if raw_url.is_empty() {
-        crate::build_config::endpoints::minecraft_libraries_cdn()
-    } else if let Some(rest) = raw_url.strip_prefix("http://repo.maven.apache.org/") {
-        format!("https://repo.maven.apache.org/{rest}")
+    let url = if let Some(absolute) = lib.absolute_url.as_deref().filter(|url| !url.trim().is_empty()) {
+        parse_download_url(absolute.trim())?
     } else {
-        raw_url.to_owned()
+        let file = coordinate.file_name();
+        let raw_url = lib.url.trim();
+        let normalized_base = if raw_url.is_empty() {
+            crate::build_config::endpoints::minecraft_libraries_cdn()
+        } else if let Some(rest) = raw_url.strip_prefix("http://repo.maven.apache.org/") {
+            format!("https://repo.maven.apache.org/{rest}")
+        } else {
+            raw_url.to_owned()
+        };
+        extend_url(&normalized_base, coordinate.directory_parts().chain([file.as_str()]))?
     };
-    let url = extend_url(
-        &normalized_base,
-        coordinate.directory_parts().chain([file.as_str()]),
-    )?;
     ensure!(
-        trusted_loader_repo(&url),
-        "Unsupported loader library repository {}",
-        lib.url
+        trusted_loader_repo(&url) && url.query().is_none() && url.fragment().is_none(),
+        "Unsupported loader library source for {}", lib.name
     );
     Ok(url)
 }
@@ -345,6 +343,7 @@ fn install_loader_library(
     let sidecar = checksum_sidecar(path);
     let lite_loader = url.host_str() == Some("dl.liteloader.com");
     if lib.sha1.is_none()
+        && lib.hint.as_deref() != Some("always-stale")
         && (!lite_loader || lib.md5.is_none())
         && let Ok(hash) = File::open(&sidecar)
             .map_err(anyhow::Error::from)
@@ -449,6 +448,17 @@ where
     }
     let (length, actual_hash) = copy_digest::<D>(&mut file, &mut io::sink(), limit, cancelled)?;
     Ok(size.is_none_or(|size| size == length) && actual_hash.eq_ignore_ascii_case(hash))
+}
+
+pub(super) fn has_verified_sha1(
+    path: &Path, hash: &str, size: Option<u64>, limit: u64, cancelled: &AtomicBool,
+) -> Result<bool> {
+    check_hash(hash)?;
+    matching_file::<Sha1>(path, hash, size, limit, cancelled)
+}
+
+pub(super) fn has_verified_download(path: &Path, file: &Download, cancelled: &AtomicBool) -> Result<bool> {
+    has_verified_sha1(path, &file.sha1, Some(file.size), file.size, cancelled)
 }
 
 pub(crate) fn copy_hash(
@@ -893,16 +903,19 @@ pub(super) struct NativeDestination<'a> {
     pub(super) java_major: u32,
 }
 
+type NativeArchiveHandler<'a> = dyn FnMut(&Path, &[String]) -> Result<()> + 'a;
+
 pub(super) enum LaunchLibrary<'a> {
     Mojang(&'a Library),
     Loader(&'a MavenLibrary),
     Prepared(&'a Path),
+    Local(&'a Path),
 }
 
 pub(super) enum PatchLibrary {
     Mojang(Library),
     Loader(MavenLibrary),
-    Local(PathBuf),
+    Local { name: String, path: PathBuf, rules: Option<Vec<super::models::Rule>> },
 }
 
 pub(super) fn parse_patch_libraries(
@@ -912,19 +925,17 @@ pub(super) fn parse_patch_libraries(
     let mut parsed = Vec::with_capacity(values.len());
     for value in values {
         if value["MMC-hint"].as_str() == Some("local") {
-            let filename = value["MMC-filename"]
+            let name = value["name"].as_str().unwrap_or_default().to_owned();
+            let filename = match value["MMC-filename"]
                 .as_str()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .context("Local patch library is missing MMC-filename")?;
-            let path = instance_libraries.join(relative(filename)?);
-            ensure!(
-                path.is_file(),
-                "Local patch library {} is missing at {}",
-                filename,
-                path.display()
-            );
-            parsed.push(PatchLibrary::Local(path));
+                .filter(|s| !s.is_empty()) {
+                Some(filename) => filename.to_owned(),
+                None => MavenCoordinate::parse(&name).context("Local patch library is missing MMC-filename")?.file_name(),
+            };
+            let path = instance_libraries.join(relative(&filename)?);
+            let rules = value.get("rules").map(|value| serde_json::from_value(value.clone())).transpose()?;
+            parsed.push(PatchLibrary::Local { name, path, rules });
             continue;
         }
         if value.get("downloads").is_some() {
@@ -945,12 +956,13 @@ pub(super) fn install_patch_libraries_with_progress(
     client: &Client,
     libraries: &[PatchLibrary],
     destination: &Path,
-    natives: Option<NativeDestination<'_>>,
+    mut natives: Option<&mut NativeArchiveHandler<'_>>,
     platform: &Platform,
     cancelled: &AtomicBool,
     progress: Option<&Arc<TaskProgress>>,
+    offline: Option<&OfflineFiles>,
 ) -> Result<Vec<PathBuf>> {
-    let Some(progress) = progress else {
+    if progress.is_none() && offline.is_none() {
         let mut paths = Vec::new();
         for lib in libraries {
             check_cancelled(cancelled)?;
@@ -971,8 +983,8 @@ pub(super) fn install_patch_libraries_with_progress(
                         if let Some(artifact) = library.downloads.classifiers.get(&classifier) {
                             let path = destination.join(relative(&artifact.path)?);
                             download(client, &artifact.file, &path, cancelled)?;
-                            if let Some(natives) = natives {
-                                extract_natives(&path, natives, &library.extract.exclude, cancelled)?;
+                            if let Some(handle) = natives.as_deref_mut() {
+                                handle(&path, &library.extract.exclude)?;
                             }
                         }
                     }
@@ -986,13 +998,16 @@ pub(super) fn install_patch_libraries_with_progress(
                     install_loader_library(client, library, &coordinate, &path, cancelled)?;
                     paths.push(path);
                 }
-                PatchLibrary::Local(path) => {
-                    paths.push(path.clone());
+                PatchLibrary::Local { path, rules, .. } => {
+                    if allowed(rules.as_deref(), platform)? {
+                        require_local_library(path, None)?;
+                        paths.push(path.clone());
+                    }
                 }
             }
         }
         return Ok(paths);
-    };
+    }
 
     let mut paths = Vec::new();
     let mut pending = Vec::new();
@@ -1038,16 +1053,33 @@ pub(super) fn install_patch_libraries_with_progress(
                 let coordinate = MavenCoordinate::parse(&library.name)?;
                 let path = loader_library_path(&coordinate, destination);
                 unique_destinations &= dest_keys.insert(path.to_string_lossy().to_lowercase());
-                if let Some(queued) = prepare_loader_transfer(library, path.clone(), cancelled)? {
+                if let Some(queued) = prepare_loader_transfer(library, path.clone(), cancelled, offline.is_some())? {
                     pending.push(queued);
                 }
                 paths.push(path);
             }
-            PatchLibrary::Local(path) => {
-                paths.push(path.clone());
+            PatchLibrary::Local { path, rules, .. } => {
+                if allowed(rules.as_deref(), platform)? {
+                    require_local_library(path, offline)?;
+                    paths.push(path.clone());
+                }
             }
         }
     }
+    if let Some(offline) = offline {
+        for transfer in &pending {
+            offline.check(&transfer.path, false);
+        }
+        if offline.is_complete()
+            && let Some(handle) = natives
+        {
+            for (path, excludes) in extractions {
+                handle(&path, excludes)?;
+            }
+        }
+        return Ok(paths);
+    }
+    let progress = progress.context("Missing patch library transfer progress")?;
     run_library_transfers_with_progress(
         client,
         &pending,
@@ -1057,13 +1089,22 @@ pub(super) fn install_patch_libraries_with_progress(
         progress,
         http::configured_retry_limit(),
     )?;
-    if let Some(natives) = natives {
+    if let Some(handle) = natives {
         for (path, excludes) in extractions {
-            extract_natives(&path, natives, excludes, cancelled)?;
+            handle(&path, excludes)?;
         }
     }
     check_cancelled(cancelled)?;
     Ok(paths)
+}
+
+fn require_local_library(path: &Path, offline: Option<&OfflineFiles>) -> Result<()> {
+    if let Some(offline) = offline {
+        offline.check(path, path.is_file());
+    } else {
+        ensure!(path.is_file(), "Local patch library is missing at {}", path.display());
+    }
+    Ok(())
 }
 
 fn native_classifier_for_arch(classifier: &str, platform: &Platform) -> String {
@@ -1078,9 +1119,15 @@ fn native_classifier_for_arch(classifier: &str, platform: &Platform) -> String {
     classifier.replace("${arch}", bits)
 }
 
-fn native_classifier_for_library(library: &Library, declared: &str, platform: &Platform) -> String {
-    let classifier = native_classifier_for_arch(declared, platform);
-    if matches!(platform.arch.as_str(), "aarch64" | "arm64") && !arm64_classifier(&classifier) {
+#[derive(Clone, Copy)]
+struct DeclaredNative<'a> {
+    classifier: &'a str,
+    exact_arch: bool,
+}
+
+fn native_classifier_for_library(library: &Library, declared: DeclaredNative<'_>, platform: &Platform) -> String {
+    let classifier = native_classifier_for_arch(declared.classifier, platform);
+    if !declared.exact_arch && native_arch(&platform.arch) == "arm64" && !arm64_classifier(&classifier) {
         for architecture in ["arm64", "aarch64"] {
             let explicit = format!("{classifier}-{architecture}");
             if library.downloads.classifiers.contains_key(&explicit) {
@@ -1091,11 +1138,29 @@ fn native_classifier_for_library(library: &Library, declared: &str, platform: &P
     classifier
 }
 
-fn declared_native_classifier<'a>(library: &'a Library, platform: &Platform) -> Option<&'a str> {
+fn declared_native_classifier<'a>(library: &'a Library, platform: &Platform) -> Option<DeclaredNative<'a>> {
     let arch = native_arch(&platform.arch);
-    library.natives.get(&format!("{}-{arch}", platform.name))
-        .or_else(|| library.natives.get(platform.name))
-        .map(String::as_str)
+    let aliases: &[&str] = match arch {
+        "x64" => &["x64", "x86_64", "amd64"],
+        "x86" => &["x86", "i386", "i686"],
+        "arm64" => &["arm64", "aarch64"],
+        "arm32" => &["arm32", "arm", "armv7l"],
+        _ => &[arch],
+    };
+    let os_aliases: &[&str] = match platform.name {
+        "osx" => &["osx", "macos"],
+        os => &[os],
+    };
+    for os in os_aliases {
+        for arch in aliases {
+            if let Some(classifier) = library.natives.get(&format!("{os}-{arch}")) {
+                return Some(DeclaredNative { classifier, exact_arch: true });
+            }
+        }
+    }
+    os_aliases.iter().find_map(|os| {
+        library.natives.get(*os).map(|classifier| DeclaredNative { classifier, exact_arch: false })
+    })
 }
 
 fn arm64_classifier(classifier: &str) -> bool {
@@ -1147,6 +1212,7 @@ fn prepare_loader_transfer(
     lib: &MavenLibrary,
     path: PathBuf,
     cancelled: &AtomicBool,
+    cache_only: bool,
 ) -> Result<Option<QueuedLibraryTransfer>> {
     check_cancelled(cancelled)?;
     let url = resolve_loader_url(lib, &MavenCoordinate::parse(&lib.name)?)?;
@@ -1157,6 +1223,7 @@ fn prepare_loader_transfer(
     let sidecar = checksum_sidecar(&path);
     let lite_loader = url.host_str() == Some("dl.liteloader.com");
     if lib.sha1.is_none()
+        && (cache_only || lib.hint.as_deref() != Some("always-stale"))
         && (!lite_loader || lib.md5.is_none())
         && let Ok(hash) = File::open(&sidecar)
             .map_err(anyhow::Error::from)
@@ -1165,7 +1232,7 @@ fn prepare_loader_transfer(
     {
         return Ok(None);
     }
-    if lite_loader && lib.sha1.is_none() {
+    if lite_loader && lib.sha1.is_none() && (!cache_only || lib.md5.is_some()) {
         let expected_md5 = lib
             .md5
             .as_deref()
@@ -1240,20 +1307,16 @@ fn execute_library_transfer(
                 Some(hash) => Cow::Borrowed(hash.as_str()),
                 None => Cow::Owned(fetch_maven_sha1_transfer(client, &item.url, cancelled)?),
             };
-            stream_verified_to_file(
-                client,
-                &item.url,
-                Some(ExpectedHash {
-                    kind: DigestKind::Sha1,
-                    hex: &hash,
-                }),
-                item.size,
-                item.limit,
-                &item.path,
-                cancelled,
-                Some(step),
-                None,
-            )?;
+            let matches = expected.is_none() && matching_file::<Sha1>(
+                &item.path, &hash, item.size, item.limit, cancelled,
+            ).map_err(|error| TransferError::from_anyhow(Some(&item.url), error))?;
+            if !matches {
+                stream_verified_to_file(
+                    client, &item.url,
+                    Some(ExpectedHash { kind: DigestKind::Sha1, hex: &hash }),
+                    item.size, item.limit, &item.path, cancelled, Some(step), None,
+                )?;
+            }
             if let Some(sidecar_path) = sidecar {
                 let _ = fs::write(sidecar_path, hash.as_bytes());
             }
@@ -1299,16 +1362,27 @@ fn run_library_transfers_with_progress(
     )
 }
 
+#[cfg(test)]
 pub(super) fn select_libraries<'a>(
     mojang: &'a [Library],
     loader: Option<&'a LoaderProfile>,
     forge: Option<&'a PreparedForge>,
     platform: &Platform,
 ) -> Result<library_order::LibraryOrder<LaunchLibrary<'a>>> {
+    select_libraries_with_patches(mojang, loader, forge, &[], platform)
+}
+
+pub(super) fn select_libraries_with_patches<'a>(
+    mojang: &'a [Library],
+    loader: Option<&'a LoaderProfile>,
+    forge: Option<&'a PreparedForge>,
+    patches: &'a [PatchLibrary],
+    platform: &Platform,
+) -> Result<library_order::LibraryOrder<LaunchLibrary<'a>>> {
     let mut candidates = Vec::new();
-    for library in mojang {
+    let add_mojang = |library: &'a Library, candidates: &mut Vec<_>| -> Result<()> {
         if !allowed(library.rules.as_deref(), platform)? {
-            continue;
+            return Ok(());
         }
         let kind = if declared_native_classifier(library, platform).is_some() {
             LibraryKind::Native
@@ -1318,9 +1392,13 @@ pub(super) fn select_libraries<'a>(
         {
             LibraryKind::Regular
         } else {
-            continue;
+            return Ok(());
         };
         candidates.push((library.name.as_str(), kind, LaunchLibrary::Mojang(library)));
+        Ok(())
+    };
+    for library in mojang {
+        add_mojang(library, &mut candidates)?;
     }
     if let Some(profile) = loader {
         for library in &profile.libraries {
@@ -1342,6 +1420,18 @@ pub(super) fn select_libraries<'a>(
             )
         }));
     }
+    for patch in patches {
+        match patch {
+            PatchLibrary::Mojang(library) => add_mojang(library, &mut candidates)?,
+            PatchLibrary::Loader(library) if allowed(library.rules.as_deref(), platform)? => {
+                candidates.push((library.name.as_str(), LibraryKind::Regular, LaunchLibrary::Loader(library)));
+            }
+            PatchLibrary::Local { name, path, rules } if allowed(rules.as_deref(), platform)? => {
+                candidates.push((name.as_str(), LibraryKind::Regular, LaunchLibrary::Local(path)));
+            }
+            _ => {}
+        }
+    }
     Ok(ordered_libraries(candidates))
 }
 
@@ -1355,14 +1445,21 @@ pub(super) fn install_libraries(
     cancelled: &AtomicBool,
     workers: usize,
 ) -> Result<Vec<PathBuf>> {
+    let mut extract = |path: &Path, excludes: &[String]| {
+        if let Some(directory) = natives {
+            extract_natives(path, NativeDestination { directory, java_major: 21 }, excludes, cancelled)?;
+        }
+        Ok(())
+    };
     install_libraries_with_progress(
         client,
         libraries,
         platform,
         destination,
-        natives.map(|directory| NativeDestination { directory, java_major: 21 }),
+        natives.map(|_| &mut extract as &mut NativeArchiveHandler<'_>),
         cancelled,
         workers,
+        None,
         None,
     )
 }
@@ -1373,10 +1470,11 @@ pub(super) fn install_libraries_with_progress(
     libraries: library_order::LibraryOrder<LaunchLibrary<'_>>,
     platform: &Platform,
     destination: &Path,
-    natives: Option<NativeDestination<'_>>,
+    natives: Option<&mut NativeArchiveHandler<'_>>,
     cancelled: &AtomicBool,
     workers: usize,
     progress: Option<&Arc<TaskProgress>>,
+    offline: Option<&OfflineFiles>,
 ) -> Result<Vec<PathBuf>> {
     install_libraries_with_retry_limit(
         client,
@@ -1388,6 +1486,7 @@ pub(super) fn install_libraries_with_progress(
         workers,
         progress,
         http::configured_retry_limit(),
+        offline,
     )
 }
 
@@ -1397,11 +1496,12 @@ fn install_libraries_with_retry_limit(
     libraries: library_order::LibraryOrder<LaunchLibrary<'_>>,
     platform: &Platform,
     destination: &Path,
-    natives: Option<NativeDestination<'_>>,
+    mut natives: Option<&mut NativeArchiveHandler<'_>>,
     cancelled: &AtomicBool,
     workers: usize,
     progress: Option<&Arc<TaskProgress>>,
     retry_limit: u32,
+    offline: Option<&OfflineFiles>,
 ) -> Result<Vec<PathBuf>> {
     enum Payload<'a> {
         Mojang(&'a Download),
@@ -1448,20 +1548,26 @@ fn install_libraries_with_retry_limit(
                 path
             }
             LaunchLibrary::Prepared(path) => path.to_path_buf(),
+            LaunchLibrary::Local(path) => {
+                require_local_library(path, offline)?;
+                path.to_path_buf()
+            }
         };
         if added_paths.insert(path.clone()) {
             paths.push(path);
         }
     }
+    let mut companion_transfers = Vec::new();
     for library in libraries.native {
         let LaunchLibrary::Mojang(library) = library else {
             bail!("Unsupported native library source");
         };
         let lwjgl = is_lwjgl(&library.name);
-        if let Some(classifier) = declared_native_classifier(library, platform) {
-            let classifier = native_classifier_for_library(library, classifier, platform);
+        if let Some(declared) = declared_native_classifier(library, platform) {
+            let classifier = native_classifier_for_library(library, declared, platform);
             if lwjgl
-                && matches!(platform.arch.as_str(), "aarch64" | "arm64")
+                && native_arch(&platform.arch) == "arm64"
+                && !declared.exact_arch
                 && !arm64_classifier(&classifier)
             {
                 bail!(
@@ -1479,6 +1585,19 @@ fn install_libraries_with_retry_limit(
             transfers.push((path.clone(), Payload::Mojang(file)));
             extractions.push((path, &library.extract.exclude));
             has_lwjgl_native |= lwjgl;
+            if offline.is_none() && matches!(native_arch(&platform.arch), "x64" | "x86")
+                && declared.classifier.contains("${arch}")
+            {
+                for bits in ["32", "64"] {
+                    let companion = declared.classifier.replace("${arch}", bits);
+                    if companion != classifier
+                        && let Some(download) = library.downloads.classifiers.get(&companion)
+                    {
+                        let path = destination.join(relative(&download.path)?);
+                        companion_transfers.push((path, Payload::Mojang(&download.file)));
+                    }
+                }
+            }
         }
     }
     ensure!(
@@ -1487,6 +1606,16 @@ fn install_libraries_with_retry_limit(
         platform.arch,
         platform.name
     );
+
+    // Keep companion archives in the cache for a later Java architecture change.
+    // They are never extracted and must not replace any selected artifact path.
+    if !companion_transfers.is_empty() {
+        let mut destinations: HashSet<_> = transfers.iter()
+            .map(|(path, _)| path.to_string_lossy().to_lowercase()).collect();
+        companion_transfers.retain(|(path, _)| destinations.insert(path.to_string_lossy().to_lowercase()));
+        let first_native = transfers.len() - extractions.len();
+        transfers.splice(first_native..first_native, companion_transfers);
+    }
 
     // Coordinates can share a destination, including on a case-insensitive
     // filesystem. Keep those profiles in metadata order to avoid racing writes.
@@ -1497,11 +1626,27 @@ fn install_libraries_with_retry_limit(
 
     let prepare_payload = |(path, payload): &(PathBuf, Payload<'_>)| match payload {
         Payload::Mojang(file) => prepare_mojang_transfer(file, path.clone(), cancelled),
-        Payload::Loader(library, _) => prepare_loader_transfer(library, path.clone(), cancelled),
+        Payload::Loader(library, _) => prepare_loader_transfer(library, path.clone(), cancelled, offline.is_some()),
     };
 
+    if let Some(offline) = offline {
+        for job in &transfers {
+            if let Some(transfer) = prepare_payload(job)? {
+                offline.check(&transfer.path, false);
+            }
+        }
+        if offline.is_complete()
+            && let Some(handle) = natives
+        {
+            for (path, excludes) in extractions {
+                handle(&path, excludes)?;
+            }
+        }
+        return Ok(paths);
+    }
+
     if let Some(progress) = progress {
-        if let Some(natives) = natives.filter(|_| !unique_destinations) {
+        if !unique_destinations && let Some(handle) = natives.as_deref_mut() {
             let regular_count = transfers.len() - extractions.len();
             let mut regular_pending = Vec::new();
             for job in &transfers[..regular_count] {
@@ -1530,7 +1675,7 @@ fn install_libraries_with_retry_limit(
                         retry_limit,
                     )?;
                 }
-                extract_natives(&path, natives, excludes, cancelled)?;
+                handle(&path, excludes)?;
             }
         } else {
             let mut pending = Vec::new();
@@ -1548,9 +1693,9 @@ fn install_libraries_with_retry_limit(
                 progress,
                 retry_limit,
             )?;
-            if let Some(natives) = natives {
+            if let Some(handle) = natives {
                 for (path, excludes) in extractions {
-                    extract_natives(&path, natives, excludes, cancelled)?;
+                    handle(&path, excludes)?;
                 }
             }
         }
@@ -1564,7 +1709,7 @@ fn install_libraries_with_retry_limit(
             install_loader_library(client, library, coordinate, path, cancelled)
         }
     };
-    if let Some(natives) = natives.filter(|_| !unique_destinations) {
+    if !unique_destinations && let Some(handle) = natives.as_deref_mut() {
         // Older profiles can also reuse a native archive path. Extract it
         // immediately after its transfer, before a later entry can replace it.
         let regular_count = transfers.len() - extractions.len();
@@ -1573,7 +1718,7 @@ fn install_libraries_with_retry_limit(
         }
         for (job, (path, excludes)) in transfers[regular_count..].iter().zip(extractions) {
             transfer(job)?;
-            extract_natives(&path, natives, excludes, cancelled)?;
+            handle(&path, excludes)?;
         }
     } else {
         http::download_batch(
@@ -1582,9 +1727,9 @@ fn install_libraries_with_retry_limit(
             transfer,
             |_| {},
         )?;
-        if let Some(natives) = natives {
+        if let Some(handle) = natives {
             for (path, excludes) in extractions {
-                extract_natives(&path, natives, excludes, cancelled)?;
+                handle(&path, excludes)?;
             }
         }
     }
@@ -1592,7 +1737,7 @@ fn install_libraries_with_retry_limit(
     Ok(paths)
 }
 
-fn extract_natives(
+pub(super) fn extract_natives(
     archive: &Path,
     destination: NativeDestination<'_>,
     excludes: &[String],
@@ -1624,18 +1769,21 @@ fn extract_natives(
             file.name()
         );
         fs::create_dir_all(path.parent().context("Native library path has no parent")?)?;
-        // The declared size can lie, so the copy itself is capped too.
+        // Enforce the cap during decompression and allow cancellation inside a large entry.
         let mut writer = io::BufWriter::new(File::create(path)?);
-        let written = io::copy(
-            &mut (&mut file).take(NATIVE_FILE_LIMIT + 1),
-            &mut writer,
-        )?;
+        let mut written = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            check_cancelled(cancelled)?;
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            written += count as u64;
+            ensure!(written <= NATIVE_FILE_LIMIT, "Native library archive entry {} is too large", file.name());
+            writer.write_all(&buffer[..count])?;
+        }
         writer.flush()?;
-        ensure!(
-            written <= NATIVE_FILE_LIMIT,
-            "Native library archive entry {} is too large",
-            file.name()
-        );
     }
     Ok(())
 }
@@ -1674,6 +1822,28 @@ pub(super) fn install_assets_with_progress(
         servers.assets.as_ref().map_or(DEFAULT_RESOURCE_BASE, Url::as_str),
         http::configured_retry_limit(),
     )
+}
+
+pub(super) fn read_cached_assets(
+    source: &AssetIndexDownload, assets: &Path, offline: &OfflineFiles, cancelled: &AtomicBool,
+) -> Result<Option<AssetIndex>> {
+    let id = segment(&source.id)?;
+    let index_path = assets.join("indexes").join(format!("{id}.json"));
+    if !offline.check(&index_path, has_verified_download(&index_path, &source.file, cancelled)?) {
+        return Ok(None);
+    }
+    let index: AssetIndex = read_json_file(&index_path, METADATA_LIMIT).context("Read cached Minecraft asset index")?;
+    let objects = assets.join("objects");
+    let mut checked = HashSet::new();
+    for object in index.objects.values() {
+        check_cancelled(cancelled)?;
+        if checked.insert((&object.hash, object.size)) {
+            check_hash(&object.hash)?;
+            let path = objects.join(&object.hash[..2]).join(&object.hash);
+            offline.check(&path, has_verified_sha1(&path, &object.hash, Some(object.size), object.size, cancelled)?);
+        }
+    }
+    Ok(Some(index))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1910,6 +2080,7 @@ pub(super) fn install_log_configuration_with_progress(
     assets: &Path,
     cancelled: &AtomicBool,
     progress: Option<&Arc<TaskProgress>>,
+    offline: Option<&OfflineFiles>,
 ) -> Result<Option<String>> {
     let Some(logging) = logging else {
         return Ok(None);
@@ -1917,15 +2088,12 @@ pub(super) fn install_log_configuration_with_progress(
     let path = assets
         .join("log_configs")
         .join(segment(&logging.client.file.id)?);
-    download_with_progress(
-        client,
-        &logging.client.file.download,
-        &path,
-        cancelled,
-        progress,
-        "Logging configuration",
-    )
-    .context("Install Minecraft logging configuration")?;
+    if let Some(offline) = offline {
+        offline.check(&path, has_verified_download(&path, &logging.client.file.download, cancelled)?);
+    } else {
+        download_with_progress(client, &logging.client.file.download, &path, cancelled, progress, "Logging configuration")
+            .context("Install Minecraft logging configuration")?;
+    }
     let path = path.to_string_lossy();
     Ok(Some(super::launch::expand_values(
         &logging.client.argument,
@@ -1976,7 +2144,111 @@ mod tests {
             "natives": {"osx":"natives-osx"},
             "downloads": {"classifiers": {"natives-osx-arm64": {"path":"arm.jar","sha1":"","size":1,"url":"https://resources.example/arm.jar"}}}
         }))?;
-        assert_eq!(native_classifier_for_library(&library, "natives-osx", &arm_mac), "natives-osx-arm64");
+        let declared = declared_native_classifier(&library, &arm_mac).unwrap();
+        assert!(!declared.exact_arch);
+        assert_eq!(native_classifier_for_library(&library, declared, &arm_mac), "natives-osx-arm64");
+        let explicit: Library = serde_json::from_value(serde_json::json!({
+            "name": "org.lwjgl.lwjgl:lwjgl-platform:2",
+            "natives": {"macos-aarch64": "vendor-classifier", "osx":"natives-osx"},
+            "downloads": {}
+        }))?;
+        let declared = declared_native_classifier(&explicit, &arm_mac).unwrap();
+        assert!(declared.exact_arch);
+        assert_eq!(native_classifier_for_library(&explicit, declared, &arm_mac), "vendor-classifier");
+        Ok(())
+    }
+
+    #[test]
+    fn loader_artifact_hints_keep_extension_and_trust_checks() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let path = cache.path().join("bundle.zip");
+        fs::write(&path, b"cached")?;
+        fs::write(checksum_sidecar(&path), format!("{:x}", Sha1::digest(b"cached")))?;
+        let cancelled = AtomicBool::new(false);
+        let mut library: MavenLibrary = serde_json::from_value(serde_json::json!({
+            "name": "org.fixture:bundle:1@zip",
+            "MMC-absoluteUrl": "https://files.prismlauncher.org/maven/custom-bundle.zip",
+            "MMC-hint": "always-stale"
+        }))?;
+        let coordinate = MavenCoordinate::parse(&library.name)?;
+        assert_eq!(coordinate.file_name(), "bundle-1.zip");
+        assert!(MavenCoordinate::parse("org.fixture:bundle:1@../zip").is_err());
+        assert_eq!(resolve_loader_url(&library, &coordinate)?.path(), "/maven/custom-bundle.zip");
+        assert!(prepare_loader_transfer(&library, path.clone(), &cancelled, true)?.is_none());
+        assert!(prepare_loader_transfer(&library, path, &cancelled, false)?.is_some());
+        drop(coordinate);
+        library.absolute_url = Some("https://files.prismlauncher.org/untrusted/custom-bundle.zip".into());
+        assert!(resolve_loader_url(&library, &MavenCoordinate::parse(&library.name)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_native_companion_is_cached_without_extracting_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let libraries = directory.path().join("libraries");
+        let natives = directory.path().join("natives");
+        fs::create_dir_all(&libraries)?;
+        fs::create_dir_all(&natives)?;
+        let archive = |filename: &str| -> Result<Vec<u8>> {
+            let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+            zip.start_file(filename, zip::write::SimpleFileOptions::default())?;
+            zip.write_all(filename.as_bytes())?;
+            Ok(zip.finish()?.into_inner())
+        };
+        let active = archive("active.dll")?;
+        let companion = archive("companion.dll")?;
+        fs::write(libraries.join("native64.jar"), &active)?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let artifact = |name: &str, body: &[u8]| serde_json::json!({
+            "path": name, "url": format!("{base}/{name}"),
+            "size": body.len(), "sha1": format!("{:x}", Sha1::digest(body)),
+        });
+        let profile: Vec<Library> = serde_json::from_value(serde_json::json!([{
+            "name": "org.fixture:platform:1",
+            "natives": {"windows":"natives-windows-${arch}"},
+            "downloads": {"classifiers": {
+                "natives-windows-32": artifact("native32.jar", &companion),
+                "natives-windows-64": artifact("native64.jar", &active),
+            }}
+        }]))?;
+        let server = std::thread::spawn(move || -> Result<()> {
+            use std::io::{BufRead as _, BufReader};
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                        let mut request = String::new();
+                        BufReader::new(&mut stream).read_line(&mut request)?;
+                        ensure!(request.starts_with("GET /native32.jar "), "Expected the 32-bit companion");
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", companion.len())?;
+                        stream.write_all(&companion)?;
+                        return Ok(());
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        });
+        let platform = Platform { name: "windows", arch: "amd64".into(), version: String::new() };
+        let client = crate::system::http::direct_test_client(Duration::from_secs(2));
+        let cancel = AtomicBool::new(false);
+        let selected = select_libraries(&profile, None, None, &platform)?;
+        let result = install_libraries(&client, selected, &platform, &libraries, Some(&natives), &cancel, 2);
+        server.join().expect("companion fixture server panicked")?;
+        assert!(result?.is_empty());
+        assert!(libraries.join("native32.jar").is_file());
+        assert!(natives.join("active.dll").is_file());
+        assert!(!natives.join("companion.dll").exists());
+
+        fs::remove_file(libraries.join("native32.jar"))?;
+        let offline = OfflineFiles::default();
+        let selected = select_libraries(&profile, None, None, &platform)?;
+        install_libraries_with_progress(&client, selected, &platform, &libraries, None, &cancel, 2, None, Some(&offline))?;
+        assert!(offline.is_complete());
         Ok(())
     }
 
@@ -2021,6 +2293,8 @@ mod tests {
                 name: "org.fixture:library:1".into(),
                 // The insecure scheme is rejected before any network request.
                 url: format!("http://{host}/"),
+                absolute_url: None,
+                hint: None,
                 sha1,
                 size: Some(3),
                 md5,
@@ -2202,6 +2476,7 @@ mod tests {
             2,
             Some(&progress_a),
             2,
+            None,
         )
         .unwrap_err();
         ui_thread.join().unwrap();
@@ -2243,6 +2518,7 @@ mod tests {
             progress_b.cancelled_flag(),
             2,
             Some(&progress_b),
+            None,
         )?;
         server.join().unwrap();
 

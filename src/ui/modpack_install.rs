@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::collections::BTreeMap;
 use std::fs::File;
 
@@ -41,6 +42,7 @@ pub(super) struct AtLauncherInstallRequest {
     pub source: AtlContentSource,
     pub suggested_icon: Option<Arc<image::RgbaImage>>,
     pub template: Option<InstanceTemplate>,
+    pub target_dir: Option<PathBuf>,
 }
 
 pub(super) struct PackInstallSelection {
@@ -49,10 +51,12 @@ pub(super) struct PackInstallSelection {
     pub(super) icon: String,
     pub(super) cached_icon: Option<Arc<image::RgbaImage>>,
     pub(super) template: Option<InstanceTemplate>,
+    pub(super) target_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
 struct InstallTarget {
+    target_dir: Option<PathBuf>,
     name: String,
     group: String,
     icon: String,
@@ -313,7 +317,12 @@ fn legacy_ftb_icon_key(logo: &str) -> String {
 }
 
 fn open_install_store(root: PathBuf, target: &InstallTarget) -> Result<Store> {
-    let store = Store::new(root)?.with_instance_template(target.template.clone());
+    let mut store = Store::new(root)?.with_instance_template(target.template.clone());
+    if let Some(update) = &target.update {
+        store = store.for_instance(&update.instance)?;
+    } else if let Some(directory) = &target.target_dir {
+        store = store.for_location(directory)?;
+    }
     Ok(match target.icons_dir.clone() {
         Some(dir) => store.with_icons_dir(dir),
         None => store,
@@ -332,13 +341,14 @@ impl Launcher {
         pack: LegacyFtbPack,
         version: String,
     ) {
-        let PackInstallSelection { name, group, icon, cached_icon, template } = selection;
+        let PackInstallSelection { name, group, icon, cached_icon, template, target_dir } = selection;
         let name = if name.is_empty() {
             pack.name.clone()
         } else {
             name
         };
         let target = InstallTarget {
+            target_dir,
             name,
             group,
             icon,
@@ -420,8 +430,9 @@ impl Launcher {
         pack: TechnicPackDetails,
         version: String,
     ) {
-        let PackInstallSelection { name, group, icon, cached_icon, template } = selection;
+        let PackInstallSelection { name, group, icon, cached_icon, template, target_dir } = selection;
         let target = InstallTarget {
+            target_dir,
             name,
             group,
             icon,
@@ -532,8 +543,9 @@ impl Launcher {
         pack: FtbPack,
         release: FtbRelease,
     ) {
-        let PackInstallSelection { name, group, icon, cached_icon, template } = selection;
+        let PackInstallSelection { name, group, icon, cached_icon, template, target_dir } = selection;
         let target = InstallTarget {
+            target_dir,
             name,
             group,
             icon,
@@ -663,6 +675,7 @@ impl Launcher {
         let icons_dir = self.icons_dir();
         let resolve_icon = request.icon.is_empty();
         let target = InstallTarget {
+            target_dir: request.target_dir,
             name: request.name,
             group: request.group,
             icon: request.icon,
@@ -828,6 +841,7 @@ impl Launcher {
         group: String,
         icon: Option<String>,
         template: Option<InstanceTemplate>,
+        target_dir: Option<PathBuf>,
     ) {
         let icons_dir = self.icons_dir();
         let (_progress, progress_state, cancelled) = new_progress_state(
@@ -837,17 +851,19 @@ impl Launcher {
             false,
             false,
         );
+        let target = InstallTarget {
+            target_dir,
+            name: name.clone(),
+            group: group.clone(),
+            icon: String::new(),
+            icons_dir: Some(icons_dir),
+            template,
+            origin: None,
+            trusted_source: true,
+            update: None,
+        };
         self.modpack_install = Some(PackInstall {
-            target: InstallTarget {
-                name: name.clone(),
-                group: group.clone(),
-                icon: String::new(),
-                icons_dir: Some(icons_dir.clone()),
-                template: template.clone(),
-                origin: None,
-                trusted_source: true,
-                update: None,
-            },
+            target: target.clone(),
             cancelled,
             progress: progress_state,
             stage: InstallStage::InspectingLocal,
@@ -855,8 +871,7 @@ impl Launcher {
         let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), self.store.root.clone());
         thread::spawn(move || {
             let result = super::run_guarded(|| {
-                Store::new(root)
-                    .map(|store| store.with_icons_dir(icons_dir).with_instance_template(template))
+                open_install_store(root, &target)
                     .and_then(|store| store.import_ftb_app(&pack, &name, &group, icon.as_deref()))
                     .map(PreparedArchive::Imported)
             });
@@ -873,9 +888,11 @@ impl Launcher {
         group: String,
         icon: String,
         template: Option<InstanceTemplate>,
+        target_dir: Option<PathBuf>,
     ) {
         log::info!(target: "launcher::jobs", "Preparing a local instance archive");
         let target = InstallTarget {
+            target_dir,
             name,
             group,
             icon,
@@ -918,7 +935,7 @@ impl Launcher {
         project: &PackProject,
         version: &PackVersion,
     ) {
-        let PackInstallSelection { name, group, icon, cached_icon, template } = selection;
+        let PackInstallSelection { name, group, icon, cached_icon, template, target_dir } = selection;
         let (progress, progress_state, cancelled) = new_progress_state(
             ctx,
             progress_title(&name),
@@ -941,6 +958,7 @@ impl Launcher {
             .filter(|url| !url.is_empty())
             .map(str::to_owned);
         let target = InstallTarget {
+            target_dir,
             name,
             group,
             icon,
@@ -994,7 +1012,7 @@ impl Launcher {
         project: &FlameSearchItem,
         version: &FlameVersion,
     ) {
-        let PackInstallSelection { name, group, icon, cached_icon, template } = selection;
+        let PackInstallSelection { name, group, icon, cached_icon, template, target_dir } = selection;
         let icons_dir = self.icons_dir();
         let resolve_icon = icon.is_empty();
         let slug_or_id = if project.slug.is_empty() {
@@ -1009,6 +1027,7 @@ impl Launcher {
             .and_then(|logo| logo.download_url())
             .map(str::to_owned);
         let target = InstallTarget {
+            target_dir,
             name,
             group,
             icon,
@@ -1426,8 +1445,13 @@ impl Launcher {
                         format!("The instance updated to pack version {version_name} successfully.")
                     };
                     if matches!(&self.dialog, Some(super::Dialog::Edit(edited, ..)) if edited.id == instance.id) {
-                        self.dialog = None;
-                        self.clear_editor_state();
+                        if self.rendering_editor.is_some() {
+                            self.editor_page_state.version_page.invalidate();
+                            self.editor_page_state.resource_page.reset_view();
+                        } else {
+                            self.dialog = None;
+                            self.clear_editor_state();
+                        }
                     }
                     self.show_error_box(
                         "Update Successful",
@@ -1485,6 +1509,7 @@ impl Launcher {
             new_progress_state(ctx, progress_title(name), status, show_abort, can_abort);
         self.modpack_install = Some(PackInstall {
             target: InstallTarget {
+                target_dir: None,
                 name: name.to_owned(),
                 group: String::new(),
                 icon: String::new(),
@@ -1796,6 +1821,7 @@ impl Launcher {
         group: String,
         icon: String,
         template: Option<InstanceTemplate>,
+        target_dir: Option<PathBuf>,
     ) {
         let progress = TaskProgress::noop();
         progress.finish();
@@ -1803,6 +1829,7 @@ impl Launcher {
         let progress_state = ProgressDialogUiState::new(progress);
         self.modpack_install = Some(PackInstall {
             target: InstallTarget {
+                target_dir,
                 name,
                 group,
                 icon,
@@ -1860,6 +1887,7 @@ impl Launcher {
         group: String,
         icon: String,
         template: Option<InstanceTemplate>,
+        target_dir: Option<PathBuf>,
     ) {
         let client = self.curseforge_client();
         let (progress, progress_state, cancelled) = new_progress_state(
@@ -1873,6 +1901,7 @@ impl Launcher {
         let fetch_icon = icon.is_empty();
         self.modpack_install = Some(PackInstall {
             target: InstallTarget {
+                target_dir,
                 name,
                 group,
                 icon,
@@ -1947,6 +1976,7 @@ impl Launcher {
             _ => (String::new(), String::new()),
         };
         let target = InstallTarget {
+            target_dir: None,
             name: instance.name.clone(),
             group: instance.group.clone(),
             icon: instance.icon.clone(),
@@ -2025,6 +2055,7 @@ impl Launcher {
         let trusted_source = matches!(&source, FlameUpdateSource::Release { .. });
         let client = self.curseforge_client();
         let target = InstallTarget {
+            target_dir: None,
             name: instance.name.clone(),
             group: instance.group.clone(),
             icon: instance.icon.clone(),
@@ -2113,7 +2144,7 @@ fn show_interactive_modpack_contents(
                     );
                     ui.add(
                         egui::Label::new(
-                            "This pack contains files from outside the Modrinth CDN or files bundled in its overrides.",
+                            tr("This pack contains files from outside the Modrinth CDN or files bundled in its overrides."),
                         )
                         .wrap(),
                     );
@@ -2129,7 +2160,7 @@ fn show_interactive_modpack_contents(
                         }
                     }
                     if !optional_selected.is_empty() {
-                        ui.label("Select optional mods to enable.");
+                        ui.label(tr("Select optional mods to enable."));
                     }
                     for (path, selected) in pack.optional_files().iter().zip(optional_selected) {
                         ui.checkbox(selected, path);
@@ -2141,7 +2172,7 @@ fn show_interactive_modpack_contents(
                 "Install"
             };
             dialog_buttons(ui, |ui| {
-                (ui.button(confirm_label).clicked(), ui.button("Cancel").clicked())
+                (ui.button(confirm_label).clicked(), ui.button(tr("Cancel")).clicked())
             })
         }
         InstallStage::ReviewingCurseForge(review) => review.show(ui),
@@ -2337,7 +2368,14 @@ mod tests {
         zip.finish()?;
 
         let root = temporary.path().join("data");
+        let extra = temporary.path().join("Additional Instances");
+        std::fs::create_dir(&extra)?;
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("prism-rust.json"), serde_json::to_vec(&serde_json::json!({
+            "additional_instance_dirs": [extra.to_str().unwrap()]
+        }))?)?;
         let target = InstallTarget {
+            target_dir: Some(extra.clone()),
             name: String::new(),
             group: "Fixtures".into(),
             icon: "grass".into(),
@@ -2347,11 +2385,13 @@ mod tests {
             trusted_source: false,
             update: None,
         };
-        let PreparedArchive::Imported(instance) = prepare_archive(&source, root, &target, None)?
+        let PreparedArchive::Imported(instance) = prepare_archive(&source, root.clone(), &target, None)?
         else {
             anyhow::bail!("Technic ZIP did not produce an instance");
         };
         assert_eq!(instance.name, "Technic Fixture");
+        assert_eq!(instance.path.parent(), Some(extra.canonicalize()?.as_path()));
+        assert_eq!(Store::new(root)?.list()?.len(), 1);
         assert_eq!(instance.group, "Fixtures");
         assert_eq!(instance.icon, "grass");
         assert_eq!(
@@ -2401,6 +2441,7 @@ mod tests {
         let root = temporary.path().join("data");
         let icons_dir = temporary.path().join("my-custom-icons");
         let target = InstallTarget {
+            target_dir: None,
             name: "Local Pack".into(),
             group: String::new(),
             icon: String::new(),

@@ -7,7 +7,7 @@ mod startup;
 pub(crate) use startup::ProfilerPrompt;
 pub(super) use startup::StartupGate;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Profiler {
     Generic,
     JProfilerAttach { program: PathBuf, port: u16 },

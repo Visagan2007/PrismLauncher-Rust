@@ -34,7 +34,7 @@ pub(super) enum CommandPhase {
 }
 
 impl CommandPhase {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::PreLoad => "Pre-Load",
             Self::PreLaunch => "Pre-Launch",

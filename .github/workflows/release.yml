@@ -132,7 +132,7 @@ jobs:
           codesign --force --sign - "release-assets/$RELEASE_ASSET"
           codesign --verify --strict "release-assets/$RELEASE_ASSET"
       - name: Package Windows installer and portable ZIP
-        if: runner.os == 'Windows' && inputs.verify_only
+        if: runner.os == 'Windows' && (inputs.verify_only || env.TAG != 'v0.6.1')
         shell: pwsh
         run: |
           if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and
@@ -144,18 +144,22 @@ jobs:
           $arch = $env:BUILD_TARGET.Split('-')[0]
           ./scripts/package-windows.ps1 -Executable "release-assets/$env:RELEASE_ASSET" -OutputDirectory release-assets -Architecture $arch -Version $env:PACKAGE_VERSION
       - name: Smoke-test Windows packages
-        if: runner.os == 'Windows' && inputs.verify_only
+        if: runner.os == 'Windows' && (inputs.verify_only || env.TAG != 'v0.6.1')
         shell: pwsh
         run: |
           $base = "release-assets/" + [IO.Path]::GetFileNameWithoutExtension($env:RELEASE_ASSET)
           $arch = $env:BUILD_TARGET.Split('-')[0]
+          $env:PRISM_TEST_INSTALLER = (Get-Item -LiteralPath "$base-setup.exe").FullName
+          $env:PRISM_TEST_INSTALLER_BINARY = (Get-Item -LiteralPath "$base.exe").FullName
+          cargo +stable test --locked --target $env:BUILD_TARGET native_installer_extracts_payload_without_changing_registration -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/smoke-windows-package.ps1 -Executable "$base.exe" -Installer "$base-setup.exe" -PortableZip "$base-portable.zip" -Architecture $arch -Version $env:PACKAGE_VERSION
       - name: Test updater and install link handling
         if: inputs.verify_only || env.TAG != 'v0.6.1'
         shell: bash
         run: |
           cargo +stable test --locked --target "$BUILD_TARGET" -- \
-            system::self_update system::commandline system::archive_input::tests::parses_provider_install_links \
+            system::self_update system::bundle_update system::package_update services::updater services::zsync system::commandline system::archive_input::tests::parses_provider_install_links \
             system::archive_input::tests::unwraps_prism_import_links_with_one_decoding_pass
       - name: Package macOS app ZIP and disk image
         if: runner.os == 'macOS' && inputs.verify_only
@@ -163,9 +167,24 @@ jobs:
         run: |
           sh scripts/package-macos.sh \
             "release-assets/$RELEASE_ASSET" "$PACKAGE_VERSION" "release-assets/$RELEASE_ASSET-bundle"
-      - name: Smoke-test macOS packages
-        if: runner.os == 'macOS' && inputs.verify_only
+      - name: Package macOS release bundle
+        if: runner.os == 'macOS' && !inputs.verify_only && env.TAG != 'v0.6.1'
         shell: bash
+        env:
+          PRISM_MACOS_CERTIFICATE_BASE64: ${{ secrets.PRISM_MACOS_CERTIFICATE_BASE64 }}
+          PRISM_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.PRISM_MACOS_CERTIFICATE_PASSWORD }}
+          PRISM_MACOS_SIGN_IDENTITY: ${{ secrets.PRISM_MACOS_SIGN_IDENTITY }}
+          PRISM_MACOS_NOTARY_APPLE_ID: ${{ secrets.PRISM_MACOS_NOTARY_APPLE_ID }}
+          PRISM_MACOS_NOTARY_TEAM_ID: ${{ secrets.PRISM_MACOS_NOTARY_TEAM_ID }}
+          PRISM_MACOS_NOTARY_PASSWORD: ${{ secrets.PRISM_MACOS_NOTARY_PASSWORD }}
+        run: |
+          sh scripts/package-macos.sh \
+            "release-assets/$RELEASE_ASSET" "$PACKAGE_VERSION" "release-assets/$RELEASE_ASSET-bundle"
+      - name: Smoke-test macOS packages
+        if: runner.os == 'macOS' && (inputs.verify_only || env.TAG != 'v0.6.1')
+        shell: bash
+        env:
+          PRISM_TEST_EXPECT_SIGNED: ${{ !inputs.verify_only && secrets.PRISM_MACOS_SIGN_IDENTITY != '' }}
         run: |
           scratch=$(mktemp -d)
           mount="$scratch/disk"
@@ -198,6 +217,10 @@ jobs:
           done
           cmp "$scratch/zip/$app/Contents/MacOS/prism-rust" \
             "$scratch/Applications/$app/Contents/MacOS/prism-rust"
+          PRISM_TEST_BUNDLE="$scratch/zip/$app" \
+            PRISM_TEST_BUNDLE_ZIP="$PWD/$base.zip" \
+            PRISM_TEST_BUNDLE_VERSION="$PACKAGE_VERSION" \
+            cargo +stable test --locked --target "$BUILD_TARGET" native_bundle_update_roundtrip -- --ignored
       - name: Smoke-test the Linux executable
         if: runner.os == 'Linux'
         shell: bash
@@ -215,6 +238,14 @@ jobs:
           fi
           version=$("./$executable" --version)
           test "$(awk 'NR == 1 {print $NF}' <<< "$version")" = "$PACKAGE_VERSION"
+      - name: Package and verify Linux desktop distributions
+        if: runner.os == 'Linux' && (inputs.verify_only || env.TAG != 'v0.6.1')
+        shell: bash
+        run: |
+          sudo apt-get install -y appstream desktop-file-utils shared-mime-info zsync squashfs-tools
+          arch="${BUILD_TARGET%%-*}"
+          bash scripts/package-linux.sh "release-assets/$RELEASE_ASSET" "$PACKAGE_VERSION" release-assets "$arch"
+          bash scripts/smoke-linux-package.sh release-assets "$PACKAGE_VERSION" "$arch"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
@@ -242,11 +273,13 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Verify the six standalone executables
+      - name: Verify release executables and platform packages
         shell: bash
         working-directory: release-assets
         run: |
-          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 6
+          expected=6
+          if [[ "$TAG" != 'v0.6.1' ]]; then expected=22; fi
+          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq "$expected"
           for os in windows linux macos; do
             for arch in x86_64 aarch64; do
               asset="PrismLauncher-Rust-$os-$arch"
@@ -256,6 +289,20 @@ jobs:
               (( size > 0 && size <= 256 * 1024 * 1024 ))
             done
           done
+          if [[ "$TAG" != 'v0.6.1' ]]; then
+            for arch in x86_64 aarch64; do
+              base="PrismLauncher-Rust-linux-$arch"
+              for suffix in -portable.tar.gz .deb .AppImage .AppImage.zsync; do
+                test -s "$base$suffix"
+              done
+              for suffix in -bundle.zip -bundle.dmg; do
+                test -s "PrismLauncher-Rust-macos-$arch$suffix"
+              done
+              for suffix in -setup.exe -portable.zip; do
+                test -s "PrismLauncher-Rust-windows-$arch$suffix"
+              done
+            done
+          fi
       - name: Upload and publish draft release
         shell: bash
         run: |

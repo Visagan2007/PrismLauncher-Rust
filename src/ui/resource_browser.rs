@@ -1,3 +1,4 @@
+use crate::ui::localization::{tr, tr_args};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 #[cfg(test)]
@@ -744,14 +745,14 @@ impl ResourceBrowserModal {
     }
 
     fn plural_name(&self) -> String {
-        self.kind.display_name().to_lowercase()
+        tr(&self.kind.display_name().to_lowercase()).into_owned()
     }
 
     pub(in crate::ui) fn title(&self) -> String {
         if let Some(ch) = &self.changing {
-            return format!("Change {} version", ch.name);
+            return tr_args("Change %1 version", &[&ch.name]);
         }
-        format!("Download {}", self.plural_name())
+        tr_args("Download %1", &[&self.plural_name()])
     }
 
     pub(in crate::ui) fn geometry_key(&self) -> String {
@@ -1340,9 +1341,9 @@ impl ResourceBrowserModal {
             let spec = MessageBoxSpec::question(
                 "resource_download_confirm_close",
                 "Confirmation Needed",
-                format!(
-                    "You have {} selected resources.\nAre you sure you want to close this dialog?",
-                    self.selected_downloads.len()
+                super::localization::tr_plural(
+                    "You have %n selected resources.\nAre you sure you want to close this dialog?",
+                    self.selected_downloads.len() as u64,
                 ),
             )
             .with_buttons([MessageButton::yes(), MessageButton::no()])
@@ -1479,7 +1480,7 @@ impl ResourceBrowserModal {
                 ))
                 .clicked()
             } else {
-                ui.button("Help").clicked()
+                ui.button(tr("Help")).clicked()
             };
             if help_clicked {
                 let slug = match self.kind {
@@ -1495,7 +1496,7 @@ impl ResourceBrowserModal {
 
             let count = self.selected_downloads.len();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr("Cancel")).clicked() {
                     if self.selected_downloads.is_empty() {
                         *action = BrowserAction::Close;
                     } else {
@@ -1504,9 +1505,9 @@ impl ResourceBrowserModal {
                     }
                 }
                 let review_resp = ui
-                    .add_enabled(count > 0 && !self.downloading, egui::Button::new("Review and confirm"))
+                    .add_enabled(count > 0 && !self.downloading, egui::Button::new(tr("Review and confirm")))
                     .on_hover_text(
-                        "Opens a new popup to review your selected resources and confirm your selection. Shortcut: Ctrl+Return",
+                        tr("Opens a new popup to review your selected resources and confirm your selection. Shortcut: Ctrl+Return"),
                     );
                 let ctrl_enter = ui.is_enabled()
                     && count > 0
@@ -1601,7 +1602,7 @@ impl ResourceBrowserModal {
             ui.spacing_mut().item_spacing.x = 6.0;
             let filter_btn_w = if supports_filtering { 94.0 } else { 0.0 };
             if supports_filtering {
-                let btn = egui::Button::new("Filter options").selected(self.filters_open);
+                let btn = egui::Button::new(tr("Filter options")).selected(self.filters_open);
                 if ui.add_sized([filter_btn_w, 22.0], btn).clicked() {
                     self.filters_open = !self.filters_open;
                 }
@@ -1728,12 +1729,12 @@ impl ResourceBrowserModal {
                     match &self.search_request {
                         Request::Failed(err) => {
                             ui.colored_label(ui.visuals().error_fg_color, err);
-                            if ui.button("Retry").clicked() {
+                            if ui.button(tr("Retry")).clicked() {
                                 fetch_next = true;
                             }
                         }
                         Request::Ready(()) if self.projects.is_empty() => {
-                            ui.label("No matching resources found.");
+                            ui.label(tr("No matching resources found."));
                         }
                         Request::Ready(()) if !query_changed && self.next_offset.is_some() => {
                             fetch_next = super::browser_ui::end_of_results_visible(ui);
@@ -1793,32 +1794,32 @@ impl ResourceBrowserModal {
                     match self.active_provider {
                         ProviderTab::Modrinth => {
                             egui::ComboBox::from_id_salt("res_mr_sort")
-                                .selected_text(self.mr_sort.label())
+                                .selected_text(tr(self.mr_sort.label()))
                                 .width(sort_w)
                                 .truncate()
                                 .icon(super::browser_ui::combo_chevron_icon)
                                 .show_ui(ui, |ui| {
                                     for sort in PackSort::ALL {
-                                        ui.selectable_value(&mut self.mr_sort, sort, sort.label());
+                                        ui.selectable_value(&mut self.mr_sort, sort, tr(sort.label()));
                                     }
                                 });
                         }
                         ProviderTab::CurseForge => {
                             egui::ComboBox::from_id_salt("res_cf_sort")
-                                .selected_text(self.cf_sort.label())
+                                .selected_text(tr(self.cf_sort.label()))
                                 .width(sort_w)
                                 .truncate()
                                 .icon(super::browser_ui::combo_chevron_icon)
                                 .show_ui(ui, |ui| {
                                     for sort in FlameSort::ALL {
-                                        ui.selectable_value(&mut self.cf_sort, sort, sort.label());
+                                        ui.selectable_value(&mut self.cf_sort, sort, tr(sort.label()));
                                     }
                                 });
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         self.render_constrained_version_combo(ui, combo_w);
-                        ui.label("Version selected:");
+                        ui.label(tr("Version selected:"));
                     });
                 });
 
@@ -2119,21 +2120,21 @@ impl ResourceBrowserModal {
         );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label("Version selected:");
+            ui.label(tr("Version selected:"));
             let combo_w = (dlg_w - 310.0).max(150.0);
             self.render_constrained_version_combo(ui, combo_w);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr("Cancel")).clicked() {
                     action = BrowserAction::Close;
                 }
                 if let Some((_, ver)) = self.current_selected_version() {
                     let ver = ver.clone();
                     let can_download = ver.download_url.is_some();
                     let button = ui
-                        .add_enabled(can_download, egui::Button::new("Reinstall"))
-                        .on_hover_text("Shortcut: Ctrl+Return")
+                        .add_enabled(can_download, egui::Button::new(tr("Reinstall")))
+                        .on_hover_text(tr("Shortcut: Ctrl+Return"))
                         .on_disabled_hover_text(
-                            "This resource version disallows third-party downloads.",
+                            tr("This resource version disallows third-party downloads."),
                         );
                     let shortcut = button.enabled()
                         && !self.downloading
@@ -2174,7 +2175,7 @@ impl ResourceBrowserModal {
                         );
                     }
                 } else {
-                    ui.add_enabled(false, egui::Button::new("Reinstall"));
+                    ui.add_enabled(false, egui::Button::new(tr("Reinstall")));
                 }
             });
         });
@@ -2182,7 +2183,7 @@ impl ResourceBrowserModal {
             && version.download_url.is_none()
             && let Some(url) = super::browser_ui::safe_http_url(version.browser_download_url.as_deref())
         {
-            ui.hyperlink_to("Open manual download page", url);
+            ui.hyperlink_to(tr("Open manual download page"), url);
         }
         action
     }
@@ -2198,12 +2199,12 @@ impl ResourceBrowserModal {
             };
             match cat_req {
                 Request::Idle => {
-                    ui.label("Loading categories…");
+                    ui.label(tr("Loading categories…"));
                 }
                 Request::Loading(_) => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Loading…");
+                        ui.label(tr("Loading…"));
                     });
                 }
                 Request::Failed(err) => {
@@ -2238,7 +2239,7 @@ impl ResourceBrowserModal {
             if is_mr {
                 if !self.loaders_expanded {
                     if ui
-                        .add_sized([ui.available_width(), 22.0], egui::Button::new("Show More"))
+                        .add_sized([ui.available_width(), 22.0], egui::Button::new(tr("Show More")))
                         .clicked()
                     {
                         self.loaders_expanded = true;
@@ -2296,7 +2297,7 @@ impl ResourceBrowserModal {
                     .show_ui(ui, |ui| {
                         egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                             if version_choices.is_empty() {
-                                ui.label("Loading versions…");
+                                ui.label(tr("Loading versions…"));
                             } else {
                                 for ver in &version_choices {
                                     let mut checked =
@@ -2332,7 +2333,7 @@ impl ResourceBrowserModal {
                     .show_ui(ui, |ui| {
                         egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                             if ui
-                                .selectable_label(self.filters.mc_versions.is_empty(), "All Versions")
+                                .selectable_label(self.filters.mc_versions.is_empty(), tr("All Versions"))
                                 .clicked()
                             {
                                 self.filters.mc_versions.clear();
@@ -2443,7 +2444,7 @@ impl ResourceBrowserModal {
             if !authors.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.label("by ");
+                    ui.label(tr("by "));
                     for (idx, (name, url)) in authors.iter().enumerate() {
                         if idx > 0 {
                             ui.label(", ");
@@ -2460,7 +2461,7 @@ impl ResourceBrowserModal {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "This project has been archived. It will not receive any further updates unless the author decides to unarchive the project.",
+                        tr("This project has been archived. It will not receive any further updates unless the author decides to unarchive the project."),
                     )
                     .strong(),
                 );
@@ -2469,7 +2470,7 @@ impl ResourceBrowserModal {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.label("Donate information: ");
+                    ui.label(tr("Donate information: "));
                     for (idx, (platform, url)) in details.donations.iter().enumerate() {
                         if idx > 0 {
                             ui.label(", ");
@@ -2493,11 +2494,11 @@ impl ResourceBrowserModal {
             .collect();
             if !ext_links.is_empty() {
                 ui.add_space(4.0);
-                ui.label("External links:");
+                ui.label(tr("External links:"));
                 for (label, url) in ext_links {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.label(format!("- {label}: "));
+                        ui.label(format!("- {}: ", tr(label)));
                         ui.hyperlink_to(url, url);
                     });
                 }
@@ -2513,7 +2514,7 @@ impl ResourceBrowserModal {
             if !sel.project.author.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.label("by ");
+                    ui.label(tr("by "));
                     if sel.project.provider == ProviderTab::Modrinth {
                         ui.hyperlink_to(
                             &sel.project.author,
@@ -2590,7 +2591,7 @@ impl ResourceBrowserModal {
                 return;
             }
             Request::Failed(err) => {
-                ui.add(egui::Label::new("Unable to load versions").truncate())
+                ui.add(egui::Label::new(tr("Unable to load versions")).truncate())
                     .on_hover_text(err);
                 return;
             }
@@ -2703,13 +2704,13 @@ impl ResourceBrowserModal {
             ui.horizontal(|ui| {
                 ui.set_height(22.0);
                 ui.label(
-                    RichText::new(format!("Confirm {plural} to download"))
+                    RichText::new(tr_args("Confirm %1 to download", &[&plural]))
                         .size(13.5)
                         .strong(),
                 );
             });
             ui.separator();
-            ui.label(format!("You're about to download the following {plural}:"));
+            ui.label(tr_args("You're about to download the following %1:", &[&plural]));
             ui.add_space(4.0);
 
             if !warnings.is_empty() {
@@ -2776,24 +2777,12 @@ impl ResourceBrowserModal {
                                             });
                                             if item.expanded {
                                                 ui.indent(("review_item_children", idx), |ui| {
-                                                    ui.label(format!(
-                                                        "Filename: {}",
-                                                        item.download.version.filename
-                                                    ));
-                                                    ui.label(format!(
-                                                        "Provider: {}",
-                                                        item.download.provider.label()
-                                                    ));
+                                                    ui.label(tr_args("Filename: %1", &[&item.download.version.filename]));
+                                                    ui.label(tr_args("Provider: %1", &[item.download.provider.label()]));
                                                     if !item.required_by.is_empty() {
-                                                        ui.label(format!(
-                                                            "Required by: {}",
-                                                            item.required_by.join(", ")
-                                                        ));
+                                                        ui.label(tr_args("Required by: %1", &[&item.required_by.join(", ")]));
                                                     }
-                                                    ui.label(format!(
-                                                        "Version Type: {}",
-                                                        item.download.version.version_type
-                                                    ));
+                                                    ui.label(tr_args("Version Type: %1", &[&tr(&item.download.version.version_type)]));
                                                 });
                                             }
                                         });
@@ -2805,7 +2794,7 @@ impl ResourceBrowserModal {
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if has_deps && ui.button("Toggle Dependencies").clicked() {
+                if has_deps && ui.button(tr("Toggle Dependencies")).clicked() {
                     show_deps = !show_deps;
                     for item in &mut items {
                         if !item.required_by.is_empty() {
@@ -2815,12 +2804,12 @@ impl ResourceBrowserModal {
                 }
                 ui.label(RichText::new(format!("Only {plural} with a check will be downloaded!")).weak());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("Cancel")).clicked() {
                         close_review = true;
                     }
                     let checked_count = items.iter().filter(|d| d.download.enabled).count();
                     if ui
-                        .add_enabled(checked_count > 0, egui::Button::new("OK"))
+                        .add_enabled(checked_count > 0, egui::Button::new(tr("OK")))
                         .clicked()
                     {
                         confirm_ok = true;
@@ -3160,10 +3149,10 @@ impl ResourceUpdateDialog {
             }
             ui.set_width(dlg_w);
             ui.set_height(dlg_h);
-            ui.heading("Confirm resources to update");
+            ui.heading(tr("Confirm resources to update"));
             ui.separator();
 
-            ui.label("You're about to update the following resources:");
+            ui.label(tr("You're about to update the following resources:"));
             ui.add_space(4.0);
 
             let has_deps = report.updates.iter().any(|u| !u.required_by.is_empty());
@@ -3185,31 +3174,28 @@ impl ResourceUpdateDialog {
                                     ui.horizontal(|ui| {
                                         let cb = ui.checkbox(&mut upd.checked, RichText::new(&upd.name).strong());
                                         if upd.maybe_installed {
-                                            cb.on_hover_text("Mod was disabled as it may be already installed.");
+                                            cb.on_hover_text(tr("Mod was disabled as it may be already installed."));
                                         }
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             ui.label(RichText::new(upd.provider.label()).weak());
                                         });
                                     });
                                     ui.indent(("upd_details", idx), |ui| {
-                                        ui.label(format!("Old version: {}", upd.old_version));
-                                        ui.label(format!(
-                                            "New version: {} [{}]",
-                                            upd.new_version.version_number, upd.new_version.version_type
-                                        ));
+                                        ui.label(tr_args("Old version: %1", &[&upd.old_version]));
+                                        ui.label(tr_args("New version: %1", &[&format!("{} [{}]", upd.new_version.version_number, tr(&upd.new_version.version_type))]));
                                         if !upd.required_by.is_empty() {
-                                            ui.label(format!("Required by: {}", upd.required_by.join(", ")));
+                                            ui.label(tr_args("Required by: %1", &[&upd.required_by.join(", ")]));
                                         }
                                         if let Some(ch) = &upd.new_version.changelog
                                             && !ch.trim().is_empty()
                                         {
                                             let open = self.expanded_changelog == Some(idx);
                                             if ui
-                                                .small_button(if open {
+                                                .small_button(tr(if open {
                                                     "Hide Changelog"
                                                 } else {
                                                     "Changelog of the latest version"
-                                                })
+                                                }))
                                                 .clicked()
                                             {
                                                 self.expanded_changelog = if open { None } else { Some(idx) };
@@ -3228,17 +3214,17 @@ impl ResourceUpdateDialog {
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if has_deps && ui.button("Toggle Dependencies").clicked() {
+                if has_deps && ui.button(tr("Toggle Dependencies")).clicked() {
                     self.show_deps = !self.show_deps;
                 }
-                ui.label(RichText::new("Only resources with a check will be updated!").weak());
+                ui.label(RichText::new(tr("Only resources with a check will be updated!")).weak());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("Cancel")).clicked() {
                         action = UpdateDialogAction::Closed;
                     }
                     let count = report.updates.iter().filter(|u| u.checked).count();
                     if ui
-                        .add_enabled((count > 0 || self.disable_unavailable) && !self.applying, egui::Button::new("OK"))
+                        .add_enabled((count > 0 || self.disable_unavailable) && !self.applying, egui::Button::new(tr("OK")))
                         .clicked()
                     {
                         self.applying = true;

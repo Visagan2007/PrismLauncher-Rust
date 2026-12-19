@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.visagan2007.prismlauncherrust</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Prism Launcher (Rust)</name>
+  <summary>Manage Minecraft installations and modpacks</summary>
+  <developer id="io.github.visagan2007">
+    <name>Prism Launcher (Rust) contributors</name>
+  </developer>
+  <description>
+    <p>Prism Launcher (Rust) is an independent Rust implementation of a Minecraft instance manager.</p>
+    <p>Create separate installations with their own worlds, mods, game settings and Java versions. Import modpacks, select accounts, manage game files and launch Minecraft.</p>
+  </description>
+  <launchable type="desktop-id">io.github.visagan2007.prismlauncherrust.desktop</launchable>
+  <url type="homepage">https://github.com/Visagan2007/PrismLauncher-Rust</url>
+  <url type="bugtracker">https://github.com/Visagan2007/PrismLauncher-Rust/issues</url>
+  <url type="help">https://github.com/Visagan2007/PrismLauncher-Rust/blob/main/README.md</url>
+  <provides>
+    <binary>prism-rust</binary>
+    <mediatype>application/x-modrinth-modpack+zip</mediatype>
+  </provides>
+  <!-- The launcher itself contains no gameplay content. -->
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="@VERSION@" date="@DATE@" />
+  </releases>
+</component>

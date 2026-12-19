@@ -94,6 +94,19 @@ impl<'a> ProjectItem<'a> {
         let width = ui.available_width();
         let (rect, response) = ui.allocate_exact_size(vec2(width, self.height), Sense::click());
 
+        super::accessibility::selectable(
+            &response,
+            egui::accesskit::Role::ListBoxOption,
+            self.title,
+            self.selected,
+        );
+        response.ctx.accesskit_node_builder(response.id, |node| {
+            node.set_description(self.description.chars().take(512).collect::<String>());
+        });
+        if response.clicked() {
+            response.request_focus();
+        }
+
         let cb_rect = self.checkable.then(|| {
             let cb_size = 14.0_f32;
             let cb_x = rect.min.x + 8.0;
@@ -101,7 +114,18 @@ impl<'a> ProjectItem<'a> {
             Rect::from_min_size(pos2(cb_x, cb_y), vec2(cb_size, cb_size))
         });
         let cb_hit_rect = cb_rect.map(|r| r.expand(5.0));
-        let checkbox_clicked = response.clicked()
+        let checkbox_response = cb_hit_rect.map(|hit| {
+            let ctx = ui.ctx().clone();
+            ctx.with_accessibility_parent(response.id, || {
+                let checkbox = ui.interact(hit, response.id.with("checkbox"), Sense::click());
+                checkbox.widget_info(|| egui::WidgetInfo::selected(
+                    egui::WidgetType::Checkbox, checkbox.enabled(), self.checked, self.title,
+                ));
+                checkbox
+            })
+        });
+        let checkbox_clicked = checkbox_response.as_ref().is_some_and(Response::clicked)
+            || response.clicked()
             && cb_hit_rect.is_some_and(|hit| {
                 response
                     .interact_pointer_pos()
@@ -128,6 +152,10 @@ impl<'a> ProjectItem<'a> {
                 painter.rect_filled(rect, corner_radius, visuals.faint_bg_color);
             }
 
+            super::accessibility::paint_focus(ui, &response);
+            if let Some(checkbox) = &checkbox_response {
+                super::accessibility::paint_focus(ui, checkbox);
+            }
             if let Some(cb_rect) = cb_rect {
                 let cb_hovered = cb_hit_rect.is_some_and(|hit| ui.rect_contains_pointer(hit));
                 let widget_vis = if cb_hovered {

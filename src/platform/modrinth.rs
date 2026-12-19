@@ -511,18 +511,19 @@ fn search_typed_at(
         && let Some(project_id) = query.strip_prefix('#')
         && validate_identifier(project_id).is_ok()
     {
-        let response = request_pack_details(client, api, project_id)?;
-        if response.status() != StatusCode::NOT_FOUND {
-            return Ok(PackSearchPage {
-                packs: vec![decode_pack_search(response, "Modrinth project lookup")?],
+        match request_pack_details(client, api, project_id, None) {
+            Ok(project) => return Ok(PackSearchPage {
+                packs: vec![project],
                 total: 1,
                 next_offset: None,
                 direct_match: true,
-            });
+            }),
+            Err(error) if error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(StatusCode::NOT_FOUND) => {},
+            Err(error) => return Err(error),
         }
     }
 
-    let response = client
+    let request = client
         .get(format!("{api}/search"))
         .query(&[
             ("query", query),
@@ -530,11 +531,8 @@ fn search_typed_at(
             ("offset", &offset.to_string()),
             ("limit", &PACK_SEARCH_LIMIT.to_string()),
             ("facets", &filters.search_facets_for(project_type)),
-        ])
-        .send()
-        .map_err(reqwest::Error::without_url)
-        .context("A network error occurred. Could not load search results.")?;
-    let result: PackSearchResponse = decode_pack_search(response, "Modrinth search")?;
+        ]);
+    let result: PackSearchResponse = cached_json(request, "Modrinth search", None, true)?;
     let count = result.hits.len();
     Ok(PackSearchPage {
         packs: result.hits,
@@ -546,22 +544,6 @@ fn search_typed_at(
             .flatten(),
         direct_match: false,
     })
-}
-
-fn decode_pack_search<T: DeserializeOwned>(response: Response, action: &str) -> Result<T> {
-    decode_pack_search_with_cancel(response, action, None)
-}
-
-fn decode_pack_search_with_cancel<T: DeserializeOwned>(
-    response: Response,
-    action: &str,
-    cancelled: Option<&AtomicBool>,
-) -> Result<T> {
-    ensure!(
-        response.status() != StatusCode::CONFLICT,
-        "Modrinth API version too old!\nPlease update Prism Launcher (Rust)!"
-    );
-    decode_json_with_cancel(response, action, cancelled)
 }
 
 pub fn pack_details(project_id: &str) -> Result<PackProject> {
@@ -577,19 +559,11 @@ pub(crate) fn pack_details_cancellable(
         !cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)),
         "Modrinth modpack details cancelled"
     );
-    decode_json_with_cancel(
-        request_pack_details(&client()?, &api_base(), project_id)?,
-        "Modrinth modpack details",
-        cancelled,
-    )
+    request_pack_details(&client()?, &api_base(), project_id, cancelled)
 }
 
-fn request_pack_details(client: &Client, api: &str, project_id: &str) -> Result<Response> {
-    client
-        .get(format!("{api}/project/{project_id}"))
-        .send()
-        .map_err(reqwest::Error::without_url)
-        .context("Load Modrinth modpack details")
+fn request_pack_details(client: &Client, api: &str, project_id: &str, cancelled: Option<&AtomicBool>) -> Result<PackProject> {
+    cached_json(client.get(format!("{api}/project/{project_id}")), "Load Modrinth modpack details", cancelled, true)
 }
 
 pub fn pack_versions(project_id: &str, filters: &PackFilters) -> Result<Vec<PackVersion>> {
@@ -612,10 +586,8 @@ pub(crate) fn pack_versions_cancellable(
 pub(crate) fn pack_version_cancellable(version_id: &str, cancelled: &AtomicBool) -> Result<PackVersion> {
     validate_identifier(version_id)?;
     ensure!(!cancelled.load(Ordering::Relaxed), "Modrinth dependency lookup cancelled");
-    let response = client()?
-        .get(format!("{}/version/{version_id}", api_base()))
-        .send().map_err(reqwest::Error::without_url).context("Load Modrinth dependency version")?;
-    let version: PackVersion = decode_json_with_cancel(response, "Modrinth dependency version", Some(cancelled))?;
+    let request = client()?.get(format!("{}/version/{version_id}", api_base()));
+    let version: PackVersion = cached_json(request, "Modrinth dependency version", Some(cancelled), false)?;
     ensure!(version.id == version_id && !version.project_id.is_empty() && !version.archive.url.is_empty(),
         "Modrinth returned invalid metadata for dependency version {version_id}");
     Ok(version)
@@ -647,14 +619,11 @@ fn pack_versions_at_with_cancel(
     filters: &PackFilters,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Vec<PackVersion>> {
-    let response = client
+    let request = client
         .get(format!("{api}/project/{project_id}/version"))
-        .query(&[("include_changelog", "false")])
-        .send()
-        .map_err(reqwest::Error::without_url)
-        .context("Modrinth modpack versions")?;
+        .query(&[("include_changelog", "false")]);
     let results: Vec<serde_json::Value> =
-        decode_pack_search_with_cancel(response, "Modrinth modpack versions", cancelled)?;
+        cached_json(request, "Modrinth modpack versions", cancelled, true)?;
     Ok(parse_pack_versions(results, project_id, filters))
 }
 
@@ -711,24 +680,13 @@ pub fn pack_icon(url: &str) -> Result<image::RgbaImage> {
         is_pack_cdn(&url),
         "Modrinth pack icon URL is outside the download origin"
     );
-    let response = pack_cdn_client()?
+    let request = pack_cdn_client()?
         .get(url)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .map_err(reqwest::Error::without_url)
-        .context("Download Modrinth pack icon")?;
-    ensure!(
-        response.status().is_success(),
-        "Modrinth pack icon download returned {}",
-        response.status()
-    );
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|size| size <= PACK_ICON_MAX_BYTES),
-        "Modrinth pack icon exceeds the download size limit"
-    );
-    decode_pack_icon(response)
+        .timeout(Duration::from_secs(15));
+    use crate::system::http_cache::{self, Family, ARTWORK_MODE};
+    http_cache::request(Family::Modrinth, request, PACK_ICON_MAX_BYTES, ARTWORK_MODE, None,
+        http_cache::success, |bytes| decode_pack_icon(bytes),
+    ).context("Download Modrinth pack icon")
 }
 
 fn decode_pack_icon(source: impl Read) -> Result<image::RgbaImage> {
@@ -1204,15 +1162,25 @@ fn client_builder() -> Result<ClientBuilder> {
 }
 
 fn get_json<T: DeserializeOwned>(request: RequestBuilder, action: &str) -> Result<T> {
-    let response = request
-        .send()
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| action.to_owned())?;
-    decode_json(response, action)
+    cached_json(request, action, None, false)
 }
 
-fn decode_json<T: DeserializeOwned>(response: Response, action: &str) -> Result<T> {
-    decode_json_with_cancel(response, action, None)
+fn cached_json<T: DeserializeOwned>(request: RequestBuilder, action: &str, cancelled: Option<&AtomicBool>, check_api_version: bool) -> Result<T> {
+    use crate::system::http_cache::{self, Family, CATALOG_MODE};
+    http_cache::request(Family::Modrinth, request, MAX_JSON_BYTES, CATALOG_MODE, cancelled,
+        |response| {
+            ensure!(!check_api_version || response.status() != StatusCode::CONFLICT,
+                "Modrinth API version too old!\nPlease update Prism Launcher (Rust)!");
+            http_cache::success(response).with_context(|| format!("{action} failed ({})", response.status()))
+        },
+        |body| serde_json::from_slice(body).with_context(|| format!("Read response for {action}")),
+    )
+}
+
+fn decode_pack_search_with_cancel<T: DeserializeOwned>(response: Response, action: &str, cancelled: Option<&AtomicBool>) -> Result<T> {
+    ensure!(response.status() != StatusCode::CONFLICT,
+        "Modrinth API version too old!\nPlease update Prism Launcher (Rust)!");
+    decode_json_with_cancel(response, action, cancelled)
 }
 
 fn decode_json_with_cancel<T: DeserializeOwned>(

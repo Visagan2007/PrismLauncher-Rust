@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use super::browser_ui::{CachedIcon, IconCache, insert_icon_request};
 use super::managed_pack::plain_html;
 use super::modpack_browser::{Request, spawn_request};
@@ -140,13 +141,13 @@ impl AtlBrowser {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
                     egui::ComboBox::from_id_salt("atl_sort")
-                        .selected_text(self.sort.label())
+                        .selected_text(tr(self.sort.label()))
                         .width(bar.sort_w)
                         .truncate()
                         .icon(super::browser_ui::combo_chevron_icon)
                         .show_ui(ui, |ui| {
                             for sort in AtlSort::ALL {
-                                ui.selectable_value(&mut self.sort, sort, sort.label());
+                                ui.selectable_value(&mut self.sort, sort, tr(sort.label()));
                             }
                         });
                     super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
@@ -170,7 +171,7 @@ impl AtlBrowser {
                         egui::Margin::same(2),
                         |ui| {
                             ui.colored_label(ui.visuals().error_fg_color, error);
-                            refresh = ui.button("Retry").clicked();
+                            refresh = ui.button(tr("Retry")).clicked();
                         },
                     );
                     super::browser_ui::single_pane_frame(
@@ -188,13 +189,13 @@ impl AtlBrowser {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
                     egui::ComboBox::from_id_salt("atl_sort")
-                        .selected_text(self.sort.label())
+                        .selected_text(tr(self.sort.label()))
                         .width(bar.sort_w)
                         .truncate()
                         .icon(super::browser_ui::combo_chevron_icon)
                         .show_ui(ui, |ui| {
                             for sort in AtlSort::ALL {
-                                ui.selectable_value(&mut self.sort, sort, sort.label());
+                                ui.selectable_value(&mut self.sort, sort, tr(sort.label()));
                             }
                         });
                     super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
@@ -226,35 +227,38 @@ impl AtlBrowser {
                         egui::Margin::same(2),
                         |ui| {
                             if entries.is_empty() {
-                                ui.label("No modpacks found.");
+                                ui.label(tr("No modpacks found."));
                             }
-                            for (row_idx, pack) in entries.into_iter().enumerate() {
-                                let texture = self
-                                    .icons
-                                    .get(&pack.id)
-                                    .and_then(Request::ready)
-                                    .map(|cached| &cached.texture);
-                                let desc = description_preview(&pack.description);
-                                let item = super::ProjectItem::new(
-                                    &pack.name,
-                                    &desc,
-                                    texture,
-                                    egui::vec2(96.0, 48.0),
-                                    self.selected_pack == Some(pack.id),
-                                )
-                                .with_alternate_row(row_idx % 2 == 1)
-                                .with_sharp_selection(true);
-                                let row = item.show(ui);
-                                if row.clicked() && self.selected_pack != Some(pack.id) {
-                                    self.selected_pack = Some(pack.id);
-                                    self.selected_release = 0;
+                            super::browser_ui::show_project_rows(ui, entries.len(), |ui, rows| {
+                                for row_idx in rows {
+                                    let pack = entries[row_idx];
+                                    let texture = self
+                                        .icons
+                                        .get(&pack.id)
+                                        .and_then(Request::ready)
+                                        .map(|cached| &cached.texture);
+                                    let desc = description_preview(&pack.description);
+                                    let item = super::ProjectItem::new(
+                                        &pack.name,
+                                        &desc,
+                                        texture,
+                                        egui::vec2(96.0, 48.0),
+                                        self.selected_pack == Some(pack.id),
+                                    )
+                                    .with_alternate_row(row_idx % 2 == 1)
+                                    .with_sharp_selection(true);
+                                    let row = item.show(ui);
+                                    if row.clicked() && self.selected_pack != Some(pack.id) {
+                                        self.selected_pack = Some(pack.id);
+                                        self.selected_release = 0;
+                                    }
+                                    if ui.is_rect_visible(row.rect)
+                                        && !self.icons.contains_key(&pack.id)
+                                    {
+                                        visible.push(pack.clone());
+                                    }
                                 }
-                                if ui.is_rect_visible(row.rect)
-                                    && !self.icons.contains_key(&pack.id)
-                                {
-                                    visible.push(pack.clone());
-                                }
-                            }
+                            });
                         },
                     );
                     super::browser_ui::single_pane_frame(
@@ -281,13 +285,13 @@ impl AtlBrowser {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
                     egui::ComboBox::from_id_salt("atl_sort")
-                        .selected_text(self.sort.label())
+                        .selected_text(tr(self.sort.label()))
                         .width(bar.sort_w)
                         .truncate()
                         .icon(super::browser_ui::combo_chevron_icon)
                         .show_ui(ui, |ui| {
                             for sort in AtlSort::ALL {
-                                ui.selectable_value(&mut self.sort, sort, sort.label());
+                                ui.selectable_value(&mut self.sort, sort, tr(sort.label()));
                             }
                         });
                     super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {

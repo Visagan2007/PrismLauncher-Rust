@@ -10,6 +10,7 @@ RequestExecutionLevel user
 !define PACK_PROGID "PrismLauncherRust.InstanceArchive"
 !define LINK_PROGID "PrismLauncherRust.InstallLink"
 !define SHORTCUT "${APP_NAME}.lnk"
+Var UpdateExtract
 
 Name "${APP_NAME}"
 OutFile "${INSTALLER_PATH}"
@@ -28,6 +29,19 @@ SetCompressor /SOLID lzma
 
 Function .onInit
   SetShellVarContext current
+  StrCpy $UpdateExtract "0"
+  ReadEnvStr $R0 "PRISM_PACKAGE_UPDATE_MODE"
+  StrCmp $R0 "extract" 0 update_init_done
+  ReadEnvStr $R1 "PRISM_PACKAGE_UPDATE_TARGET"
+  StrCmp $R1 "" update_init_error
+  StrCmp $R1 "$INSTDIR" 0 update_init_error
+  StrCpy $UpdateExtract "1"
+  Goto update_init_done
+update_init_error:
+  SetErrorLevel 1
+  Abort "Invalid launcher update staging folder."
+update_init_done:
+  ClearErrors
 FunctionEnd
 
 Function un.onInit
@@ -36,11 +50,14 @@ FunctionEnd
 
 Section "${APP_NAME}" SEC_MAIN
   SectionIn RO
+  ClearErrors
   SetOutPath "$INSTDIR"
   File /oname=${EXE_NAME} "${LAUNCHER_PATH}"
   File "${PACKAGE_ROOT}\LICENSE"
   File "${PACKAGE_ROOT}\UPSTREAM-NOTICES.md"
   WriteUninstaller "$INSTDIR\${UNINSTALLER}"
+  IfErrors install_failed
+  StrCmp $UpdateExtract "1" install_done
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\${SHORTCUT}" "$INSTDIR\${EXE_NAME}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall.lnk" "$INSTDIR\${UNINSTALLER}"
@@ -90,6 +107,7 @@ install_done:
 SectionEnd
 
 Section /o "Desktop shortcut" SEC_DESKTOP
+  StrCmp $UpdateExtract "1" desktop_done
   SetOutPath "$INSTDIR"
   ClearErrors
   CreateShortcut "$DESKTOP\${SHORTCUT}" "$INSTDIR\${EXE_NAME}"

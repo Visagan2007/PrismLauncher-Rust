@@ -134,7 +134,7 @@ pub(super) fn parse_update_interval_hours(value: &str) -> u32 {
     }
 }
 
-pub(super) const DEFAULT_LANGUAGE: &str = "American English";
+pub(super) const DEFAULT_LANGUAGE: &str = super::localization::ENGLISH;
 pub(super) const DEFAULT_ICON_THEME: &str = "Simple (Colored)";
 #[cfg(test)]
 pub(super) const VALID_THEME_NAMES: &[&str] = &[
@@ -184,6 +184,10 @@ pub(super) fn application_theme(name: &str) -> Option<(Theme, &'static str)> {
         Some((Theme::Light, "Windows 9x"))
     } else if trimmed.eq_ignore_ascii_case("Fusion") {
         Some((Theme::System, "Fusion"))
+    } else if trimmed.eq_ignore_ascii_case("Breeze") {
+        Some((Theme::System, "Breeze"))
+    } else if trimmed.eq_ignore_ascii_case("macOS") {
+        Some((Theme::System, "macOS"))
     } else {
         None
     }
@@ -656,7 +660,7 @@ impl Default for Preferences {
             network_retry_limit: default_retry_limit(),
             request_timeout_secs: default_http_timeout(),
             language: DEFAULT_LANGUAGE.into(),
-            use_system_locale: true,
+            use_system_locale: false,
             theme_name: "System".into(),
             icon_theme: DEFAULT_ICON_THEME.into(),
             console_font: if cfg!(windows) { "Courier New" } else if cfg!(target_os = "macos") { "Menlo" } else { "Monospace" }.into(),
@@ -926,7 +930,7 @@ impl Preferences {
             Theme::System => {
                 if !matches!(
                     self.theme_name.as_str(),
-                    "System" | "Windows 11" | "Fusion"
+                    "System" | "Windows 11" | "Fusion" | "Breeze" | "macOS"
                 ) {
                     self.theme_name = "System".into();
                 }
@@ -962,7 +966,6 @@ impl Preferences {
             max_mb,
             jvm_args: self.jvm_args.clone(),
             ignore_java_compatibility: self.skip_java_checks,
-            low_memory_diagnostic: None,
             java_search_root: None,
             autodownload_java: self.autodownload_java,
             autodiscover_java: self.autodetect_java,
@@ -976,6 +979,7 @@ impl Preferences {
             },
             environment: self.env_vars.iter().cloned().collect(),
             demo: false,
+            cache_only: false,
             window_size: None,
             window_maximized: false,
             window_icon: None,

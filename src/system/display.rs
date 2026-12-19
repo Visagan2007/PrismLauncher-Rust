@@ -2,12 +2,17 @@ use std::sync::OnceLock;
 
 #[cfg(windows)]
 pub(crate) fn elevation_shield_pixels() -> Option<Vec<u8>> {
+    stock_icon_pixels(windows::Win32::UI::Shell::SIID_SHIELD)
+}
+
+#[cfg(windows)]
+pub(crate) fn stock_icon_pixels(id: windows::Win32::UI::Shell::SHSTOCKICONID) -> Option<Vec<u8>> {
     use windows::Win32::{
         Foundation::HANDLE,
         Graphics::Gdi::{BI_RGB, BITMAPINFO, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
             DeleteDC, DeleteObject, HBRUSH, HDC, SelectObject},
         UI::{
-            Shell::{SHGSI_ICON, SHGSI_SMALLICON, SHGetStockIconInfo, SHSTOCKICONINFO, SIID_SHIELD},
+            Shell::{SHGSI_ICON, SHGSI_SMALLICON, SHGetStockIconInfo, SHSTOCKICONINFO},
             WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx},
         },
     };
@@ -16,7 +21,7 @@ pub(crate) fn elevation_shield_pixels() -> Option<Vec<u8>> {
     let mut icon = SHSTOCKICONINFO { cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
     // The stock icon and its temporary drawing surfaces are owned by this call.
     unsafe {
-        SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICON | SHGSI_SMALLICON, &mut icon).ok()?;
+        SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_SMALLICON, &mut icon).ok()?;
         let dc = CreateCompatibleDC(HDC::default());
         let pixels = if dc.is_invalid() {
             None

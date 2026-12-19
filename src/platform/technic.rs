@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::{Client, Response};
 use reqwest::{StatusCode, Url, header, redirect};
 use serde::{Deserialize, de::DeserializeOwned};
+use crate::system::http_cache::{self, Family, CacheMode, CATALOG_MODE, ARTWORK_MODE};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -118,12 +119,12 @@ impl TechnicClient {
 
     pub(crate) fn search(&self, term: &str) -> Result<Vec<TechnicPack>> {
         let (url, direct) = search_request(&self.platform, term, self.client_id.as_deref())?;
-        let response = self.get(url, "application/json", "Find Technic modpacks")?;
-        if direct && response.status() == StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
+        match self.cached_response(url, "application/json", "Find Technic modpacks", MAX_METADATA, CATALOG_MODE,
+            |bytes| parse_search(bytes, direct))
+        {
+            Err(error) if direct && error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(StatusCode::NOT_FOUND) => Ok(Vec::new()),
+            result => result,
         }
-        let bytes = read_response(response, MAX_METADATA, "Find Technic modpacks")?;
-        parse_search(&bytes, direct)
     }
 
     pub(crate) fn details(&self, slug: &str) -> Result<TechnicPackDetails> {
@@ -154,38 +155,40 @@ impl TechnicClient {
         raw.try_into()
     }
 
-    pub(crate) fn image(&self, url: &Url) -> Result<Vec<u8>> {
-        let response = self.get(url.clone(), "image/*", "Load Technic artwork")?;
-        read_response(response, MAX_ARTWORK, "Load Technic artwork")
+    pub(crate) fn image(&self, url: &Url) -> Result<image::RgbaImage> {
+        self.cached_response(url.clone(), "image/*", "Load Technic artwork", MAX_ARTWORK, ARTWORK_MODE, |bytes| {
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(4096);
+            limits.max_image_height = Some(4096);
+            limits.max_alloc = Some(64 * 1024 * 1024);
+            reader.limits(limits);
+            Ok(image::imageops::thumbnail(&reader.decode()?, 128, 128))
+        })
     }
 
     fn json<T: DeserializeOwned>(&self, url: Url, action: &str) -> Result<T> {
-        let response = self.get(url, "application/json", action)?;
-        let bytes = read_response(response, MAX_METADATA, action)?;
-        serde_json::from_slice(&bytes).with_context(|| format!("{action}: invalid response"))
+        self.cached_response(url, "application/json", action, MAX_METADATA, CATALOG_MODE,
+            |bytes| serde_json::from_slice(bytes).with_context(|| format!("{action}: invalid response")))
     }
 
-    fn get(&self, url: Url, accept: &str, action: &str) -> Result<Response> {
+    fn cached_response<T>(&self, url: Url, accept: &str, action: &str, limit: u64, mode: CacheMode,
+        decode: impl Fn(&[u8]) -> Result<T>) -> Result<T> {
         ensure!(public_transport(&url), "{action}: unsupported URL");
-        self.client
-            .get(url)
-            .header(header::ACCEPT, accept)
-            .send()
-            .map_err(reqwest::Error::without_url)
-            .with_context(|| action.to_owned())
+        let mode = if self.client_id.is_some() { CacheMode::Bypass } else { mode };
+        http_cache::request(Family::Technic, self.client.get(url).header(header::ACCEPT, accept), limit, mode, None,
+            |response| check_response(response, action), decode)
     }
 }
 
-fn read_response(response: Response, limit: u64, action: &str) -> Result<Vec<u8>> {
+fn check_response(response: &Response, action: &str) -> Result<()> {
     let status = response.status();
     if status == StatusCode::TOO_MANY_REQUESTS
         && let Some(seconds) = super::parse_retry_after(response.headers())
     {
         bail!("{action}: HTTP 429 (retry after {seconds}s)");
     }
-    ensure!(status.is_success(), "{action}: HTTP {}", status.as_u16());
-    crate::system::http::read_limited_bytes(response, limit, None)
-        .with_context(|| action.to_owned())
+    http_cache::success(response).with_context(|| action.to_owned())
 }
 
 #[derive(Deserialize)]

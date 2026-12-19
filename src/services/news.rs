@@ -54,17 +54,19 @@ impl NewsService {
 
     /// Fetches the news feed and parses news items
     pub fn fetch_news(&self) -> Result<Vec<NewsItem>> {
-        let resp = crate::system::http::api_client()?
-            .get(&self.feed_url)
-            .send()
-            .context("Failed to fetch news feed")?
-            .error_for_status()
-            .context("News feed server returned an error")?;
-        let bytes = crate::system::http::read_limited_bytes(resp, NEWS_FEED_LIMIT, None)
-            .context("Failed to read news feed response body")?;
-        let text = String::from_utf8_lossy(&bytes);
-
-        Ok(parse_feed(&text))
+        use crate::system::http_cache::{self, Family, CacheMode};
+        http_cache::request(
+            Family::Feed, crate::system::http::api_client()?.get(&self.feed_url), NEWS_FEED_LIMIT,
+            CacheMode::Reuse(std::time::Duration::from_secs(900)), None,
+            |response| http_cache::success(response).context("News feed server returned an error"),
+            |bytes| {
+                let text = std::str::from_utf8(bytes).context("Read news feed text")?;
+                // An empty feed is valid, but an HTML error page must not become a fresh cache entry.
+                let document = roxmltree::Document::parse(text).context("Read news feed XML")?;
+                anyhow::ensure!(matches!(document.root_element().tag_name().name(), "feed" | "rss" | "RDF"), "Unexpected news feed document");
+                Ok(parse_feed(text))
+            },
+        ).context("Failed to fetch news feed")
     }
 }
 

@@ -202,7 +202,7 @@ impl Utf16Buffer {
 }
 
 /// Compare using the same FlexVer variant as Prism's Version class.
-pub(super) fn compare_versions(left: &str, right: &str) -> Ordering {
+pub(crate) fn compare_versions(left: &str, right: &str) -> Ordering {
     let left_buf = Utf16Buffer::from_str(left);
     let right_buf = Utf16Buffer::from_str(right);
     let mut left = VersionSections(left_buf.as_slice());

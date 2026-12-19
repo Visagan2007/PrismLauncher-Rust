@@ -139,20 +139,22 @@ pub(crate) fn fetch_lists() -> Result<LegacyFtbLists> {
 }
 
 fn fetch_lists_from(client: &Client, base: &Url) -> Result<LegacyFtbLists> {
-    let public = get_bytes(
+    let public = cached_response(
         client,
         base.join("static/modpacks.xml")?,
         "Load FTB Legacy public packs",
         MAX_CATALOG_BYTES,
-    )
-    .and_then(|bytes| parse_list(&bytes, LegacyFtbKind::Public, None));
-    let third_party = get_bytes(
+        crate::system::http_cache::CATALOG_MODE,
+        |bytes| parse_list(bytes, LegacyFtbKind::Public, None),
+    );
+    let third_party = cached_response(
         client,
         base.join("static/thirdparty.xml")?,
         "Load FTB Legacy third party packs",
         MAX_CATALOG_BYTES,
-    )
-    .and_then(|bytes| parse_list(&bytes, LegacyFtbKind::ThirdParty, None));
+        crate::system::http_cache::CATALOG_MODE,
+        |bytes| parse_list(bytes, LegacyFtbKind::ThirdParty, None),
+    );
     Ok(LegacyFtbLists {
         public: public.context("Could not load the FTB Legacy public catalog")?,
         third_party: third_party.context("Could not load the FTB Legacy third party catalog")?,
@@ -167,13 +169,14 @@ pub(crate) fn fetch_private(code: &str) -> Result<Vec<LegacyFtbPack>> {
 fn fetch_private_from(client: &Client, base: &Url, code: &str) -> Result<Vec<LegacyFtbPack>> {
     let code = pack_code(code)?;
     let url = path_from(base, &["static", &format!("{code}.xml")])?;
-    let bytes = get_bytes(
+    let packs = cached_response(
         client,
         url,
         "Look up FTB Legacy private pack",
         MAX_CATALOG_BYTES,
+        crate::system::http_cache::CacheMode::Bypass,
+        |bytes| parse_list(bytes, LegacyFtbKind::Private, Some(code)),
     )?;
-    let packs = parse_list(&bytes, LegacyFtbKind::Private, Some(code))?;
     ensure!(
         !packs.is_empty(),
         "The private code did not return an FTB Legacy pack"
@@ -434,20 +437,21 @@ fn download_from_with_progress(
 pub(crate) fn pack_icon(pack: &LegacyFtbPack) -> Result<image::RgbaImage> {
     let base = Url::parse(&cdn_base())?;
     let url = path_from(&base, &["static", &pack.logo])?;
-    let bytes = get_bytes(
+    cached_response(
         &client(&base)?,
         url,
         "Load FTB Legacy artwork",
         MAX_ART_BYTES,
-    )?;
-    super::decode_icon(
-        &bytes,
+        if pack.kind == LegacyFtbKind::Private { crate::system::http_cache::CacheMode::Bypass }
+            else { crate::system::http_cache::ARTWORK_MODE },
+        |bytes| super::decode_icon(
+        bytes,
         &[
             image::ImageFormat::Png,
             image::ImageFormat::Jpeg,
             image::ImageFormat::WebP,
         ],
-        "FTB Legacy artwork",
+        "FTB Legacy artwork"),
     )
 }
 
@@ -499,6 +503,11 @@ fn send(client: &Client, url: Url, action: &str, deadline: Option<Duration>) -> 
         .send()
         .map_err(reqwest::Error::without_url)
         .with_context(|| action.to_owned())?;
+    check_status(&response, action)?;
+    Ok(response)
+}
+
+fn check_status(response: &Response, action: &str) -> Result<()> {
     let status = response.status();
     if status == StatusCode::TOO_MANY_REQUESTS
         && let Some(seconds) = super::parse_retry_after(response.headers())
@@ -509,13 +518,15 @@ fn send(client: &Client, url: Url, action: &str, deadline: Option<Duration>) -> 
         status.is_success() && status != StatusCode::PARTIAL_CONTENT,
         "{action} failed (HTTP {status})"
     );
-    Ok(response)
+    Ok(())
 }
 
-fn get_bytes(client: &Client, url: Url, action: &str, limit: u64) -> Result<Vec<u8>> {
-    let response = send(client, url, action, Some(Duration::from_secs(30)))?;
-    crate::system::http::read_limited_bytes(response, limit, None)
-        .context("Could not read the FTB Legacy response")
+fn cached_response<T>(client: &Client, url: Url, action: &str, limit: u64,
+    mode: crate::system::http_cache::CacheMode, decode: impl Fn(&[u8]) -> Result<T>,
+) -> Result<T> {
+    use crate::system::http_cache::{self, Family};
+    http_cache::request(Family::Ftb, client.get(url).timeout(Duration::from_secs(30)), limit, mode, None,
+        |response| check_status(response, action), decode)
 }
 
 #[cfg(test)]

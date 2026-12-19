@@ -2,6 +2,224 @@ use super::*;
 use std::collections::BTreeMap;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+fn linked_copy_options(mode: InstanceCopyMode) -> InstanceCopyOptions<'static> {
+    InstanceCopyOptions {
+        mode,
+        group: "Copies",
+        icon: "grass",
+        keep_playtime: false,
+        copy_game_options: true,
+        copy_saves: true,
+        copy_resource_packs: true,
+        copy_shader_packs: true,
+        copy_servers: true,
+        copy_mods: true,
+        copy_screenshots: false,
+    }
+}
+
+#[test]
+fn multiple_instance_roots_share_ids_groups_copy_rename_and_trash() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path().join("Launcher");
+    let extra = temporary.path().join("Extra");
+    let other = temporary.path().join("Other");
+    fs::create_dir(&extra)?;
+    fs::create_dir(&other)?;
+    let extra_config = vec![extra.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()];
+    let store = Store::with_instance_dirs(root.clone(), root.join("instances"), &extra_config)?;
+    fs::write(root.join("prism-rust.json"), serde_json::to_vec(&json!({
+        "instances_folder": "instances", "additional_instance_dirs": extra_config,
+    }))?)?;
+    let primary = store.create("Shared", "Primary", "1.21.1", "default")?;
+    let alternate = store.for_location(&extra)?.create("Shared", "Secondary", "1.21.1", "grass")?;
+    assert_eq!(alternate.id, "Shared(1)");
+    assert_eq!(alternate.path.parent(), Some(extra.canonicalize()?.as_path()));
+    let reopened = Store::new(root.clone())?;
+    assert_eq!(reopened.list()?.len(), 2);
+    assert_eq!(reopened.refresh_for_launch(&alternate)?.path, alternate.path);
+    assert_eq!(reopened.shortcut_target(&alternate)?, alternate.persisted_uuid().unwrap());
+    reopened.set_notes(&alternate, "secondary notes")?;
+    assert_eq!(reopened.notes(&alternate)?, "secondary notes");
+    let copy = reopened.copy(&alternate, "Secondary copy")?;
+    assert_eq!(copy.path.parent(), alternate.path.parent());
+    assert!(reopened.rename_instance_folder(&copy, &primary.id).is_err());
+    let renamed = reopened.rename_instance_folder(&copy, "Renamed")?;
+    assert_eq!(renamed.path.parent(), alternate.path.parent());
+    assert_eq!(renamed.group, "Secondary");
+    // An externally-created duplicate is claimed by the primary root.
+    let duplicate = other.join(&primary.id);
+    fs::create_dir(&duplicate)?;
+    fs::copy(primary.path.join(CONFIG), duplicate.join(CONFIG))?;
+    fs::copy(primary.path.join(PACK), duplicate.join(PACK))?;
+    assert_eq!(reopened.list()?.iter().filter(|entry| entry.id == primary.id).count(), 1);
+    assert_eq!(reopened.list()?.iter().find(|entry| entry.id == primary.id).unwrap().path, primary.path);
+    reopened.delete_with_local_undo(&primary)?;
+    reopened.delete_with_local_undo(&renamed)?;
+    let restored = reopened.restore_last_deleted()?.instance;
+    assert_eq!(restored.path, renamed.path);
+    assert_eq!(restored.group, "Secondary");
+    let restored_primary = reopened.restore_last_deleted()?.instance;
+    assert_ne!(restored_primary.id, primary.id);
+    assert_eq!(restored_primary.path.parent(), primary.path.parent());
+    // Missing secondary storage does not hide the remaining roots or permit creating into it.
+    let hidden = temporary.path().join("Unavailable");
+    fs::rename(&extra, &hidden)?;
+    assert!(reopened.for_location(&extra).is_err());
+    assert!(reopened.refresh_for_launch(&alternate).is_err());
+    assert!(reopened.list()?.iter().all(|entry| entry.path.parent() != Some(alternate.path.parent().unwrap())));
+    fs::rename(&hidden, &extra)?;
+    assert_eq!(reopened.refresh_for_launch(&alternate)?.path, alternate.path);
+    Ok(())
+}
+
+#[test]
+fn multiple_instance_roots_discover_external_links_and_restore_link_without_touching_target() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path().join("Launcher");
+    let extra = temporary.path().join("Extra");
+    fs::create_dir(&extra)?;
+    let store = Store::with_instance_dirs(root.clone(), root.join("instances"), &[extra.to_string_lossy().into_owned()])?;
+    let capability = CopyCapabilities::detect(store.instances_dir());
+    if !capability.symbolic || capability.symbolic_permission_required {
+        return Ok(());
+    }
+    let own = store.create("Inside", "", "1.21.1", "default")?;
+    let external_store = Store::new(temporary.path().join("External"))?;
+    let external = external_store.create("Outside", "", "1.21.1", "default")?;
+    let alias = extra.canonicalize()?.join("ExternalLink");
+    let internal_alias = extra.join("DuplicateLink");
+    linked_copy::create_symbolic_link(&own.path, &internal_alias, true)?;
+    let relative_target = PathBuf::from("..").join("External").join("instances").join("Outside");
+    linked_copy::create_symbolic_link(&relative_target, &alias, true)?;
+    assert_eq!(alias.canonicalize()?, external.path);
+    let profiles = store.list()?;
+    assert!(!profiles.iter().any(|item| item.id == "DuplicateLink"));
+    let linked = profiles.iter().find(|item| item.id == "ExternalLink").context("External link was not discovered")?;
+    assert_eq!(linked.path, alias);
+    assert_eq!(store.refresh_for_launch(linked)?.game_dir().canonicalize()?, external.game_dir().canonicalize()?);
+    // Updating an externally linked instance must stage beside its real directory and
+    // leave the alias intact, including recovery after an interrupted swap.
+    let (physical_store, physical) = store.for_instance_update(linked)?;
+    let replacement = physical_store.stage()?;
+    copy_directory(&physical, replacement.path())?;
+    fs::write(replacement.path().join("updated"), b"updated")?;
+    physical_store.replace_instance_stage(replacement.path(), &physical, "fixture")?;
+    assert!(alias.symlink_metadata()?.is_symlink());
+    assert_eq!(fs::read(alias.join("updated"))?, b"updated");
+    let backup = physical_store.stage()?.keep();
+    fs::write(backup.join("target-id"), "Outside")?;
+    fs::rename(&physical, backup.join("previous-instance"))?;
+    let reopened = Store::with_instance_dirs(root.clone(), root.join("instances"), &[extra.to_string_lossy().into_owned()])?;
+    assert_eq!(reopened.refresh_for_launch(linked)?.path, alias);
+    assert!(!backup.exists());
+    store.delete_with_local_undo(linked)?;
+    assert!(external.path.is_dir());
+    assert!(alias.symlink_metadata().is_err());
+    let restored = store.restore_last_deleted()?.instance;
+    assert_eq!(restored.path, alias);
+    assert_eq!(restored.path.canonicalize()?, external.path);
+    store.delete_instance(&restored, DeleteMode::Permanent)?;
+    assert!(external.path.is_dir());
+    assert!(alias.symlink_metadata().is_err());
+    Ok(())
+}
+
+#[test]
+fn instance_hard_link_and_clone_preserve_independent_launcher_files_and_saves() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let store = Store::new(temporary.path().to_owned())?;
+    let source = store.create("Original", "Original", "1.21.1", "default")?;
+    let game = source.game_dir();
+    for sub in ["mods", "saves", "screenshots"] {
+        fs::create_dir_all(game.join(sub))?;
+        fs::write(game.join(sub).join("data"), vec![7_u8; 128 * 1024 + 13])?;
+    }
+    let capabilities = CopyCapabilities::detect(store.instances_dir());
+    ensure!(capabilities.hard, "Test filesystem must support hard links");
+    let copy = store.copy_with_options(&source, "Hard", linked_copy_options(
+        InstanceCopyMode::HardLinks { separate_saves: true },
+    ))?;
+    assert!(!copy.game_dir().join("screenshots").exists());
+    assert_ne!(source.persisted_uuid(), copy.persisted_uuid());
+    assert_eq!(read_config(&source.path)?.get("name").as_deref(), Some("Original"));
+    fs::write(copy.game_dir().join("mods/data"), b"shared")?;
+    assert_eq!(fs::read(game.join("mods/data"))?, b"shared");
+    fs::write(copy.game_dir().join("saves/data"), b"independent")?;
+    assert_ne!(fs::read(game.join("saves/data"))?, b"independent");
+    assert!(store.linked_dependents(&source.id)?.is_empty());
+    if capabilities.clone {
+        let clone = store.copy_with_options(&source, "Reflink", linked_copy_options(InstanceCopyMode::Clone))?;
+        assert_eq!(fs::read(clone.game_dir().join("saves/data"))?, fs::read(game.join("saves/data"))?);
+        fs::write(clone.game_dir().join("saves/data"), b"cloned")?;
+        assert_ne!(fs::read(game.join("saves/data"))?, b"cloned");
+    } else {
+        eprintln!("Filesystem does not support native copy-on-write cloning");
+    }
+    Ok(())
+}
+
+#[test]
+fn instance_symbolic_copy_materializes_links_and_preserves_dependencies() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let store = Store::new(temporary.path().to_owned())?;
+    let source = store.create("Original", "", "1.21.1", "default")?;
+    let capabilities = CopyCapabilities::detect(store.instances_dir());
+    if !capabilities.symbolic || capabilities.symbolic_permission_required {
+        eprintln!("Native symbolic links require permissions on the test filesystem");
+        return Ok(());
+    }
+    let game = source.game_dir();
+    for sub in ["mods", "saves", "screenshots"] {
+        fs::create_dir_all(game.join(sub))?;
+        fs::write(game.join(sub).join("data"), b"original")?;
+    }
+    fs::write(game.join("allowed_symlinks.txt"), b"# original")?;
+    let first = store.copy_with_options(&source, "Directory Links", linked_copy_options(
+        InstanceCopyMode::SymbolicLinks { recursive: false, separate_saves: true },
+    ))?;
+    assert!(first.game_dir().join("mods").symlink_metadata()?.is_symlink());
+    assert!(!first.game_dir().join("saves").symlink_metadata()?.is_symlink());
+    assert!(!first.game_dir().join("screenshots").exists());
+    assert!(!first.path.join(CONFIG).symlink_metadata()?.is_symlink());
+    assert!(!first.game_dir().join("allowed_symlinks.txt").symlink_metadata()?.is_symlink());
+    assert_eq!(fs::read(game.join("allowed_symlinks.txt"))?, b"# original");
+    assert!(fs::read_to_string(first.game_dir().join("allowed_symlinks.txt"))?.contains(
+        &components::strip_windows_verbatim(game.canonicalize()?).to_string_lossy().into_owned()));
+    let recursive = store.copy_with_options(&first, "File Links", linked_copy_options(
+        InstanceCopyMode::SymbolicLinks { recursive: true, separate_saves: true },
+    ))?;
+    assert!(!recursive.game_dir().join("mods").symlink_metadata()?.is_symlink());
+    assert!(recursive.game_dir().join("mods/data").symlink_metadata()?.is_symlink());
+    assert_eq!(store.linked_dependents(&first.id)?, vec!["File Links"]);
+    assert_eq!(store.linked_dependents(&source.id)?.len(), 2);
+    let independent = store.copy(&recursive, "Independent")?;
+    assert!(!independent.game_dir().join("mods/data").symlink_metadata()?.is_symlink());
+    assert_eq!(read_config(&independent.path)?.get("linkedInstances"), None);
+    fs::write(independent.game_dir().join("mods/data"), b"independent")?;
+    assert_eq!(fs::read(game.join("mods/data"))?, b"original");
+    let outside = temporary.path().join("outside");
+    fs::write(&outside, b"outside")?;
+    linked_copy::create_symbolic_link(&outside, &source.game_dir().join("foreign"), false)?;
+    assert!(store.copy_with_options(&source, "Rejected", linked_copy_options(
+        InstanceCopyMode::SymbolicLinks { recursive: false, separate_saves: true },
+    )).is_err());
+    assert!(!store.instances_dir().join("Rejected").exists());
+    // An upstream nonrecursive copy may have a symlink for the entire game directory.
+    fs::remove_file(source.game_dir().join("foreign"))?;
+    let upstream_link = store.create("Upstream Linked", "", "1.21.1", "default")?;
+    fs::remove_dir(upstream_link.game_dir())?;
+    linked_copy::create_symbolic_link(&source.game_dir(), &upstream_link.game_dir(), true)?;
+    write_config_value(&upstream_link.path, "linkedInstances", &serde_json::to_string(&[&source.id])?)?;
+    assert_eq!(upstream_link.checked_game_dir()?.canonicalize()?, game.canonicalize()?);
+    let materialized = store.copy(&upstream_link, "Upstream Materialized")?;
+    assert!(!materialized.game_dir().symlink_metadata()?.is_symlink());
+    assert_eq!(fs::read(materialized.game_dir().join("mods/data"))?, b"original");
+    store.delete_instance(&first, DeleteMode::Permanent)?;
+    assert_eq!(fs::read(game.join("mods/data"))?, b"original");
+    Ok(())
+}
+
 #[test]
 fn automatic_java_persists_without_overwriting_a_new_manual_override() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -64,6 +282,7 @@ fn clone_filters_both_game_roots_and_preserves_source_data() -> Result<()> {
         &source,
         "Cloned",
         InstanceCopyOptions {
+            mode: InstanceCopyMode::Copy,
             group: "Selected group",
             icon: "diamond",
             keep_playtime: false,
@@ -729,7 +948,7 @@ fn java_compatibility_setting_follows_the_location_override() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn refuses_symlinked_instances_and_copy_entries() -> Result<()> {
+fn discovers_external_instance_links_but_rejects_undeclared_game_links() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::new(directory.path().join("data"))?;
     let instance = store.create("Instance", "", "1.21.1", "default")?;
@@ -739,7 +958,7 @@ fn refuses_symlinked_instances_and_copy_entries() -> Result<()> {
     std::os::unix::fs::symlink(&external, store.instances_dir().join("Link"))?;
     std::os::unix::fs::symlink(&external, instance.game_dir().join("link"))?;
 
-    assert_eq!(store.list()?.len(), 1);
+    assert_eq!(store.list()?.len(), 2);
     assert!(store.copy(&instance, "Copy").is_err());
     assert!(
         store
@@ -748,7 +967,7 @@ fn refuses_symlinked_instances_and_copy_entries() -> Result<()> {
     );
     assert!(!directory.path().join("blocked.zip").exists());
     assert_eq!(fs::read_to_string(external.join(CONFIG))?, "name=External");
-    assert_eq!(store.list()?.len(), 1);
+    assert_eq!(store.list()?.len(), 2);
     Ok(())
 }
 
@@ -1241,6 +1460,7 @@ fn copy_with_options_with_progress_reports_progress_and_aborts_without_staging_l
         &source,
         "Copied Pack",
         InstanceCopyOptions {
+            mode: InstanceCopyMode::Copy,
             group: "Copies",
             icon: "diamond",
             keep_playtime: true,
@@ -1292,6 +1512,7 @@ fn copy_with_options_with_progress_reports_progress_and_aborts_without_staging_l
             &source,
             "Aborted Copy",
             InstanceCopyOptions {
+            mode: InstanceCopyMode::Copy,
                 group: "Copies",
                 icon: "diamond",
                 keep_playtime: true,

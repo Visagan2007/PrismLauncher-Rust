@@ -13,47 +13,55 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use tempfile::{NamedTempFile, TempDir};
 
-use crate::forge::{prepare_forge_with_progress, prepare_legacy_fml_with_progress};
-use crate::instances::resources::ResourceKind;
+use crate::forge::{PreparedForge, prepare_forge_from_cache, prepare_forge_with_progress, prepare_legacy_fml_with_progress};
+use crate::instances::resources::{ResourceKind, scan_resources_with_cancel};
 use crate::instances::{
-    Instance, components::patch_jvm_agent_args, is_local_jar_mod, merge_local_jar_mods,
-    resolve_jar_mods,
+    Instance, components::patch_jvm_arguments, is_local_jar_mod, merge_local_jar_mods,
 };
 use crate::java_detector::{JavaRuntime, discover_java_runtimes, launch_java_properties_cached};
 use crate::system::progress::TaskProgress;
 
 use super::assets_libs::{
-    allowed, allowed_with_features, check_cancelled, download_client, download_with_progress,
+    NativeDestination, allowed_with_features, check_cancelled, copy_hash, download_client,
+    download_with_progress, extract_natives, has_verified_download, read_cached_assets,
     install_assets_with_progress, install_libraries_with_progress,
-    install_log_configuration_with_progress, read_json_file, reconstruct_legacy_assets, segment, select_libraries,
+    install_log_configuration_with_progress, parse_patch_libraries, read_json_file,
+    reconstruct_legacy_assets, segment, select_libraries_with_patches,
 };
 use super::custom_commands::{CommandContext, CommandPhase};
-use super::loaders::{read_loader_profile, version_details};
+use super::loaders::{read_loader_profile, resolve_loader_profile, version_details, version_details_with_cache_policy};
 use super::log_format::{LogItem, LogParser};
 use super::models::{
     Argument, ArgumentValue, Arguments, Components, LaunchComponents, LaunchSettings, LaunchTarget,
     LiteLoaderSelection, LoaderProfile, MinecraftLoader, Platform, ResolvedLaunchTarget, Session,
     VersionDetails,
 };
+use super::offline::OfflineFiles;
 use super::runtime_libraries::{RuntimeKind, RuntimeSelection, apply_runtime_libraries};
 use super::{DEFAULT_MINECRAFT_PORT, MAX_LOG_LINE, METADATA_LIMIT, OUTPUT_DRAIN_GRACE};
 use super::{legacy_applet, server_lookup};
-use crate::instances::components::{resolve_component_patch_overrides, strip_windows_verbatim};
+use crate::instances::components::{
+    ComponentPatchOverrides, PatchAgent, PatchJar, resolve_component_patch_overrides, strip_windows_verbatim,
+};
 
 pub(super) fn is_legacy_applet(details: &VersionDetails, components: &LaunchComponents) -> bool {
+    let legacy_fml = matches!(components.loader, Some((MinecraftLoader::Forge, _)))
+        && crate::forge::supports_legacy_fml(&details.id);
+    let provider_args = if legacy_fml { None } else { details.minecraft_arguments.as_deref() };
     let no_tweaker = components.patch_overrides.tweakers.is_empty()
-        && !details
-            .minecraft_arguments
-            .as_deref()
+        && !components.patch_overrides.minecraft_arguments.as_deref()
+            .or(provider_args)
             .is_some_and(|args| args.contains("--tweakClass"));
-    let pre_1_6 = details.id == "1.5.2" || details.asset_index.id == "pre-1.6";
+    let explicit_applet = components.patch_overrides.applet_class.is_some()
+        || components.patch_overrides.traits.iter().any(|value| matches!(value.as_str(), "legacyLaunch" | "noapplet"));
+    let pre_1_6 = details.id == "1.5.2" || details.asset_index.id == "pre-1.6" || explicit_applet || legacy_fml;
     let compatible_loader = match &components.loader {
         None => true,
-        Some((MinecraftLoader::Forge, _)) => details.id == "1.5.2",
+        Some((MinecraftLoader::Forge, _)) => legacy_fml,
         Some(_) => false,
     };
     pre_1_6 && no_tweaker && compatible_loader && components.lite_loader.is_none()
-        && components.patch_overrides.main_class.is_none()
+        && (components.patch_overrides.main_class.is_none() || explicit_applet)
 }
 
 pub(super) fn apply_prism_launch_metadata(details: &mut VersionDetails, components: &mut LaunchComponents) {
@@ -70,8 +78,168 @@ pub(super) fn apply_prism_launch_metadata(details: &mut VersionDetails, componen
     if components.patch_overrides.compatible_java_majors.is_empty() {
         components.patch_overrides.compatible_java_majors = std::mem::take(&mut details.prism.java_majors);
     }
+    if components.patch_overrides.applet_class.is_none() {
+        components.patch_overrides.applet_class = details.prism.applet_class.take();
+    }
     components.patch_overrides.traits.append(&mut details.prism.traits);
-    components.extra_jvm_args.append(&mut details.prism.jvm_args);
+    let mut base_jvm_args = std::mem::take(&mut details.prism.jvm_args);
+    base_jvm_args.append(&mut components.extra_jvm_args);
+    components.extra_jvm_args = base_jvm_args;
+}
+
+fn apply_local_version_properties(details: &mut VersionDetails, components: &LaunchComponents) -> Result<()> {
+    if let Some(kind) = &components.patch_overrides.minecraft_type {
+        details.kind.clone_from(kind);
+    }
+    if let Some(assets) = &components.patch_overrides.assets {
+        details.asset_index = serde_json::from_value(assets.clone())
+            .context("Read the Minecraft asset index from the local component patch")?;
+    }
+    Ok(())
+}
+
+fn resolve_instance_profile(
+    client: &reqwest::blocking::Client, root: &Path, instance: &Instance,
+    cancelled: &AtomicBool, cache_only: bool,
+) -> Result<(VersionDetails, LaunchComponents)> {
+    let mut components = launch_components(instance)?;
+    let metadata = version_details_with_cache_policy(client, root, &instance.version, cancelled, cache_only);
+    let mut details = if cache_only {
+        metadata.context("Launch online to cache the required Minecraft metadata")?
+    } else {
+        metadata?
+    };
+    apply_prism_launch_metadata(&mut details, &mut components);
+    apply_local_version_properties(&mut details, &components)?;
+    Ok((details, components))
+}
+
+struct PreparedLoaderProfile {
+    loader: Option<LoaderProfile>,
+    forge: Option<PreparedForge>,
+    jar_mods: Vec<PathBuf>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_loader_profile(
+    client: &reqwest::blocking::Client, root: &Path, game_dir: &Path,
+    details: &mut VersionDetails, components: &LaunchComponents, base_jar: &Path,
+    legacy_applet: bool, platform: &Platform, cancelled: &AtomicBool, workers: usize,
+    notify: &impl Fn(String), progress: Option<&Arc<TaskProgress>>, offline: Option<&OfflineFiles>,
+) -> Result<PreparedLoaderProfile> {
+    let cache_only = offline.is_some();
+    let libraries = root.join("libraries");
+    let mut jar_mods = Vec::new();
+    let mut loader_profile = prepare_liteloader_profile(
+        client, root, &details.id, components.lite_loader.as_ref(), cancelled, notify, progress, cache_only,
+    )?;
+    let mut forge_profile = None;
+    if let Some((loader, version)) = &components.loader {
+        if legacy_applet {
+            notify(format!("Checking Forge {version} legacy FML libraries…"));
+            let prepared = prepare_legacy_fml_with_progress(
+                version, &details.id, &libraries, game_dir, cancelled, progress, offline,
+            )?;
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(strip_windows_verbatim(prepared.lib_dir), game_dir.join("lib"));
+            jar_mods.push(prepared.jar_mod);
+        } else {
+            let status = format!("Checking {} {version} libraries…", loader.name());
+            set_phase_status(progress, &status);
+            notify(status);
+            if let Some(forge) = loader.forge_loader() {
+                forge_profile = Some(if let Some(offline) = offline {
+                    prepare_forge_from_cache(forge, version, &details.id, &libraries, base_jar, cancelled, offline)?
+                } else {
+                    prepare_forge_with_progress(forge, version, &details.id, &libraries, base_jar, cancelled, workers, progress)?
+                });
+            } else {
+                let read_profile = if details.prism.resolved { resolve_loader_profile } else { read_loader_profile };
+                loader_profile = Some(read_profile(client, root, *loader, &details.id, version, cancelled, cache_only)?);
+            }
+        }
+    }
+    apply_runtime_libraries(
+        &components.runtime_libraries, legacy_applet, platform, root, &mut details.libraries,
+        loader_profile.as_mut(), forge_profile.as_mut(), cancelled, cache_only,
+    )?;
+    Ok(PreparedLoaderProfile {loader: loader_profile, forge: forge_profile, jar_mods})
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_component_support_files(
+    client: &reqwest::blocking::Client,
+    overrides: &ComponentPatchOverrides,
+    agents: &[PatchAgent],
+    instance: &Path,
+    libraries: &Path,
+    platform: &Platform,
+    cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
+    offline: Option<&OfflineFiles>,
+) -> Result<Vec<String>> {
+    use super::assets_libs::{PatchLibrary, install_patch_libraries_with_progress};
+
+    let local = instance.join("libraries");
+    // Prism collects mod declarations in the profile without adding them to
+    // LibrariesTask or the launch classpath.
+    parse_patch_libraries(&overrides.mods, &local).context("Read local component mod declarations")?;
+    let mut auxiliary_files = parse_patch_libraries(&overrides.maven_files, &local)?;
+    auxiliary_files.retain(|file| !matches!(file, PatchLibrary::Mojang(library) if !library.natives.is_empty()));
+    if !auxiliary_files.is_empty() {
+        install_patch_libraries_with_progress(
+            client, &auxiliary_files, libraries, None, platform, cancelled, progress, offline,
+        )?;
+    }
+
+    let mut arguments = Vec::new();
+    for agent in agents {
+        let files = parse_patch_libraries(std::slice::from_ref(&agent.library), &agent.local_root)?;
+        if matches!(files.first(), Some(PatchLibrary::Mojang(library)) if !library.natives.is_empty()) {
+            continue;
+        }
+        for path in install_patch_libraries_with_progress(
+            client, &files, libraries, None, platform, cancelled, progress, offline,
+        )? {
+            let path = strip_windows_verbatim(path);
+            let mut argument = format!("-javaagent:{}", path.display());
+            if let Some(value) = &agent.argument {
+                argument.push('=');
+                argument.push_str(value);
+            }
+            arguments.push(argument);
+        }
+    }
+    Ok(arguments)
+}
+
+fn prepare_patch_jar(
+    client: &reqwest::blocking::Client,
+    jar: &PatchJar,
+    libraries: &Path,
+    platform: &Platform,
+    cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>,
+    offline: Option<&OfflineFiles>,
+) -> Result<Option<PathBuf>> {
+    check_cancelled(cancelled)?;
+    match jar {
+        PatchJar::Local(path) => {
+            if let Some(offline) = offline {
+                offline.check(path, path.is_file());
+            } else {
+                ensure!(path.is_file(), "Local jar is missing at {}", path.display());
+            }
+            Ok(Some(strip_windows_verbatim(path.clone())))
+        }
+        PatchJar::Library { definition, local_root } => {
+            let files = parse_patch_libraries(std::slice::from_ref(definition), local_root)?;
+            let paths = super::assets_libs::install_patch_libraries_with_progress(
+                client, &files, libraries, None, platform, cancelled, progress, offline,
+            )?;
+            Ok(paths.into_iter().next().map(strip_windows_verbatim))
+        }
+    }
 }
 
 fn prepare_liteloader_profile(
@@ -82,6 +250,7 @@ fn prepare_liteloader_profile(
     cancelled: &AtomicBool,
     notify: impl Fn(String),
     progress: Option<&Arc<TaskProgress>>,
+    cache_only: bool,
 ) -> Result<Option<LoaderProfile>> {
     let Some(selection) = selection.filter(|selection| !selection.local) else {
         return Ok(None);
@@ -89,7 +258,7 @@ fn prepare_liteloader_profile(
     let status = format!("Checking LiteLoader {} libraries", selection.version);
     notify(format!("{status}…"));
     set_phase_status(progress, format!("{status}..."));
-    super::loaders::read_liteloader_profile(client, root, minecraft, &selection.version, cancelled)
+    super::loaders::read_liteloader_profile(client, root, minecraft, &selection.version, cancelled, cache_only)
         .map(Some)
 }
 
@@ -200,8 +369,10 @@ pub(super) fn effective_launch_environment(settings: &LaunchSettings) -> BTreeMa
     }
 }
 
-pub(crate) fn supports_world_join(root: &Path, version: &str) -> Result<bool> {
-    let details = version_details(&download_client()?, root, version, &AtomicBool::new(false))?;
+pub(crate) fn supports_world_join(root: &Path, instance: &Instance) -> Result<bool> {
+    let mut details = version_details(&download_client()?, root, &instance.version, &AtomicBool::new(false))?;
+    let mut traits = resolve_component_patch_overrides(instance)?.traits;
+    traits.append(&mut details.prism.traits);
     let platform = Platform {
         name: platform_name()?,
         arch: std::env::consts::ARCH.into(),
@@ -209,6 +380,7 @@ pub(crate) fn supports_world_join(root: &Path, version: &str) -> Result<bool> {
     };
     supports_quick_play(
         details.arguments.as_ref(),
+        &traits,
         &platform,
         "is_quick_play_singleplayer",
     )
@@ -235,7 +407,6 @@ pub(crate) fn download_instance_files_with_progress(
     let game_dir = instance.checked_game_dir()?;
     fs::create_dir_all(&game_dir).context("Create Minecraft folder")?;
     let game_dir = strip_windows_verbatim(game_dir.canonicalize().context("Open Minecraft folder")?);
-    let mut components = launch_components(instance)?;
     let client = download_client()?;
     let platform = Platform {
         name: platform_name()?,
@@ -247,8 +418,10 @@ pub(crate) fn download_instance_files_with_progress(
         progress,
         format!("Reading Minecraft {} metadata...", instance.version),
     );
-    let mut details = version_details(&client, &root, &instance.version, cancelled)?;
-    apply_prism_launch_metadata(&mut details, &mut components);
+    let (mut details, components) = resolve_instance_profile(&client, &root, instance, cancelled, false)?;
+    for warning in &components.patch_overrides.warnings {
+        notify(format!("[WARN] {warning}"));
+    }
     let legacy_applet = is_legacy_applet(&details, &components);
     let libraries = root.join("libraries");
     let assets = root.join("assets");
@@ -258,68 +431,24 @@ pub(crate) fn download_instance_files_with_progress(
         &client,
         &root,
         &details,
-        components.main_jar,
+        components.patch_overrides.main_jar.as_ref(),
+        &platform,
         cancelled,
         progress,
+        None,
     )?;
-    let mut loader_profile = prepare_liteloader_profile(
-        &client, &root, &details.id, components.lite_loader.as_ref(), cancelled, &notify, progress,
+    let prepared = prepare_loader_profile(
+        &client, &root, &game_dir, &mut details, &components, &base_jar, legacy_applet, &platform,
+        cancelled, workers, &notify, progress, None,
     )?;
-    let mut forge_profile = None;
-    if !legacy_applet && let Some((loader, version)) = &components.loader {
-        notify(format!("Checking {} {version} libraries…", loader.name()));
-        if let Some(forge) = loader.forge_loader() {
-            forge_profile = Some(prepare_forge_with_progress(
-                forge,
-                version,
-                &details.id,
-                &libraries,
-                &base_jar,
-                cancelled,
-                workers,
-                progress,
-            )?);
-        } else {
-            set_phase_status(
-                progress,
-                format!("Checking {} {version} libraries...", loader.name()),
-            );
-            loader_profile = Some(read_loader_profile(
-                &client,
-                &root,
-                *loader,
-                &details.id,
-                version,
-                cancelled,
-            )?);
-        }
-    } else if legacy_applet
-        && let Some((MinecraftLoader::Forge, version)) = &components.loader
-    {
-        notify(format!("Checking Forge {version} legacy FML libraries…"));
-        prepare_legacy_fml_with_progress(
-            version,
-            &details.id,
-            &libraries,
-            &game_dir,
-            cancelled,
-            progress,
-        )?;
-    }
-    apply_runtime_libraries(
-        &components.runtime_libraries,
-        legacy_applet,
-        &platform,
-        &root,
-        &mut details.libraries,
-        loader_profile.as_mut(),
-        forge_profile.as_mut(),
-        cancelled,
+    let patch_libraries = parse_patch_libraries(
+        &components.patch_overrides.libraries, &instance.path.join("libraries"),
     )?;
-    let selected_libraries = select_libraries(
+    let selected_libraries = select_libraries_with_patches(
         &details.libraries,
-        loader_profile.as_ref(),
-        forge_profile.as_ref(),
+        prepared.loader.as_ref(),
+        prepared.forge.as_ref(),
+        &patch_libraries,
         &platform,
     )?;
     let _ = install_libraries_with_progress(
@@ -331,21 +460,14 @@ pub(crate) fn download_instance_files_with_progress(
         cancelled,
         workers,
         progress,
+        None,
     )?;
-    if !components.patch_overrides.libraries.is_empty() {
-        let patch_libs = super::assets_libs::parse_patch_libraries(
-            &components.patch_overrides.libraries,
-            &instance.path.join("libraries"),
-        )?;
-        let _ = super::assets_libs::install_patch_libraries_with_progress(
-            &client,
-            &patch_libs,
-            &libraries,
-            None,
-            &platform,
-            cancelled,
-            progress,
-        )?;
+    prepare_component_support_files(
+        &client, &components.patch_overrides, &components.agents, &instance.path,
+        &libraries, &platform, cancelled, progress, None,
+    )?;
+    for jar in &components.patch_overrides.jar_mods {
+        prepare_patch_jar(&client, jar, &libraries, &platform, cancelled, progress, None)?;
     }
     notify("Downloading Minecraft assets…".into());
     install_assets_with_progress(
@@ -363,6 +485,7 @@ pub(crate) fn download_instance_files_with_progress(
         &assets,
         cancelled,
         progress,
+        None,
     )?;
     notify("All instance files downloaded.".into());
     Ok(())
@@ -372,28 +495,28 @@ fn install_client_with_progress(
     client: &reqwest::blocking::Client,
     root: &Path,
     details: &VersionDetails,
-    custom_jar: Option<PathBuf>,
+    custom_jar: Option<&PatchJar>,
+    platform: &Platform,
     cancelled: &AtomicBool,
     progress: Option<&Arc<TaskProgress>>,
+    offline: Option<&OfflineFiles>,
 ) -> Result<PathBuf> {
     check_cancelled(cancelled)?;
     if let Some(jar) = custom_jar {
-        return Ok(strip_windows_verbatim(jar));
+        return prepare_patch_jar(client, jar, &root.join("libraries"), platform, cancelled, progress, offline)?
+            .context("The replacement Minecraft JAR is unavailable on this platform");
     }
     let version = segment(&details.id)?;
     let jar = root
         .join("versions")
         .join(version)
         .join(format!("{version}.jar"));
-    download_with_progress(
-        client,
-        &details.downloads.client,
-        &jar,
-        cancelled,
-        progress,
-        "Minecraft client",
-    )
-    .context("Install Minecraft client")?;
+    if let Some(offline) = offline {
+        offline.check(&jar, has_verified_download(&jar, &details.downloads.client, cancelled)?);
+    } else {
+        download_with_progress(client, &details.downloads.client, &jar, cancelled, progress, "Minecraft client")
+            .context("Install Minecraft client")?;
+    }
     Ok(jar)
 }
 
@@ -448,11 +571,20 @@ pub(crate) fn launch_with_game_state(
         instance,
         settings,
         session,
+        LaunchChecks {
+            claim: &|_| Ok(()),
+            memory: &|| Ok(None),
+        },
         cancelled,
         notify,
         game_state,
         None,
     )
+}
+
+pub(crate) struct LaunchChecks<'a> {
+    pub(crate) claim: &'a dyn Fn(&Session) -> Result<()>,
+    pub(crate) memory: &'a dyn Fn() -> Result<Option<String>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -461,6 +593,7 @@ pub(crate) fn launch_with_progress(
     instance: &Instance,
     settings: &LaunchSettings,
     session: &Session,
+    checks: LaunchChecks<'_>,
     cancelled: &AtomicBool,
     notify: impl Fn(String),
     game_state: impl Fn(GameProcessState),
@@ -472,6 +605,7 @@ pub(crate) fn launch_with_progress(
             instance,
             settings,
             session,
+            checks,
             progress,
         },
         cancelled,
@@ -481,7 +615,9 @@ pub(crate) fn launch_with_progress(
     );
     result.map_err(|error| {
         let redacted = SessionRedactor::new(session).redact(&format!("{error:#}"));
-        notify(format!("Launch failed: {redacted}"));
+        if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            notify(format!("Launch failed: {redacted}"));
+        }
         anyhow::anyhow!(redacted)
     })
 }
@@ -491,6 +627,7 @@ pub(super) struct LaunchRequest<'a> {
     pub(super) instance: &'a Instance,
     pub(super) settings: &'a LaunchSettings,
     pub(super) session: &'a Session,
+    pub(super) checks: LaunchChecks<'a>,
     pub(super) progress: Option<Arc<TaskProgress>>,
 }
 
@@ -506,12 +643,14 @@ pub(super) fn launch_with_java_discovery(
         instance,
         settings,
         session,
+        checks,
         progress,
     } = request;
     let progress = progress.as_ref();
     let redactor = SessionRedactor::new(session);
+    let redact = |line: &str| redactor.redact(line);
     let emit = notify;
-    let notify = |line: String| emit(redactor.redact(&line));
+    let notify = |line: String| emit(redact(&line));
     ensure!(
         !session.username.trim().is_empty() && !session.uuid.trim().is_empty(),
         "Add an offline account before launching"
@@ -521,12 +660,13 @@ pub(super) fn launch_with_java_discovery(
         "Set a valid minimum and maximum Java memory allocation"
     );
     check_cancelled(cancelled)?;
-    let mut configured_jvm_args =
+    let user_jvm_args =
         shlex::split(&settings.jvm_args).context("Invalid quoting in Java arguments")?;
-    configured_jvm_args.extend([
+    let heap_args = [
         format!("-Xms{}m", settings.min_mb),
         format!("-Xmx{}m", settings.max_mb),
-    ]);
+    ];
+    let configured_jvm_args = user_jvm_args.iter().chain(&heap_args).cloned().collect::<Vec<_>>();
     let root = strip_windows_verbatim(root.canonicalize().context("Open launcher data folder")?);
     let instance_dir = strip_windows_verbatim(
         instance
@@ -548,45 +688,45 @@ pub(super) fn launch_with_java_discovery(
         .persist(instance_dir.join("prism-rust-launch.log"))
         .context("Create launch log")?;
     let diagnostic = |text: &str| -> Result<()> {
-        let text = redactor.redact(text);
+        let text = redact(text);
         writeln!(&log, "{text}").context("Write launch diagnostics")?;
         for line in text.lines() {
             emit(line.to_owned());
         }
         Ok(())
     };
-    let mode = if settings.demo { "demo" } else if session.is_online() { "online" } else { "offline" };
-    diagnostic(&format!(
-        "{} version: {} ({})\n\nLaunched instance in {mode} mode\n",
-        crate::build_config::APP_DISPLAY_NAME, crate::build_config::APP_VERSION, env!("PRISM_BUILD_TARGET"),
-    ))?;
-    if let Some(warning) = &settings.low_memory_diagnostic {
-        diagnostic(warning)?;
-    }
-    if mode == "online" {
-        const HOSTS: &[&str] = &["login.microsoftonline.com", "session.minecraft.net", "textures.minecraft.net", "api.mojang.com"];
-        let addresses = server_lookup::diagnostic_addresses(HOSTS, cancelled).unwrap_or_default();
-        check_cancelled(cancelled)?;
-        for (index, host) in HOSTS.iter().enumerate() {
-            let addresses = addresses.get(index).filter(|addresses| !addresses.is_empty())
-                .map(|addresses| addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
-                .unwrap_or_else(|| "N/A".into());
-            diagnostic(&format!("{host} resolves to:\n  {addresses}\n"))?;
-        }
-    }
-    diagnostic(&format!("Minecraft folder is:\n  {}\n", game_dir.display()))?;
-    let target = settings
-        .target
-        .as_ref()
-        .filter(|_| !settings.demo || instance.version != "1.5.2")
-        .map(|target| resolve_launch_target(target, cancelled, &diagnostic, server_lookup::lookup))
-        .transpose()?;
     let preparing = |message: String| {
-        let message = redactor.redact(&message);
+        let message = redact(&message);
+        set_phase_status(progress, message.replace('…', "..."));
         game_state(GameProcessState::Preparing(message.clone()));
         emit(message);
     };
+    let stage = |message: String| {
+        preparing(message);
+        check_cancelled(cancelled)
+    };
     let run_result = (|| -> Result<()> {
+        let mode = if settings.demo { "demo" } else if session.is_online() { "online" } else { "offline" };
+        let offline_checks = settings.cache_only.then(OfflineFiles::default);
+        let offline = offline_checks.as_ref();
+        diagnostic(&format!(
+            "{} version: {} ({})\n\nLaunched instance in {mode} mode\n\nMinecraft folder is:\n  {}\n",
+            crate::build_config::APP_DISPLAY_NAME, crate::build_config::APP_VERSION,
+            env!("PRISM_BUILD_TARGET"), game_dir.display(),
+        ))?;
+        if let Some(icon) = &settings.window_icon
+            && let Err(error) = save_launch_icon(icon, &game_dir)
+        {
+            diagnostic(&format!("[WARN] Could not save instance icon: {error:#}"))?;
+        }
+        let target = settings
+            .target
+            .as_ref()
+            .filter(|_| !settings.demo || instance.version != "1.5.2")
+            .map(|target| resolve_launch_target(
+                target, cancelled, !settings.cache_only, &diagnostic, server_lookup::lookup,
+            ))
+            .transpose()?;
         let hook = CommandContext {
             instance_name: &instance.name,
             instance_id: &instance.id,
@@ -596,11 +736,16 @@ pub(super) fn launch_with_java_discovery(
             java_arguments: &configured_jvm_args,
             environment: &settings.environment,
         };
-        let run_hook = |hook: &CommandContext<'_>, phase, input: &str| -> Result<()> {
+        let run_hook = |hook: &CommandContext<'_>, phase: CommandPhase, input: &str| -> Result<()> {
+            check_cancelled(cancelled)?;
+            if input.trim().is_empty() {
+                return Ok(());
+            }
+            stage(format!("Running {} command…", phase.label()))?;
             let mut output = &log;
             let mut write_error = None;
             let result = hook.run(phase, input, cancelled, |line| {
-                let line = redactor.redact(&line);
+                let line = redact(&line);
                 if let Err(error) = writeln!(output, "{line}") {
                     write_error.get_or_insert(error);
                 }
@@ -610,10 +755,21 @@ pub(super) fn launch_with_java_discovery(
             if let Some(error) = write_error {
                 return Err(error).context("Write custom command output");
             }
-            Ok(())
+            check_cancelled(cancelled)
         };
         run_hook(&hook, CommandPhase::PreLoad, &settings.commands.pre_load)?;
-        let mut components = launch_components(instance)?;
+        stage(format!("Reading Minecraft {} metadata…", instance.version))?;
+        // A pre-load command can edit the component profile before it is read.
+        let reloaded;
+        let instance = if settings.commands.pre_load.trim().is_empty() {
+            instance
+        } else {
+            reloaded = instance.reload_for_launch(instance_dir.clone()).context("Read instance components")?;
+            if reloaded.version != instance.version {
+                stage(format!("Reading Minecraft {} metadata…", reloaded.version))?;
+            }
+            &reloaded
+        };
         // The natives must outlive the game process, so they live outside the
         // preparation scope below.
         let natives = TempDir::new_in(&instance_dir).context("Create native library directory")?;
@@ -622,14 +778,16 @@ pub(super) fn launch_with_java_discovery(
         let (command, java, _skin_server, java_major, profiled) = {
             let client = download_client()?;
 
-            preparing(format!("Reading Minecraft {} metadata…", instance.version));
-            set_phase_status(
-                progress,
-                format!("Reading Minecraft {} metadata...", instance.version),
-            );
-            let mut details = version_details(&client, &root, &instance.version, cancelled)?;
-            apply_prism_launch_metadata(&mut details, &mut components);
+            let (mut details, components) = resolve_instance_profile(
+                &client, &root, instance, cancelled, settings.cache_only,
+            )?;
+            for warning in &components.patch_overrides.warnings {
+                diagnostic(&format!("[WARN] {warning}"))?;
+            }
             let legacy_applet = is_legacy_applet(&details, &components);
+            let legacy_services = legacy_applet
+                || components.patch_overrides.traits.iter().any(|trait_name| trait_name == "legacyServices");
+            let online_fixes = settings.online_fixes && legacy_services && !settings.cache_only;
             let required_java = details.java_version.as_ref().map_or(8, |v| v.major_version);
             let compat_majors = compatible_java_majors(
                 required_java,
@@ -637,6 +795,7 @@ pub(super) fn launch_with_java_discovery(
             );
             let java_component = components.patch_overrides.compatible_java_name.as_deref()
                 .or_else(|| details.java_version.as_ref().and_then(|v| v.component.as_deref()));
+            stage("Checking Java…".into())?;
             let configured_java = match java_executable(&settings.java) {
                 Ok(java) => java,
                 Err(_) if settings.java_search_root.is_some()
@@ -662,12 +821,12 @@ pub(super) fn launch_with_java_discovery(
                     settings,
                 },
                 cancelled,
-                &|msg| {
-                    set_phase_status(progress, msg.replace('…', "..."));
-                    preparing(msg);
-                },
+                &preparing,
                 discover_java,
                 |root, cancelled| {
+                    if settings.cache_only {
+                        return Ok(None);
+                    }
                     install_launch_java_for_majors(
                         root,
                         required_java,
@@ -681,7 +840,7 @@ pub(super) fn launch_with_java_discovery(
                 },
                 |java, required, cancelled| {
                     let runtime = inspect_java(java, required, cancelled, Some(&root.join("cache/java")))?;
-                    if legacy_applet {
+                    if legacy_applet || online_fixes {
                         legacy_applet::ensure_host_arch(&runtime.platform.arch, runtime.bits)?;
                     }
                     Ok(runtime)
@@ -727,130 +886,111 @@ pub(super) fn launch_with_java_discovery(
                 CommandPhase::PreLaunch,
                 &settings.commands.pre_launch,
             )?;
+            if session.is_online() && !settings.demo && !settings.cache_only {
+                stage("Claiming the launch account…".into())?;
+                (checks.claim)(session)?;
+            }
+            check_cancelled(cancelled)?;
             let libraries = root.join("libraries");
             let assets = root.join("assets");
-            preparing("Checking Minecraft client and libraries…".into());
-            set_phase_status(progress, "Checking Minecraft client and libraries...");
+            stage(if settings.cache_only {
+                "Checking cached Minecraft client and libraries…".into()
+            } else {
+                "Checking Minecraft client and libraries…".into()
+            })?;
             let base_jar = install_client_with_progress(
                 &client,
                 &root,
                 &details,
-                components.main_jar,
+                components.patch_overrides.main_jar.as_ref(),
+                &platform,
                 cancelled,
                 progress,
+                offline,
             )?;
-            let mut jar_mods = components.jar_mods;
-            if legacy_applet
-                && let Some((MinecraftLoader::Forge, version)) = &components.loader
-            {
-                preparing(format!("Checking Forge {version} legacy FML libraries…"));
-                let prepared = prepare_legacy_fml_with_progress(
-                    version,
-                    &details.id,
-                    &libraries,
-                    &game_dir,
-                    cancelled,
-                    progress,
+            let PreparedLoaderProfile { loader: loader_profile, forge: forge_profile, mut jar_mods } =
+                prepare_loader_profile(
+                    &client, &root, &game_dir, &mut details, &components, &base_jar, legacy_applet,
+                    &platform, cancelled, settings.download_workers, &preparing, progress, offline,
                 )?;
-                #[cfg(debug_assertions)]
-                debug_assert_eq!(strip_windows_verbatim(prepared.lib_dir), game_dir.join("lib"));
-                jar_mods.insert(0, prepared.jar_mod);
-            }
-            let has_jar_mods = !jar_mods.is_empty();
-            if has_jar_mods {
-                diagnostic(&format!(
-                    "Jar Mods:\n{}\n",
-                    jar_mods.iter().map(|path| format!("  {}", path.display())).collect::<Vec<_>>().join("\n"),
-                ))?;
-            }
-            let client_jar = if jar_mods.is_empty() {
-                base_jar
-            } else {
-                preparing("Applying Minecraft jar mods…".into());
-                set_phase_status(progress, "Applying Minecraft jar mods...");
-                let patched = natives_dir.join("minecraft-patched.jar");
-                merge_local_jar_mods(&base_jar, &patched, &jar_mods, cancelled)?;
-                patched
-            };
-            let mut loader_profile = prepare_liteloader_profile(
-                &client, &root, &details.id, components.lite_loader.as_ref(), cancelled, &preparing, progress,
+            let patch_libraries = parse_patch_libraries(
+                &components.patch_overrides.libraries, &instance_dir.join("libraries"),
             )?;
-            let mut forge_profile = None;
-            if !legacy_applet
-                && let Some((loader, version)) = components.loader
-            {
-                preparing(format!("Checking {} {version} libraries…", loader.name()));
-                if let Some(forge) = loader.forge_loader() {
-                    forge_profile = Some(prepare_forge_with_progress(
-                        forge,
-                        &version,
-                        &details.id,
-                        &libraries,
-                        &client_jar,
-                        cancelled,
-                        settings.download_workers,
-                        progress,
-                    )?);
-                } else {
-                    set_phase_status(
-                        progress,
-                        format!("Checking {} {version} libraries...", loader.name()),
-                    );
-                    loader_profile = Some(read_loader_profile(
-                        &client,
-                        &root,
-                        loader,
-                        &details.id,
-                        &version,
-                        cancelled,
-                    )?);
-                }
-            }
-            apply_runtime_libraries(
-                &components.runtime_libraries,
-                legacy_applet,
-                &platform,
-                &root,
-                &mut details.libraries,
-                loader_profile.as_mut(),
-                forge_profile.as_mut(),
-                cancelled,
-            )?;
-            let selected_libraries = select_libraries(
+            let selected_libraries = select_libraries_with_patches(
                 &details.libraries,
                 loader_profile.as_ref(),
                 forge_profile.as_ref(),
+                &patch_libraries,
                 &platform,
             )?;
-            let native_destination = super::assets_libs::NativeDestination {
-                directory: &natives_dir, java_major: major_version,
+            // Keep each downloaded archive available in metadata order even if
+            // a later library uses the same destination path.
+            let native_staging = TempDir::new_in(&instance_dir).context("Stage native archives")?;
+            let mut native_archives = Vec::new();
+            let mut stage_native = |archive: &Path, excludes: &[String]| -> Result<()> {
+                check_cancelled(cancelled)?;
+                let snapshot = native_staging.path().join(native_archives.len().to_string());
+                if fs::hard_link(archive, &snapshot).is_err() {
+                    let mut source = File::open(archive)?;
+                    let length = source.metadata()?.len();
+                    let mut dest = File::create(&snapshot)?;
+                    copy_hash(&mut source, &mut dest, length, cancelled)?;
+                }
+                native_archives.push((snapshot, excludes.to_vec()));
+                Ok(())
             };
-            let mut classpath = install_libraries_with_progress(
+            let classpath = install_libraries_with_progress(
                 &client,
                 selected_libraries,
                 &platform,
                 &libraries,
-                Some(native_destination),
+                Some(&mut stage_native),
                 cancelled,
                 settings.download_workers,
                 progress,
+                offline,
             )?;
-            if !components.patch_overrides.libraries.is_empty() {
-                let patch_libs = super::assets_libs::parse_patch_libraries(
-                    &components.patch_overrides.libraries,
-                    &instance_dir.join("libraries"),
-                )?;
-                let patch_paths = super::assets_libs::install_patch_libraries_with_progress(
-                    &client,
-                    &patch_libs,
-                    &libraries,
-                    Some(native_destination),
-                    &platform,
-                    cancelled,
-                    progress,
-                )?;
-                classpath.extend(patch_paths);
+            let agent_jvm_args = prepare_component_support_files(
+                &client, &components.patch_overrides, &components.agents, &instance_dir,
+                &libraries, &platform, cancelled, progress, offline,
+            )?;
+            for jar in &components.patch_overrides.jar_mods {
+                if let Some(path) = prepare_patch_jar(&client, jar, &libraries, &platform, cancelled, progress, offline)? {
+                    jar_mods.push(path);
+                }
             }
+            stage("Checking Minecraft assets…".into())?;
+            let index = if let Some(offline) = offline {
+                read_cached_assets(&details.asset_index, &assets, offline, cancelled)?
+            } else {
+                Some(install_assets_with_progress(
+                    &client, &details.asset_index, &assets, cancelled,
+                    settings.download_workers, asset_progress(&preparing), progress,
+                )?)
+            };
+            let log_arg = install_log_configuration_with_progress(
+                &client,
+                details.logging.as_ref(),
+                &assets,
+                cancelled,
+                progress,
+                offline,
+            )?
+            .map(|arg| strip_verbatim_prefix_in_arg(&arg));
+            if let Some(offline) = offline {
+                check_cancelled(cancelled)?;
+                offline.finish(&root)?;
+            }
+            let index = index.context("Missing Minecraft asset index")?;
+            let has_jar_mods = !jar_mods.is_empty();
+            let client_jar = if has_jar_mods {
+                stage("Applying Minecraft jar mods…".into())?;
+                let patched = natives_dir.join("minecraft-patched.jar");
+                merge_local_jar_mods(&base_jar, &patched, &jar_mods, cancelled)?;
+                patched
+            } else {
+                base_jar
+            };
             let mut seen_classpath = std::collections::HashSet::new();
             let classpath: Vec<PathBuf> = classpath
                 .into_iter()
@@ -858,17 +998,31 @@ pub(super) fn launch_with_java_discovery(
                 .map(strip_windows_verbatim)
                 .filter(|path| seen_classpath.insert(path.clone()))
                 .collect();
-
-            preparing("Checking Minecraft assets…".into());
-            let index = install_assets_with_progress(
-                &client,
-                &details.asset_index,
-                &assets,
-                cancelled,
-                settings.download_workers,
-                asset_progress(&preparing),
-                progress,
-            )?;
+            stage("Scanning mod folders…".into())?;
+            let mod_diagnostics = scan_launch_mods(&game_dir, &root.join("cache"), cancelled)?;
+            stage("Checking available memory…".into())?;
+            let memory_diagnostic = (checks.memory)()?;
+            stage("Preparing launch diagnostics…".into())?;
+            if let Some(warning) = memory_diagnostic {
+                diagnostic(&warning)?;
+            }
+            if session.is_online() && !settings.demo && !settings.cache_only {
+                print_auth_host_diagnostics(cancelled, &diagnostic)?;
+            }
+            if has_jar_mods {
+                diagnostic(&format!(
+                    "Jar Mods:\n{}\n",
+                    jar_mods.iter().map(|path| format!("  {}", path.display())).collect::<Vec<_>>().join("\n"),
+                ))?;
+            }
+            diagnostic(&mod_diagnostics)?;
+            stage("Extracting native libraries…".into())?;
+            let native_destination = NativeDestination { directory: &natives_dir, java_major: major_version };
+            for (archive, excludes) in native_archives {
+                extract_natives(&archive, native_destination, &excludes, cancelled)?;
+            }
+            drop(native_staging);
+            stage("Preparing legacy assets…".into())?;
             let virtual_assets = reconstruct_legacy_assets(
                 index, &details.asset_index.id, &assets, &game_dir, cancelled, &diagnostic,
             )?;
@@ -885,16 +1039,9 @@ pub(super) fn launch_with_java_discovery(
             let jvm_natives = jvm_native_path(natives_dir.clone());
             let natives_text = jvm_natives.to_string_lossy();
             let separator = if cfg!(windows) { ";" } else { ":" };
-            let values = BTreeMap::from([
-                ("auth_player_name", session.username.as_str()),
-                ("auth_uuid", session.uuid.as_str()),
-                ("auth_access_token", session.access_token.as_str()),
-                ("auth_session", session.session.as_str()),
-                ("auth_xuid", ""),
-                ("clientid", ""),
-                ("user_properties", "{}"),
-                ("user_type", session.user_type.as_str()),
-                ("version_name", details.id.as_str()),
+            let profile_values = BTreeMap::from([
+                ("profile_name", instance.name.as_str()),
+                ("version_name", components.patch_overrides.minecraft_version.as_deref().unwrap_or(&details.id)),
                 ("version_type", details.kind.as_str()),
                 ("game_directory", game_dir_text.as_ref()),
                 ("game_assets", game_assets.as_ref()),
@@ -905,15 +1052,23 @@ pub(super) fn launch_with_java_discovery(
                 ("classpath", classpath_arg.as_ref()),
                 ("classpath_separator", separator),
                 ("launcher_name", "prism-rust"),
-                ("launcher_version", env!("CARGO_PKG_VERSION")),
+                ("launcher_version", crate::build_config::APP_VERSION),
+            ]);
+            let mut values = profile_values.clone();
+            values.extend([
+                ("auth_player_name", session.username.as_str()),
+                ("auth_uuid", session.uuid.as_str()),
+                ("auth_access_token", session.access_token.as_str()),
+                ("auth_session", session.session.as_str()),
+                ("auth_xuid", ""),
+                ("clientid", ""),
+                ("user_properties", "{}"),
+                ("user_type", session.user_type.as_str()),
             ]);
 
-            if details.arguments.is_none()
-                && let Some(mc_args) = &components.patch_overrides.minecraft_arguments
-            {
-                details.minecraft_arguments = Some(mc_args.clone());
-            }
-            let (mut jvm_args, mut game_args) = launch_arguments(&details, &platform, &values)?;
+            let patch_game_args = components.patch_overrides.minecraft_arguments.as_deref();
+            let features: &[&str] = if settings.demo { &["is_demo_user"] } else { &[] };
+            let (mut jvm_args, mut game_args) = launch_arguments(&details, patch_game_args, &platform, &values, features)?;
             let uses_lwjgl2 = components.runtime_libraries.iter().any(|selection| {
                 selection.kind == RuntimeKind::Lwjgl2 && !selection.disabled
             })
@@ -922,16 +1077,11 @@ pub(super) fn launch_with_java_discovery(
                 &platform, &components.patch_overrides.traits, uses_lwjgl2,
                 xrandr_available, &mut jvm_args,
             );
-            if details.arguments.is_some()
-                && let Some(mc_args) = &components.patch_overrides.minecraft_arguments
-            {
-                game_args = mc_args
-                    .split_ascii_whitespace()
-                    .map(|arg| expand_values(arg, &values))
-                    .collect::<Result<_>>()?;
-            }
-            let standard_window =
-                details.arguments.is_some() || details.main_class == "net.minecraft.client.main.Main";
+            let append_loader_arguments = |profile: &LoaderProfile, jvm_args: &mut Vec<String>, game_args: &mut Vec<String>| -> Result<()> {
+                jvm_args.extend(interpolate(&profile.arguments.jvm, &platform, &values, features)?);
+                game_args.extend(interpolate(&profile.arguments.game, &platform, &values, features)?);
+                Ok(())
+            };
             let (mut main_class, loader_jvm) = if legacy_applet {
                 (legacy_applet::MAIN_CLASS.to_owned(), Vec::new())
             } else if let Some(forge) = forge_profile {
@@ -942,40 +1092,36 @@ pub(super) fn launch_with_java_discovery(
                     .collect::<Result<Vec<_>>>()?;
                 if forge.append_game_arguments {
                     game_args.extend(loader_arguments);
-                } else {
+                } else if patch_game_args.is_none() {
                     game_args = loader_arguments;
+                } else {
+                    for pair in loader_arguments.windows(2).filter(|pair| pair[0] == "--tweakClass") {
+                        append_tweaker(&mut game_args, &pair[1]);
+                    }
                 }
                 if let Some(profile) = loader_profile {
-                    jvm_args.extend(interpolate(&profile.arguments.jvm, &platform, &values)?);
-                    game_args.extend(interpolate(&profile.arguments.game, &platform, &values)?);
+                    append_loader_arguments(&profile, &mut jvm_args, &mut game_args)?;
                 }
                 (forge.main_class, forge.jvm_args)
             } else if let Some(profile) = loader_profile {
-                jvm_args.extend(interpolate(&profile.arguments.jvm, &platform, &values)?);
-                game_args.extend(interpolate(&profile.arguments.game, &platform, &values)?);
+                append_loader_arguments(&profile, &mut jvm_args, &mut game_args)?;
                 (profile.main_class, Vec::new())
             } else {
-                (details.main_class, Vec::new())
+                (details.main_class.clone(), Vec::new())
             };
             if !legacy_applet {
-                if let Some(override_main) = components.patch_overrides.main_class {
-                    main_class = override_main;
+                if let Some(override_main) = &components.patch_overrides.main_class {
+                    main_class.clone_from(override_main);
                 }
                 for tweaker in &components.patch_overrides.tweakers {
-                    if !game_args
-                        .windows(2)
-                        .any(|pair| pair[0] == "--tweakClass" && pair[1] == *tweaker)
-                    {
-                        game_args.push("--tweakClass".into());
-                        game_args.push(tweaker.clone());
-                    }
+                    append_tweaker(&mut game_args, tweaker);
                 }
             }
-            if settings.demo {
+            if settings.demo && !game_args.iter().any(|arg| arg == "--demo") {
                 game_args.push("--demo".into());
             }
             if let Some((width, height)) = settings.window_size
-                && standard_window
+                && !legacy_applet
             {
                 game_args.extend([
                     "--width".into(),
@@ -984,9 +1130,21 @@ pub(super) fn launch_with_java_discovery(
                     height.to_string(),
                 ]);
             }
+            let title = format!("{}: {}", crate::build_config::APP_DISPLAY_NAME, instance.name);
             if legacy_applet {
+                if components.patch_overrides.traits.iter().any(|value| value == "noapplet") {
+                    jvm_args.push("-Dprismrust.legacy.noapplet=true".into());
+                }
+                if let Some(class) = &components.patch_overrides.applet_class {
+                    jvm_args.push(format!("-Dprismrust.legacy.appletClass={class}"));
+                }
+                if let Some(class) = components.patch_overrides.main_class.as_deref().or_else(|| {
+                    components.patch_overrides.traits.iter().any(|value| value == "noapplet").then_some(details.main_class.as_str())
+                }) {
+                    jvm_args.push(format!("-Dprismrust.legacy.mainClass={class}"));
+                }
                 game_args = legacy_applet::arguments(
-                    &format!("{}: {}", crate::build_config::APP_DISPLAY_NAME, instance.name),
+                    &title,
                     settings,
                     session,
                     target.as_ref(),
@@ -996,49 +1154,32 @@ pub(super) fn launch_with_java_discovery(
                 append_target_arguments(
                     &mut game_args,
                     details.arguments.as_ref(),
+                    &components.patch_overrides.traits,
                     &platform,
                     target,
                 )?;
             }
-            let log_arg = install_log_configuration_with_progress(
-                &client,
-                details.logging.as_ref(),
-                &assets,
-                cancelled,
-                progress,
-            )?
-            .map(|arg| strip_verbatim_prefix_in_arg(&arg));
             check_cancelled(cancelled)?;
-            let legacy_services = legacy_applet
-                || components
-                    .patch_overrides
-                    .traits
-                    .iter()
-                    .any(|t| t == "legacyServices");
             apply_workaround_jvm_args(
                 settings,
                 major_version,
-                legacy_services,
+                legacy_services && !settings.cache_only,
                 has_jar_mods,
                 &mut jvm_args,
                 &notify,
             );
-            if (legacy_applet || cfg!(target_os = "macos")) && let Some(icon) = &settings.window_icon {
-                let path = natives_dir.join("launcher-instance.png");
-                match icon.save(&path) {
-                    Ok(()) => {
-                        let path = strip_windows_verbatim(path);
-                        if legacy_applet {
-                            jvm_args.push(format!("-Dprismrust.legacy.windowIcon={}", path.display()));
-                        }
-                        #[cfg(target_os = "macos")]
-                        jvm_args.push(format!("-Xdock:icon={}", path.display()));
-                    }
-                    Err(error) => diagnostic(&format!("[WARN] Could not save instance icon: {error}"))?,
+            if online_fixes {
+                jvm_args.push(legacy_applet::ONLINE_FIXES_OPTION.into());
+            }
+            if settings.window_icon.is_some() && game_dir.join("icon.png").is_file() {
+                if legacy_applet {
+                    jvm_args.push("-Dprismrust.legacy.windowIcon=icon.png".into());
                 }
+                #[cfg(target_os = "macos")]
+                jvm_args.push("-Xdock:icon=icon.png".into());
             }
             #[cfg(target_os = "macos")]
-            jvm_args.push(format!("-Xdock:name={}: {}", crate::build_config::APP_DISPLAY_NAME, instance.name));
+            jvm_args.push(format!("-Xdock:name={title}"));
             let skin_server = if !session.is_online()
                 && let Some(launch_skin) = &session.skin
             {
@@ -1058,7 +1199,7 @@ pub(super) fn launch_with_java_discovery(
             let extra_jvm_args: Vec<String> = components
                 .extra_jvm_args
                 .into_iter()
-                .map(|arg| strip_verbatim_prefix_in_arg(&arg))
+                .map(|arg| strip_verbatim_prefix_in_arg(&expand_profile_values(&arg, &profile_values)))
                 .collect();
             let loader_jvm: Vec<std::ffi::OsString> = loader_jvm
                 .into_iter()
@@ -1073,45 +1214,24 @@ pub(super) fn launch_with_java_discovery(
                 &main_class,
                 &game_args,
             );
-            let mut jvm_arguments = configured_jvm_args
-                .iter()
-                .cloned()
+            let mut jvm_arguments = user_jvm_args
+                .into_iter()
                 .chain(extra_jvm_args)
+                .chain(agent_jvm_args)
                 .chain(jvm_args)
                 .chain(discord_arg.into_iter().map(str::to_owned))
                 .map(std::ffi::OsString::from)
                 .chain(loader_jvm)
+                .chain(heap_args.into_iter().map(std::ffi::OsString::from))
                 .chain(log_arg.into_iter().map(std::ffi::OsString::from))
                 .collect::<Vec<_>>();
+            jvm_arguments.extend(launcher_properties(
+                &instance.name, &title, settings, legacy_applet, &main_class, &game_args,
+            ).into_iter().map(std::ffi::OsString::from));
             let profiled = settings.profiler.as_ref().map(|profiler| {
                 super::profiler::StartupGate::prepare(&mut jvm_arguments).map(|gate| (profiler, gate))
             }).transpose()?;
             diagnostic(&format!("Main class: {main_class}\n"))?;
-            for (kind, label) in [
-                (ResourceKind::Mods, "Mods"),
-                (ResourceKind::CoreMods, "Core Mods"),
-                (ResourceKind::NilMods, "Nilmods"),
-            ] {
-                let mut entries = fs::read_dir(game_dir.join(kind.folder_name()))
-                    .into_iter().flatten().flatten()
-                    .filter_map(|entry| {
-                        let file_name = entry.file_name().into_string().ok()?;
-                        let name = file_name.strip_suffix(".disabled").unwrap_or(&file_name);
-                        let (stem, extension) = name.rsplit_once('.')?;
-                        if !kind.extensions().iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
-                            return None;
-                        }
-                        Some(if name == file_name {
-                            format!("  [✔] {stem}")
-                        } else {
-                            format!("  [✘] {stem} (disabled)")
-                        })
-                    }).collect::<Vec<_>>();
-                entries.sort_unstable();
-                if !entries.is_empty() {
-                    diagnostic(&format!("{label}:\n{}\n", entries.join("\n")))?;
-                }
-            }
             let native_files = fs::read_dir(&natives_dir)
                 .into_iter().flatten().flatten()
                 .map(|entry| format!("  {}", entry.path().display()))
@@ -1134,8 +1254,13 @@ pub(super) fn launch_with_java_discovery(
             };
             diagnostic(&format!("Window size: {window_size}\n"))?;
             let game_hook = CommandContext { environment: &effective_env, ..game_hook };
-            let mut command = if legacy_applet {
-                let (program, arguments) = legacy_applet::host_command(&java, jvm_arguments, game_args)?;
+            let mut command = if legacy_applet || online_fixes {
+                let args = if legacy_applet {
+                    game_args
+                } else {
+                    std::iter::once(main_class).chain(game_args).collect()
+                };
+                let (program, arguments) = legacy_applet::host_command(&java, jvm_arguments, args, legacy_applet)?;
                 game_hook.prepare_game_with_program(&program, effective_wrapper, arguments)?
             } else {
                 let arguments = jvm_arguments.into_iter()
@@ -1147,8 +1272,7 @@ pub(super) fn launch_with_java_discovery(
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            preparing(format!("Launching Minecraft {}…", details.id));
-            set_phase_status(progress, format!("Launching Minecraft {}...", details.id));
+            stage(format!("Launching Minecraft {}…", details.id))?;
             (command, java, skin_server, major_version, profiled)
         };
         run_game_with_redactor(
@@ -1173,12 +1297,100 @@ pub(super) fn launch_with_java_discovery(
             &settings.commands.post_exit,
         )
     })();
-    if let Err(ref error) = run_result {
-        let redacted = redactor.redact(&format!("{error:#}"));
-        let _ = writeln!(&log, "\nLaunch failed: {redacted}");
+    run_result.inspect_err(|error| {
+        let redacted = redact(&format!("{error:#}"));
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = writeln!(&log, "\nLaunch was canceled");
+        } else {
+            let _ = writeln!(&log, "\nLaunch failed: {redacted}");
+        }
         let _ = (&log).flush();
+    })
+}
+
+fn scan_launch_mods(game_dir: &Path, cache: &Path, cancelled: &AtomicBool) -> Result<String> {
+    use std::fmt::Write as _;
+
+    let mut diagnostics = String::new();
+    for (kind, label) in [
+        (ResourceKind::Mods, "Mods"),
+        (ResourceKind::CoreMods, "Core Mods"),
+        (ResourceKind::NilMods, "Nilmods"),
+    ] {
+        check_cancelled(cancelled)?;
+        let folder = game_dir.join(kind.folder_name());
+        match scan_resources_with_cancel(&folder, kind, Some(cache), None, None, Some(cancelled)) {
+            Ok(scan) if !scan.entries.is_empty() => {
+                writeln!(diagnostics, "{label}:")?;
+                for entry in scan.entries {
+                    check_cancelled(cancelled)?;
+                    let (marker, state) = if entry.enabled { ("✔", "") } else { ("✘", " (disabled)") };
+                    writeln!(diagnostics, "  [{marker}] {}{state}", entry.name)?;
+                }
+                diagnostics.push('\n');
+            }
+            Ok(_) => {}
+            Err(error) => {
+                check_cancelled(cancelled)?;
+                writeln!(diagnostics, "[WARN] Could not scan {}: {error:#}", folder.display())?;
+            }
+        }
     }
-    run_result
+    Ok(diagnostics)
+}
+
+fn save_launch_icon(icon: &image::RgbaImage, game_dir: &Path) -> Result<()> {
+    use image::ImageEncoder as _;
+
+    let mut staged = NamedTempFile::new_in(game_dir)?;
+    image::codecs::png::PngEncoder::new(staged.as_file_mut())
+        .write_image(icon.as_raw(), icon.width(), icon.height(), image::ExtendedColorType::Rgba8)?;
+    staged.persist(game_dir.join("icon.png"))?;
+    Ok(())
+}
+
+fn launcher_properties(
+    name: &str,
+    title: &str,
+    settings: &LaunchSettings,
+    legacy_applet: bool,
+    main_class: &str,
+    game_args: &[String],
+) -> Vec<String> {
+    let mut properties = vec![
+        "-Dminecraft.launcher.brand=PrismLauncher".into(),
+        format!("-Dminecraft.launcher.version={}", crate::build_config::APP_VERSION),
+        format!("-Dorg.prismlauncher.instance.name={name}"),
+        format!("-Dorg.prismlauncher.instance.icon.id={name}"),
+        "-Dorg.prismlauncher.instance.icon.path=icon.png".into(),
+        format!("-Dorg.prismlauncher.window.title={title}"),
+        format!("-Dmultimc.instance.title={name}"),
+        format!("-Dmultimc.instance.icon={name}"),
+    ];
+    // The legacy launcher reports maximized separately from its restore size.
+    if legacy_applet && settings.window_maximized {
+        properties.push("-Dorg.prismlauncher.window.dimensions=maximized".into());
+    } else if let Some((width, height)) = settings.window_size {
+        properties.push(format!("-Dorg.prismlauncher.window.dimensions={width}x{height}"));
+    }
+    if !legacy_applet {
+        properties.push(format!("-Dorg.prismlauncher.launch.mainclass={main_class}"));
+        properties.push(format!("-Dorg.prismlauncher.launch.gameargs={}", game_args.join("\u{1f}")));
+    }
+    properties
+}
+
+fn print_auth_host_diagnostics(cancelled: &AtomicBool, diagnostic: &impl Fn(&str) -> Result<()>) -> Result<()> {
+    const HOSTS: &[&str] = &["login.microsoftonline.com", "session.minecraft.net", "textures.minecraft.net", "api.mojang.com"];
+    let addresses = server_lookup::diagnostic_addresses(HOSTS, cancelled).unwrap_or_default();
+    check_cancelled(cancelled)?;
+    for (index, host) in HOSTS.iter().enumerate() {
+        let addresses = addresses.get(index).filter(|addresses| !addresses.is_empty())
+            .map(|addresses| addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
+            .unwrap_or_else(|| "N/A".into());
+        diagnostic(&format!("{host} resolves to:\n  {addresses}\n"))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_launch_profile(instance: &Instance) -> Result<()> {
@@ -1192,7 +1404,6 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
     let mut lite_loader = None;
     let mut runtime_libraries = Vec::<RuntimeSelection>::new();
     let mut mappings_present = false;
-    let mut jar_mods = Vec::new();
     let mut minecraft_present = false;
     for component in pack.components {
         if let Some(kind) = RuntimeKind::from_uid(&component.uid) {
@@ -1225,7 +1436,7 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
                 minecraft_present = true;
             }
             "net.minecraft.java" => {}
-            uid if is_local_jar_mod(uid) => jar_mods.push(component.uid),
+            uid if is_local_jar_mod(uid) => {}
             uid => {
                 let Some(loader) = MinecraftLoader::from_uid(uid) else {
                     if crate::instances::components::is_local_agent_uid(uid)
@@ -1281,16 +1492,14 @@ pub(super) fn launch_components(instance: &Instance) -> Result<LaunchComponents>
         !mappings_present || selected.is_some() || lite_loader.is_some(),
         "The instance needs a mod loader for its mappings"
     );
-    let resolved_jars = resolve_jar_mods(&instance.path, &jar_mods)?;
-    let extra_jvm_args = patch_jvm_agent_args(instance)?;
+    let patch_jvm = patch_jvm_arguments(instance)?;
     let patch_overrides = resolve_component_patch_overrides(instance)?;
     Ok(LaunchComponents {
         loader: selected,
         lite_loader,
         runtime_libraries,
-        main_jar: resolved_jars.main_jar,
-        jar_mods: resolved_jars.jar_mods,
-        extra_jvm_args,
+        extra_jvm_args: patch_jvm.extra,
+        agents: patch_jvm.agents,
         patch_overrides,
     })
 }
@@ -1556,7 +1765,7 @@ fn install_launch_java(
 ) -> Result<Option<JavaRuntime>> {
     {
         use crate::managed_java::{self, InstallProgress};
-        if managed_java::platform_name().is_some() && managed_java::SUPPORTED_MAJORS.contains(&major) {
+        if managed_java::platform_name().is_some() {
             let progress_cb = |phase| match phase {
                 InstallProgress::ReadingMetadata => {
                     notify(format!("Reading managed Java {major} metadata…"));
@@ -1572,17 +1781,22 @@ fn install_launch_java(
                     notify(format!("Verifying Java {major}…"));
                 }
             };
-            return managed_java::install_for_launch_with_progress(
-                root,
-                major,
-                component,
-                cancelled,
-                workers,
-                progress_cb,
-                progress,
-            )
-            .map(Some)
-            .context("Automatically install managed Java");
+            let install = |component| managed_java::install_for_launch_with_progress(
+                root, major, component, cancelled, workers, progress_cb, progress,
+            );
+            let mut result = install(component);
+            if component.is_some() && result.as_ref().is_err_and(|error| error.is::<managed_java::RuntimeUnavailable>()) {
+                check_cancelled(cancelled)?;
+                result = install(None);
+            }
+            return match result {
+                Ok(runtime) => Ok(Some(runtime)),
+                Err(error) if error.is::<managed_java::RuntimeUnavailable>() => {
+                    notify(error.to_string());
+                    Ok(None)
+                }
+                Err(error) => Err(error).context("Automatically install managed Java"),
+            };
         }
     }
     Ok(None)
@@ -1653,9 +1867,13 @@ fn platform_name() -> Result<&'static str> {
 
 fn supports_quick_play(
     arguments: Option<&Arguments>,
+    traits: &[String],
     platform: &Platform,
     feature: &str,
 ) -> Result<bool> {
+    if traits.iter().any(|value| value.strip_prefix("feature:") == Some(feature)) {
+        return Ok(true);
+    }
     for argument in arguments.iter().flat_map(|arguments| &arguments.game) {
         if let Argument::Conditional { rules, .. } = argument
             && rules
@@ -1672,13 +1890,14 @@ fn supports_quick_play(
 pub(super) fn append_target_arguments(
     args: &mut Vec<String>,
     arguments: Option<&Arguments>,
+    traits: &[String],
     platform: &Platform,
     target: &ResolvedLaunchTarget<'_>,
 ) -> Result<()> {
     match target {
         ResolvedLaunchTarget::Server { address, port } => {
             if !address.is_empty() {
-                if supports_quick_play(arguments, platform, "is_quick_play_multiplayer")? {
+                if supports_quick_play(arguments, traits, platform, "is_quick_play_multiplayer")? {
                     let address = if address.contains(':') {
                         format!("[{address}]:{port}")
                     } else {
@@ -1697,13 +1916,19 @@ pub(super) fn append_target_arguments(
         }
         ResolvedLaunchTarget::World(world)
             if !world.is_empty()
-                && supports_quick_play(arguments, platform, "is_quick_play_singleplayer")? =>
+                && supports_quick_play(arguments, traits, platform, "is_quick_play_singleplayer")? =>
         {
             args.extend(["--quickPlaySingleplayer".into(), (*world).into()]);
         }
         ResolvedLaunchTarget::World(_) => {}
     }
     Ok(())
+}
+
+fn append_tweaker(args: &mut Vec<String>, tweaker: &str) {
+    if !args.windows(2).any(|pair| pair == ["--tweakClass", tweaker]) {
+        args.extend(["--tweakClass".into(), tweaker.to_owned()]);
+    }
 }
 
 pub(super) fn server_address(target: &str) -> (&str, u16) {
@@ -1732,6 +1957,7 @@ pub(super) fn server_address(target: &str) -> (&str, u16) {
 pub(super) fn resolve_launch_target<'a>(
     target: &'a LaunchTarget,
     cancelled: &AtomicBool,
+    lookup_srv: bool,
     notify: &impl Fn(&str) -> Result<()>,
     lookup: impl FnOnce(&str, &AtomicBool) -> Result<Option<(String, u16)>>,
 ) -> Result<ResolvedLaunchTarget<'a>> {
@@ -1741,7 +1967,7 @@ pub(super) fn resolve_launch_target<'a>(
         LaunchTarget::Server(server) => server,
     };
     let (address, port) = server_address(server);
-    if port == DEFAULT_MINECRAFT_PORT
+    if lookup_srv && port == DEFAULT_MINECRAFT_PORT
         && !address.is_empty()
         && address.parse::<std::net::IpAddr>().is_err()
     {
@@ -1788,16 +2014,30 @@ pub(super) fn expand_values(template: &str, values: &BTreeMap<&str, &str>) -> Re
     Ok(output)
 }
 
+fn expand_profile_values(template: &str, values: &BTreeMap<&str, &str>) -> String {
+    let mut output = String::new();
+    let mut remaining = template;
+    while let Some((prefix, token)) = remaining.split_once("${") {
+        let Some((key, rest)) = token.split_once('}') else { break };
+        output.push_str(prefix);
+        output.push_str(values.get(key).copied().unwrap_or_default());
+        remaining = rest;
+    }
+    output.push_str(remaining);
+    output
+}
+
 fn interpolate(
     args: &[Argument],
     platform: &Platform,
     values: &BTreeMap<&str, &str>,
+    features: &[&str],
 ) -> Result<Vec<String>> {
     let mut resolved = Vec::new();
     for arg in args {
         match arg {
             Argument::Simple(value) => resolved.push(expand_values(value, values)?),
-            Argument::Conditional { rules, value } if allowed(Some(rules), platform)? => {
+            Argument::Conditional { rules, value } if allowed_with_features(Some(rules), platform, features)? => {
                 match value {
                     ArgumentValue::One(value) => resolved.push(expand_values(value, values)?),
                     ArgumentValue::Many(values_to_expand) => {
@@ -1863,13 +2103,22 @@ pub(super) fn apply_platform_jvm_args(
 
 fn launch_arguments(
     details: &VersionDetails,
+    patch_game_args: Option<&str>,
     platform: &Platform,
     values: &BTreeMap<&str, &str>,
+    features: &[&str],
 ) -> Result<(Vec<String>, Vec<String>)> {
+    let profile_args = |args: &str| args.split_ascii_whitespace()
+        .map(|arg| expand_profile_values(arg, values))
+        .collect();
     if let Some(arguments) = &details.arguments {
+        let game = match patch_game_args {
+            Some(args) => profile_args(args),
+            None => interpolate(&arguments.game, platform, values, features)?,
+        };
         return Ok((
-            interpolate(&arguments.jvm, platform, values)?,
-            interpolate(&arguments.game, platform, values)?,
+            interpolate(&arguments.jvm, platform, values, features)?,
+            game,
         ));
     }
     let mut jvm = vec![
@@ -1885,15 +2134,9 @@ fn launch_arguments(
     {
         jvm.insert(0, "-XstartOnFirstThread".into());
     }
-    let legacy = details
-        .minecraft_arguments
-        .as_deref()
+    let legacy = patch_game_args.or(details.minecraft_arguments.as_deref())
         .context("Minecraft version does not provide launch arguments")?;
-    let game = legacy
-        .split_ascii_whitespace()
-        .map(|arg| expand_values(arg, values))
-        .collect::<Result<_>>()?;
-    Ok((jvm, game))
+    Ok((jvm, profile_args(legacy)))
 }
 
 /// Owns the game process so that every way out of `run_game` (cancellation,
@@ -2228,7 +2471,7 @@ fn diagnostic_args<'a>(arguments: impl IntoIterator<Item = Cow<'a, str>>) -> Str
             continue;
         }
         let (key, value) = argument.split_once('=').map_or((argument.as_ref(), None), |(key, value)| (key, Some(value)));
-        let sensitive = key.starts_with('-') && {
+        let sensitive = key == "-Dorg.prismlauncher.launch.gameargs" || key.starts_with('-') && {
             let key = key.to_ascii_lowercase();
             ["token", "password", "secret", "credential"].iter().any(|field| key.contains(field))
         };

@@ -6,6 +6,50 @@ use resvg::usvg::fontdb;
 use crate::minecraft::LogLevel;
 use crate::ui::theme::ResolvedTheme;
 
+/// Extend the ordinary egui font families with installed fonts for the scripts
+/// used by the translation catalog. Preserve the platform's primary UI face.
+pub(super) fn add_language_fonts(definitions: &mut FontDefinitions) {
+    static FONTS: LazyLock<Vec<(String, Arc<FontData>)>> = LazyLock::new(|| {
+    let mut result = Vec::new();
+    let db = super::rich_text::svg_fontdb();
+    let mut loaded = std::collections::HashSet::new();
+    for names in [
+        &["Nirmala UI", "Noto Sans Devanagari", "Kohinoor Devanagari"][..],
+        &["Nirmala UI", "Noto Sans Tamil", "Tamil Sangam MN"][..],
+        &["Nirmala UI", "Noto Sans Bengali", "Bangla Sangam MN"][..],
+        &["Noto Sans Arabic", "Tahoma", "Geeza Pro"][..],
+        &["Noto Sans Hebrew", "Arial", "Arial Hebrew"][..],
+        &["Leelawadee UI", "Noto Sans Thai", "Thonburi"][..],
+        &["Leelawadee UI", "Noto Sans Khmer", "Khmer Sangam MN"][..],
+        &["Leelawadee UI", "Noto Sans Lao", "Lao Sangam MN"][..],
+        &["Noto Sans Georgian", "Sylfaen", "Arial Unicode MS"][..],
+        &["Noto Sans Armenian", "Sylfaen", "Mshtakan"][..],
+        &["Noto Sans", "Segoe UI Symbol", "Arial Unicode MS"][..],
+    ] {
+        let families: Vec<_> = names.iter().map(|name| fontdb::Family::Name(name)).collect();
+        let Some(id) = db.query(&fontdb::Query { families: &families, ..Default::default() }) else { continue; };
+        if !loaded.insert(id) { continue; }
+        if let Some(font) = db.with_face_data(id, |bytes, index| {
+            let mut font = FontData::from_owned(bytes.to_vec());
+            font.index = index;
+            font
+        }) {
+            let key = format!("language:{}", loaded.len());
+            result.push((key, Arc::new(font)));
+        }
+    }
+    result
+    });
+    for (key, font) in FONTS.iter() {
+        definitions.font_data.insert(key.clone(), font.clone());
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            if let Some(fonts) = definitions.families.get_mut(&family) {
+                fonts.push(key.clone());
+            }
+        }
+    }
+}
+
 const LAUNCHER: &str = concat!("Prism Launcher (Rust) version: ", env!("CARGO_PKG_VERSION"));
 static CONSOLE_FONT_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
     let mut names = std::collections::BTreeSet::from(["Monospace".to_owned()]);

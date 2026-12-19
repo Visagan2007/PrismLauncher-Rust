@@ -12,6 +12,8 @@ use std::sync::OnceLock;
 
 static USER_AGENT: OnceLock<String> = OnceLock::new();
 pub const APP_DISPLAY_NAME: &str = "Prism Launcher (Rust)";
+#[cfg(target_os = "linux")]
+pub(crate) const LINUX_APP_ID: &str = "io.github.visagan2007.prismlauncherrust";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROJECT_REPOSITORY: &str = "https://github.com/Visagan2007/PrismLauncher-Rust";
 const PROJECT_RELEASES: &str = "https://github.com/Visagan2007/PrismLauncher-Rust/releases";

@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::time::Instant;
 
 use super::browser_ui::{CachedIcon, IconCache, end_of_results_visible, insert_icon_request};
@@ -282,10 +283,10 @@ impl FlameBrowser {
                     match &self.search {
                         Request::Failed(error) => {
                             ui.label(error);
-                            paged = ui.button("Retry").clicked();
+                            paged = ui.button(tr("Retry")).clicked();
                         }
                         Request::Ready(()) if self.packs.is_empty() => {
-                            ui.label("No modpacks found.");
+                            ui.label(tr("No modpacks found."));
                         }
                         Request::Ready(()) if !query_changed && self.next_offset.is_some() => {
                             paged = end_of_results_visible(ui);
@@ -313,13 +314,13 @@ impl FlameBrowser {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.set_height(super::browser_ui::BOTTOM_BAR_HEIGHT);
             egui::ComboBox::from_id_salt("flame_sort")
-                .selected_text(self.sort.label())
+                .selected_text(tr(self.sort.label()))
                 .width(bar.sort_w)
                 .truncate()
                 .icon(super::browser_ui::combo_chevron_icon)
                 .show_ui(ui, |ui| {
                     for sort in FlameSort::ALL {
-                        ui.selectable_value(&mut self.sort, sort, sort.label());
+                        ui.selectable_value(&mut self.sort, sort, tr(sort.label()));
                     }
                 });
             super::browser_ui::right_version_slot(ui, &bar, |ui, combo_w| {
@@ -508,7 +509,7 @@ impl FlameBrowser {
         if !pack.authors.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label("by");
+                ui.label(tr("by"));
                 for (index, author) in pack.authors.iter().enumerate() {
                     let display = if index + 1 < pack.authors.len() {
                         format!("{},", author.name)
@@ -535,7 +536,7 @@ impl FlameBrowser {
         .collect();
         if !links.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                ui.label("External links:");
+                ui.label(tr("External links:"));
                 for (label, url) in links {
                     ui.hyperlink_to(label, url);
                 }
@@ -596,7 +597,7 @@ impl FlameBrowser {
                 );
             }
             Request::Failed(error) => {
-                if ui.button("Retry versions").on_hover_text(error).clicked()
+                if ui.button(tr("Retry versions")).on_hover_text(error).clicked()
                     && let Some(pack) = self.packs.get(selection.index)
                 {
                     let project = pack.id;
@@ -619,17 +620,17 @@ impl FlameBrowser {
     }
 
     fn filter_panel(&mut self, ui: &mut Ui, _height: f32) {
-        ui.label("Minecraft version");
+        ui.label(tr("Minecraft version"));
         let mc_edit = ui.add(
             egui::TextEdit::singleline(&mut self.minecraft_filter)
-                .hint_text("Any version")
+                .hint_text(tr("Any version"))
                 .desired_width(ui.available_width()),
         );
         if mc_edit.lost_focus() || pressed_enter(ui, &mc_edit) {
             self.sync_minecraft_filter();
         }
         ui.separator();
-        ui.label("Mod loaders");
+        ui.label(tr("Mod loaders"));
         for (label, key) in [
             ("Fabric", "fabric"),
             ("Forge", "forge"),
@@ -639,12 +640,12 @@ impl FlameBrowser {
             toggle_filter(ui, &mut self.filters.loaders, label, key);
         }
         ui.separator();
-        ui.label("Release type");
+        ui.label(tr("Release type"));
         for (label, key) in [("Release", "release"), ("Beta", "beta"), ("Alpha", "alpha")] {
             toggle_filter(ui, &mut self.filters.release_types, label, key);
         }
         ui.separator();
-        ui.label("Categories");
+        ui.label(tr("Categories"));
         match &self.categories {
             Request::Ready(categories) => {
                 let at_limit = self.filters.categories.len() >= 10;
@@ -656,7 +657,7 @@ impl FlameBrowser {
                     );
                     if !enabled && at_limit {
                         resp.on_disabled_hover_text(
-                            "CurseForge supports up to 10 categories per search",
+                            tr("CurseForge supports up to 10 categories per search"),
                         );
                         continue;
                     }
@@ -670,7 +671,7 @@ impl FlameBrowser {
                 }
             }
             Request::Failed(error) => {
-                if ui.button("Retry categories").on_hover_text(error).clicked() {
+                if ui.button(tr("Retry categories")).on_hover_text(error).clicked() {
                     self.categories = Request::Idle;
                 }
             }

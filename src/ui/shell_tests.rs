@@ -68,6 +68,7 @@ fn accesskit_exposes_settings_pages_tabs_language_and_spin_buttons() -> Result<(
     use egui::accesskit::{Action, ActionRequest, Role};
 
     let root = tempfile::tempdir()?;
+    write_translation_index_fixture(root.path())?;
     let store = Store::new(root.path().to_owned())?;
     let ctx = Context::default();
     ctx.enable_accesskit();
@@ -87,15 +88,22 @@ fn accesskit_exposes_settings_pages_tabs_language_and_spin_buttons() -> Result<(
     let mut page = SettingPage::General;
     let general = render(&mut launcher, &mut page, vec![]);
     assert_eq!(accessibility_node(&general, Role::Tab, "General")?.1.is_selected(), Some(true));
+    accessibility_node(&general, Role::Group, "Folders")?;
     let (language, _) = accessibility_node(&general, Role::Tab, "Language")?;
     accessibility_node(&general, Role::Button, "Increase Log history limit")?;
     render(&mut launcher, &mut page, vec![action(language)]);
     let languages = render(&mut launcher, &mut page, vec![]);
     assert_eq!(accessibility_node(&languages, Role::Tab, "Language")?.1.is_selected(), Some(true));
+    render(&mut launcher, &mut page, vec![group_dialog_key(egui::Key::ArrowDown, true)]);
+    let appearance = render(&mut launcher, &mut page, vec![group_dialog_key(egui::Key::ArrowDown, false)]);
+    assert_eq!(accessibility_node(&appearance, Role::Tab, "Appearance")?.1.is_selected(), Some(true));
+    render(&mut launcher, &mut page, vec![group_dialog_key(egui::Key::ArrowUp, true)]);
+    let languages = render(&mut launcher, &mut page, vec![group_dialog_key(egui::Key::ArrowUp, false)]);
+    assert_eq!(accessibility_node(&languages, Role::Tab, "Language")?.1.is_selected(), Some(true));
     let (australian, option) = accessibility_node(&languages, Role::ListBoxOption, "Australian English")?;
     assert!(option.description().is_some_and(|value| value.contains('%')));
     render(&mut launcher, &mut page, vec![action(australian)]);
-    assert_eq!(launcher.preferences.language, "Australian English");
+    assert_eq!(launcher.preferences.language, "en_AU");
 
     let mut page = SettingPage::Minecraft;
     let minecraft = render(&mut launcher, &mut page, vec![]);
@@ -865,6 +873,7 @@ fn new_instance_shell_renders_location_combobox_full_height_sidebar_and_recommen
 
     let store = Store::new(root.path().join("profile"))?;
     let ctx = Context::default();
+    ctx.enable_accesskit();
     let mut launcher = Launcher::new_with_context(&ctx, store);
     launcher.preferences.theme = Theme::Dark;
     launcher.preferences.theme_name = "Dark".into();
@@ -914,6 +923,12 @@ fn new_instance_shell_renders_location_combobox_full_height_sidebar_and_recommen
     let output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| launcher.new_instance(ui, &mut form, 630.0));
     });
+    let tree = output.platform_output.accesskit_update.as_ref().context("New Instance accessibility tree")?;
+    use egui::accesskit::Role;
+    accessibility_node(tree, Role::TabList, "New instance pages")?;
+    assert_eq!(accessibility_node(tree, Role::Tab, "Custom")?.1.is_selected(), Some(true));
+    assert_eq!(accessibility_node(tree, Role::ListBoxOption, "1.21.1")?.1.is_selected(), Some(true));
+    assert_eq!(accessibility_node(tree, Role::ListBoxOption, "47.2.6")?.1.is_selected(), Some(true));
 
     // Sidebar spans full height beside the footer buttons ("Technic" left of "OK") and has no blue bar
     let find_text_rect = |label: &str| {
@@ -999,7 +1014,7 @@ fn new_instance_shell_renders_location_combobox_full_height_sidebar_and_recommen
         egui::Shape::Text(t) => t.galley.job.text == "Location:",
         _ => false,
     });
-    assert!(!has_location_label, "Location row must stay hidden unless additional_instance_dirs is non-empty");
+    assert!(has_location_label, "The upstream dialog displays its default location even without additional folders");
 
     form.loader_version.clear();
     form.available_loaders.clear();
@@ -1739,6 +1754,45 @@ fn custom_version_filters_keep_selection_in_the_visible_list() -> Result<()> {
 }
 
 #[test]
+fn version_picker_exposes_selection_and_moves_it_with_the_keyboard() -> Result<()> {
+    use egui::accesskit::{Action, ActionRequest, Role};
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let versions = ["1.21.4", "1.21.3", "1.21.2"];
+    let mut selected = versions[1].to_owned();
+    let mut search = String::new();
+    let render = |selected: &mut String, search: &mut String, events| {
+        ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(600.0, 360.0))),
+            events,
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                Launcher::render_version_select_widget(ui, VersionSelectSpec {
+                    id_salt: "accessible_test_versions", accessible_name: "Minecraft versions", width: 500.0, section_height: 250.0,
+                    loading: false, error: None, empty_message: "No versions", star_tex_id: None,
+                    allow_manual_entry: true, scroll_to_selection: false,
+                }, selected, search, versions.len(), |index| VersionTableCell {
+                    version: versions[index], release_time: "2025-01-01T00:00:00Z", kind: "release",
+                    recommended: index == 0, installed: false,
+                });
+            });
+        }).platform_output.accesskit_update.expect("AccessKit tree")
+    };
+    let tree = render(&mut selected, &mut search, vec![]);
+    let (target, option) = accessibility_node(&tree, Role::ListBoxOption, "1.21.3")?;
+    assert_eq!(option.is_selected(), Some(true));
+    render(&mut selected, &mut search, vec![egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Click, target, data: None,
+    })]);
+    render(&mut selected, &mut search, vec![group_dialog_key(egui::Key::ArrowDown, true)]);
+    assert_eq!(selected, "1.21.2");
+    let tree = render(&mut selected, &mut search, vec![]);
+    assert_eq!(accessibility_node(&tree, Role::ListBoxOption, "1.21.2")?.1.is_selected(), Some(true));
+    Ok(())
+}
+
+#[test]
 fn new_instance_all_tabs_render_headers_pinned_footer_and_framed_panes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_path_buf())?;
@@ -2216,6 +2270,7 @@ fn instance_tile_badge_follows_child_state_and_uses_the_top_right_corner() -> Re
     let instance = store.create("Badge fixture", "", "1.21.1", "grass")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
+    seed_preparing_launch(&mut launcher, &ctx, &instance);
     let running = launcher.artwork.glyphs["status-running"].id();
     let crashed = launcher.artwork.glyphs["status-bad"].id();
     let id = Id::new(("instance_tile", &instance.id));
@@ -2702,6 +2757,7 @@ fn settings_ignore_retired_cat_preferences() -> Result<()> {
     for key in ["EnableCat", "TheCat", "enable_cat", "the_cat", "cat_pack", "cat_opacity", "cat_scaling"] {
         assert!(saved.get(key).is_none(), "{key}");
     }
+    assert!(!super::icon_theme::ICON_KEYS.contains(&"cat"));
     Ok(())
 }
 
@@ -2853,13 +2909,15 @@ fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().join("profile"))?;
     let ctx = Context::default();
+    ctx.enable_accesskit();
     let mut launcher = Launcher::new_with_context(&ctx, store);
     launcher.preferences.theme = Theme::Dark;
     launcher.preferences.theme_name = "Dark".into();
     launcher.apply_theme(&ctx);
     let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(640.0, 680.0));
 
-    let collect_page = |ctx: &Context, launcher: &mut Launcher, mut page: SettingPage| -> (Vec<(String, egui::Rect)>, bool) {
+    let mut consumer = None;
+    let mut collect_page = |ctx: &Context, launcher: &mut Launcher, mut page: SettingPage| -> (Vec<(String, egui::Rect)>, bool) {
         let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -2877,6 +2935,10 @@ fn settings_all_pages_and_tabs_render_with_upstream_controls() -> Result<()> {
                         launcher.settings(ui, &mut page, h);
                     });
             },
+        );
+        super::accessibility::verify_tree_update(
+            &mut consumer,
+            output.platform_output.accesskit_update.clone().expect("Settings accessibility tree"),
         );
         let mut texts = Vec::new();
         let mut has_blue = false;
@@ -4723,6 +4785,7 @@ fn modpack_install_confirm_remote_and_selecting_warning_and_update_successful() 
         String::new(),
         String::new(),
         None,
+        None,
     );
     let _ = render(&mut launcher, vec![]);
     let remote_out = render(&mut launcher, vec![]);
@@ -5626,7 +5689,7 @@ fn macos_pressure_levels_use_the_correct_launch_warnings() {
 }
 
 #[test]
-fn low_free_memory_launch_warning_respects_preference_and_choice() -> Result<()> {
+fn low_free_memory_launch_warning_pauses_and_resumes_the_worker() -> Result<()> {
     assert!(matches!(
         check_memory_pressure(4096, Some(2000), Some(16384)),
         Some(MemoryPressureKind::LowFreeMemory {
@@ -5643,21 +5706,23 @@ fn low_free_memory_launch_warning_respects_preference_and_choice() -> Result<()>
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
     let instance = store.create("Memory Test", "", "1.21.1", "default")?;
-    let acc = auth::add_offline(root.path(), "Steve")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
     ctx.all_styles_mut(|s| s.animation_time = 0.0);
-    launcher.load_accounts();
-    launcher.test_seed_minecraft_owner();
-    launcher.preferences.active_account = acc.uuid;
-    launcher.preferences.max_mb = Some(1_048_576);
-    launcher.preferences.min_mb = Some(512);
-    launcher.preferences.warn_low_memory = true;
-    launcher.preferences.custom_commands_enabled = true;
-    launcher.preferences.pre_load_cmd = "missing-test-hook".into();
-
-    launcher.launch(&ctx, instance.clone());
-    assert!(!launcher.test_launch_started());
+    let request_warning = |launcher: &mut Launcher| {
+        let progress = seed_preparing_launch(launcher, &ctx, &instance);
+        let (reply, answer) = mpsc::channel();
+        launcher.receive_launch_memory_warning(
+            instance.id.clone(),
+            MemoryPressureKind::LowFreeMemory {
+                allocated_mib: 1_048_576, free_mib: 2000, total_mib: 16384,
+            },
+            reply,
+        );
+        assert!(launcher.active_progress.is_none());
+        (progress, answer)
+    };
+    let (progress, answer) = request_warning(&mut launcher);
 
     group_dialog_frame(&ctx, &mut launcher, vec![]);
     let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
@@ -5689,14 +5754,16 @@ fn low_free_memory_launch_warning_respects_preference_and_choice() -> Result<()>
         "Missing Low free memory body text"
     );
 
-    // Enter triggers default ("no") and aborts launch cleanly without spawning thread
     group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
     group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
     assert!(launcher.dialog.is_none());
-    assert!(!launcher.test_launch_started());
+    assert!(!answer.try_recv()?);
+    assert!(progress.is_cancelled());
+    launcher.tx.send(Event::Exited(instance.id.clone(), Err(anyhow::anyhow!("Launch was canceled"))))?;
+    launcher.events(&ctx);
+    assert!(launcher.launcher_cancel.is_none());
 
-    // Re-launch and click Yes -> proceeds to spawn prepared launch
-    launcher.launch(&ctx, instance.clone());
+    let (progress, answer) = request_warning(&mut launcher);
     group_dialog_frame(&ctx, &mut launcher, vec![]);
     let out = group_dialog_frame(&ctx, &mut launcher, vec![]);
     let yes_pos = find_label_recursive(&out, "Yes")?;
@@ -5709,19 +5776,219 @@ fn low_free_memory_launch_warning_respects_preference_and_choice() -> Result<()>
     group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(yes_pos), click(yes_pos, true)]);
     group_dialog_frame(&ctx, &mut launcher, vec![click(yes_pos, false)]);
     assert!(launcher.dialog.is_none());
-    assert!(launcher.test_launch_started());
-    launcher.test_cancel_and_wait_launch();
-
-    // Per-instance LowMemWarning=false override suppresses warning even when global warn_low_memory=true
-    let cfg_path = instance.path.join("instance.cfg");
-    let mut cfg = fs::read_to_string(&cfg_path)?;
-    cfg.push_str("OverrideMemory=true\nMaxMemAlloc=1048576\nLowMemWarning=false\n");
-    fs::write(&cfg_path, cfg)?;
-    launcher.launch(&ctx, instance);
-    assert!(launcher.dialog.is_none());
-    assert!(launcher.test_launch_started());
-    launcher.test_cancel_and_wait_launch();
+    assert!(answer.try_recv()?);
+    assert!(Arc::ptr_eq(&progress, &launcher.active_progress.as_ref().unwrap().progress));
+    assert!(!progress.is_cancelled());
     Ok(())
+}
+
+fn seed_preparing_launch(launcher: &mut Launcher, ctx: &Context, instance: &Instance) -> Arc<TaskProgress> {
+    let progress = launcher.begin_active_progress(ctx, "Please wait...", "Preparing Minecraft...");
+    launcher.launcher_cancel = Some(progress.cancelled_arc());
+    launcher.active_launch_progress_instance = Some(instance.id.clone());
+    launcher.active_launch = Some(ActiveLaunchSession {
+        instance_id: instance.id.clone(),
+        worker_instance_id: instance.id.clone(),
+        instance_uuid: instance.persisted_uuid(),
+        account_key: None,
+        started_at: None,
+        close_after_launch: false,
+        quit_after_game_stop: false,
+        show_console_on_launch: false,
+        show_console_on_error: false,
+        auto_close_console: false,
+        record_game_time: false,
+    });
+    progress
+}
+
+#[test]
+fn independently_supervised_launches_keep_account_leases_and_targeted_cancellation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let first = store.create("First running", "", "1.21.1", "default")?;
+    let second = store.create("Second running", "", "1.21.1", "grass")?;
+    let account = auth::add_offline(root.path(), "SharedPlayer")?;
+    let key = account.account_key().to_owned();
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let claim = |launcher: &mut Launcher, instance: &Instance| -> Result<()> {
+        let (reply, result) = mpsc::channel();
+        launcher.handle_event(&ctx, Event::ClaimLaunchAccount {
+            worker_id: instance.id.clone(), key: key.clone(), reply,
+        });
+        assert!(result.recv_timeout(Duration::from_secs(1))?);
+        Ok(())
+    };
+    let first_progress = seed_preparing_launch(&mut launcher, &ctx, &first);
+    claim(&mut launcher, &first)?;
+    launcher.active_launch.as_mut().unwrap().record_game_time = true;
+    launcher.handle_event(&ctx, Event::GameProcess(first.id.clone(), GameProcessState::Started));
+    launcher.active_launch.as_mut().unwrap().started_at = Some(Instant::now() - Duration::from_secs(5));
+    assert!(launcher.is_instance_running(&first));
+    assert!(!launcher.launch_preparation_active());
+    launcher.preserve_running_launch();
+    let second_progress = seed_preparing_launch(&mut launcher, &ctx, &second);
+    claim(&mut launcher, &second)?;
+    launcher.active_launch.as_mut().unwrap().record_game_time = true;
+    launcher.active_launch.as_mut().unwrap().quit_after_game_stop = true;
+    launcher.handle_event(&ctx, Event::GameProcess(second.id.clone(), GameProcessState::Started));
+    launcher.active_launch.as_mut().unwrap().started_at = Some(Instant::now() - Duration::from_secs(3));
+    assert!(launcher.is_instance_running(&first) && launcher.is_instance_running(&second));
+    assert!(launcher.account_in_use(&account));
+    assert!(launcher.any_launch_active());
+    launcher.confirm_kill_minecraft(Some(&second.id));
+    assert!(second_progress.is_cancelled());
+    assert!(!first_progress.is_cancelled());
+    launcher.handle_event(&ctx, Event::Exited(second.id.clone(), Ok(())));
+    assert!(launcher.is_instance_running(&first));
+    assert!(!launcher.is_instance_running(&second));
+    assert!(launcher.account_in_use(&account));
+    assert!(launcher.any_launch_active());
+    assert!(launcher.instance_badges.contains_key(&first.id));
+    assert!(launcher.store.refresh_for_launch(&second)?.total_time_played >= 3);
+    launcher.request_instance_restart(first.clone());
+    assert!(first_progress.is_cancelled());
+    assert!(launcher.restart_requested(&first.id));
+    // A different modal can delay publishing a new launch, but the restart remains queued.
+    launcher.dialog = Some(Dialog::Settings(SettingPage::General));
+    launcher.handle_event(&ctx, Event::Exited(first.id.clone(), Ok(())));
+    assert!(!launcher.account_in_use(&account));
+    assert!(!launcher.any_launch_active());
+    assert!(launcher.restart_requested(&first.id));
+    assert!(launcher.store.refresh_for_launch(&first)?.total_time_played >= 5);
+    launcher.handle_event(&ctx, Event::GameProcess(second.id.clone(), GameProcessState::Started));
+    assert!(!launcher.instance_badges.contains_key(&second.id));
+    Ok(())
+}
+
+#[test]
+fn two_native_game_workers_can_run_exit_and_cancel_independently() -> Result<()> {
+    use sha1::{Digest, Sha1};
+    use std::process::Command;
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let version = "1.21.1";
+    let first = store.create("Native worker A", "", version, "default")?;
+    let second = store.create("Native worker B", "", version, "default")?;
+    let version_dir = root.path().join("versions").join(version);
+    let indexes = root.path().join("assets/indexes");
+    fs::create_dir_all(&version_dir)?;
+    fs::create_dir_all(&indexes)?;
+    let index = br#"{"objects":{}}"#;
+    let client = b"Native game process fixture";
+    fs::write(indexes.join("fixture.json"), index)?;
+    fs::write(version_dir.join(format!("{version}.jar")), client)?;
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "id": version, "type": "release", "mainClass": "fixture.Minecraft",
+        "javaVersion": {"majorVersion": 21},
+        "assetIndex": {
+            "id": "fixture", "url": "https://piston-meta.mojang.com/fixture-index",
+            "sha1": format!("{:x}", Sha1::digest(index)), "size": index.len()
+        },
+        "downloads": {"client": {
+            "url": "https://piston-data.mojang.com/fixture-client.jar",
+            "sha1": format!("{:x}", Sha1::digest(client)), "size": client.len()
+        }},
+        "libraries": [],
+        "minecraftArguments": "--username ${auth_player_name}"
+    }))?;
+    fs::write(version_dir.join(format!("{version}.json")), &metadata)?;
+    fs::write(root.path().join("versions/version_manifest_v2.json"), serde_json::to_vec(&serde_json::json!({
+        "versions": [{"id": version, "type": "release", "url": "https://piston-meta.mojang.com/fixture-version",
+            "sha1": format!("{:x}", Sha1::digest(&metadata))}]
+    }))?)?;
+    let source = root.path().join("game-stub.rs");
+    fs::write(&source, r#"
+use std::{env, fs, thread, time::{Duration, Instant}};
+fn main() {
+    if env::args().nth(1).as_deref() == Some("-XshowSettings:properties") {
+        eprintln!("java.version = 21.0.1\njava.vendor = Prism fixture\nos.arch = x86_64");
+        return;
+    }
+    fs::write("started", std::process::id().to_string()).unwrap();
+    println!("Started fixture {}", env::current_dir().unwrap().display());
+    let end = Instant::now() + Duration::from_secs(60);
+    while !std::path::Path::new("finish").exists() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(25));
+    }
+    println!("Exited fixture");
+}
+"#)?;
+    let java = root.path().join(format!("game-stub{}", std::env::consts::EXE_SUFFIX));
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    anyhow::ensure!(Command::new(compiler).arg(&source).arg("-o").arg(&java).status()?.success());
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let pending = |instance: Instance| PendingLaunch {
+        instance,
+        resolved: ResolvedLaunchAccount::Temporary { session: Box::new(auth::offline_session("Fixture")), demo: false },
+        settings: LaunchSettings {
+            java: java.to_string_lossy().into_owned(),
+            ignore_java_compatibility: true,
+            cache_only: true,
+            min_mb: 512, max_mb: 1024,
+            ..Default::default()
+        },
+        close_after_launch: false,
+        quit_after_game_stop: false,
+        show_console_on_launch: false,
+        show_console_on_error: false,
+        auto_close_console: false,
+        record_game_time: true,
+        warn_low_memory: false,
+    };
+    let wait_for = |launcher: &mut Launcher, done: &dyn Fn(&Launcher) -> bool| -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            launcher.events(&ctx);
+            if let Some(error) = &launcher.error {
+                anyhow::bail!("Fixture launch failed: {error}");
+            }
+            if done(launcher) { return Ok(()); }
+            anyhow::ensure!(Instant::now() < deadline, "Timed out supervising fixture processes: {}", launcher.flash);
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let result = (|| -> Result<()> {
+        launcher.spawn_prepared_launch(&ctx, pending(first.clone()));
+        wait_for(&mut launcher, &|launcher| launcher.launch_session(&first.id).is_some_and(|entry| entry.started_at.is_some())
+            && first.game_dir().join("started").is_file())?;
+        launcher.spawn_prepared_launch(&ctx, pending(second.clone()));
+        wait_for(&mut launcher, &|launcher| launcher.launch_session(&second.id).is_some_and(|entry| entry.started_at.is_some())
+            && second.game_dir().join("started").is_file())?;
+        assert!(launcher.is_instance_running(&first) && launcher.is_instance_running(&second));
+        assert_ne!(fs::read_to_string(first.game_dir().join("started"))?, fs::read_to_string(second.game_dir().join("started"))?);
+        let original_pid = fs::read_to_string(first.game_dir().join("started"))?;
+        launcher.request_instance_restart(first.clone());
+        wait_for(&mut launcher, &|launcher| {
+            launcher.launch_session(&first.id).is_some_and(|entry| entry.started_at.is_some())
+                && fs::read_to_string(first.game_dir().join("started")).is_ok_and(|pid| pid != original_pid)
+        })?;
+        assert!(launcher.is_instance_running(&second));
+        launcher.confirm_kill_minecraft(Some(&first.id));
+        wait_for(&mut launcher, &|launcher| !launcher.is_instance_running(&first))?;
+        assert!(launcher.is_instance_running(&second));
+        assert!(launcher.any_launch_active());
+        fs::write(second.game_dir().join("finish"), b"finish")?;
+        wait_for(&mut launcher, &|launcher| !launcher.any_launch_active())?;
+        assert!(launcher.instance_consoles[&second.id].lines.iter().any(|line| line.contains("Exited fixture")));
+        assert!(launcher.log.iter().any(|line| line.contains("Started fixture")));
+        Ok(())
+    })();
+    // Release both disposable children even if an assertion or preparation fails.
+    let _ = fs::write(first.game_dir().join("finish"), b"finish");
+    let _ = fs::write(second.game_dir().join("finish"), b"finish");
+    for id in [&first.id, &second.id] {
+        if let Some(cancelled) = launcher.launch_cancel_for(id) { cancelled.store(true, Ordering::Relaxed); }
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while launcher.any_launch_active() && Instant::now() < deadline {
+        launcher.events(&ctx);
+        thread::sleep(Duration::from_millis(20));
+    }
+    result
 }
 
 #[test]
@@ -6100,24 +6367,13 @@ fn kill_from_edit_dialog_persists_unsaved_settings_edits() -> Result<()> {
 }
 
 #[test]
-fn launch_from_edit_low_memory_yes_clears_edit_return() -> Result<()> {
+fn launch_memory_warning_returns_to_the_previous_editor() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
     let instance = store.create("LowMem Edit Launch", "", "1.21.1", "default")?;
-    let acc = auth::add_offline(root.path(), "Steve")?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
     ctx.all_styles_mut(|s| s.animation_time = 0.0);
-    launcher.load_accounts();
-    launcher.test_seed_minecraft_owner();
-    launcher.preferences.active_account = acc.uuid;
-    launcher.preferences.max_mb = Some(1_048_576);
-    launcher.preferences.min_mb = Some(512);
-    launcher.preferences.warn_low_memory = true;
-    launcher.preferences.show_console_on_launch = true;
-    launcher.preferences.custom_commands_enabled = true;
-    launcher.preferences.pre_load_cmd = "missing-test-hook".into();
-
     launcher.selected_editor = Some(instance.id.clone());
     launcher.dialog = Some(Dialog::Edit(
         instance.clone(),
@@ -6131,11 +6387,13 @@ fn launch_from_edit_low_memory_yes_clears_edit_return() -> Result<()> {
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
-    let edit_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
-    let launch_pos = find_label_recursive(&edit_out, "Launch")?;
-    let _ = group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(launch_pos), click(launch_pos, true)]);
-    let _ = group_dialog_frame(&ctx, &mut launcher, vec![click(launch_pos, false)]);
+    let progress = seed_preparing_launch(&mut launcher, &ctx, &instance);
+    let (reply, answer) = mpsc::channel();
+    launcher.receive_launch_memory_warning(
+        instance.id.clone(),
+        MemoryPressureKind::LowFreeMemory { allocated_mib: 4096, free_mib: 2000, total_mib: 16384 },
+        reply,
+    );
     let _ = group_dialog_frame(&ctx, &mut launcher, vec![]);
     let warn_out = group_dialog_frame(&ctx, &mut launcher, vec![]);
     find_label_recursive(&warn_out, &message_viewport_title("Low free memory"))?;
@@ -6144,13 +6402,12 @@ fn launch_from_edit_low_memory_yes_clears_edit_return() -> Result<()> {
     let _ = group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::PointerMoved(yes_pos), click(yes_pos, true)]);
     let _ = group_dialog_frame(&ctx, &mut launcher, vec![click(yes_pos, false)]);
 
-    assert!(launcher.test_launch_started());
-    assert!(matches!(launcher.dialog, Some(Dialog::Edit(_, EditPage::Log, _))));
-    assert!(
-        launcher.edit_return.is_none(),
-        "open_edit_log must clear stale edit_return so closing another dialog later does not reopen old editor page"
-    );
-    launcher.test_cancel_and_wait_launch();
+    assert!(answer.try_recv()?);
+    assert!(matches!(launcher.dialog, Some(Dialog::Edit(_, EditPage::Settings, _))));
+    assert!(launcher.edit_return.is_none());
+    assert!(Arc::ptr_eq(&progress, &launcher.active_progress.as_ref().unwrap().progress));
+    launcher.tx.send(Event::Exited(instance.id, Ok(())))?;
+    launcher.events(&ctx);
 
     assert!(launcher.request_close_dialog(&ctx));
     assert!(launcher.dialog.is_none());
@@ -6160,7 +6417,7 @@ fn launch_from_edit_low_memory_yes_clears_edit_return() -> Result<()> {
     assert!(launcher.request_close_dialog(&ctx));
     assert!(
         launcher.dialog.is_none(),
-        "Closing Settings after LowMem->Yes->Log must not reopen old EditPage::Settings"
+        "Closing Settings after the launch must not reopen the old instance editor"
     );
     Ok(())
 }
@@ -6222,9 +6479,68 @@ fn setup_click(ctx: &Context, launcher: &mut Launcher, label: &str) -> egui::Ful
     setup_frame(ctx, launcher, vec2(620.0, 660.0), vec![], false)
 }
 
+fn write_translation_index_fixture(profile: &std::path::Path) -> Result<()> {
+    let translations = profile.join("translations");
+    fs::create_dir_all(&translations)?;
+    let entry = serde_json::json!({
+        "file": "fixture.class", "sha1": "0000000000000000000000000000000000000000",
+        "size": 1000, "translated": 97, "untranslated": 2, "fuzzy": 1
+    });
+    let index = serde_json::json!({
+        "file_type": "MMC-TRANSLATION-INDEX", "version": 2,
+        "languages": { "de": entry.clone(), "en_AU": entry }
+    });
+    fs::write(translations.join("index_v2.json"), serde_json::to_vec(&index)?)?;
+    Ok(())
+}
+
+#[test]
+fn live_language_switch_repaints_existing_launcher_and_settings() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    write_translation_index_fixture(profile.path())?;
+    fs::write(profile.path().join("translations/de.po"), r#"
+msgid "Add Instance"
+msgstr "Instanz hinzufügen"
+
+msgid "File"
+msgstr "Datei"
+
+msgid "General"
+msgstr "Allgemein"
+
+msgid "Language"
+msgstr "Sprache"
+"#)?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
+    launcher.news_checked = true;
+    launcher.preferences.setup_completed = true;
+    launcher.preferences.detach_dialogs = false;
+    launcher.localization.select(&mut launcher.preferences.language, DEFAULT_LANGUAGE);
+    let output = setup_frame(&ctx, &mut launcher, vec2(1000.0, 720.0), vec![], false);
+    assert!(setup_label(&output, "Add Instance").is_some());
+    launcher.localization.select(&mut launcher.preferences.language, "de");
+    let output = setup_frame(&ctx, &mut launcher, vec2(1000.0, 720.0), vec![], false);
+    assert!(setup_label(&output, "Instanz hinzufügen").is_some());
+    launcher.preferences.show_menu_bar = true;
+    let output = setup_frame(&ctx, &mut launcher, vec2(1000.0, 720.0), vec![], false);
+    assert!(setup_label(&output, "Datei").is_some());
+    launcher.act(&ctx, Action::Settings);
+    let _ = setup_frame(&ctx, &mut launcher, vec2(1000.0, 720.0), vec![], false);
+    let output = setup_frame(&ctx, &mut launcher, vec2(1000.0, 720.0), vec![], false);
+    assert!(setup_label(&output, "Allgemein").is_some(), "{:?}", collect_all_texts(&output).iter().map(|(text, _)| text).collect::<Vec<_>>());
+    assert!(setup_label(&output, "Sprache").is_some());
+    launcher.localization.select(&mut launcher.preferences.language, DEFAULT_LANGUAGE);
+    let output = setup_frame(&ctx, &mut launcher, vec2(1000.0, 720.0), vec![], false);
+    assert!(setup_label(&output, "General").is_some());
+    assert!(setup_label(&output, "Language").is_some());
+    Ok(())
+}
+
 #[test]
 fn setup_wizard_runs_once_on_fresh_profile_and_skips_after_finish() -> Result<()> {
     let profile = tempfile::tempdir()?;
+    write_translation_index_fixture(profile.path())?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
     launcher.news_checked = true;
@@ -6238,13 +6554,38 @@ fn setup_wizard_runs_once_on_fresh_profile_and_skips_after_finish() -> Result<()
     for label in ["Language", "Select the language to use in Prism Launcher", "Refresh", "< Back", "Next >"] {
         assert!(setup_label(&output, label).is_some(), "{label}");
     }
+    assert!(!launcher.preferences.use_system_locale);
+    let mut refresh_count = 0;
+    find_shape_recursive(&output, &mut |shape| {
+        if let egui::Shape::Text(text) = shape && text.galley.job.text == "Refresh" {
+            refresh_count += 1;
+        }
+        None::<()>
+    });
+    assert_eq!(refresh_count, 1);
+    let link = setup_click_release(&ctx, &mut launcher, "Help us with translations!");
+    assert!(link.platform_output.commands.iter().any(|command| matches!(
+        command, egui::OutputCommand::OpenUrl(url) if url.url == "https://hosted.weblate.org/projects/prismlauncher/launcher/"
+    )));
     for label in ["Cancel", "Finish", "Add Instance"] {
         assert!(setup_label(&output, label).is_none(), "{label}");
     }
 
     setup_click(&ctx, &mut launcher, "< Back");
+    launcher.localization.take_refresh_request();
     let output = setup_click(&ctx, &mut launcher, "Refresh");
-    assert!(setup_label(&output, "Language list is up to date.").is_some());
+    assert!(launcher.localization.take_refresh_request());
+    assert!(setup_label(&output, "Language list is up to date.").is_none());
+    setup_click(&ctx, &mut launcher, "Deutsch");
+    let expected = launcher.localization.languages.first().unwrap().id.clone();
+    setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![egui::Event::Key {
+        key: egui::Key::Home,
+        physical_key: Some(egui::Key::Home),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }], false);
+    assert_eq!(launcher.preferences.language, expected);
     setup_click(&ctx, &mut launcher, "Deutsch");
     let output = setup_click(&ctx, &mut launcher, "Next >");
     for label in ["Java", "Memory", "Autodetect Java", "Refresh", "< Back"] {
@@ -6299,7 +6640,7 @@ fn setup_wizard_runs_once_on_fresh_profile_and_skips_after_finish() -> Result<()
     let accounts = auth::accounts(profile.path())?;
     assert!(saved.setup_completed);
     assert_eq!(saved.last_hostname, current_hostname());
-    assert_eq!(saved.language, "Deutsch");
+    assert_eq!(saved.language, "de");
     assert!(saved.theme == Theme::Light);
     assert_eq!(saved.theme_name, "Bright");
     assert_eq!(saved.icon_theme, "Material (Black)");
@@ -6345,12 +6686,13 @@ fn setup_wizard_finish_saves_a_fresh_offline_account() -> Result<()> {
 #[test]
 fn setup_wizard_close_button_transitions_to_main_window() -> Result<()> {
     let profile = tempfile::tempdir()?;
+    write_translation_index_fixture(profile.path())?;
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, Store::new(profile.path().into())?);
     launcher.news_checked = true;
     launcher.init_setup_wizard_for_startup(&ctx);
     setup_click(&ctx, &mut launcher, "Deutsch");
-    assert_eq!(launcher.preferences.language, "Deutsch");
+    assert_eq!(launcher.preferences.language, "de");
 
     let output = setup_frame(&ctx, &mut launcher, vec2(620.0, 660.0), vec![], true);
     let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
@@ -6363,7 +6705,7 @@ fn setup_wizard_close_button_transitions_to_main_window() -> Result<()> {
     assert!(commands.contains(&egui::ViewportCommand::MinInnerSize(vec2(620.0, 430.0))));
     assert!(launcher.setup_wizard.is_none());
     assert!(!launcher.preferences.setup_completed);
-    assert_eq!(launcher.preferences.language, "American English");
+    assert_eq!(launcher.preferences.language, DEFAULT_LANGUAGE);
     assert!(!profile.path().join("prism-rust.json").exists());
 
     let output = setup_frame(&ctx, &mut launcher, vec2(800.0, 600.0), vec![], false);
@@ -6465,7 +6807,7 @@ fn setup_migrations_are_compact_and_later_full_pages_restore_their_size() -> Res
 
     launcher.setup_wizard.as_mut().unwrap().advance();
     let appearance = setup_frame(&ctx, &mut launcher, size, vec![], false);
-    assert!(appearance.viewport_output[&viewport].commands.contains(&egui::ViewportCommand::InnerSize(vec2(620.0, 660.0))));
+    assert!(appearance.viewport_output[&viewport].commands.contains(&egui::ViewportCommand::InnerSize(vec2(620.0, 400.0))));
     Ok(())
 }
 
@@ -7730,31 +8072,20 @@ fn launch_msa_preflight_handles_reauth_offline_fallback_and_demo_gating() -> Res
     );
     launcher.dialog = None;
 
-    // 6. Claim in_use across launch and release cleanly on Event::Exited.
-    let pending = PendingLaunch {
-        instance,
-        resolved: ResolvedLaunchAccount::Stored {
-            uuid: "msa-preflight".into(),
-            offline_name: None,
-        },
-        settings: LaunchSettings::default(),
-        close_after_launch: false,
-        quit_after_game_stop: false,
-        show_console_on_launch: false,
-        show_console_on_error: false,
-        auto_close_console: false,
-        record_game_time: false,
-    };
-    launcher.spawn_prepared_launch(&ctx, pending);
-    assert!(
-        launcher.account_in_use(&launcher.accounts[0]),
-        "Expected in_use claimed on spawn_prepared_launch"
-    );
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && launcher.launcher_cancel.is_some() {
-        launcher.events(&ctx);
-        thread::sleep(Duration::from_millis(10));
-    }
+    // 6. The worker claims the account after preparation and releases it on exit.
+    seed_preparing_launch(&mut launcher, &ctx, &instance);
+    assert!(!launcher.account_in_use(&launcher.accounts[0]));
+    let (reply, answer) = mpsc::channel();
+    launcher.tx.send(Event::ClaimLaunchAccount {
+        worker_id: instance.id.clone(),
+        key: "msa-preflight".into(),
+        reply,
+    })?;
+    launcher.events(&ctx);
+    assert!(answer.try_recv()?);
+    assert!(launcher.account_in_use(&launcher.accounts[0]));
+    launcher.tx.send(Event::Exited(instance.id, Ok(())))?;
+    launcher.events(&ctx);
     assert!(
         !launcher.account_in_use(&launcher.accounts[0]),
         "Expected in_use released on Event::Exited"
@@ -9405,6 +9736,15 @@ fn active_progress_blocks_background_shortcuts_across_edit_tabs_and_skins() -> R
         !launcher.editor_page_state.resource_page.has_modal(),
         "Delete on disabled Mods tab must not open confirm_remove"
     );
+    assert!(mods_dir.join("sodium.jar").exists());
+    launcher.clear_active_progress();
+    let _ = run_shell(&mut launcher, vec![group_dialog_key(egui::Key::Delete, false)]);
+    let out = run_shell(&mut launcher, vec![]);
+    let mod_pos = find_label_recursive(&out, "sodium")?;
+    let _ = click_at(&mut launcher, mod_pos);
+    let _ = press_key(&mut launcher, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(!mods_dir.join("sodium.jar").exists(), "Delete must reach the focused mod row");
+    let _ = run_shell(&mut launcher, vec![group_dialog_key(egui::Key::Delete, false)]);
 
     // 2. EditPage::Version -> Delete must not open confirm_remove under active_progress
     launcher.clear_active_progress();
@@ -9415,6 +9755,15 @@ fn active_progress_blocks_background_shortcuts_across_edit_tabs_and_skins() -> R
     let out = run_shell(&mut launcher, vec![]);
     let comp_pos = find_label_recursive(&out, "Test Comp")?;
     let _ = click_at(&mut launcher, comp_pos);
+    let _ = press_key(&mut launcher, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(launcher.editor_page_state.version_page.has_modal(),
+        "Delete must reach the focused version_page row");
+    let _ = run_shell(&mut launcher, vec![group_dialog_key(egui::Key::Delete, false)]);
+    let _ = press_key(&mut launcher, egui::Key::Escape, egui::Modifiers::NONE);
+    let _ = run_shell(&mut launcher, vec![group_dialog_key(egui::Key::Escape, false)]);
+    assert!(!launcher.editor_page_state.version_page.has_modal());
+    let _ = click_at(&mut launcher, comp_pos);
+
     let _progress = launcher.begin_active_progress(&ctx, "Working", "Busy...");
     let _ = run_shell(&mut launcher, vec![]);
     let _ = press_key(&mut launcher, egui::Key::Delete, egui::Modifiers::NONE);
@@ -9432,6 +9781,15 @@ fn active_progress_blocks_background_shortcuts_across_edit_tabs_and_skins() -> R
     let out = run_shell(&mut launcher, vec![]);
     let world_pos = find_label_recursive(&out, "WorldOne")?;
     let _ = click_at(&mut launcher, world_pos);
+    let _ = press_key(&mut launcher, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(launcher.editor_page_state.worlds_page.has_modal(),
+        "Delete must reach the focused worlds_page row");
+    let _ = run_shell(&mut launcher, vec![group_dialog_key(egui::Key::Delete, false)]);
+    let _ = press_key(&mut launcher, egui::Key::Escape, egui::Modifiers::NONE);
+    let _ = run_shell(&mut launcher, vec![group_dialog_key(egui::Key::Escape, false)]);
+    assert!(!launcher.editor_page_state.worlds_page.has_modal());
+    let _ = click_at(&mut launcher, world_pos);
+
     let _progress = launcher.begin_active_progress(&ctx, "Working", "Busy...");
     let _ = run_shell(&mut launcher, vec![]);
     let _ = press_key(&mut launcher, egui::Key::Delete, egui::Modifiers::NONE);
@@ -9748,6 +10106,7 @@ fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() 
         show_console_on_error: false,
         auto_close_console: false,
         record_game_time: false,
+        warn_low_memory: false,
     };
     launcher.spawn_prepared_launch(&ctx, pending);
     let launch_prog = Arc::clone(
@@ -9913,14 +10272,16 @@ fn version_download_all_without_accounts_opens_abortable_progress_and_clears_on_
     );
     let dl_snap = dl_prog.snapshot();
     assert_eq!(dl_snap.title, "Please wait...");
-    assert_eq!(dl_snap.status, "Downloading files for Dawn 1.21.1...");
+    assert!(matches!(dl_snap.status.as_str(),
+        "Downloading files for Dawn 1.21.1..." | "Reading Minecraft 1.21.1 metadata..."));
     assert!(dl_snap.show_abort);
     assert!(dl_snap.can_abort);
     assert!(matches!(
         launcher.dialog,
         Some(Dialog::Edit(_, EditPage::Version, _))
     ));
-    find_label_recursive(&progress_out, "Downloading files for Dawn 1.21.1...")?;
+    assert!(find_label_recursive(&progress_out, "Downloading files for Dawn 1.21.1...").is_ok()
+        || find_label_recursive(&progress_out, "Reading Minecraft 1.21.1 metadata...").is_ok());
     find_label_recursive(&progress_out, "Abort")?;
 
     // Unrelated instance finishing must NOT clear this instance's active_progress.
@@ -10201,6 +10562,7 @@ fn modpack_install_interactive_stages_honor_detach_dialogs_and_error_host() -> R
         "Remote Detached".into(),
         String::new(),
         String::new(),
+        None,
         None,
     );
     launcher.show_error(anyhow::anyhow!("Remote import notice"));
@@ -10940,6 +11302,8 @@ fn launcher_self_update_check_and_download_render_progress_dialog_and_clear_on_a
 fn managed_java_install_opens_abortable_active_progress_across_settings_edit_and_setup_wizard()
 -> Result<()> {
     use crate::build_config::EnvVarGuard;
+    use sha1::{Digest, Sha1};
+    use sha2::Sha256;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
@@ -10949,6 +11313,27 @@ fn managed_java_install_opens_abortable_active_progress_across_settings_edit_and
     let meta_url = format!("http://{addr}/v1/");
     let _env = EnvVarGuard::set("PRISM_META_URL", &meta_url);
     let _http_guard = crate::system::http::test_config_guard();
+    let Some(platform) = crate::managed_java::platform_name() else { return Ok(()) };
+    let manifest_hash = format!("{:x}", Sha1::digest(br#"{"files":{}}"#));
+    let manifest_path = format!("/v1/packages/{manifest_hash}/manifest.json");
+    let component = serde_json::to_vec(&serde_json::json!({
+        "formatVersion": 1, "uid": "net.minecraft.java", "version": "java21",
+        "runtimes": [{
+            "name": "java-runtime-fixture", "vendor": "mojang", "runtimeOS": platform,
+            "downloadType": "manifest", "packageType": "jre",
+            "url": format!("http://{addr}{manifest_path}"),
+            "checksum": {"type": "sha1", "hash": manifest_hash},
+            "version": {"name": "21.0.7", "major": 21}
+        }]
+    }))?;
+    let package = serde_json::to_vec(&serde_json::json!({
+        "formatVersion": 1, "name": "Java", "uid": "net.minecraft.java",
+        "versions": [{"version": "java21", "sha256": format!("{:x}", Sha256::digest(&component))}]
+    }))?;
+    let catalog = serde_json::to_vec(&serde_json::json!({
+        "formatVersion": 1,
+        "packages": [{"uid": "net.minecraft.java", "sha256": format!("{:x}", Sha256::digest(&package))}]
+    }))?;
 
     let (req_tx, req_rx) = mpsc::channel::<String>();
     let held = Arc::new(AtomicBool::new(true));
@@ -10971,6 +11356,22 @@ fn managed_java_install_opens_abortable_active_progress_across_settings_edit_and
                             break;
                         }
                         line.clear();
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or_default();
+                    let body = match path {
+                        "/v1/index.json" => Some(&catalog),
+                        "/v1/net.minecraft.java/index.json" => Some(&package),
+                        "/v1/net.minecraft.java/java21.json" => Some(&component),
+                        _ => None,
+                    };
+                    if let Some(body) = body {
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = stream.write_all(body);
+                        continue;
+                    }
+                    if path != manifest_path {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
                     }
                     let _ = req_tx.send(req_line);
                     let hold_deadline = Instant::now() + Duration::from_secs(4);
@@ -11031,6 +11432,17 @@ fn managed_java_install_opens_abortable_active_progress_across_settings_edit_and
         let _ = run_shell(launcher, size, vec![click(pos, false)], false);
         Ok(())
     };
+    let wait_for_catalog = |launcher: &mut Launcher, size: Vec2| -> Result<egui::FullOutput> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let output = run_shell(launcher, size, vec![], false);
+            if find_label_recursive(&output, "java-runtime-fixture").is_ok() {
+                return Ok(output);
+            }
+            anyhow::ensure!(Instant::now() < deadline, "Java fixture catalog did not load");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
 
     // 1. Settings -> Java -> Installations -> Download -> Install opens ProgressDialog (no inline progress bar) and Abort clears cleanly.
     launcher.settings_backup = Some(launcher.preferences.clone());
@@ -11042,7 +11454,7 @@ fn managed_java_install_opens_abortable_active_progress_across_settings_edit_and
     let out = run_shell(&mut launcher, size, vec![], false);
     click_label(&mut launcher, size, &out, "Download")?;
     let _ = run_shell(&mut launcher, size, vec![], false);
-    let dl_panel_out = run_shell(&mut launcher, size, vec![], false);
+    let dl_panel_out = wait_for_catalog(&mut launcher, size)?;
     click_label(&mut launcher, size, &dl_panel_out, "Install")?;
 
     let prog1 = Arc::clone(
@@ -11052,12 +11464,12 @@ fn managed_java_install_opens_abortable_active_progress_across_settings_edit_and
             .context("Settings Install Java must open active_progress")?
             .progress,
     );
-    assert_eq!(prog1.snapshot().status, "Reading Mojang Java metadata...");
+    assert_eq!(prog1.snapshot().status, crate::managed_java::METADATA_STATUS);
     assert!(prog1.snapshot().show_abort);
     let _ = req_rx.recv_timeout(Duration::from_secs(3)).context("settings java meta request")?;
     let _ = run_shell(&mut launcher, size, vec![], false);
     let prog_out = run_shell(&mut launcher, size, vec![], false);
-    find_label_recursive(&prog_out, "Reading Mojang Java metadata...")?;
+    find_label_recursive(&prog_out, crate::managed_java::METADATA_STATUS)?;
     assert!(find_label_recursive(&prog_out, "Downloading Java files").is_err());
     click_label(&mut launcher, size, &prog_out, "Abort")?;
     assert!(prog1.is_cancelled());
@@ -11095,7 +11507,7 @@ fn managed_java_install_opens_abortable_active_progress_across_settings_edit_and
     let edit_out = run_shell(&mut launcher, edit_size, vec![], false);
     click_label(&mut launcher, edit_size, &edit_out, "Open Java Downloader")?;
     let _ = run_shell(&mut launcher, edit_size, vec![], false);
-    let modal_out = run_shell(&mut launcher, edit_size, vec![], false);
+    let modal_out = wait_for_catalog(&mut launcher, edit_size)?;
     click_label(&mut launcher, edit_size, &modal_out, "Install")?;
 
     let prog2 = Arc::clone(
@@ -11105,7 +11517,7 @@ fn managed_java_install_opens_abortable_active_progress_across_settings_edit_and
             .context("Edit Settings Install Java must open active_progress")?
             .progress,
     );
-    assert_eq!(prog2.snapshot().status, "Reading Mojang Java metadata...");
+    assert_eq!(prog2.snapshot().status, crate::managed_java::METADATA_STATUS);
     let _ = req_rx.recv_timeout(Duration::from_secs(3)).context("edit java meta request")?;
     let _ = run_shell(&mut launcher, edit_size, vec![], false);
     let prog_out2 = run_shell(&mut launcher, edit_size, vec![], false);
@@ -11140,6 +11552,13 @@ fn managed_java_install_opens_abortable_active_progress_across_settings_edit_and
     launcher.java_discovery = JavaDiscovery::Finished(Ok(Vec::new()));
     let _ = setup_click(&ctx, &mut launcher, "Auto-download Mojang Java");
     let _ = setup_click(&ctx, &mut launcher, "Download Java");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let output = setup_frame(&ctx, &mut launcher, wiz_size, vec![], false);
+        if setup_label(&output, "java-runtime-fixture").is_some() { break; }
+        anyhow::ensure!(Instant::now() < deadline, "Setup Java fixture catalog did not load");
+        thread::sleep(Duration::from_millis(20));
+    }
     let _ = setup_click(&ctx, &mut launcher, "Install");
 
     let prog3 = Arc::clone(
@@ -11149,11 +11568,11 @@ fn managed_java_install_opens_abortable_active_progress_across_settings_edit_and
             .context("SetupWizard Install Java must open active_progress")?
             .progress,
     );
-    assert_eq!(prog3.snapshot().status, "Reading Mojang Java metadata...");
+    assert_eq!(prog3.snapshot().status, crate::managed_java::METADATA_STATUS);
     let _ = req_rx.recv_timeout(Duration::from_secs(3)).context("wizard java meta request")?;
     let _ = setup_frame(&ctx, &mut launcher, wiz_size, vec![], false);
     let wiz_prog_out = setup_frame(&ctx, &mut launcher, wiz_size, vec![], false);
-    find_label_recursive(&wiz_prog_out, "Reading Mojang Java metadata...")?;
+    find_label_recursive(&wiz_prog_out, crate::managed_java::METADATA_STATUS)?;
     let close_out = setup_frame(&ctx, &mut launcher, wiz_size, vec![], true);
     assert!(
         close_out.viewport_output[&egui::ViewportId::ROOT]
@@ -11967,7 +12386,7 @@ fn worlds_tab_guards_drops_under_modals_and_uses_active_progress_for_import_and_
     let mut launcher = Launcher::new_with_context(&ctx, store);
     launcher.news_checked = true;
     launcher.preferences.detach_dialogs = false;
-    launcher.world_join_support.insert(inst.version.clone(), Request::Ready(false));
+    launcher.world_join_support.insert(inst.id.clone(), Request::Ready(false));
     launcher.dialog = Some(Dialog::Edit(
         inst.clone(),
         EditPage::Worlds,

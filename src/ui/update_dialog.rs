@@ -1,3 +1,4 @@
+use crate::ui::localization::{tr, tr_args};
 use super::*;
 use crate::build_config::{APP_DISPLAY_NAME, APP_VERSION};
 use crate::services::updater::{self, AvailableUpdate};
@@ -80,7 +81,7 @@ impl Launcher {
     pub(super) fn tick_updater(&mut self, ctx: &Context) {
         let preferences = self.settings_backup.as_ref().unwrap_or(&self.preferences);
         let busy = self.shell_busy()
-            || self.launcher_cancel.is_some()
+            || self.any_launch_active()
             || ctx.memory(|memory| memory.any_popup_open());
         if !busy && self.updater.success_notice {
             self.updater.success_notice = false;
@@ -117,7 +118,7 @@ impl Launcher {
     }
 
     pub(super) fn trigger_manual_update_check(&mut self, ctx: &Context) {
-        if self.launcher_cancel.is_some() {
+        if self.any_launch_active() {
             self.warn_update_game_running();
         } else if self.updater.can_check() {
             self.updater.deferred = None;
@@ -126,6 +127,19 @@ impl Launcher {
     }
 
     fn start_update_check(&mut self, ctx: &Context, manual: bool) {
+        self.start_update_check_mode(ctx, manual, false);
+    }
+
+    pub(super) fn trigger_version_picker(&mut self, ctx: &Context) {
+        if self.any_launch_active() {
+            self.warn_update_game_running();
+        } else if self.updater.can_check() {
+            self.updater.deferred = None;
+            self.start_update_check_mode(ctx, true, true);
+        }
+    }
+
+    fn start_update_check_mode(&mut self, ctx: &Context, manual: bool, choose_version: bool) {
         self.updater.check = Some(manual);
         self.updater.checked_this_run = true;
         let cancel = if manual {
@@ -147,7 +161,9 @@ impl Launcher {
             .name("launcher-update-check".into())
             .spawn(move || {
                 let result = run_guarded(|| {
-                    if manual {
+                    if choose_version {
+                        updater::choose_version_cancellable(allow_prereleases, &cancel)
+                    } else if manual {
                         updater::check_cancellable(allow_prereleases, &skipped, &cancel)
                     } else {
                         updater::check(allow_prereleases, &skipped)
@@ -212,7 +228,7 @@ impl Launcher {
     pub(super) fn render_update_available(
         &mut self,
         ui: &mut Ui,
-        update: &AvailableUpdate,
+        update: &mut AvailableUpdate,
         height: f32,
     ) -> bool {
         let (skip, remind, install) = ui
@@ -233,11 +249,16 @@ impl Launcher {
                     .show_inside(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().button_padding = button_padding;
-                            let skip = ui.button("Skip This Version").clicked();
+                            let skip = ui.button(tr("Skip This Version")).clicked();
                             let (remind, install) = ui
                                 .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let action = if update.selection_mode || semver::Version::parse(APP_VERSION).is_ok_and(|current| update.version <= current) {
+                                        "Install Selected Version"
+                                    } else {
+                                        "Install Update"
+                                    };
                                     let install = ui.add(
-                                        egui::Button::new("Install Update")
+                                        egui::Button::new(tr(action))
                                             .stroke(ui.visuals().selection.stroke),
                                     );
                                     let default_enter = !ui.ctx().wants_keyboard_input()
@@ -248,7 +269,7 @@ impl Launcher {
                                             )
                                         });
                                     (
-                                        ui.button("Remind Me Later").clicked(),
+                                        ui.button(tr("Remind Me Later")).clicked(),
                                         install.clicked() || default_enter,
                                     )
                                 })
@@ -263,13 +284,30 @@ impl Launcher {
                     self.artwork.glyph(ui, "checkupdate", 64.0);
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width());
-                        ui.strong(format!("A new version of {APP_DISPLAY_NAME} is available!"));
-                        ui.label(format!(
-                            "Version {} is now available - you have {APP_VERSION}. Would you like to download it now?",
-                            update.version
-                        ));
+                        if update.selection_mode || semver::Version::parse(APP_VERSION).is_ok_and(|current| update.version <= current) {
+                            ui.strong(tr("Choose a launcher version"));
+                            ui.label(tr_args("Installed version %1", &[APP_VERSION]));
+                        } else {
+                            ui.strong(tr_args("A new version of %1 is available!", &[APP_DISPLAY_NAME]));
+                            ui.label(tr_args("Version %1 is now available - you have %2 . Would you like to download it now?", &[&update.version.to_string(), APP_VERSION]));
+                        }
+                        if !update.choices.is_empty() || update.selection_mode {
+                            let mut chosen = None;
+                            ui.horizontal(|ui| {
+                                ui.label(tr("Version:"));
+                                egui::ComboBox::from_id_salt("launcher_release_selection")
+                                    .selected_text(update.version.to_string())
+                                    .show_ui(ui, |ui| {
+                                        let _ = ui.selectable_label(true, update.version.to_string());
+                                        for (index, alternative) in update.choices.iter().enumerate() {
+                                            if ui.selectable_label(false, alternative.version.to_string()).clicked() { chosen = Some(index); }
+                                        }
+                                    });
+                            });
+                            if let Some(index) = chosen { update.select_choice(index); }
+                        }
                         ui.add_space(8.0);
-                        ui.strong("Release Notes:");
+                        ui.strong(tr("Release Notes:"));
                         Frame::new()
                             .fill(ui.visuals().extreme_bg_color)
                             .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
@@ -281,7 +319,7 @@ impl Launcher {
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         if update.body.trim().is_empty() {
-                                            ui.label("No release notes provided.");
+                                            ui.label(tr("No release notes provided."));
                                         } else {
                                             rich_text::render(ui, &update.body);
                                         }
@@ -307,12 +345,12 @@ impl Launcher {
     }
 
     fn start_update_download(&mut self, ctx: &Context, update: &AvailableUpdate) {
-        if self.launcher_cancel.is_some() {
+        if self.any_launch_active() {
             self.warn_update_game_running();
             return;
         }
         let url = update.releases_url.to_string();
-        let mut install = match UpdateInstall::preflight() {
+        let mut install = match UpdateInstall::preflight(update.artifact) {
             Ok(install) => install,
             Err(error) => {
                 self.warn_update_install(&url, error);
@@ -336,7 +374,7 @@ impl Launcher {
             .name("launcher-update-download".into())
             .spawn(move || {
                 let result = run_guarded(move || {
-                    install.stage(|file| {
+                    install.stage_update(&update.version.to_string(), |file| {
                         update.download_with_progress(file, Some(&progress), &cancel, |_, _| {})
                     })?;
                     Ok(install)
@@ -365,7 +403,7 @@ impl Launcher {
             }
             return;
         }
-        if self.launcher_cancel.is_some() {
+        if self.any_launch_active() {
             self.warn_update_game_running();
             return;
         }
@@ -576,7 +614,7 @@ mod tests {
                         .frame(Frame::new().inner_margin(Margin::same(14)))
                         .show(ctx, |ui| {
                             let height = ui.available_height();
-                            assert!(launcher.render_update_available(ui, &update, height));
+                            assert!(launcher.render_update_available(ui, &mut update, height));
                         });
                 },
             );

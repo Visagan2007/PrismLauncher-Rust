@@ -42,6 +42,10 @@ fn main() -> Result<()> {
     if let Some(result) = minecraft::run_internal_host(&argv) {
         return result;
     }
+    #[cfg(windows)]
+    if let Some(result) = instances::run_internal_link_helper(&argv) {
+        return result;
+    }
     #[cfg(all(windows, not(debug_assertions)))]
     system::windows_console::attach_parent();
 
@@ -51,6 +55,7 @@ fn main() -> Result<()> {
             return print_stdout(|out| writeln!(out, "{}", help_text()));
         }
         StartupAction::ListVersions => {
+            system::http_cache::initialize(&command.data_dir.clone().unwrap_or_else(default_root));
             // Fetch first so stdout isn't locked while waiting on the network.
             let versions = minecraft::versions()?;
             return print_stdout(|out| {
@@ -73,6 +78,7 @@ fn main() -> Result<()> {
     }
 
     let imports = startup_imports(&mut command, &std::env::current_dir()?)?;
+    let default_location = command.data_dir.is_none() && std::env::var_os("PRISM_RUST_DIR").is_none();
     let root = command.data_dir.take().unwrap_or_else(default_root);
     let peer = match local_peer::start(&root, argv)
         .map_err(|error| show_startup_error(&root, error))?
@@ -80,6 +86,12 @@ fn main() -> Result<()> {
         local_peer::StartPeer::Primary(peer) => peer,
         local_peer::StartPeer::Forwarded(0) => return Ok(()),
         local_peer::StartPeer::Forwarded(status) => std::process::exit(status),
+    };
+    let migration = if default_location && startup_shows_main_window(&command, &imports)
+        && command.launch.is_none() && command.show_instance.is_none() && imports.is_empty() {
+        ui::profile_migration::offer(&root).map_err(|error| show_startup_error(&root, error))?
+    } else {
+        None
     };
     if let Err(error) = system::launcher_log::init(&root) {
         eprintln!("Could not initialize launcher logs: {error:#}");
@@ -96,7 +108,9 @@ fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     let mac_open = system::macos_open::MacOpenEvents::register()
         .map_err(|error| show_startup_error(&root, error))?;
-    let store = Store::new(root.clone()).map_err(|error| show_startup_error(&root, error))?;
+    let store = if migration.is_none() {
+        Some(Store::new(root.clone()).map_err(|error| show_startup_error(&root, error))?)
+    } else { None };
     let mut viewport = ui::restore_main_window(&root);
     if !startup_shows_main_window(&command, &imports) {
         // eframe routes events for immediate viewports through the root. On Windows an
@@ -110,6 +124,10 @@ fn main() -> Result<()> {
             .with_active(false)
             .with_taskbar(false)
             .with_mouse_passthrough(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        viewport = viewport.with_app_id(crate::build_config::LINUX_APP_ID);
     }
     // A cosmetic failure (bad icon asset) must not stop the launcher from starting.
     match app_icon() {
@@ -129,24 +147,39 @@ fn main() -> Result<()> {
         APP_TITLE,
         options,
         Box::new(move |cc| {
-            let announce_startup = command.alive;
-            let check_instance_path = startup_shows_main_window(&command, &imports);
-            let mut launcher = ui::Launcher::new(cc, store);
-            #[cfg(target_os = "macos")]
-            {
-                launcher.folder_access = folder_access;
-                launcher.attach_mac_open_events(mac_open, &cc.egui_ctx);
+            let migration_root = root.clone();
+            let initialize = move |ctx: &egui::Context| -> Result<ui::Launcher> {
+                let announce_startup = command.alive;
+                let check_instance_path = startup_shows_main_window(&command, &imports);
+                let store = match store {
+                    Some(store) => store,
+                    None => Store::new(root.clone())?,
+                };
+                system::http_cache::initialize(&store.root);
+                let mut launcher = ui::Launcher::new_native(ctx, store);
+                #[cfg(target_os = "macos")]
+                {
+                    launcher.folder_access = folder_access;
+                    launcher.attach_mac_open_events(mac_open, ctx);
+                }
+                launcher.attach_local_peer(peer, ctx);
+                apply_initial_startup(&mut launcher, ctx, command, imports, standalone_status);
+                if check_instance_path {
+                    launcher.queue_startup_instance_path_check();
+                }
+                if announce_startup && let Err(error) = write_live_marker(&root) {
+                    log::warn!(target: "launcher::startup", "Could not publish live.check");
+                    eprintln!("Could not write live.check: {error:#}");
+                }
+                Ok(launcher)
+            };
+            if let Some(candidate) = migration {
+                Ok(Box::new(ui::profile_migration::MigrationApp::start(
+                    &cc.egui_ctx, candidate, migration_root, initialize,
+                )?))
+            } else {
+                Ok(Box::new(initialize(&cc.egui_ctx)?))
             }
-            launcher.attach_local_peer(peer, &cc.egui_ctx);
-            apply_initial_startup(&mut launcher, &cc.egui_ctx, command, imports, standalone_status);
-            if check_instance_path {
-                launcher.queue_startup_instance_path_check();
-            }
-            if announce_startup && let Err(error) = write_live_marker(&root) {
-                log::warn!(target: "launcher::startup", "Could not publish live.check");
-                eprintln!("Could not write live.check: {error:#}");
-            }
-            Ok(Box::new(launcher))
         }),
     )
     .map_err(|error| anyhow::anyhow!("{error}"));

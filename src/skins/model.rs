@@ -190,6 +190,10 @@ pub fn read_skin_png(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub fn decode_skin_bytes(bytes: &[u8]) -> Result<RgbaImage> {
+    Ok(improve_skin(&decode_original_skin_bytes(bytes)?))
+}
+
+pub(crate) fn decode_original_skin_bytes(bytes: &[u8]) -> Result<RgbaImage> {
     let img = decode_png(bytes, MAX_SKIN_BYTES, 64, 64, "Skin")?;
     ensure!(
         is_valid_skin_dimensions(img.width(), img.height()),
@@ -197,7 +201,7 @@ pub fn decode_skin_bytes(bytes: &[u8]) -> Result<RgbaImage> {
         img.width(),
         img.height()
     );
-    Ok(improve_skin(&img))
+    Ok(img)
 }
 
 pub fn is_valid_cape_dimensions(width: u32, height: u32) -> bool {

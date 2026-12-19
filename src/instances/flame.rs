@@ -416,7 +416,7 @@ impl Store {
         );
         let cancel_flag = effective_cancelled(options.cancelled, progress);
         let _lock = self.lock()?;
-        let source = self.checked_instance(instance)?;
+        let (scoped, source) = self.for_instance_update(instance)?;
         let group = self.read_groups()?.group_for(&instance.id);
         let original = load_instance(instance.id.clone(), source.clone(), group.clone())?;
         let config = read_config(&source)?;
@@ -449,7 +449,7 @@ impl Store {
         let install = plan_files(&pack.manifest, files, &install_opts)?;
         let loader = resolve_loader(&pack.manifest.minecraft, cancel_flag)?;
 
-        let replacement = self.stage()?;
+        let replacement = scoped.stage()?;
         copy_directory(&source, replacement.path())?;
         check_cancelled_with_progress(options.cancelled, progress)?;
 
@@ -563,9 +563,11 @@ impl Store {
             original.group,
         )?;
         check_cancelled_with_progress(options.cancelled, progress)?;
-        self.replace_instance_stage(replacement.path(), &source, "CurseForge")?;
+        ensure!(self.checked_instance(instance)?.canonicalize()? == source, "The instance directory changed during the update");
+        scoped.replace_instance_stage(replacement.path(), &source, "CurseForge")?;
         Ok(Instance {
-            path: source,
+            path: instance.path.clone(),
+            instance_roots: instance.instance_roots.clone(),
             ..updated
         })
     }
@@ -1979,7 +1981,10 @@ mod tests {
     #[test]
     fn updates_flame_pack_in_place_and_preserves_saves() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let store = Store::new(root.path().to_owned())?;
+        let extra = root.path().join("Extra");
+        fs::create_dir(&extra)?;
+        let data = root.path().join("Launcher");
+        let store = Store::with_instance_dirs(data.clone(), data.join("instances"), &[extra.to_string_lossy().into_owned()])?;
         let v1_bytes = b"mod-v1";
         let v2_bytes = b"mod-v2";
         let f1 = resolved_file(101, "alpha-1.0.jar", Some("https://cdn.example/a1"), v1_bytes);
@@ -2011,7 +2016,7 @@ mod tests {
                 ("overrides/saves/MyWorld/level.dat", "keep-me"),
             ],
         )?)?;
-        let original = store.install_flame_pack(
+        let original = store.for_location(&extra)?.install_flame_pack(
             p1,
             &[f1],
             FlameInstallOptions {
@@ -2063,6 +2068,8 @@ mod tests {
         )?;
 
         assert_eq!(updated.id, original.id);
+        assert_eq!(updated.path, original.path);
+        assert_eq!(updated.path.parent(), Some(extra.canonicalize()?.as_path()));
         assert_eq!(updated.version, "1.20.4");
         assert!(!game.join("mods/alpha-1.0.jar").exists());
         assert!(game.join("mods/beta-2.0.jar").is_file());

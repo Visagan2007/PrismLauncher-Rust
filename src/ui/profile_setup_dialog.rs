@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
@@ -141,15 +142,15 @@ impl ProfileSetupState {
             };
         }
 
-        ui.label(RichText::new("Minecraft Profile Setup").strong());
+        ui.label(RichText::new(tr("Minecraft Profile Setup")).strong());
         ui.add_space(4.0);
-        ui.label("You don't have a Minecraft profile set up yet. Pick your in-game player name:");
+        ui.label(tr("You don't have a Minecraft profile set up yet. Pick your in-game player name:"));
         ui.add_space(6.0);
 
         let input_resp = ui.add_enabled(
             !self.submitting,
             egui::TextEdit::singleline(&mut self.name_input)
-                .hint_text("3-16 characters (A-Z, 0-9, _)")
+                .hint_text(tr("3-16 characters (A-Z, 0-9, _)"))
                 .desired_width(ui.available_width()),
         );
         if self.focus_input && !ui.is_sizing_pass() {
@@ -203,7 +204,7 @@ impl ProfileSetupState {
             NameAvailability::Empty => {
                 ui.label(
                     RichText::new(
-                        "Allowed characters: English letters, numbers, and underscores (3-16 chars).",
+                        tr("Allowed characters: English letters, numbers, and underscores (3-16 chars)."),
                     )
                     .color(ui.visuals().weak_text_color()),
                 );
@@ -217,7 +218,7 @@ impl ProfileSetupState {
             NameAvailability::PendingDebounce | NameAvailability::Checking => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Checking name availability...");
+                    ui.label(tr("Checking name availability..."));
                 });
             }
             NameAvailability::Available => {
@@ -244,7 +245,7 @@ impl ProfileSetupState {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Creating Minecraft profile...");
+                ui.label(tr("Creating Minecraft profile..."));
             });
         } else if let Some(err) = &self.submit_error {
             ui.add_space(4.0);
@@ -258,10 +259,10 @@ impl ProfileSetupState {
             && is_valid_profile_name(self.name_input.trim());
         let (ok_clicked, cancel_clicked) = dialog_buttons(ui, |ui| {
             let cancel = ui
-                .add_enabled(!self.submitting, egui::Button::new("Cancel").min_size(vec2(78.0, 24.0)))
+                .add_enabled(!self.submitting, egui::Button::new(tr("Cancel")).min_size(vec2(78.0, 24.0)))
                 .clicked();
             let ok = ui
-                .add_enabled(can_ok, egui::Button::new("OK").min_size(vec2(78.0, 24.0)))
+                .add_enabled(can_ok, egui::Button::new(tr("OK")).min_size(vec2(78.0, 24.0)))
                 .clicked();
             (ok, cancel)
         });
@@ -574,7 +575,7 @@ mod tests {
         launcher.events(&ctx);
         let resumed = launcher.active_launch.as_ref().map(|launch| (launch.instance_id.clone(), launch.account_key.clone()));
         launcher.test_cancel_and_wait_launch();
-        assert_eq!(resumed, Some((instance.id.clone(), Some("stable-fixture-key".into()))));
+        assert_eq!(resumed, Some((instance.id.clone(), None)));
         assert_eq!(launcher.preferences.active_account, "stable-fixture-key");
         assert_eq!(auth::accounts(root.path())?.len(), 1);
         assert_eq!(auth::accounts(root.path())?[0].username, "PlayerFixture");

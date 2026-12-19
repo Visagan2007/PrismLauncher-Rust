@@ -24,8 +24,8 @@ mod catalog;
 mod manifest;
 
 use manifest::{ManifestDownload, ManifestFile, ManifestPlan};
+pub(crate) use catalog::{JavaProvider, RuntimeRelease, RuntimeUnavailable, provider_releases};
 
-pub(crate) const SUPPORTED_MAJORS: [u32; 5] = [8, 16, 17, 21, 25];
 pub(crate) const METADATA_STATUS: &str = if cfg!(windows) {
     "Reading Mojang Java metadata..."
 } else {
@@ -59,11 +59,16 @@ impl RuntimeSystem {
 }
 
 pub(crate) fn platform_name() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    platform_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn platform_for(system: &str, architecture: &str) -> Option<&'static str> {
+    match (system, architecture) {
         ("windows", "x86_64") => Some("windows-x64"),
         ("windows", "x86") => Some("windows-x86"),
         ("windows", "aarch64") => Some("windows-arm64"),
         ("macos", "x86_64") => Some("mac-os-x64"),
+        ("macos", "x86") => Some("mac-os-x86"),
         ("macos", "aarch64") => Some("mac-os-arm64"),
         ("linux", "x86_64") => Some("linux-x64"),
         ("linux", "x86") => Some("linux-x86"),
@@ -92,7 +97,8 @@ pub(crate) fn install(
     install_with_progress(managed_root, major, cancelled, workers, notify, None)
 }
 
-pub(crate) fn install_with_progress(
+#[cfg(test)]
+fn install_with_progress(
     managed_root: &Path,
     major: u32,
     cancelled: &AtomicBool,
@@ -208,17 +214,15 @@ fn find_installed_runtime(
         }
         let result = probe(&java);
         check_cancelled_with(cancelled, progress)?;
-        if let Ok(mut runtime) = result {
-            let javaw = runtime_dir.join("bin/javaw.exe");
-            if cfg!(windows) && fs::symlink_metadata(&javaw).is_ok_and(|meta| meta.is_file()) {
-                runtime.path = javaw;
+        match result {
+            Ok(mut runtime) => {
+                let javaw = runtime_dir.join("bin/javaw.exe");
+                if cfg!(windows) && fs::symlink_metadata(&javaw).is_ok_and(|meta| meta.is_file()) {
+                    runtime.path = javaw;
+                }
+                return Ok(Some(runtime));
             }
-            return Ok(Some(runtime));
-        }
-        if component.is_some() {
-            return result
-                .map(Some)
-                .with_context(|| format!("Verify installed Java at {}", runtime_dir.display()));
+            Err(error) => log::debug!(target: "launcher::java", "Could not reuse managed Java at {}: {error:#}", runtime_dir.display()),
         }
     }
     check_cancelled_with(cancelled, progress)?;
@@ -227,7 +231,7 @@ fn find_installed_runtime(
 
 fn check_major(major: u32) -> Result<()> {
     ensure!(
-        platform_name().is_some() && SUPPORTED_MAJORS.contains(&major),
+        platform_name().is_some() && major > 0,
         "Managed Java {major} is unsupported on this platform"
     );
     Ok(())
@@ -321,6 +325,22 @@ fn install_runtime_with_probe(
     }
     notify(InstallProgress::ReadingMetadata);
     let release = catalog::discover_with_progress(major, component, cancelled, progress)?;
+    install_release(managed_root, release, cancelled, workers, notify, progress, probe)
+}
+
+pub(crate) fn install_catalog_release(
+    managed_root: &Path, release: RuntimeRelease, cancelled: &AtomicBool,
+    workers: usize, progress: Option<&Arc<TaskProgress>>,
+) -> Result<JavaRuntime> {
+    install_release(managed_root, release, cancelled, workers, |_| {}, progress, probe_runtime)
+}
+
+fn install_release(
+    managed_root: &Path, release: RuntimeRelease, cancelled: &AtomicBool, workers: usize,
+    notify: impl Fn(InstallProgress), progress: Option<&Arc<TaskProgress>>,
+    probe: impl FnOnce(&Path, u32, &AtomicBool) -> Result<JavaRuntime>,
+) -> Result<JavaRuntime> {
+    check_cancelled_with(cancelled, progress)?;
     let destination = managed_root.join(&release.name);
     let verify =
         |java: &Path| probe(java, release.major, cancelled).context("Verify staged Java runtime");
@@ -1002,7 +1022,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let cancelled = AtomicBool::new(false);
         for (major, component, message) in [
-            (19, "java-runtime-gamma", "unsupported"),
+            (0, "java-runtime-gamma", "unsupported"),
             (17, "../java-runtime-gamma", "Invalid Mojang Java component"),
             (17, "Java-runtime-gamma", "Invalid Mojang Java component"),
         ] {
@@ -1082,6 +1102,9 @@ mod tests {
                     .context("Expected the installed runtime")?;
             assert_eq!(runtime.path, directory.join("javaw.exe"));
         }
+        assert!(find_installed_runtime(root.path(), Some("java-runtime-delta"), &cancelled, None, |_| {
+            anyhow::bail!("Fixture runtime has a different architecture")
+        })?.is_none());
         assert!(
             find_installed_runtime(
                 root.path(),
@@ -1256,7 +1279,7 @@ mod tests {
             .map_or(Ok(21), |value| value.parse::<u32>())
             .context("Set PRISM_TEST_MANAGED_JAVA_MAJOR to a supported Java major")?;
         ensure!(
-            SUPPORTED_MAJORS.contains(&major),
+            major > 0,
             "Unsupported test Java major"
         );
         let root = tempfile::Builder::new()

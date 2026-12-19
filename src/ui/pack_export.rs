@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -106,22 +107,23 @@ impl ExportTreeNode {
 }
 
 fn format_file_size(bytes: u64) -> String {
+    let formatted = |value: &str, unit: &str| format!("{} {}", super::localization::number(value), tr(unit));
     if bytes == 0 {
-        return "0 bytes".to_string();
+        return formatted("0", "bytes");
     }
     if bytes < 1024 {
-        return format!("{bytes} bytes");
+        return formatted(&bytes.to_string(), "bytes");
     }
     let kib = bytes as f64 / 1024.0;
     if kib < 1024.0 {
-        return format!("{kib:.2} KiB");
+        return formatted(&format!("{kib:.2}"), "KiB");
     }
     let mib = kib / 1024.0;
     if mib < 1024.0 {
-        return format!("{mib:.2} MiB");
+        return formatted(&format!("{mib:.2}"), "MiB");
     }
     let gib = mib / 1024.0;
-    format!("{gib:.2} GiB")
+    formatted(&format!("{gib:.2}"), "GiB")
 }
 
 fn load_packignore(instance_root: &Path) -> BTreeSet<String> {
@@ -1613,7 +1615,7 @@ impl Launcher {
             ui.horizontal(|ui| {
                 ui.add_sized(
                     vec2(label_w, 22.0),
-                    egui::Label::new(RichText::new("Name:").color(pal.text)),
+                    egui::Label::new(RichText::new(tr("Name:")).color(pal.text)),
                 );
                 let mut focus_flag = form.focus_name_requested;
                 export_singleline_edit(
@@ -1630,7 +1632,7 @@ impl Launcher {
             ui.horizontal(|ui| {
                 ui.add_sized(
                     vec2(label_w, 22.0),
-                    egui::Label::new(RichText::new("Version:").color(pal.text)),
+                    egui::Label::new(RichText::new(tr("Version:")).color(pal.text)),
                 );
                 export_singleline_edit(
                     ui,
@@ -1643,7 +1645,7 @@ impl Launcher {
             });
 
             if is_modrinth {
-                ui.label(RichText::new("Summary").color(pal.text));
+                ui.label(RichText::new(tr("Summary")).color(pal.text));
                 let summary_resp =
                     export_multiline_edit(ui, pal, &mut form.summary, inner_w, 96.0);
                 summary_focused = summary_resp.has_focus();
@@ -1651,7 +1653,7 @@ impl Launcher {
                 ui.horizontal(|ui| {
                     ui.add_sized(
                         vec2(label_w, 22.0),
-                        egui::Label::new(RichText::new("Author:").color(pal.text)),
+                        egui::Label::new(RichText::new(tr("Author:")).color(pal.text)),
                     );
                     export_singleline_edit(
                         ui,
@@ -1698,7 +1700,7 @@ impl Launcher {
                 });
             }
 
-            ui.label(RichText::new("Files").color(pal.text));
+            ui.label(RichText::new(tr("Files")).color(pal.text));
             // Reserve 6px spacing + 20px optional checkbox + 10px bottom groupbox padding + 8px footer gap.
             let tree_h = (footer_top - 44.0 - ui.cursor().top()).max(80.0);
             render_export_tree_view(ui, pal, form, inner_w, tree_h);

@@ -98,6 +98,10 @@ pub(super) enum IconPayload {
         format: IconFormat,
         path: PathBuf,
     },
+    #[cfg(windows)]
+    WindowsStock(Vec<u8>),
+    #[cfg(target_os = "macos")]
+    MacStock(Vec<u8>),
 }
 
 #[derive(Clone, Debug)]
@@ -105,12 +109,15 @@ struct CustomIconPack {
     descriptor: IconThemeDescriptor,
     dir: PathBuf,
     directories: Vec<String>,
+    hidden: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct IconThemeRegistry {
     descriptors: Vec<IconThemeDescriptor>,
     custom_packs: Vec<CustomIconPack>,
+    native_packs: Vec<CustomIconPack>,
+    native_fallback: Vec<String>,
 }
 
 impl Default for IconThemeRegistry {
@@ -118,6 +125,8 @@ impl Default for IconThemeRegistry {
         let mut reg = Self {
             descriptors: Vec::new(),
             custom_packs: Vec::new(),
+            native_packs: Vec::new(),
+            native_fallback: Vec::new(),
         };
         reg.reload(None);
         reg
@@ -130,7 +139,6 @@ pub(super) const ICON_KEYS: &[&str] = &[
     "appearance",
     "atlauncher",
     "bug",
-    "cat",
     "centralmods",
     "checkupdate",
     "copy",
@@ -185,8 +193,16 @@ impl IconThemeRegistry {
         self.custom_packs = iconthemes_dir
             .map(load_custom_icon_packs)
             .unwrap_or_default();
-        for pack in &self.custom_packs {
-            self.descriptors.push(pack.descriptor.clone());
+        self.custom_packs.retain(|pack| !self.descriptors.iter().any(|entry| entry.id.eq_ignore_ascii_case(&pack.descriptor.id)));
+        self.descriptors.extend(self.custom_packs.iter().filter(|pack| !pack.hidden).map(|pack| pack.descriptor.clone()));
+        self.native_packs.clear();
+        self.native_fallback.clear();
+        #[cfg(target_os = "linux")]
+        {
+            for dir in native_icon_directories() {
+                self.native_packs.extend(load_custom_icon_packs(&dir));
+            }
+            self.native_fallback = native_icon_fallback();
         }
     }
 
@@ -214,13 +230,14 @@ impl IconThemeRegistry {
         let start_id = self
             .canonical_id(id_or_name)
             .unwrap_or_else(|| id_or_name.trim().to_owned());
-        let mut current = Some(start_id);
+        let mut pending = self.native_fallback.iter().rev().cloned().collect::<Vec<_>>();
+        pending.push(start_id);
         let mut visited = HashSet::new();
 
-        while let Some(id) = current {
+        while let Some(id) = pending.pop() {
             let norm = id.to_ascii_lowercase();
             if !visited.insert(norm) {
-                break;
+                continue;
             }
             if let Some(pack) = self
                 .custom_packs
@@ -235,11 +252,7 @@ impl IconThemeRegistry {
                 {
                     return Some(payload);
                 }
-                current = if pack.descriptor.inherits.is_empty() {
-                    Some("multimc".to_owned())
-                } else {
-                    Some(pack.descriptor.inherits.clone())
-                };
+                pending.extend(pack.descriptor.inherits.split(',').map(str::trim).filter(|id| !id.is_empty()).rev().map(str::to_owned));
                 continue;
             }
 
@@ -252,16 +265,95 @@ impl IconThemeRegistry {
                 return Some(payload);
             }
 
-            current = self
+            if let Some(inherits) = self
                 .descriptors
                 .iter()
                 .find(|d| d.id.eq_ignore_ascii_case(&id))
-                .map(|d| d.inherits.clone())
-                .filter(|inherits| !inherits.is_empty());
+                .map(|d| &d.inherits)
+            {
+                pending.extend(inherits.split(',').map(str::trim).filter(|id| !id.is_empty()).rev().map(str::to_owned));
+            }
+            // Native themes can be installed in several XDG roots. Search
+            // every copy of this theme in order before following inheritance.
+            let native: Vec<_> = self.native_packs.iter().filter(|pack| pack.descriptor.id.eq_ignore_ascii_case(&id)).collect();
+            for pack in &native {
+                if let Some(payload) = lookup_custom_pack_icon(pack, key)
+                    .or_else(|| native_icon_alias(key).and_then(|alias| lookup_custom_pack_icon(pack, alias))) {
+                    return Some(payload);
+                }
+            }
+            for pack in native.into_iter().rev() {
+                pending.extend(pack.descriptor.inherits.split(',').map(str::trim).filter(|id| !id.is_empty()).rev().map(str::to_owned));
+            }
         }
 
+        #[cfg(windows)]
+        if let Some(icon) = windows_stock_icon(key) {
+            return Some(icon);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(icon) = mac_stock_icon(key) {
+            return Some(icon);
+        }
         None
     }
+}
+
+#[cfg(windows)]
+fn windows_stock_icon(key: &str) -> Option<IconPayload> {
+    use windows::Win32::UI::Shell::*;
+    let id = match key {
+        "about" => SIID_INFO,
+        "accounts" => SIID_USERS,
+        "delete" => SIID_DELETE,
+        "help" => SIID_HELP,
+        "log" | "notes" | "new" => SIID_DOCNOASSOC,
+        "rename" => SIID_RENAME,
+        "screenshots" => SIID_IMAGEFILES,
+        "server" => SIID_SERVER,
+        "shortcut" => SIID_LINK,
+        "status-bad" => SIID_ERROR,
+        "status-yellow" => SIID_WARNING,
+        "viewfolder" => SIID_FOLDEROPEN,
+        _ => return None,
+    };
+    let pixels = crate::system::display::stock_icon_pixels(id)?;
+    if pixels.chunks_exact(4).any(|pixel| pixel[3] > 0) {
+        Some(IconPayload::WindowsStock(pixels))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_stock_icon(key: &str) -> Option<IconPayload> {
+    use objc2_app_kit::*;
+    use objc2_foundation::NSDictionary;
+    let _main_thread = objc2::MainThreadMarker::new()?;
+    // These are AppKit's registered stock image names.
+    let name = unsafe {
+        match key {
+            "about" => NSImageNameInfo,
+            "accounts" => NSImageNameUserAccounts,
+            "delete" => NSImageNameTrashEmpty,
+            "help" => NSImageNameInfo,
+            "new" => NSImageNameAddTemplate,
+            "refresh" => NSImageNameRefreshTemplate,
+            "settings" | "instance-settings" => NSImageNamePreferencesGeneral,
+            "status-bad" => NSImageNameStatusUnavailable,
+            "status-yellow" => NSImageNameCaution,
+            "status-good" => NSImageNameStatusAvailable,
+            "server" => NSImageNameNetwork,
+            "viewfolder" => NSImageNameFolder,
+            _ => return None,
+        }
+    };
+    let image = NSImage::imageNamed(name)?;
+    let tiff = image.TIFFRepresentation()?;
+    let bitmap = NSBitmapImageRep::imageRepWithData(&tiff)?;
+    // The empty options dictionary is valid for PNG encoding.
+    let png = unsafe { bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }?;
+    Some(IconPayload::MacStock(png.to_vec()))
 }
 
 struct ParsedIndexTheme {
@@ -270,6 +362,68 @@ struct ParsedIndexTheme {
     inherits: String,
     directories: Vec<String>,
     hidden: bool,
+}
+
+fn native_icon_alias(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "new" => "document-new",
+        "copy" => "edit-copy",
+        "delete" => "edit-delete",
+        "rename" => "edit-rename",
+        "settings" | "instance-settings" => "preferences-system",
+        "viewfolder" => "folder-open",
+        "refresh" => "view-refresh",
+        "launch" => "media-playback-start",
+        "help" => "help-contents",
+        "about" => "help-about",
+        "log" | "notes" => "text-x-generic",
+        "screenshots" => "image-x-generic",
+        "export" => "document-export",
+        "language" => "preferences-desktop-locale",
+        "accounts" => "system-users",
+        _ => return None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn native_icon_directories() -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|path| path.join(".local/share"))) {
+        directories.push(data.join("icons"));
+    }
+    if let Some(home) = &home { directories.push(home.join(".icons")); }
+    let system = std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    directories.extend(std::env::split_paths(&system).map(|path| path.join("icons")));
+    directories
+}
+
+#[cfg(target_os = "linux")]
+fn native_icon_fallback() -> Vec<String> {
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+    let mut names = Vec::new();
+    if let Some(config) = config {
+        if let Ok(source) = fs::read_to_string(config.join("kdeglobals")) {
+            let mut icons = false;
+            for line in source.lines().map(str::trim) {
+                if line.starts_with('[') { icons = line == "[Icons]"; }
+                if icons && let Some(name) = line.strip_prefix("Theme=") {
+                    names.push(name.trim().to_owned());
+                }
+            }
+        }
+        if let Ok(source) = fs::read_to_string(config.join("gtk-3.0/settings.ini")) {
+            for line in source.lines().map(str::trim) {
+                if let Some(name) = line.strip_prefix("gtk-icon-theme-name=") {
+                    names.push(name.trim().to_owned());
+                }
+            }
+        }
+    }
+    names.extend(["Adwaita".to_owned(), "hicolor".to_owned()]);
+    names
 }
 
 fn parse_index_theme(src: &str) -> ParsedIndexTheme {
@@ -300,19 +454,13 @@ fn parse_index_theme(src: &str) -> ParsedIndexTheme {
             } else if k.eq_ignore_ascii_case("Comment") {
                 comment = v.to_owned();
             } else if k.eq_ignore_ascii_case("Inherits") {
-                inherits = v
-                    .split(',')
-                    .next()
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_owned();
-            } else if k.eq_ignore_ascii_case("Directories") {
-                directories = v
+                inherits = v.split(',').map(str::trim).filter(|name| !name.is_empty()).collect::<Vec<_>>().join(",");
+            } else if k.eq_ignore_ascii_case("Directories") || k.eq_ignore_ascii_case("ScaledDirectories") {
+                directories.extend(v
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
+                    .map(str::to_owned));
             } else if k.eq_ignore_ascii_case("Hidden") {
                 hidden = v.eq_ignore_ascii_case("true") || v == "1";
             }
@@ -406,9 +554,6 @@ fn load_custom_icon_packs(dir: &Path) -> Vec<CustomIconPack> {
         } else {
             continue;
         };
-        if parsed.hidden {
-            continue;
-        }
         let name = if parsed.name.is_empty() {
             id.clone()
         } else {
@@ -428,6 +573,7 @@ fn load_custom_icon_packs(dir: &Path) -> Vec<CustomIconPack> {
             },
             dir: pack_dir,
             directories: parsed.directories,
+            hidden: parsed.hidden,
         });
     }
     packs.sort_by(|a, b| {
@@ -453,23 +599,28 @@ fn dir_priority(dir: &str) -> (u8, i32) {
 }
 
 fn lookup_custom_pack_icon(pack: &CustomIconPack, key: &str) -> Option<IconPayload> {
+    if !Path::new(key).components().all(|part| matches!(part, std::path::Component::Normal(_))) || key.contains(['/', '\\']) {
+        return None;
+    }
     let mut search_dirs = pack.directories.clone();
     if search_dirs.is_empty() {
         search_dirs.push("scalable".to_owned());
     }
     search_dirs.sort_by_key(|d| dir_priority(d));
 
+    let root = pack.dir.canonicalize().ok()?;
     for sub in &search_dirs {
-        let base = pack.dir.join(sub);
+        let Ok(base) = root.join(sub).canonicalize() else { continue };
+        if !base.starts_with(&root) { continue; }
         let svg = base.join(format!("{key}.svg"));
-        if svg.is_file() {
+        if svg.is_file() && svg.canonicalize().is_ok_and(|path| path.starts_with(&root)) {
             return Some(IconPayload::File {
                 format: IconFormat::Svg,
                 path: svg,
             });
         }
         let png = base.join(format!("{key}.png"));
-        if png.is_file() {
+        if png.is_file() && png.canonicalize().is_ok_and(|path| path.starts_with(&root)) {
             return Some(IconPayload::File {
                 format: IconFormat::Png,
                 path: png,
@@ -477,15 +628,15 @@ fn lookup_custom_pack_icon(pack: &CustomIconPack, key: &str) -> Option<IconPaylo
         }
     }
 
-    let root_svg = pack.dir.join(format!("{key}.svg"));
-    if root_svg.is_file() {
+    let root_svg = root.join(format!("{key}.svg"));
+    if root_svg.is_file() && root_svg.canonicalize().is_ok_and(|path| path.starts_with(&root)) {
         return Some(IconPayload::File {
             format: IconFormat::Svg,
             path: root_svg,
         });
     }
-    let root_png = pack.dir.join(format!("{key}.png"));
-    if root_png.is_file() {
+    let root_png = root.join(format!("{key}.png"));
+    if root_png.is_file() && root_png.canonicalize().is_ok_and(|path| path.starts_with(&root)) {
         return Some(IconPayload::File {
             format: IconFormat::Png,
             path: root_png,
@@ -578,7 +729,7 @@ const BREEZE_DARK_SVGS: &[(&str, &[u8])] = svg_table!(
 const FLAT_SVGS: &[(&str, &[u8])] = svg_table!(
     "flat",
     [
-        "about", "accounts", "appearance", "bug", "cat", "centralmods", "checkupdate", "copy",
+        "about", "accounts", "appearance", "bug", "centralmods", "checkupdate", "copy",
         "coremods", "custom-commands", "datapacks", "delete", "discord", "export",
         "externaltools", "help", "instance-settings", "java", "language", "launch", "loadermods",
         "log", "minecraft", "new", "news", "notes", "proxy", "reddit-alien", "refresh",
@@ -591,7 +742,7 @@ const FLAT_SVGS: &[(&str, &[u8])] = svg_table!(
 const FLAT_WHITE_SVGS: &[(&str, &[u8])] = svg_table!(
     "flat_white",
     [
-        "about", "accounts", "appearance", "bug", "cat", "centralmods", "checkupdate", "copy",
+        "about", "accounts", "appearance", "bug", "centralmods", "checkupdate", "copy",
         "coremods", "custom-commands", "datapacks", "delete", "discord", "export",
         "externaltools", "help", "instance-settings", "java", "language", "launch", "loadermods",
         "log", "minecraft", "new", "news", "notes", "proxy", "reddit-alien", "refresh",
@@ -614,7 +765,6 @@ const MULTIMC_SVGS: &[(&str, &[u8])] = svg_table!(
 );
 
 const MULTIMC_PNGS: &[(&str, &[u8])] = &[
-    ("cat", include_bytes!("../../assets/icon-themes/multimc/64x64/cat.png")),
     ("copy", include_bytes!("../../assets/icon-themes/multimc/64x64/copy.png")),
     ("coremods", include_bytes!("../../assets/icon-themes/multimc/64x64/coremods.png")),
     ("help", include_bytes!("../../assets/icon-themes/multimc/64x64/help.png")),
@@ -680,6 +830,18 @@ fn lookup_builtin_icon(id: &str, key: &str) -> Option<IconPayload> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn resolves_windows_stock_icon_when_custom_theme_has_no_match() {
+        let registry = super::IconThemeRegistry::default();
+        let stock = registry.resolve_icon("missing-native-fallback-test", "viewfolder");
+        let Some(super::IconPayload::WindowsStock(pixels)) = stock else {
+            panic!("Windows stock folder icon should be available");
+        };
+        assert_eq!(pixels.len(), 16 * 16 * 4);
+        assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] == 0));
+    }
     use super::*;
     use crate::ui::{Artwork, Context, Launcher, Preferences, Store};
 
@@ -866,5 +1028,29 @@ mod tests {
             registry.resolve_icon("my_pack", "settings"),
             Some(IconPayload::Static { format: IconFormat::Svg, .. })
         ));
+    }
+
+    #[test]
+    fn follows_multiple_inherited_and_hidden_native_icon_packs() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let custom = root.path().join("custom");
+        let native = root.path().join("native");
+        let child = custom.join("child");
+        let hidden = native.join("hidden-parent");
+        std::fs::create_dir_all(child.join("scalable"))?;
+        std::fs::create_dir_all(hidden.join("scaled"))?;
+        std::fs::write(child.join("index.theme"),
+            "[Icon Theme]\nName=Child\nInherits=missing,hidden-parent\nDirectories=scalable\n")?;
+        std::fs::write(hidden.join("index.theme"),
+            "[Icon Theme]\nName=Hidden\nHidden=true\nDirectories=scalable\nScaledDirectories=scaled\n")?;
+        let icon = hidden.join("scaled/document-new.svg");
+        std::fs::write(&icon, br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#)?;
+        let mut registry = IconThemeRegistry::default();
+        registry.reload(Some(&custom));
+        registry.native_packs = load_custom_icon_packs(&native);
+        registry.native_fallback = vec!["hidden-parent".into()];
+        assert!(registry.descriptors().iter().all(|entry| entry.id != "hidden-parent"));
+        assert!(matches!(registry.resolve_icon("child","new"),Some(IconPayload::File{path,..}) if path.canonicalize().ok()==icon.canonicalize().ok()));
+        Ok(())
     }
 }

@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,7 +60,6 @@ impl ScreenshotsPageState {
         self.modal.is_some()
     }
 
-    #[cfg(test)]
     pub(in crate::ui) fn has_inline_rename(&self) -> bool {
         self.inline_rename.is_some()
     }
@@ -231,31 +231,7 @@ impl Launcher {
 
         // Keyboard shortcuts when neither modal nor inline rename owns keyboard focus
         let renaming = self.editor_page_state.screenshots_page.inline_rename.is_some();
-        if ui.is_enabled()
-            && !renaming
-            && self.editor_page_state.screenshots_page.modal.is_none()
-            && !ui.ctx().wants_keyboard_input()
-        {
-            if ui
-                .ctx()
-                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
-                && all_writable
-            {
-                act_delete = true;
-            } else if ui
-                .ctx()
-                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
-                && all_writable
-            {
-                act_rename = true;
-            } else if ui
-                .ctx()
-                .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
-                && all_readable
-            {
-                act_copy_files = true;
-            }
-        }
+        let mut gallery_has_focus = false;
 
         let widebar_w = widgets::widebar_width(
             ui,
@@ -303,7 +279,7 @@ impl Launcher {
                                     Layout::centered_and_justified(egui::Direction::TopDown),
                                     |ui| {
                                         ui.label(
-                                            egui::RichText::new("No screenshots found.")
+                                            egui::RichText::new(tr("No screenshots found."))
                                                 .weak()
                                                 .size(12.5),
                                         );
@@ -320,6 +296,10 @@ impl Launcher {
                             let rows = entries.len().div_ceil(cols);
 
                             ui.add_space(6.0);
+                            let ctx = ui.ctx().clone();
+                            let gallery = ui.make_persistent_id("screenshot_gallery_accessibility");
+                            crate::ui::accessibility::container(&ctx, gallery, egui::accesskit::Role::ListBox, &tr("Screenshots"));
+                            ctx.accesskit_node_builder(gallery, |node| node.set_multiselectable());
                             let mut draw_rows = |ui: &mut Ui, visible_rows: std::ops::Range<usize>| {
                                 for row in visible_rows {
                                     ui.horizontal(|ui| {
@@ -350,6 +330,7 @@ impl Launcher {
                                             if !is_renaming && !ui.is_rect_visible(cell_rect) {
                                                 continue;
                                             }
+                                            crate::ui::accessibility::selectable(&cell_resp, egui::accesskit::Role::ListBoxOption, &item.stem, is_sel);
 
                                             if is_sel {
                                                 ui.painter().rect_filled(cell_rect, 3.0, hi_bg);
@@ -360,12 +341,15 @@ impl Launcher {
                                                     ui.visuals().widgets.hovered.bg_fill,
                                                 );
                                             }
+                                            crate::ui::accessibility::paint_focus(ui, &cell_resp);
+                                            gallery_has_focus |= cell_resp.has_focus();
 
                                             if cell_resp.double_clicked() && !is_renaming {
                                                 double_clicked_path = Some(item.path.clone());
                                             } else if (cell_resp.clicked() && !is_renaming)
                                                 || (cell_resp.secondary_clicked() && !is_sel)
                                             {
+                                                if cell_resp.clicked() { cell_resp.request_focus(); }
                                                 clicked_cell = Some((idx, item.path.clone()));
                                             }
 
@@ -528,11 +512,13 @@ impl Launcher {
                                     ui.add_space(gap);
                                 }
                             };
-                            if renaming {
-                                draw_rows(ui, 0..rows);
-                            } else {
-                                super::browser_ui::show_fixed_rows(ui, cell_h + gap, rows, draw_rows);
-                            }
+                            ctx.with_accessibility_parent(gallery, || {
+                                if renaming {
+                                    draw_rows(ui, 0..rows);
+                                } else {
+                                    super::browser_ui::show_fixed_rows(ui, cell_h + gap, rows, draw_rows);
+                                }
+                            });
 
                             let rem_h = ui.available_height();
                             if rem_h > 0.0 {
@@ -555,31 +541,31 @@ impl Launcher {
                 1,
                 |ui, w| {
                     if widgets::widebar_button(ui, w, "Upload", all_readable && !upload_busy)
-                        .on_hover_text("Upload the selected screenshot(s) to Imgur.")
+                        .on_hover_text(tr("Upload the selected screenshot(s) to Imgur."))
                         .clicked()
                     {
                         act_upload = true;
                     }
                     if widgets::widebar_button(ui, w, "Copy Image", single_png.is_some())
-                        .on_hover_text("Copy the selected screenshot image to the clipboard.")
+                        .on_hover_text(tr("Copy the selected screenshot image to the clipboard."))
                         .clicked()
                     {
                         act_copy_image = true;
                     }
                     if widgets::widebar_button(ui, w, "Copy File(s)", all_readable)
-                        .on_hover_text("Copy the selected screenshot files to the clipboard.")
+                        .on_hover_text(tr("Copy the selected screenshot files to the clipboard."))
                         .clicked()
                     {
                         act_copy_files = true;
                     }
                     if widgets::widebar_button(ui, w, "Delete", all_writable)
-                        .on_hover_text("Delete the selected screenshot(s).")
+                        .on_hover_text(tr("Delete the selected screenshot(s)."))
                         .clicked()
                     {
                         act_delete = true;
                     }
                     if widgets::widebar_button(ui, w, "Rename", all_writable)
-                        .on_hover_text("Rename the selected screenshot.")
+                        .on_hover_text(tr("Rename the selected screenshot."))
                         .clicked()
                     {
                         act_rename = true;
@@ -596,6 +582,32 @@ impl Launcher {
         self.load_screenshot_thumbnails(ui.ctx(), to_load);
 
         // Apply click / inline rename / actions
+        if ui.is_enabled()
+            && !renaming
+            && self.editor_page_state.screenshots_page.modal.is_none()
+            && (gallery_has_focus || !ui.ctx().wants_keyboard_input())
+        {
+            if ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+                && all_writable
+            {
+                act_delete = true;
+            } else if ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
+                && all_writable
+            {
+                act_rename = true;
+            } else if ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
+                && all_readable
+            {
+                act_copy_files = true;
+            }
+        }
+
         if clear_selection {
             self.editor_page_state.screenshots_page.selected_paths.clear();
             self.editor_page_state.screenshots_page.inline_rename = None;
@@ -1134,6 +1146,54 @@ mod tests {
                 && (rename_second.y - base_second.y).abs() < 0.5,
             "Adjacent screenshot tile shifted during inline rename: baseline={base_second:?}, renaming={rename_second:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn detached_screenshot_rename_escape_keeps_editor_open() -> anyhow::Result<()> {
+        use crate::ui::{Dialog, EditPage, NotesDraft};
+
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_owned())?;
+        let instance = store.create("Screenshot Escape Fixture", "", "1.21.1", "grass")?;
+        let folder = instance.game_dir().join("screenshots");
+        fs::create_dir_all(&folder)?;
+        let path = folder.join("original.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([60, 140, 220, 255])).save(&path)?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        launcher.preferences.detach_dialogs = true;
+        launcher.dialog = Some(Dialog::Edit(
+            instance.clone(),
+            EditPage::Screenshots,
+            NotesDraft::load(&launcher.store, &instance),
+        ));
+        let render = |launcher: &mut Launcher, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1008.0, 746.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| { launcher.show_dialog_layered(ctx, true, false); },
+            )
+        };
+        let _ = render(&mut launcher, vec![]);
+        launcher.editor_page_state.screenshots_page.inline_rename =
+            Some((path.clone(), "uncommitted".to_owned(), true));
+        let _ = render(&mut launcher, vec![]);
+        assert!(launcher.editor_page_state.screenshots_page.has_inline_rename());
+        let _ = render(&mut launcher, vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(matches!(launcher.dialog, Some(Dialog::Edit(_, EditPage::Screenshots, _))));
+        assert!(!launcher.editor_page_state.screenshots_page.has_inline_rename());
+        assert!(path.is_file());
+        assert!(!folder.join("uncommitted.png").exists());
         Ok(())
     }
 }

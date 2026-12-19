@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -774,7 +775,7 @@ impl SkinManageState {
                         ui.visuals().widgets.noninteractive.bg_stroke,
                         StrokeKind::Inside,
                     );
-                    preview_resp.on_hover_text("Drag to rotate • Scroll to zoom • Double-click to reset view");
+                    preview_resp.on_hover_text(tr("Drag to rotate • Scroll to zoom • Double-click to reset view"));
 
                     // Model radio group
                     settings_group_box(ui, "Model", |ui| {
@@ -959,7 +960,7 @@ impl SkinManageState {
                                 |ui| {
                                     ui.label(
                                         egui::RichText::new(
-                                            "No skins in folder.\nUse Import File, Import URL, Import user, or drop a 64x64 / 64x32 PNG here.",
+                                            tr("No skins in folder.\nUse Import File, Import URL, Import user, or drop a 64x64 / 64x32 PNG here."),
                                         )
                                         .color(ui.visuals().weak_text_color()),
                                     );
@@ -1031,11 +1032,11 @@ impl SkinManageState {
                                         if !is_virtual {
                                             resp.context_menu(|ui| {
                                                 self.select_skin(key.clone());
-                                                if ui.button("Rename Skin").clicked() {
+                                                if ui.button(tr("Rename Skin")).clicked() {
                                                     rename_requested = Some(key.clone());
                                                     ui.close_menu();
                                                 }
-                                                if ui.button("Delete Skin").clicked() {
+                                                if ui.button(tr("Delete Skin")).clicked() {
                                                     delete_requested = Some(key.clone());
                                                     ui.close_menu();
                                                 }
@@ -1203,10 +1204,10 @@ impl SkinManageState {
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if ui.button("Open Folder").clicked() {
+                if ui.button(tr("Open Folder")).clicked() {
                     outcome = SkinDialogOutcome::OpenFolder(self.list.dir.clone());
                 }
-                if ui.add_enabled(!busy, egui::Button::new("Reset Skin")).clicked() {
+                if ui.add_enabled(!busy, egui::Button::new(tr("Reset Skin"))).clicked() {
                     if let Some(uuid) = &self.account_key {
                         if self.account_is_msa {
                             let account_key = uuid.clone();
@@ -1246,12 +1247,12 @@ impl SkinManageState {
                     !busy,
                     egui::TextEdit::singleline(&mut self.url_input)
                         .desired_width(input_w)
-                        .hint_text("URL or username"),
+                        .hint_text(tr("URL or username")),
                 );
 
                 let has_text = !self.url_input.trim().is_empty();
                 if ui
-                    .add_enabled(!busy && has_text, egui::Button::new("Import URL"))
+                    .add_enabled(!busy && has_text, egui::Button::new(tr("Import URL")))
                     .clicked()
                 {
                     let req_id = self.next_request_id;
@@ -1263,7 +1264,7 @@ impl SkinManageState {
                     };
                 }
                 if ui
-                    .add_enabled(!busy && has_text, egui::Button::new("Import user"))
+                    .add_enabled(!busy && has_text, egui::Button::new(tr("Import user")))
                     .clicked()
                 {
                     let req_id = self.next_request_id;
@@ -1276,7 +1277,7 @@ impl SkinManageState {
                     };
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Import File"))
+                    .add_enabled(!busy, egui::Button::new(tr("Import File")))
                     .clicked()
                     && let Some(paths) = rfd::FileDialog::new()
                         .set_title("Select Skin Texture")
@@ -1304,19 +1305,19 @@ impl SkinManageState {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if cfg!(target_os = "macos") {
-                        if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
+                        if ui.add_enabled(!busy, egui::Button::new(tr("Cancel"))).clicked() {
                             outcome = SkinDialogOutcome::Close {
                                 changed_accounts: false,
                             };
                         }
-                        if ui.add_enabled(!busy, egui::Button::new("OK")).clicked() {
+                        if ui.add_enabled(!busy, egui::Button::new(tr("OK"))).clicked() {
                             outcome = self.submit_accept(root);
                         }
                     } else {
-                        if ui.add_enabled(!busy, egui::Button::new("OK")).clicked() {
+                        if ui.add_enabled(!busy, egui::Button::new(tr("OK"))).clicked() {
                             outcome = self.submit_accept(root);
                         }
-                        if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
+                        if ui.add_enabled(!busy, egui::Button::new(tr("Cancel"))).clicked() {
                             outcome = SkinDialogOutcome::Close {
                                 changed_accounts: false,
                             };

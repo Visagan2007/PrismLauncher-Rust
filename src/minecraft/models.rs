@@ -22,6 +22,7 @@ pub struct Version {
     pub release_time: String,
 }
 
+#[derive(Clone)]
 pub struct LaunchSettings {
     pub java: String,
     pub(crate) instance_java_override: bool,
@@ -29,7 +30,6 @@ pub struct LaunchSettings {
     pub max_mb: u32,
     pub jvm_args: String,
     pub(crate) ignore_java_compatibility: bool,
-    pub(crate) low_memory_diagnostic: Option<String>,
     pub(crate) java_search_root: Option<PathBuf>,
     pub(crate) autodownload_java: bool,
     pub(crate) autodiscover_java: bool,
@@ -39,6 +39,7 @@ pub struct LaunchSettings {
     pub(crate) commands: LaunchCommands,
     pub(crate) environment: BTreeMap<String, String>,
     pub(crate) demo: bool,
+    pub(crate) cache_only: bool,
     pub(crate) window_size: Option<(u32, u32)>,
     pub(crate) window_maximized: bool,
     pub(crate) window_icon: Option<image::RgbaImage>,
@@ -62,7 +63,6 @@ impl Default for LaunchSettings {
             max_mb: 0,
             jvm_args: String::new(),
             ignore_java_compatibility: false,
-            low_memory_diagnostic: None,
             java_search_root: None,
             autodownload_java: false,
             autodiscover_java: true,
@@ -72,6 +72,7 @@ impl Default for LaunchSettings {
             commands: LaunchCommands::default(),
             environment: BTreeMap::new(),
             demo: false,
+            cache_only: false,
             window_size: None,
             window_maximized: false,
             window_icon: None,
@@ -165,7 +166,9 @@ pub(super) struct VersionDetails {
 
 #[derive(Default)]
 pub(super) struct PrismLaunchMetadata {
+    pub(super) resolved: bool,
     pub(super) lwjgl: Option<(super::runtime_libraries::RuntimeKind, String)>,
+    pub(super) applet_class: Option<String>,
     pub(super) java_majors: Vec<u32>,
     pub(super) jvm_args: Vec<String>,
     pub(super) traits: Vec<String>,
@@ -220,7 +223,9 @@ impl Library {
         }
         for (classifier, download) in &mut self.downloads.classifiers {
             if download.path.is_empty() {
-                let native_name = format!("{}:{}:{}:{classifier}", coordinate.group, coordinate.artifact, coordinate.version);
+                let native_name = format!(
+                    "{}:{}:{}:{classifier}@{}", coordinate.group, coordinate.artifact, coordinate.version, coordinate.extension,
+                );
                 let native = MavenCoordinate::parse(&native_name)?;
                 download.path = format!("{directory}/{}", native.file_name());
             }
@@ -355,9 +360,8 @@ pub(super) struct LaunchComponents {
     pub(super) loader: Option<(MinecraftLoader, String)>,
     pub(super) lite_loader: Option<LiteLoaderSelection>,
     pub(super) runtime_libraries: Vec<super::runtime_libraries::RuntimeSelection>,
-    pub(super) main_jar: Option<PathBuf>,
-    pub(super) jar_mods: Vec<PathBuf>,
     pub(super) extra_jvm_args: Vec<String>,
+    pub(super) agents: Vec<crate::instances::components::PatchAgent>,
     pub(super) patch_overrides: crate::instances::components::ComponentPatchOverrides,
 }
 
@@ -450,6 +454,10 @@ pub(super) struct MavenLibrary {
     pub(super) name: String,
     #[serde(default)]
     pub(super) url: String,
+    #[serde(rename = "MMC-absoluteUrl")]
+    pub(super) absolute_url: Option<String>,
+    #[serde(rename = "MMC-hint")]
+    pub(super) hint: Option<String>,
     pub(super) sha1: Option<String>,
     pub(super) size: Option<u64>,
     pub(super) rules: Option<Vec<Rule>>,
@@ -462,12 +470,19 @@ pub(super) struct MavenCoordinate<'a> {
     pub(super) artifact: &'a str,
     pub(super) version: &'a str,
     pub(super) classifier: Option<&'a str>,
+    pub(super) extension: &'a str,
 }
 
 impl<'a> MavenCoordinate<'a> {
     pub(super) fn parse(name: &'a str) -> Result<Self> {
-        let (coordinates, packaging) = name.split_once('@').unwrap_or((name, "jar"));
-        ensure!(packaging == "jar", "Unsupported Maven packaging in {name}");
+        let (coordinates, extension) = name.split_once('@').unwrap_or((name, "jar"));
+        ensure!(
+            extension.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && extension.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && !extension.contains("..")
+                && extension.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)),
+            "Invalid Maven artifact extension in {name}"
+        );
         let mut parts = coordinates.split(':');
         let group = parts.next().unwrap_or_default();
         let artifact = parts.next().unwrap_or_default();
@@ -491,6 +506,7 @@ impl<'a> MavenCoordinate<'a> {
             artifact,
             version,
             classifier,
+            extension,
         })
     }
 
@@ -500,7 +516,8 @@ impl<'a> MavenCoordinate<'a> {
             name.push('-');
             name.push_str(classifier);
         }
-        name.push_str(".jar");
+        name.push('.');
+        name.push_str(self.extension);
         name
     }
 

@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -11,6 +11,7 @@ use serde::Deserialize;
 use crate::build_config::{APP_VERSION, endpoints};
 use crate::system::http::{self, DigestKind, ExpectedHash};
 use crate::system::progress::{TaskProgress, truncate_url_human_friendly};
+use crate::system::self_update::{self, UpdateArtifact};
 
 const PAGE_SIZE: usize = 30;
 const MAX_PAGES: usize = 10;
@@ -31,7 +32,7 @@ fn parse_version(tag: &str) -> Option<LauncherVersion> {
     Version::parse(tag).ok()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Release {
     tag_name: String,
     #[serde(rename = "name")]
@@ -63,7 +64,11 @@ pub(crate) struct AvailableUpdate {
     pub releases_url: Url,
     asset: Asset,
     checksum: Option<Asset>,
+    delta: Option<Asset>,
     allow_loopback: bool,
+    pub(crate) artifact: UpdateArtifact,
+    pub(crate) choices: Vec<AvailableUpdate>,
+    pub(crate) selection_mode: bool,
 }
 
 fn select_asset<'a>(assets: &'a [Asset], os: &str, arch: &str) -> Option<&'a Asset> {
@@ -95,6 +100,7 @@ fn select_asset<'a>(assets: &'a [Asset], os: &str, arch: &str) -> Option<&'a Ass
                     ".exe",
                 ];
                 !excluded.iter().any(|suffix| stem.ends_with(suffix))
+                    && !["-setup", "-portable", "-installer", "-bundle"].iter().any(|suffix| stem.ends_with(suffix))
                     && stem.match_indices(&token).any(|(index, _)| {
                         let (prefix, suffix) = (&stem[..index], &stem[index + token.len()..]);
                         (prefix.is_empty() || prefix.ends_with(['-', '_', '.']))
@@ -104,6 +110,21 @@ fn select_asset<'a>(assets: &'a [Asset], os: &str, arch: &str) -> Option<&'a Ass
         })
 }
 
+fn select_install_asset<'a>(assets: &'a [Asset], os: &str, arch: &str, kind: UpdateArtifact) -> Option<&'a Asset> {
+    if !matches!(arch, "x86_64" | "aarch64") { return None; }
+    let suffix = match (os, kind) {
+        (_, UpdateArtifact::Executable) => return select_asset(assets, os, arch),
+        ("macos", UpdateArtifact::MacBundle) => "-bundle.zip",
+        ("linux", UpdateArtifact::AppImage) => ".AppImage",
+        ("linux", UpdateArtifact::LinuxPortable) => "-portable.tar.gz",
+        ("windows", UpdateArtifact::WindowsPortable) => "-portable.zip",
+        ("windows", UpdateArtifact::WindowsInstaller) => "-setup.exe",
+        _ => return None,
+    };
+    let name = format!("PrismLauncher-Rust-{os}-{arch}{suffix}");
+    assets.iter().find(|asset| asset.name == name)
+}
+
 fn select_release(
     releases: Vec<Release>,
     os: &str,
@@ -111,6 +132,7 @@ fn select_release(
     current: &LauncherVersion,
     allow_prereleases: bool,
     skipped_tags: &[String],
+    artifact: UpdateArtifact,
 ) -> Option<(Release, LauncherVersion)> {
     releases
         .into_iter()
@@ -120,7 +142,7 @@ fn select_release(
                 || (!allow_prereleases && (release.prerelease || !version.pre.is_empty()))
                 || skipped_tags.contains(&release.tag_name)
                 || !version.cmp_precedence(current).is_gt()
-                || select_asset(&release.assets, os, arch).is_none()
+                || select_install_asset(&release.assets, os, arch, artifact).is_none()
             {
                 return None;
             }
@@ -178,6 +200,16 @@ pub(crate) fn check_cancellable(
     skipped_tags: &[String],
     cancelled: &AtomicBool,
 ) -> Result<Option<AvailableUpdate>> {
+    check_mode(allow_prereleases, skipped_tags, cancelled, false)
+}
+
+pub(crate) fn choose_version_cancellable(allow_prereleases: bool, cancelled: &AtomicBool) -> Result<Option<AvailableUpdate>> {
+    check_mode(allow_prereleases, &[], cancelled, true)
+}
+
+fn check_mode(
+    allow_prereleases: bool, skipped_tags: &[String], cancelled: &AtomicBool, selection_mode: bool,
+) -> Result<Option<AvailableUpdate>> {
     ensure!(!cancelled.load(Ordering::Relaxed), "Update check cancelled");
     let endpoint = endpoints::updater_releases_api()?;
     let allow_loopback = cfg!(test)
@@ -201,6 +233,7 @@ pub(crate) fn check_cancellable(
         std::env::consts::OS,
         std::env::consts::ARCH,
         cancelled,
+        selection_mode,
     )
 }
 
@@ -214,6 +247,7 @@ fn check_releases(
     os: &str,
     arch: &str,
     cancelled: &AtomicBool,
+    selection_mode: bool,
 ) -> Result<Option<AvailableUpdate>> {
     let current = parse_version(APP_VERSION).expect("Cargo package version is SemVer");
     let mut releases = Vec::new();
@@ -243,17 +277,43 @@ fn check_releases(
         }
     }
     ensure!(!cancelled.load(Ordering::Relaxed), "Update check cancelled");
-    let Some((release, version)) = select_release(
-        releases,
+    let artifact = self_update::current_artifact();
+    let selected = select_release(
+        releases.clone(),
         os,
         arch,
         &current,
         allow_prereleases,
         skipped_tags,
-    ) else {
+        artifact,
+    );
+    let compatible = |release: &Release| {
+        !release.draft
+            && parse_version(&release.tag_name).is_some_and(|version| allow_prereleases || (!release.prerelease && version.pre.is_empty()))
+            && select_install_asset(&release.assets, os, arch, artifact).is_some()
+    };
+    let selected = selected.or_else(|| {
+        if selection_mode {
+            releases.iter().filter(|release| compatible(release)).filter_map(|release| Some((release.clone(), parse_version(&release.tag_name)?)))
+                .max_by(|(_, left), (_, right)| left.cmp_precedence(right))
+        } else { None }
+    });
+    let Some((release, version)) = selected else {
         return Ok(None);
     };
-    let asset = select_asset(&release.assets, os, arch).expect("release has a matching asset");
+    let selected_tag = release.tag_name.clone();
+    let mut update = make_update(release, version, os, arch, artifact, allow_loopback, selection_mode)?;
+    update.choices = releases.into_iter().filter(|release| release.tag_name != selected_tag && compatible(release))
+        .filter_map(|release| {
+            let version = parse_version(&release.tag_name)?;
+            make_update(release, version, os, arch, artifact, allow_loopback, selection_mode).ok()
+        }).collect();
+    update.choices.sort_by(|left, right| right.version.cmp_precedence(&left.version));
+    Ok(Some(update))
+}
+
+fn make_update(release: Release, version: LauncherVersion, os: &str, arch: &str, artifact: UpdateArtifact, allow_loopback: bool, selection_mode: bool) -> Result<AvailableUpdate> {
+    let asset = select_install_asset(&release.assets, os, arch, artifact).expect("release has a matching asset");
     checked_url(&asset.browser_download_url, allow_loopback)?;
     let sidecar_name = format!("{}.sha256", asset.name);
     let checksum = release
@@ -267,15 +327,22 @@ fn check_releases(
                 .find(|file| file.name == "SHA256SUMS.txt")
         })
         .cloned();
-    Ok(Some(AvailableUpdate {
+    let delta = (artifact == UpdateArtifact::AppImage)
+        .then(|| release.assets.iter().find(|file| file.name == format!("{}.zsync", asset.name)).cloned())
+        .flatten();
+    Ok(AvailableUpdate {
         tag: release.tag_name,
         version,
         body: release.body.unwrap_or_default(),
         releases_url: checked_url(&release.html_url, allow_loopback)?,
         asset: asset.clone(),
         checksum,
+        delta,
         allow_loopback,
-    }))
+        artifact,
+        choices: Vec::new(),
+        selection_mode,
+    })
 }
 
 fn sha256_hex(hash: &str) -> Option<String> {
@@ -328,6 +395,14 @@ fn is_download_cancelled(cancel: &AtomicBool, progress: Option<&Arc<TaskProgress
 }
 
 impl AvailableUpdate {
+    pub(crate) fn select_choice(&mut self, index: usize) {
+        if index >= self.choices.len() { return; }
+        let next = self.choices.remove(index);
+        let mut previous = std::mem::replace(self, next);
+        self.choices = std::mem::take(&mut previous.choices);
+        self.choices.push(previous);
+        self.choices.sort_by(|left, right| right.version.cmp_precedence(&left.version));
+    }
     #[cfg(test)]
     pub(crate) fn set_test_download(&mut self, url: String, size: u64, sha256_hex: String) {
         self.asset.browser_download_url = url;
@@ -385,6 +460,21 @@ impl AvailableUpdate {
         ensure!(!is_download_cancelled(cancel, progress), "Update cancelled");
         let expected = self.expected_checksum_with_progress(client, cancel, progress)?;
         ensure!(!is_download_cancelled(cancel, progress), "Update cancelled");
+        if self.artifact == UpdateArtifact::AppImage
+            && let (Some(delta), Some(seed)) = (&self.delta, self_update::appimage_seed())
+        {
+            match self.download_delta(client, delta, &seed, &expected, progress, cancel, &mut on_progress) {
+                Ok(mut reconstructed) => {
+                    std::io::copy(&mut reconstructed, file)?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    ensure!(!is_download_cancelled(cancel, progress), "Update cancelled");
+                    log::warn!("AppImage delta unavailable, downloading the full image: {error:#}");
+                    if let Some(progress) = progress { progress.set_status("Downloading complete AppImage..."); }
+                }
+            }
+        }
         let url = checked_url(&self.asset.browser_download_url, self.allow_loopback)?;
         let step = progress.map(|p| {
             p.begin_step(format!(
@@ -471,6 +561,53 @@ impl AvailableUpdate {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn download_delta(
+        &self, client: &Client, delta: &Asset, seed: &std::path::Path, expected: &str,
+        progress: Option<&Arc<TaskProgress>>, cancel: &AtomicBool,
+        on_progress: &mut impl FnMut(u64, u64),
+    ) -> Result<std::fs::File> {
+        use sha2::{Digest, Sha256};
+        const MAX_DESCRIPTOR: u64 = 16 * 1024 * 1024;
+        ensure!(delta.size <= MAX_DESCRIPTOR, "Zsync descriptor exceeds its size limit");
+        let response = client.get(checked_url(&delta.browser_download_url, self.allow_loopback)?).send()?.error_for_status()?;
+        let data = http::read_limited_bytes(response, MAX_DESCRIPTOR, Some(cancel))?;
+        ensure!(delta.size == 0 || delta.size == data.len() as u64, "Zsync descriptor length mismatch");
+        if let Some(digest) = delta.digest.as_deref() {
+            let digest = digest.strip_prefix("sha256:").context("Invalid zsync descriptor digest")?;
+            ensure!(format!("{:x}", Sha256::digest(&data)).eq_ignore_ascii_case(digest), "Zsync descriptor checksum mismatch");
+        }
+        let descriptor = super::zsync::Descriptor::parse(&data, &self.asset.name, self.asset.size)?;
+        let url = checked_url(&self.asset.browser_download_url, self.allow_loopback)?;
+        let mut source = std::fs::File::open(seed)?;
+        let mut reconstructed = tempfile::tempfile()?;
+        if let Some(progress) = progress { progress.set_status("Applying AppImage delta..."); }
+        let reused = descriptor.reconstruct(
+            &mut source,
+            &mut reconstructed,
+            |start, end| {
+                let response = client.get(url.clone())
+                    .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                    .send()?;
+                ensure!(response.status() == reqwest::StatusCode::PARTIAL_CONTENT, "Server did not honor AppImage range");
+                let expected_range = format!("bytes {start}-{end}/{}", descriptor.length);
+                ensure!(response.headers().get(reqwest::header::CONTENT_RANGE).and_then(|value| value.to_str().ok()) == Some(expected_range.as_str()), "Invalid AppImage Content-Range");
+                http::read_limited_bytes(response, end - start + 1, Some(cancel))
+            },
+            || is_download_cancelled(cancel, progress),
+            on_progress,
+        )?;
+        reconstructed.rewind()?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut reconstructed, &mut digest)?;
+        ensure!(format!("{:x}", digest.finalize()).eq_ignore_ascii_case(expected), "Reconstructed AppImage SHA-256 mismatch");
+        ensure!(!is_download_cancelled(cancel, progress), "Update cancelled");
+        reconstructed.rewind()?;
+        log::info!("Reused {reused} bytes of the installed AppImage");
+        Ok(reconstructed)
+    }
+
     fn expected_checksum_with_progress(
         &self,
         client: &Client,
@@ -518,7 +655,11 @@ pub(crate) fn test_update() -> AvailableUpdate {
             digest: None,
         },
         checksum: None,
+        delta: None,
         allow_loopback: true,
+        artifact: UpdateArtifact::Executable,
+        choices: Vec::new(),
+        selection_mode: false,
     }
 }
 
@@ -628,6 +769,18 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn mac_bundle_update_never_chooses_standalone_or_disk_image() {
+        for arch in ["x86_64", "aarch64"] {
+            let raw = format!("PrismLauncher-Rust-macos-{arch}");
+            let bundle = format!("{raw}-bundle.zip");
+            let assets = [asset(&raw), asset(&format!("{raw}-bundle.dmg")), asset(&bundle)];
+            assert_eq!(select_install_asset(&assets, "macos", arch, UpdateArtifact::MacBundle).unwrap().name, bundle);
+            assert_eq!(select_install_asset(&assets, "macos", arch, UpdateArtifact::Executable).unwrap().name, raw);
+            assert!(select_install_asset(&assets[..2], "macos", arch, UpdateArtifact::MacBundle).is_none());
+        }
     }
 
     fn response(path: &'static str, body: impl Into<Vec<u8>>) -> (&'static str, Vec<u8>) {
@@ -742,6 +895,7 @@ mod tests {
             "linux",
             "x86_64",
             &AtomicBool::new(false),
+            false,
         )?
         .context("Missing compatible release")?;
         assert_eq!(update.tag, "v21.0.0");
@@ -782,6 +936,7 @@ mod tests {
             "linux",
             "x86_64",
             &AtomicBool::new(false),
+            false,
         )?
         .context("Missing compatible release")?;
         let mut downloaded = Vec::new();
@@ -811,15 +966,16 @@ mod tests {
                 "x86_64",
                 &current,
                 false,
-                &["v8.0".into()]
+                &["v8.0".into()],
+                UpdateArtifact::Executable
             )
             .is_none()
         );
         let (release, _) =
-            select_release(releases(), "linux", "x86_64", &current, false, &[]).unwrap();
+            select_release(releases(), "linux", "x86_64", &current, false, &[], UpdateArtifact::Executable).unwrap();
         assert_eq!(release.tag_name, "v8.0");
         let (release, _) =
-            select_release(releases(), "linux", "x86_64", &current, true, &[]).unwrap();
+            select_release(releases(), "linux", "x86_64", &current, true, &[], UpdateArtifact::Executable).unwrap();
         assert_eq!(release.tag_name, "v9.0-rc.1");
         Ok(())
     }

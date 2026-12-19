@@ -27,6 +27,10 @@ impl Ini {
         }
     }
 
+    pub(crate) fn save(&self, path: &Path) -> Result<()> {
+        write_atomic(path, (self.lines.join("\n") + "\n").as_bytes())
+    }
+
 
     fn index(&self, key: &str) -> Option<usize> {
         let mut general = true;
@@ -91,7 +95,7 @@ impl Ini {
             .transpose()
     }
 
-    pub(super) fn set(&mut self, key: &str, value: &str) {
+    pub(crate) fn set(&mut self, key: &str, value: &str) {
         let line = format!("{key}={}", quote_ini(value));
         if let Some(index) = self.index(key) {
             self.lines[index] = line;
@@ -106,7 +110,7 @@ impl Ini {
         }
     }
 
-    pub(super) fn remove(&mut self, key: &str) {
+    pub(crate) fn remove(&mut self, key: &str) {
         let mut general = true;
         self.lines.retain(|line| {
             let line = line.trim_start_matches('\u{feff}').trim();
@@ -223,7 +227,7 @@ pub(crate) fn read_launcher_config(root: &Path) -> Result<Option<Ini>> {
     Ok(None)
 }
 
-pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp = NamedTempFile::new_in(path.parent().context("No parent directory")?)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;

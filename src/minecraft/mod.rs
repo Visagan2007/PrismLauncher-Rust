@@ -9,6 +9,7 @@ mod legacy_applet;
 mod legacy_lwjgl;
 pub(crate) use legacy_applet::run_internal_host;
 mod library_order;
+pub(crate) use library_order::compare_versions;
 pub(crate) mod profiler;
 #[cfg(any(target_os = "linux", test))]
 mod linux_performance;
@@ -22,17 +23,18 @@ mod loaders;
 mod log_format;
 mod runtime_libraries;
 pub(crate) mod models;
+pub(crate) mod offline;
 mod server_lookup;
 mod server_ping;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use assets_libs::copy_hash;
+pub(crate) use assets_libs::{copy_hash, request_maven_sha1};
 pub(crate) use custom_commands::LaunchCommands;
 #[cfg(test)]
 pub(crate) use launch::java_executable_with_path;
 pub(crate) use launch::{
-    DEFAULT_JAVA_EXECUTABLE, GameProcessState, download_instance_files_with_progress,
+    DEFAULT_JAVA_EXECUTABLE, GameProcessState, LaunchChecks, download_instance_files_with_progress,
     launch_with_progress, supports_world_join, validate_launch_profile,
 };
 pub use loaders::{loader_version_details, versions};

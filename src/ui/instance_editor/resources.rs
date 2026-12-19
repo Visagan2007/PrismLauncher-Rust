@@ -1,3 +1,4 @@
+use crate::ui::localization::{tr, tr_args};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -927,7 +928,7 @@ impl Launcher {
                 }
             } else {
                 ui.add_enabled_ui(can_update, |ui| {
-                    ui.menu_button("Check for Updates", |ui| picked = draw_update_menu(ui).or(picked));
+                    ui.menu_button(tr("Check for Updates"), |ui| picked = draw_update_menu(ui).or(picked));
                 });
             }
             for group in [
@@ -976,13 +977,7 @@ impl Launcher {
         let has_modal = self.resource_browser.is_some()
             || self.resource_update_dialog.is_some()
             || self.editor_page_state.resource_page.has_modal();
-        if ui.is_enabled() && !has_modal && !ui.ctx().wants_keyboard_input() {
-            if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) && has_sel {
-                pending_action = Some(ResourceAction::Remove);
-            } else if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)) {
-                pending_action = Some(ResourceAction::AddFile);
-            }
-        }
+        let mut table_has_focus = false;
 
         let (hi_bg, hi_fg, cb_fill) = self.editor_accent_colors(ui.visuals());
 
@@ -992,11 +987,11 @@ impl Launcher {
         let override_columns = &mut self.editor_page_state.resource_page.override_columns;
         let images_enabled = &mut self.editor_page_state.resource_page.show_images;
         let mut header_menu_cb = |menu_ui: &mut Ui| {
-            hidden_cols_dirty |= menu_ui.checkbox(override_columns, "Override Columns Visibility").changed();
+            hidden_cols_dirty |= menu_ui.checkbox(override_columns, tr("Override Columns Visibility")).changed();
             menu_ui.separator();
-            menu_ui.label("Show / Hide Columns");
+            menu_ui.label(tr("Show / Hide Columns"));
             if kind.supports_image() {
-                hidden_cols_dirty |= menu_ui.checkbox(images_enabled, "Image").changed();
+                hidden_cols_dirty |= menu_ui.checkbox(images_enabled, tr("Image")).changed();
             }
             for col in all_cols {
                 if !col.hideable() {
@@ -1048,6 +1043,8 @@ impl Launcher {
                     ui,
                     widgets::DataTableSpec {
                         id_salt: &table_id,
+                        accessible_name: kind.display_name(),
+                        multiselect: true,
                         size: vec2(left_w, table_h),
                         columns: &table_cols,
                         empty_hint: Some("No items found."),
@@ -1081,6 +1078,11 @@ impl Launcher {
                             vec2(row_w.max(left_w - 8.0), row_h),
                             Sense::click(),
                         );
+                        crate::ui::accessibility::selectable(&row_resp, egui::accesskit::Role::Row, &entry.name, is_sel);
+                        ui.ctx().accesskit_node_builder(row_resp.id, |node| {
+                            node.set_row_index(vis_pos);
+                            node.set_description(tr(if entry.enabled { "Enabled" } else { "Disabled" }).into_owned());
+                        });
                         let overlay = if is_sel {
                             Some(hi_bg)
                         } else if row_resp.hovered() {
@@ -1095,14 +1097,17 @@ impl Launcher {
                             vis_pos % 2 == 1,
                             overlay,
                         );
+                        crate::ui::accessibility::paint_focus(ui, &row_resp);
                         if row_resp.double_clicked() {
                             double_clicked_row = Some(entry.path.clone());
                         } else if row_resp.clicked() {
+                            row_resp.request_focus();
                             clicked_row = Some((vis_pos, entry.path.clone(), ui.input(|input| input.modifiers)));
                         } else if row_resp.secondary_clicked() && !is_sel {
                             clicked_row = Some((vis_pos, entry.path.clone(), egui::Modifiers::NONE));
                         }
 
+                        table_has_focus |= row_resp.has_focus();
                         let row_id = row_resp.id;
                         row_resp.context_menu(|menu_ui| {
                             let theme = crate::ui::theme::ResolvedTheme::from_ctx(menu_ui.ctx());
@@ -1132,11 +1137,14 @@ impl Launcher {
                                         cell_rect.center(),
                                         vec2(14.0, 14.0),
                                     );
-                                    let resp = ui.interact(
-                                        cb_rect.expand(4.0),
-                                        row_id.with("active_cb"),
-                                        Sense::click(),
-                                    );
+                                    let ctx = ui.ctx().clone();
+                                    let resp = ctx.with_accessibility_parent(row_id, || {
+                                        let response = ui.interact(cb_rect.expand(4.0), row_id.with("active_cb"), Sense::click());
+                                        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, response.enabled(), entry.enabled,
+                                            tr_args("Enabled: %1", &[&entry.name])));
+                                        response
+                                    });
+                                    table_has_focus |= resp.has_focus();
                                     if resp.clicked() {
                                         toggle_single = Some((entry.path.clone(), !entry.enabled));
                                     }
@@ -1324,6 +1332,16 @@ impl Launcher {
             pending_action = pending_action.or(top_action).or(bottom_action);
 
         });
+
+        if ui.is_enabled() && !has_modal && pending_action.is_none()
+            && (table_has_focus || !ui.ctx().wants_keyboard_input())
+        {
+            if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) && has_sel {
+                pending_action = Some(ResourceAction::Remove);
+            } else if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)) {
+                pending_action = Some(ResourceAction::AddFile);
+            }
+        }
 
         if ui.is_enabled() && !has_modal && let Some(rect) = table_drop_rect && !ui.is_sizing_pass() {
             let dropped = ui.ctx().input(|input| {
@@ -2598,18 +2616,18 @@ impl Launcher {
                     ui.disable();
                 }
                 ui.set_width(600.0);
-                ui.heading("Export Pack to ModList");
+                ui.heading(tr("Export Pack to ModList"));
                 ui.separator();
 
                 let old_fmt = exp.format;
                 ui.horizontal(|ui| {
-                    ui.label("Format");
+                    ui.label(tr("Format"));
                     egui::ComboBox::from_id_salt("export_list_fmt_combo")
-                        .selected_text(exp.format.label())
+                        .selected_text(tr(exp.format.label()))
                         .width(180.0)
                         .show_ui(ui, |ui| {
                             for fmt in ExportListFormat::ALL {
-                                ui.selectable_value(&mut exp.format, fmt, fmt.label());
+                                ui.selectable_value(&mut exp.format, fmt, tr(fmt.label()));
                             }
                         });
                 });
@@ -2621,7 +2639,7 @@ impl Launcher {
                 ui.add_space(4.0);
                 let mut changed = false;
                 if exp.format == ExportListFormat::Custom {
-                    ui.label("Template (placeholders: {name}, {mod_id}, {url}, {version}, {authors}, {filename})");
+                    ui.label(tr("Template (placeholders: {name}, {mod_id}, {url}, {version}, {authors}, {filename})"));
                     if ui
                         .add(
                             egui::TextEdit::multiline(&mut exp.custom_template)
@@ -2647,10 +2665,10 @@ impl Launcher {
                     });
                 } else {
                     ui.horizontal(|ui| {
-                        changed |= ui.checkbox(&mut exp.version, "Version").changed();
-                        changed |= ui.checkbox(&mut exp.authors, "Authors").changed();
-                        changed |= ui.checkbox(&mut exp.url, "URL").changed();
-                        changed |= ui.checkbox(&mut exp.filename, "Filename").changed();
+                        changed |= ui.checkbox(&mut exp.version, tr("Version")).changed();
+                        changed |= ui.checkbox(&mut exp.authors, tr("Authors")).changed();
+                        changed |= ui.checkbox(&mut exp.url, tr("URL")).changed();
+                        changed |= ui.checkbox(&mut exp.filename, tr("Filename")).changed();
                     });
                 }
                 if changed {
@@ -2658,7 +2676,7 @@ impl Launcher {
                 }
 
                 ui.add_space(4.0);
-                ui.label("Result");
+                ui.label(tr("Result"));
                 egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                     let mut source = exp.output.as_str();
                     ui.add(
@@ -2668,7 +2686,7 @@ impl Launcher {
                     );
                 });
                 if matches!(exp.format, ExportListFormat::Html | ExportListFormat::Markdown) {
-                    ui.label("Preview");
+                    ui.label(tr("Preview"));
                     egui::ScrollArea::vertical().id_salt("mod_list_rendered_preview")
                         .max_height(110.0)
                         .show(ui, |ui| super::rich_text::render(ui, &exp.output));
@@ -2676,15 +2694,15 @@ impl Launcher {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Copy").clicked() {
+                    if ui.button(tr("Copy")).clicked() {
                         ctx.copy_text(exp.output.clone());
                         self.flash = "Copied mod list to clipboard.".into();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tr("Cancel")).clicked() {
                             keep = false;
                         }
-                        if ui.button("Save").clicked() {
+                        if ui.button(tr("Save")).clicked() {
                             let default_name = format!(
                                 "{}{}",
                                 exp.instance_name
@@ -2898,11 +2916,11 @@ fn search_resp_changed(state: &ResourcesPageState, previous_counts: &str) -> boo
 
 fn resource_counts(total: usize, enabled: usize, search_results: Option<usize>, selected: usize) -> String {
     if selected > 1 {
-        format!("{selected} items selected")
+        super::super::localization::tr_plural("%n items selected", selected as u64)
     } else if let Some(results) = search_results {
-        format!("{results} search results")
+        super::super::localization::tr_plural("%n search results", results as u64)
     } else {
-        format!("{total} installed, {enabled} enabled")
+        super::super::localization::tr_args("%1 installed, %2 enabled", &[&super::super::localization::number(&total.to_string()), &super::super::localization::number(&enabled.to_string())])
     }
 }
 
@@ -3078,11 +3096,11 @@ fn format_byte_size(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     if (bytes as f64) >= MIB {
-        format!("{:.1} MiB", bytes as f64 / MIB)
+        format!("{} {}", super::super::localization::number(&format!("{:.1}", bytes as f64 / MIB)), tr("MiB"))
     } else if (bytes as f64) >= KIB {
-        format!("{:.1} KiB", bytes as f64 / KIB)
+        format!("{} {}", super::super::localization::number(&format!("{:.1}", bytes as f64 / KIB)), tr("KiB"))
     } else {
-        format!("{bytes} B")
+        format!("{} {}", super::super::localization::number(&bytes.to_string()), tr("B"))
     }
 }
 

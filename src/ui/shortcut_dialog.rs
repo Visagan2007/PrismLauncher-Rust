@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use std::{
     fs,
     io::{Cursor, Write},
@@ -380,10 +381,10 @@ impl ShortcutDraft {
                 egui::Grid::new("shortcut_details")
                     .num_columns(2)
                     .show(ui, |ui| {
-                        ui.label("Save To:");
+                        ui.label(tr("Save To:"));
                         egui::ComboBox::from_id_salt("shortcut_destination")
                             .width(width)
-                            .selected_text(self.destination.label())
+                            .selected_text(tr(self.destination.label()))
                             .show_ui(ui, |ui| {
                                 for &destination in &self.destinations {
                                     ui.selectable_value(
@@ -394,7 +395,7 @@ impl ShortcutDraft {
                                 }
                             });
                         ui.end_row();
-                        ui.label("Name:");
+                        ui.label(tr("Name:"));
                         let name = ui.add(
                             egui::TextEdit::singleline(&mut self.name)
                                 .desired_width(width)
@@ -410,7 +411,7 @@ impl ShortcutDraft {
             !accounts.is_empty(),
             egui::Checkbox::new(&mut self.override_account, "Override the default account"),
         )
-        .on_hover_text("Use a different account than the default specified.");
+        .on_hover_text(tr("Use a different account than the default specified."));
         ui.group(|ui| {
             ui.set_min_width(ui.available_width());
             ui.add_enabled_ui(self.override_account && !accounts.is_empty(), |ui| {
@@ -437,8 +438,8 @@ impl ShortcutDraft {
             });
         });
 
-        ui.checkbox(&mut self.join_target, "Select a target to join on launch")
-            .on_hover_text("Specify a world or server to automatically join on launch.");
+        ui.checkbox(&mut self.join_target, tr("Select a target to join on launch"))
+            .on_hover_text(tr("Specify a world or server to automatically join on launch."));
         ui.group(|ui| {
             ui.set_min_width(ui.available_width());
             ui.add_enabled_ui(self.join_target, |ui| {
@@ -448,7 +449,7 @@ impl ShortcutDraft {
                     .show(ui, |ui| {
                         let show_worlds = supported && !self.worlds.is_empty();
                         if show_worlds {
-                            ui.radio_value(&mut self.join_kind, Some(JoinKind::World), "World:");
+                            ui.radio_value(&mut self.join_kind, Some(JoinKind::World), tr("World:"));
                             ui.add_enabled_ui(self.join_kind == Some(JoinKind::World), |ui| {
                                 let label =
                                     self.world(supported).map_or(String::new(), world_label);
@@ -473,13 +474,13 @@ impl ShortcutDraft {
                                 "Server Address:",
                             );
                         } else {
-                            ui.label("Server Address:");
+                            ui.label(tr("Server Address:"));
                         }
                         let server = ui.add_enabled(
                             self.target_kind(supported) == Some(JoinKind::Server),
                             egui::TextEdit::singleline(&mut self.server)
                                 .desired_width(width)
-                                .hint_text("Server Address"),
+                                .hint_text(tr("Server Address")),
                         );
                         if server.changed() {
                             self.join_kind = Some(JoinKind::Server);
@@ -491,22 +492,22 @@ impl ShortcutDraft {
             if checking_world_support {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Checking Quick Play support…");
+                    ui.label(tr("Checking Quick Play support…"));
                 });
             }
         });
 
-        ui.label("Shortcuts must be removed manually after deleting the instance.");
+        ui.label(tr("Shortcuts must be removed manually after deleting the instance."));
         let request = self.request(instance_name, accounts, supported);
         let (ok, cancel) = dialog_buttons(ui, |ui| {
             let add_ok = |ui: &mut Ui| {
-                ui.add_enabled(request.is_some(), egui::Button::new("OK"))
+                ui.add_enabled(request.is_some(), egui::Button::new(tr("OK")))
                     .clicked()
             };
             if cfg!(target_os = "macos") {
-                (add_ok(ui), ui.button("Cancel").clicked())
+                (add_ok(ui), ui.button(tr("Cancel")).clicked())
             } else {
-                let cancel = ui.button("Cancel").clicked();
+                let cancel = ui.button(tr("Cancel")).clicked();
                 (add_ok(ui), cancel)
             }
         });

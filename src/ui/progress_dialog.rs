@@ -1,3 +1,4 @@
+use crate::ui::localization::{number, tr, tr_args};
 use super::*;
 use crate::system::progress::{
     RetryDecision, RetryDialogState, TaskProgress, TaskSnapshot, TaskStepSnapshot, TaskStepState,
@@ -440,7 +441,7 @@ fn progress_abort_button(ui: &mut Ui, theme: &ResolvedTheme, label: &str, enable
         }
         ui.add_enabled(
             enabled,
-            egui::Button::new(RichText::new(label).size(12.5).color(text))
+            egui::Button::new(RichText::new(tr(label)).size(12.5).color(text))
                 .truncate()
                 .min_size(size),
         )
@@ -524,7 +525,7 @@ impl StatusRow {
                 galley
             });
             let mut job = egui::text::LayoutJob::simple(
-                status.to_owned(), font, color, status_width.max(1.0),
+                tr(status).into_owned(), font, color, status_width.max(1.0),
             );
             job.wrap.break_anywhere = status.starts_with("Requesting http");
             let status = fonts.layout_job(job);
@@ -582,15 +583,18 @@ fn paint_size_grip(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
 }
 
 fn format_request_count_label(total_requests: usize, failed: usize, attempt: u32) -> String {
+    let attempt = number(&attempt.to_string());
     if failed == total_requests {
-        format!("All {failed} requests have failed after {attempt} attempts")
+        tr_args("All %1 requests have failed after %2 attempts", &[&number(&failed.to_string()), &attempt])
     } else if failed < total_requests / 2 {
-        format!("Out of {total_requests} requests, {failed} have failed after {attempt} attempts")
+        tr_args("Out of %1 requests, %2 have failed after %3 attempts", &[
+            &number(&total_requests.to_string()), &number(&failed.to_string()), &attempt,
+        ])
     } else {
         let succeeded = total_requests.saturating_sub(failed);
-        format!(
-            "Out of {total_requests} requests, only {succeeded} succeeded after {attempt} attempts"
-        )
+        tr_args("Out of %1 requests, only %2 succeeded after %3 attempts", &[
+            &number(&total_requests.to_string()), &number(&succeeded.to_string()), &attempt,
+        ])
     }
 }
 
@@ -671,7 +675,7 @@ fn show_network_job_failed_modal(
             ui.set_min_height(inner_h);
             ui.set_max_height(inner_h);
 
-            ui.label(RichText::new("Network error").size(13.5).strong());
+            ui.label(RichText::new(tr("Network error")).size(13.5).strong());
             ui.separator();
 
             ui.horizontal_top(|ui| {
@@ -680,10 +684,7 @@ fn show_network_job_failed_modal(
                 ui.vertical(|ui| {
                     ui.set_width((ui.available_width()).max(120.0));
                     ui.add(
-                        egui::Label::new(format!(
-                            "A network operation has failed: {}",
-                            prompt.job_name
-                        ))
+                        egui::Label::new(tr_args("A network operation has failed: %1", &[&prompt.job_name]))
                         .wrap(),
                     );
                     let count_text = format_request_count_label(
@@ -875,7 +876,7 @@ fn show_network_job_failed_modal(
                 });
 
             ui.add_space(6.0);
-            ui.label("What would you like to do?");
+            ui.label(tr("What would you like to do?"));
             ui.add_space(6.0);
 
             ui.allocate_ui_with_layout(
@@ -886,7 +887,7 @@ fn show_network_job_failed_modal(
                     ui.spacing_mut().button_padding = vec2(12.0, 4.0);
                     let copy_resp = ui.add_enabled(
                         !state.retry_selection.is_empty(),
-                        egui::Button::new("Copy URL").min_size(vec2(78.0, 24.0)),
+                        egui::Button::new(tr("Copy URL")).min_size(vec2(78.0, 24.0)),
                     );
                     if copy_resp.clicked() {
                         copy_selected_urls(ctx, state, prompt);

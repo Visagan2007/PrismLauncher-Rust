@@ -9,14 +9,14 @@ use crate::meta::{MetaClient, MetaIndex, MetaRequirement};
 use crate::system::{download_servers, http, http_cache::{self, CacheMode}};
 
 use super::assets_libs::{
-    check_cancelled, download_client, extend_url, fetch_json, get, read_json_file, segment,
+    check_cancelled, download_client, extend_url, fetch_json, has_verified_sha1, read_json_file, segment,
     verified_download,
 };
 use super::library_order;
 use super::models::{
     Argument, Arguments, AssetIndexDownload, GameDownloads, JavaVersion, Library, LibraryDownloads,
     LiteLoaderManifest, LoaderProfile, LoaderVersionEntry, LoaderVersionInfo, LogConfiguration,
-    Logging, MavenLibrary, MinecraftLoader, PrismLaunchMetadata, Version, VersionDetails,
+    Logging, MavenCoordinate, MavenLibrary, MinecraftLoader, PrismLaunchMetadata, Version, VersionDetails,
     VersionManifest,
 };
 use super::runtime_libraries::RuntimeKind;
@@ -221,8 +221,14 @@ fn direct_forge_version_infos(minecraft_version: &str) -> Result<Vec<LoaderVersi
 }
 
 fn fetch_maven_versions(client: &Client, url: &str) -> Result<Vec<String>> {
-    let bytes = http::read_limited_bytes(get(client, url)?, METADATA_LIMIT, None)?;
-    Ok(parse_maven_metadata_versions(&String::from_utf8_lossy(&bytes)))
+    use crate::system::http_cache::{Family, CATALOG_MODE};
+    http_cache::request(Family::General, client.get(super::assets_libs::parse_download_url(url)?), METADATA_LIMIT,
+        CATALOG_MODE, None, http_cache::success, |bytes| {
+            let xml = std::str::from_utf8(bytes)?;
+            let document = roxmltree::Document::parse(xml)?;
+            ensure!(document.root_element().tag_name().name() == "metadata", "Invalid Maven metadata document");
+            Ok(parse_maven_metadata_versions(xml))
+        })
 }
 
 fn parse_liteloader_timestamp(value: Option<&serde_json::Value>) -> String {
@@ -414,33 +420,73 @@ pub(super) fn version_details(
     id: &str,
     cancelled: &AtomicBool,
 ) -> Result<VersionDetails> {
+    version_details_with_cache_policy(client, root, id, cancelled, false)
+}
+
+pub(super) fn version_details_with_cache_policy(
+    client: &Client,
+    root: &Path,
+    id: &str,
+    cancelled: &AtomicBool,
+    cache_only: bool,
+) -> Result<VersionDetails> {
     segment(id)?;
     check_cancelled(cancelled)?;
     let url = super::assets_libs::parse_download_url(&version_manifest_url())?;
-    let versions = match launch_manifest(client, &url, root, id, cancelled) {
-        Ok(versions) => versions,
-        Err(official) => {
-            check_cancelled(cancelled)?;
-            return MetaClient::with_cache(root, false).fetch_verified_component(
-                "net.minecraft", id, Some(cancelled), |body| parse_prism_version(body, id),
-            ).with_context(|| format!("Could not load the official Minecraft catalog for {id}: {official:#}"));
-        }
+    let official = || mojang_version_details(client, &url, root, id, cancelled, cache_only);
+    let meta = if cache_only { MetaClient::cached_only(root) } else { MetaClient::with_cache(root, false) };
+    let prism = || meta.fetch_catalog_component("net.minecraft", id, Some(cancelled), |body| parse_prism_version(body, id));
+    // An explicit Mojang server still controls the base profile for that catalog.
+    if std::env::var_os("PRISM_MOJANG_MANIFEST_URL").is_some_and(|url| !url.is_empty()) {
+        return match official() {
+            Ok(details) => Ok(details),
+            Err(error) => {
+                check_cancelled(cancelled)?;
+                prism().with_context(|| format!("Minecraft {id} from the configured catalog: {error:#}"))
+            }
+        };
+    }
+    let prism_error = match prism() {
+        Ok(details) => return Ok(details),
+        Err(error) => error,
     };
+    check_cancelled(cancelled)?;
+    match official() {
+        Ok(details) => {
+            if !cache_only {
+                log::warn!(target: "launcher::launch", "Using Mojang metadata for {id}: {prism_error:#}");
+            }
+            Ok(details)
+        }
+        Err(official_error) => {
+            check_cancelled(cancelled)?;
+            if cache_only && meta.has_legacy_component_cache() {
+                return meta.fetch_verified_component("net.minecraft", id, Some(cancelled), |body| parse_prism_version(body, id))
+                    .with_context(|| format!("Minecraft {id} is unavailable in the cached Prism and Mojang catalogs: {prism_error:#}; {official_error:#}"));
+            }
+            Err(official_error).with_context(|| format!("Read the verified Prism profile for Minecraft {id}: {prism_error:#}"))
+        }
+    }
+}
+
+pub(super) fn mojang_version_details(
+    client: &Client, url: &Url, root: &Path, id: &str, cancelled: &AtomicBool, cache_only: bool,
+) -> Result<VersionDetails> {
+    let versions = launch_manifest(client, url, root, id, cancelled, cache_only)?;
     let entry = versions
         .versions
         .iter()
         .find(|version| version.id == id)
         .with_context(|| format!("Minecraft {id} is absent from the official catalog"))?;
     let path = root.join("versions").join(id).join(format!("{id}.json"));
-    verified_download(
-        client,
-        &entry.url,
-        &entry.sha1,
-        None,
-        METADATA_LIMIT,
-        &path,
-        cancelled,
-    )?;
+    if cache_only {
+        ensure!(
+            has_verified_sha1(&path, &entry.sha1, None, METADATA_LIMIT, cancelled)?,
+            "Cached Minecraft metadata is missing or invalid at {}", path.display()
+        );
+    } else {
+        verified_download(client, &entry.url, &entry.sha1, None, METADATA_LIMIT, &path, cancelled)?;
+    }
     let details: VersionDetails =
         read_json_file(&path, METADATA_LIMIT).context("Read Minecraft version metadata")?;
     ensure!(
@@ -459,6 +505,7 @@ struct PrismGameProfile {
     #[serde(rename = "type")]
     kind: String,
     main_class: Option<String>,
+    applet_class: Option<String>,
     main_jar: PrismGameJar,
     asset_index: AssetIndexDownload,
     #[serde(default)]
@@ -514,7 +561,9 @@ pub(super) fn parse_prism_version(body: &[u8], expected_id: &str) -> Result<Vers
         minecraft_arguments: profile.minecraft_arguments,
         logging: profile.logging.map(|client| Logging { client }),
         prism: PrismLaunchMetadata {
+            resolved: true,
             lwjgl,
+            applet_class: profile.applet_class,
             java_majors: profile.compatible_java_majors,
             jvm_args: profile.jvm_args,
             traits: profile.traits,
@@ -528,10 +577,11 @@ pub(super) fn launch_manifest(
     root: &Path,
     version: &str,
     cancelled: &AtomicBool,
+    cache_only: bool,
 ) -> Result<VersionManifest> {
     let path = root.join("versions/version_manifest_v2.json");
     http_cache::get(
-        client, url, &path, METADATA_LIMIT, CacheMode::Reuse(MANIFEST_FRESHNESS),
+        client, url, &path, METADATA_LIMIT, manifest_cache_mode(cache_only),
         Some(cancelled),
         |body| {
             let manifest: VersionManifest = serde_json::from_slice(body)?;
@@ -544,6 +594,81 @@ pub(super) fn launch_manifest(
     )
 }
 
+fn manifest_cache_mode(cache_only: bool) -> CacheMode {
+    if cache_only { CacheMode::Offline } else { CacheMode::Reuse(MANIFEST_FRESHNESS) }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrismLoaderProfile {
+    format_version: u32,
+    uid: String,
+    version: String,
+    main_class: String,
+    libraries: Vec<MavenLibrary>,
+    #[serde(default)]
+    requires: Vec<MetaRequirement>,
+    #[serde(default, rename = "+jvmArgs")]
+    jvm_args: Vec<String>,
+    #[serde(default, rename = "+tweakers")]
+    tweakers: Vec<String>,
+}
+
+pub(super) fn resolve_loader_profile(
+    client: &Client, root: &Path, loader: MinecraftLoader, minecraft: &str,
+    version: &str, cancelled: &AtomicBool, cache_only: bool,
+) -> Result<LoaderProfile> {
+    let meta = if cache_only { MetaClient::cached_only(root) } else { MetaClient::with_cache(root, false) };
+    let profile = meta.fetch_catalog_component(loader.uid(), version, Some(cancelled), |body| {
+        parse_prism_loader(body, loader, minecraft, version)
+    });
+    match profile {
+        Ok(profile) => Ok(profile),
+        Err(error) => {
+            check_cancelled(cancelled)?;
+            let fallback = read_loader_profile(client, root, loader, minecraft, version, cancelled, cache_only);
+            if fallback.is_ok() && !cache_only {
+                log::warn!(target: "launcher::launch", "Using {} provider metadata for {version}: {error:#}", loader.name());
+            }
+            fallback.with_context(|| format!("Read the verified Prism profile for {} {version}: {error:#}", loader.name()))
+        }
+    }
+}
+
+fn parse_prism_loader(body: &[u8], loader: MinecraftLoader, minecraft: &str, version: &str) -> Result<LoaderProfile> {
+    let raw: PrismLoaderProfile = serde_json::from_slice(body).context("Parse Prism loader profile")?;
+    ensure!(raw.format_version == 1 && raw.uid == loader.uid() && raw.version == version,
+        "Unexpected Prism loader metadata identity");
+    for requirement in raw.requires.iter().filter(|requirement| requirement.uid == "net.minecraft") {
+        ensure!(requirement.exact().is_none_or(|required| required == minecraft),
+            "Prism loader profile requires a different Minecraft version");
+    }
+    let mut profile = LoaderProfile {
+        inherits_from: minecraft.to_owned(),
+        main_class: raw.main_class,
+        libraries: raw.libraries,
+        arguments: Arguments {
+            jvm: raw.jvm_args.into_iter().map(Argument::Simple).collect(),
+            game: raw.tweakers.into_iter().flat_map(|tweaker| {
+                [Argument::Simple("--tweakClass".into()), Argument::Simple(tweaker)]
+            }).collect(),
+        },
+    };
+    for requirement in &raw.requires {
+        if let Some(mapping) = RuntimeKind::from_uid(&requirement.uid).filter(|kind| !kind.is_lwjgl())
+            && !profile.libraries.iter().any(|library| mapping.matches(&library.name))
+        {
+            let version = requirement.exact().or(requirement.suggestion()).unwrap_or(minecraft);
+            profile.libraries.push(mapping.mapping(version)?);
+        }
+    }
+    for library in &profile.libraries {
+        MavenCoordinate::parse(&library.name)?;
+    }
+    validate_loader_profile(&profile, minecraft)?;
+    Ok(profile)
+}
+
 pub(super) fn read_loader_profile(
     client: &Client,
     root: &Path,
@@ -551,6 +676,7 @@ pub(super) fn read_loader_profile(
     game_version: &str,
     loader_version: &str,
     cancelled: &AtomicBool,
+    cache_only: bool,
 ) -> Result<LoaderProfile> {
     check_cancelled(cancelled)?;
     let game_version = segment(game_version)?;
@@ -569,7 +695,7 @@ pub(super) fn read_loader_profile(
         .join(format!("{loader_version}.json"));
     let url = super::assets_libs::parse_download_url(url.as_str())?;
     http_cache::get(
-        client, &url, &path, METADATA_LIMIT, CacheMode::Reuse(MANIFEST_FRESHNESS),
+        client, &url, &path, METADATA_LIMIT, manifest_cache_mode(cache_only),
         Some(cancelled),
         |body| {
             let profile = serde_json::from_slice(body)
@@ -604,6 +730,7 @@ pub(super) fn read_liteloader_profile(
     game_version: &str,
     loader_version: &str,
     cancelled: &AtomicBool,
+    cache_only: bool,
 ) -> Result<LoaderProfile> {
     check_cancelled(cancelled)?;
     let game_version = segment(game_version)?;
@@ -616,8 +743,8 @@ pub(super) fn read_liteloader_profile(
         .join(game_version)
         .join(format!("{loader_version}.json"));
 
-    let cached_profile = crate::meta::MetaClient::with_cache(root, false)
-        .fetch_verified_component(uid, loader_version, Some(cancelled), |body| {
+    let meta = if cache_only { MetaClient::cached_only(root) } else { MetaClient::with_cache(root, false) };
+    let decode = |body: &[u8]| {
             let profile: serde_json::Value = serde_json::from_slice(body)?;
             ensure!(
                 profile["formatVersion"].as_u64() == Some(1)
@@ -626,10 +753,17 @@ pub(super) fn read_liteloader_profile(
                 "LiteLoader metadata profile does not match selected version"
             );
             Ok(profile)
-        });
+    };
+    let cached_profile = if cache_only && meta.has_legacy_component_cache() {
+        meta.fetch_verified_component(uid, loader_version, Some(cancelled), decode)
+    } else {
+        meta.fetch_catalog_component(uid, loader_version, Some(cancelled), decode)
+    };
     let raw_profile = match cached_profile {
         Ok(value) => value,
-        Err(error) if error.downcast_ref::<reqwest::Error>()
+        Err(error) if cache_only && error.chain().any(|cause| cause.downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+            || error.downcast_ref::<reqwest::Error>()
             .is_some_and(|error| error.is_connect() || error.is_timeout()) => {
             // Older versions stored an already validated LiteLoader profile
             // outside the shared component cache.
@@ -640,9 +774,13 @@ pub(super) fn read_liteloader_profile(
 
     check_cancelled(cancelled)?;
     let profile = build_liteloader_profile(game_version, loader_version, &raw_profile, || {
-        let response = get(client, &crate::build_config::endpoints::liteloader_versions()).ok()?;
-        let bytes = http::read_limited_bytes(response, METADATA_LIMIT, Some(cancelled)).ok()?;
-        let manifest = serde_json::from_slice(&bytes).ok()?;
+        if cache_only {
+            return None;
+        }
+        let url = super::assets_libs::parse_download_url(&crate::build_config::endpoints::liteloader_versions()).ok()?;
+        let manifest = http_cache::request(crate::system::http_cache::Family::General, client.get(url), METADATA_LIMIT,
+            crate::system::http_cache::CATALOG_MODE, Some(cancelled), http_cache::success,
+            |bytes| serde_json::from_slice::<LiteLoaderManifest>(bytes).map_err(Into::into)).ok()?;
         liteloader_checksum(&manifest, game_version, loader_version)
     });
     check_cancelled(cancelled)?;
@@ -733,6 +871,8 @@ pub(super) fn build_liteloader_profile(
         libraries.push(MavenLibrary {
             name: name.to_owned(),
             url,
+            absolute_url: entry["MMC-absoluteUrl"].as_str().map(str::to_owned),
+            hint: entry["MMC-hint"].as_str().map(str::to_owned),
             sha1: None,
             size: None,
             rules: None,
@@ -756,6 +896,34 @@ pub(super) fn build_liteloader_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "reads official Prism Minecraft, Fabric, Quilt and LWJGL package metadata"]
+    fn live_prism_catalog_supplies_shared_game_and_loader_profiles() -> Result<()> {
+        let _providers = crate::build_config::EnvVarGuard::set_many(&[
+            ("PRISM_MOJANG_MANIFEST_URL", None), ("PRISM_META_URL", None),
+        ]);
+        let root = tempfile::tempdir()?;
+        let cancelled = AtomicBool::new(false);
+        let client = download_client()?;
+        for version in ["1.21.4", "1.5.2", "a1.2.6"] {
+            let profile = version_details(&client, root.path(), version, &cancelled)?;
+            assert!(profile.prism.lwjgl.is_some(), "Missing Prism runtime selection for {version}");
+            assert!(!profile.prism.traits.is_empty(), "Missing Prism launch traits for {version}");
+            assert!(profile.minecraft_arguments.is_some());
+            let cached = version_details_with_cache_policy(&client, root.path(), version, &cancelled, true)?;
+            assert_eq!(cached.main_class, profile.main_class);
+            assert_eq!(cached.downloads.client.sha1, profile.downloads.client.sha1);
+        }
+        for (loader, version) in [(MinecraftLoader::Fabric, "0.16.14"), (MinecraftLoader::Quilt, "0.29.0-beta.2")] {
+            let online = resolve_loader_profile(&client, root.path(), loader, "1.21.4", version, &cancelled, false)?;
+            let cached = resolve_loader_profile(&client, root.path(), loader, "1.21.4", version, &cancelled, true)?;
+            assert_eq!(online.main_class, cached.main_class);
+            assert!(online.libraries.iter().any(|library| library.name == "net.fabricmc:intermediary:1.21.4"));
+            assert!(!root.path().join("loader-profiles").join(loader.uid()).exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn accepts_the_official_liteloader_metadata_origin() -> Result<()> {

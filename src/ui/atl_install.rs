@@ -1,3 +1,4 @@
+use crate::ui::localization::{tr, tr_args};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -125,9 +126,9 @@ impl AtlReview {
             {
                 ui.label(super::managed_pack::plain_html(text));
             }
-            ui.label(format!("Enable {warning}?"));
+            ui.label(tr_args("Enable %1?", &[warning]));
             let (confirm, reject) = dialog_buttons(ui, |ui| {
-                (ui.button("Enable").clicked(), ui.button("Cancel").clicked())
+                (ui.button(tr("Enable")).clicked(), ui.button(tr("Cancel")).clicked())
             });
             if confirm {
                 let name = warning.clone();
@@ -145,7 +146,7 @@ impl AtlReview {
         }
         if !self.loaders.is_empty() {
             ui.horizontal(|ui| {
-                ui.label("Loader version:");
+                ui.label(tr("Loader version:"));
                 egui::ComboBox::from_id_salt("atl_loader")
                     .selected_text(self.install.loader_version.as_deref().unwrap_or_default())
                     .show_ui(ui, |ui| {
@@ -177,9 +178,9 @@ impl AtlReview {
         let ready = plan.is_ok() && !matches!(self.share, Request::Loading(_));
         let (confirm, cancel) = dialog_buttons(ui, |ui| {
             (
-                ui.add_enabled(ready, egui::Button::new("Continue"))
+                ui.add_enabled(ready, egui::Button::new(tr("Continue")))
                     .clicked(),
-                ui.button("Cancel").clicked(),
+                ui.button(tr("Cancel")).clicked(),
             )
         });
         if confirm && let Ok(mods) = plan {
@@ -195,7 +196,7 @@ impl AtlReview {
     }
 
     fn show_options(&mut self, ui: &mut Ui, tx: &mpsc::Sender<Event>) {
-        ui.strong("Select optional mods");
+        ui.strong(tr("Select optional mods"));
         let chosen = self.selection.iter().cloned().collect::<Vec<_>>();
         let effective = atlauncher_selected_mods(&self.install.manifest, &chosen).ok();
         let mut changed = None;
@@ -240,7 +241,7 @@ impl AtlReview {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Select Recommended").clicked() {
+            if ui.button(tr("Select Recommended")).clicked() {
                 self.selection = self
                     .install
                     .manifest
@@ -250,7 +251,7 @@ impl AtlReview {
                     .map(|item| item.name.clone())
                     .collect();
             }
-            if ui.button("Clear All").clicked() {
+            if ui.button(tr("Clear All")).clicked() {
                 self.selection.clear();
             }
         });
@@ -258,13 +259,13 @@ impl AtlReview {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.share_code)
-                    .hint_text("Share Code")
+                    .hint_text(tr("Share Code"))
                     .desired_width(170.0),
             );
             if ui
                 .add_enabled(
                     !loading && !self.share_code.trim().is_empty(),
-                    egui::Button::new("Use Share Code"),
+                    egui::Button::new(tr("Use Share Code")),
                 )
                 .clicked()
             {
@@ -334,9 +335,9 @@ impl AtlReview {
         downloads: &Path,
         central_mods: &Path,
     ) -> (bool, bool) {
-        ui.strong("Manual downloads");
+        ui.strong(tr("Manual downloads"));
         ui.label(
-            "Download these files in your browser, then select or drop the downloaded files here.",
+            tr("Download these files in your browser, then select or drop the downloaded files here."),
         );
         egui::ScrollArea::vertical()
             .max_height(225.0)
@@ -376,14 +377,14 @@ impl AtlReview {
             Vec::new()
         };
         if ui
-            .add_enabled(!busy, egui::Button::new("Select Files…"))
+            .add_enabled(!busy, egui::Button::new(tr("Select Files…")))
             .clicked()
             && let Some(picked) = rfd::FileDialog::new().pick_files()
         {
             files.extend(picked);
         }
         let retry_folders = ui
-            .add_enabled(!busy, egui::Button::new("Check download folders"))
+            .add_enabled(!busy, egui::Button::new(tr("Check download folders")))
             .clicked();
         if initial || retry_folders {
             for path in [downloads, central_mods] {
@@ -417,16 +418,16 @@ impl AtlReview {
             return (true, false);
         }
         if matches!(self.manual, Request::Loading(_)) {
-            ui.spinner().on_hover_text("Checking downloaded files…");
+            ui.spinner().on_hover_text(tr("Checking downloaded files…"));
         }
         dialog_buttons(ui, |ui| {
             (
                 ui.add_enabled(
                     !matches!(self.manual, Request::Loading(_)),
-                    egui::Button::new("Skip missing files"),
+                    egui::Button::new(tr("Skip missing files")),
                 )
                 .clicked(),
-                ui.button("Cancel").clicked(),
+                ui.button(tr("Cancel")).clicked(),
             )
         })
     }

@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use super::*;
 
 impl Launcher {
@@ -11,7 +12,7 @@ impl Launcher {
     ) {
         if let Some(error) = &notes.load_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
-            if ui.button("Retry loading notes").clicked() {
+            if ui.button(tr("Retry loading notes")).clicked() {
                 *notes = NotesDraft::load(&self.store, instance);
             }
             return;
@@ -48,6 +49,7 @@ impl Launcher {
             })
             .inner;
 
+        resp.ctx.accesskit_node_builder(resp.id, |node| node.set_label(tr("Notes")));
         if resp.lost_focus() && notes.dirty() {
             let _ = self.save_notes(instance, notes);
         }

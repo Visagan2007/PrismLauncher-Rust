@@ -8,7 +8,7 @@ use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
-use crate::meta::MetaIndex;
+use crate::meta::{MetaClient, MetaIndex};
 use crate::system::download_servers;
 use crate::system::http::{self, DigestKind, DynamicClientCache};
 use crate::system::progress::TaskProgress;
@@ -18,11 +18,53 @@ const INDEX_LIMIT: u64 = 512 * 1024;
 const COMPONENT_LIMIT: u64 = 1024 * 1024;
 const MANIFEST_LIMIT: u64 = 2 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum JavaProvider {
+    #[default]
+    Mojang,
+    Adoptium,
+    Azul,
+    Ibm,
+}
+
+impl JavaProvider {
+    pub(crate) const ALL: [Self; 4] = [Self::Mojang, Self::Adoptium, Self::Azul, Self::Ibm];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Mojang => "Mojang",
+            Self::Adoptium => "Adoptium",
+            Self::Azul => "Azul Zulu",
+            Self::Ibm => "IBM Semeru Open",
+        }
+    }
+
+    fn uid(self) -> &'static str {
+        match self {
+            Self::Mojang => COMPONENT,
+            Self::Adoptium => "net.adoptium.java",
+            Self::Azul => "com.azul.java",
+            Self::Ibm => "com.ibm.java",
+        }
+    }
+
+    fn supports(self, record: &RuntimeRecord) -> bool {
+        match self {
+            Self::Mojang => matches!((record.vendor.as_str(), record.download_type.as_str()),
+                ("mojang", "manifest") | ("azul" | "eclipse", "archive")),
+            Self::Adoptium => record.vendor == "eclipse" && record.download_type == "archive",
+            Self::Azul => record.vendor == "azul" && record.download_type == "archive",
+            Self::Ibm => record.vendor == "ibm" && record.download_type == "archive",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
-pub(super) struct RuntimeRelease {
-    pub(super) name: String,
-    pub(super) major: u32,
-    pub(super) version: String,
+pub(crate) struct RuntimeRelease {
+    pub(crate) name: String,
+    pub(crate) major: u32,
+    pub(crate) version: String,
+    pub(crate) recommended: bool,
     pub(super) download: RuntimeDownload,
 }
 
@@ -48,7 +90,7 @@ struct JavaComponent {
     runtimes: Vec<RuntimeRecord>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct RuntimeRecord {
     name: String,
@@ -62,18 +104,35 @@ struct RuntimeRecord {
     version: Option<RuntimeVersion>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 struct Checksum {
     #[serde(rename = "type")]
     algorithm: String,
     hash: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 struct RuntimeVersion {
     major: u32,
     name: Option<String>,
+    #[serde(default)]
+    minor: u32,
+    #[serde(default)]
+    security: u32,
+    #[serde(default)]
+    build: u32,
 }
+
+#[derive(Debug)]
+pub(crate) struct RuntimeUnavailable(String);
+
+impl std::fmt::Display for RuntimeUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for RuntimeUnavailable {}
 
 #[cfg(test)]
 pub(super) fn is_test_loopback(url: &Url) -> bool {
@@ -106,27 +165,90 @@ pub(super) fn discover_with_progress(
     let base = http::download_servers().metadata_base();
     let client = download_servers::metadata_client(&base)?;
     let root = base.join(&format!("{COMPONENT}/"))?;
-    let index = read_metadata(
+    let component = format!("java{major}");
+    let digest = cached_metadata(
         &client,
         &root.join("index.json")?,
         INDEX_LIMIT,
         cancelled,
         progress,
+        crate::system::http_cache::CacheMode::Revalidate,
+        |body| component_digest(body, &component),
     )
     .context("Download the Prism Java runtime index")?;
-    let component = format!("java{major}");
-    let digest = component_digest(&index, &component)?;
-    let bytes = read_metadata(
+    let platform = super::platform_name().context("Managed Java is unsupported on this platform")?;
+    cached_metadata(
         &client,
         &root.join(&format!("{component}.json"))?,
         COMPONENT_LIMIT,
         cancelled,
         progress,
+        crate::system::http_cache::CacheMode::Immutable,
+        |body| select_runtime_for(major, &component, &digest, body, requested_name, platform),
     )
-    .with_context(|| format!("Download the Prism Java {major} component"))?;
-    let platform =
-        super::platform_name().context("Managed Java is unsupported on this platform")?;
-    select_runtime_for(major, &component, &digest, &bytes, requested_name, platform)
+    .with_context(|| format!("Download the Prism Java {major} component"))
+}
+
+#[cfg(test)]
+fn available_majors(cancelled: &AtomicBool) -> Result<Vec<u32>> {
+    let platform = super::platform_name().context("Managed Java is unsupported on this platform")?;
+    let base = http::download_servers().metadata_base();
+    let client = download_servers::metadata_client(&base)?;
+    let root = base.join(&format!("{COMPONENT}/"))?;
+    let index = read_metadata(&client, &root.join("index.json")?, INDEX_LIMIT, cancelled, None)?;
+    let entries: MetaIndex = serde_json::from_slice(&index).context("Read the Prism Java runtime index")?;
+    ensure!(entries.uid == COMPONENT && entries.format_version == 1, "Unexpected Prism Java runtime index identity");
+    let mut majors = Vec::new();
+    for entry in entries.versions {
+        let Some(major) = entry.version.strip_prefix("java").and_then(|major| major.parse::<u32>().ok()).filter(|&major| major > 0) else { continue };
+        let digest = component_digest(&index, &entry.version)?;
+        let bytes = read_metadata(&client, &root.join(&format!("{}.json", entry.version))?, COMPONENT_LIMIT, cancelled, None)?;
+        match select_runtime_for(major, &entry.version, &digest, &bytes, None, platform) {
+            Ok(_) => majors.push(major),
+            Err(error) if error.is::<RuntimeUnavailable>() => {},
+            Err(error) => return Err(error),
+        }
+    }
+    majors.sort_unstable();
+    majors.dedup();
+    Ok(majors)
+}
+
+pub(crate) fn provider_releases(
+    root: &std::path::Path, provider: JavaProvider, reload: bool, cancelled: &AtomicBool,
+) -> Result<Vec<RuntimeRelease>> {
+    let platform = super::platform_name().context("Managed Java is unsupported on this platform")?;
+    provider_releases_for(root, provider, reload, cancelled, platform)
+}
+
+fn provider_releases_for(
+    root: &std::path::Path, provider: JavaProvider, reload: bool, cancelled: &AtomicBool, platform: &str,
+) -> Result<Vec<RuntimeRelease>> {
+    let meta = MetaClient::with_cache(root, reload);
+    let recommended: MetaIndex = serde_json::from_slice(&meta.fetch_verified_package_index(COMPONENT, Some(cancelled))?)?;
+    let recommended: std::collections::HashSet<_> = recommended.versions.into_iter().map(|entry| entry.version).collect();
+    let uid = provider.uid();
+    let index: MetaIndex = serde_json::from_slice(&meta.fetch_verified_package_index(uid, Some(cancelled))?)?;
+    let mut releases = Vec::new();
+    for entry in index.versions {
+        let Some(major) = entry.version.strip_prefix("java").and_then(|major| major.parse::<u32>().ok()).filter(|&major| major > 0) else { continue };
+        // The verified package is fetched once above. Each release is checked against the same catalog.
+        let records = MetaClient::with_cache(root, false).fetch_catalog_component(uid, &entry.version, Some(cancelled), |body| {
+            let component: JavaComponent = serde_json::from_slice(body).context("Read the verified Java release catalog")?;
+            ensure!(component.uid == uid && component.format_version == 1 && component.version == entry.version,
+                "Unexpected {uid} Java component identity");
+            let mut seen = std::collections::HashSet::new();
+            component.runtimes.iter().filter(|record| {
+                record.runtime_os == platform && matches!(record.package_type.as_str(), "jre" | "jdk")
+                    && provider.supports(record) && seen.insert((&record.name, &record.url))
+            }).map(|record| build_release(major, record, recommended.contains(&entry.version))).collect::<Result<Vec<_>>>()
+        })?;
+        releases.extend(records);
+    }
+    releases.sort_by(|a, b| b.major.cmp(&a.major)
+        .then_with(|| crate::minecraft::compare_versions(&b.version, &a.version))
+        .then_with(|| a.name.cmp(&b.name)));
+    Ok(releases)
 }
 
 #[cfg(test)]
@@ -144,10 +266,11 @@ pub(super) fn read_manifest_with_progress(
         anyhow::bail!("Selected Java runtime uses an archive");
     };
     let client = metadata_client()?;
-    let bytes = read_metadata(&client, url, MANIFEST_LIMIT, cancelled, progress)
-        .with_context(|| format!("Download the Mojang {} runtime manifest", release.name))?;
-    verify_manifest(release, &bytes)?;
-    Ok(bytes)
+    cached_metadata(&client, url, MANIFEST_LIMIT, cancelled, progress,
+        crate::system::http_cache::CacheMode::Immutable, |bytes| {
+            verify_manifest(release, bytes)?;
+            Ok(bytes.to_vec())
+        }).with_context(|| format!("Download the Mojang {} runtime manifest", release.name))
 }
 
 fn component_digest(bytes: &[u8], component: &str) -> Result<String> {
@@ -163,7 +286,7 @@ fn component_digest(bytes: &[u8], component: &str) -> Result<String> {
         .filter(|entry| entry.version == component);
     let entry = matching
         .next()
-        .context("Prism Java metadata has no matching Java major")?;
+        .ok_or_else(|| RuntimeUnavailable("Prism Java metadata has no matching Java major".into()))?;
     ensure!(
         matching.next().is_none(),
         "Prism Java metadata contains duplicate component entries"
@@ -212,57 +335,61 @@ fn select_runtime_for(
             && component.version == component_id,
         "Unexpected Prism Java component identity"
     );
-    // Java 17 has three Mojang records. Use the stable gamma record when the
-    // user manually selects a Java major. Minecraft supplies its exact name.
-    let name = requested_name.or((major == 17).then_some("java-runtime-gamma"));
-    let matching_platform = |record: &&RuntimeRecord| {
-        record.runtime_os == platform && name.is_none_or(|name| name == record.name)
+    // Prefer stable gamma on platforms that publish it, with gamma snapshot
+    // available on architectures served only by archive builds.
+    let rank = |record: &RuntimeRecord| {
+        let channel = if major == 17 {
+            match record.name.as_str() {
+                "java-runtime-gamma" => 2,
+                "java-runtime-gamma-snapshot" => 1,
+                _ => 0,
+            }
+        } else { 0 };
+        (channel, record.download_type == "manifest")
     };
-    let mut manifests = component
-        .runtimes
-        .iter()
-        .filter(matching_platform)
-        .filter(|record| record.vendor == "mojang" && record.download_type == "manifest");
-    let mut archives = component
-        .runtimes
-        .iter()
-        .filter(matching_platform)
-        .filter(|record| {
-            matches!(record.vendor.as_str(), "azul" | "eclipse")
-                && record.download_type == "archive"
-        });
-    let (record, duplicate) = match manifests.next() {
-        Some(record) => (Some(record), manifests.next().is_some()),
-        None => (archives.next(), archives.next().is_some()),
-    };
-    let record = record.with_context(|| {
-        let name = name.map_or_else(String::new, |name| format!(" {name}"));
-        format!("Prism Meta has no{name} runtime for Java {major} on {platform}")
+    let matching = || component.runtimes.iter().filter(|record| {
+        record.runtime_os == platform && record.package_type == "jre"
+            && requested_name.is_none_or(|name| name == record.name)
+            && matches!((record.vendor.as_str(), record.download_type.as_str()),
+                ("mojang", "manifest") | ("azul" | "eclipse", "archive"))
+    });
+    let record = matching().max_by_key(|record| rank(record)).ok_or_else(|| {
+        let name = requested_name.map_or_else(String::new, |name| format!(" {name}"));
+        RuntimeUnavailable(format!("Prism Meta has no{name} runtime for Java {major} on {platform}"))
     })?;
     ensure!(
-        !duplicate,
+        !matching().any(|other| rank(other) == rank(record) && !std::ptr::eq(other, record)
+            && (record.download_type == "manifest" || other != record)),
         "Prism Meta contains multiple Java runtimes for {platform}"
     );
+    build_release(major, record, true)
+}
+
+fn build_release(major: u32, record: &RuntimeRecord, recommended: bool) -> Result<RuntimeRelease> {
     ensure!(
-        record.package_type == "jre" && valid_runtime_name(&record.name),
+        valid_runtime_name(&record.name),
         "Prism Java component has an unsupported runtime identity"
     );
     let version = record
         .version
         .as_ref()
         .context("Managed runtime has no version")?;
-    let display_version = version.name.as_ref().filter(|name| {
-        !name.is_empty()
-            && name.len() <= 64
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b".-_+".contains(&byte))
-    });
     ensure!(
         version.major == major,
         "Mojang runtime major does not match the Prism component"
     );
-    let version = display_version.context("Managed runtime has an invalid version name")?;
+    let version = if let Some(name) = &version.name {
+        ensure!(!name.is_empty() && name.len() <= 64
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-_+".contains(&byte)),
+            "Managed runtime has an invalid version name");
+        name.clone()
+    } else {
+        let mut name = format!("{}.{}.{}", version.major, version.minor, version.security);
+        if version.build > 0 {
+            name.push_str(&format!("+{}", version.build));
+        }
+        name
+    };
     let checksum = record
         .checksum
         .as_ref()
@@ -289,7 +416,8 @@ fn select_runtime_for(
     Ok(RuntimeRelease {
         name: record.name.clone(),
         major,
-        version: version.clone(),
+        version,
+        recommended,
         download,
     })
 }
@@ -329,11 +457,11 @@ pub(super) fn archive_url_allowed(url: &Url) -> bool {
     }
     match url.host_str() {
         Some("cdn.azul.com") => url.path().starts_with("/zulu/bin/zulu"),
-        Some("github.com") => ["8", "16", "17", "21", "25"].iter().any(|major| {
-            url.path().starts_with(&format!(
-                "/adoptium/temurin{major}-binaries/releases/download/"
-            ))
-        }),
+        Some("github.com") => url.path().strip_prefix("/adoptium/temurin")
+            .or_else(|| url.path().strip_prefix("/AdoptOpenJDK/semeru"))
+            .or_else(|| url.path().strip_prefix("/ibmruntimes/semeru"))
+            .and_then(|path| path.split_once("-binaries/releases/download/"))
+            .is_some_and(|(major, _)| !major.is_empty() && major.bytes().all(|byte| byte.is_ascii_digit())),
         _ => false,
     }
 }
@@ -356,6 +484,11 @@ fn public_https(url: &Url) -> bool {
 
 pub(super) fn valid_runtime_name(name: &str) -> bool {
     name == "jre-legacy"
+        || ["eclipse_temurin_", "azul_zulu_", "ibm_semeru-open_"].iter().any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|release| !release.is_empty()
+                && name.len() <= 96 && name.ends_with(|ch: char| ch.is_ascii_alphanumeric())
+                && release.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte)))
+        })
         || name.strip_prefix("java-runtime-").is_some_and(|suffix| {
             !suffix.is_empty()
                 && name.len() <= 64
@@ -398,6 +531,7 @@ fn metadata_client() -> Result<Arc<Client>> {
     })
 }
 
+#[cfg(test)]
 fn read_metadata(
     client: &Client,
     url: &Url,
@@ -405,27 +539,29 @@ fn read_metadata(
     cancelled: &AtomicBool,
     progress: Option<&Arc<TaskProgress>>,
 ) -> Result<Vec<u8>> {
+    cached_metadata(client, url, limit, cancelled, progress, crate::system::http_cache::CacheMode::Bypass,
+        |bytes| Ok(bytes.to_vec()))
+}
+
+fn cached_metadata<T>(
+    client: &Client, url: &Url, limit: u64, cancelled: &AtomicBool,
+    progress: Option<&Arc<TaskProgress>>, mode: crate::system::http_cache::CacheMode,
+    decode: impl Fn(&[u8]) -> Result<T>,
+) -> Result<T> {
     check_cancelled(cancelled, progress)?;
-    let response = client
-        .get(url.clone())
-        .send()
-        .map_err(reqwest::Error::without_url)
-        .context("Request managed Java metadata")?;
-    check_cancelled(cancelled, progress)?;
-    ensure!(
-        response.status().is_success(),
-        "Managed Java metadata server returned HTTP {}",
-        response.status()
-    );
     let active_cancel = if cancelled.load(Ordering::Relaxed) {
         cancelled
     } else {
         progress.map_or(cancelled, |p| p.cancelled_flag())
     };
-    let bytes = crate::system::http::read_limited_bytes(response, limit, Some(active_cancel))
-        .context("Read managed Java metadata")?;
+    let value = crate::system::http_cache::request(crate::system::http_cache::Family::Java,
+        client.get(url.clone()), limit, mode, Some(active_cancel),
+        |response| {
+            ensure!(response.status().is_success(), "Managed Java metadata server returned HTTP {}", response.status());
+            Ok(())
+        }, decode)?;
     check_cancelled(cancelled, progress)?;
-    Ok(bytes)
+    Ok(value)
 }
 
 fn check_cancelled(cancelled: &AtomicBool, progress: Option<&Arc<TaskProgress>>) -> Result<()> {
@@ -442,6 +578,88 @@ mod tests {
     use serde_json::{Value, json};
 
     const MANIFEST: &[u8] = br#"{"files":{}}"#;
+
+    #[test]
+    #[ignore = "reads and verifies Mojang, Adoptium, Azul, and IBM Java release catalogs"]
+    fn live_four_provider_catalog_lists_verified_windows_releases() -> Result<()> {
+        let _environment = crate::build_config::EnvVarGuard::remove("PRISM_META_URL");
+        let root = tempfile::tempdir()?;
+        let cancelled = AtomicBool::new(false);
+        for provider in JavaProvider::ALL {
+            let releases = provider_releases_for(root.path(), provider, false, &cancelled, "windows-x64")
+                .with_context(|| format!("Read the {} catalog", provider.label()))?;
+            ensure!(!releases.is_empty(), "{} returned no Windows releases", provider.label());
+            assert!(releases.iter().any(|release| release.recommended));
+            if provider != JavaProvider::Mojang {
+                assert!(releases.iter().all(|release| matches!(release.download, RuntimeDownload::Archive { .. })));
+            }
+            if provider == JavaProvider::Adoptium && super::super::platform_name() == Some("windows-x64") {
+                let release = releases.into_iter().find(|release| release.major == 8 && release.name.contains("jre"))
+                    .context("No Windows Java 8 JRE in Adoptium's catalog")?;
+                let installed = super::super::install_catalog_release(&root.path().join("java"), release, &cancelled, 4, None)?;
+                assert_eq!(installed.major_version, 8);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selects_archive_only_java_with_numeric_versions_and_identical_catalog_entries() -> Result<()> {
+        let mut runtime = json!({
+            "name":"java-runtime-gamma-snapshot", "vendor":"eclipse", "runtimeOS":"linux-arm64",
+            "downloadType":"archive", "packageType":"jre",
+            "version":{"major":17,"minor":0,"security":21,"build":9},
+            "url":"https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21%2B9/jre.tar.gz",
+            "checksum":{"type":"sha256","hash":"a".repeat(64)},
+        });
+        let bytes = serde_json::to_vec(&json!({"formatVersion":1,"uid":COMPONENT,"version":"java17","runtimes":[runtime, runtime]}))?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let release = select_runtime_for(17, "java17", &digest, &bytes, None, "linux-arm64")?;
+        assert_eq!(release.name, "java-runtime-gamma-snapshot");
+        assert_eq!(release.version, "17.0.21+9");
+        assert!(matches!(release.download, RuntimeDownload::Archive { .. }));
+        assert!(select_runtime_for(17, "java17", &digest, &bytes, Some("java-runtime-gamma"), "linux-arm64").unwrap_err().is::<RuntimeUnavailable>());
+        assert!(select_runtime_for(17, "java17", &digest, &bytes, None, "windows-arm64").unwrap_err().is::<RuntimeUnavailable>());
+
+        let original = runtime.clone();
+        runtime["checksum"]["hash"] = json!("b".repeat(64));
+        let bytes = serde_json::to_vec(&json!({"formatVersion":1,"uid":COMPONENT,"version":"java17","runtimes":[original,runtime]}))?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        assert!(select_runtime_for(17, "java17", &digest, &bytes, None, "linux-arm64").unwrap_err().to_string().contains("multiple"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "reads official Java runtime metadata across supported Prism platforms"]
+    fn live_runtime_catalog_selects_supported_platforms() -> Result<()> {
+        let _environment = crate::build_config::EnvVarGuard::remove("PRISM_META_URL");
+        let cancelled = AtomicBool::new(false);
+        let base = Url::parse(download_servers::METADATA)?;
+        let client = download_servers::metadata_client(&base)?;
+        let root = base.join(&format!("{COMPONENT}/"))?;
+        let index = read_metadata(&client, &root.join("index.json")?, INDEX_LIMIT, &cancelled, None)?;
+        for (major, platforms) in [
+            (8, &[
+                "windows-x64", "windows-x86", "mac-os-x64", "mac-os-arm64", "linux-x64", "linux-x86", "linux-arm32", "linux-arm64",
+            ][..]),
+            (17, &["windows-arm64", "linux-x86", "linux-arm32", "linux-arm64", "linux-riscv64"][..]),
+            (21, &["windows-x64", "windows-arm64", "mac-os-x64", "mac-os-arm64", "linux-x64", "linux-arm64", "linux-riscv64"][..]),
+            (25, &["windows-x64", "windows-arm64", "mac-os-x64", "mac-os-arm64", "linux-x64", "linux-arm64", "linux-riscv64"][..]),
+        ] {
+            let component = format!("java{major}");
+            let digest = component_digest(&index, &component)?;
+            let bytes = read_metadata(&client, &root.join(&format!("{component}.json"))?, COMPONENT_LIMIT, &cancelled, None)?;
+            for &platform in platforms {
+                let release = select_runtime_for(major, &component, &digest, &bytes, None, platform)
+                    .with_context(|| format!("Select Java {major} for {platform}"))?;
+                assert_eq!(release.major, major);
+            }
+        }
+        if super::super::platform_name().is_some() {
+            assert!(!available_majors(&cancelled)?.is_empty());
+        }
+        Ok(())
+    }
 
     fn fixture_component() -> Value {
         let sha1 = format!("{:x}", Sha1::digest(MANIFEST));

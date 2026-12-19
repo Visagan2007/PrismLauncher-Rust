@@ -57,7 +57,7 @@ Built with [`egui`](https://github.com/emilk/egui) and [`eframe`](https://docs.r
 
 ### Download
 
-GitHub releases contain standalone executables for Windows, macOS, and Linux on x86-64 and ARM64. Use `chmod +x` before running a downloaded macOS or Linux executable. The verification-only workflow also builds and smoke-tests Windows installers and portable ZIPs, plus macOS app ZIPs and disk images. [GitHub Releases](https://github.com/Visagan2007/PrismLauncher-Rust/releases)
+GitHub releases contain standalone executables for Windows, macOS, and Linux on x86-64 and ARM64. Use `chmod +x` before running a downloaded macOS or Linux executable. For releases after v0.6.1, the release workflow also builds Windows installers and portable ZIPs, macOS app ZIPs and disk images, and Linux portable tarballs, Debian packages, AppImages and zsync files. [GitHub Releases](https://github.com/Visagan2007/PrismLauncher-Rust/releases)
 
 ### Prerequisites
 
@@ -342,6 +342,24 @@ On Ubuntu, install the system packages used by the release workflow before build
 sudo apt-get install binutils pkg-config libx11-dev libxi-dev libxcursor-dev \
   libxrandr-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev
 ```
+
+For a native installation from a locally built executable, stage the application, desktop entry, MIME metadata, icons, man page, and notices with the installation script. An empty final argument installs directly in the selected prefix. Use a staging directory when building distro packages.
+
+```bash
+version=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])")
+sh scripts/install-linux.sh target/release/PrismLauncher-Rust "$version" /usr ./staged
+```
+
+The portable tarball contains a `bin/prism-rust` executable and an empty `portable.txt`, so its data stays inside the extracted directory. AppImages use the usual Linux data directory, with optional portable data next to the AppImage. Debian packages register the launcher with standard desktop and MIME databases.
+
+To build and smoke-test the distributable packages on a native Ubuntu 24.04 host, install `appstream`, `desktop-file-utils`, `shared-mime-info`, `zsync`, and `squashfs-tools`, then run:
+
+```bash
+bash scripts/package-linux.sh target/release/PrismLauncher-Rust "$version" dist "$(uname -m)"
+bash scripts/smoke-linux-package.sh dist "$version" "$(uname -m)"
+```
+
+The Nix flake defines packages for x86-64 and ARM64 Linux. Use `nix build .#prism-launcher-rust` from a checkout containing the packaging files.
 
 ## <a id="architecture"></a>🏗️ Architecture
 

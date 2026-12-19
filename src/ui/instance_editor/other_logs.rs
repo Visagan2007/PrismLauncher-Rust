@@ -1,3 +1,4 @@
+use crate::ui::localization::{tr, tr_args};
 use super::log::{
     LogLines, LogUploadStage, LogViewLayout, LogViewOptions, PendingLogUpload, join_log_lines,
     render_search_footer,
@@ -213,8 +214,8 @@ impl Launcher {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if ui
-                    .add_enabled(has_logs, egui::Button::new("Delete All").min_size(vec2(88.0, 24.0)))
-                    .on_hover_text("Delete all the logs")
+                    .add_enabled(has_logs, egui::Button::new(tr("Delete All")).min_size(vec2(88.0, 24.0)))
+                    .on_hover_text(tr("Delete all the logs"))
                     .clicked()
                 {
                     self.editor_other_log_confirm_delete_all = Some((
@@ -225,9 +226,9 @@ impl Launcher {
                 if ui
                     .add_enabled(
                         self.editor_selected_item.is_some(),
-                        egui::Button::new("Delete Selected").min_size(vec2(112.0, 24.0)),
+                        egui::Button::new(tr("Delete Selected")).min_size(vec2(112.0, 24.0)),
                     )
-                    .on_hover_text("Delete the selected log")
+                    .on_hover_text(tr("Delete the selected log"))
                     .clicked()
                     && let Some(path) = self.editor_selected_item.clone()
                 {
@@ -271,9 +272,9 @@ impl Launcher {
                 if ui
                     .add_enabled(
                         self.editor_selected_item.is_some(),
-                        egui::Button::new("Reload").min_size(vec2(70.0, 24.0)),
+                        egui::Button::new(tr("Reload")).min_size(vec2(70.0, 24.0)),
                     )
-                    .on_hover_text("Reload the contents of the log from the disk")
+                    .on_hover_text(tr("Reload the contents of the log from the disk"))
                     .clicked()
                 {
                     force_reload = true;
@@ -281,9 +282,9 @@ impl Launcher {
                 if ui
                     .add_enabled(
                         has_loaded_lines && !self.log_upload_in_flight,
-                        egui::Button::new("Upload").min_size(vec2(70.0, 24.0)),
+                        egui::Button::new(tr("Upload")).min_size(vec2(70.0, 24.0)),
                     )
-                    .on_hover_text("Upload the log to the paste service configured in preferences")
+                    .on_hover_text(tr("Upload the log to the paste service configured in preferences"))
                     .clicked()
                     && let Some(cached) = &self.editor_cached_other_log
                 {
@@ -302,8 +303,8 @@ impl Launcher {
                     });
                 }
                 if ui
-                    .add_enabled(has_loaded_lines, egui::Button::new("Copy").min_size(vec2(70.0, 24.0)))
-                    .on_hover_text("Copy the whole log into the clipboard")
+                    .add_enabled(has_loaded_lines, egui::Button::new(tr("Copy")).min_size(vec2(70.0, 24.0)))
+                    .on_hover_text(tr("Copy the whole log into the clipboard"))
                     .clicked()
                     && let Some(cached) = &self.editor_cached_other_log
                 {
@@ -358,15 +359,12 @@ impl Launcher {
                     let msg = cached.error.as_deref().unwrap_or_default();
                     ui.colored_label(
                         ui.visuals().error_fg_color,
-                        format!("Unable to open {} for reading: {msg}", cached.path.display()),
+                        tr_args("Unable to open %1 for reading: %2", &[&cached.path.to_string_lossy(), msg]),
                     );
                 }
                 Some(cached) => {
                     if cached.truncated {
-                        ui.label(format!(
-                            "The file ({}) is too big. You may want to open it in a viewer optimized for large files.",
-                            cached.path.display(),
-                        ));
+                        ui.label(tr_args("The file (%1) is too big. You may want to open it in a viewer optimized for large files.", &[&cached.path.to_string_lossy()]));
                         return;
                     }
                     log_view.show(

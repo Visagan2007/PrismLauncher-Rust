@@ -1414,6 +1414,25 @@ pub fn scan_resources_cached(
     previous: Option<&ResourceScanCache>,
     max_sync_parse: Option<usize>,
 ) -> Result<ResourceScanOutcome> {
+    scan_resources_with_cancel(folder, kind, cache_root, previous, max_sync_parse, None)
+}
+
+pub(crate) fn scan_resources_with_cancel(
+    folder: &Path,
+    kind: ResourceKind,
+    cache_root: Option<&Path>,
+    previous: Option<&ResourceScanCache>,
+    max_sync_parse: Option<usize>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ResourceScanOutcome> {
+    let check_cancelled = || {
+        ensure!(
+            !cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)),
+            "Launch was canceled"
+        );
+        Ok::<(), anyhow::Error>(())
+    };
+    check_cancelled()?;
     let dir_entries = match fs::read_dir(folder) {
         Ok(e) => e,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1462,6 +1481,7 @@ pub fn scan_resources_cached(
     let mut cache_dirty = index_dirty;
 
     for entry in dir_entries.flatten() {
+        check_cancelled()?;
         let file_name = entry.file_name().to_string_lossy().into_owned();
         if file_name.starts_with('.') {
             continue;
@@ -1583,11 +1603,13 @@ pub fn scan_resources_cached(
     let workers = if max_sync_parse.is_some() { 1 } else { crate::system::task_batch::limit() };
     let inspected = crate::system::task_batch::map(&inspections, workers,
         |(order, path, stamp, base_name, modified, modified_epoch, pw_meta)| {
+            check_cancelled()?;
             Ok((*order, inspect_uncached_resource(
                 path.clone(), kind, stamp, base_name, modified.clone(), *modified_epoch, pw_meta.clone(),
             )))
         }, |_| {},
     )?;
+    check_cancelled()?;
     for (order, record) in inspected {
         all_entries.push((order, record.entry.clone()));
         resolved_records.push((order, record));

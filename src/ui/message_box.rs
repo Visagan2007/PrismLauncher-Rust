@@ -248,6 +248,7 @@ pub(in crate::ui) fn trash_display_name() -> &'static str {
 /// Formats the message box window/caption title matching upstream
 /// `"<Title> - Prism Launcher <version>"`.
 pub(in crate::ui) fn message_viewport_title(title: &str) -> String {
+    let title = super::localization::tr(title);
     let trimmed = title.trim();
     if trimmed.is_empty() {
         format!("Prism Launcher {}", env!("CARGO_PKG_VERSION"))
@@ -389,7 +390,7 @@ fn plain_body_text(segments: &[MessageSegment]) -> String {
             out.push_str(text);
         }
     }
-    out
+    super::localization::tr(&out).into_owned()
 }
 
 fn split_segments_into_lines(segments: &[MessageSegment]) -> Vec<Vec<MessageSegment>> {
@@ -397,6 +398,7 @@ fn split_segments_into_lines(segments: &[MessageSegment]) -> Vec<Vec<MessageSegm
     for segment in segments {
         match segment {
             MessageSegment::Text(text) => {
+                let text = super::localization::tr(text);
                 let mut parts = text.split('\n');
                 if let Some(first) = parts.next()
                     && !first.is_empty()
@@ -418,7 +420,7 @@ fn split_segments_into_lines(segments: &[MessageSegment]) -> Vec<Vec<MessageSegm
             }
             MessageSegment::Link { label, url } => {
                 lines.last_mut().expect("at least one line").push(MessageSegment::Link {
-                    label: label.clone(),
+                    label: super::localization::tr(label).into_owned(),
                     url: url.clone(),
                 });
             }
@@ -512,7 +514,7 @@ fn required_footer_width(style: &egui::Style, ctx: &Context, spec: &MessageBoxSp
             .iter()
             .map(|button| {
                 let job = egui::text::LayoutJob::simple_singleline(
-                    button.label.as_ref().to_owned(),
+                    super::localization::tr(button.label.as_ref()).into_owned(),
                     font.clone(),
                     Color32::WHITE,
                 );
@@ -636,7 +638,7 @@ fn win11_focus_color(ctx: &Context, dark_mode: bool) -> Color32 {
     if let Some(theme) = ctx.data(|data| {
         data.get_temp::<super::theme::ResolvedTheme>(Id::new("prism_resolved_theme"))
     }) {
-        if matches!(theme.id.as_str(), "windows11" | "system")
+        if theme.uses_windows11_controls()
             && cfg!(target_os = "windows")
             && dark_mode
         {
@@ -689,7 +691,7 @@ fn render_footer_buttons(
             ui.spacing_mut().button_padding = vec2(FOOTER_BUTTON_PADDING_X, 4.0);
             for button in &help_buttons {
                 let resp = ui.add(
-                    egui::Button::new(button.label.as_ref()).min_size(FOOTER_BUTTON_MIN_SIZE),
+                    egui::Button::new(super::localization::tr(button.label.as_ref())).min_size(FOOTER_BUTTON_MIN_SIZE),
                 );
                 if resp.clicked() {
                     triggered = Some(button.id);
@@ -705,7 +707,7 @@ fn render_footer_buttons(
                     ui.spacing_mut().button_padding = vec2(FOOTER_BUTTON_PADDING_X, 4.0);
                     for &&button in &ordered_actions {
                         let resp = ui.add(
-                            egui::Button::new(button.label.as_ref())
+                            egui::Button::new(super::localization::tr(button.label.as_ref()))
                                 .min_size(FOOTER_BUTTON_MIN_SIZE),
                         );
                         if resp.clicked() {

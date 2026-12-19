@@ -1,3 +1,4 @@
+use crate::ui::localization::tr;
 use super::*;
 
 mod launcher_logs;
@@ -34,6 +35,7 @@ pub(super) struct EditInstanceState {
     last_page: Option<EditPage>,
 }
 
+#[derive(Clone)]
 pub(super) struct NotesDraft {
     pub(super) saved: String,
     pub(super) text: String,
@@ -341,12 +343,12 @@ impl Launcher {
         (!notes.dirty() || self.save_notes(instance, notes)) && self.save_edit_page_settings()
     }
 
-    fn trigger_edit_kill(&mut self, ctx: &Context, instance: &Instance, notes: &mut NotesDraft) {
+    fn trigger_edit_kill(&mut self, _ctx: &Context, instance: &Instance, notes: &mut NotesDraft) {
         if notes.dirty() {
             let _ = self.save_notes(instance, notes);
         }
         let _ = self.save_edit_page_settings();
-        self.act(ctx, Action::Kill);
+        self.ask_to_kill_instance(Some(instance.id.clone()));
     }
 
     pub(super) fn save_edit_page_settings(&mut self) -> bool {
@@ -401,8 +403,7 @@ impl Launcher {
 
         let (highlight_bg, highlight_fg) = self.active_theme.highlight_colors();
         let base_bg = self.active_theme.active.base;
-        let win11_sidebar = self.active_theme.id == "windows11"
-            || (self.active_theme.id == "system" && cfg!(target_os = "windows"));
+        let win11_sidebar = self.active_theme.uses_windows11_controls();
         let sidebar_bg = if win11_sidebar {
             self.active_theme.active.window
         } else {
@@ -417,20 +418,26 @@ impl Launcher {
             Layout::left_to_right(Align::Min),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                const PAGE_LIST_WIDTH: f32 = 138.0;
-                const PAGE_ROW_HEIGHT: f32 = 38.0;
+                let min_sidebar_width = if win11_sidebar { 138.0 } else { 124.0 };
+                let label_inset = if win11_sidebar { 45.0 } else { 38.0 };
+                let page_list_width = EditPage::ALL.into_iter()
+                    .filter(|section| section.should_display(&traits, has_managed))
+                    .map(|section| ui.painter().layout_no_wrap(tr(section.display_name(self.managed_pack.as_ref())).into_owned(), FontId::proportional(12.5), Color32::WHITE).size().x + label_inset)
+                    .fold(min_sidebar_width, f32::max)
+                    .min((ui.available_width() * 0.45).max(min_sidebar_width));
+                let page_row_height = if win11_sidebar { 38.0 } else { 32.0 };
 
                 ui.allocate_ui_with_layout(
-                    vec2(PAGE_LIST_WIDTH, container_height),
+                    vec2(page_list_width, container_height),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        ui.set_width(PAGE_LIST_WIDTH);
-                        ui.set_max_width(PAGE_LIST_WIDTH);
+                        ui.set_width(page_list_width);
+                        ui.set_max_width(page_list_width);
                         ui.set_min_height(container_height);
                         ui.set_max_height(container_height);
                         let bg_rect = egui::Rect::from_min_size(
                             ui.cursor().min,
-                            vec2(PAGE_LIST_WIDTH, container_height),
+                            vec2(page_list_width, container_height),
                         );
                         ui.painter().rect_filled(bg_rect, 0.0, sidebar_bg);
                         ui.painter().vline(
@@ -438,32 +445,37 @@ impl Launcher {
                             bg_rect.top()..=bg_rect.bottom(),
                             Stroke::new(1.0_f32, divider_color),
                         );
-                        ui.add_space(4.0);
+                        if win11_sidebar { ui.add_space(4.0); }
 
-                        egui::ScrollArea::vertical()
+                        let ctx = ui.ctx().clone();
+                        let pages = ui.make_persistent_id("instance_editor_accessibility_pages");
+                        crate::ui::accessibility::container(&ctx, pages, egui::accesskit::Role::TabList, &tr("Instance pages"));
+                        ctx.with_accessibility_parent(pages, || egui::ScrollArea::vertical()
                             .id_salt("editor_sidebar_scroll")
                             .auto_shrink([false, false])
                             .max_height((container_height - 8.0).max(356.0))
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.spacing_mut().item_spacing.y = if win11_sidebar { 1.0 } else { 0.0 };
                                 let visible: Vec<_> = EditPage::ALL.into_iter()
                                     .filter(|section| section.should_display(&traits, has_managed))
                                     .collect();
                                 let mut requested = None;
                                 for (index, &section) in visible.iter().enumerate() {
                                     let is_selected = *page == section;
-                                    let (_, rect) = ui.allocate_space(vec2(PAGE_LIST_WIDTH - 2.0, PAGE_ROW_HEIGHT));
+                                    let (_, rect) = ui.allocate_space(vec2(page_list_width - 2.0, page_row_height));
                                     let id = ui.make_persistent_id(("editor-page", section as usize));
                                     let resp = ui.interact(rect, id, Sense::click());
-                                    let label = section.display_name(self.managed_pack.as_ref());
-                                    resp.widget_info(|| egui::WidgetInfo::selected(
-                                        egui::WidgetType::SelectableLabel, true, is_selected, label,
-                                    ));
+                                    let label = tr(section.display_name(self.managed_pack.as_ref()));
+                                    let label = label.as_ref();
+                                    crate::ui::accessibility::selectable(&resp, egui::accesskit::Role::Tab, label, is_selected);
                                     if resp.clicked() {
                                         resp.request_focus();
                                         requested = Some(section);
                                     }
                                     if resp.has_focus() && !ui.ctx().memory(|memory| memory.any_popup_open()) {
+                                        ui.memory_mut(|memory| memory.set_focus_lock_filter(resp.id, egui::EventFilter {
+                                            vertical_arrows: true, ..Default::default()
+                                        }));
                                         let next = ui.input_mut(|input| {
                                             let key = |input: &mut egui::InputState, key| {
                                                 input.consume_key(egui::Modifiers::NONE, key)
@@ -484,7 +496,7 @@ impl Launcher {
                                             requested = Some(visible[next]);
                                         }
                                     }
-                                    let pill = rect.shrink2(vec2(5.0, 2.0));
+                                    let pill = if win11_sidebar { rect.shrink2(vec2(5.0, 2.0)) } else { rect };
                                     let painter = ui.painter().with_clip_rect(rect);
                                     if win11_sidebar {
                                         let accent = self.editor_accent_colors(ui.visuals()).2;
@@ -507,18 +519,18 @@ impl Launcher {
                                             );
                                         }
                                     } else if is_selected {
-                                        painter.rect_filled(pill, 4.0, highlight_bg);
+                                        painter.rect_filled(pill, 0.0, highlight_bg);
                                     } else if resp.hovered() {
                                         painter.rect_filled(
                                             pill,
-                                            4.0,
+                                            0.0,
                                             ui.visuals().widgets.hovered.bg_fill,
                                         );
                                     }
-                                    let icon_size = 22.0;
+                                    let icon_size = if win11_sidebar { 22.0 } else { 24.0 };
                                     let icon_rect = egui::Rect::from_min_size(
                                         pos2(
-                                            pill.left() + 8.0,
+                                            pill.left() + if win11_sidebar { 8.0 } else { 6.0 },
                                             pill.center().y - icon_size * 0.5,
                                         ),
                                         vec2(icon_size, icon_size),
@@ -557,9 +569,9 @@ impl Launcher {
                                         ui.visuals().text_color()
                                     };
                                     painter.text(
-                                        pos2(pill.left() + 36.0, pill.center().y),
+                                        pos2(pill.left() + if win11_sidebar { 36.0 } else { 34.0 }, pill.center().y),
                                         Align2::LEFT_CENTER,
-                                        section.display_name(self.managed_pack.as_ref()),
+                                        label,
                                         FontId::proportional(12.5),
                                         text_color,
                                     );
@@ -579,7 +591,7 @@ impl Launcher {
                                     let id = ui.make_persistent_id(("editor-page", section as usize));
                                     ui.memory_mut(|memory| memory.request_focus(id));
                                 }
-                            });
+                            }));
                     },
                 );
 
@@ -732,7 +744,7 @@ impl Launcher {
                     }
                     if parent_enabled
                         && !is_running
-                        && self.launcher_cancel.is_none()
+                        && !self.launch_preparation_active()
                         && !ui.ctx().memory(|memory| memory.any_popup_open())
                     {
                         let launch_mode = ui.input_mut(|input| {
@@ -765,7 +777,7 @@ impl Launcher {
                             ui.spacing_mut().button_padding = vec2(10.0, 3.0);
                             ui.spacing_mut().interact_size.y = 24.0;
                             let slug = page.help_page(self.managed_pack.as_ref());
-                            if ui.add_enabled(!slug.is_empty(), egui::Button::new("Help").min_size(vec2(75.0, 24.0))).clicked() {
+                            if ui.add_enabled(!slug.is_empty(), egui::Button::new(tr("Help")).min_size(vec2(75.0, 24.0))).clicked() {
                                 ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
                                     "https://prismlauncher.org/wiki/help-pages/{slug}"
                                 )));
@@ -776,7 +788,7 @@ impl Launcher {
                                 ui.spacing_mut().button_padding = vec2(10.0, 3.0);
                                 ui.spacing_mut().interact_size.y = 24.0;
                                 if ui
-                                    .add(egui::Button::new("Close").min_size(vec2(75.0, 24.0)))
+                                    .add(egui::Button::new(tr("Close")).min_size(vec2(75.0, 24.0)))
                                     .clicked()
                                 {
                                     close_dialog = self.finish_edit_instance_close(instance, notes);
@@ -784,31 +796,27 @@ impl Launcher {
                                 if ui
                                     .add_enabled(
                                         is_running,
-                                        egui::Button::new("Kill").min_size(vec2(75.0, 24.0)),
+                                        egui::Button::new(tr("Kill")).min_size(vec2(75.0, 24.0)),
                                     )
-                                    .on_hover_text("Kill the running instance (Ctrl+K)")
+                                    .on_hover_text(tr("Kill the running instance (Ctrl+K)"))
                                     .clicked()
                                 {
                                     self.trigger_edit_kill(ui.ctx(), instance, notes);
                                 }
                                 if is_running
                                     && ui
-                                        .add_enabled(self.restart_queued.is_none(), egui::Button::new("Restart").min_size(vec2(75.0, 24.0)))
-                                        .on_hover_text("Restart the running instance")
+                                        .add_enabled(!self.restart_requested(&instance.id), egui::Button::new(tr("Restart")).min_size(vec2(75.0, 24.0)))
+                                        .on_hover_text(tr("Restart the running instance"))
                                         .clicked()
                                 {
-                                    self.restart_queued = Some(instance.clone());
-                                    if let Some(cancelled) = &self.launcher_cancel {
-                                        cancelled.store(true, Ordering::Relaxed);
-                                        self.flash = "Restarting Minecraft…".into();
-                                    }
+                                    self.request_instance_restart(instance.clone());
                                 }
                                 if !is_running && widgets::menu_split_button(
                                     ui,
                                     "instance_window_launch",
                                     "Launch",
                                     vec2(80.0, 24.0),
-                                    self.launcher_cancel.is_none() && !instance.version.is_empty()
+                                    !self.launch_preparation_active() && !instance.version.is_empty()
                                         && !self.instance_downloads.contains(&instance.id),
                                     true,
                                     |ui| {
@@ -1118,6 +1126,7 @@ mod edit_instance_shell_tests {
             total_time_played: 0,
             last_time_played: 0,
             last_launch_time: 0,
+            instance_roots: Default::default(),
         };
         let traits = InstancePageTraits::inspect(&inst);
         assert!(EditPage::CoreMods.should_display(&traits, false));
@@ -1230,11 +1239,13 @@ mod edit_instance_shell_tests {
         fs::create_dir_all(fixture.game_dir().join("nilmods"))?;
         store.set_notes(&fixture, "Fixture notes")?;
         let ctx = Context::default();
+        ctx.enable_accesskit();
         let mut launcher = Launcher::new_with_context(&ctx, store);
-        launcher.world_join_support.insert(fixture.version.clone(), Request::Ready(false));
+        launcher.world_join_support.insert(fixture.id.clone(), Request::Ready(false));
         launcher.managed_pack = ManagedPackEditor::open(&fixture)?;
         let mut notes = NotesDraft::load(&launcher.store, &fixture);
         let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0));
+        let mut consumer = None;
         for (mut page, control) in [
             (EditPage::Log, "Keep updating"),
             (EditPage::Version, "Install Loader"),
@@ -1265,6 +1276,10 @@ mod edit_instance_shell_tests {
                     assert!(launcher.edit(ui, profile, &mut page, &mut notes, 746.0));
                 });
             });
+            crate::ui::accessibility::verify_tree_update(
+                &mut consumer,
+                output.platform_output.accesskit_update.clone().expect("Editor accessibility tree"),
+            );
             let found = |expected: &str| output.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(text)
                     if text.pos.x > 140.0 && text.galley.job.text.trim() == expected)
@@ -1398,7 +1413,7 @@ mod edit_instance_shell_tests {
         let fixture = store.create("Toolbar Parity Fixture", "", "1.21.1", "grass")?;
         let ctx = Context::default();
         let mut launcher = Launcher::new_with_context(&ctx, store);
-        launcher.world_join_support.insert(fixture.version.clone(), Request::Ready(true));
+        launcher.world_join_support.insert(fixture.id.clone(), Request::Ready(true));
         let mut notes = NotesDraft::load(&launcher.store, &fixture);
         let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, 746.0));
 

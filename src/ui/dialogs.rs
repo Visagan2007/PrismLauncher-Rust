@@ -1,3 +1,4 @@
+use crate::ui::localization::{tr, tr_args};
 use super::*;
 use crate::build_config::{APP_DISPLAY_NAME, PROJECT_REPOSITORY};
 
@@ -24,11 +25,16 @@ pub(super) struct CopyForm {
     pub(super) copy_game_options: bool,
     pub(super) copy_servers: bool,
     pub(super) copy_screenshots: bool,
+    mode: crate::instances::InstanceCopyMode,
+    capabilities: crate::instances::CopyCapabilities,
     pub(super) working: bool,
 }
 
 impl CopyForm {
     pub(super) fn new(instance: Instance) -> Self {
+        let capabilities = instance.path.parent()
+            .map(crate::instances::CopyCapabilities::detect)
+            .unwrap_or_default();
         Self {
             name: instance.name.clone(),
             group: instance.group.clone(),
@@ -44,6 +50,8 @@ impl CopyForm {
             copy_game_options: true,
             copy_servers: true,
             copy_screenshots: true,
+            mode: Default::default(),
+            capabilities,
             working: false,
         }
     }
@@ -68,14 +76,19 @@ pub(super) enum MessageContinuation {
     DeleteInstance(Instance),
     PermanentlyDeleteInstance(Instance),
     DeleteGroup(String),
-    KillMinecraft,
+    KillMinecraft(Option<String>),
     OpenServicesSettings,
-    ProceedLaunch(Box<PendingLaunch>),
+    LaunchMemory {
+        worker_id: String,
+        reply: mpsc::Sender<bool>,
+        progress: Box<ProgressDialogUiState>,
+    },
     ProfilerLaunch { instance_id: String, prompt: crate::minecraft::profiler::ProfilerPrompt },
     ReauthMsaAndLaunch(Box<(Instance, Option<LaunchTarget>, String)>),
     OfferDemoLaunch(Instance, Option<LaunchTarget>),
     OpenUpdateRelease(String),
     RenameInstanceFolder { instance: Instance, target_id: String },
+    RenameLinkedInstanceFolder { instance: Instance, target_id: String },
 }
 
 pub(super) struct QueuedMessageDialog {
@@ -236,15 +249,17 @@ impl Launcher {
         if self.game_window_state == super::GameWindowState::Closing {
             return;
         }
-        let keep_editor_open = self.active_launch.is_some()
+        let keep_editor_open = self.any_launch_active()
             && self.prefer_detached_dialogs()
-            && matches!(self.dialog, Some(Dialog::Edit(..)))
+            && (matches!(self.dialog, Some(Dialog::Edit(..))) || !self.native_editors.is_empty())
             && self.error.is_none();
         if (!keep_editor_open && self.request_close_dialog(ctx)) || self.has_unfinished_progress() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        } else if self.active_launch.is_some() {
+        } else if self.any_launch_active() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_main_window(ctx, super::GameWindowState::ClosedByUser);
+        } else if !self.close_all_native_editors(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
     }
 
@@ -419,12 +434,12 @@ impl Launcher {
             Dialog::News { selected, show_articles } => {
                 let mut close = false;
                 ui.horizontal(|ui| {
-                    if ui.button(if *show_articles { "Hide article list" } else { "Show article list" }).clicked() {
+                    if ui.button(tr(if *show_articles { "Hide article list" } else { "Show article list" })).clicked() {
                         *show_articles = !*show_articles;
                     }
-                    ui.hyperlink_to("More News", endpoints::news_page());
+                    ui.hyperlink_to(tr("More News"), endpoints::news_page());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = ui.button("Close").clicked();
+                        close = ui.button(tr("Close")).clicked();
                     });
                 });
                 ui.separator();
@@ -457,7 +472,7 @@ impl Launcher {
                 !close
             }
             Dialog::ChooseLaunchAccount(draft) => {
-                ui.label("Which account would you like to use?");
+                ui.label(tr("Which account would you like to use?"));
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
                     for account in self.accounts.iter().filter(|account| self.can_choose_launch_account(account)) {
@@ -468,10 +483,10 @@ impl Launcher {
                         }
                     }
                 });
-                ui.checkbox(&mut draft.make_default, "Use as global default");
+                ui.checkbox(&mut draft.make_default, tr("Use as global default"));
                 let (ok, cancel) = dialog_buttons(ui, |ui| (
-                    ui.add_enabled(draft.selected.is_some(), egui::Button::new("OK")).clicked(),
-                    ui.button("Cancel").clicked(),
+                    ui.add_enabled(draft.selected.is_some(), egui::Button::new(tr("OK"))).clicked(),
+                    ui.button(tr("Cancel")).clicked(),
                 ));
                 if cancel {
                     self.offer_launch_demo(draft.instance.clone(), draft.target.clone());
@@ -488,18 +503,18 @@ impl Launcher {
             }
             Dialog::Export(form) => self.pack_export_dialog(ui, form, body_height),
             Dialog::Demo(instance, draft) => {
-                ui.label("Player name");
+                ui.label(tr("Player name"));
                 let input = ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(ui.available_width()));
                 if draft.focus && !ui.is_sizing_pass() {
                     input.request_focus();
                     draft.focus = false;
                 }
-                ui.checkbox(&mut draft.allow_invalid, "Allow invalid usernames")
-                    .on_hover_text("Valid names use 3–16 English letters, numbers, or underscores.");
+                ui.checkbox(&mut draft.allow_invalid, tr("Allow invalid usernames"))
+                    .on_hover_text(tr("Valid names use 3–16 English letters, numbers, or underscores."));
                 let valid = auth::valid_demo_name(&draft.name, draft.allow_invalid);
                 let (play, cancel) = dialog_buttons(ui, |ui| (
-                    ui.add_enabled(valid, egui::Button::new("Play Demo")).clicked(),
-                    ui.button("Cancel").clicked(),
+                    ui.add_enabled(valid, egui::Button::new(tr("Play Demo"))).clicked(),
+                    ui.button(tr("Cancel")).clicked(),
                 ));
                 if valid && (play || pressed_enter(ui, &input)) && !ui.is_sizing_pass() {
                     self.preferences.last_offline_player_name = draft.name.trim().to_owned();
@@ -520,13 +535,13 @@ impl Launcher {
                 match draft.reason {
                     OfflineLaunchReason::Explicit => {}
                     OfflineLaunchReason::ConnectionLost => {
-                        ui.label("You are not connected to the Internet. Minecraft will launch in offline mode.");
+                        ui.label(tr("You are not connected to the Internet. Minecraft will launch in offline mode."));
                     }
                     OfflineLaunchReason::AuthenticationUnavailable => {
-                        ui.label("The Minecraft authentication servers are currently unavailable. Minecraft will launch in offline mode.");
+                        ui.label(tr("The Minecraft authentication servers are currently unavailable. Minecraft will launch in offline mode."));
                     }
                 }
-                ui.label("Player name");
+                ui.label(tr("Player name"));
                 let input = ui.add(
                     egui::TextEdit::singleline(&mut draft.name).desired_width(ui.available_width()),
                 );
@@ -534,12 +549,12 @@ impl Launcher {
                     input.request_focus();
                     draft.focus = false;
                 }
-                ui.checkbox(&mut draft.allow_invalid, "Allow invalid usernames")
-                    .on_hover_text("Valid names use 3–16 English letters, numbers, or underscores.");
+                ui.checkbox(&mut draft.allow_invalid, tr("Allow invalid usernames"))
+                    .on_hover_text(tr("Valid names use 3–16 English letters, numbers, or underscores."));
                 let valid = auth::valid_demo_name(&draft.name, draft.allow_invalid);
                 let (ok, cancel) = dialog_buttons(ui, |ui| (
-                    ui.add_enabled(valid, egui::Button::new("OK")).clicked(),
-                    ui.button("Cancel").clicked(),
+                    ui.add_enabled(valid, egui::Button::new(tr("OK"))).clicked(),
+                    ui.button(tr("Cancel")).clicked(),
                 ));
                 if valid && (ok || pressed_enter(ui, &input)) && !ui.is_sizing_pass() {
                     let chosen = draft.name.trim().to_owned();
@@ -633,14 +648,14 @@ impl Launcher {
                 let ready = matches!(action, Action::Group) || !value.trim().is_empty();
                 let enter = ready && pressed_enter(ui, &edit);
                 let (ok, cancel) = dialog_buttons(ui, |ui| (
-                    ui.add_enabled(ready, egui::Button::new("OK")).clicked(),
-                    ui.button("Cancel").clicked(),
+                    ui.add_enabled(ready, egui::Button::new(tr("OK"))).clicked(),
+                    ui.button(tr("Cancel")).clicked(),
                 ));
                 !cancel && (!(ok || enter) || !self.apply_text(*action, instance, value))
             }
             Dialog::Copy(form) => self.copy_dialog(ui, form, body_height),
             Dialog::RenameGroup { group, name, focus } => {
-                ui.label("Enter a new group name.");
+                ui.label(tr("Enter a new group name."));
                 let input = ui.add(egui::TextEdit::singleline(name).desired_width(ui.available_width()));
                 if *focus && !ui.is_sizing_pass() {
                     input.request_focus();
@@ -699,11 +714,11 @@ impl Launcher {
                         } else {
                             "Prerelease"
                         };
-                        ui.label(format!("Build target  {}", env!("PRISM_BUILD_TARGET")));
-                        ui.label(format!("Release channel  {channel}"));
+                        ui.label(tr_args("Build target  %1", &[env!("PRISM_BUILD_TARGET")]));
+                        ui.label(tr_args("Release channel  %1", &[&tr(channel)]));
                         if let Some(commit) = option_env!("PRISM_BUILD_COMMIT") {
                             ui.horizontal(|ui| {
-                                ui.label("Source revision");
+                                ui.label(tr("Source revision"));
                                 ui.hyperlink_to(
                                     commit.get(..12).unwrap_or(commit),
                                     format!("{PROJECT_REPOSITORY}/tree/{commit}"),
@@ -714,38 +729,38 @@ impl Launcher {
                             .and_then(|value| value.parse::<i64>().ok())
                             .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0))
                         {
-                            ui.label(format!("Build date  {} UTC", date.format("%Y-%m-%d")));
+                            ui.label(tr_args("Build date  %1 UTC", &[&date.format("%Y-%m-%d").to_string()]));
                         }
                         if let Some(date) = option_env!("PRISM_SOURCE_DATE") {
-                            ui.label(format!("Source date  {date}"));
+                            ui.label(tr_args("Source date  %1", &[date]));
                         }
                         ui.add_space(6.0);
-                        ui.hyperlink_to("Prism Launcher (Rust) on GitHub", PROJECT_REPOSITORY);
-                        ui.hyperlink_to("Upstream Prism Launcher", "https://prismlauncher.org/");
-                        ui.hyperlink_to("Upstream wiki", WIKI);
-                        ui.hyperlink_to("Upstream news", "https://prismlauncher.org/news/");
-                        ui.hyperlink_to("Upstream Discord", "https://discord.gg/prismlauncher");
+                        ui.hyperlink_to(tr("Prism Launcher (Rust) on GitHub"), PROJECT_REPOSITORY);
+                        ui.hyperlink_to(tr("Upstream Prism Launcher"), "https://prismlauncher.org/");
+                        ui.hyperlink_to(tr("Upstream wiki"), WIKI);
+                        ui.hyperlink_to(tr("Upstream news"), "https://prismlauncher.org/news/");
+                        ui.hyperlink_to(tr("Upstream Discord"), "https://discord.gg/prismlauncher");
                     }
                     AboutTab::Credits => {
                         egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                            ui.label(RichText::new("Prism Launcher Contributors & Maintainers").strong());
-                            ui.label("Sefa Eyeoglu (scrumplex), TheKodeToad, and all Prism Launcher contributors.");
+                            ui.label(RichText::new(tr("Prism Launcher Contributors & Maintainers")).strong());
+                            ui.label(tr("Sefa Eyeoglu (scrumplex), TheKodeToad, and all Prism Launcher contributors."));
                             ui.add_space(6.0);
-                            ui.label(RichText::new("MultiMC Contributors").strong());
-                            ui.label("Petr Mrázek (peterix), flow86, and the MultiMC team.");
+                            ui.label(RichText::new(tr("MultiMC Contributors")).strong());
+                            ui.label(tr("Petr Mrázek (peterix), flow86, and the MultiMC team."));
                             ui.add_space(6.0);
-                            ui.label(RichText::new("Prism Rust").strong());
-                            ui.hyperlink_to("Prism Launcher (Rust) contributors", format!("{PROJECT_REPOSITORY}/graphs/contributors"));
-                            ui.label("Includes work by Prism Launcher, PolyMC and MultiMC contributors.");
-                            ui.label("Interface powered by egui, eframe and Glow.");
+                            ui.label(RichText::new(tr("Prism Rust")).strong());
+                            ui.hyperlink_to(tr("Prism Launcher (Rust) contributors"), format!("{PROJECT_REPOSITORY}/graphs/contributors"));
+                            ui.label(tr("Includes work by Prism Launcher, PolyMC and MultiMC contributors."));
+                            ui.label(tr("Interface powered by egui, eframe and Glow."));
                         });
                     }
                     AboutTab::License => {
                         egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                            ui.label(RichText::new("GNU General Public License v3.0 (GPL-3.0-only)").strong());
+                            ui.label(RichText::new(tr("GNU General Public License v3.0 (GPL-3.0-only)")).strong());
                             ui.add_space(4.0);
-                            ui.label("You may redistribute and modify this program under GPL-3.0-only. It is provided without warranty.");
-                            ui.hyperlink_to("Source code and release downloads", format!("{PROJECT_REPOSITORY}/releases"));
+                            ui.label(tr("You may redistribute and modify this program under GPL-3.0-only. It is provided without warranty."));
+                            ui.hyperlink_to(tr("Source code and release downloads"), format!("{PROJECT_REPOSITORY}/releases"));
                             ui.collapsing("Full GPL license", |ui| {
                                 ui.label(include_str!("../../LICENSE"));
                             });
@@ -755,7 +770,7 @@ impl Launcher {
                         });
                     }
                 }
-                !dialog_buttons(ui, |ui| ui.button("Close").clicked())
+                !dialog_buttons(ui, |ui| ui.button(tr("Close")).clicked())
             }
             Dialog::Skins(state) => {
                 let target_account = state
@@ -989,7 +1004,7 @@ impl Launcher {
             Dialog::New(_) => ("New Instance".into(), "new-instance", true),
             Dialog::Settings(_) => ("Settings".into(), "settings", true),
             Dialog::Edit(instance, _, _) => (
-                format!("Console window for {}", instance.name),
+                super::localization::tr_args("Console window for %1", &[&instance.name]),
                 "edit-instance",
                 true,
             ),
@@ -1035,6 +1050,7 @@ impl Launcher {
                 unreachable!("message dialogs handled before show_dialog chrome")
             }
         };
+        let label = tr(&label).into_owned();
         let target_max_width = match &dialog {
             Dialog::UpdateAvailable(_) => 604.0,
             Dialog::GroupIcon(..) | Dialog::InstanceIcon(..) => 636.0,
@@ -1055,7 +1071,7 @@ impl Launcher {
         let target_body_height = match &dialog {
             Dialog::UpdateAvailable(_) => 300.0,
             Dialog::GroupIcon(..) | Dialog::InstanceIcon(..) => 475.0,
-            Dialog::Copy(_) => 312.0,
+            Dialog::Copy(_) => 452.0,
             Dialog::ImportResource(_) => 340.0,
             Dialog::Shortcut(..) => 290.0,
             Dialog::New(_) => 604.0,
@@ -1082,12 +1098,19 @@ impl Launcher {
             (Dialog::Settings(_), Some(backup)) => self.standalone_exit.is_some() || backup.detach_dialogs,
             _ => self.prefer_detached_dialogs(),
         };
-        if detach_dialog {
-            let vp_id = egui::ViewportId::from_hash_of(id);
+        let native_editor = self.rendering_editor.filter(|_| matches!(dialog, Dialog::Edit(..)));
+        if detach_dialog || native_editor.is_some() {
+            let vp_id = native_editor.map(super::editor_windows::viewport_id)
+                .unwrap_or_else(|| egui::ViewportId::from_hash_of(id));
+            let editor_geometry_key = match (&dialog, native_editor) {
+                (Dialog::Edit(instance, _, _), Some(_)) => Some(format!("instance-editor-{}",
+                    self.instance_uuids.get(&instance.id).map(|id| id.to_string()).unwrap_or_else(|| instance.id.clone()))),
+                _ => None,
+            };
             let persistent_window = match &dialog {
                 Dialog::New(_) => Some("add-instance"),
                 Dialog::Settings(_) => Some("settings"),
-                _ => None,
+                _ => editor_geometry_key.as_deref(),
             };
             let inner_size = match &dialog {
                 Dialog::UpdateAvailable(_) => [636.0, 352.0],
@@ -1165,6 +1188,11 @@ impl Launcher {
                     builder = builder.with_position(geometry.position);
                 }
             }
+            if native_editor.is_some() {
+                // Geometry capture must not introduce a new builder-only setting on the
+                // second frame, which would recreate the native window in winit.
+                builder = builder.with_clamp_size_to_monitor_size(true);
+            }
             if let Some(state) = persistent_window.and_then(|key| self.preferences.native_windows.get(key)) {
                 builder = state.apply(builder);
             }
@@ -1179,7 +1207,7 @@ impl Launcher {
                 if gone {
                     keep_open = false;
                 } else if close_requested {
-                    keep_open = if !allow_error_host
+                    keep_open = if (!allow_error_host && native_editor.is_none())
                         || background_disabled
                         || self.has_unfinished_progress()
                     {
@@ -1199,6 +1227,8 @@ impl Launcher {
                 if keep_open
                     && !close_requested
                     && !panel_disabled
+                    && !(matches!(&dialog, Dialog::Edit(_, EditPage::Screenshots, _))
+                        && self.editor_page_state.screenshots_page.has_inline_rename())
                     && !vp_ctx.memory(|memory| memory.any_popup_open() || memory.top_modal_layer().is_some())
                     && vp_ctx.input_mut(|input| {
                         input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
@@ -1252,6 +1282,10 @@ impl Launcher {
                 } else {
                     style.visuals.window_fill
                 };
+                let dialog_style = self.active_theme.widget(&["QWidget", "QDialog"], None,
+                    super::theme::stylesheet::WidgetState::default().with(
+                        super::theme::stylesheet::WidgetState::INACTIVE_WINDOW, !vp_ctx.input(|input| input.focused)));
+                let fill = dialog_style.background.unwrap_or(fill);
                 let body_h = (vp_ctx.screen_rect().height() - 70.0).max(0.0);
 
                 let panel_margin = match &dialog {
@@ -1296,7 +1330,9 @@ impl Launcher {
                         };
                         if !still_open || self.dialog.is_some() {
                             keep_open = false;
-                            vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            if native_editor.is_none() || self.dialog.is_none() {
+                                vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
                         }
                     });
                 if !keep_open && matches!(dialog, Dialog::Edit(..)) {
@@ -1330,7 +1366,10 @@ impl Launcher {
             } else {
                 style.visuals.window_fill
             };
-            let modal_stroke = style.visuals.window_stroke;
+            let dialog_style = self.active_theme.widget(&["QWidget", "QDialog"], None,
+                super::theme::stylesheet::WidgetState::default());
+            let modal_fill = dialog_style.background.unwrap_or(modal_fill);
+            let modal_stroke = dialog_style.stroke(style.visuals.window_stroke);
             let backdrop = if style.visuals.dark_mode {
                 Color32::from_black_alpha(180)
             } else {
@@ -1346,7 +1385,7 @@ impl Launcher {
             let modal_frame = egui::Frame::new()
                 .fill(modal_fill)
                 .stroke(modal_stroke)
-                .corner_radius(8)
+                .corner_radius(dialog_style.radius.unwrap_or(8))
                 .inner_margin(modal_margin);
             let modal_area = egui::Modal::default_area(Id::new(id))
                 .constrain(true)
@@ -1410,7 +1449,12 @@ impl Launcher {
                         self.show_error(error.context("Save export settings"));
                     }
                 }
-                Dialog::Edit(instance, page, _) => {
+                Dialog::Edit(instance, page, notes) => {
+                    if native_editor.is_some() && self.dialog.is_some() {
+                        self.editor_restore = Some(Dialog::Edit(instance, page, notes));
+                        self.edit_return = None;
+                        return error_shown;
+                    }
                     if self.edit_return.is_none()
                         && matches!(
                             self.dialog,
@@ -1749,9 +1793,9 @@ impl Launcher {
                     }
                 }
             }
-            MessageContinuation::KillMinecraft => {
+            MessageContinuation::KillMinecraft(instance_id) => {
                 if result == MessageBoxResult::Triggered("yes") {
-                    self.confirm_kill_minecraft();
+                    self.confirm_kill_minecraft(instance_id.as_deref());
                 }
             }
             MessageContinuation::OpenServicesSettings => {
@@ -1763,16 +1807,16 @@ impl Launcher {
                     self.dialog = Some(Dialog::Settings(SettingPage::Services));
                 }
             }
-            MessageContinuation::ProceedLaunch(pending) => {
-                if result == MessageBoxResult::Triggered("yes") {
-                    self.spawn_prepared_launch(ctx, *pending);
+            MessageContinuation::LaunchMemory { worker_id, reply, progress } => {
+                let allowed = result == MessageBoxResult::Triggered("yes")
+                    && self.launch_is_preparing(&worker_id);
+                if allowed {
+                    self.active_progress = Some(*progress);
                 } else {
-                    let reason = pending.settings.low_memory_diagnostic.as_deref()
-                        .and_then(|line| line.strip_prefix("[WARN] "))
-                        .unwrap_or("The system is under high memory pressure.");
-                    log::warn!(target: "launcher::launch", "Launch aborted. {reason}");
-                    self.flash = format!("Launch aborted. {reason}");
+                    progress.progress.abort();
                 }
+                let _ = reply.send(allowed);
+                ctx.request_repaint();
             }
             MessageContinuation::ReauthMsaAndLaunch(launch) => {
                 if result == MessageBoxResult::Triggered("yes") {
@@ -1824,6 +1868,11 @@ impl Launcher {
                 }
                 if result == MessageBoxResult::Triggered("yes") {
                     self.perform_instance_folder_rename(&instance, &target_id);
+                }
+            }
+            MessageContinuation::RenameLinkedInstanceFolder { instance, target_id } => {
+                if result == MessageBoxResult::Triggered("yes") {
+                    self.rename_instance_folder_confirmed(&instance, &target_id);
                 }
             }
         }
@@ -1896,8 +1945,7 @@ impl Launcher {
             self.select(instance.id.clone());
             return true;
         }
-        let target_path = self.store.instances_dir().join(&target_id);
-        if target_path.exists() {
+        if let Some(target_path) = self.store.conflicting_instance_folder(&target_id) {
             self.reload();
             self.select(instance.id.clone());
             let spec = MessageBoxSpec::warning(
@@ -1988,18 +2036,18 @@ impl Launcher {
                 if button.clicked() {
                     form.icon_picker = self.open_icon_picker(&form.icon);
                 }
-                button.on_hover_text("Choose icon");
+                button.on_hover_text(tr("Choose icon"));
             });
 
             let name = ui.add(egui::TextEdit::singleline(&mut form.name)
-                .desired_width(ui.available_width()).hint_text("Name"));
+                .desired_width(ui.available_width()).hint_text(tr("Name")));
             if form.focus_name && !ui.is_sizing_pass() {
                 name.request_focus();
                 form.focus_name = false;
             }
             ui.separator();
             let group_enter = ui.horizontal(|ui| {
-                ui.label("Group");
+                ui.label(tr("Group"));
                 let width = ui.available_width();
                 let field = new_instance_group_field(ui, &mut form.group, &self.instances, width);
                 pressed_enter(ui, &field)
@@ -2016,10 +2064,10 @@ impl Launcher {
                             let checkbox = ui.checkbox(option, *label);
                             match *label {
                                 "Copy game options" => {
-                                    checkbox.on_hover_text("Copy the in-game options like FOV, max framerate, etc.");
+                                    checkbox.on_hover_text(tr("Copy the in-game options like FOV, max framerate, etc."));
                                 }
                                 "Copy mods" => {
-                                    checkbox.on_hover_text("Disabling this keeps the mod loader but omits mods and their configs.");
+                                    checkbox.on_hover_text(tr("Disabling this keeps the mod loader but omits mods and their configs."));
                                 }
                                 _ => {}
                             }
@@ -2028,10 +2076,49 @@ impl Launcher {
 
                         let mut selected_all = options.iter().all(|(value, _)| **value);
                         ui.label("");
-                        if ui.checkbox(&mut selected_all, "Select all").changed() {
+                        if ui.checkbox(&mut selected_all, tr("Select all")).changed() {
                             for (value, _) in options { *value = selected_all; }
                         }
                     });
+            });
+            use crate::instances::InstanceCopyMode;
+            group_box(ui, "Copy method", |ui| {
+                if ui.radio(form.mode == InstanceCopyMode::Copy, tr("Copy files")).clicked() {
+                    form.mode = InstanceCopyMode::Copy;
+                }
+                let symbolic = matches!(form.mode, InstanceCopyMode::SymbolicLinks { .. });
+                let response = ui.add_enabled(form.capabilities.symbolic,
+                    egui::RadioButton::new(symbolic, "Use symbolic links"));
+                if response.clicked() {
+                    form.mode = InstanceCopyMode::SymbolicLinks { recursive: true, separate_saves: true };
+                }
+                if form.capabilities.symbolic_permission_required {
+                    ui.label(tr("Windows may ask for administrator permission to create symbolic links."));
+                } else if !form.capabilities.symbolic {
+                    response.on_disabled_hover_text(tr("Symbolic links are unavailable on this filesystem."));
+                }
+                if ui.add_enabled(form.capabilities.hard,
+                    egui::RadioButton::new(matches!(form.mode, InstanceCopyMode::HardLinks { .. }), "Use hard links"))
+                    .on_disabled_hover_text(tr("Hard links are unavailable on this filesystem.")).clicked()
+                {
+                    form.mode = InstanceCopyMode::HardLinks { separate_saves: true };
+                }
+                if ui.add_enabled(form.capabilities.clone,
+                    egui::RadioButton::new(form.mode == InstanceCopyMode::Clone, "Copy-on-write clone"))
+                    .on_disabled_hover_text(tr("Copy-on-write cloning is unavailable on this filesystem.")).clicked()
+                {
+                    form.mode = InstanceCopyMode::Clone;
+                }
+                match &mut form.mode {
+                    InstanceCopyMode::SymbolicLinks { recursive, separate_saves } => {
+                        ui.checkbox(recursive, tr("Link recursively"));
+                        ui.add_enabled(form.copy_saves, egui::Checkbox::new(separate_saves, "Keep saves separate"));
+                    }
+                    InstanceCopyMode::HardLinks { separate_saves } => {
+                        ui.add_enabled(form.copy_saves, egui::Checkbox::new(separate_saves, "Keep saves separate"));
+                    }
+                    _ => {}
+                }
             });
             group_enter || pressed_enter(ui, &name)
         });
@@ -2040,12 +2127,12 @@ impl Launcher {
         let ready = !name.is_empty();
         let (ok, cancel, help) = dialog_buttons(ui, |ui| {
             if cfg!(target_os = "macos") {
-                let ok = ui.add_enabled(ready, egui::Button::new("OK")).clicked();
-                (ok, ui.button("Cancel").clicked(), ui.button("Help").clicked())
+                let ok = ui.add_enabled(ready, egui::Button::new(tr("OK"))).clicked();
+                (ok, ui.button(tr("Cancel")).clicked(), ui.button(tr("Help")).clicked())
             } else {
-                let help = ui.button("Help").clicked();
-                let cancel = ui.button("Cancel").clicked();
-                (ui.add_enabled(ready, egui::Button::new("OK")).clicked(), cancel, help)
+                let help = ui.button(tr("Help")).clicked();
+                let cancel = ui.button(tr("Cancel")).clicked();
+                (ui.add_enabled(ready, egui::Button::new(tr("OK"))).clicked(), cancel, help)
             }
         });
         if form.working {
@@ -2073,6 +2160,7 @@ impl Launcher {
         let copy_servers = form.copy_servers;
         let copy_mods = form.copy_mods;
         let copy_screenshots = form.copy_screenshots;
+        let mode = form.mode;
 
         form.working = true;
         let progress = self.begin_active_progress(
@@ -2097,6 +2185,7 @@ impl Launcher {
                             &instance,
                             &name,
                             crate::instances::InstanceCopyOptions {
+                                mode,
                                 group: &group,
                                 icon: &icon,
                                 keep_playtime,
@@ -2171,15 +2260,7 @@ impl Launcher {
         }
 
         let (supported, checking) = if form.has_worlds() {
-            let request = self.world_join_support.entry(instance.version.clone()).or_default();
-            if matches!(request, Request::Idle) && !ui.is_sizing_pass() {
-                let (root, version) = (self.store.root.clone(), instance.version.clone());
-                *request = spawn_request(ui.ctx(), &self.tx, move |id| {
-                    let result = minecraft::supports_world_join(&root, &version);
-                    Event::WorldJoinSupport(version, id, result)
-                });
-            }
-            (request.ready() == Some(&true), matches!(request, Request::Loading(_)))
+            self.world_join_capability(ui, &instance)
         } else {
             (false, false)
         };
@@ -2253,6 +2334,9 @@ impl Launcher {
             self.request_delete_instance(instance);
             return;
         }
+        if !self.close_native_editor(ctx, &instance.id) {
+            return;
+        }
         self.run_instance_trash_task(ctx, "Deleting instance…", false, move |store| {
             let warnings = store.delete_instance(&instance, mode)?;
             Ok(InstanceTrashOutcome::Deleted { id: instance.id, warnings })
@@ -2322,6 +2406,33 @@ impl Launcher {
         if let Some(picker) = self.open_icon_picker(&icon) {
             self.dialog = Some(Dialog::GroupIcon(group.to_owned(), picker));
         }
+    }
+
+    pub(super) fn receive_launch_memory_warning(
+        &mut self,
+        worker_id: String,
+        pressure: MemoryPressureKind,
+        reply: mpsc::Sender<bool>,
+    ) {
+        if !self.launch_is_preparing(&worker_id) {
+            let _ = reply.send(false);
+            return;
+        }
+        let Some(progress) = self.active_progress.take() else {
+            let _ = reply.send(false);
+            return;
+        };
+        if let Some(Dialog::Edit(instance, page, _)) = &self.dialog {
+            self.edit_return = Some((instance.id.clone(), *page));
+        }
+        let (id, title, body) = pressure.prompt();
+        let spec = MessageBoxSpec::warning(id, title, body)
+            .with_buttons([MessageButton::yes(), MessageButton::no()])
+            .with_default("no");
+        self.open_message_box(
+            spec,
+            MessageContinuation::LaunchMemory { worker_id, reply, progress: Box::new(progress) },
+        );
     }
 
     pub(super) fn receive_profiler_prompt(&mut self, instance_id: String, prompt: crate::minecraft::profiler::ProfilerPrompt) {

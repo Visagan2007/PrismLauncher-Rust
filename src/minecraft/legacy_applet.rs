@@ -7,11 +7,14 @@ use super::models::{LaunchSettings, ResolvedLaunchTarget, Session};
 
 mod bridge;
 mod host;
+mod online;
 #[cfg(test)]
 mod test_runtime;
 
 pub(super) const MAIN_CLASS: &str = "net.minecraft.client.MinecraftApplet";
+pub(super) const ONLINE_FIXES_OPTION: &str = "-Dprismrust.legacy.onlineFixes=true";
 const HOST_ARG: &str = "--internal-minecraft-applet";
+const MAIN_HOST_ARG: &str = "--internal-minecraft-main";
 
 pub(super) fn ensure_host_arch(java_arch: &str, java_bits: Option<u8>) -> Result<()> {
     let java_arch = match java_arch {
@@ -23,13 +26,14 @@ pub(super) fn ensure_host_arch(java_arch: &str, java_bits: Option<u8>) -> Result
     let host_arch = std::env::consts::ARCH;
     ensure!(
         java_arch == host_arch && java_bits.is_none_or(|bits| u32::from(bits) == usize::BITS),
-        "Legacy Minecraft applets need a Java runtime matching the launcher architecture ({host_arch}). The selected Java is {java_arch}."
+        "The legacy Minecraft host needs a Java runtime matching the launcher architecture ({host_arch}). The selected Java is {java_arch}."
     );
     Ok(())
 }
 
 pub(crate) fn run_internal_host(args: &[OsString]) -> Option<Result<()>> {
-    (args.first()?.as_os_str() == HOST_ARG).then(|| {
+    let command = args.first()?.as_os_str();
+    (command == HOST_ARG || command == MAIN_HOST_ARG).then(|| {
         let library = args.get(1).context("Missing Java VM library")?;
         let count: usize = args
             .get(2)
@@ -39,14 +43,19 @@ pub(crate) fn run_internal_host(args: &[OsString]) -> Option<Result<()>> {
         let remaining = &args[3..];
         ensure!(count <= remaining.len(), "Missing Java VM options");
         let (options, applet_args) = remaining.split_at(count);
-        host::run(Path::new(library), options, applet_args)
+        if command == HOST_ARG {
+            host::run(Path::new(library), options, applet_args)
+        } else {
+            host::run_main(Path::new(library), options, applet_args)
+        }
     })
 }
 
 pub(super) fn host_command(
     java: &Path,
     options: Vec<OsString>,
-    applet_args: Vec<String>,
+    args: Vec<String>,
+    applet: bool,
 ) -> Result<(PathBuf, Vec<OsString>)> {
     let library = jvm_library(java, &options)?;
     #[cfg(test)]
@@ -57,13 +66,13 @@ pub(super) fn host_command(
         .map_or_else(std::env::current_exe, Ok)
         .context("Locate the Rust applet host")?;
     let arguments = [
-        HOST_ARG.into(),
+        if applet { HOST_ARG } else { MAIN_HOST_ARG }.into(),
         library.into_os_string(),
         options.len().to_string().into(),
     ]
     .into_iter()
     .chain(options)
-    .chain(applet_args.into_iter().map(OsString::from))
+    .chain(args.into_iter().map(OsString::from))
     .collect();
     Ok((executable, arguments))
 }
@@ -143,6 +152,12 @@ fn invocation_options(options: &[OsString]) -> Result<Vec<String>> {
                     .context("Missing legacy JVM classpath")?;
                 result.push(format!("-Djava.class.path={path}"));
             }
+            flag @ ("--add-opens" | "--add-exports" | "--add-reads" | "--add-modules"
+                | "--limit-modules" | "--module-path" | "--upgrade-module-path" | "--patch-module") => {
+                let value = options.next().and_then(OsStr::to_str)
+                    .with_context(|| format!("Missing value for {flag}"))?;
+                result.push(format!("{flag}={value}"));
+            }
             // These options are interpreted by the java executable, not by JNI_CreateJavaVM.
             "-server" | "-client" | "-XstartOnFirstThread" => {}
             "-d64" if cfg!(target_pointer_width = "64") => {}
@@ -210,7 +225,7 @@ pub(super) fn arguments(
     [
         title.to_owned(),
         session.username.clone(),
-        "-".into(),
+        session.session.clone(),
         width.to_string(),
         height.to_string(),
         settings.window_maximized.to_string(),

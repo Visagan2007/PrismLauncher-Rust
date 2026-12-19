@@ -159,23 +159,29 @@ struct TextureMetadata {
     model: Option<String>,
 }
 
-/// Parses a Mojang session server profile JSON response into skin URL, arm variant, and cape URL.
-pub fn parse_mojang_session_profile(bytes: &[u8]) -> Result<MojangSkinProfile> {
+fn parse_session_textures(bytes: &[u8]) -> Result<(MojangSessionResponse, Option<TexturePayload>)> {
     let resp: MojangSessionResponse =
         serde_json::from_slice(bytes).context("Parse Mojang player profile")?;
     ensure!(!resp.id.trim().is_empty(), "Minecraft profile ID is empty");
 
-    let encoded = resp
+    let Some(encoded) = resp
         .properties
         .iter()
         .find(|prop| prop.name == "textures" && !prop.value.is_empty())
-        .map(|prop| prop.value.as_str())
-        .context("Mojang profile contains no textures property")?;
+        .map(|prop| prop.value.as_str()) else {
+            return Ok((resp, None));
+        };
     let payload_bytes =
         decode_server_icon(encoded).context("Decode Base64 Mojang textures payload")?;
     let payload: TexturePayload =
         serde_json::from_slice(&payload_bytes).context("Parse decoded Mojang textures JSON")?;
+    Ok((resp, Some(payload)))
+}
 
+/// Parses a Mojang session server profile JSON response into skin URL, arm variant, and cape URL.
+pub fn parse_mojang_session_profile(bytes: &[u8]) -> Result<MojangSkinProfile> {
+    let (resp, textures) = parse_session_textures(bytes)?;
+    let payload = textures.context("Mojang profile contains no textures property")?;
     let default_steve = is_default_model_steve(&resp.id);
     let mut model = if default_steve {
         SkinArmModel::Classic
@@ -467,6 +473,47 @@ pub fn lookup_player_skin_with_progress(
         capes_dir,
         progress,
     )
+}
+
+pub(crate) fn legacy_player_texture(username: &str, cape: bool) -> Result<Option<(Vec<u8>, SkinArmModel)>> {
+    ensure!(
+        !username.is_empty() && username.len() <= 24
+            && username.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+        "Invalid legacy Minecraft player name"
+    );
+    let client = http::client_builder(std::time::Duration::from_secs(12))?
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let lookup_url = format!("https://api.minecraftservices.com/minecraft/profile/lookup/name/{username}");
+    let response = client.get(lookup_url).send()?;
+    if matches!(response.status().as_u16(), 204 | 404) {
+        return Ok(None);
+    }
+    let lookup: MojangNameLookup = serde_json::from_slice(
+        &read_limited_bytes(response.error_for_status()?, MAX_PROFILE_BYTES, None)?,
+    )?;
+    ensure!(lookup.id.len() == 32 && lookup.id.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid legacy profile ID");
+    let response = client.get(format!("{MOJANG_SESSION_URL}{}", lookup.id)).send()?.error_for_status()?;
+    let (profile, textures) = parse_session_textures(&read_limited_bytes(response, MAX_PROFILE_BYTES, None)?)?;
+    ensure!(profile.id.eq_ignore_ascii_case(&lookup.id), "Legacy texture profile ID mismatch");
+    let texture = textures.as_ref().and_then(|payload| payload.textures.get(if cape { "CAPE" } else { "SKIN" }));
+    let Some(texture) = texture else { return Ok(None) };
+    let url = Url::parse(&normalize_minecraft_texture_url(&texture.url))?;
+    ensure!(
+        url.scheme() == "https" && url.host_str() == Some("textures.minecraft.net")
+            && url.port_or_known_default() == Some(443) && url.username().is_empty()
+            && url.password().is_none() && url.path().starts_with("/texture/")
+            && url.query().is_none() && url.fragment().is_none(),
+        "Unexpected legacy texture origin"
+    );
+    let limit = if cape { MAX_CAPE_BYTES } else { MAX_SKIN_BYTES };
+    let bytes = read_limited_bytes(client.get(url).send()?.error_for_status()?, limit, None)?;
+    if cape {
+        decode_cape_bytes(&bytes)?;
+    }
+    let model = texture.metadata.as_ref().and_then(|metadata| metadata.model.as_deref())
+        .map_or(SkinArmModel::Classic, SkinArmModel::from_api_str);
+    Ok(Some((bytes, model)))
 }
 
 pub(crate) fn lookup_player_skin_with_clients_and_progress(
@@ -1020,7 +1067,11 @@ mod tests {
             let cape_id = skin.cape_id.context("Advertised cape was not cached")?;
             let path = capes.join(format!("{cape_id}.png"));
             crate::skins::model::load_cape_image(&path)?;
+            let (cape, _) = legacy_player_texture("jeb_", true)?.context("Advertised legacy cape was not returned")?;
+            decode_cape_bytes(&cape)?;
         }
+        let (legacy_skin, _) = legacy_player_texture("jeb_", false)?.context("Legacy skin was not returned")?;
+        decode_skin_bytes(&legacy_skin)?;
         Ok(())
     }
 

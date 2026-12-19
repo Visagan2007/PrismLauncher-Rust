@@ -1,3 +1,4 @@
+use crate::ui::localization::{tr, tr_args};
 use super::*;
 use crate::instances::resource_import::{self, FileSource, ImportKind, ResourceImport};
 use crate::instances::resources::ResourceKind;
@@ -81,11 +82,8 @@ impl Launcher {
         let Some(resource) = form.resource.as_ref() else {
             return false;
         };
-        ui.label(format!(
-            "Choose the instance you would like to import this {} to.",
-            resource.kind.label()
-        ));
-        ui.label(format!("File: {}", resource.filename.to_string_lossy()));
+        ui.label(tr_args("Choose the instance you would like to import this %1 to.", &[&tr(resource.kind.label())]));
+        ui.label(tr_args("File: %1", &[&resource.filename.to_string_lossy()]));
         ui.separator();
         let mut profiles: Vec<_> = self
             .instances
@@ -134,9 +132,9 @@ impl Launcher {
             });
         let (ok, cancel) = dialog_buttons(ui, |ui| {
             (
-                ui.add_enabled(profile.is_some(), egui::Button::new("OK"))
+                ui.add_enabled(profile.is_some(), egui::Button::new(tr("OK")))
                     .clicked(),
-                ui.button("Cancel").clicked(),
+                ui.button(tr("Cancel")).clicked(),
             )
         });
         if cancel {
