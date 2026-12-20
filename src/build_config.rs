@@ -138,10 +138,14 @@ pub mod endpoints {
         if let Some(url) = super::env_non_empty("PRISM_UPDATER_RELEASES_API_URL") {
             return Ok(url);
         }
-        let repo = reqwest::Url::parse(&updater_repo())
-            .context("PRISM_UPDATER_REPO is not a valid URL")?;
+        releases_api_for_repo(&updater_repo())
+    }
+
+    pub(crate) fn releases_api_for_repo(repository: &str) -> anyhow::Result<String> {
+        let repo = reqwest::Url::parse(repository)
+            .context("Updater repository is not a valid URL")?;
         let (owner, name) = github_owner_and_repo(&repo)
-            .context("PRISM_UPDATER_REPO must be a GitHub repository URL")?;
+            .context("Updater repository must be a GitHub repository URL")?;
         Ok(format!("https://api.github.com/repos/{owner}/{name}/releases"))
     }
 

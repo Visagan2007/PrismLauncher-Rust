@@ -18,7 +18,7 @@ use super::state::{CachedResourceTab, EditorTabCaches, RESOURCE_BG_REVALIDATE_AG
 use super::widgets;
 use super::{
     Event, Launcher, MessageBoxIcon, MessageBoxResult, MessageBoxSpec, MessageBoxState,
-    MessageButton, MessageButtonRole, contains_ignore_ascii_case,
+    MessageButton, MessageButtonRole,
     show_embedded_message_modal_with_enabled, trash_display_name,
 };
 use crate::curseforge::CurseForgeClient;
@@ -251,14 +251,14 @@ impl ResourcesPageState {
         kind: ResourceKind,
         visible_cols: &[ResourceColumn],
     ) {
-        let filter_lower = self.search_text.to_ascii_lowercase();
+        let search_text = self.search_text.clone();
         let visible_cols_keys: Vec<&'static str> = visible_cols.iter().map(|col| col.key()).collect();
         let entries_ref = &self.entries;
         let scope_key = Some((folder.to_path_buf(), kind));
         let cache_valid = self.view_cache.as_ref().is_some_and(|vc| {
             vc.scope_key == scope_key
                 && vc.revision == self.active_revision
-                && vc.search_text == filter_lower
+                && vc.search_text == search_text
                 && vc.sort_col == self.sort_col
                 && vc.visible_cols_keys == visible_cols_keys
         });
@@ -270,21 +270,23 @@ impl ResourcesPageState {
             .iter()
             .map(|e| e.internal_id.clone())
             .collect();
-        let searches_pack_format = kind.all_columns().contains(&ResourceColumn::PackFormat);
+        let filter = regex::RegexBuilder::new(&search_text).case_insensitive(true).build().ok();
         let mut visible_indices: Vec<usize> = entries_ref
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
-                filter_lower.is_empty()
-                    || contains_ignore_ascii_case(&entry.name, &filter_lower)
-                    || contains_ignore_ascii_case(&entry.file_name, &filter_lower)
-                    || contains_ignore_ascii_case(entry.effective_version(), &filter_lower)
-                    || (searches_pack_format
-                        && (contains_ignore_ascii_case(&entry.description, &filter_lower)
-                            || contains_ignore_ascii_case(&entry.formatted_pack_format(kind), &filter_lower)))
+                search_text.is_empty() || filter.as_ref().is_some_and(|filter| entry.matches_filter(kind, filter))
             })
             .map(|(idx, _)| idx)
             .collect();
+        if !search_text.is_empty() {
+            let visible_paths: HashSet<&Path> = visible_indices.iter()
+                .map(|&index| entries_ref[index].path.as_path()).collect();
+            self.selected_paths.retain(|path| visible_paths.contains(path.as_path()));
+            if self.last_clicked_path.as_ref().is_some_and(|path| !visible_paths.contains(path.as_path())) {
+                self.last_clicked_path = None;
+            }
+        }
         if let Some((vis_sort_idx, asc)) = self.sort_col
             && let Some(sort_col) = visible_cols.get(vis_sort_idx).copied()
         {
@@ -300,7 +302,7 @@ impl ResourcesPageState {
         self.view_cache = Some(MemoizedResourceView {
             scope_key,
             revision: self.active_revision,
-            search_text: filter_lower,
+            search_text,
             sort_col: self.sort_col,
             visible_cols_keys,
             required_by_map,
@@ -1047,7 +1049,7 @@ impl Launcher {
                         multiselect: true,
                         size: vec2(left_w, table_h),
                         columns: &table_cols,
-                        empty_hint: Some("No items found."),
+                        empty_hint: None,
                         row_count: visible_indices.len(),
                         row_height: Some(row_h),
                     },
@@ -1243,7 +1245,7 @@ impl Launcher {
                                         ui,
                                         cell_rect,
                                         tx_left,
-                                        entry.effective_version(),
+                                        &format_column_value(entry, kind, *col, &required_by_map),
                                         text_color,
                                     );
                                 }
@@ -2895,6 +2897,12 @@ fn dependency_toggles(
 }
 
 fn search_resp_changed(state: &ResourcesPageState, previous_counts: &str) -> bool {
+    let Some(cache) = state.view_cache.as_ref() else {
+        return true;
+    };
+    if cache.search_text != state.search_text {
+        return true;
+    }
     let selected_count = state
         .entries
         .iter()
@@ -2902,15 +2910,7 @@ fn search_resp_changed(state: &ResourcesPageState, previous_counts: &str) -> boo
         .count();
     let total = state.entries.len();
     let enabled = state.entries.iter().filter(|entry| entry.enabled).count();
-    let search_results = if state.search_text.is_empty() {
-        None
-    } else {
-        state
-            .view_cache
-            .as_ref()
-            .filter(|vc| vc.search_text == state.search_text.to_ascii_lowercase())
-            .map(|vc| vc.visible_indices.len())
-    };
+    let search_results = (!state.search_text.is_empty()).then_some(cache.visible_indices.len());
     resource_counts(total, enabled, search_results, selected_count) != previous_counts
 }
 
@@ -2919,6 +2919,8 @@ fn resource_counts(total: usize, enabled: usize, search_results: Option<usize>, 
         super::super::localization::tr_plural("%n items selected", selected as u64)
     } else if let Some(results) = search_results {
         super::super::localization::tr_plural("%n search results", results as u64)
+    } else if total == enabled {
+        super::super::localization::tr_args("%1 installed and enabled", &[&super::super::localization::number(&total.to_string())])
     } else {
         super::super::localization::tr_args("%1 installed, %2 enabled", &[&super::super::localization::number(&total.to_string()), &super::super::localization::number(&enabled.to_string())])
     }
@@ -2943,7 +2945,14 @@ fn format_column_value(
     match col {
         ResourceColumn::Active => String::new(),
         ResourceColumn::Name => entry.name.clone(),
-        ResourceColumn::Version => entry.effective_version().to_owned(),
+        ResourceColumn::Version => {
+            let version = entry.effective_version();
+            if version.is_empty() && !kind.is_mod_like() && entry.meta.is_none() {
+                tr("Unknown").into_owned()
+            } else {
+                version.to_owned()
+            }
+        }
         ResourceColumn::PackFormat => entry.formatted_pack_format(kind),
         ResourceColumn::LastModified => entry.modified.clone(),
         ResourceColumn::Provider => entry
@@ -3328,8 +3337,75 @@ mod tests {
         assert_eq!(resource_counts(9, 6, Some(4), 2), "2 items selected");
         assert_eq!(resource_counts(9, 6, Some(4), 1), "4 search results");
         assert_eq!(resource_counts(9, 6, None, 0), "9 installed, 6 enabled");
-        assert_eq!(resource_counts(6, 6, None, 1), "6 installed, 6 enabled");
-        assert_eq!(resource_counts(0, 0, None, 0), "0 installed, 0 enabled");
+        assert_eq!(resource_counts(6, 6, None, 1), "6 installed and enabled");
+        assert_eq!(resource_counts(0, 0, None, 0), "0 installed and enabled");
+    }
+
+    #[test]
+    fn resource_filter_matches_unicode_metadata_and_clears_hidden_selection() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for (id, name, author, description) in [
+            ("alpha", "Ångström Mod", "Élodie", "Graphics engine"),
+            ("beta", "Beta Mod", "Other author", "Audio engine"),
+        ] {
+            let mut jar = zip::ZipWriter::new(fs::File::create(directory.path().join(format!("{id}.jar")))?);
+            jar.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+            serde_json::to_writer(&mut jar, &serde_json::json!({
+                "schemaVersion": 1, "id": id, "name": name,
+                "version": "1.0.0", "authors": [author], "description": description
+            }))?;
+            jar.finish()?;
+        }
+        let kind = ResourceKind::Mods;
+        let alpha = directory.path().join("alpha.jar");
+        let beta = directory.path().join("beta.jar");
+        let mut state = ResourcesPageState {
+            entries: Arc::new(scan_resources(directory.path(), kind)?),
+            selected_paths: BTreeSet::from([alpha.clone(), beta.clone()]),
+            last_clicked_path: Some(beta),
+            ..Default::default()
+        };
+        state.search_text = "^ångström".into();
+        state.sync_view_cache(directory.path(), kind, kind.all_columns());
+        assert_eq!(state.view_cache.as_ref().unwrap().visible_indices.len(), 1);
+        assert_eq!(state.selected_paths, BTreeSet::from([alpha.clone()]));
+        assert!(state.last_clicked_path.is_none());
+
+        for query in ["^élodie$", "^graphics engine$", "alpha\\.jar$"] {
+            state.search_text = query.into();
+            state.sync_view_cache(directory.path(), kind, kind.all_columns());
+            assert_eq!(state.view_cache.as_ref().unwrap().visible_indices.len(), 1, "{query}");
+            assert_eq!(state.selected_paths, BTreeSet::from([alpha.clone()]));
+        }
+        state.search_text = "[".into();
+        state.sync_view_cache(directory.path(), kind, kind.all_columns());
+        assert!(state.view_cache.as_ref().unwrap().visible_indices.is_empty());
+        assert!(state.selected_paths.is_empty());
+        state.search_text.clear();
+        state.sync_view_cache(directory.path(), kind, kind.all_columns());
+        assert_eq!(state.view_cache.as_ref().unwrap().visible_indices.len(), 2);
+        assert!(state.selected_paths.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn resource_pack_filter_matches_format_and_mapped_versions() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pack = directory.path().join("Pack");
+        fs::create_dir(&pack)?;
+        fs::write(pack.join("pack.mcmeta"), r#"{"pack":{"pack_format":15,"description":"Custom textures"}}"#)?;
+        let kind = ResourceKind::ResourcePacks;
+        let entries = scan_resources(directory.path(), kind)?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            format_column_value(&entries[0], kind, ResourceColumn::Version, &HashMap::new()),
+            "Unknown"
+        );
+        for query in ["^15$", "^1\\.20\\.1$", "^custom textures$"] {
+            let filter = regex::RegexBuilder::new(query).case_insensitive(true).build()?;
+            assert!(entries[0].matches_filter(kind, &filter), "{query}");
+        }
+        Ok(())
     }
 
     #[test]

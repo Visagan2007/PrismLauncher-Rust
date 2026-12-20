@@ -419,13 +419,27 @@ impl Launcher {
             |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let min_sidebar_width = if win11_sidebar { 138.0 } else { 124.0 };
-                let label_inset = if win11_sidebar { 45.0 } else { 38.0 };
-                let page_list_width = EditPage::ALL.into_iter()
-                    .filter(|section| section.should_display(&traits, has_managed))
-                    .map(|section| ui.painter().layout_no_wrap(tr(section.display_name(self.managed_pack.as_ref())).into_owned(), FontId::proportional(12.5), Color32::WHITE).size().x + label_inset)
-                    .fold(min_sidebar_width, f32::max)
-                    .min((ui.available_width() * 0.45).max(min_sidebar_width));
+                let label_inset = if win11_sidebar || cfg!(target_os = "linux") { 45.0 } else { 38.0 };
                 let page_row_height = if win11_sidebar { 38.0 } else { 32.0 };
+                let sidebar_height = (container_height - 8.0).max(356.0);
+                let navigation_font = widgets::page_navigation_font(ui);
+                let visible: Vec<_> = EditPage::ALL.into_iter()
+                    .filter(|section| section.should_display(&traits, has_managed))
+                    .collect();
+                let row_spacing = if win11_sidebar { 1.0 } else { 0.0 };
+                let rows_height = visible.len() as f32 * page_row_height
+                    + visible.len().saturating_sub(1) as f32 * row_spacing;
+                let scroll = &ui.spacing().scroll;
+                let scrollbar_width = if rows_height > sidebar_height {
+                    scroll.bar_width + scroll.bar_inner_margin + scroll.bar_outer_margin
+                } else {
+                    0.0
+                };
+                let content_width = visible.iter()
+                    .map(|section| ui.painter().layout_no_wrap(tr(section.display_name(self.managed_pack.as_ref())).into_owned(), navigation_font.clone(), Color32::WHITE).size().x + label_inset)
+                    .fold(min_sidebar_width, f32::max);
+                let page_list_width = (content_width + scrollbar_width)
+                    .min((ui.available_width() * 0.45).max(min_sidebar_width));
 
                 ui.allocate_ui_with_layout(
                     vec2(page_list_width, container_height),
@@ -453,16 +467,14 @@ impl Launcher {
                         ctx.with_accessibility_parent(pages, || egui::ScrollArea::vertical()
                             .id_salt("editor_sidebar_scroll")
                             .auto_shrink([false, false])
-                            .max_height((container_height - 8.0).max(356.0))
+                            .max_height(sidebar_height)
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = if win11_sidebar { 1.0 } else { 0.0 };
-                                let visible: Vec<_> = EditPage::ALL.into_iter()
-                                    .filter(|section| section.should_display(&traits, has_managed))
-                                    .collect();
+                                ui.spacing_mut().item_spacing.y = row_spacing;
+                                let row_width = (ui.available_width().min(page_list_width - scrollbar_width) - 2.0).max(0.0);
                                 let mut requested = None;
                                 for (index, &section) in visible.iter().enumerate() {
                                     let is_selected = *page == section;
-                                    let (_, rect) = ui.allocate_space(vec2(page_list_width - 2.0, page_row_height));
+                                    let (_, rect) = ui.allocate_space(vec2(row_width, page_row_height));
                                     let id = ui.make_persistent_id(("editor-page", section as usize));
                                     let resp = ui.interact(rect, id, Sense::click());
                                     let label = tr(section.display_name(self.managed_pack.as_ref()));
@@ -572,7 +584,7 @@ impl Launcher {
                                         pos2(pill.left() + if win11_sidebar { 36.0 } else { 34.0 }, pill.center().y),
                                         Align2::LEFT_CENTER,
                                         label,
-                                        FontId::proportional(12.5),
+                                        navigation_font.clone(),
                                         text_color,
                                     );
                                     if resp.has_focus() {
@@ -595,7 +607,7 @@ impl Launcher {
                     },
                 );
 
-                ui.add_space(8.0);
+                ui.add_space(if cfg!(target_os = "linux") { 6.0 } else { 8.0 });
                 let right_width = (ui.available_width() - 6.0).max(240.0);
                 let content_w = right_width;
                 ui.vertical(|ui| {
@@ -614,6 +626,12 @@ impl Launcher {
                         } else {
                             base_title.into()
                         };
+                    #[cfg(target_os = "linux")]
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        widgets::page_heading_label(ui, heading_title.as_ref());
+                    });
+                    #[cfg(not(target_os = "linux"))]
                     widgets::page_heading_label(ui, heading_title.as_ref());
                     ui.add_space(6.0);
 
@@ -1267,7 +1285,7 @@ mod edit_instance_shell_tests {
             let profile = if page == EditPage::ResourcePacks { &modern } else { &fixture };
             let label = page.display_name(launcher.managed_pack.as_ref());
             let expected_heading = if page.resource_kind().is_some() {
-                format!("{label} (0 installed, 0 enabled)")
+                format!("{label} (0 installed and enabled)")
             } else {
                 label.to_string()
             };
@@ -1282,7 +1300,7 @@ mod edit_instance_shell_tests {
             );
             let found = |expected: &str| output.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(text)
-                    if text.pos.x > 140.0 && text.galley.job.text.trim() == expected)
+                    if text.pos.x > 100.0 && text.galley.job.text.trim() == expected)
             });
             assert!(found(&expected_heading), "Missing heading `{expected_heading}` for {page:?}");
             assert!(found(control), "Missing {control} on {page:?}");
@@ -1372,12 +1390,15 @@ mod edit_instance_shell_tests {
         );
         let gap_version_to_modrinth = modrinth_y - version_y;
         let gap_modrinth_to_mods = mods_y - modrinth_y;
+        let windows11 = launcher.active_theme.uses_windows11_controls();
+        let min_pitch = if windows11 { 36.0 } else { 31.0 };
         assert!(
-            gap_version_to_modrinth >= 36.0
+            gap_version_to_modrinth >= min_pitch
                 && (gap_version_to_modrinth - gap_modrinth_to_mods).abs() < 1.0,
             "Sidebar tab pitch compressed after Version: version->modrinth={gap_version_to_modrinth}, modrinth->mods={gap_modrinth_to_mods}"
         );
 
+        let expected_height = if windows11 { 34.0 } else { 32.0 };
         let mut pills: Vec<egui::Rect> = second
             .shapes
             .iter()
@@ -1386,7 +1407,7 @@ mod edit_instance_shell_tests {
                     if rect_shape.rect.left() < 20.0
                         && rect_shape.rect.width() > 90.0
                         && rect_shape.rect.width() < 160.0
-                        && (rect_shape.rect.height() - 34.0).abs() < 2.0 =>
+                        && (rect_shape.rect.height() - expected_height).abs() < 2.0 =>
                 {
                     Some(rect_shape.rect)
                 }
@@ -1397,12 +1418,26 @@ mod edit_instance_shell_tests {
         assert!(pills.len() >= 2, "Expected selected Version and hovered Modrinth pills, got {pills:?}");
         for pair in pills.windows(2) {
             assert!(
-                pair[1].min.y > pair[0].max.y + 1.0,
+                if windows11 { pair[1].min.y > pair[0].max.y + 1.0 } else { pair[1].min.y >= pair[0].max.y - 0.1 },
                 "Sidebar tab pills overlap or touch: {:?} vs {:?}",
                 pair[0],
                 pair[1]
             );
         }
+        let short_screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(779.0, 400.0));
+        let short = ctx.run(egui::RawInput { screen_rect: Some(short_screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, 400.0));
+            });
+        });
+        let (text, clip) = short.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.pos.x < 140.0 && text.galley.job.text.trim() == "Resource Packs" => {
+                Some((text, shape.clip_rect))
+            }
+            _ => None,
+        }).expect("Resource Packs remains visible in the scrolling sidebar");
+        assert!(text.pos.x + text.galley.size().x <= clip.max.x + 1.0,
+            "Resource Packs is clipped by the sidebar scrollbar");
         Ok(())
     }
 
@@ -2446,7 +2481,7 @@ mod edit_instance_shell_tests {
                 ),
                 (
                     EditPage::ResourcePacks,
-                    "Resource Packs (2 installed, 2 enabled)",
+                    "Resource Packs (2 installed and enabled)",
                     "2 installed",
                     &["Name", "Version", "Pack Format", "Last Modified", "Provider"][..],
                 ),

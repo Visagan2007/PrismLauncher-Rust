@@ -1073,8 +1073,13 @@ impl Store {
             if let Ok(instance) = load_instance_profile(id, path, group, true, roots.clone()) {
                 let mut uuid = instance.persisted_uuid();
                 if uuid.is_none() {
-                    // Listing remains usable on a read-only installation.
-                    if self.lock().and_then(|_lock| ensure_instance_uuid(&instance.path)).is_ok() {
+                    // Do not change a linked external profile merely by listing it.
+                    // Listing also remains usable on read-only installations.
+                    if self.lock().and_then(|_lock| {
+                        let metadata = fs::symlink_metadata(&instance.path)?;
+                        ensure!(metadata.is_dir() && plain_copy_entry(&metadata), "Linked instance profile");
+                        ensure_instance_uuid(&instance.path)
+                    }).is_ok() {
                         uuid = instance.persisted_uuid();
                     }
                 }

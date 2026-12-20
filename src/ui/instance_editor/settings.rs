@@ -1192,7 +1192,7 @@ impl Launcher {
                                 width: inner_w,
                                 height: table_h,
                                 headers: &[("Name", col_name), ("Value", col_val)],
-                                empty_hint: Some("No environment variables configured."),
+                                empty_hint: None,
                                 row_count: env_len,
                             },
                             |ui, idx, row_w| {

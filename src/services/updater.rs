@@ -22,7 +22,7 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 type LauncherVersion = Version;
 
-fn parse_version(tag: &str) -> Option<LauncherVersion> {
+pub(crate) fn parse_version(tag: &str) -> Option<LauncherVersion> {
     let tag = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
     let core_end = tag.find(['-', '+']).unwrap_or(tag.len());
     let (core, suffix) = tag.split_at(core_end);
@@ -35,16 +35,13 @@ fn parse_version(tag: &str) -> Option<LauncherVersion> {
 #[derive(Debug, Clone, Deserialize)]
 struct Release {
     tag_name: String,
-    #[serde(rename = "name")]
-    _name: Option<String>,
+    name: Option<String>,
     body: Option<String>,
     html_url: String,
     draft: bool,
     prerelease: bool,
-    #[serde(rename = "published_at")]
-    _published_at: Option<String>,
-    #[serde(rename = "created_at")]
-    _created_at: Option<String>,
+    published_at: Option<String>,
+    created_at: Option<String>,
     assets: Vec<Asset>,
 }
 
@@ -60,6 +57,8 @@ struct Asset {
 pub(crate) struct AvailableUpdate {
     pub tag: String,
     pub version: LauncherVersion,
+    pub(crate) name: String,
+    pub(crate) timestamp: String,
     pub body: String,
     pub releases_url: Url,
     asset: Asset,
@@ -210,8 +209,27 @@ pub(crate) fn choose_version_cancellable(allow_prereleases: bool, cancelled: &At
 fn check_mode(
     allow_prereleases: bool, skipped_tags: &[String], cancelled: &AtomicBool, selection_mode: bool,
 ) -> Result<Option<AvailableUpdate>> {
+    check_endpoint(endpoints::updater_releases_api()?, allow_prereleases, skipped_tags, cancelled, selection_mode)
+}
+
+pub(crate) fn release_catalog(repository: Option<&str>, allow_prereleases: bool, cancelled: &AtomicBool) -> Result<Vec<AvailableUpdate>> {
+    let endpoint = match repository {
+        Some(repository) => endpoints::releases_api_for_repo(repository)?,
+        None => endpoints::updater_releases_api()?,
+    };
+    let Some(mut update) = check_endpoint(endpoint, allow_prereleases, &[], cancelled, true)? else {
+        return Ok(Vec::new());
+    };
+    let mut releases = std::mem::take(&mut update.choices);
+    releases.push(update);
+    releases.sort_by(|left, right| right.version.cmp_precedence(&left.version));
+    Ok(releases)
+}
+
+fn check_endpoint(
+    endpoint: String, allow_prereleases: bool, skipped_tags: &[String], cancelled: &AtomicBool, selection_mode: bool,
+) -> Result<Option<AvailableUpdate>> {
     ensure!(!cancelled.load(Ordering::Relaxed), "Update check cancelled");
-    let endpoint = endpoints::updater_releases_api()?;
     let allow_loopback = cfg!(test)
         || (std::env::var("PRISM_UPDATER_RELEASES_API_URL").is_ok()
             && Url::parse(&endpoint).is_ok_and(|url| loopback_http(&url)));
@@ -331,6 +349,8 @@ fn make_update(release: Release, version: LauncherVersion, os: &str, arch: &str,
         .then(|| release.assets.iter().find(|file| file.name == format!("{}.zsync", asset.name)).cloned())
         .flatten();
     Ok(AvailableUpdate {
+        name: release.name.filter(|name| !name.is_empty()).unwrap_or_else(|| release.tag_name.clone()),
+        timestamp: release.created_at.or(release.published_at).unwrap_or_default(),
         tag: release.tag_name,
         version,
         body: release.body.unwrap_or_default(),
@@ -395,6 +415,10 @@ fn is_download_cancelled(cancel: &AtomicBool, progress: Option<&Arc<TaskProgress
 }
 
 impl AvailableUpdate {
+    pub(crate) fn asset_name(&self) -> &str {
+        &self.asset.name
+    }
+
     pub(crate) fn select_choice(&mut self, index: usize) {
         if index >= self.choices.len() { return; }
         let next = self.choices.remove(index);
@@ -646,6 +670,8 @@ pub(crate) fn test_update() -> AvailableUpdate {
     AvailableUpdate {
         tag: "v99.2.0".into(),
         version: parse_version("v99.2.0").unwrap(),
+        name: "Launcher 99.2.0".into(),
+        timestamp: String::new(),
         body: "A fix for [launcher startup](https://example.com/).".into(),
         releases_url: Url::parse("https://example.com/releases").unwrap(),
         asset: Asset {

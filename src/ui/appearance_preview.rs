@@ -50,6 +50,58 @@ pub(super) fn add_language_fonts(definitions: &mut FontDefinitions) {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) const LINUX_UI_REGULAR: &str = "System UI Regular";
+#[cfg(target_os = "linux")]
+pub(super) const LINUX_UI_BOLD: &str = "System UI Bold";
+
+/// Qt page navigation uses the system sans-serif face on Linux. Register the
+/// matching regular and bold faces while retaining egui's language fallbacks.
+#[cfg(target_os = "linux")]
+pub(super) fn add_linux_page_fonts(definitions: &mut FontDefinitions) {
+    static FONTS: LazyLock<Vec<(&'static str, Arc<FontData>)>> = LazyLock::new(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let families = [
+            fontdb::Family::SansSerif,
+            fontdb::Family::Name("DejaVu Sans"),
+            fontdb::Family::Name("Noto Sans"),
+            fontdb::Family::Name("Liberation Sans"),
+        ];
+        let Some(regular) = db.query(&fontdb::Query {
+            families: &families,
+            ..Default::default()
+        }) else {
+            return Vec::new();
+        };
+        let bold = db.face(regular).and_then(|face| {
+            let family = fontdb::Family::Name(&face.families.first()?.0);
+            db.query(&fontdb::Query {
+                families: &[family],
+                weight: fontdb::Weight::BOLD,
+                ..Default::default()
+            })
+        });
+        [(LINUX_UI_REGULAR, Some(regular)), (LINUX_UI_BOLD, bold)]
+            .into_iter()
+            .filter_map(|(name, id)| {
+                let data = db.with_face_data(id?, |bytes, index| {
+                    let mut data = FontData::from_owned(bytes.to_vec());
+                    data.index = index;
+                    data
+                })?;
+                Some((name, Arc::new(data)))
+            })
+            .collect()
+    });
+    for (name, data) in FONTS.iter() {
+        definitions.font_data.insert((*name).to_owned(), data.clone());
+        let mut family = definitions.families[&FontFamily::Proportional].clone();
+        family.insert(0, (*name).to_owned());
+        definitions.families.insert(FontFamily::Name(Arc::from(*name)), family);
+    }
+}
+
 const LAUNCHER: &str = concat!("Prism Launcher (Rust) version: ", env!("CARGO_PKG_VERSION"));
 static CONSOLE_FONT_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
     let mut names = std::collections::BTreeSet::from(["Monospace".to_owned()]);

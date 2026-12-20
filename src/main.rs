@@ -49,6 +49,17 @@ fn main() -> Result<()> {
     #[cfg(all(windows, not(debug_assertions)))]
     system::windows_console::attach_parent();
 
+    if argv.first().is_some_and(|argument| argument == "--updater") {
+        let options = system::updater_cli::Options::parse(argv.iter().skip(1).cloned())?;
+        if !options.is_select_ui() {
+            let status = options.run()?;
+            if status != 0 {
+                std::process::exit(status);
+            }
+            return Ok(());
+        }
+    }
+
     let mut command = commandline::parse(argv.iter().cloned())?;
     match command.action {
         StartupAction::Help => {
@@ -239,6 +250,7 @@ Usage: {bin} [OPTIONS] [PATH_OR_URL]...
     --alive                  Write live.check after startup
 -I, --import PATH_OR_URL     Import an archive (repeatable)
     --list-versions          List Minecraft versions
+    --updater [OPTIONS]      Run the launcher updater (--updater --help)
 -v, --version                Display launcher version
 -h, --help                   Display help",
         bin = env!("CARGO_BIN_NAME"),
@@ -289,6 +301,9 @@ fn apply_startup(
     }
     if let Some(id) = command.show_instance {
         launcher.show_instance_on_startup(ctx, id);
+    }
+    if let Some(options) = command.update_selection {
+        launcher.trigger_cli_version_picker(ctx, options);
     }
 }
 

@@ -1,477 +1,377 @@
-<a id="top"></a>
-<div align="center">
-
-<img src="assets/docs/banner.svg" alt="Prism Launcher (Rust): a Minecraft instance manager built in pure Rust" width="100%">
-
-<br>
-
-**Prism Launcher (Rust) is an independent Rust implementation of the [Prism Launcher](https://prismlauncher.org/) Minecraft instance manager.**
-
-This project has no affiliation with or endorsement from the upstream Prism Launcher project.
-
-*The goal is 1:1 visual and functional parity with upstream Prism Launcher.*
-
-<br>
-
-<a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-2024%20edition-f74c00?style=for-the-badge&logo=rust&logoColor=white&labelColor=15172b" alt="Rust 2024 edition"></a>
-<a href="https://github.com/emilk/egui"><img src="https://img.shields.io/badge/GUI-egui%200.31-6d5dfc?style=for-the-badge&labelColor=15172b" alt="egui 0.31"></a>
-<img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-0d9488?style=for-the-badge&labelColor=15172b" alt="Windows, macOS and Linux">
-<br>
-<a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-3b82f6?style=for-the-badge&labelColor=15172b" alt="GPLv3 license"></a>
-
-<p><img src="assets/docs/divider.svg" alt="" width="100%"></p>
-
-<p><a href="https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest"><img src="assets/docs/download-button.svg" alt="Download Prism Rust (Latest Release)"></a></p>
-
-<b>
-<a href="#getting-started">Get started</a> &nbsp;•&nbsp;
-<a href="#features">Features</a> &nbsp;•&nbsp;
-<a href="#modpacks">Modpacks</a> &nbsp;•&nbsp;
-<a href="#ui">UI</a> &nbsp;•&nbsp;
-<a href="#cli">CLI</a> &nbsp;•&nbsp;
-<a href="#platforms">Platforms</a> &nbsp;•&nbsp;
-<a href="#architecture">Architecture</a> &nbsp;•&nbsp;
-<a href="#license">License</a>
-</b>
-
-</div>
-
-<br>
-
-## <a id="overview"></a>🌟 Overview
-
-<img align="right" src="assets/app-icon.svg" alt="Prism Launcher (Rust) icon" width="128" height="128">
-
-Built with [`egui`](https://github.com/emilk/egui) and [`eframe`](https://docs.rs/eframe), the Rust launcher follows upstream Prism Launcher’s workflows, layout, and component metadata formats.
-
-<br clear="right">
-
-| 🗂️ Instances | 🧩 Loaders | 📦 Modpacks | 👤 Accounts |
-| :---: | :---: | :---: | :---: |
-| Separate game files and settings for each instance | Vanilla, Fabric, Quilt, NeoForge, Forge & LiteLoader | Modrinth, CurseForge, ATLauncher, FTB & Technic | Microsoft sign-in, offline profiles, and skins |
-
-> [!NOTE]
-> Run Cargo from the repository root. Contributors can use a local `PrismLauncher/` checkout as the C++/Qt reference for parity.
-
-## <a id="getting-started"></a>🚀 Getting Started
-
-### Download
-
-GitHub releases contain standalone executables for Windows, macOS, and Linux on x86-64 and ARM64. Use `chmod +x` before running a downloaded macOS or Linux executable. For releases after v0.6.1, the release workflow also builds Windows installers and portable ZIPs, macOS app ZIPs and disk images, and Linux portable tarballs, Debian packages, AppImages and zsync files. [GitHub Releases](https://github.com/Visagan2007/PrismLauncher-Rust/releases)
-
-### Prerequisites
-
-| | Requirement | Details |
-| :-: | :--- | :--- |
-| 🦀 | **Rust toolchain** | Use stable Rust with `cargo` to build from source. [Install Rust](https://rustup.rs) |
-| ☕ | **Java runtime** | Use the Java version required by your Minecraft instance. The launcher detects installed Java runtimes and can download Mojang runtimes on Windows x86-64. |
-
-### Build and run
-
-```bash
-# Run the launcher in debug mode
-cargo run --locked
-
-# Build an optimized release executable using the locked dependencies
-cargo build --release --locked
-```
-
-The release executable is `target/release/PrismLauncher-Rust` with an `.exe` suffix on Windows. For Linux build dependencies and local bundle scripts, see [Platform Support](#platforms).
-
-### Sign in
-
-Open **Settings → Accounts → Add Microsoft** to sign in through your browser or use the QR code and device code shown in the launcher. Once signed in, use **Manage Skins** to view or change your Minecraft skin. **Add Offline** creates a local profile for offline play.
-
-### Legacy Minecraft applets
-
-The launcher hosts legacy Minecraft applets using the selected Java runtime. Choose an applet-compatible Java runtime that matches the launcher's architecture.
-
-### Optional service credentials
-
-- **CurseForge** requires an approved API key. Enter it under **Settings → Services → API Keys → CurseForge** or set `PRISM_CURSEFORGE_API_KEY` before starting the launcher. Use **Test CurseForge Key** to verify modpack search access. [How to apply for a key](https://support.curseforge.com/support/solutions/articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key)
-- **Imgur** screenshot uploads require your own app’s client ID. Set `PRISM_IMGUR_CLIENT_ID` before starting the launcher.
-- **Microsoft Authentication** supports an optional OAuth client ID override under **Settings → Services → API Keys → Microsoft Authentication** or through `PRISM_MSA_CLIENT_ID`.
-
-## <a id="features"></a>✨ Features
-
-<table>
-<tr>
-<td width="50%" valign="top">
-
-**⚙️ Desktop Launcher**
-
-- **Hardware-Accelerated GUI**: Powered by `egui` and `glow` OpenGL rendering across Windows, macOS, and Linux.
-- **Appearance** supports built-in and custom widget and icon themes, with scalable SVG icons rendered via `resvg` and `tiny-skia`.
-- **Single-Instance IPC**: Forwards archive imports and `--show` / launch intents to an already-running launcher process via `local_peer`.
-- **Launcher Updates** checks for new GitHub releases in the background on each launch when automatic checks are enabled. It can verify the executable’s SHA-256 checksum and restart into the update on supported standalone installations.
-
-</td>
-<td width="50%" valign="top">
-
-**🎮 Comprehensive Instance Management**
-
-- **Full Instance Lifecycle**: Create, launch, kill, edit, rename, group, duplicate, export, create desktop shortcuts, and delete instances.
-- **Categorized Grid View**: Organize instances into custom groups with collapsible accordion headers, custom icons, and live status/crash badges.
-- **Rich Icon Picker**: Grid browser with live search over bundled block/mob icons alongside custom image imports and drag-and-drop support.
-- **Trash Recovery**: Safe instance deletion with an immediate **Undo Last Instance Deletion** restore action.
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-
-**🛠️ 16-Page Edit Instance**
-
-- **Full Dialog Architecture**: Sidebar and page container hosting **Log**, **Version**, **Managed Pack**, **Mods**, **Core Mods**, **Nil Mods**, **Resource Packs**, **Data Packs**, **Texture Packs**, **Shader Packs**, **Notes**, **Worlds**, **Servers**, **Screenshots**, **Settings**, and **Other Logs**.
-- **External Resources & In-App Browser**: Unified Modrinth & CurseForge resource search/download modal, `.index/*.pw.toml` Packwiz metadata, Modrinth dependency lookup, batch hash/version update checker, version switcher, and 6-format mod list exporter.
-- **Minecraft Components (`Version`)**: Reorder, toggle, remove, customize, revert, install mod loaders, add/replace `minecraft.jar` mods, add Java agents, and batch download instance files.
-
-</td>
-<td width="50%" valign="top">
-
-**🌐 Unified Modpack Ecosystem**
-
-- **One-Click Workflows**: Download and install modpacks from **Modrinth**, **CurseForge**, **ATLauncher**, **Feed The Beast**, **FTB Legacy**, and **Technic**.
-- **FTB App Import**: Scan and import locally installed instances from the official FTB App.
-- **Managed Pack Tab**: Switch versions and update Modrinth/CurseForge managed modpacks in-place.
-- Full details in the [compatibility matrix](#modpacks).
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-
-**🗺️ Worlds, Servers & Screenshots**
-
-- **World Manager**: Zip world import, lossless NBT `level.dat` rename/copy, Quick Play `--quickPlaySingleplayer` **Join**, per-world **Data Packs** manager, custom external `Tools` integration, icon reset, Trash deletion, and clipboard seed copy.
-- **Multiplayer Servers (`servers.dat`)**: Binary uncompressed BE NBT editor for server name, address, base64 favicons, `acceptTextures` policy, reordering, **Join**, and async Server List Ping (`SRV` + SLP player counts).
-- **Screenshots & Imgur**: Async `256×256` thumbnail grid sorted newest-first, inline `F2` rename, clipboard image/path copy, Trash deletion, and anonymous Imgur single-image / hidden album upload.
-
-</td>
-<td width="50%" valign="top">
-
-**🪵 Console, Overrides & Diagnostics**
-
-- **Supervised Subprocesses**: Game processes run in supervised process trees with cancellation, custom commands (`Pre-load`, `Pre-launch`, `Wrapper`, `Post-exit`), and `-Ddiscordfix=net.minecraft.client.main.Main` injection for Discord game detection/overlay compatibility.
-- **Real-Time Console & Other Logs**: ANSI color-coded viewer with level filtering, search navigation, and rotated log inspection.
-- **Instance Settings Engine**: 5-subtab `instance.cfg` override editor (**General**, **Java**, **Tweaks**, **Custom Commands**, **Environment Variables**) with immediate/debounced persistence and global settings jump-back.
-- **Paste to mclo.gs**: One-click log sharing with automatic secret/token/path redaction.
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-
-**📖 Rich Description & Markdown Engine**
-
-- **Full In-App Parser**: Custom rich-text engine for rendering modpack and mod descriptions in formatted markdown and HTML.
-- **Rich Media**: Embeds images, video links, tables, collapsible spoilers (`<details>`), code blocks, and blockquotes.
-- **CurseForge Linkouts**: Automatically unwraps nested `/linkout?remoteUrl=...` redirection URLs cleanly.
-- **Async Image Cache**: Non-blocking image retrieval with on-demand decoding and thumbnail resizing.
-
-</td>
-<td width="50%" valign="top">
-
-**👤 Accounts & Skins**
-
-- **Microsoft accounts** support browser and device-code sign-in, saved sessions, and Minecraft profile setup for eligible accounts.
-- **Offline launch** can use a saved offline account or a temporary name-based identity. Instances can select a saved account or use the launcher’s default account.
-- **Demo launches** are available for Minecraft versions that support demo mode.
-
-</td>
-</tr>
-</table>
-
-## <a id="modpacks"></a>📦 Modpack Ecosystem
-
-Download and install modpacks across major providers with built-in verification and in-app browsing.
-
-| Provider | Format | Search & Browse | Client Overrides | In-Place Updates | Blocked Mods Flow |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| **Modrinth** | `.mrpack` | ✅ | ✅ | ✅ | Optional Approvals |
-| **CurseForge** | `.zip` (Flame) | ✅ | ✅ | ✅ | ✅ (Browser Assistant) |
-| **ATLauncher** | Manifest API | ✅ | ✅ | — | ✅ (Folder Watcher) |
-| **FTB** | JSON API | ✅ | ✅ | — | ✅ |
-| **FTB Legacy** | XML CDN | ✅ | ✅ | — | Private Codes |
-| **Technic** | Solder / Zip | ✅ | ✅ | — | MD5 Checked |
-| **Prism / MultiMC** | `.zip` | Export / Import | ✅ | — | Full Backup |
-
-<details>
-<summary><b>What each integration supports</b></summary>
-
-<br>
-
-- **Modrinth (`.mrpack`)**: In-app search, version selection, hash verification, client overrides, and in-place updates.
-- **CurseForge (`manifest.json`)** supports in-place updates, automated override staging, and a browser assistant for blocked third-party mods.
-- **ATLauncher**: Full catalog view, optional mod selection, share-code import, and manual file verification.
-- **Feed The Beast (FTB)**: Modern public FTB API manifest parsing and square artwork rendering.
-- **FTB Legacy**: Support for classic FTB XML CDN modpacks and private pack codes.
-- **Technic**: Solder API integration and standalone zip archives with MD5 integrity validation.
-- **FTB App Import**: Scan and import locally installed instances from the official FTB App.
-
-</details>
-
-The launcher supports CurseForge-format import and export, along with in-place updates for managed CurseForge packs. Windows is the primary test platform. The [parity backlog](docs/prism-upstream-parity-backlog.md) tracks remaining native UI, live-service, and platform verification.
-
-## <a id="ui"></a>🎨 UI Parity
-
-The main window, Settings dialog, New Instance wizard, and 16-page Edit Instance window follow the hierarchy and layout of the upstream Qt Designer forms.
+<h1 align="center">
+  <a name="top"></a><a name="overview"></a>
+  <img src="assets/docs/banner.svg" width="100%" alt="Prism Launcher (Rust) — a Minecraft instance manager built in pure Rust">
+</h1>
 
 <p align="center">
-  <img src="assets/docs/ui-layout.svg" alt="Screenshot of the Prism Launcher (Rust) main window with numbered callouts for the toolbar, account pill, instance grid, Instance Actions panel, and status bar" width="831">
-  <br>
-  <sub>The main window. Callout numbers match the table below.</sub>
+  <strong>Try a new modpack without changing your survival world.</strong><br>
+  Each Minecraft: Java Edition instance has its own game version, mods, saves and settings.
 </p>
 
-### Launcher Layout
+<p align="center">
+  <a href="https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest"><img src="assets/docs/download-button.svg" alt="Download Prism Rust from the latest GitHub release" width="212"></a>
+</p>
 
-| | Element | Details |
-| :-: | :--- | :--- |
-| ① | **Main Toolbar** | Clean toolbar with action icons: Add Instance, Folders, Settings, Help, and Update. The in-window menu bar is toggleable with <kbd>F10</kbd>. |
-| ② | **Right-Aligned Account Pill** | Displays the player's head avatar, username, and dropdown selector. |
-| ③ | **Categorized Instance Grid** | Instance tiles organized into custom groups with collapsible accordion headers and status/crash badges. |
-| ④ | **Instance Actions** | **Launch**, **Kill**, **Edit...**, **Rename**, **Change Icon...**, **Change Group...**, **Folder**, **Export...**, **Copy...**, **Delete**, and **Create Shortcut**. |
-| ⑤ | **Status Bar and News Toolbar** | Status text and runtime summary, plus headlines and links from the Rust project's GitHub releases. |
-| | **Edit Instance Dialog** | 16 upstream pages (`Log`, `Version`, `Managed Pack`, `Mods`, `Core Mods`, `Nil Mods`, `Resource Packs`, `Data Packs`, `Texture Packs`, `Shader Packs`, `Notes`, `Worlds`, `Servers`, `Screenshots`, `Settings`, `Other Logs`) with egui counterparts for the upstream toolbar, tables, info panels, and group boxes. |
-| | **Modal Dialogs** | *New Instance*, *Settings*, *Edit Instance*, *Resource Downloader / Updater*, *Account Manager*, *Export*, and *Shortcuts*. |
+<p align="center">
+  <a href="#download"><strong>Choose a build</strong></a> &nbsp;·&nbsp;
+  <a href="#getting-started">First launch</a> &nbsp;·&nbsp;
+  <a href="#modpacks">Modpacks</a> &nbsp;·&nbsp;
+  <a href="#shortcuts">Shortcuts</a> &nbsp;·&nbsp;
+  <a href="#cli">CLI</a> &nbsp;·&nbsp;
+  <a href="#build-and-run">Build&nbsp;guide</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/docs/launcher-dark.png">
+    <img src="assets/docs/launcher-light.png" width="100%" alt="Prism Launcher (Rust) showing 15 sample instances in Singleplayer, With friends and Workshop. Cedar Vale is selected, with Launch, Edit and Copy on the right.">
+  </picture>
+  <br>
+  <em>Windows preview</em> · <a href="assets/docs/launcher-light.png">Bright</a> / <a href="assets/docs/launcher-dark.png">Dark</a>
+</p>
+
+**Prism Launcher (Rust)** is an independent implementation of [Prism Launcher](https://prismlauncher.org/) built with Rust, `egui` and `eframe`. It aims for 1:1 visual and functional parity with the upstream launcher. This project has no affiliation with or endorsement from the upstream team. [See what has been verified](docs/prism-upstream-parity-backlog.md).
+
+## Download
+
+Choose **x64** (`x86_64`) for Intel or AMD processors and **ARM64** (`aarch64`) for Apple Silicon or other 64-bit Arm devices. These links download files from the [latest release][latest].
+
+| OS | Download | Also available |
+| --- | --- | --- |
+| **Windows** | Installer · [x64][win-x64] / [ARM64][win-arm] | Portable ZIP · [x64][win-portable-x64] / [ARM64][win-portable-arm] |
+| **macOS** | DMG · [Intel][mac-x64] / [Apple Silicon][mac-arm] | App ZIP · [Intel][mac-zip-x64] / [Apple Silicon][mac-zip-arm] |
+| **Linux** | AppImage · [x64][linux-x64] / [ARM64][linux-arm] | Debian · [x64][deb-x64] / [ARM64][deb-arm] |
+
+- **Windows** — Run the installer or extract the entire portable ZIP to a writable folder before opening the launcher.
+- **macOS** — Open the disk image and drag the app to **Applications**, or unzip the app bundle.
+- **Linux** — Make the AppImage executable with `chmod +x` followed by its filename, then open it. The `.deb` package adds a desktop entry on Debian and Ubuntu.
 
 <details>
-<summary><b>Plain-text wireframe</b></summary>
+<summary><strong>Linux portable archives, standalone executables and checksums</strong></summary>
 
-```text
-+-----------------------------------------------------------------------------------------------+
-| [+] Add Instance   [v] Folders ▾   [*] Settings   [?] Help ▾   [^] Update        [Face] Accounts ▾ |
-+-----------------------------------------------------------------------------------------------+
-|                                                                     | INSTANCE ACTIONS        |
-|   +-------------------+   +-------------------+                     | [>] Launch              |
-|   |   [Grass Block]   |   |    [Diamond]      |                     | [X] Kill                |
-|   |   Release 1.21.4  |   |   Fabric 1.21.4   |                     | ----------------------- |
-|   +-------------------+   +-------------------+                     | [*] Edit...             |
-|                                                                     | [T] Rename / Group      |
-|                                                                     | [F] Folder              |
-|                                                                     | [E] Export...           |
-|                                                                     | [C] Copy...             |
-|                                                                     | [D] Delete              |
-|                                                                     | [S] Create Shortcut     |
-+-----------------------------------------------------------------------------------------------+
-| Status: Ready                                                      Release headline | More News |
-+-----------------------------------------------------------------------------------------------+
+The Linux portable archive ([x64][tar-x64] · [ARM64][tar-arm]) keeps launcher data inside the extracted directory. Start it with `./bin/prism-rust` from that directory. An AppImage normally uses your [platform data folder](#platforms). Its `.zsync` file contains update metadata.
+
+[All releases][releases] also list standalone executables named `PrismLauncher-Rust-<os>-<arch>` with an additional `.exe` on Windows. On macOS and Linux, give the downloaded executable permission to run. The release workflow checks Linux builds against a glibc 2.39 baseline. On Ubuntu 24.04 with X11, install `libxkbcommon-x11-0` for keyboard input.
+
+To check a download, compare its SHA-256 digest with the entry for that exact filename in [SHA256SUMS.txt][checksums] from the same release. For example, in PowerShell on Windows x64, run the following from your download directory.
+
+```powershell
+Get-FileHash .\PrismLauncher-Rust-windows-x86_64-setup.exe -Algorithm SHA256
 ```
 
 </details>
 
-## <a id="shortcuts"></a>⌨️ Keyboard Shortcuts
+## <a name="getting-started"></a><img src="assets/icons/grass.svg" width="26" alt=""> First launch
 
-| Shortcut | Description |
-| :--- | :--- |
-| <kbd>Enter</kbd> | Launch Selected Instance |
-| <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>N</kbd> | Open New Instance Dialog |
-| <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>I</kbd> | Edit Selected Instance |
-| <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>G</kbd> | Change Instance Group |
-| <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>D</kbd> | Copy / Duplicate Selected Instance |
-| <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>K</kbd> | Kill Running Instance |
-| <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>F</kbd> | Find in Log / Other Logs |
-| <kbd>F2</kbd> | Rename Selected Instance or Screenshot |
-| <kbd>F5</kbd> | Refresh Instances or Worlds |
-| <kbd>Delete</kbd> | Delete Selected Instance, Resource, World, Screenshot, or Env Var |
-| <kbd>F10</kbd> | Toggle Menu Bar visibility (Windows & Linux) |
-| <kbd>Escape</kbd> | Close active modal dialog or cancel inline edit |
+**Moving from another launcher?** On a fresh start in the default data folder, Prism Rust can offer to copy an existing Prism Launcher, PolyMC or MultiMC profile. Review the source and destination before copying instances, settings, compatible accounts and downloaded game files. To bring over just one pack, use [Import](#modpacks).
 
-## <a id="cli"></a>💻 Command-Line Interface
+1. **Set up Java.** In **Prism Launcher Quick Setup**, choose your language and memory settings. Enable **Auto-detect Java version** and, where available, **Auto-download Mojang Java**. Then choose your appearance.
+2. **Choose an account.** Select **Add Microsoft account** and follow the browser or device-code prompts. For a local profile, choose **Add Offline account**. You can also finish setup and add an account later under **Settings → Accounts**.
+3. **Create an instance.** Open **Add Instance → Custom**, choose a Minecraft version and enter a name such as **Cedar Vale**. Leave **Mod Loader** on **None** for vanilla, or select a compatible version of Fabric, Quilt, Forge, NeoForge or LiteLoader. Click **OK**.
+4. **Play.** Select the **Cedar Vale** tile and click **Launch**. The first launch downloads the required game files. Open **Edit → Minecraft Log** to follow startup.
 
-The executable includes CLI options for automation, direct instance launching, single-instance IPC, archive imports, and headless version queries:
+<details>
+<summary><strong>Choose Java manually, switch accounts or change a skin</strong></summary>
 
-```text
-Usage: PrismLauncher-Rust [OPTIONS] [PATH_OR_URL]...
+- **Java** — Open **Settings → Java → General** to select an executable and use **Test Settings**. To install a runtime, go to **Java → Installations → Download**, choose a provider and version, then click **Install**. Availability depends on the OS, processor and Java version. Legacy applets need an applet-compatible runtime matching the launcher's architecture.
+- **Accounts** — Use **Settings → Accounts → Add Microsoft** or **Add Offline**. For Microsoft sign-in, you can scan the QR code or enter the device code in a browser. Switch saved profiles from the **Accounts** menu and choose **Manage Skins** to change your Minecraft skin.
+- **Launch modes** — Open the arrow next to **Launch** for **Launch Offline** or, on supported game versions, **Launch Demo**.
+
+</details>
+
+## <a name="features"></a><a name="ui"></a><img src="assets/icons/diamond.svg" width="26" alt=""> Inside an instance
+
+### Try a mod on a copy
+
+1. Close the game, select **Cedar Vale** and choose **Copy**. Name the new instance **Cedar Vale Test**.
+2. Select **Copy saves** and **Copy files** for an independent copy. With hard links or symbolic links, editing a shared file can also change the original. If you use links, check **Keep saves separate**.
+3. Select the **test copy**. If it needs a mod loader, open **Edit → Version → Install Loader**. Then open **Mods → Download Mods** and choose a compatible mod.
+4. Launch the test copy. If the game fails to start, open **Minecraft Log** in its editor and search for the mod name. Your original instance is still available in the grid.
+
+### Find the right page
+
+| In **Edit** | What you can do |
+| --- | --- |
+| <img src="assets/icon-themes/pe_colored/scalable/star.svg" width="18" alt=""> **Version** | Change Minecraft or loader versions, customize components and download the instance files. |
+| <img src="assets/icon-themes/pe_colored/scalable/loadermods.svg" width="18" alt=""> **Mods** | Browse Modrinth or CurseForge, review dependencies, check for updates and export a mod list. |
+| <img src="assets/icon-themes/pe_colored/scalable/worlds.svg" width="18" alt=""> **Worlds** | Import a zipped save, copy a seed, manage a world's data packs or use **Join** with Quick Play. |
+| <img src="assets/icon-themes/pe_colored/scalable/server.svg" width="18" alt=""> **Servers** | Edit the server list, check player counts and join a server. |
+| <img src="assets/icon-themes/pe_colored/scalable/screenshots.svg" width="18" alt=""> **Screenshots** | Preview, rename and copy images or upload them to Imgur with a configured client ID. |
+| <img src="assets/icon-themes/pe_colored/scalable/instance-settings.svg" width="18" alt=""> **Settings** | Override Java, memory, launch commands and environment variables for this instance. |
+
+<a name="shortcuts"></a>
+
+<details>
+<summary><strong>More editor pages, library controls and keyboard shortcuts</strong></summary>
+
+The editor chooses from 16 page types based on the instance. For example, old versions can show **Texture Packs** in place of **Resource Packs**. Other pages include **Shader Packs**, **Data Packs**, **Core Mods**, **Nilmods**, **Notes**, **Minecraft Log**, **Other Logs** and the [managed pack page](#modpacks).
+
+Use **Change Group** to organize the grid, **Folder** to browse the selected instance, or **Create Shortcut** to launch it from your desktop. To recover the last deleted instance, open **Edit → Undo Last Instance Deletion** in the main menu.
+
+Use <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd> on macOS for the shared shortcuts.
+
+| Keys | Action |
+| --- | --- |
+| <kbd>Ctrl</kbd> + <kbd>N</kbd> / <kbd>O</kbd> / <kbd>I</kbd> | Create an instance, launch the selection or edit it. |
+| <kbd>Ctrl</kbd> + <kbd>D</kbd> / <kbd>G</kbd> | Copy the selection or change its group. |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd> | Launch offline. |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>O</kbd> | Launch in demo mode where supported. |
+| <kbd>Ctrl</kbd> + <kbd>K</kbd> | Stop the running instance. |
+| <kbd>Ctrl</kbd> + <kbd>1</kbd> … <kbd>9</kbd> | Select a saved account by position. |
+| <kbd>F2</kbd> / <kbd>F5</kbd> | Rename the selection or refresh the grid. |
+| <kbd>Enter</kbd> | Follow the focused tile's double-click setting, which can launch or edit. |
+| <kbd>Delete</kbd> / <kbd>Backspace</kbd> | Delete the selected instance. |
+| <kbd>Ctrl</kbd> + <kbd>Z</kbd> | Undo the last instance deletion on Windows and Linux. |
+| <kbd>F10</kbd> | Toggle the menu bar on Windows and Linux. |
+| <kbd>Ctrl</kbd> + <kbd>F</kbd> | Search a log. Use <kbd>F3</kbd> for the next match or <kbd>Shift</kbd> + <kbd>F3</kbd> for the previous one. |
+
+</details>
+
+## <a name="modpacks"></a><img src="assets/icons/magitech.svg" width="26" alt=""> Modpacks
+
+Open **Add Instance** and choose a provider in the sidebar. Search for a pack, pick the version you want and click **OK**. If you already have an archive, choose **Import → Browse** or paste a direct download URL. Import accepts supported `.mrpack` and `.zip` files, including Prism and MultiMC exports.
+
+| Source | How it works |
+| :---: | --- |
+| <img src="assets/icons/modrinth.svg" alt="" width="22"><br>**Modrinth** | Install a catalog version or import a `.mrpack`. Review optional files and update managed packs in place. |
+| <img src="assets/icons/flame.svg" alt="" width="22"><br>**CurseForge** | Browse packs or import a ZIP with a `manifest.json`. Managed packs support in-place updates. Some files require a browser download. |
+| <img src="assets/icon-themes/multimc/scalable/atlauncher.svg" alt="" width="22"><br>**ATLauncher** | Choose optional mods during installation or use a pack share code. |
+| <img src="assets/icons/ftb_logo.svg" alt="" width="22"><br>**FTB** | Browse the current catalog, use **FTB Legacy** for older packs and private codes, or use **FTB App Import** for a local installation. |
+| <img src="assets/icon-themes/multimc/scalable/technic.svg" alt="" width="22"><br>**Technic** | Install packs backed by Solder or a standalone pack ZIP. |
+
+**Update a managed pack.** Select the instance, choose **Edit** and open its **Modrinth** or **CurseForge** page. Pick a version and click **Update Pack**. Review **Keep existing saves** before choosing **Apply Update**. For a local archive, use **Update From File**. Some packs also offer **Update From URL**.
+
+**Share your setup.** Open the arrow next to **Export** and choose **Prism Launcher (zip)**, **Modrinth (mrpack)** or **CurseForge (zip)**. Review the file selection before sharing, especially worlds, screenshots and configuration files.
+
+<details>
+<summary><strong>Missing CurseForge files, API keys and Imgur uploads</strong></summary>
+
+If a mod author restricts third-party downloads, open the provided browser link and download the requested file. Return to the installer and choose **Select Files** or **Add Download Folder** so it can find the download.
+
+For custom service credentials, open **Settings → Services → API Keys** or set the environment variable before starting the launcher.
+
+- **CurseForge** uses the configured API key. If your build needs a key, enter an approved one or set `PRISM_CURSEFORGE_API_KEY`. Use **Test CurseForge Key** to check access.
+- **Microsoft Authentication** accepts a custom OAuth client ID in Settings or through `PRISM_MSA_CLIENT_ID`.
+- **Imgur** uploads require an application client ID. Set `PRISM_IMGUR_CLIENT_ID` if the build does not supply one.
+
+</details>
+
+## <a name="platforms"></a><img src="assets/icon-themes/pe_colored/scalable/viewfolder.svg" width="26" alt=""> Data folders and updates
+
+The launcher stores settings, accounts and instances under its data folder. Use **Folder** on a selected instance to open that instance's files.
+
+- **Windows** — `%APPDATA%\PrismRust`
+- **macOS** — `~/Library/Application Support/PrismRust`
+- **Linux** — `$XDG_DATA_HOME/PrismRust` or `~/.local/share/PrismRust`
+
+To try a separate library, start the launcher with `--dir "./PrismTest"`. An explicit `--dir` takes priority over `PRISM_RUST_DIR`, portable storage and the platform default.
+
+<details>
+<summary><strong>Keep data next to the executable</strong></summary>
+
+On Windows and Linux, create a `UserData` directory beside the standalone executable, or add an empty `portable.txt` to use the executable's directory itself. If both exist, `UserData` wins. For a Linux package with a `bin` folder, put the marker at the package root. For an AppImage, put it beside the AppImage.
+
+Windows portable ZIPs and Linux portable tarballs already include `portable.txt`. Extract them to a writable location you intend to keep. If the platform data path is unavailable, the launcher falls back to `PrismRust` in the working directory.
+
+</details>
+
+Use **Update** on the toolbar to check for a new launcher release. Supported installations select the matching package and verify the release checksum. Update system-managed Linux packages through your package manager. For a locally built macOS app, rebuild the bundle from the new source.
+
+## <a name="cli"></a><img src="assets/icon-themes/pe_colored/scalable/custom-commands.svg" width="26" alt=""> Command line
+
+Replace `PrismLauncher-Rust` with the path to your executable. For a local Windows release build, use `.\target\release\PrismLauncher-Rust.exe` in PowerShell. The installed Linux command is `prism-rust`.
+
+```sh
+# Open the editor for the sample instance
+PrismLauncher-Rust --show "Cedar Vale"
+
+# Launch the instance, join a server or open a world
+PrismLauncher-Rust --launch "Cedar Vale"
+PrismLauncher-Rust --launch "Cedar Vale" --server play.example.com
+PrismLauncher-Rust --launch "Cedar Vale" --world "My World"
+
+# Queue two local archives for import
+PrismLauncher-Rust --import "pack.mrpack" --import "backup.zip"
 ```
 
-| Flag | Alias / Arg | Description | Example |
-| :--- | :--- | :--- | :--- |
-| `-d`, `--dir`, `--data-dir` | `<DIRECTORY>` | Use a custom launcher data & instances directory. | `PrismLauncher-Rust --dir D:\MinecraftData` |
-| `-l`, `--launch` | `<INSTANCE_ID>` | Launch the specified instance directly. | `PrismLauncher-Rust --launch "1.21.4-Vanilla"` |
-| `-s`, `--server` | `<ADDRESS>` | Join a server address after launching an instance. | `PrismLauncher-Rust -l MyInst -s play.example.com` |
-| `-w`, `--world` | `<WORLD>` | Open a world on launch where Quick Play is supported. | `PrismLauncher-Rust -l MyInst -w Survival` |
-| `-a`, `--profile` | `<PLAYER>` | Select a saved account by player name. | `PrismLauncher-Rust -l MyInst -a Steve` |
-| `-o`, `--offline` | `<PLAYER>` | Request an offline launch for that player name. | `PrismLauncher-Rust -l MyInst -o Steve` |
-| `--show` | `<INSTANCE_ID>` | Open the Edit Instance dialog for an instance. | `PrismLauncher-Rust --show MyInst` |
-| `--show-window` | — | Raise/show the main launcher window. | `PrismLauncher-Rust --show-window` |
-| `-I`, `--import` | `<PATH_OR_URL>` | Queue a modpack/archive path or URL for import (repeatable; positional args also supported). | `PrismLauncher-Rust -I pack.mrpack` |
-| `--alive` | — | Write a `live.check` marker after startup. | `PrismLauncher-Rust --alive` |
-| `--list-versions` | — | Query Mojang's manifest and print available versions to stdout. | `PrismLauncher-Rust --list-versions` |
-| `-v`, `-V`, `--version` | — | Display version information and exit. | `PrismLauncher-Rust --version` |
-| `-h`, `--help` | — | Display help information and exit. | `PrismLauncher-Rust --help` |
+Use the instance's folder ID, UUID or exact unique display name. Replace the server address and world **save folder name** with your own. World launch requires a Minecraft version with Quick Play.
 
-## <a id="platforms"></a>🖥️ Platform Support
+<details>
+<summary><strong>Launcher flags and aliases</strong></summary>
 
-| | 🪟 Windows | 🍎 macOS | 🐧 Linux |
-| :--- | :--- | :--- | :--- |
-| **Default data directory** | `%APPDATA%\PrismRust` | `~/Library/Application Support/PrismRust` | `$XDG_DATA_HOME/PrismRust` (or `~/.local/share/PrismRust`) |
+```text
+PrismLauncher-Rust [OPTIONS] [PATH_OR_URL]...
+```
 
-Use `--dir <directory>` or set `PRISM_RUST_DIR` to choose where the launcher stores instances, accounts, and settings. On Windows and Linux, place a `UserData/` directory next to a standalone executable to keep that data portable, or place an empty `portable.txt` there to use the executable’s directory. Packages with a `bin/` directory can place either at the package root. If the platform data directory is unavailable, the launcher uses `PrismRust/` under the working directory.
+| Option | Use |
+| --- | --- |
+| `-d`, `--dir`, `--data-dir` | Choose the launcher data directory. |
+| `-l`, `--launch` | Launch an instance by ID, UUID or name. |
+| `-s`, `--server` | Join a server on launch. Takes priority over `--world`. |
+| `-w`, `--world` | Open a singleplayer save on launch. |
+| `-a`, `--profile` | Select a saved account by player name. |
+| `-o`, `--offline` | Launch offline with the supplied player name. |
+| `--show`, `--show-window` | Open an instance editor or show the main window, respectively. |
+| `-I`, `--import` | Queue a local archive or URL. You can also pass paths and URLs as positional arguments. |
+| `--alive` | Write a `live.check` marker after startup. |
+| `--list-versions` | Fetch and print the Minecraft version list. |
+| `-v`, `-V`, `--version` | Print the launcher version. |
+| `-h`, `--help` | Print command-line help. |
 
-### 🪟 Windows
+`--server`, `--world`, `--profile` and `--offline` require `--launch`. A launcher already running with the same data directory can receive launch, editor and import requests.
 
-- **Clean Window Subsystem**: Release builds compile with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` to prevent opening a redundant console window.
-- **Desktop Shortcuts**: Creates native Windows `.lnk` shortcuts with the selected instance icon and launch options.
-- **Automated Bundle**: Package a standalone release distribution with executable, legal notices, and assets:
+</details>
 
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File .\scripts\bundle-windows.ps1
-  ```
+### Launcher updater
 
-### 🍎 macOS
+> [!IMPORTANT]
+> The updater CLI is in the development source and is absent from [v0.7.2][v072]. Check your build with `--help`. Put `--updater` first. **Running it alone can install an update.** Use `--list` or `--check-only` to inspect releases without changing launcher data.
 
-- **Native Cocoa Menus**: Integrates directly with the Apple menu bar (`muda`), keeping the canvas clutter-free.
-- **Retina & Apple Silicon**: Native binaries for ARM64 and Intel x86-64 with high-DPI scaling.
-- Use the bundle script to package a local `.app`. To update it, rebuild the bundle from the new release’s source.
+```sh
+PrismLauncher-Rust --updater --help
+PrismLauncher-Rust --updater --list
+PrismLauncher-Rust --updater --check-only
+```
 
-  ```bash
-  bash ./scripts/bundle-macos.sh
-  ```
+For `--check-only`, exit code `0` means no update, `100` means an update is available and `1` means an error occurred.
 
-### 🐧 Linux
+<details>
+<summary><strong>Pick a release, install a specific version or include prereleases</strong></summary>
 
-- **Display Protocols**: Native support for both **Wayland** and **X11** sessions via `eframe`/`glow`.
-- **Desktop Integration**: Creates FreeDesktop `.desktop` shortcuts and integrates Trash support via Freedesktop standards.
+Close the launcher before installing. Use `--updater --select-ui` to open the release picker. For a scripted installation, select a version from `--list` and replace `0.7.2` in this example. Specifying the installed version can reinstall it.
 
-The current release workflow targets glibc 2.39 on x86-64 and ARM64. The published v0.5.3 x86-64 binary requires glibc 2.43. On Ubuntu 24.04, X11 sessions need `libxkbcommon-x11-0` for keyboard input. [v0.5.3 release](https://github.com/Visagan2007/PrismLauncher-Rust/releases/tag/v0.5.3)
+```sh
+PrismLauncher-Rust --updater --install-version 0.7.2 --no-restart
+```
 
-On Ubuntu, install the system packages used by the release workflow before building from source.
+The updater verifies the matching artifact's checksum. Use `--pre-release` to include prereleases, `--allow-downgrade` to permit an older version and `--no-restart` to leave the launcher closed. Updater mode has its own options, including `--dir` for a custom data folder.
+
+</details>
+
+## Build and run
+
+Install [stable Rust with Cargo](https://rustup.rs/) and your platform's native build tools. Use the repository root, where [Cargo.toml](Cargo.toml), [Cargo.lock](Cargo.lock) and the [patched dependencies](vendor/) live. The upstream C++/Qt checkout is optional for comparison.
+
+- **Windows** — For MSVC builds, install the C++ build tools and Windows SDK. The resource build looks for `rc.exe` or `llvm-rc`.
+- **macOS** — Install the Xcode Command Line Tools.
+- **Linux** — The launcher supports X11 and Wayland. On Ubuntu, install the packages below before running Cargo.
+
+<details>
+<summary><strong>Ubuntu build dependencies</strong></summary>
 
 ```bash
+sudo apt-get update
 sudo apt-get install binutils pkg-config libx11-dev libxi-dev libxcursor-dev \
   libxrandr-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev
 ```
 
-For a native installation from a locally built executable, stage the application, desktop entry, MIME metadata, icons, man page, and notices with the installation script. An empty final argument installs directly in the selected prefix. Use a staging directory when building distro packages.
+The [release workflow](.github/workflows/release.yml) also uses `strace` for Linux startup checks. The [Nix flake](flake.nix) supports x86-64 and ARM64 Linux with `nix build .#prism-launcher-rust`.
+
+</details>
+
+```sh
+git clone https://github.com/Visagan2007/PrismLauncher-Rust.git
+cd PrismLauncher-Rust
+cargo run --locked
+```
+
+For an optimized executable, run `cargo build --release --locked`. Cargo writes `target/release/PrismLauncher-Rust`, with an extra `.exe` on Windows. To start a separate test library from source, run `cargo run --locked -- --dir "./PrismTest"`.
+
+<details>
+<summary><strong>Bundle for Windows or macOS</strong></summary>
+
+**Windows** — Package the executable, assets and notices in `target/release/bundle/windows/`.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\bundle-windows.ps1
+```
+
+**macOS** — Create a local `Prism Launcher (Rust).app` under `target/release/bundle/macos/`.
+
+```bash
+bash ./scripts/bundle-macos.sh
+```
+
+</details>
+
+<details>
+<summary><strong>Stage and test Linux packages</strong></summary>
+
+After building the release executable, stage the desktop entry, icons, MIME metadata, man page and notices in `./staged`. The version command uses Python 3.11 or later.
 
 ```bash
 version=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])")
 sh scripts/install-linux.sh target/release/PrismLauncher-Rust "$version" /usr ./staged
 ```
 
-The portable tarball contains a `bin/prism-rust` executable and an empty `portable.txt`, so its data stays inside the extracted directory. AppImages use the usual Linux data directory, with optional portable data next to the AppImage. Debian packages register the launcher with standard desktop and MIME databases.
-
-To build and smoke-test the distributable packages on a native Ubuntu 24.04 host, install `appstream`, `desktop-file-utils`, `shared-mime-info`, `zsync`, and `squashfs-tools`, then run:
+To create and smoke-test distributable packages, continue in the same shell on a native Ubuntu 24.04 host.
 
 ```bash
+sudo apt-get install appstream desktop-file-utils shared-mime-info zsync squashfs-tools
 bash scripts/package-linux.sh target/release/PrismLauncher-Rust "$version" dist "$(uname -m)"
 bash scripts/smoke-linux-package.sh dist "$version" "$(uname -m)"
 ```
 
-The Nix flake defines packages for x86-64 and ARM64 Linux. Use `nix build .#prism-launcher-rust` from a checkout containing the packaging files.
+</details>
 
-## <a id="architecture"></a>🏗️ Architecture
+## <a name="quality"></a><img src="assets/icons/gear.svg" width="26" alt=""> Troubleshooting and contributing
 
-The Rust codebase is organized into modular domain packages with strict separation between IO/protocol codecs and `egui` presentation layers.
+**Which log do I need?** For a game crash, select the instance and open **Edit → Minecraft Log** or **Other Logs**. For launcher problems, use **Help → View Log** or **Folders → Launcher Logs**. Review personal information before using **Upload** to share a log through a service such as mclo.gs.
 
-```mermaid
-flowchart TD
-    subgraph UI ["🎨 UI Layer · egui / eframe"]
-        MainWin["ui/mod.rs<br/>Main Shell & Menus"]
-        InstanceEd["ui/instance_editor/*<br/>16-Page Edit Instance Dialog"]
-        ModBrowsers["ui/*_browser.rs<br/>Resource & Modpack Browsers"]
-        RichText["ui/rich_text/*<br/>Markdown & HTML Renderer"]
-    end
+When [reporting a bug][issues], include the launcher version, OS, processor architecture, installation type and steps to reproduce it. For game issues, include the Minecraft, Java and loader versions. For a visual difference, add a screenshot with the theme and display scale.
 
-    subgraph Core ["⚙️ Core Domain Engines"]
-        InstanceStore["instances/*<br/>Store, Components, Overrides, Resources & servers.dat"]
-        MinecraftLaunch["minecraft/*<br/>Launch, Libraries, SLP Ping & Discord Flag"]
-        WorldsModule["worlds/*<br/>level.dat NBT, World Ops & Backup"]
-    end
+### Run the checks
 
-    subgraph APIs ["🌐 Platform & Service Clients"]
-        PlatformAPIs["platform/*<br/>Modrinth, CurseForge, ATL, FTB & Technic"]
-        Services["services/*<br/>Metadata, News, Sharing & Release Updates"]
-    end
-
-    subgraph Runtime ["☕ Runtime, Java & System"]
-        JavaRuntime["java/*<br/>Detection, Versions & Managed JRE"]
-        ForgeEngine["forge/*<br/>ForgeWrapper, Legacy FML & Tweakers"]
-        SystemLayer["system/*<br/>CLI, Microsoft Auth, IPC & Update Installation"]
-    end
-
-    MainWin --> InstanceStore
-    MainWin --> MinecraftLaunch
-    MainWin --> InstanceEd
-    InstanceEd --> InstanceStore
-    InstanceEd --> ModBrowsers
-    InstanceEd --> WorldsModule
-    InstanceEd --> Services
-    ModBrowsers --> PlatformAPIs
-    MinecraftLaunch --> JavaRuntime
-    MinecraftLaunch --> ForgeEngine
-    SystemLayer --> MainWin
-
-    classDef ui fill:#7c3aed26,stroke:#a78bfa,stroke-width:1.5px
-    classDef core fill:#f74c0026,stroke:#fb923c,stroke-width:1.5px
-    classDef api fill:#0ea5e926,stroke:#38bdf8,stroke-width:1.5px
-    classDef rt fill:#10b98126,stroke:#34d399,stroke-width:1.5px
-    class MainWin,InstanceEd,ModBrowsers,RichText ui
-    class InstanceStore,MinecraftLaunch,WorldsModule core
-    class PlatformAPIs,Services api
-    class JavaRuntime,ForgeEngine,SystemLayer rt
-```
-
-### Source Structure
-
-| Directory | Responsibilities |
-| :--- | :--- |
-| [`src/`](src/) | Launcher entry point and shared build configuration. |
-| [`src/forge/`](src/forge/) | ForgeWrapper bootstrap, legacy FML staging, and LaunchWrapper tweaker assembly. |
-| [`src/instances/`](src/instances/) | Instance storage, settings overrides, components, resources, `servers.dat`, and modpack import and export. |
-| [`src/java/`](src/java/) | Java detection, version parsing, and Mojang runtime downloads. |
-| [`src/minecraft/`](src/minecraft/) | Game files, launch commands, process supervision, legacy launching, and server pings. |
-| [`src/platform/`](src/platform/) | Mod and modpack provider clients. |
-| [`src/services/`](src/services/) | Prism metadata, news, log and screenshot sharing, and update downloads. |
-| [`src/skins/`](src/skins/) | Minecraft profiles, skin imports, previews, and requests. |
-| [`src/system/`](src/system/) | CLI, Microsoft authentication, account storage, HTTP, single-instance IPC, shortcuts, and update installation. |
-| [`src/ui/`](src/ui/) | `egui` views, dialogs, themes, and the Markdown and HTML renderer. |
-| [`src/worlds/`](src/worlds/) | World NBT parsing, import, copy, rename, backup, and Trash integration. |
-
-### Built With
-
-| Crate | Role |
-| :--- | :--- |
-| [`egui`](https://github.com/emilk/egui) / [`eframe`](https://docs.rs/eframe) | GUI framework and native window shell |
-| `resvg` + `tiny-skia` | Vector SVG icon & artwork rendering at native DPI scaling |
-| `image` + `flate2` + `zip` | Raster image decoding, thumbnail generation, GZip NBT, and archive IO |
-| `reqwest` + `tokio` + `hickory-resolver` | Blocking/async HTTP clients and Minecraft DNS `SRV` record resolution |
-| `serde` + `serde_json` + `roxmltree` | JSON manifest/config serialization and XML parsing |
-| `trash` + `rfd` + `shlex` | Native file dialogs, Trash recovery, and command splitting |
-| `muda` (macOS) / `windows` (Windows) | Native platform menus and Windows COM/Shell integration |
-
-## <a id="quality"></a>🧪 Verification & Quality
-
-```bash
-# Type-check the launcher and its tests
+```sh
 cargo check --all-targets --locked
-
-# Run the default test suite
 cargo test --locked
-
-# Run ignored tests, including live-network and fixture tests
-cargo test --locked -- --ignored
 ```
 
-## <a id="license"></a>📜 License, Assets & Attribution
+Some ignored tests need live services, local fixtures or specific platform packages. Inspect their prerequisites before running `cargo test --locked -- --ignored`.
 
-- **Launcher code** is licensed under [GNU GPL v3.0 only](LICENSE). The [upstream notices](UPSTREAM-NOTICES.md) credit Prism Launcher, PolyMC, MultiMC, and other contributors whose material is included.
-- **Corresponding source** for each [GitHub Release](https://github.com/Visagan2007/PrismLauncher-Rust/releases) is linked in its release notes, together with the build configuration for that release.
-- **Launcher and About artwork** adapts the [Prism Launcher instance icon](https://github.com/PrismLauncher/PrismLauncher/blob/15125f168cb414384e540d6f6370f4868579145a/launcher/resources/multimc/scalable/instances/prismlauncher.svg) by adding a scaled Rust gear. The Prism artwork and this adaptation are distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). See the [artwork credits](UPSTREAM-NOTICES.md#launcher-artwork) for the Rust logo credit.
-- **Bundled icon themes and instance artwork** include resources from upstream Prism Launcher. The `flat` and `flat_white` SVGs and the instance PNGs under `assets/icons/multimc/` come from the Qt resource lists at commit `15125f168cb414384e540d6f6370f4868579145a`. See the [upstream notices](UPSTREAM-NOTICES.md) for theme credits.
+### <a name="architecture"></a>Where to make a change
 
-> [!IMPORTANT]
-> *Minecraft* is a trademark of Mojang Synergies AB / Microsoft Corporation. Prism Launcher (Rust) is an independent open-source project and is not affiliated with, endorsed by, or associated with Mojang Studios or Microsoft.
+The Rust 2024 app starts in [`src/main.rs`](src/main.rs). For parity work, compare the affected workflow with a local upstream `PrismLauncher/` checkout. The [parity audit](docs/prism-upstream-parity-backlog.md) and [instance editor notes](docs/edit-instance-parity.md) document the scope of verification. Windows is the primary test platform. Native macOS, Linux and live-service coverage varies by feature.
 
-<div align="center">
+| Area | Start here |
+| --- | --- |
+| Windows, menus and dialogs | [`ui/`](src/ui/) contains the `egui` shell, themes, browser views and [instance editor](src/ui/instance_editor.rs). |
+| Instances and saves | [`instances/`](src/instances/) handles components, resources and pack formats. [`worlds/`](src/worlds/) reads world data and manages saves. |
+| Game startup | [`minecraft/`](src/minecraft/) prepares files and supervises the game. [`java/`](src/java/) handles runtimes and [`forge/`](src/forge/) handles Forge startup. |
+| Online features | [`platform/`](src/platform/) contains catalog clients, [`services/`](src/services/) handles metadata, sharing and updates, and [`skins/`](src/skins/) manages skins. |
+| Desktop integration | [`system/`](src/system/) handles arguments, accounts, process communication, shortcuts and update installation. |
 
-<br>
+## <a name="license"></a>License and credits
 
-<img src="assets/docs/divider.svg" alt="" width="100%">
+- **Launcher code** is distributed under [GNU GPL v3.0 only](LICENSE). Each [release][releases] links its corresponding source and build workflow.
+- **Launcher artwork** adapts the Prism Launcher Contributors' instance icon by adding the Rust gear. The adaptation is distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). See [artwork credits](UPSTREAM-NOTICES.md#launcher-artwork) for the original artwork and the Rust Foundation logo credit.
+- **Bundled themes and instance icons** include artwork from Prism Launcher. The [upstream notices](UPSTREAM-NOTICES.md) credit the Prism Launcher, PolyMC and MultiMC contributors and other authors.
 
-<br>
+Minecraft is a trademark of Mojang Synergies AB / Microsoft Corporation. This independent project is unaffiliated with Mojang Studios and Microsoft and has no endorsement from either company.
 
-<a href="#top">↑ Back to top</a>
+<p align="center">
+  <img src="assets/docs/divider.svg" alt="" width="100%">
+  <a href="#top">Back to top ↑</a> &nbsp;·&nbsp;
+  <a href="https://github.com/Visagan2007/PrismLauncher-Rust/releases">Release history</a> &nbsp;·&nbsp;
+  <a href="https://github.com/Visagan2007/PrismLauncher-Rust/issues">Report an issue</a>
+</p>
 
-</div>
+[latest]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest
+[releases]: https://github.com/Visagan2007/PrismLauncher-Rust/releases
+[v072]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/tag/v0.7.2
+[issues]: https://github.com/Visagan2007/PrismLauncher-Rust/issues
+[checksums]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/SHA256SUMS.txt
+[win-x64]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-windows-x86_64-setup.exe
+[win-arm]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-windows-aarch64-setup.exe
+[win-portable-x64]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-windows-x86_64-portable.zip
+[win-portable-arm]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-windows-aarch64-portable.zip
+[mac-x64]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-macos-x86_64-bundle.dmg
+[mac-arm]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-macos-aarch64-bundle.dmg
+[mac-zip-x64]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-macos-x86_64-bundle.zip
+[mac-zip-arm]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-macos-aarch64-bundle.zip
+[linux-x64]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-linux-x86_64.AppImage
+[linux-arm]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-linux-aarch64.AppImage
+[deb-x64]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-linux-x86_64.deb
+[deb-arm]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-linux-aarch64.deb
+[tar-x64]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-linux-x86_64-portable.tar.gz
+[tar-arm]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-linux-aarch64-portable.tar.gz

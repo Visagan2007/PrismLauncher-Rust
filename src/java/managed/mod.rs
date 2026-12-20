@@ -1085,22 +1085,26 @@ mod tests {
     fn launch_reuses_the_published_runtime_without_searching_system_java() -> Result<()> {
         let root = tempfile::tempdir()?;
         let cancelled = AtomicBool::new(false);
-        let directory = root.path().join("java-runtime-delta/bin");
-        fs::create_dir_all(&directory)?;
-        fs::write(directory.join("java.exe"), FIXTURE)?;
-        fs::write(directory.join("javaw.exe"), FIXTURE)?;
-        let other = root.path().join(".prism-java-unpublished/bin");
-        fs::create_dir_all(&other)?;
-        fs::write(
-            other.join("java.exe"),
-            b"Do not probe the staging directory",
-        )?;
+        let runtime = root.path().join("java-runtime-delta");
+        let java = runtime.join(RuntimeSystem::current().java_path());
+        fs::create_dir_all(java.parent().unwrap())?;
+        fs::write(&java, FIXTURE)?;
+        let expected = if cfg!(windows) {
+            let javaw = runtime.join("bin/javaw.exe");
+            fs::write(&javaw, FIXTURE)?;
+            javaw
+        } else {
+            java
+        };
+        let unpublished = root.path().join(".prism-java-unpublished").join(RuntimeSystem::current().java_path());
+        fs::create_dir_all(unpublished.parent().unwrap())?;
+        fs::write(unpublished, b"Do not probe the staging directory")?;
 
         for component in [Some("java-runtime-delta"), None] {
             let runtime =
                 find_installed_runtime(root.path(), component, &cancelled, None, probe_fixture)?
                     .context("Expected the installed runtime")?;
-            assert_eq!(runtime.path, directory.join("javaw.exe"));
+            assert_eq!(runtime.path, expected);
         }
         assert!(find_installed_runtime(root.path(), Some("java-runtime-delta"), &cancelled, None, |_| {
             anyhow::bail!("Fixture runtime has a different architecture")
@@ -1348,8 +1352,9 @@ mod tests {
             "files": {
                 "bin": { "type": "directory" },
                 "lib": { "type": "directory" },
-                "bin/java.exe": {
+                (RuntimeSystem::current().java_path()): {
                     "type": "file",
+                    "executable": true,
                     "downloads": {
                         "raw": {
                             "url": format!("{base}/v1/objects/{java_sha}/java.exe"),
@@ -1388,7 +1393,7 @@ mod tests {
             "runtimes": [{
                 "name": "java-runtime-delta",
                 "vendor": "mojang",
-                "runtimeOS": "windows-x64",
+                "runtimeOS": platform_name().expect("supported native runtime"),
                 "downloadType": "manifest",
                 "packageType": "jre",
                 "version": { "name": "21.0.7", "major": 21 },
@@ -1589,9 +1594,11 @@ mod tests {
 
         assert_eq!(
             runtime.path.canonicalize()?,
-            install_root
-                .path()
-                .join("java-runtime-delta/bin/javaw.exe")
+            install_root.path().join("java-runtime-delta").join(if cfg!(windows) {
+                "bin/javaw.exe"
+            } else {
+                RuntimeSystem::current().java_path()
+            })
                 .canonicalize()?
         );
         assert_eq!(

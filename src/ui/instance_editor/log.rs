@@ -700,14 +700,7 @@ impl Launcher {
         let active_match = log_view.search.active().cloned();
 
         render_log_view_frame(ui, width, log_h, base_bg, border, |ui, inner_h| {
-            if !has_log_lines {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(tr("Launch an instance to see its console output here."))
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                });
-            } else {
+            if has_log_lines {
                 log_view.show(
                     ui,
                     ("editor_log_view_scroll", &instance.id),

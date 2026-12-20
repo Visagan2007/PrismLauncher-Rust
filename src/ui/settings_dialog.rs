@@ -94,8 +94,10 @@ impl Launcher {
                     ui.disable();
                 }
                 ui.spacing_mut().item_spacing.x = 6.0;
+                let navigation_font = widgets::page_navigation_font(ui);
+                let label_inset = if cfg!(target_os = "linux") { 41.0 } else { 39.0 };
                 let page_list_width = ["General", "Language", "Appearance", "Minecraft", "Java", "Accounts", "Services", "Tools", "Proxy"]
-                    .iter().map(|label| ui.painter().layout_no_wrap(tr(label).into_owned(), FontId::proportional(12.5), Color32::WHITE).size().x + 39.0)
+                    .iter().map(|label| ui.painter().layout_no_wrap(tr(label).into_owned(), navigation_font.clone(), Color32::WHITE).size().x + label_inset)
                     .fold(118.0_f32, f32::max).min((ui.available_width() * 0.45).max(118.0));
                 const PAGE_ROW_HEIGHT: f32 = 32.0;
                 egui::Frame::new()
@@ -160,7 +162,7 @@ impl Launcher {
                                         pos2(rect.left() + 32.0, rect.center().y),
                                         Align2::LEFT_CENTER,
                                         label,
-                                        FontId::proportional(12.5),
+                                        navigation_font.clone(),
                                         text_color,
                                     );
                                     accessibility::selectable(&resp, egui::accesskit::Role::Tab, label, is_selected);
@@ -1297,7 +1299,7 @@ impl Launcher {
                             width: inner_w,
                             height: table_h,
                             headers: &[("Name", col_name), ("Value", col_val)],
-                            empty_hint: Some("No environment variables configured."),
+                            empty_hint: None,
                             row_count: env_len,
                         },
                         |ui, idx, row_w| {
@@ -2293,7 +2295,7 @@ impl Launcher {
                     width: table_w,
                     height: 128.0,
                     headers: &[("Name", col_name), ("Command", col_cmd), ("", col_browse)],
-                    empty_hint: Some("No world tools configured."),
+                    empty_hint: None,
                     row_count: tool_len,
                 },
                 |ui, idx, row_w| {

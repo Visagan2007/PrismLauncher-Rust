@@ -572,7 +572,7 @@ impl Launcher {
                         multiselect: true,
                         size: vec2(left_w, table_h),
                         columns: &cols,
-                        empty_hint: Some("No worlds found."),
+                        empty_hint: None,
                         row_count: sorted_indices.len(),
                         row_height: Some(row_h),
                     },

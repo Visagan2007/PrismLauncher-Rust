@@ -739,6 +739,8 @@ impl Launcher {
         appearance_preview::add_language_fonts(&mut defs);
         #[cfg(windows)]
         add_windows_ui_fonts(&mut defs);
+        #[cfg(target_os = "linux")]
+        appearance_preview::add_linux_page_fonts(&mut defs);
         appearance_preview::add_console_font(&mut defs, console_font);
         ctx.data_mut(|data| data.insert_temp(id, console_font.to_owned()));
         ctx.set_fonts(defs);

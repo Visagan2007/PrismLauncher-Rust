@@ -9872,18 +9872,18 @@ fn active_progress_blocks_background_shortcuts_across_edit_tabs_and_skins() -> R
     let add_env_pos = find_label_recursive(&out, "Add")?;
     let out = click_at(&mut launcher, add_env_pos);
     assert!(
-        !collect_all_texts(&out)
+        collect_all_texts(&out)
             .iter()
-            .any(|(t, _)| t == "No environment variables configured."),
+            .any(|(t, _)| t == "ENV_VAR"),
         "Expected an env var row after clicking Add"
     );
     let _progress = launcher.begin_active_progress(&ctx, "Working", "Busy...");
     let _ = run_shell(&mut launcher, vec![]);
     let after_del = press_key(&mut launcher, egui::Key::Delete, egui::Modifiers::NONE);
     assert!(
-        !collect_all_texts(&after_del)
+        collect_all_texts(&after_del)
             .iter()
-            .any(|(t, _)| t == "No environment variables configured."),
+            .any(|(t, _)| t == "ENV_VAR"),
         "Delete on disabled Settings tab must not remove env var"
     );
 

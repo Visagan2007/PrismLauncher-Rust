@@ -25,6 +25,7 @@ pub(crate) struct CommandLine {
     pub(crate) show_instance: Option<String>,
     pub(crate) alive: bool,
     pub(crate) imports: Vec<OsString>,
+    pub(crate) update_selection: Option<super::updater_cli::Options>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -192,7 +193,7 @@ fn text_value(value: Option<OsString>, option: ValueOption) -> Result<Option<Str
         .transpose()
 }
 
-fn attached_value(argument: &OsStr, start: usize) -> OsString {
+pub(super) fn attached_value(argument: &OsStr, start: usize) -> OsString {
     let encoded = argument.as_encoded_bytes();
     assert!(encoded[..start].is_ascii());
     // SAFETY: This is a suffix of an OsStr from this Rust version and target,
@@ -216,6 +217,17 @@ fn option_value(
 /// Parses arguments after the executable name without resolving paths or URLs.
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CommandLine> {
     let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|argument| argument == "--updater") {
+        args.next();
+        let options = super::updater_cli::Options::parse(args)?;
+        anyhow::ensure!(options.is_select_ui(), "Headless updater commands cannot be forwarded to a running launcher");
+        return Ok(CommandLine {
+            data_dir: options.data_dir.clone(),
+            update_selection: Some(options),
+            show_window: true,
+            ..CommandLine::default()
+        });
+    }
     if args.peek().is_some_and(|argument| argument == "--open-archive") {
         args.next();
         let import = args.next().filter(|value| !value.is_empty())
@@ -298,6 +310,17 @@ mod tests {
     #[test]
     fn default_opens_launcher() {
         assert_eq!(parse_args([]).unwrap(), CommandLine::default());
+    }
+
+    #[test]
+    fn only_explicit_updater_picker_can_enter_gui_startup() -> Result<()> {
+        let command = parse_args(["--updater", "--select-ui", "--dir", "fixture", "--pre-release", "--allow-downgrade"])?;
+        assert!(command.show_window);
+        assert_eq!(command.data_dir, Some(PathBuf::from("fixture")));
+        assert!(command.update_selection.unwrap().is_select_ui());
+        assert!(parse_args(["--updater", "--check-only"]).is_err());
+        assert!(parse_args(["--updater", "--list"]).is_err());
+        Ok(())
     }
 
     #[test]

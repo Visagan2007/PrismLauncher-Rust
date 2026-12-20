@@ -133,7 +133,7 @@ struct Arguments {
     working_dir: OsString,
 }
 
-pub(crate) fn start(root: &Path, argv: Vec<OsString>) -> Result<StartPeer> {
+fn open_peer_lock(root: &Path) -> Result<(File, PathBuf)> {
     fs::create_dir_all(root).context("Create local peer data directory")?;
     let root = root
         .canonicalize()
@@ -159,6 +159,21 @@ pub(crate) fn start(root: &Path, argv: Vec<OsString>) -> Result<StartPeer> {
         lock.metadata()?.is_file(),
         "Local peer lock is not a regular file"
     );
+    Ok((lock, endpoint_path))
+}
+
+/// An updater must never forward its arguments to a running launcher.
+pub(crate) fn lock_for_update(root: &Path) -> Result<File> {
+    let (lock, _) = open_peer_lock(root)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => anyhow::bail!("Close the launcher using this data directory before installing an update"),
+        Err(TryLockError::Error(error)) => Err(error).context("Lock launcher data directory for update"),
+    }
+}
+
+pub(crate) fn start(root: &Path, argv: Vec<OsString>) -> Result<StartPeer> {
+    let (lock, endpoint_path) = open_peer_lock(root)?;
 
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
@@ -696,6 +711,21 @@ mod tests {
             fs::create_dir(root.path().join(entry))?;
             assert!(start(root.path(), Vec::new()).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn updater_lock_is_exclusive_and_does_not_publish_an_endpoint() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let lock = lock_for_update(root.path())?;
+        assert!(lock_for_update(root.path()).is_err());
+        assert!(!root.path().join(ENDPOINT).exists());
+        drop(lock);
+        let peer = primary(root.path())?;
+        assert!(lock_for_update(root.path()).is_err());
+        assert!(root.path().join(ENDPOINT).exists());
+        drop(peer);
+        assert!(lock_for_update(root.path()).is_ok());
         Ok(())
     }
 

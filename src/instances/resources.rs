@@ -345,6 +345,38 @@ pub enum ResourcePackFormat {
 }
 
 impl ResourceEntry {
+    pub(crate) fn matches_filter(&self, kind: ResourceKind, filter: &regex::Regex) -> bool {
+        if filter.is_match(&self.name)
+            || filter.is_match(&self.file_name)
+            || filter.is_match(self.effective_version())
+        {
+            return true;
+        }
+        if kind.is_mod_like() {
+            return filter.is_match(&self.description)
+                || self.authors.iter().any(|author| filter.is_match(author));
+        }
+        if !kind.all_columns().contains(&ResourceColumn::PackFormat) {
+            return false;
+        }
+        if filter.is_match(&self.description) || filter.is_match(&self.formatted_pack_format(kind)) {
+            return true;
+        }
+        let Some((min, max)) = self.pack_format_sort_key() else {
+            return false;
+        };
+        [min, max].into_iter().any(|version| {
+            let id = if version.1 == 0 {
+                version.0.to_string()
+            } else {
+                format!("{}.{}", version.0, version.1)
+            };
+            filter.is_match(&id) || pack_format_bounds(kind, version).is_some_and(|(first, last)| {
+                filter.is_match(first) || filter.is_match(last)
+            })
+        })
+    }
+
     pub fn effective_homepage(&self) -> String {
         if !self.homepage.is_empty() {
             return self.homepage.clone();

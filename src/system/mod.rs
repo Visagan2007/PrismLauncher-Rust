@@ -28,6 +28,7 @@ pub mod progress;
 pub mod shortcut;
 pub(crate) mod task_batch;
 pub(crate) mod self_update;
+pub(crate) mod updater_cli;
 mod package_update;
 #[cfg(any(target_os = "macos", test))]
 mod bundle_update;

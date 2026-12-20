@@ -127,7 +127,7 @@ impl Launcher {
     }
 
     fn start_update_check(&mut self, ctx: &Context, manual: bool) {
-        self.start_update_check_mode(ctx, manual, false);
+        self.start_update_check_mode(ctx, manual, false, None);
     }
 
     pub(super) fn trigger_version_picker(&mut self, ctx: &Context) {
@@ -135,11 +135,22 @@ impl Launcher {
             self.warn_update_game_running();
         } else if self.updater.can_check() {
             self.updater.deferred = None;
-            self.start_update_check_mode(ctx, true, true);
+            self.start_update_check_mode(ctx, true, true, None);
         }
     }
 
-    fn start_update_check_mode(&mut self, ctx: &Context, manual: bool, choose_version: bool) {
+    pub(crate) fn trigger_cli_version_picker(&mut self, ctx: &Context, options: crate::system::updater_cli::Options) {
+        if self.any_launch_active() {
+            self.warn_update_game_running();
+        } else if self.updater.can_check() {
+            self.updater.deferred = None;
+            self.start_update_check_mode(ctx, true, true, Some(options));
+        } else {
+            self.flash = "An update check or installation is already running.".into();
+        }
+    }
+
+    fn start_update_check_mode(&mut self, ctx: &Context, manual: bool, choose_version: bool, selection: Option<crate::system::updater_cli::Options>) {
         self.updater.check = Some(manual);
         self.updater.checked_this_run = true;
         let cancel = if manual {
@@ -161,7 +172,9 @@ impl Launcher {
             .name("launcher-update-check".into())
             .spawn(move || {
                 let result = run_guarded(|| {
-                    if choose_version {
+                    if let Some(options) = selection {
+                        options.picker(&cancel)
+                    } else if choose_version {
                         updater::choose_version_cancellable(allow_prereleases, &cancel)
                     } else if manual {
                         updater::check_cancellable(allow_prereleases, &skipped, &cancel)

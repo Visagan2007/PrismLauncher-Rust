@@ -303,11 +303,35 @@ pub(super) fn add_windows_ui_fonts(defs: &mut egui::FontDefinitions) -> bool {
 }
 
 pub(super) fn ui_bold_font(ui: &Ui, size: f32) -> FontId {
+    #[cfg(target_os = "linux")]
+    {
+        let family = egui::FontFamily::Name(Arc::from(super::appearance_preview::LINUX_UI_BOLD));
+        if ui.fonts(|fonts| fonts.families().contains(&family)) {
+            return FontId::new(size, family);
+        }
+    }
     let bold_family = egui::FontFamily::Name(Arc::from(WINDOWS_UI_BOLD));
     if ui.fonts(|fonts| fonts.families().contains(&bold_family)) {
         FontId::new(size, bold_family)
     } else {
         FontId::proportional(size)
+    }
+}
+
+pub(super) fn page_navigation_font(ui: &Ui) -> FontId {
+    #[cfg(target_os = "linux")]
+    {
+        let family = egui::FontFamily::Name(Arc::from(super::appearance_preview::LINUX_UI_REGULAR));
+        const SIZE: f32 = 12.0;
+        if ui.fonts(|fonts| fonts.families().contains(&family)) {
+            return FontId::new(SIZE, family);
+        }
+        return FontId::proportional(SIZE);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ui;
+        FontId::proportional(12.5)
     }
 }
 
