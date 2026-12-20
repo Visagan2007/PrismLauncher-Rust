@@ -50,6 +50,7 @@ icu_locale = "2.1"
 icu_decimal = "2.1"
 icu_datetime = "2.1"
 md4 = "0.10"
+mio = { version = "1.2", default-features = false, features = ["net", "os-poll"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }

@@ -3590,6 +3590,7 @@ dependencies = [
  "lzma-rust2",
  "md-5",
  "md4",
+ "mio",
  "muda",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

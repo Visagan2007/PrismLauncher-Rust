@@ -79,9 +79,9 @@ impl Control {
 pub(crate) struct LocalPeer {
     _lock: File,
     endpoint_path: PathBuf,
-    addr: Option<SocketAddr>,
     control: Arc<Control>,
     inbox: Receiver<PeerRequest>,
+    shutdown: Option<mio::Waker>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -109,8 +109,8 @@ impl Drop for LocalPeer {
     fn drop(&mut self) {
         self.control.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            if let Some(addr) = self.addr {
-                let _ = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT);
+            if let Some(shutdown) = &self.shutdown {
+                let _ = shutdown.wake();
             }
             let _ = worker.join();
         }
@@ -185,6 +185,16 @@ pub(crate) fn start(root: &Path, argv: Vec<OsString>) -> Result<StartPeer> {
 fn become_primary(lock: File, endpoint_path: PathBuf) -> Result<LocalPeer> {
     let listener =
         TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).context("Bind local peer")?;
+    listener
+        .set_nonblocking(true)
+        .context("Set local peer listener nonblocking")?;
+    let mut listener = mio::net::TcpListener::from_std(listener);
+    let mut poll = mio::Poll::new().context("Create local peer poller")?;
+    poll.registry()
+        .register(&mut listener, mio::Token(0), mio::Interest::READABLE)
+        .context("Register local peer listener")?;
+    let shutdown = mio::Waker::new(poll.registry(), mio::Token(1))
+        .context("Create local peer shutdown signal")?;
     let mut secret = [0; 32];
     secret[..16].copy_from_slice(Uuid::new_v4().as_bytes());
     secret[16..].copy_from_slice(Uuid::new_v4().as_bytes());
@@ -200,7 +210,7 @@ fn become_primary(lock: File, endpoint_path: PathBuf) -> Result<LocalPeer> {
     let worker_control = control.clone();
     let worker = thread::Builder::new()
         .name("prism-local-peer".to_owned())
-        .spawn(move || accept(&listener, &secret, &outbox, &worker_control));
+        .spawn(move || accept(&listener, &mut poll, &secret, &outbox, &worker_control));
     let worker = match worker {
         Ok(worker) => worker,
         Err(error) => {
@@ -211,9 +221,9 @@ fn become_primary(lock: File, endpoint_path: PathBuf) -> Result<LocalPeer> {
     Ok(LocalPeer {
         _lock: lock,
         endpoint_path,
-        addr: Some(local_addr),
         control,
         inbox,
+        shutdown: Some(shutdown),
         worker: Some(worker),
     })
 }
@@ -391,11 +401,13 @@ fn send(socket: &mut DeadlineSocket, argv: Vec<OsString>) -> Result<i32> {
 }
 
 fn accept(
-    listener: &TcpListener,
+    listener: &mio::net::TcpListener,
+    poll: &mut mio::Poll,
     secret: &[u8; 32],
     outbox: &SyncSender<PeerRequest>,
     control: &Control,
 ) {
+    let mut events = mio::Events::with_capacity(2);
     while !control.stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((socket, address)) => {
@@ -403,10 +415,19 @@ fn accept(
                     break;
                 }
                 if address.ip().is_loopback() {
-                    let _ = handle(socket, secret, outbox, control);
+                    let _ = handle(socket.into(), secret, outbox, control);
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // Wait for a real client or the local shutdown signal. A bounded
+                // timeout also lets shutdown finish if waking the poller fails.
+                if let Err(error) = poll.poll(&mut events, Some(Duration::from_secs(1)))
+                    && error.kind() != io::ErrorKind::Interrupted
+                {
+                    break;
+                }
+            }
             Err(_) => break,
         }
     }
@@ -686,9 +707,9 @@ mod tests {
         let peer = LocalPeer {
             _lock: tempfile::tempfile()?,
             endpoint_path: directory.path().join(ENDPOINT),
-            addr: None,
             control: Arc::new(Control::default()),
             inbox,
+            shutdown: None,
             worker: None,
         };
         assert!(

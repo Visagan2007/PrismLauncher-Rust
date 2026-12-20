@@ -131,7 +131,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev
+          sudo apt-get install -y binutils pkg-config strace libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev
       - name: Build locked release
         shell: bash
         run: |
@@ -255,13 +255,30 @@ jobs:
             echo "The Linux executable requires glibc $glibc. The release baseline is 2.39." >&2
             exit 1
           fi
-          data_dir=$(mktemp -d)/launcher-data
-          trap 'rmdir "$(dirname "$data_dir")"' EXIT
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          data_dir="$scratch/launcher-data"
           version=$("./$executable" --dir "$data_dir" --version)
           test "$(awk 'NR == 1 {print $NF}' <<< "$version")" = "$PACKAGE_VERSION"
           help=$("./$executable" --dir "$data_dir" --help)
           grep -q '^Usage:' <<< "$help"
           test ! -e "$data_dir"
+          mkdir "$scratch/home"
+          status=0
+          env -i HOME="$scratch/home" PATH=/usr/bin:/bin LANG=C.UTF-8 TERM=dumb \
+            timeout 30s strace -f -qq -e trace=bind,listen,connect,sendto,sendmsg \
+            -o "$scratch/network.trace" "$PWD/$executable" \
+            >"$scratch/startup.log" 2>&1 || status=$?
+          if [[ "$status" != 0 && "$status" != 1 ]]; then
+            cat "$scratch/startup.log" >&2
+            exit 1
+          fi
+          grep -Eq 'listen\(.*\) += 0' "$scratch/network.trace"
+          test ! -e "$scratch/home/.local/share/PrismRust/.prism-rust-local-peer.json"
+          if grep -E '(connect|sendto|sendmsg)\(.*sa_family=AF_INET6?' "$scratch/network.trace"; then
+            echo 'Headless launcher startup attempted an IP connection.' >&2
+            exit 1
+          fi
       - name: Package and verify Linux desktop distributions
         if: runner.os == 'Linux' && (inputs.verify_only || env.TAG != 'v0.6.1')
         shell: bash
