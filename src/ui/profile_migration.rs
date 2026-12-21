@@ -58,6 +58,11 @@ impl Candidate {
 }
 
 fn discover(destination: &Path, search_roots: &[PathBuf]) -> Vec<Candidate> {
+    // Automatic migration can only publish into an empty profile. Once the
+    // launcher has its own data, don't prompt about an unavailable migration.
+    if populated(destination) {
+        return Vec::new();
+    }
     let mut seen = HashSet::new();
     let destination = destination
         .canonicalize()
@@ -127,21 +132,12 @@ pub(crate) fn offer(destination: &Path) -> Result<Option<Candidate>> {
         search.push(PathBuf::from(home).join("Library/Application Support"));
     }
     for candidate in discover(destination, &search) {
-        let existing = populated(destination);
-        let description = if existing {
-            format!(
-                "Existing {} data was found at {}. This launcher already contains data. Would you like a reminder the next time you start the launcher?",
-                candidate.name,
-                candidate.root.display()
-            )
-        } else {
-            format!(
-                "Existing {} data was found at {}. Copy the launcher profile, instances, compatible accounts, settings and downloaded game files into {}?",
-                candidate.name,
-                candidate.root.display(),
-                destination.display()
-            )
-        };
+        let description = format!(
+            "Existing {} data was found at {}. Copy the launcher profile, instances, compatible accounts, settings and downloaded game files into {}?",
+            candidate.name,
+            candidate.root.display(),
+            destination.display()
+        );
         let yes = rfd::MessageDialog::new()
             .set_title("Migrate launcher data")
             .set_level(rfd::MessageLevel::Info)
@@ -149,15 +145,10 @@ pub(crate) fn offer(destination: &Path) -> Result<Option<Candidate>> {
             .set_buttons(rfd::MessageButtons::YesNo)
             .show()
             == rfd::MessageDialogResult::Yes;
-        if yes && !existing {
+        if yes {
             return Ok(Some(candidate));
         }
-        if !yes {
-            ini::write_atomic(&candidate.marker(destination), b"Migration declined\n")?;
-        }
-        if existing {
-            break;
-        }
+        ini::write_atomic(&candidate.marker(destination), b"Migration declined\n")?;
     }
     Ok(None)
 }
@@ -1097,6 +1088,34 @@ mod tests {
         assert_eq!(fs::read(target.join("accounts-old.json"))?, old);
         assert_eq!(fs::read(source.join("accounts.json"))?, old);
         assert!(!target.join("accounts.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn existing_profiles_do_not_offer_repeated_migration_reminders() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (candidate, target, _) = source_profile(temp.path())?;
+        let search = [temp.path().to_owned()];
+        // Startup can create empty folders and local-peer files before the
+        // offer. These must not prevent a first-time migration.
+        fs::create_dir_all(target.join("instances"))?;
+        fs::write(target.join(".prism-rust-local-peer.lock"), b"")?;
+        assert_eq!(discover(&target, &search).len(), 1);
+
+        // Even a previous version with no saved decline marker should now
+        // start normally when its launcher profile already contains data.
+        let preferences = b"{\"setup_completed\":true}";
+        fs::write(target.join("prism-rust.json"), preferences)?;
+        assert!(!candidate.marker(&target).exists());
+        assert!(discover(&target, &search).is_empty());
+        assert!(offer(&target)?.is_none());
+        assert_eq!(fs::read(target.join("prism-rust.json"))?, preferences);
+        assert!(candidate.root.join("prismlauncher.cfg").is_file());
+
+        // Instances also make a profile populated before preferences exist.
+        fs::remove_file(target.join("prism-rust.json"))?;
+        fs::create_dir(target.join("instances/Existing"))?;
+        assert!(discover(&target, &search).is_empty());
         Ok(())
     }
 }

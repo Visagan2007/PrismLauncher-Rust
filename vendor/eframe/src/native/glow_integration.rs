@@ -978,10 +978,13 @@ impl GlutinWindowContext {
 
         // Create GL display. This may probably create a window too on most platforms. Definitely on `MS windows`. Never on Android.
         let display_builder = glutin_winit::DisplayBuilder::new()
-            // we might want to expose this option to users in the future. maybe using an env var or using native_options.
-            //
-            // The justification for FallbackEgl over PreferEgl is at https://github.com/emilk/egui/pull/2526#issuecomment-1400229576 .
-            .with_preference(glutin_winit::ApiPreference::FallbackEgl)
+            // EGL avoids GLXBadWindow when opening detached X11 viewports.
+            // Glutin falls back to GLX on Linux when EGL is unavailable.
+            .with_preference(if cfg!(target_os = "linux") {
+                glutin_winit::ApiPreference::PreferEgl
+            } else {
+                glutin_winit::ApiPreference::FallbackEgl
+            })
             .with_window_attributes(Some(egui_winit::create_winit_window_attributes(
                 egui_ctx,
                 event_loop,
@@ -1433,9 +1436,11 @@ fn initialize_or_update_viewport(
                     ids.this,
                     viewport.builder.title
                 );
-                viewport.window = None;
-                viewport.egui_winit = None;
+                // Release the GL drawable while its native window still exists.
+                // GLX can report BadWindow if the native X11 window is dropped first.
                 viewport.gl_surface = None;
+                viewport.egui_winit = None;
+                viewport.window = None;
             }
 
             viewport.deferred_commands.append(&mut delta_commands);

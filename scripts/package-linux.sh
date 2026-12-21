@@ -35,6 +35,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 id=io.github.visagan2007.prismlauncherrust
 base="PrismLauncher-Rust-linux-$arch"
+image="PrismLauncher-Rust-$version-$arch.AppImage"
 
 # A relocatable directory with its own data root.
 portable="$stage/$base-portable"
@@ -57,7 +58,7 @@ Priority: optional
 Architecture: $debarch
 Maintainer: Prism Launcher (Rust) contributors
 Installed-Size: $(du -sk "$deb/usr" | cut -f1)
-Depends: libc6 (>= 2.39), libgcc-s1, libgl1, libxkbcommon0, libx11-6, libxcursor1, libxi6, libxrandr2, libwayland-client0, shared-mime-info
+Depends: libc6 (>= 2.35), libgcc-s1, libgl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcursor1, libxi6, libxrandr2, libwayland-client0, shared-mime-info
 Recommends: xdg-utils, xdg-desktop-portal
 Homepage: https://github.com/Visagan2007/PrismLauncher-Rust
 Description: Minecraft instance manager written in Rust
@@ -70,6 +71,21 @@ dpkg-deb --root-owner-group --build "$deb" "$output/$base.deb"
 appdir="$stage/PrismRust.AppDir"
 sh "$repo_dir/scripts/install-linux.sh" "$binary" "$version" /usr "$appdir"
 install -m755 "$repo_dir/packaging/linux/AppRun" "$appdir/AppRun"
+# Winit loads these XKB libraries dynamically, so ldd on the executable
+# cannot discover them. Keep the matching XKB implementation and extension
+# together; the host provides glibc, the core X11 libraries and GPU drivers.
+multiarch=$(gcc -print-multiarch)
+mkdir -p "$appdir/usr/lib"
+for library in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+    install -m755 "/usr/lib/$multiarch/$library" "$appdir/usr/lib/$library"
+    patchelf --set-rpath '$ORIGIN' "$appdir/usr/lib/$library"
+done
+# Restrict library lookup to the launcher so Java and other child processes
+# keep using their own system libraries.
+patchelf --set-rpath '$ORIGIN/../lib' "$appdir/usr/bin/prism-rust"
+for package in libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1; do
+    install -Dm644 "/usr/share/doc/$package/copyright" "$appdir/usr/share/doc/$package/copyright"
+done
 ln -s "usr/share/applications/$id.desktop" "$appdir/$id.desktop"
 ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "$appdir/$id.png"
 ln -s "$id.png" "$appdir/.DirIcon"
@@ -78,7 +94,7 @@ appstreamcli validate --no-net "$appdir/usr/share/metainfo/$id.metainfo.xml"
 
 fetch_verified() {
     local url=$1 path=$2 hash=$3
-    curl --fail --location --retry 3 --silent --show-error "$url" --output "$path"
+    curl --fail --location --retry 3 --connect-timeout 15 --max-time 120 --silent --show-error "$url" --output "$path"
     printf '%s  %s\n' "$hash" "$path" | sha256sum -c -
 }
 
@@ -90,15 +106,20 @@ fetch_verified "https://github.com/AppImage/type2-runtime/releases/download/2025
 chmod +x "$tool"
 github_repo=${GITHUB_REPOSITORY:-Visagan2007/PrismLauncher-Rust}
 [[ "$github_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
-update_info="gh-releases-zsync|${github_repo%/*}|${github_repo#*/}|latest|$base.AppImage.zsync"
+update_info="gh-releases-zsync|${github_repo%/*}|${github_repo#*/}|latest|PrismLauncher-Rust-*.*.*-$arch.AppImage.zsync"
 (
     cd "$output"
-    ARCH="$arch" VERSION="$version" APPIMAGE_EXTRACT_AND_RUN=1 "$tool" --runtime-file "$runtime" -u "$update_info" "$appdir" "$base.AppImage"
+    ARCH="$arch" VERSION="$version" APPIMAGE_EXTRACT_AND_RUN=1 "$tool" --runtime-file "$runtime" -u "$update_info" "$appdir" "$image"
     # Some tool builds invoke an external zsyncmake. Generate the same
     # descriptor explicitly if appimagetool did not do so.
-    if [[ ! -s "$base.AppImage.zsync" ]]; then
-        zsyncmake -u "$base.AppImage" -o "$base.AppImage.zsync" "$base.AppImage"
+    if [[ ! -s "$image.zsync" ]]; then
+        zsyncmake -u "$image" -o "$image.zsync" "$image"
     fi
+    test -s "$image.zsync"
+    # v0.7.2 and older launchers look for the unversioned Linux-specific name.
+    # Publish the same bytes under that name, with a matching zsync descriptor.
+    cp "$image" "$base.AppImage"
+    zsyncmake -u "$base.AppImage" -o "$base.AppImage.zsync" "$base.AppImage"
     test -s "$base.AppImage.zsync"
 )
-printf '%s\n' "$output/$base-portable.tar.gz" "$output/$base.deb" "$output/$base.AppImage" "$output/$base.AppImage.zsync"
+printf '%s\n' "$output/$base-portable.tar.gz" "$output/$base.deb" "$output/$image" "$output/$image.zsync" "$output/$base.AppImage" "$output/$base.AppImage.zsync"

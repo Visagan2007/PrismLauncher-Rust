@@ -109,8 +109,22 @@ fn select_asset<'a>(assets: &'a [Asset], os: &str, arch: &str) -> Option<&'a Ass
         })
 }
 
-fn select_install_asset<'a>(assets: &'a [Asset], os: &str, arch: &str, kind: UpdateArtifact) -> Option<&'a Asset> {
-    if !matches!(arch, "x86_64" | "aarch64") { return None; }
+fn select_install_asset<'a>(
+    assets: &'a [Asset],
+    os: &str,
+    arch: &str,
+    kind: UpdateArtifact,
+    version: &LauncherVersion,
+) -> Option<&'a Asset> {
+    if !matches!(arch, "x86_64" | "aarch64") {
+        return None;
+    }
+    if os == "linux" && kind == UpdateArtifact::AppImage {
+        let versioned = format!("PrismLauncher-Rust-{version}-{arch}.AppImage");
+        if let Some(asset) = assets.iter().find(|asset| asset.name == versioned) {
+            return Some(asset);
+        }
+    }
     let suffix = match (os, kind) {
         (_, UpdateArtifact::Executable) => return select_asset(assets, os, arch),
         ("macos", UpdateArtifact::MacBundle) => "-bundle.zip",
@@ -141,7 +155,7 @@ fn select_release(
                 || (!allow_prereleases && (release.prerelease || !version.pre.is_empty()))
                 || skipped_tags.contains(&release.tag_name)
                 || !version.cmp_precedence(current).is_gt()
-                || select_install_asset(&release.assets, os, arch, artifact).is_none()
+                || select_install_asset(&release.assets, os, arch, artifact, &version).is_none()
             {
                 return None;
             }
@@ -307,8 +321,10 @@ fn check_releases(
     );
     let compatible = |release: &Release| {
         !release.draft
-            && parse_version(&release.tag_name).is_some_and(|version| allow_prereleases || (!release.prerelease && version.pre.is_empty()))
-            && select_install_asset(&release.assets, os, arch, artifact).is_some()
+            && parse_version(&release.tag_name).is_some_and(|version| {
+                (allow_prereleases || (!release.prerelease && version.pre.is_empty()))
+                    && select_install_asset(&release.assets, os, arch, artifact, &version).is_some()
+            })
     };
     let selected = selected.or_else(|| {
         if selection_mode {
@@ -331,7 +347,7 @@ fn check_releases(
 }
 
 fn make_update(release: Release, version: LauncherVersion, os: &str, arch: &str, artifact: UpdateArtifact, allow_loopback: bool, selection_mode: bool) -> Result<AvailableUpdate> {
-    let asset = select_install_asset(&release.assets, os, arch, artifact).expect("release has a matching asset");
+    let asset = select_install_asset(&release.assets, os, arch, artifact, &version).expect("release has a matching asset");
     checked_url(&asset.browser_download_url, allow_loopback)?;
     let sidecar_name = format!("{}.sha256", asset.name);
     let checksum = release
@@ -799,13 +815,62 @@ mod tests {
 
     #[test]
     fn mac_bundle_update_never_chooses_standalone_or_disk_image() {
+        let version = Version::new(1, 2, 3);
         for arch in ["x86_64", "aarch64"] {
             let raw = format!("PrismLauncher-Rust-macos-{arch}");
             let bundle = format!("{raw}-bundle.zip");
             let assets = [asset(&raw), asset(&format!("{raw}-bundle.dmg")), asset(&bundle)];
-            assert_eq!(select_install_asset(&assets, "macos", arch, UpdateArtifact::MacBundle).unwrap().name, bundle);
-            assert_eq!(select_install_asset(&assets, "macos", arch, UpdateArtifact::Executable).unwrap().name, raw);
-            assert!(select_install_asset(&assets[..2], "macos", arch, UpdateArtifact::MacBundle).is_none());
+            assert_eq!(select_install_asset(&assets, "macos", arch, UpdateArtifact::MacBundle, &version).unwrap().name, bundle);
+            assert_eq!(select_install_asset(&assets, "macos", arch, UpdateArtifact::Executable, &version).unwrap().name, raw);
+            assert!(select_install_asset(&assets[..2], "macos", arch, UpdateArtifact::MacBundle, &version).is_none());
+        }
+    }
+
+    #[test]
+    fn appimage_update_prefers_the_matching_version_and_supports_legacy_names() {
+        let version = Version::parse("1.2.3-rc.1+build.2").unwrap();
+        for (arch, other_arch) in [("x86_64", "aarch64"), ("aarch64", "x86_64")] {
+            let legacy = format!("PrismLauncher-Rust-linux-{arch}.AppImage");
+            let versioned = format!("PrismLauncher-Rust-{version}-{arch}.AppImage");
+            let unrelated = [
+                asset(&format!("PrismLauncher-Rust-1.2.4-{arch}.AppImage")),
+                asset(&format!("PrismLauncher-Rust-{version}-{other_arch}.AppImage")),
+                asset(&format!("{versioned}.zsync")),
+            ];
+            assert!(
+                select_install_asset(&unrelated, "linux", arch, UpdateArtifact::AppImage, &version)
+                    .is_none()
+            );
+            let mut assets = unrelated.to_vec();
+            assets.push(asset(&legacy));
+            assert_eq!(
+                select_install_asset(&assets, "linux", arch, UpdateArtifact::AppImage, &version)
+                    .unwrap().name,
+                legacy
+            );
+            assets.push(asset(&versioned));
+            assert_eq!(
+                select_install_asset(&assets, "linux", arch, UpdateArtifact::AppImage, &version)
+                    .unwrap()
+                    .name,
+                versioned
+            );
+            let descriptor = format!("{versioned}.zsync");
+            assets.push(asset(&format!("{legacy}.zsync")));
+            let release = Release {
+                tag_name: format!("v{version}"),
+                name: None,
+                body: None,
+                html_url: "https://example.com/releases".into(),
+                draft: false,
+                prerelease: true,
+                published_at: None,
+                created_at: None,
+                assets,
+            };
+            let update = make_update(release, version.clone(), "linux", arch, UpdateArtifact::AppImage, false, false).unwrap();
+            assert_eq!(update.asset.name, versioned);
+            assert_eq!(update.delta.unwrap().name, descriptor);
         }
     }
 

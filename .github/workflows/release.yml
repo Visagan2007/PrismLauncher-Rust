@@ -93,10 +93,10 @@ jobs:
           - runner: windows-11-arm
             target: aarch64-pc-windows-msvc
             asset: PrismLauncher-Rust-windows-aarch64.exe
-          - runner: ubuntu-24.04
+          - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             asset: PrismLauncher-Rust-linux-x86_64
-          - runner: ubuntu-24.04-arm
+          - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             asset: PrismLauncher-Rust-linux-aarch64
           - runner: macos-latest
@@ -251,8 +251,8 @@ jobs:
           executable="release-assets/$RELEASE_ASSET"
           glibc=$(readelf --wide --version-info "$executable" |
             grep -Eo 'GLIBC_[0-9]+(\.[0-9]+)+' | cut -d_ -f2 | sort -V | tail -n1)
-          if [[ "$(printf '%s\n' "$glibc" 2.39 | sort -V | tail -n1)" != 2.39 ]]; then
-            echo "The Linux executable requires glibc $glibc. The release baseline is 2.39." >&2
+          if [[ -z "$glibc" || "$(printf '%s\n' "$glibc" 2.35 | sort -V | tail -n1)" != 2.35 ]]; then
+            echo "The Linux executable requires glibc $glibc. The release baseline is 2.35 (Ubuntu 22.04)." >&2
             exit 1
           fi
           scratch=$(mktemp -d)
@@ -283,7 +283,7 @@ jobs:
         if: runner.os == 'Linux' && (inputs.verify_only || env.TAG != 'v0.6.1')
         shell: bash
         run: |
-          sudo apt-get install -y appstream desktop-file-utils shared-mime-info zsync squashfs-tools
+          sudo apt-get install -y file appstream desktop-file-utils shared-mime-info zsync squashfs-tools patchelf xvfb xauth xdotool libgl1-mesa-dri fonts-dejavu-core
           arch="${BUILD_TARGET%%-*}"
           bash scripts/package-linux.sh "release-assets/$RELEASE_ASSET" "$PACKAGE_VERSION" release-assets "$arch"
           bash scripts/smoke-linux-package.sh release-assets "$PACKAGE_VERSION" "$arch"
@@ -324,7 +324,8 @@ jobs:
         working-directory: release-assets
         run: |
           expected=6
-          if [[ "$TAG" != 'v0.6.1' ]]; then expected=22; fi
+          # Two AppImage names per architecture retain support for older updaters.
+          if [[ "$TAG" != 'v0.6.1' ]]; then expected=26; fi
           test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq "$expected"
           for os in windows linux macos; do
             for arch in x86_64 aarch64; do
@@ -341,6 +342,10 @@ jobs:
               for suffix in -portable.tar.gz .deb .AppImage .AppImage.zsync; do
                 test -s "$base$suffix"
               done
+              appimage="PrismLauncher-Rust-${TAG#v}-$arch.AppImage"
+              test -s "$appimage"
+              test -s "$appimage.zsync"
+              cmp "$appimage" "$base.AppImage"
               for suffix in -bundle.zip -bundle.dmg; do
                 test -s "PrismLauncher-Rust-macos-$arch$suffix"
               done

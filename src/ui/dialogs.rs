@@ -1188,7 +1188,7 @@ impl Launcher {
                     builder = builder.with_position(geometry.position);
                 }
             }
-            if native_editor.is_some() {
+            if persistent_window.is_some() {
                 // Geometry capture must not introduce a new builder-only setting on the
                 // second frame, which would recreate the native window in winit.
                 builder = builder.with_clamp_size_to_monitor_size(true);

@@ -627,8 +627,19 @@ fn theme_registry_and_context_apply_all_builtin_and_custom_palettes() -> Result<
         ),
     ] {
         launcher.preferences.theme_name = theme_name.into();
+        let os_dark = launcher.os_dark_mode(&ctx);
         launcher.apply_theme(&ctx);
         let active = super::theme::ResolvedTheme::from_ctx(&ctx);
+        if theme_name == "Windows Vista" && !cfg!(windows) {
+            assert!(launcher.theme_registry.canonical_id(theme_name).is_none());
+            let system = super::theme::ResolvedTheme::system(os_dark);
+            assert_eq!(active.id, system.id);
+            assert_eq!(active.active.window, system.active.window);
+            assert_eq!(active.active.base, system.active.base);
+            assert_eq!(active.active.highlight, system.active.highlight);
+            continue;
+        }
+        assert!(launcher.theme_registry.canonical_id(theme_name).is_some());
         assert_eq!(active.active.window, expected_win, "theme {theme_name}");
         assert_eq!(active.active.base, expected_base, "theme {theme_name}");
         assert_eq!(active.active.highlight, expected_hi, "theme {theme_name}");

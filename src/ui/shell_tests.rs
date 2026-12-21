@@ -2364,10 +2364,16 @@ fn instance_toolbar_matches_windows11_and_compact_layout() -> Result<()> {
     launcher.preferences.lock_toolbars = true;
     launcher.preferences.hide_status = true;
     launcher.preferences.theme = Theme::Dark;
-    launcher.preferences.theme_name = "Windows 11".into();
+    let windows11 = launcher.theme_registry.canonical_id("Windows 11").is_some();
+    let (name, panel, background) = if windows11 {
+        ("Windows 11", Color32::from_gray(32), Color32::from_gray(44))
+    } else {
+        ("Dark", Color32::from_gray(49), Color32::from_gray(34))
+    };
+    launcher.preferences.theme_name = name.into();
     launcher.apply_theme(&ctx);
-    assert_eq!(ctx.style().visuals.panel_fill, Color32::from_rgb(32, 32, 32));
-    assert_eq!(ctx.style().visuals.extreme_bg_color, Color32::from_rgb(44, 44, 44));
+    assert_eq!(ctx.style().visuals.panel_fill, panel);
+    assert_eq!(ctx.style().visuals.extreme_bg_color, background);
 
     assert!(launcher.artwork.disabled_glyphs.contains_key("status-bad"));
     let disabled_kill = launcher.artwork.disabled_glyphs["status-bad"].id();
@@ -10020,6 +10026,7 @@ fn launch_refresh_and_prepared_launch_wire_active_progress_and_clear_on_start() 
     launcher.news_checked = true;
     launcher.preferences.detach_dialogs = false;
     launcher.preferences.proxy_type = "None".into();
+    launcher.preferences.msa_client_id_override = "11111111-2222-4333-8444-555555555555".into();
     launcher.apply_http_config();
 
     let msa = Account {

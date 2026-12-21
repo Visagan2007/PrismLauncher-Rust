@@ -759,7 +759,8 @@ impl Launcher {
                     ResourceColumn::Name => widgets::ColumnSizing::Stretch { min: 110.0 },
                     _ => {
                         let default_width = match col {
-                            ResourceColumn::FileName | ResourceColumn::MinecraftVersions => 112.0,
+                            ResourceColumn::FileName | ResourceColumn::MinecraftVersions
+                            | ResourceColumn::LastModified | ResourceColumn::PackFormat => 112.0,
                             _ => 92.0,
                         };
                         let width = self.editor_page_state.resource_page.column_sizes.get(col.key())
@@ -2954,7 +2955,15 @@ fn format_column_value(
             }
         }
         ResourceColumn::PackFormat => entry.formatted_pack_format(kind),
-        ResourceColumn::LastModified => entry.modified.clone(),
+        ResourceColumn::LastModified => {
+            if entry.modified == "-" {
+                return entry.modified.clone();
+            }
+            entry.modified_epoch.checked_mul(1000)
+                .and_then(|millis| i64::try_from(millis).ok())
+                .and_then(super::super::localization::datetime)
+                .unwrap_or_else(|| entry.modified.clone())
+        }
         ResourceColumn::Provider => entry
             .meta
             .as_ref()
@@ -3204,6 +3213,18 @@ mod tests {
                 _ => None,
             }).expect("Missing mod details frame")
         };
+        let find_control = |out: &egui::FullOutput, label, min_width| {
+            let text = find_text(out, label).0;
+            out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.stroke != egui::Stroke::NONE
+                        && rect.rect.width() >= min_width
+                        && (16.0..=34.0).contains(&rect.rect.height())
+                        && rect.rect.contains(text.center()) => Some(rect.rect),
+                _ => None,
+            }).min_by(|a, b| a.area().total_cmp(&b.area()))
+                .unwrap_or_else(|| panic!("Missing {label} control frame"))
+        };
 
         for (width, height) in [(1008.0, 746.0), (729.0, 561.0), (680.0, 561.0)] {
             launcher.editor_page_state.resource_page.selected_paths.clear();
@@ -3217,10 +3238,12 @@ mod tests {
             let search_before = find_text(&unselected, "Search").0;
             let search_after = find_text(&selected, "Search").0;
             assert_eq!(search_before, search_after, "Search moved at {width}px");
-            let help = find_text(&selected, "Help").0;
+            let search_box = find_control(&selected, "Search", 150.0);
+            let help_box = find_control(&selected, "Help", 40.0);
+            let footer_gap = help_box.top() - search_box.bottom();
             assert!(
-                (0.0..=16.0).contains(&(help.top() - search_after.bottom())),
-                "Search left an unexpected gap above the footer at {width}px"
+                (2.0..=9.0).contains(&footer_gap),
+                "Search left a {footer_gap}px gap above the footer at {width}px"
             );
 
             for label in ["Download Mods", "Check for Updates", "View Folder", "View Configs"] {
@@ -3405,6 +3428,35 @@ mod tests {
             let filter = regex::RegexBuilder::new(query).case_insensitive(true).build()?;
             assert!(entries[0].matches_filter(kind, &filter), "{query}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resource_last_modified_uses_the_selected_locale_and_local_time() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(directory.path().join("profile"))?;
+        let launcher = Launcher::new_with_context(&Context::default(), store);
+        let pack = directory.path().join("packs").join("Example");
+        fs::create_dir_all(&pack)?;
+        fs::write(pack.join("pack.mcmeta"), r#"{"pack":{"pack_format":34,"description":"Example"}}"#)?;
+        let kind = ResourceKind::ResourcePacks;
+        let mut entry = scan_resources(pack.parent().unwrap(), kind)?.remove(0);
+        entry.modified_epoch = 1_700_000_000;
+        entry.modified = "legacy UTC display".into();
+        let format = |entry: &ResourceEntry| {
+            format_column_value(entry, kind, ResourceColumn::LastModified, &HashMap::new())
+        };
+        let american = {
+            let _locale = launcher.localization.activate("en_US", false);
+            let expected = super::super::super::localization::datetime(1_700_000_000_000)
+                .expect("Localized resource timestamp");
+            assert_eq!(format(&entry), expected);
+            expected
+        };
+        let _locale = launcher.localization.activate("en_GB", false);
+        assert_ne!(format(&entry), american);
+        entry.modified = "-".into();
+        assert_eq!(format(&entry), "-");
         Ok(())
     }
 

@@ -14,7 +14,7 @@
           manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
           libraries = with pkgs; [
             libGL libxkbcommon wayland
-            xorg.libX11 xorg.libXcursor xorg.libXi xorg.libXrandr xorg.libxcb
+            libx11 libxcursor libxi libxrandr libxcb
           ];
           launcher = pkgs.rustPlatform.buildRustPackage {
             pname = "prism-launcher-rust";

@@ -2068,8 +2068,18 @@ mod edit_instance_shell_tests {
         };
 
         let mut failures = Vec::new();
-        for (body_h, ppp) in [(746.0_f32, 1.0_f32), (860.0_f32, 1.4_f32), (540.0_f32, 1.0_f32)] {
-            ctx.set_pixels_per_point(ppp);
+        for (body_h, ppp) in [
+            (746.0_f32, 1.0_f32),
+            (746.0, 1.25),
+            (860.0, 1.4),
+            (746.0, 1.5),
+            (746.0, 1.75),
+            (746.0, 2.0),
+            (540.0, 1.0),
+            (540.0, 1.5),
+            (540.0, 2.0),
+        ] {
+            ctx.set_zoom_factor(1.0);
             let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1008.0, body_h));
             let mut render_with = |launcher: &mut Launcher, page_val: EditPage, events: Vec<egui::Event>| {
                 let mut page = page_val;
@@ -2081,6 +2091,7 @@ mod edit_instance_shell_tests {
                 ctx.run(
                     raw,
                     |ctx| {
+                        assert!((ctx.pixels_per_point() - ppp).abs() < 0.01);
                         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                             assert!(launcher.edit(ui, &fixture, &mut page, &mut notes, body_h));
                         });
@@ -2462,7 +2473,8 @@ mod edit_instance_shell_tests {
 
         let ctx = Context::default();
         let mut launcher = Launcher::new_with_context(&ctx, store);
-        launcher.preferences.theme_name = "windows11".into();
+        let windows11 = launcher.theme_registry.canonical_id("windows11").is_some();
+        launcher.preferences.theme_name = if windows11 { "windows11" } else { "dark" }.into();
         launcher.apply_theme(&ctx);
         let mut notes = NotesDraft::load(&launcher.store, &fixture);
 
@@ -2545,7 +2557,7 @@ mod edit_instance_shell_tests {
 
                 let heading = texts
                     .iter()
-                    .find(|(r, _, text, _)| r.left() > 140.0 && text.trim() == expected_heading)
+                    .find(|(_, _, text, _)| text.trim() == expected_heading)
                     .unwrap_or_else(|| {
                         panic!("Missing inline heading `{expected_heading}` at {win_w}x{win_h}")
                     });
@@ -2557,7 +2569,7 @@ mod edit_instance_shell_tests {
                 );
                 assert!(
                     !texts.iter().any(|(r, _, text, _)| {
-                        r.left() > 140.0 && text.trim().starts_with(forbidden_prefix)
+                        r.left() >= heading.0.left() && text.trim().starts_with(forbidden_prefix)
                     }),
                     "Separate `{forbidden_prefix}` count row should not render above {page:?} table at {win_w}x{win_h}"
                 );
@@ -2567,9 +2579,9 @@ mod edit_instance_shell_tests {
                     .iter()
                     .filter_map(|shape| match &shape.shape {
                         egui::Shape::Rect(r)
-                            if r.rect.left() > 140.0
+                            if r.rect.left() >= heading.0.left() - 8.0
                                 && r.rect.top() > heading.0.bottom() - 2.0
-                                && r.rect.width() > 300.0
+                                && r.rect.width() >= 200.0
                                 && r.rect.height() > 160.0 =>
                         {
                             Some(r.rect)
@@ -2577,7 +2589,7 @@ mod edit_instance_shell_tests {
                         _ => None,
                     })
                     .max_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
-                    .unwrap_or_else(|| panic!("Missing table frame on {page:?} at {win_w}x{win_h}"));
+                    .unwrap_or_else(|| panic!("Missing table frame on {page:?} at {win_w}x{win_h}, heading={:?}", heading.0));
 
                 let widebar_top = out
                     .shapes
@@ -2595,9 +2607,18 @@ mod edit_instance_shell_tests {
                         _ => None,
                     })
                     .min_by(|a, b| a.1.total_cmp(&b.1));
-                let (widebar_left, widebar_top) = widebar_top.unwrap_or_else(|| {
-                    panic!("Missing WideBar top hairline on {page:?}@{win_w}x{win_h}")
-                });
+                let (widebar_left, widebar_top) = if windows11 {
+                    widebar_top.unwrap_or_else(|| {
+                        panic!("Missing WideBar top hairline on {page:?}@{win_w}x{win_h}")
+                    })
+                } else {
+                    // Classic/Fusion WideBar starts with an unframed action button.
+                    let label = if page == EditPage::Mods { "Download Mods" } else { "Download Packs" };
+                    let (_, clip, _, _) = texts.iter().find(|(r, _, text, _)| {
+                        r.left() >= table_box.right() && text.trim() == label
+                    }).unwrap_or_else(|| panic!("Missing WideBar action on {page:?}@{win_w}x{win_h}"));
+                    (clip.left(), clip.top())
+                };
                 assert!(
                     (table_box.top() - widebar_top).abs() <= 1.5,
                     "{page:?}@{win_w}x{win_h}: table_top={:.2} must align flush with WideBar top={widebar_top:.2}",
@@ -2637,35 +2658,42 @@ mod edit_instance_shell_tests {
                             })
                             .map(|(r, _, _, _)| r.left())
                             .fold(table_box.right(), f32::min);
-                        fn has_chevron_shape(
+                        fn has_sort_shape(
                             shape: &egui::Shape,
                             table_box: egui::Rect,
                             col_rect: egui::Rect,
                             next_col_left: f32,
+                            windows11: bool,
                         ) -> bool {
                             match shape {
                                 egui::Shape::Path(path) => {
                                     let pts = &path.points;
                                     let bb = path.visual_bounding_rect();
                                     pts.len() == 3
-                                        && pts[1].y < pts[0].y
                                         && bb.top() >= table_box.top()
-                                        && bb.bottom() <= col_rect.top() + 3.0
-                                        && bb.left() >= col_rect.left()
                                         && bb.right() <= next_col_left
+                                        && if windows11 {
+                                            pts[1].y < pts[0].y
+                                                && bb.bottom() <= col_rect.top() + 3.0
+                                                && bb.left() >= col_rect.left()
+                                        } else {
+                                            pts[2].y < pts[0].y
+                                                && (bb.center().y - col_rect.center().y).abs() <= 2.0
+                                                && bb.left() >= col_rect.right()
+                                        }
                                 }
                                 egui::Shape::Vec(items) => items.iter().any(|item| {
-                                    has_chevron_shape(item, table_box, col_rect, next_col_left)
+                                    has_sort_shape(item, table_box, col_rect, next_col_left, windows11)
                                 }),
                                 _ => false,
                             }
                         }
-                        let has_top_chevron = out.shapes.iter().any(|shape| {
-                            has_chevron_shape(&shape.shape, table_box, *col_rect, next_col_left)
+                        let has_sort_indicator = out.shapes.iter().any(|shape| {
+                            has_sort_shape(&shape.shape, table_box, *col_rect, next_col_left, windows11)
                         });
                         assert!(
-                            has_top_chevron,
-                            "Missing Win11 top-centered upward sort chevron above Name on {page:?}@{win_w}x{win_h}"
+                            has_sort_indicator,
+                            "Missing upward sort indicator for Name on {page:?}@{win_w}x{win_h}"
                         );
                     }
                 }

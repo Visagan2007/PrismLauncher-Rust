@@ -1,7 +1,9 @@
-<h1 align="center">
+# Prism Launcher (Rust)
+
+<p align="center">
   <a name="top"></a><a name="overview"></a>
   <img src="assets/docs/banner.svg" width="100%" alt="Prism Launcher (Rust) — a Minecraft instance manager built in pure Rust">
-</h1>
+</p>
 
 <p align="center">
   <strong>Try a new modpack without changing your survival world.</strong><br>
@@ -32,6 +34,8 @@
 
 **Prism Launcher (Rust)** is an independent implementation of [Prism Launcher](https://prismlauncher.org/) built with Rust, `egui` and `eframe`. It aims for 1:1 visual and functional parity with the upstream launcher. This project has no affiliation with or endorsement from the upstream team. [See what has been verified](docs/prism-upstream-parity-backlog.md).
 
+The launcher manages Minecraft: Java Edition. Windows is the primary test platform, with macOS and Linux verification documented by feature in the parity audit.
+
 ## Download
 
 Choose **x64** (`x86_64`) for Intel or AMD processors and **ARM64** (`aarch64`) for Apple Silicon or other 64-bit Arm devices. These links download files from the [latest release][latest].
@@ -51,7 +55,7 @@ Choose **x64** (`x86_64`) for Intel or AMD processors and **ARM64** (`aarch64`) 
 
 The Linux portable archive ([x64][tar-x64] · [ARM64][tar-arm]) keeps launcher data inside the extracted directory. Start it with `./bin/prism-rust` from that directory. An AppImage normally uses your [platform data folder](#platforms). Its `.zsync` file contains update metadata.
 
-[All releases][releases] also list standalone executables named `PrismLauncher-Rust-<os>-<arch>` with an additional `.exe` on Windows. On macOS and Linux, give the downloaded executable permission to run. The release workflow checks Linux builds against a glibc 2.39 baseline. On Ubuntu 24.04 with X11, install `libxkbcommon-x11-0` for keyboard input.
+[All releases][releases] also list standalone executables named `PrismLauncher-Rust-<os>-<arch>` with an additional `.exe` on Windows. On macOS and Linux, give the downloaded executable permission to run. The current release workflow builds Linux packages on Ubuntu 22.04 (glibc 2.35); older releases may require a newer distribution. For standalone executables and portable archives on X11, install `libxkbcommon-x11-0` for keyboard input. The AppImage bundles these keyboard libraries. Versioned AppImages use `PrismLauncher-Rust-<version>-<arch>.AppImage`; the existing download links continue to use the compatible unversioned filenames.
 
 To check a download, compare its SHA-256 digest with the entry for that exact filename in [SHA256SUMS.txt][checksums] from the same release. For example, in PowerShell on Windows x64, run the following from your download directory.
 
@@ -225,7 +229,7 @@ PrismLauncher-Rust [OPTIONS] [PATH_OR_URL]...
 ### Launcher updater
 
 > [!IMPORTANT]
-> The updater CLI is in the development source and is absent from [v0.7.2][v072]. Check your build with `--help`. Put `--updater` first. **Running it alone can install an update.** Use `--list` or `--check-only` to inspect releases without changing launcher data.
+> The updater CLI is available starting with v0.8.0. Check your build with `--help`. Put `--updater` first. **Running it alone can install an update.** Use `--list` or `--check-only` to inspect releases without changing launcher data.
 
 ```sh
 PrismLauncher-Rust --updater --help
@@ -238,10 +242,10 @@ For `--check-only`, exit code `0` means no update, `100` means an update is avai
 <details>
 <summary><strong>Pick a release, install a specific version or include prereleases</strong></summary>
 
-Close the launcher before installing. Use `--updater --select-ui` to open the release picker. For a scripted installation, select a version from `--list` and replace `0.7.2` in this example. Specifying the installed version can reinstall it.
+Close the launcher before installing. Use `--updater --select-ui` to open the release picker. For a scripted installation, select a version from `--list` and replace `0.8.0` in this example. Specifying the installed version can reinstall it.
 
 ```sh
-PrismLauncher-Rust --updater --install-version 0.7.2 --no-restart
+PrismLauncher-Rust --updater --install-version 0.8.0 --no-restart
 ```
 
 The updater verifies the matching artifact's checksum. Use `--pre-release` to include prereleases, `--allow-downgrade` to permit an older version and `--no-restart` to leave the launcher closed. Updater mode has its own options, including `--dir` for a custom data folder.
@@ -358,7 +362,6 @@ Minecraft is a trademark of Mojang Synergies AB / Microsoft Corporation. This in
 
 [latest]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest
 [releases]: https://github.com/Visagan2007/PrismLauncher-Rust/releases
-[v072]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/tag/v0.7.2
 [issues]: https://github.com/Visagan2007/PrismLauncher-Rust/issues
 [checksums]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/SHA256SUMS.txt
 [win-x64]: https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest/download/PrismLauncher-Rust-windows-x86_64-setup.exe
