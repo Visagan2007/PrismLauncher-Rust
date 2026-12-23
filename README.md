@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://rustyard.store/apps/prism-launcher-rust/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard" width="220"></a>
+  <a href="https://rustyard.store/apps/prism-launcher-rust/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard" width="155"></a>
 </p>
 
 <p align="center">
