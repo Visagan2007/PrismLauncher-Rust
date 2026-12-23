@@ -15,7 +15,23 @@
 </p>
 
 <p align="center">
-  <a href="https://rustyard.store/apps/prism-launcher-rust/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard"></a>
+  <a href="https://rustyard.store/apps/prism-launcher-rust/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard" width="220"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Visagan2007/PrismLauncher-Rust/releases/latest"><img src="https://img.shields.io/github/v/release/Visagan2007/PrismLauncher-Rust?style=flat-square&amp;logo=github&amp;label=Release" alt="Latest release"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024-CE422B?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Rust 2024"></a>
+  <a href="https://github.com/emilk/egui"><img src="https://img.shields.io/badge/GUI-egui%20%2B%20eframe-5B8DEF?style=flat-square" alt="egui and eframe"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--only-238636?style=flat-square" alt="GPL-3.0-only"></a>
+  <a href="https://github.com/Visagan2007/PrismLauncher-Rust/actions/workflows/release.yml"><img src="https://img.shields.io/badge/Build-GitHub%20Actions-2088FF?style=flat-square&amp;logo=githubactions&amp;logoColor=white" alt="GitHub Actions builds"></a>
+</p>
+
+<p align="center">
+  <a href="#download"><img src="https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=flat-square" alt="Windows x64 and ARM64"></a>
+  <a href="#download"><img src="https://img.shields.io/badge/macOS-Intel%20%7C%20Apple%20Silicon-555555?style=flat-square&amp;logo=apple&amp;logoColor=white" alt="macOS Intel and Apple Silicon"></a>
+  <a href="#download"><img src="https://img.shields.io/badge/Linux-x64%20%7C%20ARM64-E5A50A?style=flat-square&amp;logo=linux&amp;logoColor=black" alt="Linux x64 and ARM64"></a>
+  <a href="#modpacks"><img src="https://img.shields.io/badge/Modrinth-Integrated-1BD96A?style=flat-square&amp;logo=modrinth&amp;logoColor=white" alt="Modrinth integration"></a>
+  <a href="#modpacks"><img src="https://img.shields.io/badge/CurseForge-Integrated-F16436?style=flat-square&amp;logo=curseforge&amp;logoColor=white" alt="CurseForge integration"></a>
 </p>
 
 <p align="center">
