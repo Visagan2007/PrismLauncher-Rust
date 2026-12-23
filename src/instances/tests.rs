@@ -487,6 +487,48 @@ fn group_visibility_survives_restart_and_preserves_prism_metadata() -> Result<()
 }
 
 #[test]
+fn listing_stamp_tracks_legacy_groups_and_uuid_migration() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("World", "", "1.21.1", "grass")?;
+    let groups_path = root.path().join(GROUPS);
+    if groups_path.exists() {
+        fs::remove_file(&groups_path)?;
+    }
+    let legacy_groups = store.instances_dir().join(GROUPS);
+    let write_legacy_group = |name: &str| -> Result<()> {
+        fs::write(&legacy_groups, serde_json::to_vec(&json!({
+            "formatVersion": "1",
+            "groups": { (name): { "instances": [&instance.id] } }
+        }))?)?;
+        Ok(())
+    };
+    write_legacy_group("Legacy")?;
+    let listing = store.list_with_group_visibility()?;
+    assert_eq!(listing.instances[0].group, "Legacy");
+    assert_eq!(listing.stamp, store.listing_stamp()?);
+    let original_uuid = instance.persisted_uuid().unwrap();
+    assert_eq!(listing.instance_uuids.get(&instance.id), Some(&original_uuid));
+
+    write_legacy_group("Updated legacy group")?;
+    assert_ne!(listing.stamp, store.listing_stamp()?);
+    let updated = store.list_with_group_visibility()?;
+    assert_eq!(updated.instances[0].group, "Updated legacy group");
+    assert_eq!(updated.stamp, store.listing_stamp()?);
+
+    write_config_value(&instance.path, "uuid", "")?;
+    let before_migration = store.listing_stamp()?;
+    let migrated = store.list_with_group_visibility()?;
+    assert_eq!(migrated.stamp, before_migration);
+    assert_ne!(migrated.stamp, store.listing_stamp()?);
+    let migrated_uuid = instance.persisted_uuid().unwrap();
+    assert_ne!(migrated_uuid, original_uuid);
+    assert_eq!(migrated.instance_uuids.get(&instance.id), Some(&migrated_uuid));
+    assert_eq!(store.list_with_group_visibility()?.stamp, store.listing_stamp()?);
+    Ok(())
+}
+
+#[test]
 fn group_icons_round_trip_without_changing_other_group_data() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;

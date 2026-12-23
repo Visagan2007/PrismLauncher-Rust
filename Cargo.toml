@@ -93,6 +93,11 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# Most launcher-owned code coordinates UI and I/O. Keep the dependency hot
+# paths speed-optimized while reducing the size of the application code.
+[profile.release.package.prism-rust]
+opt-level = "z"
+
 [patch.crates-io]
 # eframe 0.31.1 initializes AccessKit only for the root Glow viewport.
 eframe = { path = "vendor/eframe" }

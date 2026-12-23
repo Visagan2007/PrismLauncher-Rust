@@ -139,7 +139,82 @@ fn test_font_definitions_with_system_cjk() {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.label("丧尸围城 100 天 军备竞赛");
         });
+        ctx.fonts(|fonts| {
+            let fonts = fonts.lock();
+            let definitions = fonts.fonts.definitions();
+            for &(name, ref data) in load_system_cjk_fonts() {
+                let registered = &definitions.font_data[name];
+                assert_eq!(registered.index, 0);
+                assert!(matches!(&registered.font, std::borrow::Cow::Borrowed(bytes)
+                    if std::ptr::eq(*bytes, data.as_slice())));
+                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    assert!(definitions.families[&family].iter().any(|font| font == name));
+                }
+            }
+            for (name, font) in &definitions.font_data {
+                if name.starts_with("language:") {
+                    assert!(matches!(font.font, std::borrow::Cow::Borrowed(_)));
+                }
+            }
+        });
     });
+}
+
+#[test]
+fn shared_fallback_font_layout_and_atlas_match_owned_font_data() {
+    let context = Context::default();
+    Launcher::configure_fonts(&context, "Monospace");
+    let mut shared = None;
+    let _ = context.run(Default::default(), |ctx| {
+        shared = Some(ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone()));
+    });
+    let shared = shared.unwrap();
+    let mut owned = shared.clone();
+    for (key, data) in &mut owned.font_data {
+        if key.starts_with("language:") || load_system_cjk_fonts().iter().any(|(name, _)| key == name)
+            || matches!(key.as_str(), "Segoe UI" | WINDOWS_UI_BOLD | WINDOWS_WELCOME_BOLD)
+        {
+            assert!(matches!(&data.font, std::borrow::Cow::Borrowed(_)));
+            let mut original = egui::FontData::from_owned(data.font.to_vec());
+            original.index = data.index;
+            original.tweak = data.tweak;
+            *data = Arc::new(original);
+        }
+    }
+
+    let render = |definitions: egui::FontDefinitions| {
+        let mut font_ids = vec![FontId::proportional(14.0), FontId::monospace(14.0)];
+        for name in [WINDOWS_UI_BOLD, WINDOWS_WELCOME_BOLD] {
+            let family = egui::FontFamily::Name(Arc::from(name));
+            if definitions.families.contains_key(&family) {
+                font_ids.push(FontId::new(14.0, family));
+            }
+        }
+        let context = Context::default();
+        context.set_fonts(definitions);
+        let mut layouts = Vec::new();
+        let output = context.run(Default::default(), |ctx| {
+            for font in font_ids.iter().cloned() {
+                layouts.push(ctx.fonts(|fonts| fonts.layout_no_wrap(
+                    "Minecraft 丧尸围城 한국어 日本語 தமிழ் العربية עברית กขค".to_owned(),
+                    font,
+                    Color32::WHITE,
+                )));
+            }
+        });
+        let atlas: Vec<_> = output.textures_delta.set.into_iter()
+            .filter_map(|(_, delta)| match delta.image {
+                egui::ImageData::Font(image) => Some(image),
+                egui::ImageData::Color(_) => None,
+            })
+            .collect();
+        (layouts, atlas)
+    };
+    let (shared_layouts, shared_atlas) = render(shared);
+    let (owned_layouts, owned_atlas) = render(owned);
+    assert_eq!(shared_layouts, owned_layouts);
+    assert!(!shared_atlas.is_empty());
+    assert!(shared_atlas == owned_atlas, "fallback glyph coverage must be identical");
 }
 
 #[cfg(windows)]

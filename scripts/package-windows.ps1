@@ -9,7 +9,8 @@ param(
     [Parameter(Mandatory)]
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$')]
     [string]$Version,
-    [string]$MakeNsis
+    [string]$MakeNsis,
+    [switch]$PortableOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,7 +24,7 @@ $installer = Join-Path $output "$base-setup.exe"
 $portable = Join-Path $output "$base-portable.zip"
 $script = Join-Path $PSScriptRoot 'windows-installer.nsi'
 
-if (-not $MakeNsis) {
+if (-not $PortableOnly -and -not $MakeNsis) {
     $compiler = Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if ($compiler) {
@@ -36,13 +37,14 @@ if (-not $MakeNsis) {
             Select-Object -First 1
     }
 }
-if (-not $MakeNsis) {
-    throw 'NSIS is required to build the Windows installer. Install NSIS or pass -MakeNsis.'
-}
-
-& $MakeNsis "/DLAUNCHER_PATH=$launcher" "/DPACKAGE_ROOT=$packageRoot" "/DAPP_VERSION=$Version" "/DINSTALLER_PATH=$installer" $script
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $installer -PathType Leaf)) {
-    throw "NSIS failed to build $installer."
+if (-not $PortableOnly) {
+    if (-not $MakeNsis) {
+        throw 'NSIS is required to build the Windows installer. Install NSIS or pass -MakeNsis.'
+    }
+    & $MakeNsis "/DLAUNCHER_PATH=$launcher" "/DPACKAGE_ROOT=$packageRoot" "/DAPP_VERSION=$Version" "/DINSTALLER_PATH=$installer" $script
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+        throw "NSIS failed to build $installer."
+    }
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -65,4 +67,5 @@ try {
         Remove-Item -LiteralPath $stagingZip
     }
 }
-Write-Output $installer, $portable
+if (-not $PortableOnly) { Write-Output $installer }
+Write-Output $portable

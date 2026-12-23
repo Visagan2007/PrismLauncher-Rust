@@ -314,7 +314,7 @@ For an optimized executable, run `cargo build --release --locked`. Cargo writes 
 <details>
 <summary><strong>Bundle for Windows or macOS</strong></summary>
 
-**Windows** — Package the executable, assets and notices in `target/release/bundle/windows/`.
+**Windows** — Package the self-contained executable and notices in `target/release/bundle/windows/`. Native x64 MSVC Release bundles enable full LTO for a smaller executable.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\bundle-windows.ps1

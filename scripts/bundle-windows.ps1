@@ -42,7 +42,20 @@ try {
         if ($Debug) {
             & $cargo build --locked
         } else {
-            & $cargo build --locked --release
+            # Full LTO is validated on the native Windows x64 MSVC release.
+            # Keep the ordinary Release profile for other targets.
+            if ((& $cargo -vV) -contains "host: x86_64-pc-windows-msvc" -and
+                (-not $env:CARGO_BUILD_TARGET -or $env:CARGO_BUILD_TARGET -eq "x86_64-pc-windows-msvc")) {
+                $previousLto = $env:CARGO_PROFILE_RELEASE_LTO
+                try {
+                    $env:CARGO_PROFILE_RELEASE_LTO = "fat"
+                    & $cargo build --locked --release
+                } finally {
+                    $env:CARGO_PROFILE_RELEASE_LTO = $previousLto
+                }
+            } else {
+                & $cargo build --locked --release
+            }
         }
         $buildExitCode = $LASTEXITCODE
     } finally {
@@ -54,7 +67,8 @@ try {
         exit $buildExitCode
     }
 
-    $targetDir = Join-Path $projectDir "target\$buildProfile"
+    $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $projectDir "target" }
+    $targetDir = Join-Path $targetRoot $buildProfile
     $exePath = Join-Path $targetDir $exeName
 
     if (-not (Test-Path $exePath)) {
@@ -63,8 +77,13 @@ try {
     }
 
     $bundleDir = Join-Path $targetDir "bundle\windows\$appName"
-    if (Test-Path $bundleDir) {
-        Remove-Item -Recurse -Force $bundleDir
+    if (Test-Path -LiteralPath $bundleDir) {
+        $resolvedBundle = (Resolve-Path -LiteralPath $bundleDir).ProviderPath
+        $expectedBundle = Join-Path (Resolve-Path -LiteralPath $targetDir).ProviderPath "bundle\windows\$appName"
+        if ($resolvedBundle -ne $expectedBundle) {
+            throw "Bundle directory resolved outside its expected location."
+        }
+        Remove-Item -LiteralPath $resolvedBundle -Recurse -Force
     }
     New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 
@@ -78,10 +97,8 @@ try {
         }
         Copy-Item $noticePath -Destination (Join-Path $bundleDir $noticeFile)
     }
-    $assetsDir = Join-Path $projectDir "assets"
-    if (Test-Path $assetsDir) {
-        Copy-Item -Recurse $assetsDir -Destination (Join-Path $bundleDir "assets")
-    }
+    # Launcher artwork is compiled into the executable. Match the installer
+    # and portable ZIP payload instead of copying the source asset tree.
 
     Write-Host "`nSuccessfully created Windows bundle at:" -ForegroundColor Green
     Write-Host "  $bundledExePath" -ForegroundColor Yellow

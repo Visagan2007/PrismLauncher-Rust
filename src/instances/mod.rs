@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     env,
     fs::{self, File},
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Write},
     path::{Component, Path, PathBuf},
     sync::{
@@ -106,6 +107,7 @@ pub(crate) struct InstanceListing {
     pub instance_uuids: HashMap<String, uuid::Uuid>,
     pub collapsed_groups: HashSet<String>,
     pub group_icons: HashMap<String, String>,
+    pub stamp: u64,
 }
 
 pub(crate) struct InstanceCopyOptions<'a> {
@@ -155,8 +157,7 @@ impl InstanceCopyOptions<'_> {
 
 impl Instance {
     pub(crate) fn persisted_uuid(&self) -> Option<uuid::Uuid> {
-        let value = read_config(&self.path).ok()?.get("uuid")?;
-        uuid::Uuid::parse_str(&value).ok().filter(|uuid| !uuid.is_nil())
+        instance_uuid(&read_config(&self.path).ok()?)
     }
 
     pub fn statusbar_description(&self, show_playtime: bool, hours_only: bool) -> String {
@@ -917,8 +918,8 @@ impl Store {
         Ok((scoped, source))
     }
 
-    fn valid_instance_path(path: &Path, roots: &[PathBuf]) -> bool {
-        let Ok(metadata) = path.symlink_metadata() else { return false };
+    fn instance_config_metadata(path: &Path, roots: &[PathBuf]) -> Option<fs::Metadata> {
+        let metadata = path.symlink_metadata().ok()?;
         let valid = if plain_copy_entry(&metadata) {
             metadata.is_dir()
         } else {
@@ -926,10 +927,17 @@ impl Store {
                 is_directory(&target) && !roots.iter().any(|root| target.starts_with(root))
             })
         };
-        valid && is_file(&path.join(CONFIG))
+        if !valid {
+            return None;
+        }
+        path.join(CONFIG).symlink_metadata().ok().filter(fs::Metadata::is_file)
     }
 
-    fn discover_instance_paths(&self) -> Result<Vec<(String, PathBuf)>> {
+    fn valid_instance_path(path: &Path, roots: &[PathBuf]) -> bool {
+        Self::instance_config_metadata(path, roots).is_some()
+    }
+
+    fn discover_instance_paths(&self) -> Result<Vec<(String, PathBuf, fs::Metadata)>> {
         self.check_primary_instances_dir()?;
         let roots = self.available_roots();
         let mut seen = HashSet::new();
@@ -946,10 +954,11 @@ impl Store {
             for entry in entries {
                 let Ok(id) = entry.file_name().into_string() else { continue };
                 let path = entry.path();
-                if is_instance_id(&id) && Self::valid_instance_path(&path, &roots)
+                if is_instance_id(&id)
+                    && let Some(config) = Self::instance_config_metadata(&path, &roots)
                     && seen.insert(if cfg!(windows) { id.to_lowercase() } else { id.clone() })
                 {
-                    discovered.push((id, path));
+                    discovered.push((id, path, config));
                 }
             }
         }
@@ -1031,23 +1040,27 @@ impl Store {
     }
 
     pub(crate) fn listing_stamp(&self) -> Result<u64> {
-        use std::hash::{DefaultHasher, Hash, Hasher};
+        let hash = self.listing_hasher();
+        let paths = self.discover_instance_paths()?;
+        Ok(Self::hash_listing_paths(hash, &paths))
+    }
+
+    fn listing_hasher(&self) -> DefaultHasher {
         let mut hash = DefaultHasher::new();
-        let stamp = |path: &Path| {
-            fs::symlink_metadata(path).ok().filter(|metadata| metadata.is_file()).map(|metadata| {
-                (metadata.len(), metadata.modified().ok())
-            })
-        };
-        stamp(&self.root.join(groups::GROUPS)).hash(&mut hash);
-        let mut profiles = Vec::new();
-        for (id, path) in self.discover_instance_paths()? {
-            if let Some(config) = stamp(&path.join(CONFIG)) {
-                profiles.push((id, path.clone(), config, stamp(&path.join(PACK))));
-            }
-        }
+        file_stamp(&self.root.join(groups::GROUPS)).hash(&mut hash);
+        // Older installations can retain the group file in the instance root.
+        file_stamp(&self.primary_instances.join(groups::GROUPS)).hash(&mut hash);
+        hash
+    }
+
+    fn hash_listing_paths(mut hash: DefaultHasher, paths: &[(String, PathBuf, fs::Metadata)]) -> u64 {
+        let mut profiles: Vec<_> = paths.iter().collect();
         profiles.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        profiles.hash(&mut hash);
-        Ok(hash.finish())
+        profiles.len().hash(&mut hash);
+        for (id, path, config) in profiles {
+            (id, path, config.len(), config.modified().ok(), file_stamp(&path.join(PACK))).hash(&mut hash);
+        }
+        hash.finish()
     }
 
     #[cfg(test)]
@@ -1057,21 +1070,28 @@ impl Store {
     }
 
     pub(crate) fn list_with_group_visibility(&self) -> Result<InstanceListing> {
+        let hash = self.listing_hasher();
         let groups = self.read_groups()?;
         let membership = groups.membership();
         let mut instances = Vec::new();
         let mut instance_uuids = HashMap::new();
         let roots: Arc<[PathBuf]> = self.available_roots().into();
+        let paths = self.discover_instance_paths()?;
+        // Capture the stamp before reading profiles so a concurrent edit
+        // or UUID migration is detected by the next listing poll.
+        let stamp = Self::hash_listing_paths(hash, &paths);
         // Unsorted on purpose: the final sort key ends with the unique id.
-        for (id, path) in self.discover_instance_paths()? {
+        for (id, path, _) in paths {
             let group = membership
                 .get(id.as_str())
                 .copied()
                 .unwrap_or_default()
                 .to_owned();
             // Keep a broken component file visible so the user can repair, export or remove the instance.
-            if let Ok(instance) = load_instance_profile(id, path, group, true, roots.clone()) {
-                let mut uuid = instance.persisted_uuid();
+            if let Ok(config) = read_config(&path)
+                && let Ok(instance) = instance_from_config(id, path, group, true, roots.clone(), &config)
+            {
+                let mut uuid = instance_uuid(&config);
                 if uuid.is_none() {
                     // Do not change a linked external profile merely by listing it.
                     // Listing also remains usable on read-only installations.
@@ -1107,6 +1127,7 @@ impl Store {
             instance_uuids,
             collapsed_groups: groups.into_collapsed_names(),
             group_icons,
+            stamp,
         })
     }
 
@@ -1558,7 +1579,16 @@ fn rename_for_publish(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 fn has_instance_uuid(config: &Ini) -> bool {
-    config.get("uuid").is_some_and(|value| uuid::Uuid::parse_str(&value).is_ok_and(|id| !id.is_nil()))
+    instance_uuid(config).is_some()
+}
+
+fn instance_uuid(config: &Ini) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(&config.get("uuid")?).ok().filter(|uuid| !uuid.is_nil())
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    metadata.is_file().then(|| (metadata.len(), metadata.modified().ok()))
 }
 
 fn ensure_instance_uuid(directory: &Path) -> Result<()> {
@@ -1574,6 +1604,10 @@ fn load_instance(id: String, path: PathBuf, group: String) -> Result<Instance> {
 
 fn load_instance_profile(id: String, path: PathBuf, group: String, keep_broken: bool, instance_roots: Arc<[PathBuf]>) -> Result<Instance> {
     let config = read_config(&path)?;
+    instance_from_config(id, path, group, keep_broken, instance_roots, &config)
+}
+
+fn instance_from_config(id: String, path: PathBuf, group: String, keep_broken: bool, instance_roots: Arc<[PathBuf]>, config: &Ini) -> Result<Instance> {
     ensure!(config.get("InstanceType").is_none_or(|kind| kind.is_empty() || kind == "OneSix"),
         "Unsupported instance type for {id}");
     let name = config

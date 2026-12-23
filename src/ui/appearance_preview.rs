@@ -9,7 +9,7 @@ use crate::ui::theme::ResolvedTheme;
 /// Extend the ordinary egui font families with installed fonts for the scripts
 /// used by the translation catalog. Preserve the platform's primary UI face.
 pub(super) fn add_language_fonts(definitions: &mut FontDefinitions) {
-    static FONTS: LazyLock<Vec<(String, Arc<FontData>)>> = LazyLock::new(|| {
+    static FONTS: LazyLock<Vec<(String, Vec<u8>, u32)>> = LazyLock::new(|| {
     let mut result = Vec::new();
     let db = super::rich_text::svg_fontdb();
     let mut loaded = std::collections::HashSet::new();
@@ -29,19 +29,17 @@ pub(super) fn add_language_fonts(definitions: &mut FontDefinitions) {
         let families: Vec<_> = names.iter().map(|name| fontdb::Family::Name(name)).collect();
         let Some(id) = db.query(&fontdb::Query { families: &families, ..Default::default() }) else { continue; };
         if !loaded.insert(id) { continue; }
-        if let Some(font) = db.with_face_data(id, |bytes, index| {
-            let mut font = FontData::from_owned(bytes.to_vec());
-            font.index = index;
-            font
-        }) {
+        if let Some((bytes, index)) = db.with_face_data(id, |bytes, index| (bytes.to_vec(), index)) {
             let key = format!("language:{}", loaded.len());
-            result.push((key, Arc::new(font)));
+            result.push((key, bytes, index));
         }
     }
     result
     });
-    for (key, font) in FONTS.iter() {
-        definitions.font_data.insert(key.clone(), font.clone());
+    for (key, bytes, index) in FONTS.iter() {
+        let mut font = FontData::from_static(bytes);
+        font.index = *index;
+        definitions.font_data.insert(key.clone(), Arc::new(font));
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             if let Some(fonts) = definitions.families.get_mut(&family) {
                 fonts.push(key.clone());

@@ -231,20 +231,16 @@ impl Artwork {
     }
 
     pub(super) fn new(ctx: &Context) -> Self {
-        let mut glyphs: HashMap<&'static str, TextureHandle> = Self::glyphs()
-            .iter()
-            .filter_map(|&(name, bytes)| {
-                Self::load_svg_toned(ctx, name, bytes, SvgTone::Normal).map(|icon| (name, icon))
-            })
-            .collect();
-        let disabled_glyphs: HashMap<&'static str, TextureHandle> = Self::glyphs()
-            .iter()
-            .filter_map(|&(name, bytes)| {
-                let disabled_name = format!("{name}-disabled");
-                Self::load_svg_toned(ctx, &disabled_name, bytes, SvgTone::Disabled)
-                    .map(|icon| (name, icon))
-            })
-            .collect();
+        let mut glyphs = HashMap::new();
+        let mut disabled_glyphs = HashMap::new();
+        for &(name, bytes) in Self::glyphs() {
+            if let Some((normal, disabled)) =
+                Self::load_svg_pair(ctx, name, &format!("{name}-disabled"), bytes)
+            {
+                glyphs.insert(name, normal);
+                disabled_glyphs.insert(name, disabled);
+            }
+        }
         if let Some(disabled) = Self::load_svg_toned(
             ctx,
             "grass-disabled",
@@ -266,7 +262,7 @@ impl Artwork {
         ];
         for &(name, bytes) in PIXEL_GLYPHS {
             if let Ok(img) = image::load_from_memory(bytes) {
-                let rgba = img.to_rgba8();
+                let rgba = img.into_rgba8();
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
                 glyphs.insert(name, ctx.load_texture(name, image, egui::TextureOptions::NEAREST));
@@ -293,10 +289,20 @@ impl Artwork {
 
     pub(super) fn load_svg_toned(ctx: &Context, name: &str, bytes: &[u8], tone: SvgTone) -> Option<TextureHandle> {
         let mut pixmap = Self::rasterize_svg(bytes, 96)?;
+        Self::tone_svg(pixmap.data_mut(), tone);
+        Some(Self::upload_svg(ctx, name, &pixmap))
+    }
+
+    fn upload_svg(ctx: &Context, name: &str, pixmap: &resvg::tiny_skia::Pixmap) -> TextureHandle {
+        let image = egui::ColorImage::from_rgba_premultiplied([96, 96], pixmap.data());
+        ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
+    }
+
+    fn tone_svg(pixels: &mut [u8], tone: SvgTone) {
         match tone {
             SvgTone::Normal => {}
             SvgTone::Grayscale => {
-                for rgba in pixmap.data_mut().as_chunks_mut::<4>().0 {
+                for rgba in pixels.as_chunks_mut::<4>().0 {
                     let luminance =
                         (11 * u16::from(rgba[0]) + 16 * u16::from(rgba[1]) + 5 * u16::from(rgba[2])) / 32;
                     rgba[..3].fill(luminance as u8);
@@ -305,7 +311,7 @@ impl Artwork {
             SvgTone::Disabled => {
                 // Match Qt QCommonStyle::generatedIconPixmap(QIcon::Disabled) grayscale curve
                 // so dark-theme disabled icons stay pure neutral gray instead of tinted red/color.
-                for rgba in pixmap.data_mut().as_chunks_mut::<4>().0 {
+                for rgba in pixels.as_chunks_mut::<4>().0 {
                     let luminance =
                         (11 * u16::from(rgba[0]) + 16 * u16::from(rgba[1]) + 5 * u16::from(rgba[2])) / 32;
                     let alpha = u16::from(rgba[3]);
@@ -314,38 +320,58 @@ impl Artwork {
                 }
             }
         }
-        let image = egui::ColorImage::from_rgba_premultiplied([96, 96], pixmap.data());
-        Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
     }
 
-    pub(super) fn load_png_toned(
+    fn load_svg_pair(
         ctx: &Context,
         name: &str,
+        disabled_name: &str,
         bytes: &[u8],
-        tone: SvgTone,
-        options: egui::TextureOptions,
-    ) -> Option<TextureHandle> {
-        let img = image::load_from_memory(bytes).ok()?;
-        let mut rgba = img.to_rgba8();
-        match tone {
-            SvgTone::Normal => {}
-            SvgTone::Grayscale => {
-                for px in rgba.as_chunks_mut::<4>().0 {
-                    let lum = (11 * u16::from(px[0]) + 16 * u16::from(px[1]) + 5 * u16::from(px[2])) / 32;
-                    px[..3].fill(lum as u8);
-                }
-            }
-            SvgTone::Disabled => {
-                for px in rgba.as_chunks_mut::<4>().0 {
-                    let lum = (11 * u16::from(px[0]) + 16 * u16::from(px[1]) + 5 * u16::from(px[2])) / 32;
-                    let disabled_gray = ((lum * 173 + 45 * 255) / 255) as u8;
-                    px[..3].fill(disabled_gray);
-                }
-            }
-        }
+    ) -> Option<(TextureHandle, TextureHandle)> {
+        let mut pixmap = Self::rasterize_svg(bytes, 96)?;
+        let normal = Self::upload_svg(ctx, name, &pixmap);
+        Self::tone_svg(pixmap.data_mut(), SvgTone::Disabled);
+        let disabled = Self::upload_svg(ctx, disabled_name, &pixmap);
+        Some((normal, disabled))
+    }
+
+    fn load_png_pair(
+        ctx: &Context,
+        name: &str,
+        disabled_name: &str,
+        bytes: &[u8],
+    ) -> Option<(TextureHandle, TextureHandle)> {
+        let mut rgba = image::load_from_memory(bytes).ok()?.into_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
         let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-        Some(ctx.load_texture(name, color, options))
+        let normal = ctx.load_texture(name, color, egui::TextureOptions::LINEAR);
+        for px in rgba.as_chunks_mut::<4>().0 {
+            let lum = (11 * u16::from(px[0]) + 16 * u16::from(px[1]) + 5 * u16::from(px[2])) / 32;
+            let gray = ((lum * 173 + 45 * 255) / 255) as u8;
+            px[..3].fill(gray);
+        }
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let disabled = ctx.load_texture(disabled_name, color, egui::TextureOptions::LINEAR);
+        Some((normal, disabled))
+    }
+
+    fn load_icon_pair(
+        &mut self,
+        ctx: &Context,
+        key: &'static str,
+        name: &str,
+        format: icon_theme::IconFormat,
+        bytes: &[u8],
+    ) {
+        let disabled_name = format!("{name}-disabled");
+        let pair = match format {
+            icon_theme::IconFormat::Svg => Self::load_svg_pair(ctx, name, &disabled_name, bytes),
+            icon_theme::IconFormat::Png => Self::load_png_pair(ctx, name, &disabled_name, bytes),
+        };
+        if let Some((normal, disabled)) = pair {
+            self.glyphs.insert(key, normal);
+            self.disabled_glyphs.insert(key, disabled);
+        }
     }
 
     pub(super) fn reload_icon_registry(&mut self, iconthemes_dir: Option<&Path>) {
@@ -397,12 +423,10 @@ impl Artwork {
                 match payload {
                     #[cfg(target_os = "macos")]
                     icon_theme::IconPayload::MacStock(bytes) => {
-                        if let Some(texture) = Self::load_png_toned(ctx, &format!("{resolved_id}:{key}:native"), &bytes, SvgTone::Normal, egui::TextureOptions::LINEAR) {
-                            self.glyphs.insert(key, texture);
-                        }
-                        if let Some(texture) = Self::load_png_toned(ctx, &format!("{resolved_id}:{key}:native-disabled"), &bytes, SvgTone::Disabled, egui::TextureOptions::LINEAR) {
-                            self.disabled_glyphs.insert(key, texture);
-                        }
+                        self.load_icon_pair(
+                            ctx, key, &format!("{resolved_id}:{key}:native"),
+                            icon_theme::IconFormat::Png, &bytes,
+                        );
                     }
                     #[cfg(windows)]
                     icon_theme::IconPayload::WindowsStock(mut pixels) => {
@@ -421,89 +445,13 @@ impl Artwork {
                         ));
                     }
                     icon_theme::IconPayload::Static { format, bytes } => {
-                        let tex_name = format!("{resolved_id}:{key}");
-                        let dis_name = format!("{resolved_id}:{key}-disabled");
-                        match format {
-                            icon_theme::IconFormat::Svg => {
-                                if let Some(tex) =
-                                    Self::load_svg_toned(ctx, &tex_name, bytes, SvgTone::Normal)
-                                {
-                                    self.glyphs.insert(key, tex);
-                                }
-                                if let Some(tex) = Self::load_svg_toned(
-                                    ctx,
-                                    &dis_name,
-                                    bytes,
-                                    SvgTone::Disabled,
-                                ) {
-                                    self.disabled_glyphs.insert(key, tex);
-                                }
-                            }
-                            icon_theme::IconFormat::Png => {
-                                if let Some(tex) = Self::load_png_toned(
-                                    ctx,
-                                    &tex_name,
-                                    bytes,
-                                    SvgTone::Normal,
-                                    egui::TextureOptions::LINEAR,
-                                ) {
-                                    self.glyphs.insert(key, tex);
-                                }
-                                if let Some(tex) = Self::load_png_toned(
-                                    ctx,
-                                    &dis_name,
-                                    bytes,
-                                    SvgTone::Disabled,
-                                    egui::TextureOptions::LINEAR,
-                                ) {
-                                    self.disabled_glyphs.insert(key, tex);
-                                }
-                            }
-                        }
+                        self.load_icon_pair(ctx, key, &format!("{resolved_id}:{key}"), format, bytes);
                     }
                     icon_theme::IconPayload::File { format, path } => {
                         let Ok(bytes) = fs::read(&path) else {
                             continue;
                         };
-                        let tex_name = format!("custom:{resolved_id}:{key}");
-                        let dis_name = format!("custom:{resolved_id}:{key}-disabled");
-                        match format {
-                            icon_theme::IconFormat::Svg => {
-                                if let Some(tex) =
-                                    Self::load_svg_toned(ctx, &tex_name, &bytes, SvgTone::Normal)
-                                {
-                                    self.glyphs.insert(key, tex);
-                                }
-                                if let Some(tex) = Self::load_svg_toned(
-                                    ctx,
-                                    &dis_name,
-                                    &bytes,
-                                    SvgTone::Disabled,
-                                ) {
-                                    self.disabled_glyphs.insert(key, tex);
-                                }
-                            }
-                            icon_theme::IconFormat::Png => {
-                                if let Some(tex) = Self::load_png_toned(
-                                    ctx,
-                                    &tex_name,
-                                    &bytes,
-                                    SvgTone::Normal,
-                                    egui::TextureOptions::LINEAR,
-                                ) {
-                                    self.glyphs.insert(key, tex);
-                                }
-                                if let Some(tex) = Self::load_png_toned(
-                                    ctx,
-                                    &dis_name,
-                                    &bytes,
-                                    SvgTone::Disabled,
-                                    egui::TextureOptions::LINEAR,
-                                ) {
-                                    self.disabled_glyphs.insert(key, tex);
-                                }
-                            }
-                        }
+                        self.load_icon_pair(ctx, key, &format!("custom:{resolved_id}:{key}"), format, &bytes);
                     }
                 }
             }
@@ -729,7 +677,7 @@ impl Artwork {
             return Some(texture.id());
         }
         let image = image::load_from_memory(bytes).ok()?;
-        let rgba = image.to_rgba8();
+        let rgba = image.into_rgba8();
         let color = egui::ColorImage::from_rgba_unmultiplied(
             [rgba.width() as usize, rgba.height() as usize],
             rgba.as_raw(),
@@ -768,6 +716,51 @@ pub(super) fn draw_prism(ui: &Ui, rect: egui::Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_svg_textures_match_independent_rasterizations() {
+        let ctx = Context::default();
+        for &(name, bytes) in Artwork::glyphs() {
+            let (normal, disabled) = Artwork::load_svg_pair(&ctx, name, "disabled", bytes).unwrap();
+            let reference_normal = Artwork::rasterize_svg(bytes, 96).unwrap();
+            let mut reference_disabled = Artwork::rasterize_svg(bytes, 96).unwrap();
+            for rgba in reference_disabled.data_mut().as_chunks_mut::<4>().0 {
+                let luminance = (11 * u16::from(rgba[0]) + 16 * u16::from(rgba[1]) + 5 * u16::from(rgba[2])) / 32;
+                let alpha = u16::from(rgba[3]);
+                rgba[..3].fill(((luminance * 173 + 45 * alpha) / 255).min(alpha) as u8);
+            }
+            let delta = ctx.tex_manager().write().take_delta();
+            for (handle, reference) in [(&normal, reference_normal), (&disabled, reference_disabled)] {
+                let (_, uploaded) = delta.set.iter().find(|(id, _)| *id == handle.id()).unwrap();
+                let expected = egui::ColorImage::from_rgba_premultiplied([96, 96], reference.data());
+                assert!(uploaded.image == egui::ImageData::Color(Arc::new(expected)), "{name}");
+                assert_eq!(uploaded.options, egui::TextureOptions::LINEAR);
+            }
+        }
+        assert!(Artwork::load_svg_pair(&ctx, "bad", "bad-disabled", b"invalid").is_none());
+    }
+
+    #[test]
+    fn paired_png_textures_preserve_straight_alpha_and_disabled_gray() -> Result<()> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        let pixels = [20, 100, 200, 128, 255, 0, 25, 255];
+        image::RgbaImage::from_raw(2, 1, pixels.to_vec()).unwrap()
+            .write_to(&mut png, image::ImageFormat::Png)?;
+        let ctx = Context::default();
+        let (normal, disabled) = Artwork::load_png_pair(&ctx, "normal", "disabled", png.get_ref()).unwrap();
+        let delta = ctx.tex_manager().write().take_delta();
+        let expected = [
+            (&normal, pixels),
+            (&disabled, [104, 104, 104, 128, 106, 106, 106, 255]),
+        ];
+        for (handle, rgba) in expected {
+            let (_, uploaded) = delta.set.iter().find(|(id, _)| *id == handle.id()).unwrap();
+            let expected = egui::ColorImage::from_rgba_unmultiplied([2, 1], &rgba);
+            assert!(uploaded.image == egui::ImageData::Color(Arc::new(expected)));
+            assert_eq!(uploaded.options, egui::TextureOptions::LINEAR);
+        }
+        Ok(())
+    }
 
     #[test]
     fn account_face_stamp_matches_without_allocating() {

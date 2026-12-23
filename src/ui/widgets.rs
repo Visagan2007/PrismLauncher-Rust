@@ -263,14 +263,20 @@ pub(super) fn windows_fonts_dir() -> PathBuf {
 }
 
 #[cfg(windows)]
-pub(super) fn add_windows_ui_fonts(defs: &mut egui::FontDefinitions) -> bool {
-    let directory = windows_fonts_dir();
-    let regular = fs::read(directory.join("segoeui.ttf")).ok();
-    let has_regular = regular.is_some();
+pub(super) fn add_windows_ui_fonts(defs: &mut egui::FontDefinitions) {
+    static FONTS: std::sync::LazyLock<[Option<Vec<u8>>; 3]> = std::sync::LazyLock::new(|| {
+        let directory = windows_fonts_dir();
+        [
+            fs::read(directory.join("segoeui.ttf")).ok(),
+            fs::read(directory.join("segoeuib.ttf")).or_else(|_| fs::read(directory.join("seguisb.ttf"))).ok(),
+            fs::read(directory.join("tahomabd.ttf")).ok(),
+        ]
+    });
+    let [regular, ui_bold, welcome_bold] = &*FONTS;
     if let Some(data) = regular {
         let name = "Segoe UI".to_owned();
         defs.font_data
-            .insert(name.clone(), Arc::new(egui::FontData::from_owned(data)));
+            .insert(name.clone(), Arc::new(egui::FontData::from_static(data)));
         defs.families
             .entry(egui::FontFamily::Proportional)
             .or_default()
@@ -281,25 +287,16 @@ pub(super) fn add_windows_ui_fonts(defs: &mut egui::FontDefinitions) -> bool {
         .entry(egui::FontFamily::Proportional)
         .or_default()
         .clone();
-    let mut register_named_family = |family_name: &str, bytes: Vec<u8>| {
+    for (family_name, bytes) in [(WINDOWS_UI_BOLD, ui_bold), (WINDOWS_WELCOME_BOLD, welcome_bold)] {
+        let Some(bytes) = bytes else { continue };
         let key = family_name.to_owned();
         defs.font_data
-            .insert(key.clone(), Arc::new(egui::FontData::from_owned(bytes)));
+            .insert(key.clone(), Arc::new(egui::FontData::from_static(bytes)));
         let mut family = base_family.clone();
         family.insert(0, key);
         defs.families
             .insert(egui::FontFamily::Name(Arc::from(family_name)), family);
-    };
-    if let Ok(ui_bold) =
-        fs::read(directory.join("segoeuib.ttf")).or_else(|_| fs::read(directory.join("seguisb.ttf")))
-    {
-        register_named_family(WINDOWS_UI_BOLD, ui_bold);
     }
-    let Ok(bold) = fs::read(directory.join("tahomabd.ttf")) else {
-        return has_regular;
-    };
-    register_named_family(WINDOWS_WELCOME_BOLD, bold);
-    true
 }
 
 pub(super) fn ui_bold_font(ui: &Ui, size: f32) -> FontId {
@@ -344,7 +341,15 @@ pub(super) fn page_heading_label(ui: &mut Ui, title: &str) -> Response {
     )
 }
 
-pub(super) fn load_system_cjk_fonts() -> Vec<(&'static str, Vec<u8>)> {
+pub(super) fn load_system_cjk_fonts() -> &'static [(&'static str, Vec<u8>)] {
+    // Egui's borrowed font data can share these immutable system font bytes
+    // with its parsed font faces instead of cloning entire font collections.
+    static FONTS: std::sync::LazyLock<Vec<(&'static str, Vec<u8>)>> =
+        std::sync::LazyLock::new(read_system_cjk_fonts);
+    &FONTS
+}
+
+fn read_system_cjk_fonts() -> Vec<(&'static str, Vec<u8>)> {
     let mut fonts = Vec::new();
     #[cfg(target_os = "windows")]
     {

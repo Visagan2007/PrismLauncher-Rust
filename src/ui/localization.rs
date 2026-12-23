@@ -1,7 +1,7 @@
 //! Live launcher translations and regional formatting.
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
@@ -11,6 +11,11 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use eframe::egui;
+use icu_datetime::{
+    DateTimeFormatter,
+    fieldsets::{YMD, YMDT},
+};
+use icu_decimal::DecimalFormatter;
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
 
@@ -937,6 +942,9 @@ impl LanguageManager {
         self.auto_select = automatic;
         self.initial_selection_required = language.trim().is_empty();
         *language = normalize_id(language);
+        // Record what was present before loading so the first sync skips
+        // unchanged files while still detecting concurrent edits.
+        self.files = self.file_stamp(language);
         let valid_index = self.reload_catalog(language);
         self.refresh_requested = automatic || language != ENGLISH || !valid_index;
         self.load_selected(language);
@@ -1147,43 +1155,64 @@ pub(in crate::ui) fn tr_plural(source: &str, count: u64) -> String {
     substitute(text.as_deref().unwrap_or(source), &[], Some(count))
 }
 
-fn regional_locale() -> Option<icu_locale::Locale> {
+struct RegionalFormatters {
+    region: String,
+    locale: Option<icu_locale::Locale>,
+    number: OnceCell<Option<DecimalFormatter>>,
+    date: OnceCell<Option<DateTimeFormatter<YMD>>>,
+    datetime: OnceCell<Option<DateTimeFormatter<YMDT>>>,
+}
+
+thread_local! {
+    static FORMATTERS: RefCell<Option<RegionalFormatters>> = const { RefCell::new(None) };
+}
+
+fn with_regional_formatters<T>(f: impl FnOnce(&RegionalFormatters) -> Option<T>) -> Option<T> {
     ACTIVE.with(|active| {
         let active = active.borrow();
         let region = &active.as_ref()?.region;
-        region.split('@').next()?.replace('_', "-").parse().ok()
+        FORMATTERS.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            if cached.as_ref().is_none_or(|formatters| &formatters.region != region) {
+                *cached = Some(RegionalFormatters {
+                    region: region.clone(),
+                    locale: region.split('@').next()?.replace('_', "-").parse().ok(),
+                    number: OnceCell::new(),
+                    date: OnceCell::new(),
+                    datetime: OnceCell::new(),
+                });
+            }
+            f(cached.as_ref()?)
+        })
     })
 }
 
 pub(in crate::ui) fn number(value: &str) -> String {
-    use icu_decimal::{DecimalFormatter, input::Decimal};
-    let Some(locale) = regional_locale() else {
-        return value.into();
-    };
+    use icu_decimal::input::Decimal;
     let Ok(decimal) = value.parse::<Decimal>() else {
         return value.into();
     };
-    DecimalFormatter::try_new(locale.into(), Default::default())
-        .ok()
-        .map(|formatter| formatter.format(&decimal).to_string())
-        .unwrap_or_else(|| value.into())
+    with_regional_formatters(|cached| {
+        let formatter = cached.number.get_or_init(|| {
+            DecimalFormatter::try_new(cached.locale.clone()?.into(), Default::default()).ok()
+        }).as_ref()?;
+        Some(formatter.format(&decimal).to_string())
+    }).unwrap_or_else(|| value.into())
 }
 
 pub(in crate::ui) fn date(year: i32, month: u8, day: u8) -> Option<String> {
-    use icu_datetime::{DateTimeFormatter, fieldsets::YMD, input::Date};
-    let locale = regional_locale()?;
+    use icu_datetime::input::Date;
     let date = Date::try_new_iso(year, month, day).ok()?;
-    let formatter = DateTimeFormatter::try_new(locale.into(), YMD::short()).ok()?;
-    Some(formatter.format(&date).to_string())
+    with_regional_formatters(|cached| {
+        let formatter = cached.date.get_or_init(|| {
+            DateTimeFormatter::try_new(cached.locale.clone()?.into(), YMD::short()).ok()
+        }).as_ref()?;
+        Some(formatter.format(&date).to_string())
+    })
 }
 
 pub(in crate::ui) fn datetime(millis: i64) -> Option<String> {
-    use icu_datetime::{
-        DateTimeFormatter,
-        fieldsets::YMD,
-        input::{Date, DateTime, Time},
-    };
-    let locale = regional_locale()?;
+    use icu_datetime::input::{Date, DateTime, Time};
     let value = jiff::Timestamp::from_millisecond(millis).ok()?
         .to_zoned_datetime(jiff::tz::TimeZone::system());
     let datetime = DateTime {
@@ -1196,8 +1225,12 @@ pub(in crate::ui) fn datetime(millis: i64) -> Option<String> {
         )
         .ok()?,
     };
-    let formatter = DateTimeFormatter::try_new(locale.into(), YMD::short().with_time_hm()).ok()?;
-    Some(formatter.format(&datetime).to_string())
+    with_regional_formatters(|cached| {
+        let formatter = cached.datetime.get_or_init(|| {
+            DateTimeFormatter::try_new(cached.locale.clone()?.into(), YMD::short().with_time_hm()).ok()
+        }).as_ref()?;
+        Some(formatter.format(&datetime).to_string())
+    })
 }
 
 pub(in crate::ui) fn statusbar(
@@ -1205,7 +1238,7 @@ pub(in crate::ui) fn statusbar(
     show_time: bool,
     hours_only: bool,
 ) -> String {
-    if regional_locale().is_none() {
+    if with_regional_formatters(|cached| cached.locale.as_ref().map(|_| ())).is_none() {
         return instance.statusbar_description(show_time, hours_only);
     }
     let mut description = tr_args("Minecraft %1", &[&instance.version]);
@@ -1334,6 +1367,9 @@ mod tests {
         let mut selected = "Deutsch".into();
         let ctx = egui::Context::default();
         manager.initialize(profile.path(), &mut selected, false);
+        let initial_translation = manager.translation.clone();
+        manager.sync(&ctx, &mut selected, false);
+        assert!(Arc::ptr_eq(&initial_translation, &manager.translation));
         manager.system = "en_US".into();
         manager.region = "en_US".into();
         assert_eq!(selected, "de");
@@ -1383,6 +1419,81 @@ msgstr "Unfertig"
         let _locale = manager.activate(&selected, true);
         assert_eq!(tr("Launch"), "Launch");
         Ok(())
+    }
+
+    #[test]
+    fn regional_formatters_match_uncached_output_across_nested_locale_scopes() {
+        use icu_decimal::input::Decimal;
+        use icu_datetime::input::Date;
+        let manager = LanguageManager::default();
+        let outer = manager.activate("en_US", false);
+        for region in ["de_DE", "ar_EG", "ja_JP", "en_US@calendar=gregorian"] {
+            let _inner = manager.activate(region, false);
+            let locale: icu_locale::Locale = region.split('@').next().unwrap().replace('_', "-").parse().unwrap();
+            let decimal = DecimalFormatter::try_new(locale.clone().into(), Default::default()).unwrap();
+            let dates = DateTimeFormatter::try_new(locale.clone().into(), YMD::short()).unwrap();
+            let date_times = DateTimeFormatter::try_new(locale.into(), YMD::short().with_time_hm()).unwrap();
+            for value in ["1234.5", "-1234.50", "0", "123456789.012"] {
+                let expected = decimal.format(&value.parse::<Decimal>().unwrap()).to_string();
+                assert_eq!(number(value), expected);
+                assert_eq!(number(value), expected);
+            }
+            assert_eq!(number("invalid"), "invalid");
+            let day = Date::try_new_iso(2026, 12, 18).unwrap();
+            assert_eq!(date(2026, 12, 18), Some(dates.format(&day).to_string()));
+            assert_eq!(date(2026, 2, 31), None);
+            let millis = 1_700_000_000_000;
+            let zoned = jiff::Timestamp::from_millisecond(millis).unwrap().to_zoned_datetime(jiff::tz::TimeZone::system());
+            let date_time = icu_datetime::input::DateTime {
+                date: Date::try_new_iso(i32::from(zoned.year()), zoned.month() as u8, zoned.day() as u8).unwrap(),
+                time: icu_datetime::input::Time::try_new(zoned.hour() as u8, zoned.minute() as u8, zoned.second() as u8, 0).unwrap(),
+            };
+            assert_eq!(datetime(millis), Some(date_times.format(&date_time).to_string()));
+        }
+        assert_eq!(number("1234.5"), "1,234.5");
+        {
+            let _invalid = manager.activate("!invalid", false);
+            assert_eq!(number("1234.5"), "1234.5");
+            assert_eq!(date(2026, 12, 18), None);
+            assert_eq!(datetime(1_700_000_000_000), None);
+        }
+        assert_eq!(number("1234.5"), "1,234.5");
+        drop(outer);
+        assert_eq!(number("1234.5"), "1234.5");
+    }
+
+    #[test]
+    #[ignore = "manual formatter performance comparison"]
+    fn regional_formatter_reuse_benchmark() {
+        use icu_datetime::input::Date;
+        use icu_decimal::input::Decimal;
+        use std::hint::black_box;
+
+        let manager = LanguageManager::default();
+        let _locale = manager.activate("de_DE", false);
+        let mut uncached = Vec::new();
+        let mut cached = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..2000 {
+                let locale = "de_DE".replace('_', "-").parse::<icu_locale::Locale>().unwrap();
+                let number_formatter = DecimalFormatter::try_new(locale.into(), Default::default()).unwrap();
+                black_box(number_formatter.format(&"1234.50".parse::<Decimal>().unwrap()).to_string());
+                let locale = "de_DE".replace('_', "-").parse::<icu_locale::Locale>().unwrap();
+                let date_formatter = DateTimeFormatter::try_new(locale.into(), YMD::short()).unwrap();
+                black_box(date_formatter.format(&Date::try_new_iso(2026, 12, 18).unwrap()).to_string());
+            }
+            uncached.push(start.elapsed());
+            let start = Instant::now();
+            for _ in 0..2000 {
+                black_box(number("1234.50"));
+                black_box(date(2026, 12, 18));
+            }
+            cached.push(start.elapsed());
+        }
+        uncached.sort_unstable();
+        cached.sort_unstable();
+        println!("Uncached median {:?}, cached median {:?}", uncached[2], cached[2]);
     }
 
     #[test]

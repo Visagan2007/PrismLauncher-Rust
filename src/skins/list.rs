@@ -70,7 +70,7 @@ impl SkinList {
         {
             for entry in &doc.skins {
                 if let Ok(skin) = SkinModel::from_index_entry(&self.dir, entry) {
-                    let key = skin.name().to_lowercase();
+                    let key = skin.name_str().to_lowercase();
                     if seen_names.insert(key) {
                         loaded.push(skin);
                     }
@@ -141,15 +141,15 @@ impl SkinList {
     }
 
     pub fn index_of(&self, name: &str) -> Option<usize> {
-        self.skins.iter().position(|s| s.name() == name)
+        self.skins.iter().position(|s| s.name_str() == name)
     }
 
     pub fn get(&self, name: &str) -> Option<&SkinModel> {
-        self.skins.iter().find(|s| s.name() == name)
+        self.skins.iter().find(|s| s.name_str() == name)
     }
 
     pub fn get_mut(&mut self, name: &str) -> Option<&mut SkinModel> {
-        self.skins.iter_mut().find(|s| s.name() == name)
+        self.skins.iter_mut().find(|s| s.name_str() == name)
     }
 
     pub fn selected_account_skin_index(&self, account: Option<&Account>) -> Option<usize> {
@@ -158,7 +158,7 @@ impl SkinList {
             && let Some(idx) = self
                 .skins
                 .iter()
-                .position(|s| s.name().eq_ignore_ascii_case(&skin.name))
+                .position(|s| s.name_str().eq_ignore_ascii_case(&skin.name))
         {
             return Some(idx);
         }

@@ -113,35 +113,8 @@ fn file_drop_payload(paths: &[PathBuf]) -> Vec<u8> {
 /// Decodes a screenshot PNG and scales it down to fit within `max_side x max_side` straight RGBA bytes.
 pub(super) fn decode_thumbnail_rgba(path: &Path, max_side: u32) -> Result<(Vec<u8>, u32, u32)> {
     ensure!(is_png(path), "Screenshot must be a PNG file");
-    let metadata = fs::symlink_metadata(path).context("Read screenshot metadata")?;
-    ensure!(metadata.is_file(), "Screenshot must be a regular file");
-    ensure!(
-        metadata.len() <= MAX_SCREENSHOT_BYTES,
-        "Screenshot file exceeds 64 MiB"
-    );
-    let file = File::open(path).context("Open screenshot file")?;
-    let mut bytes = Vec::new();
-    file.take(MAX_SCREENSHOT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context("Read screenshot file")?;
-    ensure!(
-        bytes.len() as u64 <= MAX_SCREENSHOT_BYTES,
-        "Screenshot file exceeds 64 MiB"
-    );
-
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DIMENSION);
-    limits.max_image_height = Some(MAX_DIMENSION);
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    let decoder =
-        PngDecoder::with_limits(Cursor::new(bytes), limits).context("Read PNG screenshot")?;
-    let (width, height) = decoder.dimensions();
-    ensure!(
-        u64::from(width) * u64::from(height) <= MAX_PIXELS,
-        "Screenshot exceeds the pixel limit"
-    );
-    let img = DynamicImage::from_decoder(decoder).context("Decode PNG screenshot")?;
-    let thumb = if width > max_side || height > max_side {
+    let img = decode_bounded_png(path)?;
+    let thumb = if img.width() > max_side || img.height() > max_side {
         img.thumbnail(max_side, max_side)
     } else {
         img
@@ -151,8 +124,7 @@ pub(super) fn decode_thumbnail_rgba(path: &Path, max_side: u32) -> Result<(Vec<u
     Ok((rgba.into_raw(), tw, th))
 }
 
-fn decode_image(path: &Path) -> Result<egui::ColorImage> {
-    ensure!(is_png(path), "Select a PNG screenshot");
+fn decode_bounded_png(path: &Path) -> Result<DynamicImage> {
     let metadata = fs::symlink_metadata(path).context("Read screenshot metadata")?;
     ensure!(metadata.is_file(), "Screenshot must be a regular file");
     ensure!(
@@ -180,9 +152,13 @@ fn decode_image(path: &Path) -> Result<egui::ColorImage> {
         u64::from(width) * u64::from(height) <= MAX_PIXELS,
         "Screenshot exceeds the pixel limit"
     );
-    let rgba = DynamicImage::from_decoder(decoder)
-        .context("Decode PNG screenshot")?
-        .into_rgba8();
+    DynamicImage::from_decoder(decoder).context("Decode PNG screenshot")
+}
+
+fn decode_image(path: &Path) -> Result<egui::ColorImage> {
+    ensure!(is_png(path), "Select a PNG screenshot");
+    let rgba = decode_bounded_png(path)?.into_rgba8();
+    let (width, height) = rgba.dimensions();
 
     // egui-winit 0.31 passes ColorImage bytes directly to the native RGBA
     // clipboard encoder. Keep straight alpha here, which is only used for copy.
@@ -288,6 +264,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             pixels
         );
+        let (thumbnail, width, height) = decode_thumbnail_rgba(&path, 2)?;
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(thumbnail, pixels.concat());
+        let (_, width, height) = decode_thumbnail_rgba(&path, 1)?;
+        assert_eq!((width, height), (1, 1));
         Ok(())
     }
 
@@ -302,9 +283,11 @@ mod tests {
             assert!(copy_image(context, &path).is_err())
         });
         assert!(output.platform_output.commands.is_empty());
+        assert!(decode_thumbnail_rgba(&path, 128).is_err());
 
         RgbaImage::new(MAX_DIMENSION + 1, 1).save(&path)?;
         assert!(decode_image(&path).is_err());
+        assert!(decode_thumbnail_rgba(&path, 128).is_err());
         assert!(decode_image(directory.path()).is_err());
         Ok(())
     }

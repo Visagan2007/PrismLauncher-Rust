@@ -131,6 +131,7 @@ fn instance_listing_events_refresh_external_additions_renames_edits_and_removals
     let other = store.clone();
     let ctx = Context::default();
     let mut launcher = Launcher::new_with_context(&ctx, store);
+    assert_eq!(launcher.instance_listing_stamp, Some(other.listing_stamp()?));
     let refresh = |launcher: &mut Launcher| -> Result<()> {
         launcher.tx.send(Event::InstanceListingStamp {
             directory: other.instances_dir().to_path_buf(),
@@ -139,10 +140,13 @@ fn instance_listing_events_refresh_external_additions_renames_edits_and_removals
         launcher.events(&ctx);
         Ok(())
     };
+    launcher.world_join_support.insert("cached-capability".into(), Request::Idle);
     refresh(&mut launcher)?;
+    assert!(launcher.world_join_support.contains_key("cached-capability"));
     let instance = other.create("Added externally", "Fixture group", "1.21.1", "default")?;
     refresh(&mut launcher)?;
     assert_eq!(launcher.instances.len(), 1);
+    assert!(launcher.world_join_support.is_empty());
     launcher.select(instance.id.clone());
     launcher.open_edit_log(instance.clone());
     launcher.log_instance = Some(instance.id.clone());
@@ -175,6 +179,10 @@ fn instance_listing_events_refresh_external_additions_renames_edits_and_removals
     assert!(launcher.active_launch.is_none());
     assert!(!launcher.instance_badges.contains_key(&moved_id));
     assert!(launcher.selected_instance().unwrap().total_time_played >= 3);
+
+    other.rename(launcher.selected_instance().unwrap(), "Externally edited label")?;
+    refresh(&mut launcher)?;
+    assert_eq!(launcher.selected_instance().unwrap().name, "Externally edited label");
 
     fs::write(moved.join("mmc-pack.json"), b"{invalid")?;
     refresh(&mut launcher)?;

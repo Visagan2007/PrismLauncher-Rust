@@ -723,11 +723,10 @@ impl Launcher {
             return;
         }
         let mut defs = egui::FontDefinitions::default();
-        let fallback_fonts = load_system_cjk_fonts();
-        for (name, data) in fallback_fonts {
+        for &(name, ref data) in load_system_cjk_fonts() {
             defs.font_data.insert(
                 name.to_owned(),
-                Arc::new(egui::FontData::from_owned(data)),
+                Arc::new(egui::FontData::from_static(data)),
             );
             if let Some(family) = defs.families.get_mut(&egui::FontFamily::Proportional) {
                 family.push(name.to_owned());
@@ -1107,6 +1106,7 @@ impl Launcher {
                 instance_uuids,
                 collapsed_groups: collapsed,
                 group_icons: icons,
+                stamp,
             }) => {
                 let mut current_ids = HashMap::new();
                 for (index, instance) in instances.iter().enumerate() {
@@ -1184,6 +1184,7 @@ impl Launcher {
                 self.instances = instances;
                 self.collapsed = collapsed;
                 self.group_icons = icons;
+                self.instance_listing_stamp = Some(stamp);
                 if let Some(id) = new_selection {
                     self.select(id);
                 } else if self.selected.is_some() && (selected_replaced || self.selected_instance().is_none()) {
