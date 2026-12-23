@@ -56,6 +56,16 @@
 
 The launcher manages Minecraft: Java Edition. Windows is the primary test platform, with macOS and Linux verification documented by feature in the parity audit.
 
+## Available on Rustyard
+
+Prism Launcher (Rust) is proudly listed on **[Rustyard](https://rustyard.store/)**, a community-driven platform dedicated to discovering and installing applications built with Rust.
+
+A huge thank you to the Rustyard maintainers and contributors for their thoughtful review, valuable feedback, and continued efforts to support the open-source Rust ecosystem. Their work makes it easier for independent developers to share their projects and for users to discover Rust-powered alternatives.
+
+You can discover and install Prism Launcher (Rust) directly through Rustyard.
+
+[**Discover and install Prism Launcher (Rust) on Rustyard →**](https://rustyard.store/apps/prism-launcher-rust/)
+
 ## Download
 
 Choose **x64** (`x86_64`) for Intel or AMD processors and **ARM64** (`aarch64`) for Apple Silicon or other 64-bit Arm devices. These links download files from the [latest release][latest].
