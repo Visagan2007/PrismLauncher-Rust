@@ -15,6 +15,10 @@
 </p>
 
 <p align="center">
+  <a href="https://rustyard.store/apps/prism-launcher-rust/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard"></a>
+</p>
+
+<p align="center">
   <a href="#download"><strong>Choose a build</strong></a> &nbsp;·&nbsp;
   <a href="#getting-started">First launch</a> &nbsp;·&nbsp;
   <a href="#modpacks">Modpacks</a> &nbsp;·&nbsp;
