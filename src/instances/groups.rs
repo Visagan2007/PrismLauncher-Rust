@@ -126,6 +126,10 @@ impl Store {
         Ok(groups)
     }
 
+    pub(crate) fn group_names(&self) -> Result<Vec<String>> {
+        Ok(self.read_groups()?.groups.into_keys().filter(|name| !name.is_empty()).collect())
+    }
+
     pub(crate) fn set_group_icon(&self, name: &str, icon: &str) -> Result<()> {
         ensure!(!name.is_empty(), "Ungrouped cannot have an instance group icon");
         ensure!(

@@ -138,7 +138,7 @@ jobs:
           rustup update stable --no-self-update
           rustup target add --toolchain stable "$BUILD_TARGET"
           if [[ "$BUILD_TARGET" == x86_64-pc-windows-msvc ]]; then
-            CARGO_PROFILE_RELEASE_LTO=fat cargo +stable build --release --locked --target "$BUILD_TARGET"
+            CARGO_PROFILE_RELEASE_LTO=fat cargo +stable build --release --locked --target "$BUILD_TARGET" --config scripts/windows-x64-release.toml
           else
             cargo +stable build --release --locked --target "$BUILD_TARGET"
           fi

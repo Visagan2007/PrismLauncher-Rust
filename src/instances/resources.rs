@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -330,7 +331,8 @@ pub struct ResourceEntry {
     pub homepage: String,
     pub issue_tracker: String,
     pub licenses: Vec<String>,
-    pub icon_png: Option<Vec<u8>>,
+    #[serde(serialize_with = "serialize_icon")]
+    pub icon_png: Option<Arc<[u8]>>,
     pub requires_ids: Vec<String>,
     pub required_by_count: usize,
     pub meta: Option<PwTomlMetadata>,
@@ -857,20 +859,6 @@ pub(super) fn pw_toml_path(folder: &Path, slug: &str) -> Result<PathBuf> {
     Ok(folder.join(".index").join(format!("{slug}.pw.toml")))
 }
 
-fn read_zip_text_limited<R: Read + std::io::Seek>(
-    zip: &mut ZipArchive<R>,
-    entry_name: &str,
-    limit: u64,
-) -> Option<String> {
-    let entry = zip.by_name(entry_name).ok()?;
-    if entry.is_dir() || entry.size() > limit {
-        return None;
-    }
-    let mut text = String::new();
-    entry.take(limit + 1).read_to_string(&mut text).ok()?;
-    (text.len() as u64 <= limit).then_some(text)
-}
-
 fn read_zip_bytes_limited<R: Read + std::io::Seek>(
     zip: &mut ZipArchive<R>,
     entry_name: &str,
@@ -941,6 +929,7 @@ fn downscale_icon_png(raw: Vec<u8>) -> Option<Vec<u8>> {
 
 fn inspect_jar_extra_archive<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
+    fabric: Option<&str>,
 ) -> (
     String,
     String,
@@ -954,8 +943,8 @@ fn inspect_jar_extra_archive<R: Read + Seek>(
     let mut icon_png = None;
     let mut requires_ids = Vec::new();
 
-    if let Some(content) = read_zip_text_limited(zip, "fabric.mod.json", MAX_META_READ)
-        && let Ok(v) = serde_json::from_str::<Value>(&content)
+    if let Some(content) = fabric
+        && let Ok(v) = serde_json::from_str::<Value>(content)
     {
         if let Some(contact) = v.get("contact").and_then(Value::as_object) {
             homepage = contact
@@ -993,7 +982,7 @@ fn inspect_jar_extra_archive<R: Read + Seek>(
             icon_png = read_zip_bytes_limited(zip, icon_path.trim_start_matches('/'), MAX_ICON_READ)
                 .and_then(downscale_icon_png);
         }
-    } else if let Some(content) = read_zip_text_limited(zip, "quilt.mod.json", MAX_META_READ)
+    } else if let Some(content) = mod_meta::read_bounded_meta_entry(zip, "quilt.mod.json")
         && let Ok(v) = serde_json::from_str::<Value>(&content)
         && let Some(meta) = v.get("quilt_loader").and_then(|q| q.get("metadata"))
     {
@@ -1139,8 +1128,16 @@ struct CachedIndexTomlRecord {
 struct ResourceCacheSnapshot {
     version: u32,
     kind_id: String,
-    #[serde(flatten)]
-    cache: ResourceScanCache,
+    // Keep the flat v4 layout. Serde flatten buffers every icon byte as a
+    // separate intermediate value before deserializing the records.
+    records: Vec<CachedResourceRecord>,
+    index_records: Vec<CachedIndexTomlRecord>,
+}
+
+impl ResourceCacheSnapshot {
+    fn into_cache(self) -> ResourceScanCache {
+        ResourceScanCache { records: self.records, index_records: self.index_records }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1179,13 +1176,67 @@ fn system_time_parts(time: Option<std::time::SystemTime>) -> (u64, u32) {
         .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
 }
 
-fn read_resource_disk_cache(path: &Path, kind: ResourceKind) -> Option<ResourceCacheSnapshot> {
+fn read_resource_disk_cache(path: &Path, kind: ResourceKind) -> Option<ResourceScanCache> {
     let raw = fs::read_to_string(path).ok()?;
     let snap: ResourceCacheSnapshot = serde_json::from_str(&raw).ok()?;
     if snap.version != RESOURCE_CACHE_SCHEMA_VERSION || snap.kind_id != kind.id() {
         return None;
     }
-    Some(snap)
+    Some(snap.into_cache())
+}
+
+fn serialize_icon<S: serde::Serializer>(
+    icon: &Option<Arc<[u8]>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if !serializer.is_human_readable() {
+        return icon.serialize(serializer);
+    }
+    match icon {
+        Some(bytes) => serializer.serialize_bytes(bytes),
+        None => serializer.serialize_none(),
+    }
+}
+
+// The v4 cache stores icons as decimal JSON arrays. Encode a whole icon at
+// once instead of calling the serializer for every byte of every thumbnail.
+#[derive(Default)]
+struct ResourceCacheFormat {
+    buffer: Vec<u8>,
+}
+
+impl serde_json::ser::Formatter for ResourceCacheFormat {
+    fn write_byte_array<W: std::io::Write + ?Sized>(&mut self, writer: &mut W, data: &[u8]) -> std::io::Result<()> {
+        // Bound scratch space even if a cache from disk contains an oversized icon.
+        if data.len() > 64 * 1024 {
+            return serde_json::ser::CompactFormatter.write_byte_array(writer, data);
+        }
+        static DECIMAL: std::sync::LazyLock<[([u8; 4], usize); 256]> = std::sync::LazyLock::new(|| {
+            std::array::from_fn(|i| {
+                let text = format!("{i},");
+                let mut digits = [0; 4];
+                digits[..text.len()].copy_from_slice(text.as_bytes());
+                (digits, text.len())
+            })
+        });
+        let decimal = &*DECIMAL;
+        let buffer = &mut self.buffer;
+        buffer.resize(2 + 4 * data.len(), 0);
+        buffer[0] = b'[';
+        let mut end = 1;
+        for &byte in data {
+            // A fixed-size copy is sufficient for up to three digits and a comma.
+            // The next byte overwrites any unused padding.
+            let (digits, len) = decimal[byte as usize];
+            buffer[end..end + 4].copy_from_slice(&digits);
+            end += len;
+        }
+        if !data.is_empty() {
+            end -= 1; // Replace the final comma.
+        }
+        buffer[end] = b']';
+        writer.write_all(&buffer[..=end])
+    }
 }
 
 fn write_resource_disk_cache(path: &Path, snap: &ResourceCacheSnapshot) {
@@ -1195,9 +1246,11 @@ fn write_resource_disk_cache(path: &Path, snap: &ResourceCacheSnapshot) {
     if fs::create_dir_all(parent).is_err() {
         return;
     }
-    let Ok(bytes) = serde_json::to_vec(snap) else {
+    let mut bytes = Vec::new();
+    let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, ResourceCacheFormat::default());
+    if snap.serialize(&mut serializer).is_err() {
         return;
-    };
+    }
     if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) {
         use std::io::Write as _;
         if tmp.write_all(&bytes).is_ok() {
@@ -1339,10 +1392,12 @@ fn inspect_uncached_resource(
         if let Ok(file) = File::open(&path) {
             let hard_linked = crate::system::filesystem::has_multiple_hard_links_file(&file);
             if let Ok(mut zip) = ZipArchive::new(BufReader::new(file)) {
+                let fabric = mod_meta::read_bounded_meta_entry(&mut zip, "fabric.mod.json");
                 let (id, jname, jver, jdesc, jauthors, _loader) =
-                    mod_meta::inspect_jar_archive(&mut zip, &path)
+                    mod_meta::inspect_jar_with_fabric(&mut zip, &path, fabric.as_deref())
                         .unwrap_or_else(|_| (stem.clone(), stem.clone(), String::new(), String::new(), Vec::new(), String::new()));
-                let (homepage, issues, licenses, icon, reqs) = inspect_jar_extra_archive(&mut zip);
+                let (homepage, issues, licenses, icon, reqs) =
+                    inspect_jar_extra_archive(&mut zip, fabric.as_deref());
                 (
                     id,
                     jname,
@@ -1425,7 +1480,7 @@ fn inspect_uncached_resource(
         homepage,
         issue_tracker,
         licenses,
-        icon_png,
+        icon_png: icon_png.map(Arc::from),
         requires_ids,
         required_by_count: 0,
         meta: None,
@@ -1457,6 +1512,30 @@ pub(crate) fn scan_resources_with_cancel(
     max_sync_parse: Option<usize>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ResourceScanOutcome> {
+    scan_resource_directory(folder, kind, cache_root, previous, max_sync_parse, cancelled, false)?
+        .context("Missing full resource scan")
+}
+
+/// A completed editor tab already owns the sorted entries and dependency counts.
+/// Return None only when that snapshot can be kept in its entirety.
+pub(crate) fn refresh_resource_tab(
+    folder: &Path,
+    kind: ResourceKind,
+    cache_root: Option<&Path>,
+    previous: &ResourceScanCache,
+) -> Result<Option<ResourceScanOutcome>> {
+    scan_resource_directory(folder, kind, cache_root, Some(previous), None, None, true)
+}
+
+fn scan_resource_directory(
+    folder: &Path,
+    kind: ResourceKind,
+    cache_root: Option<&Path>,
+    previous: Option<&ResourceScanCache>,
+    max_sync_parse: Option<usize>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    refresh: bool,
+) -> Result<Option<ResourceScanOutcome>> {
     let check_cancelled = || {
         ensure!(
             !cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)),
@@ -1468,7 +1547,7 @@ pub(crate) fn scan_resources_with_cancel(
     let dir_entries = match fs::read_dir(folder) {
         Ok(e) => e,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ResourceScanOutcome {
+            return Ok(Some(ResourceScanOutcome {
                 entries: Vec::new(),
                 cache: ResourceScanCache::default(),
                 symlink_paths: HashSet::new(),
@@ -1476,7 +1555,7 @@ pub(crate) fn scan_resources_with_cancel(
                 cached_count: 0,
                 unresolved_paths: Vec::new(),
                 cache_dirty: false,
-            });
+            }));
         }
         Err(err) => return Err(err).with_context(|| format!("Reading {}", folder.display())),
     };
@@ -1490,22 +1569,20 @@ pub(crate) fn scan_resources_with_cancel(
         None
     };
 
-    let previous = previous.or_else(|| disk_snapshot.as_ref().map(|snapshot| &snapshot.cache));
+    let previous = previous.or(disk_snapshot.as_ref());
     let prev_records_slice = previous.map_or(&[][..], |cache| cache.records.as_slice());
     let prev_index_slice = previous.map_or(&[][..], |cache| cache.index_records.as_slice());
 
     let (index_map, index_records, index_dirty) = load_index_map_cached(folder, prev_index_slice);
 
+    let mut remaining = prev_records_slice;
     let mut prev_buckets: HashMap<&str, Vec<&CachedResourceRecord>> = HashMap::new();
-    for rec in prev_records_slice {
-        prev_buckets
-            .entry(&rec.stamp.base_name_lower)
-            .or_default()
-            .push(rec);
-    }
 
-    let mut resolved_records = Vec::with_capacity(prev_records_slice.len());
-    let mut all_entries = Vec::with_capacity(prev_records_slice.len());
+    // Defer copying cached entries (including icons) until a change is known.
+    let capacity = if refresh { 0 } else { prev_records_slice.len() };
+    let mut resolved_records = Vec::with_capacity(capacity);
+    let mut all_entries = Vec::with_capacity(capacity);
+    let mut unchanged = Vec::with_capacity(if refresh { prev_records_slice.len() } else { 0 });
     let mut symlink_paths = HashSet::new();
     let mut unresolved_paths = Vec::new();
     let mut inspections = Vec::new();
@@ -1532,11 +1609,8 @@ pub(crate) fn scan_resources_with_cancel(
             continue;
         }
         let enabled = !file_name.ends_with(".disabled");
-        let base_name = file_name
-            .strip_suffix(".disabled")
-            .unwrap_or(&file_name)
-            .to_owned();
-        if !is_dir && !kind.supports_file_name(&base_name) {
+        let base_name = file_name.strip_suffix(".disabled").unwrap_or(&file_name);
+        if !is_dir && !kind.supports_file_name(base_name) {
             continue;
         }
 
@@ -1554,11 +1628,11 @@ pub(crate) fn scan_resources_with_cancel(
                 .unwrap_or_else(|| "-".into())
         };
         let base_name_lower = base_name.to_ascii_lowercase();
-        let pw_meta = index_map.get(&base_name_lower).cloned();
+        let pw_meta = index_map.get(&base_name_lower);
 
         let stamp = ResourceFileStamp {
-            file_name: file_name.clone(),
-            base_name_lower: base_name_lower.clone(),
+            file_name,
+            base_name_lower,
             enabled,
             is_dir,
             is_symlink,
@@ -1570,37 +1644,56 @@ pub(crate) fn scan_resources_with_cancel(
             }),
         };
 
-        let cached_rec = prev_buckets
-            .get_mut(base_name_lower.as_str())
-            .and_then(|bucket| {
+        let order = all_entries.len() + inspections.len() + unchanged.len();
+        // Records follow directory order. Consume an unchanged prefix directly,
+        // then use the usual toggle-aware lookup for the rest in any order.
+        let cached_rec = if let Some((first, rest)) = remaining.split_first() && first.stamp == stamp {
+            remaining = rest;
+            Some(first)
+        } else {
+            if !remaining.is_empty() {
+                prev_buckets.reserve(remaining.len());
+                for rec in remaining {
+                    prev_buckets.entry(&rec.stamp.base_name_lower).or_default().push(rec);
+                }
+                remaining = &[];
+            }
+            prev_buckets.get_mut(stamp.base_name_lower.as_str()).and_then(|bucket| {
                 let exact = bucket
                     .iter()
                     .position(|r| r.stamp.enabled == enabled && stamp.archive_matches(&r.stamp));
                 let pos =
                     exact.or_else(|| bucket.iter().position(|r| stamp.archive_matches(&r.stamp)));
                 pos.map(|idx| bucket.swap_remove(idx))
-            });
-        let order = all_entries.len() + inspections.len();
+            })
+        };
 
         if let Some(cached_rec) = cached_rec {
-            let mut rec = cached_rec.clone();
-            if rec.stamp != stamp || rec.entry.meta != pw_meta || rec.entry.path != path {
+            if cached_rec.stamp != stamp || cached_rec.entry.meta.as_ref() != pw_meta || cached_rec.entry.path != path {
                 cache_dirty = true;
+            } else if refresh {
+                unchanged.push((order, cached_rec));
+                cached_count += 1;
+                continue;
             }
+            let mut rec = cached_rec.clone();
             rec.stamp = stamp;
             rec.entry.path = path;
-            rec.entry.file_name = file_name;
+            rec.entry.file_name.clone_from(&rec.stamp.file_name);
             rec.entry.enabled = enabled;
             rec.entry.size_bytes = size_bytes;
-            apply_pw_meta_overlay(&mut rec.entry, &rec.raw_name, &rec.raw_version, &base_name, pw_meta);
+            apply_pw_meta_overlay(
+                &mut rec.entry, &rec.raw_name, &rec.raw_version, rec.stamp.archive_name(), pw_meta.cloned(),
+            );
             all_entries.push((order, rec.entry.clone()));
             resolved_records.push((order, rec));
             cached_count += 1;
         } else if max_sync_parse.is_some_and(|limit| inspections.len() >= limit) {
+            let base_name = stamp.archive_name().to_owned();
             let stem = base_stem_for_file(&base_name, is_dir);
             let mut stub = ResourceEntry {
                 path: path.clone(),
-                file_name,
+                file_name: stamp.file_name,
                 internal_id: stem.clone(),
                 name: stem.clone(),
                 version: String::new(),
@@ -1621,16 +1714,31 @@ pub(crate) fn scan_resources_with_cancel(
                 required_by_count: 0,
                 meta: None,
             };
-            apply_pw_meta_overlay(&mut stub, &stem, "", &base_name, pw_meta);
+            apply_pw_meta_overlay(&mut stub, &stem, "", &base_name, pw_meta.cloned());
             all_entries.push((order, stub));
             unresolved_paths.push(path);
             cache_dirty = true;
         } else {
-            inspections.push((order, path, stamp, base_name, modified(), modified_epoch, pw_meta));
+            let base_name = stamp.archive_name().to_owned();
+            inspections.push((order, path, stamp, base_name, modified(), modified_epoch, pw_meta.cloned()));
             cache_dirty = true;
         }
     }
 
+    if !remaining.is_empty() || prev_buckets.values().any(|bucket| !bucket.is_empty()) {
+        cache_dirty = true;
+    }
+    if refresh && !cache_dirty {
+        return Ok(None);
+    }
+    if !unchanged.is_empty() {
+        all_entries.reserve(unchanged.len() + inspections.len());
+        resolved_records.reserve(unchanged.len() + inspections.len());
+        for (order, record) in unchanged {
+            all_entries.push((order, record.entry.clone()));
+            resolved_records.push((order, record.clone()));
+        }
+    }
     let parsed_count = inspections.len();
     let workers = if max_sync_parse.is_some() { 1 } else { crate::system::task_batch::limit() };
     let inspected = crate::system::task_batch::map(&inspections, workers,
@@ -1649,10 +1757,6 @@ pub(crate) fn scan_resources_with_cancel(
     all_entries.sort_unstable_by_key(|(order, _)| *order);
     resolved_records.sort_unstable_by_key(|(order, _)| *order);
     let mut all_entries: Vec<_> = all_entries.into_iter().map(|(_, entry)| entry).collect();
-
-    if prev_buckets.values().any(|remaining| !remaining.is_empty()) {
-        cache_dirty = true;
-    }
 
     // Populate Reverse Required-By counts
     let id_set: BTreeMap<String, usize> = all_entries
@@ -1677,10 +1781,8 @@ pub(crate) fn scan_resources_with_cancel(
     let snapshot = ResourceCacheSnapshot {
         version: RESOURCE_CACHE_SCHEMA_VERSION,
         kind_id: kind.id().to_owned(),
-        cache: ResourceScanCache {
-            records: resolved_records.into_iter().map(|(_, record)| record).collect(),
-            index_records,
-        },
+        records: resolved_records.into_iter().map(|(_, record)| record).collect(),
+        index_records,
     };
     if unresolved_paths.is_empty()
         && cache_dirty
@@ -1689,15 +1791,15 @@ pub(crate) fn scan_resources_with_cancel(
         write_resource_disk_cache(cache_path, &snapshot);
     }
 
-    Ok(ResourceScanOutcome {
+    Ok(Some(ResourceScanOutcome {
         entries: all_entries,
-        cache: snapshot.cache,
+        cache: snapshot.into_cache(),
         symlink_paths,
         parsed_count,
         cached_count,
         unresolved_paths,
         cache_dirty,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -2341,9 +2443,19 @@ mod resource_tests {
             zw.finish()?;
         }
 
-        let scanned = scan_resources(&mods_dir, ResourceKind::Mods)?;
-        assert_eq!(scanned.len(), 1);
-        let item = &scanned[0];
+        let cache = dir.path().join("cache");
+        let scan = || scan_resources_cached(&mods_dir, ResourceKind::Mods, Some(&cache), None, None);
+        let fresh = scan()?;
+        let reopened = scan()?;
+        assert_eq!((fresh.parsed_count, reopened.cached_count), (1, 1));
+        for result in [&fresh, &reopened] {
+            assert_eq!(result.entries.len(), 1);
+            assert!(Arc::ptr_eq(
+                result.entries[0].icon_png.as_ref().context("Row icon")?,
+                result.cache.records[0].entry.icon_png.as_ref().context("Cached icon")?,
+            ));
+        }
+        let item = &fresh.entries[0];
         assert_eq!(item.internal_id, "ex");
         assert_eq!(item.name, "Example Mod");
         assert_eq!(item.version, "2.1.0");
@@ -2360,6 +2472,57 @@ mod resource_tests {
             decoded.width(),
             decoded.height()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resource_icon_cache_matches_standard_byte_arrays() -> Result<()> {
+        let icons: Vec<Option<Arc<[u8]>>> = vec![
+            Some((0..=255).collect()),
+            None,
+            Some(Arc::default()),
+            Some(vec![255; 65_537].into()),
+            Some(vec![0, 9, 10, 99, 100, 255].into()),
+            Some(vec![1].into()),
+        ];
+        #[derive(Serialize)]
+        struct Icon<'a>(#[serde(serialize_with = "serialize_icon")] &'a Option<Arc<[u8]>>);
+        let mut output = Vec::new();
+        let mut serializer = serde_json::Serializer::with_formatter(&mut output, ResourceCacheFormat::default());
+        icons.iter().map(Icon).collect::<Vec<_>>().serialize(&mut serializer)?;
+        assert_eq!(output, serde_json::to_vec(&icons)?);
+        Ok(())
+    }
+
+    #[test]
+    fn resource_cache_preserves_flat_v4_json_and_icon_bytes() -> Result<()> {
+        let dir = tempdir()?;
+        let packs = dir.path().join("packs");
+        let pack = packs.join("fixture");
+        fs::create_dir_all(&pack)?;
+        fs::write(pack.join("pack.mcmeta"), r#"{"pack":{"description":"Pack","pack_format":1}}"#)?;
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 64, 128, 255])).save(pack.join("pack.png"))?;
+        let kind = ResourceKind::ResourcePacks;
+        let scan = || scan_resources_cached(&packs, kind, Some(dir.path()), None, None);
+        let first = scan()?;
+        let path = resource_cache_file(dir.path(), &packs, kind);
+        let bytes = fs::read(&path)?;
+        let snapshot: ResourceCacheSnapshot = serde_json::from_slice(&bytes)?;
+        assert_eq!(bytes, serde_json::to_vec(&snapshot)?);
+        let mut legacy = serde_json::to_value(&first.cache)?;
+        legacy["version"] = json!(4);
+        legacy["kind_id"] = json!(kind.id());
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path)?)?, legacy);
+        legacy["extra"] = json!([1, 2, 3]);
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        let reopened = scan()?;
+        assert_eq!((reopened.cached_count, reopened.parsed_count), (1, 0));
+        assert!(first.entries[0].icon_png.is_some());
+        assert_eq!(reopened.entries[0].icon_png, first.entries[0].icon_png);
+        assert!(read_resource_disk_cache(&path, ResourceKind::Mods).is_none());
+        legacy["version"] = json!(3);
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        assert_eq!(scan()?.parsed_count, 1);
         Ok(())
     }
 
@@ -2408,9 +2571,27 @@ mod resource_tests {
         assert_eq!(second.parsed_count, 0);
         assert_eq!(second.cached_count, 3);
         assert_eq!(second.entries.len(), 3);
+        let refresh = |cache: &ResourceScanCache| refresh_resource_tab(&mods_dir, ResourceKind::Mods, None, cache);
+        assert!(refresh(&second.cache)?.is_none());
+
+        // Enumeration order can change between scans without a file edit.
+        let mut reordered = second.cache.clone();
+        reordered.records.reverse();
+        assert!(refresh(&reordered)?.is_none());
+        let rescanned = scan_resources_cached(&mods_dir, ResourceKind::Mods, None, Some(&reordered), None)?;
+        assert_eq!((rescanned.cached_count, rescanned.parsed_count), (3, 0));
+        assert_eq!(serde_json::to_value(&rescanned.entries)?, serde_json::to_value(&second.entries)?);
+        let mut with_removed_tail = second.cache.clone();
+        with_removed_tail.records.push(second.cache.records[0].clone());
+        let trimmed = refresh(&with_removed_tail)?.context("Missed trailing removal")?;
+        assert_eq!((trimmed.cached_count, trimmed.parsed_count, trimmed.entries.len()), (3, 0, 3));
 
         // Toggling enabled <-> disabled reuses archive metadata without re-parsing the jar.
         let _disabled = toggle_resource_enabled(&alpha, false)?;
+        let toggled = refresh(&second.cache)?.context("Missing toggle")?;
+        assert_eq!((toggled.cached_count, toggled.parsed_count), (3, 0));
+        assert!(!toggled.entries.iter().find(|e| e.internal_id == "alpha").unwrap().enabled);
+        assert!(refresh(&toggled.cache)?.is_none());
         let third = scan_resources_cached(
             &mods_dir,
             ResourceKind::Mods,
@@ -2445,6 +2626,9 @@ mod resource_tests {
         )?;
         assert_eq!(fourth.parsed_count, 0);
         assert!(fourth.entries.iter().find(|e| e.internal_id == "gamma").unwrap().meta.as_ref().unwrap().lock_update);
+        let overlay = refresh(&third.cache)?.context("Missing index edit")?;
+        assert!(overlay.entries.iter().find(|e| e.internal_id == "gamma").unwrap().meta.as_ref().unwrap().lock_update);
+        assert!(refresh(&overlay.cache)?.is_none());
 
         // Adding 1 new jar only parses that 1 archive.
         make_jar("delta", Some("alpha"))?;
@@ -2459,6 +2643,10 @@ mod resource_tests {
         assert_eq!(fifth.cached_count, 3);
         assert_eq!(fifth.entries.len(), 4);
         assert_eq!(fifth.entries.iter().find(|e| e.internal_id == "alpha").unwrap().required_by_count, 2);
+        let added = refresh(&fourth.cache)?.context("Missing new mod")?;
+        assert_eq!((added.cached_count, added.parsed_count), (3, 1));
+        assert_eq!(added.entries.iter().find(|e| e.internal_id == "alpha").unwrap().required_by_count, 2);
+        assert!(refresh(&added.cache)?.is_none());
 
         let unchanged = scan_resources_cached(
             &mods_dir,
@@ -2479,6 +2667,13 @@ mod resource_tests {
         let sixth = scan_resources_cached(&mods_dir, ResourceKind::Mods, Some(&cache_dir), None, None)?;
         assert_eq!(sixth.parsed_count, 4);
         assert_eq!(sixth.entries.len(), 4);
+        fs::remove_file(mods_dir.join("beta.jar"))?;
+        let removed = refresh(&sixth.cache)?.context("Missing removal")?;
+        assert_eq!((removed.entries.len(), removed.cached_count, removed.parsed_count), (3, 3, 0));
+        assert_eq!(removed.entries.iter().find(|e| e.internal_id == "alpha").unwrap().required_by_count, 1);
+        assert!(refresh(&removed.cache)?.is_none());
+        fs::rename(&mods_dir, dir.path().join("moved"))?;
+        assert!(refresh(&removed.cache)?.context("Missing folder removal")?.entries.is_empty());
         Ok(())
     }
 
@@ -2501,6 +2696,7 @@ mod resource_tests {
             .as_ref()
             .context("Fixture icon")?;
         assert_eq!(before.entries[0].description, "Old");
+        assert!(refresh_resource_tab(dir.path(), ResourceKind::ResourcePacks, None, &before.cache)?.is_none());
 
         fs::write(
             &metadata,
@@ -2516,6 +2712,9 @@ mod resource_tests {
         )?;
         assert_eq!(after.parsed_count, 1);
         assert_eq!(after.entries[0].description, "Updated");
+        let update = refresh_resource_tab(dir.path(), ResourceKind::ResourcePacks, None, &before.cache)?
+            .context("Missed in-place pack update")?;
+        assert_eq!(update.entries[0].description, "Updated");
         assert_ne!(
             after.entries[0].icon_png.as_ref().context("Updated icon")?,
             old_icon

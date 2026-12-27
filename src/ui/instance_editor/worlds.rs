@@ -1353,24 +1353,17 @@ impl Launcher {
                 ui.disable();
             }
             ui.set_width(modal_w);
-            let datapacks_title = self
-                .prepare_resource_counts(ctx, instance, ResourceKind::DataPacks, Some(&folder))
+            let tab = self.prepare_resource_tab(ctx, instance, ResourceKind::DataPacks, Some(&folder));
+            let datapacks_title = tab.as_ref()
                 .ok()
                 .map_or_else(
                     || format!("Data packs for {world_name}"),
-                    |(_, counts)| format!("Data packs for {world_name} ({counts})"),
+                    |tab| format!("Data packs for {world_name} ({})", tab.counts),
                 );
             widgets::page_heading_label(ui, &datapacks_title);
             ui.separator();
             let content_h = (modal_h - 68.0).max(220.0);
-            self.editor_resources_tab(
-                ui,
-                instance,
-                ResourceKind::DataPacks,
-                Some(&folder),
-                modal_w - 8.0,
-                content_h,
-            );
+            self.draw_resource_tab(ui, instance, tab, modal_w - 8.0, content_h);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new(tr("Help")).min_size(vec2(74.0, 24.0))).clicked() {

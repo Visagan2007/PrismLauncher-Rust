@@ -385,25 +385,28 @@ All the Mods 9: Expert is a rebuilt, GregTech-driven take on"#;
     #[test]
     fn worker_slot_guard_enforces_max_workers_and_releases_on_drop() {
         assert_eq!(MAX_IMAGE_WORKERS, 6);
+        // Other tests can render rich text and hold production slots concurrently.
+        let active = AtomicUsize::new(0);
         let mut guards = Vec::new();
         for _ in 0..MAX_IMAGE_WORKERS {
-            let guard = try_acquire_worker_slot().expect("slot should be available");
+            let guard = try_acquire_worker_slot(&active).expect("slot should be available");
             guards.push(guard);
         }
         assert!(
-            try_acquire_worker_slot().is_none(),
+            try_acquire_worker_slot(&active).is_none(),
             "7th worker acquisition must fail while 6 are active"
         );
 
         drop(guards.pop());
-        let replacement = try_acquire_worker_slot();
+        let replacement = try_acquire_worker_slot(&active);
         assert!(
             replacement.is_some(),
             "dropping one guard must free a worker slot"
         );
-        assert!(try_acquire_worker_slot().is_none());
+        assert!(try_acquire_worker_slot(&active).is_none());
         drop(replacement);
         drop(guards);
+        assert_eq!(active.load(Ordering::Acquire), 0);
     }
 
     #[test]

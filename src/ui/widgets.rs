@@ -145,16 +145,6 @@ pub(super) fn group_dialog_buttons(ui: &mut Ui, confirm: &str, cancel: &str) -> 
     })
 }
 
-pub(super) fn last_launch_time(config: &str) -> Option<u64> {
-    config.lines().find_map(|line| {
-        let (key, value) = line.trim_start_matches('\u{feff}').split_once('=')?;
-        if key.trim() != "lastLaunchTime" {
-            return None;
-        }
-        value.trim().parse::<u64>().ok().filter(|&timestamp| timestamp > 0)
-    })
-}
-
 pub(super) fn format_date(iso: &str) -> String {
     let date = iso.split_once('T').map_or(iso, |(date, _)| date);
     if let Some((year, month_day)) = date.split_once('-')
@@ -528,32 +518,6 @@ pub(super) fn is_dropped_archive(path: &Path) -> bool {
         .and_then(|mut file| file.read_exact(&mut signature))
         .is_ok()
         && matches!(&signature, b"PK\x03\x04" | b"PK\x05\x06")
-}
-
-pub(super) fn page_tab<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, value: T, label: &str) {
-    let label = tr(label);
-    let is_selected = *current == value;
-    let (rect, resp) = ui.allocate_exact_size(vec2(80.0, 26.0), Sense::click());
-    if is_selected {
-        ui.painter().rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
-    }
-    let text_color = if is_selected || resp.hovered() {
-        ui.visuals().strong_text_color()
-    } else {
-        ui.visuals().text_color()
-    };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label.as_ref(),
-        FontId::proportional(13.0),
-        text_color,
-    );
-    if resp.clicked() {
-        *current = value;
-    }
 }
 
 pub(super) fn instance_group_header(
@@ -1076,6 +1040,16 @@ pub(super) fn settings_tab_bar<T: Copy + PartialEq>(
     tabs: &[(T, &str)],
     width: f32,
 ) {
+    tab_bar(ui, current, tabs, width, "Settings tabs");
+}
+
+pub(super) fn tab_bar<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    tabs: &[(T, &str)],
+    width: f32,
+    accessible_name: &str,
+) {
     let theme = super::theme::ResolvedTheme::from_ctx(ui.ctx());
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
     let active_bg = theme.active.window;
@@ -1088,7 +1062,7 @@ pub(super) fn settings_tab_bar<T: Copy + PartialEq>(
     let bar_h = normal.minimum.into_iter().chain(active.minimum).fold(25.0_f32, |height, size| height.max(size.y));
     let (bar_rect, bar) = ui.allocate_exact_size(vec2(width, bar_h), Sense::hover());
     let ctx = ui.ctx().clone();
-    super::accessibility::container(&ctx, bar.id, egui::accesskit::Role::TabList, "Settings tabs");
+    super::accessibility::container(&ctx, bar.id, egui::accesskit::Role::TabList, accessible_name);
     let mut x = bar_rect.left();
     ctx.with_accessibility_parent(bar.id, || {
         for (tab, source_label) in tabs {
@@ -1532,15 +1506,22 @@ pub(super) fn instance_context_menu(ui: &mut Ui, response: &Response, invoke: bo
         ui.memory_mut(|memory| memory.open_popup(popup));
         response.request_focus();
     }
-    if response.enabled() && ui.memory(|memory| memory.is_popup_open(popup)) {
+    let keyboard_open = ui.memory(|memory| memory.is_popup_open(popup));
+    let expanded = if response.enabled() && keyboard_open {
         popup_menu_below_widget(ui, popup, response, egui::PopupCloseBehavior::CloseOnClick, add_contents);
-        if !ui.memory(|memory| memory.is_popup_open(popup)) {
+        let still_open = ui.memory(|memory| memory.is_popup_open(popup));
+        if !still_open {
             response.request_focus();
         }
-    } else {
+        still_open || response.context_menu_opened()
+    } else if !response.sense.senses_click() || response.hovered() || response.context_menu_opened() {
+        // Non-click widgets need egui to register click sense. For tiles the
+        // pointer menu only needs processing on hover or while already open.
         response.context_menu(add_contents);
-    }
-    let expanded = response.context_menu_opened() || ui.memory(|memory| memory.is_popup_open(popup));
+        response.context_menu_opened() || ui.memory(|memory| memory.is_popup_open(popup))
+    } else {
+        keyboard_open
+    };
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_has_popup(HasPopup::Menu);
         if response.enabled() {
@@ -2634,14 +2615,23 @@ impl InfoFrameContent {
 pub(super) const EDITOR_SEARCH_HEIGHT: f32 = 24.0;
 pub(super) const EDITOR_SEARCH_MARGIN: Margin = Margin::symmetric(6, 2);
 
-/// Returns a full-width single-line search input matching Edit Instance footer/button heights.
-pub(super) fn editor_search_edit(text: &mut String, width: f32) -> egui::TextEdit<'_> {
-    egui::TextEdit::singleline(text)
-        .hint_text(tr("Search"))
-        .margin(EDITOR_SEARCH_MARGIN)
-        .desired_width((width - EDITOR_SEARCH_MARGIN.sum().x).max(24.0))
-        .min_size(vec2(width, EDITOR_SEARCH_HEIGHT))
-        .vertical_align(Align::Center)
+/// Draw the search field inside the space reserved at the bottom of the page.
+pub(super) fn editor_search_edit(
+    ui: &mut Ui,
+    edit: egui::TextEdit<'_>,
+    width: f32,
+) -> egui::text_edit::TextEditOutput {
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.hovered.expansion = 0.0;
+        widgets.active.expansion = 0.0;
+        edit.hint_text(tr("Search"))
+            .margin(EDITOR_SEARCH_MARGIN)
+            .desired_width((width - EDITOR_SEARCH_MARGIN.sum().x).max(24.0))
+            .min_size(vec2(width, EDITOR_SEARCH_HEIGHT))
+            .vertical_align(Align::Center)
+            .show(ui)
+    }).inner
 }
 
 const INFO_FRAME_MAX_HEIGHT: f32 = 120.0;

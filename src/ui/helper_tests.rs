@@ -347,6 +347,43 @@ impl Launcher {
 }
 
 #[test]
+fn detached_viewport_restores_once_and_never_echoes_live_geometry() {
+    let ctx = Context::default();
+    let id = egui::ViewportId::from_hash_of("detached-test");
+    let builder = || egui::ViewportBuilder::default()
+        .with_inner_size([1008.0, 746.0])
+        .with_min_inner_size([680.0, 480.0])
+        .with_resizable(true);
+    let mut saved = NativeWindowState::default();
+    let mut current = NativeWindowState::detached_viewport(&ctx, id, builder(), None);
+    assert_eq!(current.inner_size, Some(vec2(1008.0, 746.0)));
+    for (scale, maximized) in [(1.25, false), (1.5, false), (1.5, true), (1.25, false)] {
+        let rect = egui::Rect::from_min_size(pos2(92.0, 115.0), vec2(1201.0, 871.0)) / scale;
+        let info = egui::ViewportInfo {
+            inner_rect: Some(rect),
+            outer_rect: Some(rect.expand(6.0)),
+            native_pixels_per_point: Some(scale),
+            maximized: Some(maximized),
+            ..Default::default()
+        };
+        saved.capture(&info);
+        let mut input = egui::RawInput::default();
+        input.viewports.insert(id, info);
+        let _ = ctx.run(input, |ctx| {
+            let next = NativeWindowState::detached_viewport(ctx, id, builder(), Some(&saved));
+            let (commands, recreate) = current.patch(next);
+            assert!(!recreate);
+            assert!(commands.is_empty(), "Live geometry produced {commands:?}");
+        });
+    }
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let reopened = NativeWindowState::detached_viewport(ctx, id, builder(), Some(&saved));
+        assert_eq!(reopened.inner_size, Some(saved.restored.unwrap().size.into()));
+        assert_eq!(reopened.maximized, Some(false));
+    });
+}
+
+#[test]
 fn native_geometry_keeps_the_last_restored_rectangle_through_maximize() {
     let mut state = NativeWindowState::default();
     let restored = egui::Rect::from_min_size(pos2(100.0, 80.0), vec2(750.0, 540.0));
@@ -393,6 +430,49 @@ fn standalone_startup_does_not_replace_main_window_geometry() -> Result<()> {
     }));
     let _ = context.run(sink_window, |ctx| launcher.capture_main_window(ctx));
     assert_eq!(launcher.preferences.native_windows["main"], saved);
+    Ok(())
+}
+
+#[test]
+fn initial_geometry_reuses_store_settings_and_ui_reads_intervening_edits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut preferences = Preferences::default();
+    preferences.native_windows.insert("main".into(), NativeWindowState {
+        restored: Some(ConsoleWindowGeometry { size: [920.0, 700.0], position: [80.0, 80.0] }),
+        maximized: true,
+    });
+    preferences.write(root.path())?;
+    let (store, saved) = Store::open_with_settings(root.path().to_owned())?;
+    let original = restore_main_window(root.path());
+    preferences.native_windows.clear();
+    preferences.console_max_lines = 1234;
+    preferences.write(root.path())?;
+    let initial = initial_main_window(root.path(), saved);
+    assert_eq!(initial.inner_size, Some(vec2(920.0, 700.0)));
+    assert_eq!(initial.position, original.position);
+    assert_eq!(initial.maximized, Some(true));
+    let launcher = Launcher::new_with_context(&Context::default(), store);
+    assert_eq!(launcher.preferences.console_max_lines, 1234);
+    assert!(!launcher.preferences.native_windows.contains_key("main"));
+    Ok(())
+}
+
+#[test]
+fn startup_geometry_falls_back_without_hiding_settings_errors() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for contents in [
+        "{",
+        r#"{"native_windows":{"main":{"maximized":true}},"console_max_lines":"wrong"}"#,
+    ] {
+        fs::write(Preferences::file_path(root.path()), contents)?;
+        let (store, saved) = Store::open_with_settings(root.path().to_owned())?;
+        let initial = initial_main_window(root.path(), saved);
+        assert_eq!(initial.inner_size, default_main_window().inner_size);
+        assert_eq!(initial.maximized, None);
+        let launcher = Launcher::new_with_context(&Context::default(), store);
+        assert!(launcher.error.is_some());
+        assert_eq!(fs::read_to_string(Preferences::file_path(root.path()))?, contents);
+    }
     Ok(())
 }
 

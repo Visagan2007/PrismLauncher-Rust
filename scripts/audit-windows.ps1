@@ -17,6 +17,7 @@ param(
     [int]$IdleSeconds = 3,
     [switch]$InitializedProfile,
     [switch]$QuietProfile,
+    [switch]$SortByLastLaunch,
     [switch]$MeasureAccessibleReady,
     [ValidateRange(0, 1000)]
     [int]$FixtureInstances = 0,
@@ -27,6 +28,9 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($QuietProfile -and -not $InitializedProfile) {
     throw 'Quiet profile measurements require -InitializedProfile.'
+}
+if ($SortByLastLaunch -and -not $InitializedProfile) {
+    throw 'Last-launch sorting requires -InitializedProfile.'
 }
 if ($MeasureAccessibleReady) {
     if (-not $InitializedProfile -or -not $QuietProfile) {
@@ -109,13 +113,18 @@ for ($index = 1; $index -le $Samples; $index++) {
             $translations = (New-Item -ItemType Directory -Path (Join-Path $profile 'translations')).FullName
             [IO.File]::WriteAllText((Join-Path $translations 'index_v2.json'), '{"file_type":"MMC-TRANSLATION-INDEX","version":2,"languages":{}}')
         }
+        if ($SortByLastLaunch) {
+            $preferences.instance_sorting = 'By last launched'
+        }
         [IO.File]::WriteAllText((Join-Path $profile 'prism-rust.json'), ($preferences | ConvertTo-Json -Compress))
     }
     for ($n = 1; $n -le $FixtureInstances; $n++) {
         $name = 'Fixture-{0:D4}' -f $n
         $instance = (New-Item -ItemType Directory -Force -Path (Join-Path $profile "instances/$name")).FullName
         $uuid = '{0:x32}' -f $n
-        [IO.File]::WriteAllText((Join-Path $instance 'instance.cfg'), "[General]`nname=$name`niconKey=default`nuuid=$uuid`n")
+        $config = "[General]`nname=$name`niconKey=default`nuuid=$uuid`n"
+        if ($SortByLastLaunch) { $config += "lastLaunchTime=$n`n" }
+        [IO.File]::WriteAllText((Join-Path $instance 'instance.cfg'), $config)
         [IO.File]::WriteAllText((Join-Path $instance 'mmc-pack.json'), '{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.1"}]}')
     }
     $marker = Join-Path $profile 'live.check'
@@ -134,6 +143,8 @@ for ($index = 1; $index -le $Samples; $index++) {
         $startupPrivateBytes = $process.PrivateMemorySize64
         $startupCpuMs = $process.TotalProcessorTime.TotalMilliseconds
         $accessibleReadyMs = $null
+        $accessibleReadyCpuMs = $null
+        $accessibleReadyPrivateBytes = $null
         if ($MeasureAccessibleReady) {
             # The startup marker precedes first-frame presentation. Measure
             # separately until the enabled main-window control is exposed.
@@ -148,6 +159,9 @@ for ($index = 1; $index -le $Samples; $index++) {
                         $ready = $element.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $readyCondition)
                         if ($ready -and $ready.Current.IsEnabled) {
                             $accessibleReadyMs = [math]::Round($watch.Elapsed.TotalMilliseconds, 2)
+                            $process.Refresh()
+                            $accessibleReadyCpuMs = [math]::Round($process.TotalProcessorTime.TotalMilliseconds, 2)
+                            $accessibleReadyPrivateBytes = $process.PrivateMemorySize64
                         }
                     } catch [System.Windows.Automation.ElementNotAvailableException] {
                         # The first native viewport may still be initializing.
@@ -172,6 +186,8 @@ for ($index = 1; $index -le $Samples; $index++) {
             StartupPrivateBytes = $startupPrivateBytes
             StartupCpuMs = [math]::Round($startupCpuMs, 2)
             AccessibleReadyMs = $accessibleReadyMs
+            AccessibleReadyCpuMs = $accessibleReadyCpuMs
+            AccessibleReadyPrivateBytes = $accessibleReadyPrivateBytes
             IdleWorkingSetBytes = $process.WorkingSet64
             IdlePrivateBytes = $process.PrivateMemorySize64
             PeakWorkingSetBytes = $process.PeakWorkingSet64
@@ -254,6 +270,7 @@ $report = [ordered]@{
     LockfilePackages = @(Select-String -LiteralPath (Join-Path $repo 'Cargo.lock') -Pattern '^\[\[package\]\]').Count
     InitializedProfile = [bool]$InitializedProfile
     QuietProfile = [bool]$QuietProfile
+    SortByLastLaunch = [bool]$SortByLastLaunch
     MeasureAccessibleReady = [bool]$MeasureAccessibleReady
     FixtureInstances = $FixtureInstances
     Samples = $samplesOut

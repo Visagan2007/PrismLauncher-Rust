@@ -354,6 +354,26 @@ pub(super) fn window_size_valid(size: egui::Vec2, minimum: egui::Vec2) -> bool {
 }
 
 impl NativeWindowState {
+    pub(super) fn detached_viewport(
+        ctx: &Context,
+        id: egui::ViewportId,
+        mut builder: egui::ViewportBuilder,
+        saved: Option<&Self>,
+    ) -> egui::ViewportBuilder {
+        // Keep creation-only flags stable. A change here recreates the OS window.
+        builder = builder.with_clamp_size_to_monitor_size(true);
+        if ctx.input(|input| input.raw.viewports.contains_key(&id)) {
+            // The OS owns live geometry. Echoing captured points back to winit
+            // can repeatedly move or resize the window at fractional DPI.
+            builder.position = None;
+            builder.inner_size = None;
+            builder.maximized = None;
+        } else if let Some(state) = saved {
+            builder = state.apply(builder);
+        }
+        builder
+    }
+
     pub(super) fn apply(self, mut builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
         let minimum = builder.min_inner_size.unwrap_or_default();
         if let Some(geometry) = self.restored && window_size_valid(geometry.size.into(), minimum) {
@@ -860,11 +880,17 @@ impl Preferences {
 
     pub(super) fn read(root: &Path) -> Result<Self> {
         let path = Self::file_path(root);
-        let (mut saved, exists) = match fs::read(&path) {
-            Ok(bytes) => (serde_json::from_slice(&bytes).context("Reading launcher settings")?, true),
-            Err(error) if error.kind() == ErrorKind::NotFound => (serde_json::Map::new(), false),
+        let saved = match fs::read(&path) {
+            Ok(bytes) => Some(serde_json::from_slice(&bytes).context("Reading launcher settings")?),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
         };
+        Self::from_saved(root, saved)
+    }
+
+    pub(super) fn from_saved(root: &Path, saved: Option<serde_json::Map<String, serde_json::Value>>) -> Result<Self> {
+        let exists = saved.is_some();
+        let mut saved = saved.unwrap_or_default();
         match super::legacy_preferences::import(root, &mut saved) {
             Ok(false) if !exists => return Ok(Self::default()),
             Err(error) if !exists => return Err(error.context("Reading legacy launcher settings")),
@@ -881,8 +907,12 @@ impl Preferences {
         use std::io::Write;
         let path = Self::file_path(root);
         let mut file = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer_pretty(&mut file, self)?;
-        file.write_all(b"\n")?;
+        {
+            let mut writer = std::io::BufWriter::new(&mut file);
+            serde_json::to_writer_pretty(&mut writer, self)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
         file.as_file().sync_all()?;
         match fs::read(&path) {
             Ok(bytes) if serde_json::from_slice::<Self>(&bytes).is_err() => {
@@ -1038,6 +1068,21 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_settings_preserve_pretty_json_and_trailing_newline() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut prefs = Preferences::default();
+        for repeats in [1, 4096] {
+            prefs.jvm_args = "東京 🦊 \"quoted\" \n".repeat(repeats);
+            let mut expected = serde_json::to_vec_pretty(&prefs)?;
+            expected.push(b'\n');
+            prefs.write(root.path())?;
+            assert_eq!(fs::read(Preferences::file_path(root.path()))?, expected);
+            assert_eq!(Preferences::read(root.path())?.jvm_args, prefs.jvm_args);
+        }
+        Ok(())
+    }
 
     #[test]
     fn setup_completed_defaults_false_for_missing_file_and_true_for_existing_json() -> Result<()> {

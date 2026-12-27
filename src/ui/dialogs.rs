@@ -2,12 +2,110 @@ use crate::ui::localization::{tr, tr_args};
 use super::*;
 use crate::build_config::{APP_DISPLAY_NAME, PROJECT_REPOSITORY};
 
-#[derive(Clone, Copy, Default, PartialEq)]
+const GROUP_PROMPT: &str = "Enter a new group name.";
+const GROUP_DIALOG_MARGIN: Margin = Margin { left: 12, right: 12, top: 12, bottom: 12 };
+const GROUP_DIALOG_HEIGHT: f32 = 102.0;
+const GROUP_CONTROL_HEIGHT: f32 = 24.0;
+const GROUP_BUTTON_GAP: f32 = 8.0;
+const NEWS_MARGIN: i8 = 11;
+
+fn change_group_dialog_widths(ctx: &Context) -> (f32, f32) {
+    let label_width = |label| ctx.fonts(|fonts| {
+        fonts.layout_no_wrap(tr(label).into_owned(), FontId::proportional(12.5), Color32::WHITE).size().x
+    });
+    let button = 78.0_f32.max(label_width("OK").max(label_width("Cancel")) + 20.0);
+    (176.0_f32.max(label_width(GROUP_PROMPT)).max(2.0 * button + GROUP_BUTTON_GAP), button)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Hash)]
 pub(super) enum AboutTab {
     #[default]
     About,
     Credits,
     License,
+}
+
+fn render_about_page(ui: &mut Ui, tab: AboutTab) {
+    match tab {
+        AboutTab::About => {
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    "An independent Rust reimplementation of Prism Launcher for managing Minecraft instances. \
+                    This project has no affiliation with or endorsement from the upstream Prism Launcher project.",
+                );
+                ui.hyperlink_to(tr("Prism Launcher (Rust) on GitHub"), PROJECT_REPOSITORY);
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            let channel = if env!("CARGO_PKG_VERSION_PRE").is_empty() { "Stable" } else { "Prerelease" };
+            egui::Grid::new("about_build_details")
+                .num_columns(2)
+                .spacing([20.0, 8.0])
+                .show(ui, |ui| {
+                    ui.weak(tr("Build target"));
+                    ui.label(env!("PRISM_BUILD_TARGET"));
+                    ui.end_row();
+                    ui.weak(tr("Release channel"));
+                    ui.label(tr(channel));
+                    ui.end_row();
+                    if let Some(commit) = option_env!("PRISM_BUILD_COMMIT") {
+                        ui.weak(tr("Source revision"));
+                        ui.hyperlink_to(
+                            commit.get(..12).unwrap_or(commit),
+                            format!("{PROJECT_REPOSITORY}/tree/{commit}"),
+                        );
+                        ui.end_row();
+                    }
+                    if let Some(date) = option_env!("PRISM_BUILD_TIMESTAMP")
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .and_then(|timestamp| jiff::Timestamp::from_second(timestamp).ok())
+                    {
+                        ui.weak(tr("Build date"));
+                        ui.label(format!("{} UTC", date.strftime("%Y-%m-%d")));
+                        ui.end_row();
+                    }
+                    if let Some(date) = option_env!("PRISM_SOURCE_DATE") {
+                        ui.weak(tr("Source date"));
+                        ui.label(date);
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(4.0);
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.hyperlink_to(tr("Upstream Prism Launcher"), "https://prismlauncher.org/");
+                ui.hyperlink_to(tr("Upstream wiki"), WIKI);
+                ui.hyperlink_to(tr("Upstream news"), "https://prismlauncher.org/news/");
+                ui.hyperlink_to(tr("Upstream Discord"), "https://discord.gg/prismlauncher");
+            });
+        }
+        AboutTab::Credits => {
+            ui.label(RichText::new(tr("Prism Launcher Contributors & Maintainers")).strong());
+            ui.label(tr("Sefa Eyeoglu (scrumplex), TheKodeToad, and all Prism Launcher contributors."));
+            ui.add_space(6.0);
+            ui.label(RichText::new(tr("MultiMC Contributors")).strong());
+            ui.label(tr("Petr Mrázek (peterix), flow86, and the MultiMC team."));
+            ui.add_space(6.0);
+            ui.label(RichText::new(tr("Prism Rust")).strong());
+            ui.hyperlink_to(tr("Prism Launcher (Rust) contributors"), format!("{PROJECT_REPOSITORY}/graphs/contributors"));
+            ui.label(tr("Includes work by Prism Launcher, PolyMC and MultiMC contributors."));
+            ui.label(tr("Interface powered by egui, eframe and Glow."));
+        }
+        AboutTab::License => {
+            ui.label(RichText::new(tr("GNU General Public License v3.0 (GPL-3.0-only)")).strong());
+            ui.label(tr("You may redistribute and modify this program under GPL-3.0-only. It is provided without warranty."));
+            ui.hyperlink_to(tr("Source code and release downloads"), format!("{PROJECT_REPOSITORY}/releases"));
+            ui.collapsing("Full GPL license", |ui| {
+                ui.label(include_str!("../../LICENSE"));
+            });
+            ui.collapsing("Upstream licenses and artwork credits", |ui| {
+                ui.label(include_str!("../../UPSTREAM-NOTICES.md"));
+            });
+        }
+    }
 }
 
 pub(super) struct CopyForm {
@@ -109,7 +207,7 @@ pub(super) enum Dialog {
     GroupIcon(String, IconPickerDraft),
     InstanceIcon(Instance, IconPickerDraft),
     Shortcut(Instance, ShortcutDraft),
-    Text(Action, Instance, String, bool),
+    ChangeGroup { instance: Instance, name: String, groups: Vec<String>, focus: bool },
     Copy(CopyForm),
     Message(Box<QueuedMessageDialog>),
     RenameGroup { group: String, name: String, focus: bool },
@@ -432,44 +530,7 @@ impl Launcher {
             Dialog::ImportResource(form) => self.render_resource_import(ui, form, body_height),
             Dialog::LauncherLogs(draft) => self.render_launcher_logs(ui, draft, body_height),
             Dialog::News { selected, show_articles } => {
-                let mut close = false;
-                ui.horizontal(|ui| {
-                    if ui.button(tr(if *show_articles { "Hide article list" } else { "Show article list" })).clicked() {
-                        *show_articles = !*show_articles;
-                    }
-                    ui.hyperlink_to(tr("More News"), endpoints::news_page());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = ui.button(tr("Close")).clicked();
-                    });
-                });
-                ui.separator();
-                ui.horizontal_top(|ui| {
-                    if *show_articles {
-                        ui.allocate_ui_with_layout(vec2(190.0, body_height), Layout::top_down(Align::Min), |ui| {
-                            egui::ScrollArea::vertical().id_salt("news_articles").show(ui, |ui| {
-                                for (index, article) in self.news_articles.iter().enumerate() {
-                                    if ui.selectable_label(*selected == index, &article.title).clicked() {
-                                        *selected = index;
-                                    }
-                                }
-                            });
-                        });
-                        ui.separator();
-                    }
-                    if let Some(article) = self.news_articles.get(*selected) {
-                        egui::ScrollArea::vertical().id_salt(("news_article_body", *selected)).show(ui, |ui| {
-                            if let Some(link) = super::browser_ui::safe_http_url(Some(&article.link)) {
-                                ui.hyperlink_to(RichText::new(&article.title).heading(), link);
-                            } else {
-                                ui.heading(&article.title);
-                            }
-                            if !article.content.is_empty() {
-                                super::rich_text::render(ui, &article.content);
-                            }
-                        });
-                    }
-                });
-                !close
+                self.render_news_dialog(ui, selected, show_articles)
             }
             Dialog::ChooseLaunchAccount(draft) => {
                 ui.label(tr("Which account would you like to use?"));
@@ -635,23 +696,15 @@ impl Launcher {
             Dialog::Shortcut(instance, form) => {
                 self.shortcut_dialog(ui, instance, form, body_height)
             }
-            Dialog::Text(action, instance, value, focus) => {
-                let prompt = if matches!(action, Action::Group) { "Group" } else { "Name" };
-                ui.label(prompt);
-                let edit = ui.add(egui::TextEdit::singleline(value)
-                    .desired_width(ui.available_width())
-                    .char_limit(128));
-                if *focus && !ui.is_sizing_pass() {
-                    edit.request_focus();
-                    *focus = false;
+            Dialog::ChangeGroup { instance, name, groups, focus } => {
+                match self.change_group_input(ui, name, groups, focus) {
+                    Some(true) => {
+                        let group = name.split_whitespace().collect::<Vec<_>>().join(" ");
+                        !self.apply_text(Action::Group, instance, &group)
+                    }
+                    Some(false) => false,
+                    None => true,
                 }
-                let ready = matches!(action, Action::Group) || !value.trim().is_empty();
-                let enter = ready && pressed_enter(ui, &edit);
-                let (ok, cancel) = dialog_buttons(ui, |ui| (
-                    ui.add_enabled(ready, egui::Button::new(tr("OK"))).clicked(),
-                    ui.button(tr("Cancel")).clicked(),
-                ));
-                !cancel && (!(ok || enter) || !self.apply_text(*action, instance, value))
             }
             Dialog::Copy(form) => self.copy_dialog(ui, form, body_height),
             Dialog::RenameGroup { group, name, focus } => {
@@ -689,88 +742,34 @@ impl Launcher {
             }
             Dialog::About(tab) => {
                 ui.vertical_centered(|ui| {
-                    self.artwork
-                        .instance_icon(ui, &self.store.root, "prismlauncher", 64.0);
-                    ui.add_space(4.0);
+                    self.artwork.instance_icon(ui, &self.store.root, "prismlauncher", 64.0);
                     ui.heading(APP_DISPLAY_NAME);
-                    ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).weak());
+                    ui.label(RichText::new(tr_args("Version %1", &[env!("CARGO_PKG_VERSION")])).weak());
                 });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    page_tab(ui, tab, AboutTab::About, "About");
-                    page_tab(ui, tab, AboutTab::Credits, "Credits");
-                    page_tab(ui, tab, AboutTab::License, "License");
+                ui.add_space(8.0);
+                let width = ui.available_width();
+                let footer_height = 26.0;
+                let footer_gap = 8.0;
+                ui.scope(|ui| {
+                    ui.set_height(ui.available_height() - footer_height - footer_gap - ui.spacing().item_spacing.y);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    tab_bar(ui, tab, &[
+                        (AboutTab::About, "About"),
+                        (AboutTab::Credits, "Credits"),
+                        (AboutTab::License, "License"),
+                    ], width, "About tabs");
+                    settings_tab_pane(ui, width, ui.available_height(), |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        egui::ScrollArea::vertical()
+                            .id_salt(("about_page", *tab))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| render_about_page(ui, *tab));
+                    });
                 });
-                ui.separator();
-                match tab {
-                    AboutTab::About => {
-                        ui.label(
-                            "An independent Rust reimplementation of Prism Launcher for managing Minecraft instances. \
-                            This project has no affiliation with or endorsement from the upstream Prism Launcher project.",
-                        );
-                        ui.add_space(6.0);
-                        let channel = if env!("CARGO_PKG_VERSION_PRE").is_empty() {
-                            "Stable"
-                        } else {
-                            "Prerelease"
-                        };
-                        ui.label(tr_args("Build target  %1", &[env!("PRISM_BUILD_TARGET")]));
-                        ui.label(tr_args("Release channel  %1", &[&tr(channel)]));
-                        if let Some(commit) = option_env!("PRISM_BUILD_COMMIT") {
-                            ui.horizontal(|ui| {
-                                ui.label(tr("Source revision"));
-                                ui.hyperlink_to(
-                                    commit.get(..12).unwrap_or(commit),
-                                    format!("{PROJECT_REPOSITORY}/tree/{commit}"),
-                                );
-                            });
-                        }
-                        if let Some(date) = option_env!("PRISM_BUILD_TIMESTAMP")
-                            .and_then(|value| value.parse::<i64>().ok())
-                            .and_then(|timestamp| jiff::Timestamp::from_second(timestamp).ok())
-                        {
-                            ui.label(tr_args("Build date  %1 UTC", &[&date.strftime("%Y-%m-%d").to_string()]));
-                        }
-                        if let Some(date) = option_env!("PRISM_SOURCE_DATE") {
-                            ui.label(tr_args("Source date  %1", &[date]));
-                        }
-                        ui.add_space(6.0);
-                        ui.hyperlink_to(tr("Prism Launcher (Rust) on GitHub"), PROJECT_REPOSITORY);
-                        ui.hyperlink_to(tr("Upstream Prism Launcher"), "https://prismlauncher.org/");
-                        ui.hyperlink_to(tr("Upstream wiki"), WIKI);
-                        ui.hyperlink_to(tr("Upstream news"), "https://prismlauncher.org/news/");
-                        ui.hyperlink_to(tr("Upstream Discord"), "https://discord.gg/prismlauncher");
-                    }
-                    AboutTab::Credits => {
-                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                            ui.label(RichText::new(tr("Prism Launcher Contributors & Maintainers")).strong());
-                            ui.label(tr("Sefa Eyeoglu (scrumplex), TheKodeToad, and all Prism Launcher contributors."));
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(tr("MultiMC Contributors")).strong());
-                            ui.label(tr("Petr Mrázek (peterix), flow86, and the MultiMC team."));
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(tr("Prism Rust")).strong());
-                            ui.hyperlink_to(tr("Prism Launcher (Rust) contributors"), format!("{PROJECT_REPOSITORY}/graphs/contributors"));
-                            ui.label(tr("Includes work by Prism Launcher, PolyMC and MultiMC contributors."));
-                            ui.label(tr("Interface powered by egui, eframe and Glow."));
-                        });
-                    }
-                    AboutTab::License => {
-                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                            ui.label(RichText::new(tr("GNU General Public License v3.0 (GPL-3.0-only)")).strong());
-                            ui.add_space(4.0);
-                            ui.label(tr("You may redistribute and modify this program under GPL-3.0-only. It is provided without warranty."));
-                            ui.hyperlink_to(tr("Source code and release downloads"), format!("{PROJECT_REPOSITORY}/releases"));
-                            ui.collapsing("Full GPL license", |ui| {
-                                ui.label(include_str!("../../LICENSE"));
-                            });
-                            ui.collapsing("Upstream licenses and artwork credits", |ui| {
-                                ui.label(include_str!("../../UPSTREAM-NOTICES.md"));
-                            });
-                        });
-                    }
-                }
-                !dialog_buttons(ui, |ui| ui.button(tr("Close")).clicked())
+                ui.add_space(footer_gap);
+                !ui.allocate_ui_with_layout(vec2(width, footer_height), Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_sized([78.0, footer_height], egui::Button::new(tr("Close"))).clicked()
+                }).inner
             }
             Dialog::Skins(state) => {
                 let target_account = state
@@ -974,6 +973,114 @@ impl Launcher {
         }
     }
 
+    fn render_news_dialog(&self, ui: &mut Ui, selected: &mut usize, show_articles: &mut bool) -> bool {
+        // The footer and list clip at their edges. Keep the outlines inside each button.
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.hovered.expansion = 0.0;
+        widgets.active.expansion = 0.0;
+        ui.spacing_mut().item_spacing.x = 6.0;
+
+        let button_height = (ui.text_style_height(&egui::TextStyle::Button) + 8.0)
+            .max(ui.spacing().interact_size.y)
+            .max(26.0);
+        let close = egui::TopBottomPanel::bottom("news_footer")
+            .exact_height(button_height + f32::from(NEWS_MARGIN))
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(Margin { top: NEWS_MARGIN, ..Margin::ZERO }))
+            .show_inside(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().button_padding = vec2(f32::from(NEWS_MARGIN), 4.0);
+                    ui.spacing_mut().interact_size.y = button_height;
+                    let toggle = if *show_articles { "Hide article list" } else { "Show article list" };
+                    if ui.button(tr(toggle)).clicked() {
+                        *show_articles = !*show_articles;
+                    }
+                    ui.hyperlink_to(tr("More News"), endpoints::news_page());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_sized([78.0, button_height], egui::Button::new(tr("Close"))).clicked()
+                    }).inner
+                }).inner
+            }).inner;
+
+        ui.horizontal_top(|ui| {
+            if *show_articles {
+                let max_width = (ui.available_width() * 0.32).round().clamp(120.0, 250.0);
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let title_width = self.news_articles.iter()
+                    .map(|article| ui.painter().layout_no_wrap(
+                        article.title.clone(), font.clone(), ui.visuals().text_color(),
+                    ).size().x)
+                    .fold(0.0, f32::max);
+                let width = (title_width + 2.0 * f32::from(NEWS_MARGIN)).ceil().min(max_width);
+                ui.scope(|ui| {
+                    // Reserve space for the scrollbar before wrapping the article titles.
+                    ui.spacing_mut().scroll.floating = false;
+                    let inset = 2;
+                    super::browser_ui::scroll_pane(
+                        ui,
+                        egui::ScrollArea::vertical().id_salt("news_articles"),
+                        width,
+                        ui.available_height(),
+                        Margin::same(inset),
+                        |ui| {
+                            // Align the titles with the toggle text, including the list border.
+                            let padding = NEWS_MARGIN - inset - 1;
+                            ui.spacing_mut().button_padding = vec2(f32::from(padding), 4.0);
+                            let inactive = &mut ui.visuals_mut().widgets.inactive;
+                            inactive.weak_bg_fill = Color32::TRANSPARENT;
+                            inactive.bg_stroke = Stroke::NONE;
+                            for (index, article) in self.news_articles.iter().enumerate() {
+                                let active = *selected == index;
+                                let mut title = RichText::new(&article.title);
+                                if active {
+                                    title = title.color(ui.visuals().selection.stroke.color);
+                                }
+                                let button = egui::Button::new(title)
+                                    .selected(active)
+                                    .frame(true)
+                                    .wrap()
+                                    .min_size(vec2(ui.available_width(), button_height));
+                                if ui.add(button).clicked() {
+                                    *selected = index;
+                                }
+                            }
+                        },
+                    );
+                });
+            }
+            if let Some(article) = self.news_articles.get(*selected) {
+                ui.vertical(|ui| {
+                    ui.vertical_centered(|ui| {
+                        let title = RichText::new(&article.title).heading().strong();
+                        if let Some(link) = super::browser_ui::safe_http_url(Some(&article.link)) {
+                            ui.hyperlink_to(title, link);
+                        } else {
+                            ui.label(title);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.push_id(*selected, |ui| {
+                        let width = ui.available_width();
+                        // Keep long paragraphs readable in wide windows.
+                        let inset = ((width - 680.0) * 0.5).clamp(12.0, 126.0) as i8;
+                        super::browser_ui::scroll_pane(
+                            ui,
+                            egui::ScrollArea::both().id_salt("news_article_body"),
+                            width,
+                            ui.available_height(),
+                            Margin::symmetric(inset, 12),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                super::rich_text::render(ui, &article.content);
+                            },
+                        );
+                    });
+                });
+            }
+        });
+        !close
+    }
+
     #[cfg(test)]
     pub(super) fn show_dialog(&mut self, ctx: &Context) -> bool {
         self.show_dialog_layered(ctx, true, false)
@@ -1009,16 +1116,7 @@ impl Launcher {
                 true,
             ),
             Dialog::GroupIcon(..) | Dialog::InstanceIcon(..) => ("Pick icon".into(), "pick-icon", true),
-            Dialog::Text(action, _, _, _) => (
-                match action {
-                    Action::Rename => "Rename Instance",
-                    Action::Group => "Change Group",
-                    _ => "Instance",
-                }
-                .into(),
-                "instance-text",
-                false,
-            ),
+            Dialog::ChangeGroup { .. } => ("Group name".into(), "change-instance-group", false),
             Dialog::Copy(_) => ("Copy Instance".into(), "copy-instance", true),
             Dialog::ImportResource(_) => ("Import Resource".into(), "import-resource", true),
             Dialog::Shortcut(..) => ("Create Instance Shortcut".into(), "create-shortcut", true),
@@ -1051,7 +1149,9 @@ impl Launcher {
             }
         };
         let label = tr(&label).into_owned();
+        let change_group = matches!(dialog, Dialog::ChangeGroup { .. });
         let target_max_width = match &dialog {
+            Dialog::ChangeGroup { .. } => change_group_dialog_widths(ctx).0,
             Dialog::UpdateAvailable(_) => 604.0,
             Dialog::GroupIcon(..) | Dialog::InstanceIcon(..) => 636.0,
             Dialog::Copy(_) => 535.0,
@@ -1060,7 +1160,7 @@ impl Launcher {
             Dialog::New(_) => 730.0,
             Dialog::Settings(_) => 640.0,
             Dialog::Edit(_, _, _) => 1008.0,
-            Dialog::About(_) => 460.0,
+            Dialog::About(_) => 541.0,
             Dialog::News { .. } => 760.0,
             Dialog::LauncherLogs(_) => 760.0,
             Dialog::Skins(_) => 940.0,
@@ -1078,6 +1178,7 @@ impl Launcher {
             Dialog::Settings(_) => 610.0,
             Dialog::Edit(_, _, _) => 746.0,
             Dialog::Skins(_) => 680.0,
+            Dialog::About(_) => 576.0,
             Dialog::News { .. } => 520.0,
             Dialog::LauncherLogs(_) => 520.0,
             Dialog::Export(form) => Self::export_dialog_size(form.format())[1],
@@ -1096,6 +1197,7 @@ impl Launcher {
 
         let detach_dialog = match (&dialog, &self.settings_backup) {
             (Dialog::Settings(_), Some(backup)) => self.standalone_exit.is_some() || backup.detach_dialogs,
+            (Dialog::ChangeGroup { .. }, _) => self.prefer_detached_dialogs() && !ctx.embed_viewports(),
             _ => self.prefer_detached_dialogs(),
         };
         let native_editor = self.rendering_editor.filter(|_| matches!(dialog, Dialog::Edit(..)));
@@ -1113,6 +1215,7 @@ impl Launcher {
                 _ => editor_geometry_key.as_deref(),
             };
             let inner_size = match &dialog {
+                Dialog::About(_) => [573.0, 600.0],
                 Dialog::UpdateAvailable(_) => [636.0, 352.0],
                 Dialog::New(_) => {
                     let max_h = ctx
@@ -1146,11 +1249,31 @@ impl Launcher {
             };
             let min_size = if matches!(dialog, Dialog::Edit(..)) {
                 [680.0, 480.0]
+            } else if matches!(dialog, Dialog::About(_)) {
+                [450.0, 400.0]
             } else {
                 [380.0, 260.0]
             };
             let mut builder = match &dialog {
                 Dialog::Export(form) => Self::export_viewport_builder(form),
+                Dialog::ChangeGroup { .. } => {
+                    let size = vec2(target_max_width + GROUP_DIALOG_MARGIN.sum().x, GROUP_DIALOG_HEIGHT);
+                    let mut builder = egui::ViewportBuilder::default()
+                        .with_title(message_viewport_title("Group name"))
+                        .with_inner_size(size)
+                        .with_minimize_button(false)
+                        .with_maximize_button(false)
+                        .with_resizable(false);
+                    if let Some(icon) = self.artwork.app_window_icon() {
+                        builder = builder.with_icon(icon);
+                    }
+                    if let Some(parent) = ctx.input(|input| input.viewport().outer_rect)
+                        && ctx.input(|input| !input.raw.viewports.contains_key(&vp_id))
+                    {
+                        builder = builder.with_position(parent.center() - size * 0.5);
+                    }
+                    builder
+                }
                 _ => egui::ViewportBuilder::default()
                     .with_title(&label)
                     .with_inner_size(inner_size)
@@ -1188,13 +1311,10 @@ impl Launcher {
                     builder = builder.with_position(geometry.position);
                 }
             }
-            if persistent_window.is_some() {
-                // Geometry capture must not introduce a new builder-only setting on the
-                // second frame, which would recreate the native window in winit.
-                builder = builder.with_clamp_size_to_monitor_size(true);
-            }
-            if let Some(state) = persistent_window.and_then(|key| self.preferences.native_windows.get(key)) {
-                builder = state.apply(builder);
+            if let Some(key) = persistent_window {
+                builder = NativeWindowState::detached_viewport(
+                    ctx, vp_id, builder, self.preferences.native_windows.get(key),
+                );
             }
 
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
@@ -1289,7 +1409,9 @@ impl Launcher {
                 let body_h = (vp_ctx.screen_rect().height() - 70.0).max(0.0);
 
                 let panel_margin = match &dialog {
+                    Dialog::ChangeGroup { .. } => GROUP_DIALOG_MARGIN,
                     Dialog::Settings(_) | Dialog::Edit(..) => Margin::ZERO,
+                    Dialog::News { .. } => Margin::same(NEWS_MARGIN),
                     Dialog::New(_) => Margin::same(11),
                     Dialog::Export(_) => Margin { left: 11, right: 11, top: 11, bottom: 10 },
                     _ => Margin { left: 16, right: 16, top: 12, bottom: 14 },
@@ -1308,6 +1430,7 @@ impl Launcher {
                         let is_multipane = matches!(
                             dialog,
                             Dialog::Edit(..)
+                                | Dialog::News { .. }
                                 | Dialog::Settings(..)
                                 | Dialog::New(..)
                                 | Dialog::Export(..)
@@ -1316,6 +1439,7 @@ impl Launcher {
                                 | Dialog::GroupIcon(..)
                                 | Dialog::InstanceIcon(..)
                                 | Dialog::About(..)
+                                | Dialog::ChangeGroup { .. }
                                 | Dialog::Skins(..)
                                 | Dialog::UpdateAvailable(..)
                         );
@@ -1352,7 +1476,7 @@ impl Launcher {
             let width = (available.x - 56.0).clamp(100.0, target_max_width);
             let body_height = if matches!(dialog, Dialog::Edit(..)) {
                 target_body_height.min((available.y - 60.0).max(364.0))
-            } else if matches!(dialog, Dialog::Export(_)) {
+            } else if matches!(dialog, Dialog::Export(_) | Dialog::About(_) | Dialog::News { .. }) {
                 target_body_height.min((available.y - 40.0).max(180.0))
             } else {
                 target_body_height.min((available.y - 140.0).max(100.0))
@@ -1377,7 +1501,9 @@ impl Launcher {
             };
 
             let modal_margin = match &dialog {
+                Dialog::ChangeGroup { .. } => GROUP_DIALOG_MARGIN,
                 Dialog::Settings(_) | Dialog::Edit(..) => Margin::ZERO,
+                Dialog::News { .. } => Margin::same(NEWS_MARGIN),
                 Dialog::New(_) => Margin::same(11),
                 Dialog::Export(_) => Margin { left: 11, right: 11, top: 11, bottom: 10 },
                 _ => Margin { left: 16, right: 16, top: 10, bottom: 14 },
@@ -1400,15 +1526,19 @@ impl Launcher {
                 |ui| {
                     ui.set_width(width);
                     ui.set_max_width(width);
+                    if matches!(dialog, Dialog::About(_) | Dialog::News { .. }) {
+                        ui.set_height(body_height);
+                    }
                     if overlay_disabled {
                         ui.disable();
                     }
-                    if matches!(dialog, Dialog::RenameGroup { .. }) {
+                    if change_group || matches!(dialog, Dialog::RenameGroup { .. }) {
                         ui.heading(&label);
                     }
                     let is_multipane = matches!(
                         dialog,
                         Dialog::Edit(..)
+                            | Dialog::News { .. }
                             | Dialog::Settings(..)
                             | Dialog::New(..)
                             | Dialog::Export(..)
@@ -1417,6 +1547,7 @@ impl Launcher {
                             | Dialog::GroupIcon(..)
                             | Dialog::InstanceIcon(..)
                             | Dialog::About(..)
+                            | Dialog::ChangeGroup { .. }
                             | Dialog::Skins(..)
                             | Dialog::UpdateAvailable(..)
                     );
@@ -1896,6 +2027,152 @@ impl Launcher {
         if result != MessageBoxResult::Pending {
             self.clear_error();
         }
+    }
+
+    fn change_group_input(
+        &self, ui: &mut Ui, name: &mut String, groups: &[String], focus: &mut bool,
+    ) -> Option<bool> {
+        let edit_id = ui.make_persistent_id("group-name");
+        let popup_id = ui.make_persistent_id("group-options");
+        let font = FontId::proportional(12.5);
+        let theme = &self.active_theme;
+        let windows11 = theme.uses_windows11_controls();
+        let accent = if windows11 && ui.visuals().dark_mode {
+            Color32::from_rgb(48, 170, 255)
+        } else {
+            theme.active.highlight
+        };
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let prompt = ui.label(RichText::new(tr(GROUP_PROMPT)).font(font.clone()));
+        if *focus && ui.is_enabled() && !ui.is_sizing_pass() {
+            ui.memory_mut(|memory| memory.request_focus(edit_id));
+            let mut state = egui::TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::default(), egui::text::CCursor::new(name.chars().count()),
+            )));
+            state.store(ui.ctx(), edit_id);
+            *focus = false;
+        }
+
+        let was_open = ui.memory(|memory| memory.is_popup_open(popup_id));
+        let editing = ui.memory(|memory| memory.has_focus(edit_id));
+        let keys = |ui: &Ui, modifiers, key| ui.input_mut(|input| input.consume_key(modifiers, key));
+        let open_shortcut = ui.is_enabled() && editing && keys(ui, egui::Modifiers::ALT, egui::Key::ArrowDown);
+        let accept_option = ui.is_enabled() && was_open && keys(ui, egui::Modifiers::NONE, egui::Key::Enter);
+        let dismiss_options = ui.is_enabled() && was_open && keys(ui, egui::Modifiers::NONE, egui::Key::Escape);
+        let mut selected = ui.data(|data| data.get_temp::<usize>(popup_id)).unwrap_or_default();
+        let mut navigate = false;
+        if ui.is_enabled() && (editing || was_open) && !open_shortcut {
+            let previous = groups.iter().position(|group| group == name);
+            let current = if was_open { Some(selected) } else { previous };
+            if keys(ui, egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                selected = current.map_or(0, |index| (index + 1).min(groups.len() - 1));
+                navigate = true;
+            } else if keys(ui, egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                selected = current.map_or(groups.len() - 1, |index| index.saturating_sub(1));
+                navigate = true;
+            }
+            if (navigate && !was_open) || accept_option {
+                name.clone_from(&groups[selected]);
+                *focus = true;
+            }
+        }
+
+        let width = ui.available_width();
+        let arrow_width = 25.0;
+        let background = ui.painter().add(egui::Shape::Noop);
+        let (edit, arrow) = ui.allocate_ui_with_layout(
+            vec2(width, GROUP_CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let edit = ui.add(egui::TextEdit::singleline(name).id(edit_id)
+                    .font(font.clone()).frame(false).margin(Margin::symmetric(7, 0))
+                    .desired_width((width - arrow_width - 14.0).max(0.0)))
+                    .labelled_by(prompt.id);
+                let (rect, arrow) = ui.allocate_exact_size(vec2(arrow_width, GROUP_CONTROL_HEIGHT), Sense::click());
+                super::browser_ui::combo_chevron_icon(ui, rect, ui.style().interact(&arrow), was_open, egui::AboveOrBelow::Below);
+                arrow.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, arrow.enabled(), tr("Choose an existing group")));
+                (edit, arrow)
+            },
+        ).inner;
+        let field = egui::Rect::from_min_size(pos2(arrow.rect.right() - width, arrow.rect.top()), vec2(width, GROUP_CONTROL_HEIGHT));
+        let focused = edit.has_focus() || arrow.has_focus();
+        let border = if !windows11 && focused { accent } else { theme.border_color() };
+        let corner = CornerRadius::same(4);
+        ui.painter().set(background, egui::epaint::RectShape::new(
+            field, corner, if windows11 { theme.active.alternate_base } else { theme.active.base },
+            Stroke::new(1.0_f32, border), egui::StrokeKind::Inside,
+        ));
+        if windows11 && focused {
+            ui.painter().hline((field.left() + 2.0)..=(field.right() - 2.0), field.bottom() - 0.75, Stroke::new(1.5_f32, accent));
+        }
+
+        let toggle = arrow.clicked() || open_shortcut;
+        if dismiss_options || accept_option || (toggle && was_open) {
+            ui.memory_mut(|memory| memory.close_popup());
+            edit.request_focus();
+        } else if toggle {
+            selected = groups.iter().position(|group| group == name).unwrap_or_default();
+            ui.memory_mut(|memory| memory.open_popup(popup_id));
+            edit.request_focus();
+        }
+        let mut anchor = arrow.union(edit);
+        anchor.rect = field;
+        let max_popup_height = (ui.ctx().screen_rect().height() - 16.0).clamp(24.0, 220.0);
+        let mut choice = None;
+        egui::popup_below_widget(ui, popup_id, &anchor, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            ui.spacing_mut().interact_size.y = 18.0;
+            ui.spacing_mut().item_spacing.y = 1.0;
+            egui::ScrollArea::vertical().max_height(max_popup_height).show(ui, |ui| {
+                for (index, group) in groups.iter().enumerate() {
+                    let option = ui.selectable_label(index == selected, RichText::new(group).font(font.clone()));
+                    if group.is_empty() {
+                        ui.ctx().accesskit_node_builder(option.id, |node| node.set_label(tr("No group")));
+                    }
+                    if index == selected && (toggle || navigate) {
+                        option.scroll_to_me(None);
+                    }
+                    if option.clicked() {
+                        choice = Some(group);
+                    }
+                }
+            });
+        });
+        if let Some(group) = choice {
+            name.clone_from(group);
+            *focus = true;
+            ui.memory_mut(|memory| memory.close_popup());
+            ui.ctx().request_repaint();
+        }
+        ui.data_mut(|data| data.insert_temp(popup_id, selected));
+
+        let (_, button_width) = change_group_dialog_widths(ui.ctx());
+        let button_width = button_width.min(((width - GROUP_BUTTON_GAP) * 0.5).max(0.0));
+        ui.add_space(2.0);
+        let result = ui.allocate_ui_with_layout(
+            vec2(width, GROUP_CONTROL_HEIGHT), Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = GROUP_BUTTON_GAP;
+                let buttons = [("OK", DialogButtonGroup::Accept), ("Cancel", DialogButtonGroup::Reject)];
+                let mut result = None;
+                for &(label, role) in platform_button_order(&buttons, |(_, role)| *role) {
+                    let accept = role == DialogButtonGroup::Accept;
+                    let mut button = egui::Button::new(RichText::new(tr(label)).font(font.clone()));
+                    if windows11 && accept {
+                        button = button.stroke(Stroke::new(1.0_f32, accent));
+                    }
+                    if ui.add_sized([button_width, GROUP_CONTROL_HEIGHT], button).clicked() {
+                        result = Some(accept);
+                    }
+                }
+                result
+            },
+        ).inner;
+        let result = result.or_else(|| (ui.is_enabled() && !was_open && !toggle
+            && keys(ui, egui::Modifiers::NONE, egui::Key::Enter)).then_some(true));
+        if result.is_some() && ui.memory(|memory| memory.is_popup_open(popup_id)) {
+            ui.memory_mut(|memory| memory.close_popup());
+        }
+        result
     }
 
     pub(super) fn apply_text(&mut self, action: Action, instance: &Instance, value: &str) -> bool {

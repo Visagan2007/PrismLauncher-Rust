@@ -490,10 +490,8 @@ pub(super) fn render_search_footer(
             let trailing_w = 56.0 + 6.0 + 1.0 + 6.0 + 64.0 + 6.0;
             let search_w = (width - trailing_w).max(120.0);
             let search_id = Id::new((id_prefix, "search"));
-            let mut search = widgets::editor_search_edit(search_text, search_w)
-                .id(search_id)
-                .return_key(None)
-                .show(ui);
+            let edit = egui::TextEdit::singleline(search_text).id(search_id).return_key(None);
+            let mut search = widgets::editor_search_edit(ui, edit, search_w);
             if input_enabled && *focus_search {
                 search.response.request_focus();
                 search.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(

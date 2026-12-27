@@ -77,6 +77,8 @@ pub(in crate::ui) struct CachedScreenshotEntry {
 #[derive(Clone)]
 pub(in crate::ui) struct CachedScreenshotsTab {
     pub(in crate::ui) entries: Arc<Vec<CachedScreenshotEntry>>,
+    // Map directory enumeration positions to rows in the newest-first gallery.
+    pub(in crate::ui) scan_order: Arc<[usize]>,
     pub(in crate::ui) scan_error: Option<String>,
     pub(in crate::ui) dir_stamp: (u64, u32),
     pub(in crate::ui) dirty: bool,
@@ -640,7 +642,6 @@ pub(super) enum InstanceTrashOutcome {
 
 pub(super) enum Event {
     EditorScoped(uuid::Uuid, Box<Event>),
-    InstanceListingStamp { directory: PathBuf, result: Result<u64> },
     InstanceTrashFinished {
         restoring: bool,
         result: Result<InstanceTrashOutcome>,
@@ -666,7 +667,7 @@ pub(super) enum Event {
         folder: PathBuf,
         kind: crate::instances::resources::ResourceKind,
         request_id: u64,
-        result: std::result::Result<crate::instances::resources::ResourceScanOutcome, String>,
+        result: std::result::Result<Option<crate::instances::resources::ResourceScanOutcome>, String>,
     },
     WorldsScanned {
         saves_dir: PathBuf,

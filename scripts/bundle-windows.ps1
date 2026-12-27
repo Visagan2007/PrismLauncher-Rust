@@ -49,7 +49,7 @@ try {
                 $previousLto = $env:CARGO_PROFILE_RELEASE_LTO
                 try {
                     $env:CARGO_PROFILE_RELEASE_LTO = "fat"
-                    & $cargo build --locked --release
+                    & $cargo build --locked --release --config (Join-Path $scriptDir "windows-x64-release.toml")
                 } finally {
                     $env:CARGO_PROFILE_RELEASE_LTO = $previousLto
                 }

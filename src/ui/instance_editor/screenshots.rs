@@ -99,19 +99,26 @@ impl ScreenshotsPageState {
         });
 
         let cached = caches.screenshots.get(folder)
-            .filter(|cached| !recheck && !cached.dirty && cached.dir_stamp == dir_stamp);
-        if cached.is_some() && self.last_scan.is_some() && !changed_folder {
+            .filter(|cached| !cached.dirty && cached.dir_stamp == dir_stamp);
+        if cached.is_some() && !recheck && self.last_scan.is_some() && !changed_folder {
             return;
         }
 
         let cached = match cached {
-            Some(cached) => cached.clone(),
-            None => {
-                let (entries, scan_error) = match scan_screenshots(folder) {
-                    Ok(items) => (Arc::new(items), None),
-                    Err(error) => (Arc::default(), Some(format!("{error:#}"))),
+            Some(cached) if !recheck => cached.clone(),
+            _ => {
+                let previous = cached.filter(|tab| {
+                    tab.scan_error.is_none() && Arc::ptr_eq(&tab.entries, &self.entries)
+                });
+                let (entries, scan_order, scan_error) = match scan_screenshots(folder, previous) {
+                    Ok(Some((items, order))) => (Arc::new(items), order.into(), None),
+                    Ok(None) => {
+                        self.last_scan = Some(Instant::now());
+                        return;
+                    }
+                    Err(error) => (Arc::default(), Arc::default(), Some(format!("{error:#}"))),
                 };
-                let cached = CachedScreenshotsTab { entries, scan_error, dir_stamp, dirty: false };
+                let cached = CachedScreenshotsTab { entries, scan_order, scan_error, dir_stamp, dirty: false };
                 caches.upsert_screenshots_tab(folder.to_path_buf(), cached.clone());
                 cached
             }
@@ -121,6 +128,9 @@ impl ScreenshotsPageState {
         self.last_scan = Some(Instant::now());
         self.scan_error = cached.scan_error;
         self.entries = cached.entries;
+        if self.selected_paths.is_empty() && self.last_clicked.is_none() && self.inline_rename.is_none() {
+            return;
+        }
         let existing: HashSet<&Path> = self.entries.iter().map(|item| item.path.as_path()).collect();
         self.selected_paths.retain(|path| existing.contains(path.as_path()));
         if self.last_clicked.as_ref().is_some_and(|path| !existing.contains(path.as_path())) {
@@ -198,16 +208,13 @@ impl Launcher {
             self.editor_tab_caches.screenshot_thumbs.loading.len(),
         );
         let mut to_load = Vec::with_capacity(slots);
-        let selected_list: Vec<PathBuf> = entries
-            .iter()
-            .filter(|item| {
-                self.editor_page_state
-                    .screenshots_page
-                    .selected_paths
-                    .contains(&item.path)
-            })
-            .map(|item| item.path.clone())
-            .collect();
+        let selection = &self.editor_page_state.screenshots_page.selected_paths;
+        let selected_list: Vec<PathBuf> = if selection.is_empty() {
+            Vec::new()
+        } else {
+            entries.iter().filter(|item| selection.contains(&item.path))
+                .map(|item| item.path.clone()).collect()
+        };
         let all_readable = !selected_list.is_empty()
             && selected_list.iter().all(|path| screenshot::readable(path));
         let all_writable = !selected_list.is_empty()
@@ -923,48 +930,95 @@ fn rename_screenshot(source: &Path, destination: &Path, stem: &str) -> anyhow::R
     Ok(())
 }
 
-fn scan_screenshots(folder: &Path) -> anyhow::Result<Vec<CachedScreenshotEntry>> {
+type ScreenshotListing = (Vec<CachedScreenshotEntry>, Vec<usize>);
+
+// None means every accepted file still matches, including its enumeration
+// position. Comparing in this order also preserves the stable sort for ties.
+fn scan_screenshots(
+    folder: &Path,
+    previous: Option<&CachedScreenshotsTab>,
+) -> anyhow::Result<Option<ScreenshotListing>> {
     let entries = match fs::read_dir(folder) {
         Ok(dir) => dir,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Some(Default::default())),
         Err(err) => return Err(err.into()),
     };
     let mut items = Vec::new();
+    let mut matched = 0;
     for entry in entries {
         let entry = entry?;
-        let path = entry.path();
-        if !screenshot::is_png(&path) {
+        let name = entry.file_name();
+        if !screenshot::is_png(Path::new(&name)) {
             continue;
         }
-        let Ok(meta) = fs::metadata(&path) else {
+        // Windows returns size and timestamps with directory entries. Resolve
+        // reparse points through the path as before to follow their targets.
+        #[cfg(windows)]
+        let metadata = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            match entry.metadata() {
+                Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => Ok(meta),
+                _ => fs::metadata(entry.path()),
+            }
+        };
+        #[cfg(not(windows))]
+        let metadata = fs::metadata(entry.path());
+        let Ok(meta) = metadata else {
             continue;
         };
         if !meta.is_file() {
             continue;
         }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let size_bytes = meta.len();
+        if items.is_empty()
+            && let Some(tab) = previous
+            && let Some(&row) = tab.scan_order.get(matched)
+        {
+            let old = &tab.entries[row];
+            if old.modified == modified && old.size_bytes == size_bytes
+                && old.path.file_name() == Some(name.as_os_str())
+            {
+                matched += 1;
+                continue;
+            }
+        }
+        let path = folder.join(name);
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_owned();
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let size_bytes = meta.len();
-        items.push(CachedScreenshotEntry {
+        items.push((matched + items.len(), CachedScreenshotEntry {
             path,
             stem,
             modified,
             size_bytes,
-        });
+        }));
     }
-    items.sort_by(|a, b| {
+    if let Some(tab) = previous {
+        if items.is_empty() && matched == tab.entries.len() {
+            return Ok(None);
+        }
+        // Only copy the matching prefix when a later row changed or vanished.
+        items.extend(tab.scan_order[..matched].iter().enumerate()
+            .map(|(i, &row)| (i, tab.entries[row].clone())));
+    }
+    items.sort_unstable_by(|(i, a), (j, b)| {
         b.modified.cmp(&a.modified).then_with(|| {
             a.stem
                 .bytes()
                 .map(|c| c.to_ascii_lowercase())
                 .cmp(b.stem.bytes().map(|c| c.to_ascii_lowercase()))
-        })
+        }).then_with(|| i.cmp(j))
     });
-    Ok(items)
+    let mut order = vec![0; items.len()];
+    let rows = items.into_iter().enumerate().map(|(row, (position, item))| {
+        order[position] = row;
+        item
+    }).collect();
+    Ok(Some((rows, order)))
 }
 
 fn aspect_fit_rect(bounds: egui::Rect, w: f32, h: f32) -> egui::Rect {
@@ -989,6 +1043,70 @@ fn elide_center(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_recheck_prunes_missing_selection_and_tracks_same_length_edits() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let keep = folder.path().join("保留.PNG");
+        let removed = folder.path().join("old.png");
+        fs::write(&keep, b"123")?;
+        fs::write(&removed, b"456")?;
+        fs::create_dir(folder.path().join("not-a-file.png"))?;
+        let mut state = ScreenshotsPageState::default();
+        let mut cache = EditorTabCaches::default();
+        state.ensure_loaded(folder.path(), &mut cache);
+        assert_eq!(state.entries.len(), 2);
+        state.selected_paths.extend([keep.clone(), removed.clone()]);
+        state.last_clicked = Some(removed.clone());
+        state.inline_rename = Some((removed.clone(), "rename".into(), false));
+        fs::remove_file(removed)?;
+        fs::write(&keep, b"789")?;
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+        fs::File::options().write(true).open(&keep)?.set_modified(modified)?;
+        state.last_scan = Some(Instant::now() - SCREENSHOT_RECHECK_INTERVAL);
+        state.ensure_loaded(folder.path(), &mut cache);
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].modified, modified);
+        assert_eq!(state.entries[0].size_bytes, 3);
+        assert_eq!(state.selected_paths, BTreeSet::from([keep]));
+        assert!(state.last_clicked.is_none() && state.inline_rename.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_gallery_reuses_rows_and_refreshes_a_changed_suffix() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path();
+        for name in ["a.png", "B.PNG", "旅行.png", "d.png"] {
+            fs::write(folder.join(name), b"png")?;
+        }
+        fs::write(folder.join("other.txt"), b"ignored")?;
+        let mut state = ScreenshotsPageState::default();
+        let mut caches = EditorTabCaches::default();
+        state.ensure_loaded(folder, &mut caches);
+        let first = Arc::clone(&state.entries);
+        assert_eq!(first.len(), 4);
+        state.last_scan = Some(Instant::now() - SCREENSHOT_RECHECK_INTERVAL);
+        state.ensure_loaded(folder, &mut caches);
+        assert!(Arc::ptr_eq(&first, &state.entries));
+
+        // Use the actual enumeration order, which varies across filesystems.
+        let tab = &caches.screenshots[folder];
+        let tail = &first[tab.scan_order[3]].path;
+        fs::write(tail, b"changed size")?;
+        let (updated, order) = scan_screenshots(folder, Some(tab))?.unwrap();
+        assert_eq!(updated.len(), 4);
+        assert_eq!(updated[order[3]].size_bytes, 12);
+        fs::remove_file(tail)?;
+        let (shorter, _) = scan_screenshots(folder, Some(tab))?.unwrap();
+        assert_eq!(shorter.len(), 3);
+        assert!(shorter.iter().all(|item| item.path != *tail));
+        fs::write(folder.join("replacement.png"), b"png")?;
+        let (changed, _) = scan_screenshots(folder, Some(tab))?.unwrap();
+        let (fresh, _) = scan_screenshots(folder, None)?.unwrap();
+        assert!(changed.iter().map(screenshot_thumb_key).eq(fresh.iter().map(screenshot_thumb_key)));
+        Ok(())
+    }
 
     #[test]
     fn screenshot_in_place_edit_reorders_gallery_and_refreshes_thumbnail_key() -> anyhow::Result<()> {
@@ -1037,6 +1155,7 @@ mod tests {
         }).collect::<Vec<_>>());
         launcher.editor_tab_caches.upsert_screenshots_tab(folder.clone(), CachedScreenshotsTab {
             entries: Arc::clone(&entries),
+            scan_order: (0..entries.len()).collect(),
             scan_error: None,
             dir_stamp: dir_modified_stamp(&folder),
             dirty: false,
@@ -1077,7 +1196,7 @@ mod tests {
         fs::write(dir.path().join("notes.txt"), b"ignore")?;
         fs::write(dir.path().join("2026-01-01_10.00.00.png"), b"png1")?;
         fs::write(dir.path().join("alpha.PNG"), b"png2")?;
-        let items = scan_screenshots(dir.path())?;
+        let (items, _) = scan_screenshots(dir.path(), None)?.unwrap();
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|i| !i.stem.ends_with(".png")));
         assert!(items.iter().any(|i| i.stem == "alpha"));

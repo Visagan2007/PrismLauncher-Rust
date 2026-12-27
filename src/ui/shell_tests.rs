@@ -4,6 +4,52 @@ use eframe::App;
 use egui::containers::panel::PanelState;
 
 #[test]
+fn offscreen_tiles_keep_keyboard_scroll_and_accessible_menus() -> Result<()> {
+    use egui::accesskit::{Action, ActionRequest, HasPopup, Role};
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    for n in 0..8 {
+        store.create(&format!("Tile {n}"), "", "1.21.1", "default")?;
+    }
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(180.0, 190.0));
+    let draw = |launcher: &mut Launcher, events| {
+        ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_grid(ui));
+        }).platform_output.accesskit_update.expect("AccessKit tree")
+    };
+    let last = launcher.instances[7].id.clone();
+    let tile = Id::new(("instance_tile", &last));
+    let initial = draw(&mut launcher, vec![]);
+    assert!(!screen.intersects(ctx.read_response(tile).context("Last tile")?.rect));
+    let (target, item) = accessibility_node(&initial, Role::ListItem, "Tile 7")?;
+    assert_eq!(item.has_popup(), Some(HasPopup::Menu));
+    assert_eq!(item.is_expanded(), Some(false));
+    assert_eq!(item.description(), Some("Minecraft 1.21.1"));
+    draw(&mut launcher, vec![egui::Event::AccessKitActionRequest(ActionRequest {
+        target, action: Action::ShowContextMenu, data: None,
+    })]);
+    let opened = draw(&mut launcher, vec![]);
+    accessibility_node(&opened, Role::MenuItem, "Rename")?;
+    assert_eq!(launcher.selected.as_ref(), Some(&last));
+    draw(&mut launcher, vec![group_dialog_key(egui::Key::Escape, true)]);
+    draw(&mut launcher, vec![group_dialog_key(egui::Key::Escape, false)]);
+    launcher.select(launcher.instances[6].id.clone());
+    draw(&mut launcher, vec![group_dialog_key(egui::Key::ArrowDown, true)]);
+    assert_eq!(launcher.selected.as_ref(), Some(&last));
+    for _ in 0..30 {
+        draw(&mut launcher, vec![]);
+    }
+    let response = ctx.read_response(tile).context("Scrolled tile")?;
+    assert!(response.has_focus());
+    assert!(screen.contains(response.rect.center()));
+    Ok(())
+}
+
+#[test]
 fn accesskit_exposes_instance_grid_selection_and_context_actions() -> Result<()> {
     use egui::accesskit::{Action, ActionRequest, Live, Role};
 
@@ -125,6 +171,117 @@ fn accessibility_node<'a>(
 }
 
 #[test]
+fn idle_listing_observes_changes_across_a_large_library() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    for i in 0..250 {
+        let dir = store.instances_dir().join(format!("Item-{i:03}"));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("instance.cfg"), format!("[General]\nname=Item {i}\nuuid={:032x}\n", i+1))?;
+        fs::write(dir.join("mmc-pack.json"), r#"{"components":[]}"#)?;
+    }
+    let original = store.list_with_group_visibility()?.stamp;
+    let mut poll = store.listing_poller();
+    for _ in 0..6 {
+        assert_eq!(poll()?, original);
+    }
+    fs::write(store.instances_dir().join("Item-249/mmc-pack.json"), "{}")?;
+    let updated = poll()?;
+    assert_ne!(original, updated);
+    assert_eq!(updated, store.list_with_group_visibility()?.stamp);
+    Ok(())
+}
+
+#[test]
+fn listing_worker_reuses_thread_and_wakes_for_external_edits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store.clone());
+    let (tx, rx) = mpsc::channel();
+    let main = thread::current().id();
+    ctx.set_request_repaint_callback(move |info| {
+        let id = thread::current().id();
+        if id != main {
+            let _ = tx.send((id, info.delay));
+        }
+    });
+    let prepare = || {
+        for _ in 0..3 {
+            let _ = ctx.run(Default::default(), |_| {});
+        }
+    };
+    let next_edit = |launcher: &mut Launcher| -> Result<_> {
+        let (worker, delay) = rx.recv_timeout(Duration::from_secs(10))?;
+        assert_eq!(delay, Duration::ZERO);
+        launcher.poll_instance_listing(&ctx);
+        Ok(worker)
+    };
+    prepare();
+    launcher.poll_instance_listing(&ctx);
+    // An unchanged scan must not ask the grid to redraw for the next check.
+    assert!(matches!(rx.recv_timeout(Duration::from_millis(1500)), Err(mpsc::RecvTimeoutError::Timeout)));
+    let external = store.create("External", "", "1.21.1", "default")?;
+    let first = next_edit(&mut launcher)?;
+    assert_eq!(launcher.instances[0].id, external.id);
+    prepare();
+    fs::rename(&external.path, external.path.with_file_name("Moved"))?;
+    let second = next_edit(&mut launcher)?;
+    assert_eq!(launcher.instances[0].id, "Moved");
+    assert_eq!(first, second);
+
+    launcher.preferences.instances_folder = "replacement".into();
+    assert!(launcher.apply_settings_changes());
+    assert!(launcher.instances.is_empty());
+    prepare();
+    let replacement = launcher.store.create("Replacement", "", "1.21.1", "default")?;
+    launcher.poll_instance_listing(&ctx);
+    let third = next_edit(&mut launcher)?;
+    assert_ne!(first, third);
+    assert_eq!(launcher.instances.len(), 1);
+    assert_eq!(launcher.instances[0].path, replacement.path);
+    Ok(())
+}
+
+#[test]
+fn fresh_startup_listing_defers_only_the_redundant_poll() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let before = Instant::now();
+    let mut launcher = Launcher::new_with_context(&ctx, store.clone());
+    let deadline = launcher.first_listing_deadline.context("Initial listing deadline")?;
+    assert!((before + ListingWorker::INTERVAL..=Instant::now() + ListingWorker::INTERVAL).contains(&deadline));
+    let instance = store.create("Between load and worker", "", "1.21.1", "default")?;
+    launcher.poll_instance_listing(&ctx);
+    assert!(launcher.first_listing_deadline.is_none());
+    let worker = launcher.listing_worker.as_ref().unwrap();
+    let stamp = worker.changes.recv_timeout(Duration::from_secs(10))?;
+    assert!(Instant::now() >= deadline);
+    launcher.receive_listing_stamp(stamp);
+    assert_eq!(launcher.instances[0].path, instance.path);
+    Ok(())
+}
+
+#[test]
+fn instance_listing_waits_for_the_scan_deadline_without_early_repaints() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    for _ in 0..3 {
+        let _ = ctx.run(Default::default(), |_| {});
+    }
+    for predicted_dt in [1.0 / 60.0, 0.25] {
+        let output = ctx.run(egui::RawInput { predicted_dt, ..Default::default() }, |ctx| {
+            launcher.poll_instance_listing(ctx);
+        });
+        assert_eq!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::MAX);
+    }
+    Ok(())
+}
+
+#[test]
 fn instance_listing_events_refresh_external_additions_renames_edits_and_removals() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().to_owned())?;
@@ -133,11 +290,7 @@ fn instance_listing_events_refresh_external_additions_renames_edits_and_removals
     let mut launcher = Launcher::new_with_context(&ctx, store);
     assert_eq!(launcher.instance_listing_stamp, Some(other.listing_stamp()?));
     let refresh = |launcher: &mut Launcher| -> Result<()> {
-        launcher.tx.send(Event::InstanceListingStamp {
-            directory: other.instances_dir().to_path_buf(),
-            result: other.listing_stamp(),
-        })?;
-        launcher.events(&ctx);
+        launcher.receive_listing_stamp(other.listing_stamp()?);
         Ok(())
     };
     launcher.world_join_support.insert("cached-capability".into(), Request::Idle);
@@ -370,6 +523,62 @@ fn grid_context_actions_follow_the_clicked_region() -> Result<()> {
         assert!(has_label(expected), "Missing {expected} at {pos:?}");
         assert!(!has_label(excluded), "Unexpected {excluded} at {pos:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn change_group_dialog_selects_existing_groups_clears_or_creates_them() -> Result<()> {
+    use egui::accesskit::{Action as AccessAction, ActionRequest, Role};
+
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let instance = store.create("Fixture", "Worlds", "1.21.1", "default")?;
+    store.create("Second", "Servers", "1.21.1", "default")?;
+    store.create("Third", "Worlds", "1.21.1", "default")?;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    launcher.select(instance.id.clone());
+    let click = |output: &egui::FullOutput, label| -> Result<egui::Event> {
+        let tree = output.platform_output.accesskit_update.as_ref().context("Missing accessibility tree")?;
+        let (target, _) = accessibility_node(tree, Role::Button, label)?;
+        Ok(egui::Event::AccessKitActionRequest(ActionRequest { action: AccessAction::Click, target, data: None }))
+    };
+
+    for (option, accept, expected) in [
+        ("Servers", true, "Servers"),
+        ("Worlds", false, "Servers"),
+        ("No group", true, ""),
+    ] {
+        launcher.act(&ctx, Action::Group);
+        group_dialog_frame(&ctx, &mut launcher, vec![]);
+        let dialog = group_dialog_frame(&ctx, &mut launcher, vec![]);
+        let ok = group_dialog_label(&dialog, "OK")?;
+        let cancel = group_dialog_label(&dialog, "Cancel")?;
+        assert_eq!(ok.x > cancel.x, cfg!(target_os = "macos"));
+        group_dialog_label(&dialog, "Enter a new group name.")?;
+        group_dialog_frame(&ctx, &mut launcher, vec![click(&dialog, "Choose an existing group")?]);
+        let dropdown = group_dialog_frame(&ctx, &mut launcher, vec![]);
+        group_dialog_frame(&ctx, &mut launcher, vec![click(&dropdown, option)?]);
+        let dialog = group_dialog_frame(&ctx, &mut launcher, vec![]);
+        group_dialog_frame(&ctx, &mut launcher, vec![click(&dialog, if accept { "OK" } else { "Cancel" })?]);
+        assert!(launcher.dialog.is_none());
+        assert_eq!(launcher.selected_instance().unwrap().group, expected);
+    }
+
+    launcher.act(&ctx, Action::Group);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::Text(" Old   Worlds ".into())]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    assert_eq!(launcher.selected_instance().unwrap().group, "Old Worlds");
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, false)]);
+
+    launcher.act(&ctx, Action::Group);
+    group_dialog_frame(&ctx, &mut launcher, vec![]);
+    group_dialog_frame(&ctx, &mut launcher, vec![egui::Event::Text(" New   Worlds ".into())]);
+    group_dialog_frame(&ctx, &mut launcher, vec![group_dialog_key(egui::Key::Enter, true)]);
+    assert!(launcher.dialog.is_none());
+    assert_eq!(launcher.selected_instance().unwrap().group, "New Worlds");
     Ok(())
 }
 
@@ -714,7 +923,7 @@ fn editor_sidebar_keyboard_navigation_saves_notes_before_switching_pages() -> Re
         let _ = frame(events, &mut launcher, &mut page, &mut notes);
     }
     assert_eq!(page, EditPage::Notes);
-    notes.text = "Notes saved from keyboard navigation".into();
+    notes.text = Arc::new("Notes saved from keyboard navigation".into());
     let _ = frame(vec![group_dialog_key(egui::Key::ArrowDown, true)], &mut launcher, &mut page, &mut notes);
     assert_eq!(page, EditPage::Worlds);
     assert_eq!(NotesDraft::load(&launcher.store, &instance).text, notes.text);
@@ -2843,6 +3052,152 @@ fn toolbar_context_menu_toggles_and_news_loading() -> Result<()> {
 }
 
 #[test]
+fn about_tabs_keep_close_visible_and_stationary() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().into())?);
+    launcher.preferences.detach_dialogs = false;
+    launcher.dialog = Some(Dialog::About(AboutTab::About));
+    for size in [vec2(800.0, 700.0), vec2(480.0, 440.0)] {
+        let out = run_dialog_frame(&ctx, &mut launcher, size, vec![]);
+        let close = group_dialog_label(&out, "Close")?;
+        assert!(close.y < size.y);
+        for (label, expected) in [
+            ("Credits", "MultiMC Contributors"),
+            ("License", "Full GPL license"),
+            ("About", "Build target"),
+        ] {
+            let out = click_dialog_text(&ctx, &mut launcher, size, label);
+            assert_eq!(group_dialog_label(&out, "Close")?, close);
+            assert!(group_dialog_label(&out, expected)?.y < close.y);
+        }
+    }
+    click_dialog_text(&ctx, &mut launcher, vec2(480.0, 440.0), "Close");
+    assert!(launcher.dialog.is_none());
+    Ok(())
+}
+
+#[test]
+fn news_article_blocks_stack_inside_the_article_pane() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, Store::new(root.path().into())?);
+    let articles = ["Release news", "Prism Launcher (Rust) 0.7.2 is available", "Earlier release"]
+        .into_iter()
+        .map(|title| crate::news::NewsItem {
+            title: title.into(),
+            link: "https://example.com/news".into(),
+            content: "## Changes\n\nFirst paragraph\n\n- First item".into(),
+        })
+        .collect::<Vec<_>>();
+
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    for (size, show_articles, article_count) in [
+        (vec2(380.0, 260.0), false, 3),
+        (vec2(380.0, 260.0), true, 3),
+        (vec2(800.0, 600.0), true, 3),
+        (vec2(800.0, 600.0), true, 1),
+        (vec2(380.0, 260.0), true, 16),
+    ] {
+        launcher.news_articles = articles.iter().cycle().take(article_count).cloned().collect();
+        let mut dialog = Dialog::News { selected: 0, show_articles };
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, size);
+        let mut render = |events| {
+            let mut input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.5);
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(11)).show(ctx, |ui| {
+                    assert!(launcher.render_dialog_contents(ui, &mut dialog, ui.available_height()));
+                });
+            })
+        };
+        // The scroll area measures the content on the first frame.
+        render(vec![]);
+        let output = render(vec![]);
+
+        let text_rect = |label: &str, list: bool| -> Result<egui::Rect> {
+            let (rect, clip) = output.shapes.iter().filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some((text.galley.rect.translate(text.pos.to_vec2()), item.clip_rect))
+                }
+                _ => None,
+            }).find(|(_, clip)| (clip.right() < size.x / 2.0) == list)
+                .with_context(|| format!("Missing {label}"))?;
+            assert!(clip.contains_rect(rect), "{label} is clipped");
+            Ok(rect)
+        };
+        let toggle = text_rect(if show_articles { "Hide article list" } else { "Show article list" }, false)?;
+        let close = text_rect("Close", false)?;
+        let button = |text: egui::Rect| -> Result<egui::Rect> {
+            output.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Rect(r) if r.rect.contains_rect(text) && r.rect.width() < 200.0
+                    && r.rect.height() < 40.0 => Some(r.rect),
+                _ => None,
+            }).context("Missing footer button")
+        };
+        let left = button(toggle)?;
+        let right = button(close)?;
+        assert_eq!(left.y_range(), right.y_range());
+        let link = text_rect("More News", false)?;
+        assert!((link.center().y - left.center().y).abs() < 1.0);
+        assert!((link.left() - left.right() - 6.0).abs() < 1.0);
+        for rect in [left, right] {
+            let hovered = render(vec![egui::Event::PointerMoved(rect.center())]);
+            let fill = ctx.style().visuals.widgets.hovered.weak_bg_fill;
+            assert!(hovered.shapes.iter().any(|item| {
+                matches!(&item.shape, egui::Shape::Rect(r) if r.rect == rect && r.fill == fill)
+                    && item.clip_rect.contains_rect(rect)
+            }), "Hover changed the footer button bounds or clipped its border");
+        }
+        assert!((left.left() - (size.x - right.right())).abs() < 1.0, "{size:?} {left:?} {right:?}");
+        assert!((left.left() - (size.y - right.bottom())).abs() < 1.0, "{size:?} {left:?} {right:?}");
+
+        if show_articles {
+            let selection = output.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Rect(r) if r.fill == ctx.style().visuals.selection.bg_fill => Some(r.rect),
+                _ => None,
+            }).context("Missing selected row")?;
+            let list = output.shapes.iter().rev().find_map(|item| match &item.shape {
+                egui::Shape::Rect(r) if r.rect.contains_rect(selection) && r.rect.height() > 100.0 => Some(r.rect),
+                _ => None,
+            }).context("Missing article list")?;
+            assert!((selection.left() - list.left() - 3.0).abs() < 1.0);
+            let mut scroll = ctx.style().spacing.scroll;
+            scroll.floating = false;
+            let gutter = if article_count > 3 { scroll.allocated_width() } else { 0.0 };
+            assert!((list.right() - selection.right() - 3.0 - gutter).abs() < 1.0, "{selection:?} {list:?}");
+            assert!((list.bottom() - (left.top() - left.left())).abs() < 1.0);
+            let mut previous_bottom = 0.0;
+            let mut widest_title = 0.0_f32;
+            for article in launcher.news_articles.iter().take(3) {
+                let rect = text_rect(&article.title, true)?;
+                assert!(rect.top() >= previous_bottom);
+                assert!((rect.left() - toggle.left()).abs() < 1.0, "List and footer text should align");
+                assert!(rect.right() <= selection.right() - 7.0, "Missing right padding for {}", article.title);
+                widest_title = widest_title.max(rect.width());
+                previous_bottom = rect.bottom();
+            }
+            if article_count == 1 {
+                assert!((list.width() - widest_title - 22.0).abs() < 1.5, "Extra space beside the title");
+            }
+        }
+        let mut previous_bottom = 0.0;
+        for label in ["Release news", "Changes", "First paragraph", "First item"] {
+            let rect = text_rect(label, false)?;
+            assert!(rect.top() >= previous_bottom, "{label} overlaps the previous block");
+            previous_bottom = rect.bottom();
+        }
+        let heading = text_rect("Changes", false)?;
+        let pane = output.shapes.iter().rev().find_map(|item| match &item.shape {
+            egui::Shape::Rect(r) if r.rect.contains(heading.center()) && r.rect.height() > 100.0 => Some(r.rect),
+            _ => None,
+        }).context("Missing article pane")?;
+        assert!((left.top() - pane.bottom() - left.left()).abs() < 1.0, "{left:?} {pane:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn settings_dialog_matches_upstream_page_container_and_general_layout() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path().join("profile"))?;
@@ -3135,6 +3490,47 @@ fn settings_new_preferences_round_trip_and_playtime_sort_works() -> Result<()> {
     assert_eq!(launcher.instances[0].name, "Beta");
     assert_eq!(launcher.instances[1].name, "Alpha");
     let _ = (&a, &b);
+    Ok(())
+}
+
+#[test]
+fn last_launch_sort_uses_first_positive_raw_time_and_reloads_grid_order() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::new(temp.path().to_owned())?;
+    let alpha = store.create("Alpha", "Group", "1.21.1", "grass")?;
+    let beta = store.create("Beta", "Group", "1.21.1", "grass")?;
+    let gamma = store.create("Gamma", "Group", "1.21.1", "grass")?;
+    for (instance, timestamps) in [
+        (&alpha, "[Other]\nlastLaunchTime=20\n[General]\nlastLaunchTime=999\n"),
+        (&beta, "[Other]\nlastLaunchTime=0\nlastLaunchTime=18446744073709551615\n"),
+        (&gamma, "lastLaunchTime=\"999\"\nlastLaunchTime=20\n"),
+    ] {
+        let path = instance.path.join("instance.cfg");
+        let config = fs::read_to_string(&path)?;
+        fs::write(path, format!("{config}\n{timestamps}"))?;
+    }
+    let ctx = Context::default();
+    let mut launcher = Launcher::new_with_context(&ctx, store);
+    let render = |launcher: &mut Launcher| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| launcher.instance_grid(ui));
+        });
+    };
+    render(&mut launcher);
+    let name_groups = Arc::clone(launcher.instance_groups.get().unwrap());
+    render(&mut launcher);
+    assert!(Arc::ptr_eq(&name_groups, launcher.instance_groups.get().unwrap()));
+    launcher.preferences.instance_sorting = "By last launched".into();
+    launcher.reload();
+    assert!(launcher.instance_groups.get().is_none());
+    assert_eq!(launcher.instances.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), ["Beta", "Alpha", "Gamma"]);
+
+    launcher.store.set_group(&beta, "Moved")?;
+    launcher.reload();
+    render(&mut launcher);
+    let groups = launcher.instance_groups.get().unwrap();
+    assert_eq!(groups["Moved"], [0]);
+    assert_eq!(groups["Group"], [1, 2]);
     Ok(())
 }
 

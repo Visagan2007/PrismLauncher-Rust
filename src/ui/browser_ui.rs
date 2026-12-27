@@ -384,10 +384,28 @@ pub(super) fn centered_italic_note(ui: &mut Ui, text: &str) {
     });
 }
 
-/// Bordered sunken scrollable pane with fixed outer size matching `QListView` / `QTextBrowser`.
+/// Browser pane with space for the content's right inset.
 pub(super) fn single_pane_frame<R>(
     ui: &mut Ui,
     id_salt: &str,
+    width: f32,
+    height: f32,
+    inner_margin: Margin,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let scroll = egui::ScrollArea::both().id_salt(id_salt);
+    scroll_pane(ui, scroll, width, height, inner_margin, |ui| {
+        let content_w = (ui.available_width() - 6.0).max(1.0);
+        ui.set_width(content_w);
+        ui.set_max_width(content_w);
+        add_contents(ui)
+    })
+}
+
+/// Bordered scrollable pane with a fixed outer size and full-width content.
+pub(super) fn scroll_pane<R>(
+    ui: &mut Ui,
+    scroll: egui::ScrollArea,
     width: f32,
     height: f32,
     inner_margin: Margin,
@@ -415,17 +433,13 @@ pub(super) fn single_pane_frame<R>(
             pane_ui.set_min_size(vec2(inner_w, inner_h));
             pane_ui.set_max_size(vec2(inner_w, inner_h));
             pane_ui.shrink_clip_rect(fixed_rect);
-            egui::ScrollArea::both()
-                .id_salt(id_salt)
+            scroll
                 .auto_shrink([false, false])
                 .min_scrolled_width(0.0)
                 .min_scrolled_height(0.0)
                 .max_width(inner_w)
                 .max_height(inner_h)
                 .show(&mut pane_ui, |ui| {
-                    let content_w = (ui.available_width() - 6.0).clamp(1.0, inner_w);
-                    ui.set_width(content_w);
-                    ui.set_max_width(content_w);
                     ui.with_layout(
                         egui::Layout::top_down(egui::Align::Min),
                         add_contents,

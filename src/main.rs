@@ -119,14 +119,16 @@ fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     let mac_open = system::macos_open::MacOpenEvents::register()
         .map_err(|error| show_startup_error(&root, error))?;
-    let store = if migration.is_none() {
-        Some(Store::new(root.clone()).map_err(|error| show_startup_error(&root, error))?)
-    } else { None };
-    let mut viewport = ui::restore_main_window(&root);
-    if !startup_shows_main_window(&command, &imports) {
+    let (store, saved) = if migration.is_none() {
+        let (store, saved) = Store::open_with_settings(root.clone())
+            .map_err(|error| show_startup_error(&root, error))?;
+        (Some(store), saved)
+    } else { (None, None) };
+    let mut viewport = if !startup_shows_main_window(&command, &imports) {
+        drop(saved);
         // eframe routes events for immediate viewports through the root. On Windows an
         // invisible root does not receive the redraw needed to process their close events.
-        viewport = egui::ViewportBuilder::default()
+        egui::ViewportBuilder::default()
             .with_title("")
             .with_inner_size([1.0, 1.0])
             .with_min_inner_size([1.0, 1.0])
@@ -134,8 +136,12 @@ fn main() -> Result<()> {
             .with_decorations(false)
             .with_active(false)
             .with_taskbar(false)
-            .with_mouse_passthrough(true);
-    }
+            .with_mouse_passthrough(true)
+    } else if store.is_some() {
+        ui::initial_main_window(&root, saved)
+    } else {
+        ui::restore_main_window(&root)
+    };
     #[cfg(target_os = "linux")]
     {
         viewport = viewport.with_app_id(crate::build_config::LINUX_APP_ID);

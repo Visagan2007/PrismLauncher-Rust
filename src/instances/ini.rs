@@ -16,6 +16,61 @@ pub(crate) struct Ini {
     pub(super) lines: Vec<String>,
 }
 
+// Keep all sections visible to the legacy last-launch sort key. Normal
+// lookups only use the last matching assignment in the general section.
+fn assignment<'a>(line: &'a str, general: &mut bool) -> Option<(&'a str, &'a str)> {
+    let line = line.trim_start_matches('\u{feff}').trim();
+    if line.starts_with('[') && line.ends_with(']') {
+        *general = line == "[General]";
+        return None;
+    }
+    let (key, value) = line.split_once('=')?;
+    Some((key.trim(), value.trim()))
+}
+
+/// Read-only fields needed to list an instance. Avoid copying unrelated
+/// lines such as long notes and launch commands into an editable document.
+#[derive(Default)]
+pub(super) struct ProfileConfig {
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub icon: Option<String>,
+    pub uuid: Option<String>,
+    pub total_time_played: i64,
+    pub last_time_played: i64,
+    pub last_launch_time: i64,
+    pub sort_time: Option<u64>,
+}
+
+impl ProfileConfig {
+    pub(super) fn read(directory: &Path) -> Result<Self> {
+        let source = config_source(directory)?;
+        let mut profile = Self::default();
+        let mut general = true;
+        for line in source.lines() {
+            let Some((key, value)) = assignment(line, &mut general) else { continue };
+            if key == "lastLaunchTime" && profile.sort_time.is_none() {
+                // Sorting takes the first positive raw timestamp, even outside [General].
+                profile.sort_time = value.parse::<u64>().ok().filter(|&time| time > 0);
+            }
+            if general {
+                let number = || unquote_ini(value).parse().unwrap_or_default();
+                match key {
+                    "InstanceType" => profile.kind = Some(unquote_ini(value)),
+                    "name" => profile.name = Some(unquote_ini(value)),
+                    "iconKey" => profile.icon = Some(unquote_ini(value)),
+                    "uuid" => profile.uuid = Some(unquote_ini(value)),
+                    "totalTimePlayed" => profile.total_time_played = number(),
+                    "lastTimePlayed" => profile.last_time_played = number(),
+                    "lastLaunchTime" => profile.last_launch_time = number(),
+                    _ => {}
+                }
+            }
+        }
+        Ok(profile)
+    }
+}
+
 impl Ini {
     pub(crate) fn new(source: &str) -> Self {
         Self {
@@ -36,13 +91,8 @@ impl Ini {
         let mut general = true;
         let mut found = None;
         for (index, line) in self.lines.iter().enumerate() {
-            let line = line.trim_start_matches('\u{feff}').trim();
-            if line.starts_with('[') && line.ends_with(']') {
-                general = line == "[General]";
-            } else if general
-                && line
-                    .split_once('=')
-                    .is_some_and(|(candidate, _)| candidate.trim() == key)
+            if let Some((candidate, _)) = assignment(line, &mut general)
+                && general && candidate == key
             {
                 found = Some(index);
             }
@@ -133,6 +183,9 @@ fn unquote_ini(value: &str) -> String {
         .and_then(|text| text.strip_suffix('"'))
         .unwrap_or(value);
     let value = value.strip_prefix("@@").map_or(value, |_| &value[1..]);
+    if !value.contains('\\') {
+        return value.to_owned();
+    }
     let mut unescaped = String::new();
     let mut chars = value.chars();
     while let Some(ch) = chars.next() {
@@ -180,10 +233,25 @@ pub(super) fn write_config_value(directory: &Path, key: &str, value: &str) -> Re
     write_atomic(&path, (ini.lines.join("\n") + "\n").as_bytes())
 }
 
+fn config_source(directory: &Path) -> Result<String> {
+    read_optional(&directory.join(CONFIG))?
+        .with_context(|| format!("Missing {CONFIG} in {}", directory.display()))
+}
+
 pub(super) fn read_config(directory: &Path) -> Result<Ini> {
-    let config = read_optional(&directory.join(CONFIG))?
-        .with_context(|| format!("Missing {CONFIG} in {}", directory.display()))?;
-    Ok(Ini::new(&config))
+    Ok(Ini::new(&config_source(directory)?))
+}
+
+pub(super) fn read_notes(directory: &Path) -> Result<String> {
+    let source = config_source(directory)?;
+    let mut general = true;
+    let mut notes = "";
+    for line in source.lines() {
+        if let Some(("notes", value)) = assignment(line, &mut general) && general {
+            notes = value;
+        }
+    }
+    Ok(unquote_ini(notes))
 }
 
 pub(crate) fn read_optional(path: &Path) -> Result<Option<String>> {

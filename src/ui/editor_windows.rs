@@ -538,7 +538,7 @@ mod tests {
                 panic!("First editor")
             };
             *page = EditPage::Notes;
-            notes.text = "first unsaved notes".into();
+            notes.text = Arc::new("first unsaved notes".into());
             launcher.editor_search = "first search".into();
             launcher.log_upload_in_flight = true;
         });
@@ -547,7 +547,7 @@ mod tests {
                 panic!("Second editor")
             };
             *page = EditPage::Version;
-            notes.text = "second unsaved notes".into();
+            notes.text = Arc::new("second unsaved notes".into());
             launcher.editor_search = "second search".into();
             launcher.log_upload_in_flight = true;
         });
@@ -599,7 +599,7 @@ mod tests {
         });
         assert_eq!(launcher.editor_modal_owner, Some(first_id));
         assert!(matches!(&launcher.native_editors[&first_id].dialog,
-            Dialog::Edit(_, EditPage::Notes, notes) if notes.text == "first unsaved notes"));
+            Dialog::Edit(_, EditPage::Notes, notes) if notes.text.as_str() == "first unsaved notes"));
         launcher.dialog = None;
         launcher.editor_modal_owner = None;
         let moved = launcher

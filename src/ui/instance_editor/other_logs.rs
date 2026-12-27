@@ -82,6 +82,11 @@ fn collect_instance_log_files_cached(
 }
 
 pub(super) fn read_other_log_file(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
+    // The launcher log viewer has only the byte limit.
+    read_log_with_limits(path, (usize::MAX, true))
+}
+
+fn read_log_with_limits(path: &Path, (limit, stop): (usize, bool)) -> std::io::Result<(Vec<String>, bool)> {
     let is_gz = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -104,7 +109,19 @@ pub(super) fn read_other_log_file(path: &Path) -> std::io::Result<(Vec<String>, 
         return Ok((Vec::new(), true));
     }
     let text = String::from_utf8_lossy(&bytes);
-    let lines = text.lines().filter(|line| !line.is_empty()).map(String::from).collect();
+    // Select borrowed lines first so discarded lines never occupy the cache.
+    let mut source = text.lines().filter(|line| !line.is_empty());
+    let lines = if stop {
+        let mut lines: Vec<_> = source.by_ref().take(limit).map(String::from).collect();
+        if source.next().is_some() && let Some(last) = lines.last_mut() {
+            *last = format!("[FATAL] Cannot display the rest of this log. It exceeds {limit} lines.");
+        }
+        lines
+    } else {
+        let mut lines: Vec<_> = source.rev().take(limit).map(String::from).collect();
+        lines.reverse();
+        lines
+    };
     Ok((lines, false))
 }
 
@@ -122,19 +139,8 @@ impl Launcher {
         if !should_load {
             return;
         }
-        let (lines, truncated, error) = match read_other_log_file(path) {
-            Ok((mut lines, truncated)) => {
-                let (limit, stop) = limits;
-                if lines.len() > limit {
-                    if stop {
-                        lines.truncate(limit - 1);
-                        lines.push(format!("[FATAL] Cannot display the rest of this log. It exceeds {limit} lines."));
-                    } else {
-                        lines.drain(..lines.len() - limit);
-                    }
-                }
-                (lines, truncated, None)
-            }
+        let (lines, truncated, error) = match read_log_with_limits(path, limits) {
+            Ok((lines, truncated)) => (lines, truncated, None),
             Err(error) => (Vec::new(), false, Some(error.to_string())),
         };
         self.editor_cached_other_log = Some(CachedLog {
@@ -513,5 +519,64 @@ impl Launcher {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limited_gzip_logs_preserve_line_boundaries_and_lossy_text() -> Result<()> {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("example.log.gz");
+        let mut encoder = GzEncoder::new(fs::File::create(&path)?, Compression::fast());
+        encoder.write_all(b"first\r\n\n\r\nsecond\r\n \ninvalid\xff\nlast\r\n\n")?;
+        encoder.finish()?;
+        let (lines, truncated) = read_log_with_limits(&path, (3, false))?;
+        assert!(!truncated);
+        assert_eq!(lines, [" ", "invalid\u{fffd}", "last"]);
+        let (lines, _) = read_log_with_limits(&path, (5, true))?;
+        assert_eq!(lines, ["first", "second", " ", "invalid\u{fffd}", "last"]);
+        Ok(())
+    }
+
+    #[test]
+    fn other_log_cache_only_retains_displayed_lines() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned())?;
+        let mut launcher = Launcher::new_with_context(&Context::default(), store);
+        let path = root.path().join("fixture.log");
+        let text = format!("first\r\n\n東京\r\n{}last\n\n", "middle\n".repeat(10_000));
+        fs::write(&path, &text)?;
+        let all = read_other_log_file(&path)?.0;
+        assert_eq!(all.len(), 10_003);
+        for limit in [1, 3, 10_003, 10_004] {
+            for stop in [true, false] {
+                launcher.preferences.console_max_lines = limit as u32;
+                launcher.preferences.console_overflow_stop = stop;
+                launcher.refresh_selected_other_log(&path, false);
+                let cached = launcher.editor_cached_other_log.as_ref().unwrap();
+                assert!(cached.error.is_none() && !cached.truncated);
+                let mut expected = all.clone();
+                if expected.len() > limit {
+                    if stop {
+                        expected.truncate(limit - 1);
+                        expected.push(format!("[FATAL] Cannot display the rest of this log. It exceeds {limit} lines."));
+                    } else {
+                        expected.drain(..expected.len() - limit);
+                    }
+                }
+                assert_eq!(cached.lines, expected);
+                if limit <= 3 {
+                    assert!(cached.lines.capacity() < 10_000);
+                }
+            }
+        }
+        assert_eq!(fs::read_to_string(path)?, text);
+        Ok(())
     }
 }

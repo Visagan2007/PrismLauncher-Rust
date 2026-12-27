@@ -364,6 +364,44 @@ struct ToolbarSettleState {
     started_at: Instant,
 }
 
+struct ListingWorker {
+    loaded: mpsc::Sender<u64>,
+    changes: mpsc::Receiver<u64>,
+}
+
+impl ListingWorker {
+    const INTERVAL: Duration = Duration::from_millis(1250);
+
+    fn start(store: Store, ctx: Context, mut known: Option<u64>, mut next: Instant) -> Self {
+        let (loaded, updates) = mpsc::channel();
+        let (notify, changes) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut poll = store.listing_poller();
+            loop {
+                // Reloads update the comparison stamp without moving the deadline.
+                match updates.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                    Ok(stamp) => {
+                        known = Some(stamp);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                next = Instant::now() + Self::INTERVAL;
+                if let Ok(stamp) = poll()
+                    && known.replace(stamp) != Some(stamp)
+                {
+                    if notify.send(stamp).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
+        });
+        Self { loaded, changes }
+    }
+}
+
 pub struct Launcher {
     store: Store,
     local_peer: Option<LocalPeer>,
@@ -382,6 +420,7 @@ pub struct Launcher {
     #[cfg(not(target_os = "macos"))]
     temporary_menu_bar: bool,
     instances: Vec<Instance>,
+    instance_groups: std::cell::OnceCell<Arc<BTreeMap<String, Vec<usize>>>>,
     accounts: Vec<Account>,
     pub(in crate::ui) account_states: HashMap<String, AccountRuntimeState>,
     pub(in crate::ui) account_refresh: AccountRefreshScheduler,
@@ -390,8 +429,8 @@ pub struct Launcher {
     selected: Option<String>,
     instance_uuids: HashMap<String, uuid::Uuid>,
     instance_listing_stamp: Option<u64>,
-    next_instance_listing_check: Option<Instant>,
-    checking_instance_listing: bool,
+    first_listing_deadline: Option<Instant>,
+    listing_worker: Option<ListingWorker>,
     grid_preferred_column: Option<usize>,
     grid_focus_scroll: Option<String>,
     preferences: Preferences,
@@ -529,8 +568,13 @@ impl Launcher {
             initial_theme.apply_to_egui_visuals(&mut style.visuals);
             Self::apply_layout_style(&initial_theme, style);
         });
+        let has_saved_prefs = Preferences::file_path(&store.root).exists();
+        let (preferences, preferences_error) = match Preferences::read(&store.root) {
+            Ok(preferences) => (preferences, None),
+            Err(error) => (Preferences::default(), Some(error)),
+        };
         let mut launcher = Self {
-            preferences: Preferences::default(),
+            preferences,
             localization: localization::LanguageManager::default(),
             local_peer: None,
             artwork: Artwork::new(ctx),
@@ -548,6 +592,7 @@ impl Launcher {
             #[cfg(not(target_os = "macos"))]
             temporary_menu_bar: false,
             instances: Vec::new(),
+            instance_groups: Default::default(),
             accounts: Vec::new(),
             account_states: HashMap::new(),
             account_refresh: AccountRefreshScheduler::default(),
@@ -556,8 +601,8 @@ impl Launcher {
             selected: None,
             instance_uuids: HashMap::new(),
             instance_listing_stamp: None,
-            next_instance_listing_check: None,
-            checking_instance_listing: false,
+            first_listing_deadline: None,
+            listing_worker: None,
             grid_preferred_column: None,
             grid_focus_scroll: None,
             versions: Vec::new(),
@@ -671,18 +716,16 @@ impl Launcher {
             tx,
             rx,
         };
-        let has_saved_prefs = Preferences::file_path(&launcher.store.root).exists();
-        let mut migrated_window_size = false;
-        match Preferences::read(&launcher.store.root) {
-            Ok(mut preferences) => {
-                preferences.normalize_appearance();
-                migrated_window_size = preferences.apply_default_window_size(
+        let migrated_window_size = if let Some(error) = preferences_error {
+            launcher.show_error(error);
+            false
+        } else {
+            launcher.preferences.normalize_appearance();
+            !launcher.preferences.default_window_size_applied
+                && launcher.preferences.apply_default_window_size(
                     crate::system::display::primary_display_resolution(),
-                );
-                launcher.preferences = preferences;
-            }
-            Err(error) => launcher.show_error(error),
-        }
+                )
+        };
         let displayed_instances = launcher.configured_folder(&launcher.preferences.instances_folder, "instances");
         if !displayed_instances.canonicalize().is_ok_and(|path| path == launcher.store.instances_dir()) {
             let path = launcher.store.instances_dir();
@@ -924,9 +967,8 @@ impl Launcher {
     }
 
     fn selected_instance(&self) -> Option<&Instance> {
-        self.instances
-            .iter()
-            .find(|instance| Some(&instance.id) == self.selected.as_ref())
+        let selected = self.selected.as_deref()?;
+        self.instances.iter().find(|instance| instance.id == selected)
     }
 
     fn select(&mut self, id: String) {
@@ -1098,9 +1140,14 @@ impl Launcher {
     }
 
     fn reload(&mut self) {
+        // The full load captures a listing stamp. Count that scan toward the
+        // first poll interval, including time spent loading a large library.
+        let started = Instant::now();
         self.artwork.clear_custom_cache();
         self.world_join_support.clear();
-        match self.store.list_with_group_visibility() {
+        let sorting = &self.settings_backup.as_ref().unwrap_or(&self.preferences).instance_sorting;
+        let sort_by_playtime = sorting == "By total time played";
+        match self.store.list_instances(sorting == "By last launched") {
             Ok(crate::instances::InstanceListing {
                 mut instances,
                 instance_uuids,
@@ -1166,25 +1213,19 @@ impl Launcher {
                     self.dialog = None;
                     self.clear_editor_state();
                 }
-                let preferences = self.settings_backup.as_ref().unwrap_or(&self.preferences);
-                match preferences.instance_sorting.as_str() {
-                    "By last launched" => {
-                        instances.sort_by_cached_key(|instance| {
-                            let timestamp = fs::read_to_string(instance.path.join("instance.cfg"))
-                                .ok()
-                                .and_then(|contents| last_launch_time(&contents));
-                            Reverse(timestamp)
-                        });
-                    }
-                    "By total time played" => {
-                        instances.sort_by_key(|instance| Reverse(instance.total_time_played));
-                    }
-                    _ => {}
+                if sort_by_playtime {
+                    instances.sort_by_key(|instance| Reverse(instance.total_time_played));
                 }
                 self.instances = instances;
+                self.instance_groups.take();
                 self.collapsed = collapsed;
                 self.group_icons = icons;
                 self.instance_listing_stamp = Some(stamp);
+                if let Some(worker) = &self.listing_worker {
+                    let _ = worker.loaded.send(stamp);
+                } else {
+                    self.first_listing_deadline = Some(started + ListingWorker::INTERVAL);
+                }
                 if let Some(id) = new_selection {
                     self.select(id);
                 } else if self.selected.is_some() && (selected_replaced || self.selected_instance().is_none()) {
@@ -2248,27 +2289,24 @@ impl Launcher {
     }
 
     fn poll_instance_listing(&mut self, ctx: &Context) {
-        if self.checking_instance_listing {
-            return;
-        }
-        let now = Instant::now();
-        if let Some(next) = self.next_instance_listing_check
-            && next > now
-        {
-            ctx.request_repaint_after(next - now);
-            return;
-        }
-        self.checking_instance_listing = true;
-        self.next_instance_listing_check = Some(now + Duration::from_millis(1250));
-        let tx = self.tx.clone();
-        let store = self.store.clone();
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let directory = store.instances_dir().to_path_buf();
-            let result = store.listing_stamp();
-            let _ = tx.send(Event::InstanceListingStamp { directory, result });
-            ctx.request_repaint();
+        let worker = self.listing_worker.get_or_insert_with(|| {
+            let deadline = self.first_listing_deadline.take().unwrap_or_else(Instant::now);
+            ListingWorker::start(self.store.clone(), ctx.clone(), self.instance_listing_stamp, deadline)
         });
+        match worker.changes.try_recv() {
+            Ok(stamp) => self.receive_listing_stamp(stamp),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.listing_worker = None;
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn receive_listing_stamp(&mut self, stamp: u64) {
+        if self.instance_listing_stamp.replace(stamp) != Some(stamp) {
+            self.reload();
+        }
     }
 
     fn events(&mut self, ctx: &Context) {
@@ -2291,15 +2329,6 @@ impl Launcher {
             };
             match event {
                 Event::EditorScoped(id, event) => self.dispatch_editor_event(ctx, id, *event),
-                Event::InstanceListingStamp { directory, result } => {
-                    self.checking_instance_listing = false;
-                    if directory == self.store.instances_dir()
-                        && let Ok(stamp) = result
-                        && self.instance_listing_stamp.replace(stamp) != Some(stamp)
-                    {
-                        self.reload();
-                    }
-                }
                 Event::WorldJoinSupport(instance_id, id, result) => {
                     if let Some(request) = self.world_join_support.get_mut(&instance_id) {
                         request.receive(id, result);
@@ -3363,8 +3392,14 @@ impl Launcher {
                         }
                     }
                     Action::Group => {
-                        self.dialog =
-                            Some(Dialog::Text(action, instance.clone(), instance.group, true));
+                        match self.store.group_names() {
+                            Ok(mut groups) => {
+                                groups.insert(0, String::new());
+                                let name = instance.group.clone();
+                                self.dialog = Some(Dialog::ChangeGroup { instance, name, groups, focus: true });
+                            }
+                            Err(error) => self.show_error(error),
+                        }
                     }
                     Action::Icon => {
                         if let Some(picker) = self.open_icon_picker(&instance.icon) {
@@ -5133,16 +5168,18 @@ impl Launcher {
                         .show(ui, |ui| {
                             Frame::new().inner_margin(Margin::same(5)).show(ui, |ui| {
                                 ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                                // Group by index so rendering does not clone every instance.
-                                let mut grouped = BTreeMap::<String, Vec<usize>>::new();
-                                for (index, instance) in self.instances.iter().enumerate() {
-                                    match grouped.get_mut(instance.group.as_str()) {
-                                        Some(indices) => indices.push(index),
-                                        None => {
-                                            grouped.insert(instance.group.clone(), vec![index]);
+                                let grouped = Arc::clone(self.instance_groups.get_or_init(|| {
+                                    let mut grouped = BTreeMap::<String, Vec<usize>>::new();
+                                    for (index, instance) in self.instances.iter().enumerate() {
+                                        match grouped.get_mut(instance.group.as_str()) {
+                                            Some(indices) => indices.push(index),
+                                            None => {
+                                                grouped.insert(instance.group.clone(), vec![index]);
+                                            }
                                         }
                                     }
-                                }
+                                    Arc::new(grouped)
+                                }));
                                 let tile_width = ui.available_width().min(100.0);
                                 let spacing = ui.spacing().item_spacing.x;
                                 let columns = (ui.available_width() / (tile_width + spacing)).floor().max(1.0) as usize;
@@ -5153,17 +5190,17 @@ impl Launcher {
                                     node.set_row_count(row_count);
                                     node.set_column_count(max_columns);
                                 });
-                                let grid_has_focus = ui.memory(|memory| memory.focused().is_none_or(|focused| {
-                                    focused == background.id || self.instances.iter().any(|instance| {
-                                        focused == Id::new(("instance_tile", &instance.id))
-                                    })
-                                }));
-                                if ui.is_enabled() && !self.shell_busy() && grid_has_focus && self.inline_rename.is_none()
-                                    && let Some(key) = ui.input_mut(|input| {
-                                        [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::ArrowLeft,
-                                            egui::Key::ArrowRight, egui::Key::Home, egui::Key::End]
-                                            .into_iter().find(|key| input.consume_key(egui::Modifiers::NONE, *key))
-                                    })
+                                let navigation = [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::ArrowLeft,
+                                    egui::Key::ArrowRight, egui::Key::Home, egui::Key::End];
+                                if ui.is_enabled() && !self.shell_busy() && self.inline_rename.is_none()
+                                    && ui.input(|input| navigation.iter().any(|key| input.key_pressed(*key)))
+                                    && ui.memory(|memory| memory.focused().is_none_or(|focused| {
+                                        focused == background.id || self.instances.iter().any(|instance| {
+                                            focused == Id::new(("instance_tile", &instance.id))
+                                        })
+                                    }))
+                                    && let Some(key) = ui.input_mut(|input| navigation.into_iter()
+                                        .find(|key| input.consume_key(egui::Modifiers::NONE, *key)))
                                 {
                                     let rows: Vec<_> = grouped.iter().filter(|(group, _)| !self.collapsed.contains(*group))
                                         .flat_map(|(_, indices)| indices.chunks(columns)).collect();
@@ -5175,13 +5212,13 @@ impl Launcher {
                                     }
                                 }
                                 let mut row_index = 0;
-                                for (group, indices) in grouped {
-                                    let collapsed = self.collapsed.contains(&group);
-                                    let label = if group.is_empty() { "Ungrouped" } else { &group };
-                                    let group_node = grid.with(&group);
+                                for (group, indices) in grouped.iter() {
+                                    let collapsed = self.collapsed.contains(group);
+                                    let label = if group.is_empty() { "Ungrouped" } else { group };
+                                    let group_node = grid.with(group);
                                     accessibility::container(&ctx, group_node, Role::RowGroup, label);
                                     ctx.with_accessibility_parent(group_node, || {
-                                        let group_icon = self.group_icons.get(&group);
+                                        let group_icon = self.group_icons.get(group);
                                         let response = instance_group_header(
                                             ui, label, collapsed, group_icon.is_some(), |ui, rect| {
                                                 if let Some(icon) = group_icon {
@@ -5192,15 +5229,15 @@ impl Launcher {
                                             },
                                         );
                                         let show_menu = widgets::instance_context_menu_requested(&response);
-                                        widgets::instance_context_menu(ui, &response, show_menu, |ui| self.instance_grid_menu(ui, Some(&group)));
+                                        widgets::instance_context_menu(ui, &response, show_menu, |ui| self.instance_grid_menu(ui, Some(group)));
                                         if group_drop.is_none() {
-                                            group_drop = self.instance_group_drop(ui, &response, &group);
+                                            group_drop = self.instance_group_drop(ui, &response, group);
                                         }
                                         let group_action = if collapsed { AccessAction::Expand } else { AccessAction::Collapse };
                                         if response.clicked() || accessibility::has_action(&response, group_action) {
-                                            match self.store.set_group_collapsed(&group, !collapsed) {
+                                            match self.store.set_group_collapsed(group, !collapsed) {
                                                 Ok(()) if collapsed => {
-                                                    self.collapsed.remove(&group);
+                                                    self.collapsed.remove(group);
                                                 }
                                                 Ok(()) => {
                                                     self.collapsed.insert(group.clone());
@@ -5211,7 +5248,7 @@ impl Launcher {
                                         if collapsed {
                                             return;
                                         }
-                                        let body = ui.scope_builder(egui::UiBuilder::new().id_salt(("group_body", &group)).sense(Sense::click()), |ui| {
+                                        let body = ui.scope_builder(egui::UiBuilder::new().id_salt(("group_body", group)).sense(Sense::click()), |ui| {
                                             ui.set_min_width(ui.available_width());
                                             for row in indices.chunks(columns) {
                                                 let row_node = group_node.with(row[0]);
@@ -5229,9 +5266,9 @@ impl Launcher {
                                                 row_index += 1;
                                             }
                                         }).response;
-                                        body.context_menu(|ui| self.instance_grid_menu(ui, Some(&group)));
+                                        body.context_menu(|ui| self.instance_grid_menu(ui, Some(group)));
                                         if group_drop.is_none() {
-                                            group_drop = self.instance_group_drop(ui, &body, &group);
+                                            group_drop = self.instance_group_drop(ui, &body, group);
                                         }
                                         ui.add_space(6.0);
                                     });
@@ -5517,15 +5554,22 @@ impl Launcher {
                 node.set_description(format!("Minecraft {}", instance.version));
             }
         });
-        // `on_hover_ui` only builds the text while the tile is actually hovered.
-        let response = response.on_hover_ui(|ui| {
-            ui.label(&instance.name);
-            if instance.version.is_empty() {
-                ui.label(tr("Minecraft version unavailable"));
-            } else {
-                ui.label(localization::tr_args("Minecraft %1", &[&instance.version]));
-            }
-        });
+        // egui checks scroll timing and pointer state before testing hover.
+        // Keep an open tooltip alive even if it covers the tile itself.
+        let response = if response.hovered() || response.is_tooltip_open()
+            || ui.memory(|memory| memory.everything_is_visible())
+        {
+            response.on_hover_ui(|ui| {
+                ui.label(&instance.name);
+                if instance.version.is_empty() {
+                    ui.label(tr("Minecraft version unavailable"));
+                } else {
+                    ui.label(localization::tr_args("Minecraft %1", &[&instance.version]));
+                }
+            })
+        } else {
+            response
+        };
         let can_launch = !self.shell_busy() && !self.launch_preparation_active();
         let keyboard_launch = can_launch
             && response.has_focus()
@@ -6182,8 +6226,25 @@ fn default_main_window() -> egui::ViewportBuilder {
 }
 
 pub(crate) fn restore_main_window(root: &Path) -> egui::ViewportBuilder {
+    main_window_from_preferences(Preferences::read(root).ok())
+}
+
+pub(crate) fn initial_main_window(
+    root: &Path,
+    saved: Option<serde_json::Map<String, serde_json::Value>>,
+) -> egui::ViewportBuilder {
+    // Only native settings contain window geometry. The UI reads live
+    // preferences after window creation, including any intervening edits.
+    if saved.as_ref().is_some_and(|settings| settings.contains_key("native_windows")) {
+        main_window_from_preferences(Preferences::from_saved(root, saved).ok())
+    } else {
+        default_main_window()
+    }
+}
+
+fn main_window_from_preferences(preferences: Option<Preferences>) -> egui::ViewportBuilder {
     let builder = default_main_window();
-    match Preferences::read(root).ok().and_then(|preferences| preferences.native_windows.get("main").copied()) {
+    match preferences.and_then(|preferences| preferences.native_windows.get("main").copied()) {
         Some(state) => state.apply(builder),
         None => builder,
     }

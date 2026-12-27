@@ -886,7 +886,7 @@ impl Launcher {
                         },
                     );
 
-                    ui.add(widgets::editor_search_edit(&mut self.editor_search, left_w));
+                    widgets::editor_search_edit(ui, egui::TextEdit::singleline(&mut self.editor_search), left_w);
 
                     if !info_content.is_empty()
                         && let Some(link) = widgets::info_frame(

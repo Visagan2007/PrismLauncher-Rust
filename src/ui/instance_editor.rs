@@ -37,18 +37,22 @@ pub(super) struct EditInstanceState {
 
 #[derive(Clone)]
 pub(super) struct NotesDraft {
-    pub(super) saved: String,
-    pub(super) text: String,
+    // Native editor snapshots are cloned every frame, even on other tabs.
+    pub(super) saved: Arc<String>,
+    pub(super) text: Arc<String>,
     pub(super) load_error: Option<String>,
 }
 
 impl NotesDraft {
     pub(super) fn load(store: &Store, instance: &Instance) -> Self {
         match store.notes(instance) {
-            Ok(text) => Self { saved: text.clone(), text, load_error: None },
+            Ok(text) => {
+                let text = Arc::new(text);
+                Self { saved: Arc::clone(&text), text, load_error: None }
+            }
             Err(error) => Self {
-                saved: String::new(),
-                text: String::new(),
+                saved: Arc::default(),
+                text: Arc::default(),
                 load_error: Some(format!("{error:#}")),
             },
         }
@@ -617,15 +621,12 @@ impl Launcher {
                     let right_top = ui.cursor().top();
                     ui.add_space(6.0);
                     let base_title = page.display_name(self.managed_pack.as_ref());
-                    let heading_title: std::borrow::Cow<'_, str> =
-                        if let Some(kind) = page.resource_kind() {
-                            match self.prepare_resource_counts(ui.ctx(), instance, kind, None) {
-                                Ok((_, counts)) => format!("{base_title} ({counts})").into(),
-                                Err(_) => base_title.into(),
-                            }
-                        } else {
-                            base_title.into()
-                        };
+                    let resources = page.resource_kind()
+                        .map(|kind| self.prepare_resource_tab(ui.ctx(), instance, kind, None));
+                    let heading_title: std::borrow::Cow<'_, str> = match &resources {
+                        Some(Ok(tab)) => format!("{base_title} ({})", tab.counts).into(),
+                        _ => base_title.into(),
+                    };
                     #[cfg(target_os = "linux")]
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
@@ -665,75 +666,12 @@ impl Launcher {
                                 EditPage::ManagedPack => {
                                     self.managed_pack_page_framed(ui, instance, content_w, page_height);
                                 }
-                                EditPage::Mods => {
-                                    self.editor_resources_tab(
-                                        ui,
-                                        instance,
-                                        crate::instances::resources::ResourceKind::Mods,
-                                        None,
-                                        content_w,
-                                        page_height,
-                                    );
-                                }
-                                EditPage::CoreMods => {
-                                    self.editor_resources_tab(
-                                        ui,
-                                        instance,
-                                        crate::instances::resources::ResourceKind::CoreMods,
-                                        None,
-                                        content_w,
-                                        page_height,
-                                    );
-                                }
-                                EditPage::NilMods => {
-                                    self.editor_resources_tab(
-                                        ui,
-                                        instance,
-                                        crate::instances::resources::ResourceKind::NilMods,
-                                        None,
-                                        content_w,
-                                        page_height,
-                                    );
-                                }
-                                EditPage::ResourcePacks => {
-                                    self.editor_resources_tab(
-                                        ui,
-                                        instance,
-                                        crate::instances::resources::ResourceKind::ResourcePacks,
-                                        None,
-                                        content_w,
-                                        page_height,
-                                    );
-                                }
-                                EditPage::DataPacks => {
-                                    self.editor_resources_tab(
-                                        ui,
-                                        instance,
-                                        crate::instances::resources::ResourceKind::DataPacks,
-                                        None,
-                                        content_w,
-                                        page_height,
-                                    );
-                                }
-                                EditPage::TexturePacks => {
-                                    self.editor_resources_tab(
-                                        ui,
-                                        instance,
-                                        crate::instances::resources::ResourceKind::TexturePacks,
-                                        None,
-                                        content_w,
-                                        page_height,
-                                    );
-                                }
-                                EditPage::ShaderPacks => {
-                                    self.editor_resources_tab(
-                                        ui,
-                                        instance,
-                                        crate::instances::resources::ResourceKind::ShaderPacks,
-                                        None,
-                                        content_w,
-                                        page_height,
-                                    );
+                                EditPage::Mods | EditPage::CoreMods | EditPage::NilMods
+                                | EditPage::ResourcePacks | EditPage::DataPacks
+                                | EditPage::TexturePacks | EditPage::ShaderPacks => {
+                                    if let Some(tab) = resources {
+                                        self.draw_resource_tab(ui, instance, tab, content_w, page_height);
+                                    }
                                 }
                                 EditPage::Worlds => {
                                     self.editor_worlds_tab(ui, instance, content_w, page_height);
@@ -1222,6 +1160,50 @@ mod edit_instance_shell_tests {
     }
 
     #[test]
+    fn editor_notes_share_unchanged_text_and_keep_unsaved_edits_independent() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_owned())?;
+        let instance = store.create("Notes", "", "1.21.1", "grass")?;
+        let original = "東京 🦊\n".repeat(4096);
+        store.set_notes(&instance, &original)?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let mut notes = NotesDraft::load(&launcher.store, &instance);
+        let snapshot = notes.clone();
+        assert_eq!(notes.text.as_ptr(), snapshot.text.as_ptr());
+        assert_eq!(notes.text.as_ptr(), notes.saved.as_ptr());
+
+        let mut draw = |notes: &mut NotesDraft, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(500.0, 360.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    launcher.editor_notes_tab(ui, &instance, notes, 460.0, 320.0);
+                });
+            });
+        };
+        draw(&mut notes, vec![]);
+        assert_eq!(notes.text.as_ptr(), snapshot.text.as_ptr());
+        let pos = pos2(20.0, 20.0);
+        for pressed in [true, false] {
+            draw(&mut notes, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        draw(&mut notes, vec![egui::Event::Text("über".into())]);
+        assert!(notes.dirty());
+        assert!(notes.text.contains("über"));
+        assert_eq!(snapshot.text.as_str(), original);
+        assert_eq!(notes.saved.as_str(), original);
+        assert!(launcher.save_notes(&instance, &mut notes));
+        assert_eq!(notes.text.as_ptr(), notes.saved.as_ptr());
+        assert_eq!(launcher.store.notes(&instance)?, notes.text.as_str());
+        Ok(())
+    }
+
+    #[test]
     fn editor_close_guards_notes_until_screenshot_upload_finishes() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Store::new(directory.path().to_owned())?;
@@ -1229,7 +1211,7 @@ mod edit_instance_shell_tests {
         let ctx = Context::default();
         let mut launcher = Launcher::new_with_context(&ctx, store);
         let mut notes = NotesDraft::load(&launcher.store, &fixture);
-        notes.text = "New notes".into();
+        notes.text = Arc::new("New notes".into());
         launcher.editor_page_state.screenshots_upload_active = true;
         assert!(!launcher.finish_edit_instance_close(&fixture, &mut notes));
         assert!(launcher.store.notes(&fixture)?.is_empty());
@@ -2167,6 +2149,15 @@ mod edit_instance_shell_tests {
                     .unwrap_or_else(|| panic!("Missing Search text on {tag}@{body_h}"));
                 let search_box = enclosing_box(&out.shapes, search_text, 150.0)
                     .unwrap_or_else(|| panic!("Missing Search box on {tag}@{body_h}"));
+                let hovered = render_with(&mut launcher, page, vec![egui::Event::PointerMoved(search_text.center())]);
+                let hover_stroke = ctx.style().visuals.widgets.hovered.bg_stroke;
+                if !hovered.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Rect(r) if r.rect == search_box && r.stroke == hover_stroke)
+                        && shape.clip_rect.contains_rect(search_box)
+                }) {
+                    failures.push(format!("{tag}@{body_h} ({ppp}x): Search border changed size or was clipped on hover"));
+                }
+                render_with(&mut launcher, page, vec![egui::Event::PointerGone]);
 
                 if (help_box.top() - close_box.top()).abs() > 0.5
                     || (help_box.bottom() - close_box.bottom()).abs() > 0.5

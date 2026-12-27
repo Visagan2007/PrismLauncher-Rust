@@ -153,25 +153,25 @@ impl LruImageCache {
 static ACTIVE_IMAGE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 /// RAII guard that releases a worker pool slot when an image fetch thread exits.
-pub(crate) struct WorkerSlotGuard;
+struct WorkerSlotGuard<'a>(&'a AtomicUsize);
 
-impl Drop for WorkerSlotGuard {
+impl Drop for WorkerSlotGuard<'_> {
     fn drop(&mut self) {
-        ACTIVE_IMAGE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 /// Attempts to acquire one of the `MAX_IMAGE_WORKERS` concurrent fetch slots.
-pub(crate) fn try_acquire_worker_slot() -> Option<WorkerSlotGuard> {
-    let mut current = ACTIVE_IMAGE_WORKERS.load(Ordering::Acquire);
+fn try_acquire_worker_slot(active: &AtomicUsize) -> Option<WorkerSlotGuard<'_>> {
+    let mut current = active.load(Ordering::Acquire);
     while current < MAX_IMAGE_WORKERS {
-        match ACTIVE_IMAGE_WORKERS.compare_exchange_weak(
+        match active.compare_exchange_weak(
             current,
             current + 1,
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => return Some(WorkerSlotGuard),
+            Ok(_) => return Some(WorkerSlotGuard(active)),
             Err(actual) => current = actual,
         }
     }
@@ -200,7 +200,7 @@ fn get_or_load_image(ctx: &egui::Context, url: &str, visible: bool) -> ImageStat
         return status.clone();
     }
 
-    let Some(slot) = try_acquire_worker_slot() else {
+    let Some(slot) = try_acquire_worker_slot(&ACTIVE_IMAGE_WORKERS) else {
         ctx.request_repaint_after(Duration::from_millis(80));
         return ImageStatus::Loading;
     };

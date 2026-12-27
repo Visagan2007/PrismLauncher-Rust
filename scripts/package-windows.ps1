@@ -53,6 +53,9 @@ try {
     $zip = [System.IO.Compression.ZipFile]::Open($stagingZip, 'Create')
     try {
         $compression = [System.IO.Compression.CompressionLevel]::Optimal
+        if ([Enum]::IsDefined([System.IO.Compression.CompressionLevel], 'SmallestSize')) {
+            $compression = [System.IO.Compression.CompressionLevel]::SmallestSize
+        }
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $launcher, 'PrismLauncher-Rust.exe', $compression) | Out-Null
         foreach ($notice in @('LICENSE', 'UPSTREAM-NOTICES.md')) {
             [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $packageRoot $notice), $notice, $compression) | Out-Null

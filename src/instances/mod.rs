@@ -2,8 +2,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     env,
+    ffi::OsString,
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Write},
@@ -33,6 +35,8 @@ pub(crate) mod icon;
 pub(crate) mod ini;
 mod jarmods;
 mod linked_copy;
+#[cfg(windows)]
+mod listing_poll;
 mod managed;
 mod mrpack;
 pub mod resources;
@@ -64,7 +68,7 @@ pub(crate) use icon::{
 };
 #[cfg(test)]
 use groups::GROUPS;
-use ini::{CONFIG, Ini, quote_ini, read_config, read_optional, write_atomic, write_config_value};
+use ini::{CONFIG, Ini, ProfileConfig, quote_ini, read_config, read_optional, write_atomic, write_config_value};
 #[cfg(test)]
 use ini::MAX_TEXT_FILE;
 pub(crate) use jarmods::{
@@ -108,6 +112,34 @@ pub(crate) struct InstanceListing {
     pub collapsed_groups: HashSet<String>,
     pub group_icons: HashMap<String, String>,
     pub stamp: u64,
+}
+
+struct DiscoveredInstance {
+    id: String,
+    path: PathBuf,
+    config_len: u64,
+    config_modified: Option<SystemTime>,
+}
+
+fn retain_unique_instance_ids(paths: &mut Vec<DiscoveredInstance>) {
+    // Discovery already orders each root. A strictly increasing sequence
+    // under the ID comparison rules cannot contain duplicates.
+    if paths.windows(2).all(|pair| {
+        let (a, b) = (&pair[0].id, &pair[1].id);
+        if cfg!(windows) {
+            a.is_ascii() && b.is_ascii()
+                && a.bytes().map(|c| c.to_ascii_lowercase())
+                    .cmp(b.bytes().map(|c| c.to_ascii_lowercase())).is_lt()
+        } else {
+            a < b
+        }
+    }) {
+        return;
+    }
+    // Interleaved roots and Unicode case folding still need the original
+    // first-match rule, including when equal IDs are far apart.
+    let mut seen = HashSet::with_capacity(paths.len());
+    paths.retain(|item| seen.insert(if cfg!(windows) { item.id.to_lowercase() } else { item.id.clone() }));
 }
 
 pub(crate) struct InstanceCopyOptions<'a> {
@@ -177,20 +209,28 @@ impl Instance {
         desc
     }
 
-    pub fn game_dir(&self) -> PathBuf {
+    fn game_directory_entry(&self) -> (PathBuf, io::Result<fs::Metadata>) {
         let directory = self.path.join("minecraft");
-        let legacy = self.path.join(".minecraft");
-        if fs::symlink_metadata(&directory).is_err()
-            && (is_directory(&legacy) || legacy.symlink_metadata().is_ok_and(|meta| meta.is_symlink()))
-        {
-            return legacy;
+        let metadata = directory.symlink_metadata();
+        if metadata.is_err() {
+            let legacy = self.path.join(".minecraft");
+            if let Ok(meta) = legacy.symlink_metadata()
+                && (meta.is_dir() || meta.is_symlink())
+            {
+                return (legacy, Ok(meta));
+            }
         }
-        directory
+        (directory, metadata)
+    }
+
+    pub fn game_dir(&self) -> PathBuf {
+        self.game_directory_entry().0
     }
 
     pub fn checked_game_dir(&self) -> Result<PathBuf> {
-        let path = self.game_dir();
-        match fs::symlink_metadata(&path) {
+        let (path, metadata) = self.game_directory_entry();
+        // Retry a failed primary lookup after checking the legacy location.
+        match metadata.or_else(|_| path.symlink_metadata()) {
             Ok(metadata) if !plain_copy_entry(&metadata) => {
                 linked_copy::validate_linked_game_root(self, &path)?;
             }
@@ -774,30 +814,47 @@ impl Store {
     }
 
     pub fn new(root: PathBuf) -> Result<Self> {
+        Self::open_with_settings(root).map(|(store, _)| store)
+    }
+
+    /// Return the native settings already parsed for instance directory selection.
+    pub(crate) fn open_with_settings(root: PathBuf) -> Result<(Self, Option<serde_json::Map<String, Value>>)> {
         fs::create_dir_all(&root)
             .with_context(|| format!("Create data folder {}", root.display()))?;
         let root = root.canonicalize()?;
         let rust_settings = read_optional(&root.join("prism-rust.json"))?
-            .and_then(|source| serde_json::from_str::<Value>(&source).ok());
+            .and_then(|source| serde_json::from_str::<serde_json::Map<String, Value>>(&source).ok());
         let rust_instances = rust_settings.as_ref()
-            .and_then(|source| source.get("instances_folder").and_then(Value::as_str).map(str::to_owned));
-        let legacy_instances = if rust_instances.is_none() {
-            ini::read_launcher_config(&root)?.and_then(|settings| settings.get("InstanceDir"))
+            .and_then(|source| source.get("instances_folder").and_then(Value::as_str));
+        let additional = rust_settings.as_ref()
+            .and_then(|settings| settings.get("additional_instance_dirs"))
+            .and_then(|value| Vec::<String>::deserialize(value).ok());
+        // A failure reading the primary path is fatal. Additional roots have
+        // always been an optional fallback when the native primary is set.
+        let legacy = if rust_instances.is_none() {
+            ini::read_launcher_config(&root)?
+        } else if additional.is_none() {
+            ini::read_launcher_config(&root).ok().flatten()
         } else {
             None
         };
-        let instances_relative = rust_instances.as_deref().or(legacy_instances.as_deref())
+        let legacy_instances = if rust_instances.is_none() {
+            legacy.as_ref().and_then(|config| config.get("InstanceDir"))
+        } else {
+            None
+        };
+        let instances_relative = rust_instances.or(legacy_instances.as_deref())
             .map(str::trim)
             .filter(|path| !path.is_empty())
             .unwrap_or("instances");
         let instances = root.join(instances_relative);
-        let additional = rust_settings.as_ref().and_then(|settings| settings.get("additional_instance_dirs").cloned())
-            .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
-            .or_else(|| ini::read_launcher_config(&root).ok().flatten()
+        let additional = additional
+            .or_else(|| legacy.as_ref()
                 .and_then(|config| config.get("AdditionalInstanceDirs"))
                 .and_then(|value| serde_json::from_str(&value).ok()))
             .unwrap_or_default();
-        Self::with_instance_dirs(root, instances, &additional)
+        let store = Self::with_instance_dirs(root, instances, &additional)?;
+        Ok((store, rust_settings))
     }
 
     pub(crate) fn with_instance_dirs(root: PathBuf, instances: PathBuf, additional: &[String]) -> Result<Self> {
@@ -843,11 +900,10 @@ impl Store {
         // An instance symlink can point outside all configured instance roots. An update
         // there stages beside its actual directory, even if a crash temporarily broke the link.
         for directory in &roots {
-            let Ok(entries) = sorted_entries(directory) else { continue };
+            let Ok(entries) = sorted_matching_entries(directory, |entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_symlink())
+            }) else { continue };
             for entry in entries {
-                if !entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
-                    continue;
-                }
                 let Ok(target) = fs::read_link(entry.path()) else { continue };
                 let target = directory.join(target);
                 let Some(id) = target.file_name().and_then(|name| name.to_str()).filter(|id| is_instance_id(id)) else { continue };
@@ -918,9 +974,13 @@ impl Store {
         Ok((scoped, source))
     }
 
-    fn instance_config_metadata(path: &Path, roots: &[PathBuf]) -> Option<fs::Metadata> {
-        let metadata = path.symlink_metadata().ok()?;
-        let valid = if plain_copy_entry(&metadata) {
+    fn instance_config_metadata(
+        path: &Path,
+        roots: &[PathBuf],
+        metadata: &fs::Metadata,
+        scratch: &mut OsString,
+    ) -> Option<fs::Metadata> {
+        let valid = if plain_copy_entry(metadata) {
             metadata.is_dir()
         } else {
             path.canonicalize().is_ok_and(|target| {
@@ -930,38 +990,66 @@ impl Store {
         if !valid {
             return None;
         }
-        path.join(CONFIG).symlink_metadata().ok().filter(fs::Metadata::is_file)
+        listing_file(scratch, path, CONFIG).symlink_metadata().ok().filter(fs::Metadata::is_file)
     }
 
     fn valid_instance_path(path: &Path, roots: &[PathBuf]) -> bool {
-        Self::instance_config_metadata(path, roots).is_some()
+        path.symlink_metadata().is_ok_and(|metadata| {
+            Self::instance_config_metadata(path, roots, &metadata, &mut OsString::new()).is_some()
+        })
     }
 
-    fn discover_instance_paths(&self) -> Result<Vec<(String, PathBuf, fs::Metadata)>> {
+    fn discover_instance_paths(&self, mut watchable: Option<&mut bool>) -> Result<Vec<DiscoveredInstance>> {
         self.check_primary_instances_dir()?;
         let roots = self.available_roots();
-        let mut seen = HashSet::new();
         let mut discovered = Vec::new();
+        let mut config_path = OsString::new();
         for root in &roots {
-            let entries = match sorted_entries(root) {
-                Ok(entries) => entries,
-                Err(error) if root != &self.primary_instances => {
-                    log::warn!("Skip unavailable instance directory {}: {error:#}", root.display());
-                    continue;
+            let start = discovered.len();
+            let scan = fs::read_dir(root).and_then(|entries| {
+                for entry in entries {
+                    let entry = entry?;
+                    let Ok(id) = entry.file_name().into_string() else { continue };
+                    if !is_instance_id(&id) { continue; }
+                    let path = root.join(&id);
+                    // On Windows enumeration already supplies non-following
+                    // metadata. Only the read-only poll uses that snapshot.
+                    let metadata = if cfg!(windows) && watchable.is_some() {
+                        entry.metadata().or_else(|_| path.symlink_metadata())
+                    } else {
+                        path.symlink_metadata()
+                    };
+                    let config = metadata.as_ref().ok().and_then(|m| {
+                        Self::instance_config_metadata(&path, &roots, m, &mut config_path)
+                    });
+                    // A subtree notification cannot cover linked profiles or
+                    // reliably report when an unreadable profile recovers.
+                    if let Some(eligible) = &mut watchable {
+                        **eligible &= metadata.as_ref().is_ok_and(|m| {
+                            plain_copy_entry(m) && (!m.is_dir() || config.is_some())
+                        });
+                    }
+                    if let Some(config) = config {
+                        discovered.push(DiscoveredInstance {
+                            id, path, config_len: config.len(), config_modified: config.modified().ok(),
+                        });
+                    }
                 }
-                Err(error) => return Err(error),
-            };
-            for entry in entries {
-                let Ok(id) = entry.file_name().into_string() else { continue };
-                let path = entry.path();
-                if is_instance_id(&id)
-                    && let Some(config) = Self::instance_config_metadata(&path, &roots)
-                    && seen.insert(if cfg!(windows) { id.to_lowercase() } else { id.clone() })
-                {
-                    discovered.push((id, path, config));
-                }
+                Ok(())
+            });
+            if let Err(error) = scan {
+                if root == &self.primary_instances { return Err(error.into()); }
+                discovered.truncate(start);
+                log::warn!("Skip unavailable instance directory {}: {error:#}", root.display());
+                continue;
             }
+            // Preserve the original filename order within each root before
+            // resolving duplicates, including case-insensitive Windows IDs.
+            discovered[start..].sort_unstable_by(|a, b| {
+                std::ffi::OsStr::new(&a.id).cmp(std::ffi::OsStr::new(&b.id))
+            });
         }
+        retain_unique_instance_ids(&mut discovered);
         Ok(discovered)
     }
 
@@ -1039,10 +1127,16 @@ impl Store {
         &self.instances
     }
 
+    #[cfg(any(test, not(windows)))]
     pub(crate) fn listing_stamp(&self) -> Result<u64> {
         let hash = self.listing_hasher();
-        let paths = self.discover_instance_paths()?;
-        Ok(Self::hash_listing_paths(hash, &paths))
+        let paths = self.discover_instance_paths(Some(&mut false))?;
+        Ok(Self::hash_listing_paths(hash, &paths, |_, _| {}))
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn listing_poller(&self) -> impl FnMut() -> Result<u64> + '_ {
+        || self.listing_stamp()
     }
 
     fn listing_hasher(&self) -> DefaultHasher {
@@ -1053,12 +1147,27 @@ impl Store {
         hash
     }
 
-    fn hash_listing_paths(mut hash: DefaultHasher, paths: &[(String, PathBuf, fs::Metadata)]) -> u64 {
-        let mut profiles: Vec<_> = paths.iter().collect();
-        profiles.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        profiles.len().hash(&mut hash);
-        for (id, path, config) in profiles {
-            (id, path, config.len(), config.modified().ok(), file_stamp(&path.join(PACK))).hash(&mut hash);
+    fn hash_listing_paths(
+        mut hash: DefaultHasher,
+        paths: &[DiscoveredInstance],
+        mut record_stamp: impl FnMut(&DiscoveredInstance, Option<(u64, Option<SystemTime>)>),
+    ) -> u64 {
+        paths.len().hash(&mut hash);
+        let mut pack = OsString::new();
+        let record = |item: &DiscoveredInstance| {
+            let DiscoveredInstance { id, path, config_len, config_modified } = item;
+            let stamp = file_stamp(listing_file(&mut pack, path, PACK));
+            record_stamp(item, stamp);
+            (id, path, config_len, config_modified, stamp).hash(&mut hash);
+        };
+        // Discovery sorts each root. Only interleaved roots need another
+        // ordering pass, and their original precedence must stay intact.
+        if paths.is_sorted_by(|a, b| a.id <= b.id) {
+            paths.iter().for_each(record);
+        } else {
+            let mut profiles: Vec<_> = paths.iter().collect();
+            profiles.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            profiles.into_iter().for_each(record);
         }
         hash.finish()
     }
@@ -1070,28 +1179,33 @@ impl Store {
     }
 
     pub(crate) fn list_with_group_visibility(&self) -> Result<InstanceListing> {
+        self.list_instances(false)
+    }
+
+    pub(crate) fn list_instances(&self, sort_by_last_launch: bool) -> Result<InstanceListing> {
         let hash = self.listing_hasher();
         let groups = self.read_groups()?;
         let membership = groups.membership();
         let mut instances = Vec::new();
         let mut instance_uuids = HashMap::new();
+        let mut launch_times = HashMap::new();
         let roots: Arc<[PathBuf]> = self.available_roots().into();
-        let paths = self.discover_instance_paths()?;
+        let paths = self.discover_instance_paths(None)?;
         // Capture the stamp before reading profiles so a concurrent edit
         // or UUID migration is detected by the next listing poll.
-        let stamp = Self::hash_listing_paths(hash, &paths);
+        let stamp = Self::hash_listing_paths(hash, &paths, |_, _| {});
         // Unsorted on purpose: the final sort key ends with the unique id.
-        for (id, path, _) in paths {
+        for DiscoveredInstance { id, path, .. } in paths {
             let group = membership
                 .get(id.as_str())
                 .copied()
                 .unwrap_or_default()
                 .to_owned();
             // Keep a broken component file visible so the user can repair, export or remove the instance.
-            if let Ok(config) = read_config(&path)
-                && let Ok(instance) = instance_from_config(id, path, group, true, roots.clone(), &config)
-            {
-                let mut uuid = instance_uuid(&config);
+            let Ok(config) = ProfileConfig::read(&path) else { continue };
+            let mut uuid = config.uuid.as_deref().and_then(parse_instance_uuid);
+            let sort_time = config.sort_time;
+            if let Ok(instance) = instance_from_config(id, path, group, true, roots.clone(), config) {
                 if uuid.is_none() {
                     // Do not change a linked external profile merely by listing it.
                     // Listing also remains usable on read-only installations.
@@ -1106,11 +1220,15 @@ impl Store {
                 if let Some(uuid) = uuid {
                     instance_uuids.insert(instance.id.clone(), uuid);
                 }
+                if sort_by_last_launch && let Some(time) = sort_time {
+                    launch_times.insert(instance.id.clone(), time);
+                }
                 instances.push(instance);
             }
         }
         instances.sort_by_cached_key(|instance| {
             (
+                Reverse(launch_times.get(&instance.id).copied()),
                 instance.group.to_lowercase(),
                 instance.name.to_lowercase(),
                 instance.id.clone(),
@@ -1226,9 +1344,7 @@ impl Store {
     }
 
     pub fn notes(&self, instance: &Instance) -> Result<String> {
-        Ok(read_config(&self.checked_instance(instance)?)?
-            .get("notes")
-            .unwrap_or_default())
+        ini::read_notes(&self.checked_instance(instance)?)
     }
 
     pub fn set_notes(&self, instance: &Instance, notes: &str) -> Result<()> {
@@ -1426,16 +1542,11 @@ impl Store {
     }
 
     fn recover_interrupted_pack_updates_for(&self, target_id: Option<&str>) -> Result<()> {
-        let backups = sorted_entries(&self.instances)?
+        let backups = sorted_matching_entries(&self.instances, |entry| {
+            entry.file_name().to_string_lossy().starts_with(".prism-rust-stage-")
+        })?
             .into_iter()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".prism-rust-stage-")
-                    && is_directory(&entry.path())
-                    && is_file(&entry.path().join("target-id"))
-            })
+            .filter(|entry| is_directory(&entry.path()) && is_file(&entry.path().join("target-id")))
             .map(|entry| entry.path())
             .collect::<Vec<_>>();
         if backups.is_empty() {
@@ -1583,7 +1694,22 @@ fn has_instance_uuid(config: &Ini) -> bool {
 }
 
 fn instance_uuid(config: &Ini) -> Option<uuid::Uuid> {
-    uuid::Uuid::parse_str(&config.get("uuid")?).ok().filter(|uuid| !uuid.is_nil())
+    parse_instance_uuid(&config.get("uuid")?)
+}
+
+fn parse_instance_uuid(value: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(value).ok().filter(|uuid| !uuid.is_nil())
+}
+
+// Each directory ends with a validated instance ID. Appending a fixed leaf
+// directly avoids normalizing the entire verbatim Windows path on every scan.
+fn listing_file<'a>(scratch: &'a mut OsString, directory: &Path, leaf: &str) -> &'a Path {
+    debug_assert!(leaf == CONFIG || leaf == PACK);
+    scratch.clear();
+    scratch.push(directory);
+    scratch.push(std::path::MAIN_SEPARATOR_STR);
+    scratch.push(leaf);
+    Path::new(scratch)
 }
 
 fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
@@ -1603,33 +1729,19 @@ fn load_instance(id: String, path: PathBuf, group: String) -> Result<Instance> {
 }
 
 fn load_instance_profile(id: String, path: PathBuf, group: String, keep_broken: bool, instance_roots: Arc<[PathBuf]>) -> Result<Instance> {
-    let config = read_config(&path)?;
-    instance_from_config(id, path, group, keep_broken, instance_roots, &config)
+    let config = ProfileConfig::read(&path)?;
+    instance_from_config(id, path, group, keep_broken, instance_roots, config)
 }
 
-fn instance_from_config(id: String, path: PathBuf, group: String, keep_broken: bool, instance_roots: Arc<[PathBuf]>, config: &Ini) -> Result<Instance> {
-    ensure!(config.get("InstanceType").is_none_or(|kind| kind.is_empty() || kind == "OneSix"),
+fn instance_from_config(id: String, path: PathBuf, group: String, keep_broken: bool, instance_roots: Arc<[PathBuf]>, config: ProfileConfig) -> Result<Instance> {
+    ensure!(config.kind.is_none_or(|kind| kind.is_empty() || kind == "OneSix"),
         "Unsupported instance type for {id}");
-    let name = config
-        .get("name")
+    let name = config.name
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| id.clone());
-    let icon = config
-        .get("iconKey")
+    let icon = config.icon
         .filter(|value| is_instance_id(value))
         .unwrap_or_else(|| "default".into());
-    let total_time_played = config
-        .get("totalTimePlayed")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
-    let last_time_played = config
-        .get("lastTimePlayed")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
-    let last_launch_time = config
-        .get("lastLaunchTime")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
     let version = read_optional(&path.join(PACK)).and_then(|data| {
         data.map(|data| {
             let profile: Value = serde_json::from_str(&data)?;
@@ -1666,9 +1778,9 @@ fn instance_from_config(id: String, path: PathBuf, group: String, keep_broken: b
         version,
         icon,
         path,
-        total_time_played,
-        last_time_played,
-        last_launch_time,
+        total_time_played: config.total_time_played,
+        last_time_played: config.last_time_played,
+        last_launch_time: config.last_launch_time,
         instance_roots,
     };
     instance.checked_game_dir()?;
@@ -1837,7 +1949,17 @@ fn is_directory(path: &Path) -> bool {
 }
 
 fn sorted_entries(directory: &Path) -> Result<Vec<fs::DirEntry>> {
-    let mut children = fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()?;
+    sorted_matching_entries(directory, |_| true)
+}
+
+fn sorted_matching_entries(directory: &Path, include: fn(&fs::DirEntry) -> bool) -> Result<Vec<fs::DirEntry>> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if include(&entry) {
+            children.push(entry);
+        }
+    }
     children.sort_by_cached_key(fs::DirEntry::file_name);
     Ok(children)
 }

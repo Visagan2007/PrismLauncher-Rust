@@ -2,6 +2,41 @@ use super::*;
 use std::collections::BTreeMap;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+#[test]
+fn read_only_profile_matches_editable_ini_and_preserves_raw_sort_time() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join(CONFIG);
+    let large_notes = format!("[General]\nnotes={}\nname=After notes\n", "東京🦊".repeat(65536));
+    for (text, sort_time) in [
+        ("", None),
+        ("\u{feff}name=before\r\niconKey=grass\r\n[Other]\r\nname=ignored\r\nnotes=ignored", None),
+        ("name=first\nnotes=one\n[Other]\nlastLaunchTime=0\nlastLaunchTime=99\n\
+          [General]\n\u{feff}name = \"@@東京\\n🦊\" \nnotes=\"@@two\\nlines=ok\"\n\
+          totalTimePlayed=-12\nlastTimePlayed=\"17\"\nlastLaunchTime=21\n\
+          uuid=08ffeb57fd9f479cab95a41a5e5e6f49\nInstanceType=OneSix", Some(99)),
+        ("lastLaunchTime=\"22\"\nlastLaunchTime=-1\nlastLaunchTime=18446744073709551615\n\
+          totalTimePlayed=45\ntotalTimePlayed=invalid\niconKey=first\niconKey=\n\
+          [Other]\nuuid=wrong\n[General]\nnotes=  padded  \n[Other]\nnotes=ignored", Some(u64::MAX)),
+        (large_notes.as_str(), None),
+    ] {
+        fs::write(&path, text)?;
+        let ini = read_config(directory.path())?;
+        let profile = ProfileConfig::read(directory.path())?;
+        assert_eq!(profile.kind, ini.get("InstanceType"));
+        assert_eq!(profile.name, ini.get("name"));
+        assert_eq!(profile.icon, ini.get("iconKey"));
+        assert_eq!(profile.uuid, ini.get("uuid"));
+        let number = |key| ini.get(key).and_then(|s| s.parse::<i64>().ok()).unwrap_or_default();
+        assert_eq!(profile.total_time_played, number("totalTimePlayed"));
+        assert_eq!(profile.last_time_played, number("lastTimePlayed"));
+        assert_eq!(profile.last_launch_time, number("lastLaunchTime"));
+        assert_eq!(profile.sort_time, sort_time);
+        assert_eq!(ini::read_notes(directory.path())?, ini.get("notes").unwrap_or_default());
+        assert_eq!(fs::read_to_string(&path)?, text);
+    }
+    Ok(())
+}
+
 fn linked_copy_options(mode: InstanceCopyMode) -> InstanceCopyOptions<'static> {
     InstanceCopyOptions {
         mode,
@@ -16,6 +51,38 @@ fn linked_copy_options(mode: InstanceCopyMode) -> InstanceCopyOptions<'static> {
         copy_mods: true,
         copy_screenshots: false,
     }
+}
+
+#[test]
+fn startup_settings_preserve_native_and_legacy_directory_precedence() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let open = || Store::open_with_settings(root.path().to_owned());
+    let legacy = root.path().join("prismlauncher.cfg");
+    let native = root.path().join("prism-rust.json");
+    fs::create_dir(root.path().join("Extra"))?;
+    fs::write(&legacy, "InstanceDir=Legacy\nAdditionalInstanceDirs=[\"Extra\"]\n")?;
+    let (store, saved) = open()?;
+    assert!(saved.is_none());
+    assert!(store.instances_dir().ends_with("Legacy"));
+    assert!(store.available_roots()[1].ends_with("Extra"));
+
+    fs::write(&native, r#"{"instances_folder":"Native","additional_instance_dirs":[1]}"#)?;
+    let (store, saved) = open()?;
+    assert_eq!(saved.unwrap()["additional_instance_dirs"], json!([1]));
+    assert!(store.instances_dir().ends_with("Native"));
+    assert!(store.available_roots()[1].ends_with("Extra"));
+
+    fs::write(&native, r#"{"additional_instance_dirs":[]}"#)?;
+    let (store, _) = open()?;
+    assert!(store.instances_dir().ends_with("Legacy"));
+    assert_eq!(store.available_roots().len(), 1);
+
+    fs::remove_file(&legacy)?;
+    fs::create_dir(&legacy)?;
+    assert!(open().is_err());
+    fs::write(&native, r#"{"instances_folder":"Native"}"#)?;
+    assert_eq!(open()?.0.available_roots().len(), 1);
+    Ok(())
 }
 
 #[test]
@@ -483,6 +550,126 @@ fn group_visibility_survives_restart_and_preserves_prism_metadata() -> Result<()
     assert_eq!(metadata["ungrouped"]["retained"], 42);
     let reopened = Store::new(root.path().to_owned())?;
     assert!(reopened.list_with_group_visibility()?.collapsed_groups.is_empty());
+    Ok(())
+}
+
+#[test]
+fn game_directory_uses_current_metadata_and_preserves_legacy_precedence() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path().to_owned())?;
+    let folder = root.path().join("instances").join("Layout");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join(CONFIG), "name=Layout\nInstanceType=OneSix\n")?;
+    let instance = store.list()?.remove(0);
+    let primary = instance.path.join("minecraft");
+    let legacy = instance.path.join(".minecraft");
+    assert_eq!(instance.checked_game_dir()?, primary);
+    fs::write(&legacy, "file")?;
+    assert_eq!(instance.game_dir(), primary);
+    assert_eq!(instance.checked_game_dir()?, primary);
+    fs::remove_file(&legacy)?;
+    fs::create_dir(&legacy)?;
+    assert_eq!(instance.checked_game_dir()?, legacy);
+    fs::write(&primary, "file")?;
+    assert_eq!(instance.game_dir(), primary);
+    assert!(instance.checked_game_dir().is_err());
+    assert!(store.list()?.is_empty());
+    fs::remove_file(&primary)?;
+    fs::create_dir(&primary)?;
+    assert_eq!(instance.checked_game_dir()?, primary);
+    assert_eq!(store.list()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn ordered_instance_ids_and_interleaved_roots_keep_the_first_match() {
+    for ids in [
+        vec![],
+        vec!["Fixture-0001", "Fixture-0002", "Fixture-0003"],
+        vec!["Z", "a", "b", "z", "b", "a"],
+        vec!["Alpha", "Beta", "alpha", "Alpha", "beta"],
+        vec!["Ångström", "東京", "ångström", "東京", "K", "K", "k"],
+    ] {
+        let mut rows: Vec<_> = ids.iter().enumerate().map(|(i, id)| DiscoveredInstance {
+            id: id.to_string(),
+            path: PathBuf::from(i.to_string()),
+            config_len: 0,
+            config_modified: None,
+        }).collect();
+        let mut seen = HashSet::new();
+        let expected: Vec<_> = ids.iter().enumerate()
+            .filter(|(_, id)| seen.insert(if cfg!(windows) { id.to_lowercase() } else { id.to_string() }))
+            .map(|(i, _)| PathBuf::from(i.to_string())).collect();
+        retain_unique_instance_ids(&mut rows);
+        assert_eq!(rows.into_iter().map(|row| row.path).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn listing_file_reuses_storage_without_changing_native_paths() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let root = root.path().canonicalize()?;
+    let mut scratch = OsString::new();
+    for id in ["My long instance name", "x", "東京 🦀", ".hidden", "a..b"] {
+        let directory = root.join(id);
+        for leaf in [CONFIG, PACK] {
+            assert_eq!(
+                listing_file(&mut scratch, &directory, leaf).as_os_str(),
+                directory.join(leaf).as_os_str()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_candidates_keep_filename_order_and_report_missing_roots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for name in ["z", ".prism-rust-stage-z", "ordinary", ".prism-rust-stage-a", "東京"] {
+        fs::create_dir(dir.path().join(name))?;
+    }
+    let is_stage = |entry: &fs::DirEntry| entry.file_name().to_string_lossy().starts_with(".prism-rust-stage-");
+    let entries = sorted_matching_entries(dir.path(), is_stage)?;
+    let names: Vec<_> = entries.iter().map(fs::DirEntry::file_name).collect();
+    assert_eq!(names, [".prism-rust-stage-a", ".prism-rust-stage-z"]);
+    assert!(sorted_matching_entries(&dir.path().join("missing"), is_stage).is_err());
+    Ok(())
+}
+
+#[test]
+fn listing_stamp_tracks_config_and_pack_edits_across_roots() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let extra = tempfile::tempdir()?;
+    let store = Store::with_instance_dirs(
+        root.path().to_owned(), root.path().join("instances"),
+        &[extra.path().to_string_lossy().into_owned()],
+    )?;
+    let primary = store.create("Zulu", "", "1.21.1", "default")?;
+    let other = store.for_location(extra.path())?.create("Alpha", "", "1.20.1", "default")?;
+    let before = store.listing_stamp()?;
+    let duplicate = extra.path().join(&primary.id);
+    fs::create_dir(&duplicate)?;
+    fs::copy(other.path.join(CONFIG), duplicate.join(CONFIG))?;
+    fs::copy(other.path.join(PACK), duplicate.join(PACK))?;
+    fs::write(extra.path().join("unrelated.txt"), "ignored")?;
+    assert_eq!(store.listing_stamp()?, before);
+    assert_eq!(store.list_with_group_visibility()?.stamp, before);
+
+    // Change lengths even on filesystems with coarse timestamp resolution.
+    for file in [other.path.join(PACK), primary.path.join(CONFIG)] {
+        let old = store.listing_stamp()?;
+        fs::OpenOptions::new().append(true).open(file)?.write_all(b"\n")?;
+        let changed = store.listing_stamp()?;
+        assert_ne!(changed, old);
+        assert_eq!(store.list_with_group_visibility()?.stamp, changed);
+    }
+    let old = store.listing_stamp()?;
+    fs::remove_file(primary.path.join(CONFIG))?;
+    let updated = store.list_with_group_visibility()?;
+    assert_ne!(old, updated.stamp);
+    assert_eq!(updated.stamp, store.listing_stamp()?);
+    let duplicate = duplicate.canonicalize()?;
+    assert!(updated.instances.iter().any(|item| item.path == duplicate));
     Ok(())
 }
 

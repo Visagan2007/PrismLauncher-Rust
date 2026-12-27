@@ -367,10 +367,11 @@ impl Launcher {
                 self.apply_http_config();
                 let switched = replacement_store.is_some();
                 if let Some(store) = replacement_store {
+                    self.listing_worker = None;
+                    self.first_listing_deadline = None;
                     self.store = store;
                     self.instance_uuids.clear();
                     self.instance_listing_stamp = None;
-                    self.next_instance_listing_check = None;
                     self.edit_return = None;
                     self.clear_editor_state();
                     self.editor_tab_caches = EditorTabCaches::default();

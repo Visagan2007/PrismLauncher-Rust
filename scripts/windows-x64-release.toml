@@ -1,0 +1,13 @@
+# Size-optimize window integration on the validated Windows x64 MSVC target.
+# Rendering, event-loop, networking and codec crates keep their release settings.
+[profile.release.package.eframe]
+opt-level = "z"
+
+[profile.release.package.egui-winit]
+opt-level = "z"
+
+[profile.release.package.glutin-winit]
+opt-level = "z"
+
+[profile.release.package.rfd]
+opt-level = "z"

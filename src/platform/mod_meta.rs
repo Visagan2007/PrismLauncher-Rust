@@ -19,7 +19,7 @@ struct FabricModJson {
     authors: Vec<serde_json::Value>,
 }
 
-fn read_bounded_meta_entry<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Option<String> {
+pub(crate) fn read_bounded_meta_entry<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Option<String> {
     let entry = zip.by_name(name).ok()?;
     if entry.is_dir() || entry.size() > MAX_META_ENTRY_BYTES {
         return None;
@@ -37,9 +37,18 @@ pub fn inspect_jar_archive<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     jar_path: &Path,
 ) -> Result<(String, String, String, String, Vec<String>, String)> {
+    let fabric = read_bounded_meta_entry(zip, "fabric.mod.json");
+    inspect_jar_with_fabric(zip, jar_path, fabric.as_deref())
+}
+
+pub(crate) fn inspect_jar_with_fabric<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    jar_path: &Path,
+    fabric: Option<&str>,
+) -> Result<(String, String, String, String, Vec<String>, String)> {
     // 1. Try fabric.mod.json
-    if let Some(content) = read_bounded_meta_entry(zip, "fabric.mod.json")
-        && let Ok(f) = serde_json::from_str::<FabricModJson>(&content)
+    if let Some(content) = fabric
+        && let Ok(f) = serde_json::from_str::<FabricModJson>(content)
     {
         let name = f.name.unwrap_or_else(|| f.id.clone());
         let version = f.version.unwrap_or_default();

@@ -1,5 +1,6 @@
 use super::browser_ui::IconCache;
 use super::*;
+use std::sync::OnceLock;
 
 const MAX_ACCOUNT_FACES: usize = 128;
 const MAX_RASTER_ICONS: usize = 256;
@@ -47,11 +48,51 @@ pub(super) enum SvgTone {
     Disabled,
 }
 
+struct EmbeddedSvg {
+    bytes: &'static [u8],
+    textures: OnceLock<Option<(TextureHandle, TextureHandle)>>,
+}
+
+// A theme can override a glyph without loading its fallback. The normal,
+// disabled and base views share one rasterization per egui context.
+#[derive(Clone)]
+pub(super) struct Glyphs {
+    ctx: Context,
+    embedded: Arc<HashMap<&'static str, EmbeddedSvg>>,
+    overrides: HashMap<&'static str, TextureHandle>,
+    disabled: bool,
+}
+
+impl Glyphs {
+    pub(super) fn get(&self, key: &str) -> Option<&TextureHandle> {
+        if let Some(texture) = self.overrides.get(key) {
+            return Some(texture);
+        }
+        let svg = self.embedded.get(key)?;
+        let pair = svg.textures.get_or_init(|| {
+            Artwork::load_svg_pair(&self.ctx, key, &format!("{key}-disabled"), svg.bytes)
+        }).as_ref()?;
+        Some(if self.disabled { &pair.1 } else { &pair.0 })
+    }
+
+    pub(super) fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&str> for Glyphs {
+    type Output = TextureHandle;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key).unwrap_or_else(|| panic!("Missing glyph {key}"))
+    }
+}
+
 pub(super) struct Artwork {
-    pub(super) glyphs: HashMap<&'static str, TextureHandle>,
-    pub(super) base_glyphs: HashMap<&'static str, TextureHandle>,
-    pub(super) disabled_glyphs: HashMap<&'static str, TextureHandle>,
-    pub(super) base_disabled_glyphs: HashMap<&'static str, TextureHandle>,
+    pub(super) glyphs: Glyphs,
+    pub(super) base_glyphs: Glyphs,
+    pub(super) disabled_glyphs: Glyphs,
     pub(super) raster_icons: IconCache<(&'static str, u32), TextureHandle>,
     pub(super) icon_theme: IconTheme,
     pub(super) icon_registry: icon_theme::IconThemeRegistry,
@@ -231,23 +272,23 @@ impl Artwork {
     }
 
     pub(super) fn new(ctx: &Context) -> Self {
-        let mut glyphs = HashMap::new();
-        let mut disabled_glyphs = HashMap::new();
-        for &(name, bytes) in Self::glyphs() {
-            if let Some((normal, disabled)) =
-                Self::load_svg_pair(ctx, name, &format!("{name}-disabled"), bytes)
-            {
-                glyphs.insert(name, normal);
-                disabled_glyphs.insert(name, disabled);
-            }
-        }
+        let embedded = Self::glyphs().iter().map(|&(name, bytes)| {
+            (name, EmbeddedSvg { bytes, textures: OnceLock::new() })
+        }).collect();
+        let mut glyphs = Glyphs {
+            ctx: ctx.clone(),
+            embedded: Arc::new(embedded),
+            overrides: HashMap::new(),
+            disabled: false,
+        };
+        let disabled_glyphs = Glyphs { disabled: true, ..glyphs.clone() };
         if let Some(disabled) = Self::load_svg_toned(
             ctx,
             "grass-disabled",
             include_bytes!("../../assets/icons/grass.svg"),
             SvgTone::Grayscale,
         ) {
-            glyphs.insert("grass-disabled", disabled);
+            glyphs.overrides.insert("grass-disabled", disabled);
         }
         const PIXEL_GLYPHS: &[(&str, &[u8])] = &[
             ("noaccount", include_bytes!("../../assets/icon-themes/noaccount.png")),
@@ -265,12 +306,11 @@ impl Artwork {
                 let rgba = img.into_rgba8();
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                glyphs.insert(name, ctx.load_texture(name, image, egui::TextureOptions::NEAREST));
+                glyphs.overrides.insert(name, ctx.load_texture(name, image, egui::TextureOptions::NEAREST));
             }
         }
         Self {
             base_glyphs: glyphs.clone(),
-            base_disabled_glyphs: disabled_glyphs.clone(),
             disabled_glyphs,
             raster_icons: IconCache::new(MAX_RASTER_ICONS),
             glyphs,
@@ -369,8 +409,8 @@ impl Artwork {
             icon_theme::IconFormat::Png => Self::load_png_pair(ctx, name, &disabled_name, bytes),
         };
         if let Some((normal, disabled)) = pair {
-            self.glyphs.insert(key, normal);
-            self.disabled_glyphs.insert(key, disabled);
+            self.glyphs.overrides.insert(key, normal);
+            self.disabled_glyphs.overrides.insert(key, disabled);
         }
     }
 
@@ -404,8 +444,8 @@ impl Artwork {
             return;
         }
         self.force_icon_reload = false;
-        self.glyphs.clone_from(&self.base_glyphs);
-        self.disabled_glyphs.clone_from(&self.base_disabled_glyphs);
+        self.glyphs.overrides.clone_from(&self.base_glyphs.overrides);
+        self.disabled_glyphs.overrides.clear();
 
         let is_custom = matches!(theme, IconTheme::Custom(_));
         if theme != IconTheme::Colored {
@@ -431,7 +471,7 @@ impl Artwork {
                     #[cfg(windows)]
                     icon_theme::IconPayload::WindowsStock(mut pixels) => {
                         let image = egui::ColorImage::from_rgba_premultiplied([16, 16], &pixels);
-                        self.glyphs.insert(key, ctx.load_texture(
+                        self.glyphs.overrides.insert(key, ctx.load_texture(
                             format!("{resolved_id}:{key}:native"), image, egui::TextureOptions::LINEAR,
                         ));
                         for pixel in pixels.chunks_exact_mut(4) {
@@ -440,7 +480,7 @@ impl Artwork {
                             pixel[..3].fill(gray);
                         }
                         let disabled = egui::ColorImage::from_rgba_premultiplied([16, 16], &pixels);
-                        self.disabled_glyphs.insert(key, ctx.load_texture(
+                        self.disabled_glyphs.overrides.insert(key, ctx.load_texture(
                             format!("{resolved_id}:{key}:native-disabled"), disabled, egui::TextureOptions::LINEAR,
                         ));
                     }
@@ -718,10 +758,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn builtin_svg_pairs_upload_once_on_first_use_and_survive_theme_switches() {
+        let ctx = Context::default();
+        let mut artwork = Artwork::new(&ctx);
+        let initial = ctx.tex_manager().write().take_delta();
+        assert!(initial.set.len() < Artwork::glyphs().len());
+
+        let disabled = artwork.glyph_for("creeper", false).unwrap().id();
+        let normal = artwork.base_glyphs.get("creeper").unwrap().id();
+        assert_ne!(disabled, normal);
+        let uploaded = ctx.tex_manager().write().take_delta();
+        assert_eq!(uploaded.set.len(), 2);
+        assert_eq!(artwork.glyphs.get("creeper").unwrap().id(), normal);
+        assert_eq!(artwork.disabled_glyphs.get("creeper").unwrap().id(), disabled);
+        assert!(artwork.glyphs.get("missing-glyph").is_none());
+        assert!(ctx.tex_manager().write().take_delta().set.is_empty());
+
+        let base = artwork.glyphs.get("new").unwrap().id();
+        artwork.set_icon_theme(&ctx, "Simple (Black)");
+        assert_ne!(artwork.glyphs.get("new").unwrap().id(), base);
+        assert_eq!(artwork.base_glyphs.get("new").unwrap().id(), base);
+        artwork.set_icon_theme(&ctx, "Simple (Colored)");
+        assert_eq!(artwork.glyphs.get("new").unwrap().id(), base);
+    }
+
+    #[test]
     fn paired_svg_textures_match_independent_rasterizations() {
         let ctx = Context::default();
+        let artwork = Artwork::new(&ctx);
         for &(name, bytes) in Artwork::glyphs() {
-            let (normal, disabled) = Artwork::load_svg_pair(&ctx, name, "disabled", bytes).unwrap();
+            let normal = artwork.glyphs.get(name).unwrap();
+            let disabled = artwork.disabled_glyphs.get(name).unwrap();
             let reference_normal = Artwork::rasterize_svg(bytes, 96).unwrap();
             let mut reference_disabled = Artwork::rasterize_svg(bytes, 96).unwrap();
             for rgba in reference_disabled.data_mut().as_chunks_mut::<4>().0 {
@@ -730,7 +797,7 @@ mod tests {
                 rgba[..3].fill(((luminance * 173 + 45 * alpha) / 255).min(alpha) as u8);
             }
             let delta = ctx.tex_manager().write().take_delta();
-            for (handle, reference) in [(&normal, reference_normal), (&disabled, reference_disabled)] {
+            for (handle, reference) in [(normal, reference_normal), (disabled, reference_disabled)] {
                 let (_, uploaded) = delta.set.iter().find(|(id, _)| *id == handle.id()).unwrap();
                 let expected = egui::ColorImage::from_rgba_premultiplied([96, 96], reference.data());
                 assert!(uploaded.image == egui::ImageData::Color(Arc::new(expected)), "{name}");

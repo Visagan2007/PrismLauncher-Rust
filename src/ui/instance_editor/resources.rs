@@ -1,4 +1,5 @@
 use crate::ui::localization::{tr, tr_args};
+use crate::ui::NativeWindowState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,8 +27,8 @@ use crate::instances::Instance;
 use crate::instances::components::load_instance_components;
 use crate::instances::resources::{
     ExportListFormat, ExportListOptions, ResourceColumn, ResourceEntry, ResourceKind,
-    ResourceScanCache, add_resource_files, export_mod_list, read_column_sizes,
-    read_column_visibility, remove_resources, reset_update_metadata, scan_resources_cached,
+    add_resource_files, export_mod_list, read_column_sizes, read_column_visibility,
+    refresh_resource_tab, remove_resources, reset_update_metadata, scan_resources_cached,
     set_update_lock, toggle_resource_enabled, write_column_sizes, write_column_visibility,
 };
 
@@ -36,16 +37,30 @@ const MAX_ICON_DECODES_PER_FRAME: usize = 16;
 const MAX_FAILED_RESOURCE_ICONS: usize = 2048;
 const RESOURCE_INFO_HEIGHT: f32 = 70.0;
 
+// The heading and table must describe the same snapshot within a frame.
+pub(super) struct PreparedResourceTab {
+    kind: ResourceKind,
+    folder: PathBuf,
+    visible_cols: Vec<ResourceColumn>,
+    pub(super) counts: String,
+    selected_count: usize,
+}
+
 struct MemoizedResourceView {
-    scope_key: Option<(PathBuf, ResourceKind)>,
+    scope_key: (PathBuf, ResourceKind),
     revision: u64,
     search_text: String,
     sort_col: Option<(usize, bool)>,
     visible_cols_keys: Vec<&'static str>,
+    index: Arc<ResourceIndex>,
+    visible_indices: Arc<Vec<usize>>,
+    opposite_order: Option<Arc<Vec<usize>>>,
+}
+
+// Search, sorting and column changes do not change the installed resources.
+struct ResourceIndex {
     required_by_map: HashMap<String, Vec<String>>,
     installed_internal_ids: HashSet<String>,
-    visible_indices: Vec<usize>,
-    total_count: usize,
     enabled_count: usize,
 }
 
@@ -228,13 +243,20 @@ impl ResourcesPageState {
     }
 
     fn apply_tab_snapshot(&mut self, key: (PathBuf, ResourceKind), tab: &CachedResourceTab) {
+        if self.cached_key.as_ref() == Some(&key) && self.active_revision == tab.revision
+            && Arc::ptr_eq(&self.entries, &tab.entries) && self.scan_error == tab.scan_error
+        {
+            return;
+        }
         self.cached_key = Some(key);
         self.entries = Arc::clone(&tab.entries);
         self.symlink_paths = Arc::clone(&tab.symlink_paths);
         self.active_revision = tab.revision;
         self.scan_error = tab.scan_error.clone();
         self.view_cache = None;
-        if !tab.entries.is_empty() || tab.scan_error.is_none() {
+        if (!self.selected_paths.is_empty() || self.last_clicked_path.is_some())
+            && (!tab.entries.is_empty() || tab.scan_error.is_none())
+        {
             let existing: HashSet<&PathBuf> = tab.entries.iter().map(|e| &e.path).collect();
             self.selected_paths.retain(|p| existing.contains(p));
             if let Some(last) = &self.last_clicked_path
@@ -251,35 +273,50 @@ impl ResourcesPageState {
         kind: ResourceKind,
         visible_cols: &[ResourceColumn],
     ) {
-        let search_text = self.search_text.clone();
-        let visible_cols_keys: Vec<&'static str> = visible_cols.iter().map(|col| col.key()).collect();
         let entries_ref = &self.entries;
-        let scope_key = Some((folder.to_path_buf(), kind));
-        let cache_valid = self.view_cache.as_ref().is_some_and(|vc| {
-            vc.scope_key == scope_key
-                && vc.revision == self.active_revision
-                && vc.search_text == search_text
-                && vc.sort_col == self.sort_col
-                && vc.visible_cols_keys == visible_cols_keys
+        let previous = self.view_cache.as_mut().filter(|vc| {
+            vc.scope_key.0 == folder && vc.scope_key.1 == kind && vc.revision == self.active_revision
         });
-        if cache_valid {
-            return;
-        }
-        let required_by_map = build_required_by_map(entries_ref);
-        let installed_internal_ids: HashSet<String> = entries_ref
-            .iter()
-            .map(|e| e.internal_id.clone())
-            .collect();
-        let filter = regex::RegexBuilder::new(&search_text).case_insensitive(true).build().ok();
-        let mut visible_indices: Vec<usize> = entries_ref
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                search_text.is_empty() || filter.as_ref().is_some_and(|filter| entry.matches_filter(kind, filter))
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-        if !search_text.is_empty() {
+        let mut opposite_order = None;
+        let index = match previous {
+            Some(vc) => {
+                if vc.search_text == self.search_text
+                    && vc.visible_cols_keys.iter().copied().eq(visible_cols.iter().map(|col| col.key()))
+                {
+                    if vc.sort_col == self.sort_col {
+                        return;
+                    }
+                    // Cache only the two stable orders of the active column.
+                    // Reversing rows directly would also reverse equal keys.
+                    if let Some((column, ascending)) = self.sort_col
+                        && vc.sort_col == Some((column, !ascending))
+                    {
+                        if let Some(rows) = &mut vc.opposite_order {
+                            std::mem::swap(&mut vc.visible_indices, rows);
+                            vc.sort_col = self.sort_col;
+                            return;
+                        }
+                        opposite_order = Some(Arc::clone(&vc.visible_indices));
+                    }
+                }
+                Arc::clone(&vc.index)
+            }
+            None => Arc::new(ResourceIndex {
+                required_by_map: build_required_by_map(entries_ref),
+                installed_internal_ids: entries_ref.iter().map(|e| e.internal_id.clone()).collect(),
+                enabled_count: entries_ref.iter().filter(|entry| entry.enabled).count(),
+            }),
+        };
+        let mut visible_indices: Vec<usize> = if self.search_text.is_empty() {
+            (0..entries_ref.len()).collect()
+        } else if let Ok(filter) = regex::RegexBuilder::new(&self.search_text).case_insensitive(true).build() {
+            entries_ref.iter().enumerate()
+                .filter(|(_, entry)| entry.matches_filter(kind, &filter))
+                .map(|(idx, _)| idx).collect()
+        } else {
+            Vec::new()
+        };
+        if !self.search_text.is_empty() && (!self.selected_paths.is_empty() || self.last_clicked_path.is_some()) {
             let visible_paths: HashSet<&Path> = visible_indices.iter()
                 .map(|&index| entries_ref[index].path.as_path()).collect();
             self.selected_paths.retain(|path| visible_paths.contains(path.as_path()));
@@ -293,24 +330,27 @@ impl ResourcesPageState {
             visible_indices.sort_by(|&ia, &ib| {
                 let a = &entries_ref[ia];
                 let b = &entries_ref[ib];
-                let ord = compare_resource_entries(a, b, kind, sort_col, &required_by_map);
+                let ord = compare_resource_entries(a, b, kind, sort_col, &index.required_by_map);
                 if asc { ord } else { ord.reverse() }
             });
         }
-        let total_count = entries_ref.len();
-        let enabled_count = entries_ref.iter().filter(|entry| entry.enabled).count();
         self.view_cache = Some(MemoizedResourceView {
-            scope_key,
+            scope_key: (folder.to_path_buf(), kind),
             revision: self.active_revision,
-            search_text,
+            search_text: self.search_text.clone(),
             sort_col: self.sort_col,
-            visible_cols_keys,
-            required_by_map,
-            installed_internal_ids,
-            visible_indices,
-            total_count,
-            enabled_count,
+            visible_cols_keys: visible_cols.iter().map(|col| col.key()).collect(),
+            index,
+            visible_indices: Arc::new(visible_indices),
+            opposite_order,
         });
+    }
+
+    fn selected_count(&self) -> usize {
+        if self.selected_paths.is_empty() {
+            return 0;
+        }
+        self.entries.iter().filter(|entry| self.selected_paths.contains(&entry.path)).count()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -432,7 +472,7 @@ impl ResourcesPageState {
                     folder.to_path_buf(),
                     kind,
                     cache_root.map(Path::to_path_buf),
-                    Some(Arc::clone(&tab.cache)),
+                    &tab,
                 );
             }
 
@@ -492,7 +532,7 @@ impl ResourcesPageState {
                 folder.to_path_buf(),
                 kind,
                 cache_root.map(Path::to_path_buf),
-                Some(Arc::clone(&new_tab.cache)),
+                &new_tab,
             );
         }
 
@@ -511,19 +551,19 @@ fn spawn_resource_tab_scan(
     folder: PathBuf,
     kind: ResourceKind,
     cache_root: Option<PathBuf>,
-    previous: Option<Arc<ResourceScanCache>>,
+    tab: &CachedResourceTab,
 ) {
     let ctx = ctx.clone();
     let tx = tx.clone();
+    let previous = Arc::clone(&tab.cache);
+    let complete = !tab.has_unresolved && tab.scan_error.is_none() && tab.entries.len() == previous.records.len();
     thread::spawn(move || {
         let result = super::run_guarded(|| {
-            scan_resources_cached(
-                &folder,
-                kind,
-                cache_root.as_deref(),
-                previous.as_deref(),
-                None,
-            )
+            if complete {
+                refresh_resource_tab(&folder, kind, cache_root.as_deref(), &previous)
+            } else {
+                scan_resources_cached(&folder, kind, cache_root.as_deref(), Some(&previous), None).map(Some)
+            }
         })
         .map_err(|err| format!("{err:#}"));
         let _ = tx.send(Event::ResourceTabScanned {
@@ -677,13 +717,13 @@ impl Launcher {
         out
     }
 
-    pub(super) fn prepare_resource_counts(
+    pub(super) fn prepare_resource_tab(
         &mut self,
         ctx: &Context,
         instance: &Instance,
         kind: ResourceKind,
         override_folder: Option<&Path>,
-    ) -> Result<(PathBuf, String), String> {
+    ) -> Result<PreparedResourceTab, String> {
         let folder = match override_folder {
             Some(p) => p.to_path_buf(),
             None => kind.folder_for(instance).map_err(|err| format!("{err:#}"))?,
@@ -707,25 +747,22 @@ impl Launcher {
             .filter(|col| !col.hideable() || !page_state.hidden_cols.contains(col.key()))
             .collect();
         page_state.sync_view_cache(&folder, kind, &visible_cols);
-        let selected_count = page_state
-            .entries
-            .iter()
-            .filter(|entry| page_state.selected_paths.contains(&entry.path))
-            .count();
+        let selected_count = page_state.selected_count();
         let view_cache = page_state
             .view_cache
             .as_ref()
             .expect("resource view_cache initialized");
         let counts = resource_counts(
-            view_cache.total_count,
-            view_cache.enabled_count,
+            page_state.entries.len(),
+            view_cache.index.enabled_count,
             (!page_state.search_text.is_empty()).then_some(view_cache.visible_indices.len()),
             selected_count,
         );
-        Ok((folder, counts))
+        Ok(PreparedResourceTab { kind, folder, visible_cols, counts, selected_count })
     }
 
-    pub(super) fn editor_resources_tab(
+    #[cfg(test)]
+    fn editor_resources_tab(
         &mut self,
         ui: &mut Ui,
         instance: &Instance,
@@ -734,7 +771,19 @@ impl Launcher {
         width: f32,
         height: f32,
     ) {
-        let (folder, counts) = match self.prepare_resource_counts(ui.ctx(), instance, kind, override_folder) {
+        let tab = self.prepare_resource_tab(ui.ctx(), instance, kind, override_folder);
+        self.draw_resource_tab(ui, instance, tab, width, height);
+    }
+
+    pub(super) fn draw_resource_tab(
+        &mut self,
+        ui: &mut Ui,
+        instance: &Instance,
+        tab: Result<PreparedResourceTab, String>,
+        width: f32,
+        height: f32,
+    ) {
+        let PreparedResourceTab { kind, folder, visible_cols, selected_count, .. } = match tab {
             Ok(loaded) => loaded,
             Err(err) => {
                 ui.colored_label(ui.visuals().error_fg_color, err);
@@ -743,11 +792,6 @@ impl Launcher {
         };
 
         let all_cols = kind.all_columns();
-        let visible_cols: Vec<ResourceColumn> = all_cols
-            .iter()
-            .copied()
-            .filter(|col| !col.hideable() || !self.editor_page_state.resource_page.hidden_cols.contains(col.key()))
-            .collect();
 
         let table_cols: Vec<widgets::DataTableColumn<'static>> = visible_cols
             .iter()
@@ -788,20 +832,15 @@ impl Launcher {
         let mut remaining_icon_decodes = MAX_ICON_DECODES_PER_FRAME;
         let mut row_textures = Vec::new();
 
-        // Determine current info frame entry
-        let current_entry = self
-            .editor_page_state
-            .resource_page
-            .last_clicked_path
-            .as_ref()
-            .filter(|path| self.editor_page_state.resource_page.selected_paths.contains(*path))
-            .and_then(|p| entries_snapshot.iter().find(|e| &e.path == p))
-            .or_else(|| {
-                entries_snapshot
-                    .iter()
-                    .find(|e| self.editor_page_state.resource_page.selected_paths.contains(&e.path))
-            })
-            .cloned();
+        let state = &self.editor_page_state.resource_page;
+        let selected_entries: Vec<_> = if state.selected_paths.is_empty() {
+            Vec::new()
+        } else {
+            entries_snapshot.iter().filter(|entry| state.selected_paths.contains(&entry.path)).collect()
+        };
+        let current_entry = state.last_clicked_path.as_ref()
+            .and_then(|path| selected_entries.iter().copied().find(|e| &e.path == path))
+            .or_else(|| selected_entries.first().copied());
 
         let fallback_icon = self.artwork.glyphs.get(match kind {
             ResourceKind::Mods | ResourceKind::CoreMods | ResourceKind::NilMods => "loadermods",
@@ -809,8 +848,8 @@ impl Launcher {
             ResourceKind::ResourcePacks | ResourceKind::TexturePacks => "resourcepacks",
             ResourceKind::ShaderPacks => "shaderpacks",
         }).map(egui::TextureHandle::id);
-        let mut info_content = current_entry.as_ref().map(resource_info_frame).unwrap_or_default();
-        let info_texture = current_entry.as_ref().and_then(|entry| {
+        let mut info_content = current_entry.map(resource_info_frame).unwrap_or_default();
+        let info_texture = current_entry.and_then(|entry| {
             resource_icon(ui.ctx(), &mut self.editor_tab_caches, &folder, entry, &mut remaining_icon_decodes)
         });
         if current_entry.is_some() {
@@ -845,11 +884,6 @@ impl Launcher {
         let default_channel = UpdateChannel::from_preference(&self.preferences.mod_update_channel);
         let deps_disabled = self.preferences.mod_dependencies_disabled;
 
-        let selected_entries: Vec<ResourceEntry> = entries_snapshot
-            .iter()
-            .filter(|e| self.editor_page_state.resource_page.selected_paths.contains(&e.path))
-            .cloned()
-            .collect();
         let has_sel = !selected_entries.is_empty();
         let view_cache = self
             .editor_page_state
@@ -857,9 +891,9 @@ impl Launcher {
             .view_cache
             .as_ref()
             .expect("resource view_cache initialized");
-        let visible_indices = view_cache.visible_indices.clone();
-        let required_by_map = view_cache.required_by_map.clone();
-        let installed_internal_ids = view_cache.installed_internal_ids.clone();
+        let visible_indices = Arc::clone(&view_cache.visible_indices);
+        let index = Arc::clone(&view_cache.index);
+        let ResourceIndex { required_by_map, installed_internal_ids, .. } = index.as_ref();
         let all_sel_locked = has_sel
             && selected_entries
                 .iter()
@@ -1246,12 +1280,12 @@ impl Launcher {
                                         ui,
                                         cell_rect,
                                         tx_left,
-                                        &format_column_value(entry, kind, *col, &required_by_map),
+                                        &format_column_value(entry, kind, *col, required_by_map),
                                         text_color,
                                     );
                                 }
                                 _ => {
-                                    let text = format_column_value(entry, kind, *col, &required_by_map);
+                                    let text = format_column_value(entry, kind, *col, required_by_map);
                                     paint_cell_text(ui, cell_rect, cell_rect.left() + 6.0, &text, text_color);
                                 }
                             }
@@ -1297,7 +1331,7 @@ impl Launcher {
                     },
                 );
 
-                if let Some(entry) = &current_entry
+                if let Some(entry) = current_entry
                     && let Some(full) = widgets::info_frame(
                         ui,
                         ("resource_info", kind.id(), &entry.path),
@@ -1314,10 +1348,8 @@ impl Launcher {
                     }
                 }
 
-                ui.add(widgets::editor_search_edit(
-                    &mut self.editor_page_state.resource_page.search_text,
-                    left_w,
-                ));
+                let search = &mut self.editor_page_state.resource_page.search_text;
+                widgets::editor_search_edit(ui, egui::TextEdit::singleline(search), left_w);
             });
 
             let widebar_id = format!("res_widebar_{}", kind.id());
@@ -1471,13 +1503,12 @@ impl Launcher {
                 kind,
                 &folder,
                 action,
-                &selected_entries,
+                &selected_entries.into_iter().cloned().collect::<Vec<_>>(),
                 &entries_snapshot,
             );
         }
 
-        let search_changed = search_resp_changed(&self.editor_page_state.resource_page, &counts);
-        if search_changed {
+        if resource_view_changed(&self.editor_page_state.resource_page, selected_count) {
             ui.ctx().request_repaint();
         }
         self.render_resource_modals(ui.ctx(), instance, ui.is_enabled());
@@ -1501,7 +1532,7 @@ impl Launcher {
         folder: PathBuf,
         kind: ResourceKind,
         request_id: u64,
-        result: std::result::Result<crate::instances::resources::ResourceScanOutcome, String>,
+        result: std::result::Result<Option<crate::instances::resources::ResourceScanOutcome>, String>,
     ) {
         let key = (folder, kind);
         let Some(mut existing) = self.editor_tab_caches.resources.get(&key).cloned() else {
@@ -1513,8 +1544,13 @@ impl Launcher {
         existing.in_flight_request = None;
         existing.last_checked = Instant::now();
         existing.scan_count = existing.scan_count.saturating_add(1);
+        let unchanged = matches!(result, Ok(None));
         match result {
-            Ok(outcome) => {
+            Ok(None) => {
+                existing.last_parsed_count = 0;
+                existing.last_cached_count = existing.entries.len();
+            }
+            Ok(Some(outcome)) => {
                 existing.has_unresolved = !outcome.unresolved_paths.is_empty();
                 existing.scan_error = None;
                 existing.last_parsed_count = outcome.parsed_count;
@@ -1531,7 +1567,9 @@ impl Launcher {
                 existing.revision = self.editor_page_state.resource_page.bump_revision();
             }
         }
-        if self.editor_page_state.resource_page.cached_key.as_ref() == Some(&key) {
+        // The worker already woke the UI. An unchanged scan only resets the
+        // refresh deadline, which ensure_loaded schedules during this frame.
+        if !unchanged && self.editor_page_state.resource_page.cached_key.as_ref() == Some(&key) {
             self.editor_page_state.resource_page.apply_tab_snapshot(key.clone(), &existing);
             ctx.request_repaint();
         }
@@ -2274,13 +2312,13 @@ impl Launcher {
             if self.prefer_detached_dialogs() && !ctx.embed_viewports() {
                 let key = browser.geometry_key();
                 let id = egui::ViewportId::from_hash_of(&key);
-                let mut builder = egui::ViewportBuilder::default()
+                let builder = egui::ViewportBuilder::default()
                     .with_title(browser.title())
                     .with_inner_size([940.0, 620.0])
                     .with_min_inner_size([760.0, 480.0]);
-                if let Some(state) = self.preferences.native_windows.get(&key) {
-                    builder = state.apply(builder);
-                }
+                let mut builder = NativeWindowState::detached_viewport(
+                    ctx, id, builder, self.preferences.native_windows.get(&key),
+                );
                 if let Some(icon) = self.artwork.app_window_icon() {
                     builder = builder.with_icon(icon);
                 }
@@ -2897,22 +2935,13 @@ fn dependency_toggles(
     affected.into_iter().map(|(path, (enable, name))| (path, enable, name)).collect()
 }
 
-fn search_resp_changed(state: &ResourcesPageState, previous_counts: &str) -> bool {
+fn resource_view_changed(state: &ResourcesPageState, previous_selected: usize) -> bool {
     let Some(cache) = state.view_cache.as_ref() else {
         return true;
     };
-    if cache.search_text != state.search_text {
-        return true;
-    }
-    let selected_count = state
-        .entries
-        .iter()
-        .filter(|entry| state.selected_paths.contains(&entry.path))
-        .count();
-    let total = state.entries.len();
-    let enabled = state.entries.iter().filter(|entry| entry.enabled).count();
-    let search_results = (!state.search_text.is_empty()).then_some(cache.visible_indices.len());
-    resource_counts(total, enabled, search_results, selected_count) != previous_counts
+    // Header clicks and search edits arrive after the current rows were prepared.
+    cache.sort_col != state.sort_col || cache.search_text != state.search_text
+        || state.selected_count().max(1) != previous_selected.max(1)
 }
 
 fn resource_counts(total: usize, enabled: usize, search_results: Option<usize>, selected: usize) -> String {
@@ -3365,6 +3394,54 @@ mod tests {
     }
 
     #[test]
+    fn resource_sort_requests_one_refresh_and_preserves_stable_ties() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let folder = directory.path();
+        let kind = ResourceKind::Mods;
+        for name in ["one.jar", "two.jar", "three.jar"] {
+            zip::ZipWriter::new(fs::File::create(folder.join(name))?).finish()?;
+        }
+        let mut entries = scan_resources(folder, kind)?;
+        for (entry, name) in entries.iter_mut().zip(["Alpha", "alpha", "Beta"]) {
+            entry.name = name.to_owned();
+        }
+        let mut state = ResourcesPageState {
+            entries: Arc::new(entries),
+            sort_col: Some((0, true)),
+            ..Default::default()
+        };
+        let cols = [ResourceColumn::Name, ResourceColumn::FileName];
+        state.sync_view_cache(folder, kind, &cols);
+        let first = Arc::clone(&state.view_cache.as_ref().unwrap().visible_indices);
+        assert_eq!(first.as_slice(), &[0, 1, 2]);
+        assert!(!resource_view_changed(&state, 0));
+        for ascending in [false, true, false, true] {
+            state.sort_col = Some((0, ascending));
+            assert!(resource_view_changed(&state, 0));
+            state.sync_view_cache(folder, kind, &cols);
+            assert!(!resource_view_changed(&state, 0));
+            let rows = &state.view_cache.as_ref().unwrap().visible_indices;
+            if ascending {
+                assert!(Arc::ptr_eq(rows, &first));
+            } else {
+                assert_eq!(rows.as_slice(), &[2, 0, 1]);
+            }
+        }
+        state.search_text = "^beta$".into();
+        state.sort_col = Some((0, false));
+        state.sync_view_cache(folder, kind, &cols);
+        let filtered = state.view_cache.as_ref().unwrap();
+        assert_eq!(filtered.visible_indices.as_slice(), &[2]);
+        assert!(filtered.opposite_order.is_none());
+        state.sort_col = Some((0, true));
+        state.sync_view_cache(folder, kind, &cols);
+        assert!(state.view_cache.as_ref().unwrap().opposite_order.is_some());
+        state.sync_view_cache(folder, kind, &[ResourceColumn::FileName]);
+        assert!(state.view_cache.as_ref().unwrap().opposite_order.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn resource_filter_matches_unicode_metadata_and_clears_hidden_selection() -> Result<()> {
         let directory = tempfile::tempdir()?;
         for (id, name, author, description) in [
@@ -3390,6 +3467,8 @@ mod tests {
         };
         state.search_text = "^ångström".into();
         state.sync_view_cache(directory.path(), kind, kind.all_columns());
+        let index = Arc::clone(&state.view_cache.as_ref().unwrap().index);
+        assert!(index.installed_internal_ids.contains("beta"));
         assert_eq!(state.view_cache.as_ref().unwrap().visible_indices.len(), 1);
         assert_eq!(state.selected_paths, BTreeSet::from([alpha.clone()]));
         assert!(state.last_clicked_path.is_none());
@@ -3408,6 +3487,25 @@ mod tests {
         state.sync_view_cache(directory.path(), kind, kind.all_columns());
         assert_eq!(state.view_cache.as_ref().unwrap().visible_indices.len(), 2);
         assert!(state.selected_paths.is_empty());
+        state.sort_col = Some((0, false));
+        state.sync_view_cache(directory.path(), kind, kind.all_columns());
+        let sorted = state.view_cache.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&index, &sorted.index));
+        let rows = Arc::clone(&sorted.visible_indices);
+        state.sync_view_cache(directory.path(), kind, kind.all_columns());
+        assert!(Arc::ptr_eq(&rows, &state.view_cache.as_ref().unwrap().visible_indices));
+
+        let entries = Arc::make_mut(&mut state.entries);
+        entries.retain(|entry| entry.internal_id != "beta");
+        entries[0].requires_ids = vec!["beta".into()];
+        entries[0].enabled = false;
+        state.active_revision = state.bump_revision();
+        state.sync_view_cache(directory.path(), kind, kind.all_columns());
+        let changed = &state.view_cache.as_ref().unwrap().index;
+        assert!(!Arc::ptr_eq(&index, changed));
+        assert!(!changed.installed_internal_ids.contains("beta"));
+        assert_eq!(changed.required_by_map["beta"], ["Ångström Mod"]);
+        assert_eq!(changed.enabled_count, 0);
         Ok(())
     }
 
@@ -3650,6 +3748,67 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_resource_refresh_keeps_view_and_finishes_partial_scans() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::instances::Store::new(root.path().to_owned())?;
+        let instance = store.create("Refresh", "", "1.21.1", "grass")?;
+        let kind = ResourceKind::Mods;
+        let folder = kind.folder_for(&instance)?;
+        fs::create_dir_all(&folder)?;
+        let file = folder.join("fixture.jar");
+        zip::ZipWriter::new(fs::File::create(&file)?).finish()?;
+        let ctx = Context::default();
+        let mut launcher = Launcher::new_with_context(&ctx, store);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                launcher.editor_resources_tab(ui, &instance, kind, None, 800.0, 300.0);
+            });
+        });
+        let key = (folder.clone(), kind);
+        let page = &mut launcher.editor_page_state.resource_page;
+        page.selected_paths.insert(file.clone());
+        let visible = Arc::clone(&page.view_cache.as_ref().unwrap().visible_indices);
+        let (tx, rx) = mpsc::channel();
+        for request_id in 1..=2 {
+            let tab = launcher.editor_tab_caches.resources.get_mut(&key).unwrap();
+            if request_id == 2 {
+                // A pending cold parse lost its only file before the worker ran.
+                tab.cache = Arc::default();
+                tab.has_unresolved = true;
+                fs::remove_file(&file)?;
+            }
+            tab.in_flight_request = Some(request_id);
+            spawn_resource_tab_scan(&ctx, &tx, request_id, folder.clone(), kind, None, tab);
+            let Event::ResourceTabScanned { result, .. } =
+                rx.recv_timeout(std::time::Duration::from_secs(10))? else { panic!("Unexpected event") };
+            assert_eq!(result.as_ref().unwrap().is_none(), request_id == 1);
+            // Isolate the receiver's repaint from the worker's wakeup.
+            let receiver = Context::default();
+            for _ in 0..3 {
+                let _ = receiver.run(Default::default(), |_| {});
+            }
+            let mut result = Some(result);
+            let output = receiver.run(Default::default(), |ctx| {
+                if let Some(result) = result.take() {
+                    launcher.receive_resource_tab_scanned(ctx, folder.clone(), kind, request_id, result);
+                }
+            });
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert_eq!(delay.is_zero(), request_id == 2);
+            let page = &launcher.editor_page_state.resource_page;
+            if request_id == 1 {
+                assert!(Arc::ptr_eq(&visible, &page.view_cache.as_ref().unwrap().visible_indices));
+                assert!(page.selected_paths.contains(&file));
+                assert_eq!(launcher.editor_tab_caches.resources[&key].last_cached_count, 1);
+            } else {
+                assert!(page.entries.is_empty() && page.selected_paths.is_empty());
+                assert!(!launcher.editor_tab_caches.resources[&key].has_unresolved);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn resource_toggle_keeps_a_result_from_before_the_rename_out_of_the_cache() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = crate::instances::Store::new(root.path().to_owned())?;
@@ -3670,7 +3829,7 @@ mod tests {
         let key = (folder.clone(), kind);
         launcher.editor_tab_caches.resources.get_mut(&key).unwrap().in_flight_request = Some(15);
         launcher.apply_toggle_resource(&path, false);
-        launcher.receive_resource_tab_scanned(&ctx, folder, kind, 15, Ok(old_scan));
+        launcher.receive_resource_tab_scanned(&ctx, folder, kind, 15, Ok(Some(old_scan)));
         let entries = &launcher.editor_tab_caches.resources[&key].entries;
         assert_eq!(entries[0].file_name, "fixture.jar.disabled");
         assert!(!entries[0].enabled);
